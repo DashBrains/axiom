@@ -55,6 +55,21 @@ pub struct MemoryStats {
     pub heap_used: usize,
 }
 
+impl core::fmt::Display for MemoryStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} KiB usable in {} regions, {}/{} frames allocated, heap {}/{} KiB used",
+            self.usable_bytes / 1024,
+            self.regions,
+            self.allocated_frames,
+            self.usable_frames,
+            self.heap_used / 1024,
+            self.heap_size / 1024
+        )
+    }
+}
+
 struct Memory {
     regions: &'static [MemoryRegion],
     frames: FrameAllocator,

@@ -29,8 +29,28 @@ tools/run-qemu.sh
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
 the serial port on your terminal. The kernel prints `Axiom: booted` and a
-memory summary, starts the 100 Hz timer, and idles in its task executor; quit
-QEMU with `Ctrl-A` then `X`.
+memory summary, starts the 100 Hz timer, and runs the serial shell:
+
+```text
+Axiom 0.1
+axiom> help
+help  echo  clear  mem  uptime  reboot
+axiom> echo hello
+hello
+axiom>
+```
+
+| Command | Behavior |
+|---|---|
+| `help [command]` | List commands, or describe one |
+| `echo <text>` | Print text |
+| `clear` | Clear the terminal (ANSI) |
+| `mem` | Physical memory and heap statistics |
+| `uptime` | Timer ticks and seconds since the timer started |
+| `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
+
+Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
+ignored. Quit QEMU with `reboot`, or with `Ctrl-A` then `X`.
 
 Options:
 
@@ -62,6 +82,11 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
+| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `clear`, then `reboot` | 0 (reset) |
+
+The `shell` case drives the guest over a FIFO. It sends each line only after
+the previous `axiom> ` prompt appears (`AXIOM_STEP_TIMEOUT`, default 30 s per
+step) and checks the full transcript.
 
 Every case also requires exactly one boot banner. A case fails on timeout
 (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
@@ -73,8 +98,9 @@ missing output; the script prints the serial log of each failed case.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo metadata --format-version 1 --no-deps > /dev/null
+cargo test --workspace --exclude kernel
 for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault \
-    test-memory test-heap-oom test-timer; do
+    test-memory test-heap-oom test-timer test-shell; do
     cargo clippy --workspace --all-targets --features "kernel/$f" -- -D warnings
 done
 tools/test-serial.sh
@@ -88,6 +114,7 @@ rust-toolchain.toml     pinned nightly toolchain
 .cargo/config.toml      per-package feature resolution (see ADR 0001)
 crates/kernel/          no_std kernel binary (always built for x86_64-unknown-none)
 crates/boot-image/      host tool: kernel ELF -> UEFI disk image
+crates/shell-core/      no_std line editor, command dispatch, shell session (host-tested)
 tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases

@@ -108,9 +108,9 @@ changing memory, paging, allocation, or interrupt code.
     interrupt that is already pending still ends the halt.
   - The `timer` test checks both halves: tasks keep making progress (the CPU
     wakes), and there are at most `2 × ticks + 2` rounds (the CPU sleeps).
-- **I5 — Fatal paths run with interrupts disabled.** The panic handler
-  disables interrupts first, and `halt_forever` is `cli; hlt`, so timer
-  interrupts cannot wake or disturb a stopped kernel.
+- **I5 — Terminal paths run with interrupts disabled.** The panic handler
+  and `arch::reboot` disable interrupts first, and `halt_forever` is
+  `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
 - **I6 — Unexpected vectors fail loudly.** Only vectors 3, 8, 14, 32, 39, and
   47 have handlers. Every other IRQ line is masked. A vector without an IDT
   entry faults, and that ends in the double-fault panic report rather than
@@ -119,3 +119,20 @@ changing memory, paging, allocation, or interrupt code.
   (`x86_64-unknown-none`) uses soft-float and no red zone, so
   `x86-interrupt` handlers need not save SIMD registers, and they cannot
   corrupt data below the interrupted stack pointer.
+
+## Console and shell
+
+- **C1 — Serial input is read only in task context.** The shell task polls
+  COM1's data-ready bit through `console::try_read_byte`, under the console
+  lock. No interrupt handler reads the UART, and COM1's IRQ stays masked.
+- **C2 — Input handling is bounded.** Each shell poll takes at most 64 bytes,
+  so a missing UART (which reads as 0xFF, always "ready") or a flood of input
+  cannot monopolize the executor. The line editor stores at most 128
+  characters, drops excess input without touching its buffer, and never
+  allocates.
+- **C3 — Command logic is outside the entry point.** `kernel_main` only
+  starts `shell::run`. Commands live in the static table in `shell.rs`, and
+  the generic parts are in `shell-core`.
+- **C4 — Only `arch::reboot` drives the 8042 controller.** It pulses the reset
+  line and falls back to a triple fault through an empty IDT. It never
+  returns.

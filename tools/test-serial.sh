@@ -12,13 +12,20 @@
 #   memory        heap and frame-allocator checks pass; success (33)
 #   heap-oom      oversized allocation takes the fatal path; failure (35)
 #   timer         ticks advance and two tasks share the executor; success (33)
+#   shell         scripted serial session, ends with `reboot`; QEMU status 0
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
-# the boot banner does not appear exactly once. Serial logs are kept at
-# target/test-serial-CASE.log.
+# the boot banner does not appear exactly once. Serial logs (the full
+# transcript for `shell`) are kept at target/test-serial-CASE.log.
+#
+# The shell case talks to the guest through QEMU's `pipe` chardev: input goes
+# through a FIFO (target/test-serial-shell.in) and output is written to a
+# regular file that the script polls. Each line is sent only after the
+# previous prompt appears, and every step has its own timeout.
 #
 # Environment:
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
+#   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt (default: 30)
 #   QEMU, OVMF_CODE     see tools/qemu-env.sh
 set -euo pipefail
 
@@ -31,14 +38,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -54,6 +61,12 @@ if ! [[ "$timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
     echo "error: AXIOM_TEST_TIMEOUT must be a positive integer" >&2
     exit 2
 fi
+step_timeout_secs="${AXIOM_STEP_TIMEOUT:-30}"
+if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: AXIOM_STEP_TIMEOUT must be a positive integer" >&2
+    exit 2
+fi
+readonly shell_prompt="axiom> "
 
 resolve_qemu_env
 
@@ -73,16 +86,26 @@ stop_background() {
 }
 trap stop_background EXIT
 
-# Boots $image with serial captured to $log. Sets `status` and `timed_out`.
+# Boots $image with serial captured to $log; the shell case is driven
+# interactively. Sets `status` and `timed_out`.
 run_qemu() {
-    local image=$1 marker="$log.timed-out"
+    local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
+    local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
+    if [[ "$case" == shell ]]; then
+        rm -f "$pipe_base.in" "$pipe_base.out"
+        mkfifo "$pipe_base.in"
+        : >"$pipe_base.out"
+        # Read-write, so opening the FIFO never blocks.
+        exec 4<>"$pipe_base.in"
+        serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
+    fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
         -drive "format=raw,file=$image" \
         -display none \
         -monitor none \
-        -serial "file:$log" \
+        "${serial_args[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         </dev/null &
     qemu_pid=$!
@@ -93,15 +116,74 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
+    if [[ "$case" == shell ]]; then
+        shell_transcript="$pipe_base.out"
+        drive_shell
+    fi
+
     status=0
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
+    if [[ "$case" == shell ]]; then
+        exec 4>&-
+        mv "$pipe_base.out" "$log"
+        rm -f "$pipe_base.in"
+    fi
     timed_out=0
     if [[ -f "$marker" ]]; then
         timed_out=1
         rm -f "$marker"
     fi
+}
+
+# Waits until the transcript holds at least $1 prompts. $2 names the step.
+wait_for_prompts() {
+    local want=$1 tries=$((step_timeout_secs * 10)) have
+    while ((tries-- > 0)); do
+        have="$(grep -a -o -F "$shell_prompt" "$shell_transcript" | wc -l | tr -d ' ')"
+        if ((have >= want)); then
+            return 0
+        fi
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then
+            fail_case "QEMU exited while waiting for prompt $want (after $2)"
+            return 1
+        fi
+        sleep 0.1
+    done
+    fail_case "no prompt $want within ${step_timeout_secs}s (after $2)"
+    kill "$qemu_pid" 2>/dev/null || true
+    return 1
+}
+
+# The scripted session. Each step is a printf %b string sent after the
+# previous prompt; `check_case` verifies the transcript afterwards.
+readonly shell_steps=(
+    'help\r'
+    'echo hello\r'
+    'echx\bo fixed\r'
+    'echo deletedX\x7f\r'
+    '\r'
+    "$(printf '%*s' 200 '' | tr ' ' a)\\r"
+    'echo after\r'
+    'echo crlf\r\n'
+    'frobnicate\r'
+    'mem\r'
+    'uptime\r'
+    'clear\r'
+)
+# The boot prompt plus one per step; `reboot` does not prompt.
+readonly shell_expected_prompts=$((1 + ${#shell_steps[@]}))
+
+drive_shell() {
+    local step prompts=1
+    wait_for_prompts "$prompts" "boot" || return 0
+    for step in "${shell_steps[@]}"; do
+        printf '%b' "$step" >&4
+        prompts=$((prompts + 1))
+        wait_for_prompts "$prompts" "$step" || return 0
+    done
+    printf '%b' 'reboot\r' >&4
 }
 
 case_failed=0
@@ -123,7 +205,7 @@ expect_status() {
 # expect_lines ERE COUNT: exactly COUNT serial lines match the ERE.
 expect_lines() {
     local count
-    count="$(clean_log | grep -c -E -- "$1" || true)"
+    count="$(clean_log | grep -a -c -E -- "$1" || true)"
     if ((count != $2)); then
         fail_case "expected $2 line(s) matching '$1', found $count"
     fi
@@ -132,7 +214,7 @@ expect_lines() {
 # first_line ERE: prints the line number of the first match, or 0.
 first_line() {
     local line
-    line="$(clean_log | grep -n -E -- "$1" | head -n 1 | cut -d: -f1)"
+    line="$(clean_log | grep -a -n -E -- "$1" | head -n 1 | cut -d: -f1)"
     echo "${line:-0}"
 }
 
@@ -171,6 +253,27 @@ check_case() {
         heap-oom)
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC( at .+)?: memory allocation of [0-9]+ bytes failed$' 1
+            ;;
+        shell)
+            expect_status 0
+            expect_lines '^Axiom 0\.1$' 1
+            local prompts
+            prompts="$(clean_log | grep -a -o -F "$shell_prompt" | wc -l | tr -d ' ')"
+            if ((prompts != shell_expected_prompts)); then
+                fail_case "expected $shell_expected_prompts prompts, found $prompts"
+            fi
+            expect_lines '^help  echo  clear  mem  uptime  reboot$' 1
+            expect_lines '^hello$' 1
+            expect_lines '^fixed$' 1
+            expect_lines '^deleted$' 1
+            expect_lines '^error: line too long \(max 128 characters\)$' 1
+            expect_lines '^after$' 1
+            expect_lines '^crlf$' 1
+            expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
+            expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
+            expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
+            expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
+            expect_lines '^rebooting$' 1
             ;;
         timer)
             expect_status "$status_success"

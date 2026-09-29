@@ -1,4 +1,4 @@
-//! Minimal polled, output-only 16550 UART driver for COM1.
+//! Minimal polled 16550 UART driver for COM1.
 //!
 //! A `SerialPort` holds nothing but the port base, and every access is port
 //! I/O, so two handles writing at once can only interleave bytes; they cannot
@@ -26,6 +26,7 @@ const BAUD_DIVISOR: u16 = 3;
 const FIFO_ENABLE_CLEAR: u8 = 0xC7;
 /// Assert DTR and RTS; leave OUT2 (the IRQ gate) off.
 const MODEM_DTR_RTS: u8 = 0x03;
+const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TX_EMPTY: u8 = 1 << 5;
 
 /// Handle to a UART's registers.
@@ -77,6 +78,19 @@ impl SerialPort {
                 self.write_byte(b'\r');
             }
             self.write_byte(byte);
+        }
+    }
+
+    /// Reads one received byte, if any. A missing UART reads as 0xFF (always
+    /// "ready"), so callers must bound how many bytes they take per poll.
+    pub fn try_read_byte(&mut self) -> Option<u8> {
+        // SAFETY: COM1 has been initialized (see the constructors). Reading
+        // the line status and the receive register touches no memory.
+        unsafe {
+            if inb(self.base + REG_LINE_STATUS) & LINE_STATUS_DATA_READY == 0 {
+                return None;
+            }
+            Some(inb(self.base + REG_DATA))
         }
     }
 

@@ -21,7 +21,10 @@ pub mod testing;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use x86_64::VirtAddr;
 use x86_64::instructions::interrupts as cpu_interrupts;
+use x86_64::instructions::tables::lidt;
+use x86_64::structures::DescriptorTablePointer;
 
 pub use pit::TICK_HZ;
 
@@ -65,6 +68,44 @@ pub fn enable_interrupts() {
 /// already pending still wakes the CPU.
 pub fn enable_interrupts_and_wait() {
     cpu_interrupts::enable_and_hlt();
+}
+
+const I8042_STATUS_COMMAND: u16 = 0x64;
+const I8042_INPUT_BUFFER_FULL: u8 = 1 << 1;
+const I8042_PULSE_RESET: u8 = 0xFE;
+
+/// Resets the machine: pulses the 8042 reset line, then falls back to a
+/// deliberate triple fault. Under QEMU's `-no-reboot`, either makes QEMU exit
+/// with status 0.
+pub fn reboot() -> ! {
+    cpu_interrupts::disable();
+    // SAFETY: nothing else in the kernel drives the 8042 controller. Polling
+    // its status and writing the reset command touch no memory; the wait is
+    // bounded in case the controller is absent (reads as 0xFF).
+    unsafe {
+        for _ in 0..0x1_0000 {
+            if port::inb(I8042_STATUS_COMMAND) & I8042_INPUT_BUFFER_FULL == 0 {
+                break;
+            }
+        }
+        port::outb(I8042_STATUS_COMMAND, I8042_PULSE_RESET);
+    }
+    for _ in 0..0x10_0000 {
+        core::hint::spin_loop();
+    }
+
+    let empty = DescriptorTablePointer {
+        limit: 0,
+        base: VirtAddr::zero(),
+    };
+    // SAFETY: interrupts are off and this path never returns. With an empty
+    // IDT, the breakpoint cannot be delivered, which escalates to a triple
+    // fault, which resets the CPU; no memory is accessed through the table.
+    unsafe {
+        lidt(&empty);
+        asm!("int3", options(nomem, nostack));
+    }
+    halt_forever()
 }
 
 /// Stops the CPU permanently.

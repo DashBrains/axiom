@@ -4,13 +4,6 @@
 //! CPU sleeps until an interrupt requests another round, so an idle system
 //! runs about one round per timer tick. Tasks never run in interrupt context;
 //! the timer interrupt only sets the wake flag (docs/invariants.md, I1).
-#![cfg_attr(
-    not(feature = "test-timer"),
-    allow(
-        dead_code,
-        reason = "task API; normal boot has no tasks until the M5 shell"
-    )
-)]
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,6 +23,7 @@ pub struct TaskContext {
 
 impl TaskContext {
     /// Clock ticks when this poll started.
+    #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
     pub fn ticks(&self) -> u64 {
         self.ticks
     }
@@ -79,6 +73,7 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 
     /// Tasks that have not completed.
+    #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
     pub fn live_tasks(&self) -> usize {
         self.tasks.iter().filter(|slot| slot.is_some()).count()
     }
@@ -96,10 +91,6 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 
     /// Runs forever.
-    #[cfg_attr(
-        feature = "qemu-test",
-        allow(dead_code, reason = "only normal boot runs the executor forever")
-    )]
     pub fn run(&mut self) -> ! {
         loop {
             self.run_until(|| false);

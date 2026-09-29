@@ -17,7 +17,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-double-fault") as usize
     + cfg!(feature = "test-memory") as usize
     + cfg!(feature = "test-heap-oom") as usize
-    + cfg!(feature = "test-timer") as usize;
+    + cfg!(feature = "test-timer") as usize
+    + cfg!(feature = "test-shell") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -41,6 +42,9 @@ pub fn run() -> ! {
     memory::run();
     #[cfg(feature = "test-timer")]
     timer::run();
+    // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
+    #[cfg(feature = "test-shell")]
+    crate::shell::run();
     #[cfg(feature = "test-heap-oom")]
     {
         let too_big = alloc::vec![0u8; crate::memory::heap::HEAP_SIZE * 2];

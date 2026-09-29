@@ -15,5 +15,5 @@ pub use self::x86_64::qemu;
 pub use self::x86_64::testing;
 pub use self::x86_64::{
     TICK_HZ, disable_interrupts, enable_interrupts, enable_interrupts_and_wait, init, paging,
-    serial, start_timer,
+    reboot, serial, start_timer,
 };

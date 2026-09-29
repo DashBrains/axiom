@@ -3,6 +3,9 @@
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
+// Each test image runs one case and leaves most services unused; dead code is
+// checked on the normal image, where everything must be reachable.
+#![cfg_attr(feature = "qemu-test", allow(dead_code))]
 
 extern crate alloc;
 
@@ -12,6 +15,7 @@ mod console;
 mod memory;
 #[cfg(feature = "qemu-test")]
 mod qemu_tests;
+mod shell;
 mod task;
 
 use core::panic::PanicInfo;
@@ -46,23 +50,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "qemu-test")]
     qemu_tests::run();
     #[cfg(not(feature = "qemu-test"))]
-    {
-        let mut executor: task::Executor<'_, 8> = task::Executor::new();
-        executor.run()
-    }
+    shell::run();
 }
 
 fn report_memory() {
     match memory::stats() {
-        Ok(stats) => println!(
-            "Axiom: memory {} KiB usable in {} regions, {}/{} frames allocated, heap {}/{} KiB used",
-            stats.usable_bytes / 1024,
-            stats.regions,
-            stats.allocated_frames,
-            stats.usable_frames,
-            stats.heap_used / 1024,
-            stats.heap_size / 1024
-        ),
+        Ok(stats) => println!("Axiom: memory {stats}"),
         Err(error) => println!("Axiom: memory statistics unavailable: {error:?}"),
     }
 }

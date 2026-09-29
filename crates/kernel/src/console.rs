@@ -21,6 +21,18 @@ pub fn init() {
     }
 }
 
+/// Writes `text` to the console. Output is dropped before [`init`].
+pub fn write_str(text: &str) {
+    if let Some(port) = CONSOLE.lock().as_mut() {
+        port.write_str(text);
+    }
+}
+
+/// Reads one pending input byte, if any. Task context only.
+pub fn try_read_byte() -> Option<u8> {
+    CONSOLE.lock().as_mut()?.try_read_byte()
+}
+
 /// Writes formatted output to the console. Output is dropped before [`init`].
 pub fn write_fmt(args: fmt::Arguments<'_>) {
     if let Some(port) = CONSOLE.lock().as_mut() {

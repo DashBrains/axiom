@@ -1,5 +1,5 @@
 //! Monotonic tick counter driven by the timer interrupt, and the uptime
-//! derived from it (the data source for the future `uptime` command).
+//! derived from it (the data source for the `uptime` command).
 //!
 //! Ticks advance at the nominal `arch::TICK_HZ`. Under QEMU's TCG emulation
 //! they follow emulated time, not wall-clock time.
@@ -30,13 +30,6 @@ pub struct Uptime {
     pub millis: u64,
 }
 
-#[cfg_attr(
-    not(feature = "test-timer"),
-    allow(
-        dead_code,
-        reason = "clock API; only the test-timer case reads uptime until the M5 shell"
-    )
-)]
 pub fn uptime() -> Uptime {
     let ticks = ticks();
     Uptime {
