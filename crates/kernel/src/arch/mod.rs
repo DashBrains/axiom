@@ -13,4 +13,7 @@ pub use self::x86_64::qemu;
     feature = "test-double-fault"
 ))]
 pub use self::x86_64::testing;
-pub use self::x86_64::{init, paging, serial};
+pub use self::x86_64::{
+    TICK_HZ, disable_interrupts, enable_interrupts, enable_interrupts_and_wait, init, paging,
+    serial, start_timer,
+};

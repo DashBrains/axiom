@@ -11,6 +11,7 @@
 #   double-fault  stack overflow is reported via the IST; failure (35)
 #   memory        heap and frame-allocator checks pass; success (33)
 #   heap-oom      oversized allocation takes the fatal path; failure (35)
+#   timer         ticks advance and two tasks share the executor; success (33)
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs are kept at
@@ -30,14 +31,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -170,6 +171,10 @@ check_case() {
         heap-oom)
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC( at .+)?: memory allocation of [0-9]+ bytes failed$' 1
+            ;;
+        timer)
+            expect_status "$status_success"
+            expect_lines '^test timer: [0-9]+ ticks \([0-9]+ ms at 100 Hz\), tasks polled [1-9][0-9]* and [1-9][0-9]* times in [0-9]+ rounds, ' 1
             ;;
     esac
 }

@@ -29,7 +29,8 @@ tools/run-qemu.sh
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
 the serial port on your terminal. The kernel prints `Axiom: booted` and a
-memory summary, then halts; quit QEMU with `Ctrl-A` then `X`.
+memory summary, starts the 100 Hz timer, and idles in its task executor; quit
+QEMU with `Ctrl-A` then `X`.
 
 Options:
 
@@ -60,6 +61,7 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
+| `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
 
 Every case also requires exactly one boot banner. A case fails on timeout
 (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
@@ -72,7 +74,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo metadata --format-version 1 --no-deps > /dev/null
 for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault \
-    test-memory test-heap-oom; do
+    test-memory test-heap-oom test-timer; do
     cargo clippy --workspace --all-targets --features "kernel/$f" -- -D warnings
 done
 tools/test-serial.sh

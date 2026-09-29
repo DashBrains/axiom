@@ -7,10 +7,12 @@
 extern crate alloc;
 
 mod arch;
+mod clock;
 mod console;
 mod memory;
 #[cfg(feature = "qemu-test")]
 mod qemu_tests;
+mod task;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -39,11 +41,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     println!("Axiom: booted");
     report_memory();
+    arch::start_timer();
 
     #[cfg(feature = "qemu-test")]
     qemu_tests::run();
     #[cfg(not(feature = "qemu-test"))]
-    arch::halt_forever();
+    {
+        let mut executor: task::Executor<'_, 8> = task::Executor::new();
+        executor.run()
+    }
 }
 
 fn report_memory() {
@@ -63,11 +69,12 @@ fn report_memory() {
 
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
-/// Prints the panic message and location without allocating, then exits
-/// QEMU with failure (test images) or halts (normal images). A panic raised
-/// while reporting skips straight to the stop.
+/// Disables interrupts, prints the panic message and location without
+/// allocating, then exits QEMU with failure (test images) or halts (normal
+/// images). A panic raised while reporting skips straight to the stop.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    arch::disable_interrupts();
     if !PANICKING.swap(true, Ordering::SeqCst) {
         match info.location() {
             Some(location) => console::force_write_fmt(format_args!(

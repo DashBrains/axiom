@@ -2,7 +2,7 @@
 
 Rules that kernel code must preserve. Each names the code that enforces it
 and the test that checks it, where one exists. Review this file before
-changing memory, paging, or allocation code.
+changing memory, paging, allocation, or interrupt code.
 
 ## Physical frame ownership
 
@@ -54,8 +54,9 @@ changing memory, paging, or allocation code.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
-  (GDT, TSS, IDT), then `memory::init`, then prints the banner. Nothing
-  allocates before `memory::init` returns.
+  (interrupts off, then GDT, TSS, and IDT), then `memory::init`. It then prints
+  the banner and memory summary, and finally calls `arch::start_timer`, which
+  enables interrupts. Nothing allocates before `memory::init` returns.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -70,10 +71,51 @@ changing memory, paging, or allocation code.
   which panics with `memory allocation of N bytes failed`. The panic handler
   then halts, or exits QEMU with status 35 in test images. Checked by the
   `memory` (`try_reserve`) and `heap-oom` test cases.
-- **A5 — No allocation in interrupt, exception, or panic paths.** Those paths
-  format straight to serial (`console::force_write_fmt`) and never take the
-  heap lock or the `MEMORY` lock, so they cannot deadlock on memory state
-  held by the code they interrupted.
+- **A5 — No allocation in interrupt, exception, or panic paths.** Exception
+  and panic paths format straight to serial (`console::force_write_fmt`).
+  None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
+  deadlock on memory state held by the code they interrupted. IRQ handlers are
+  stricter still (I1).
 - **A6 — Lock order.** Code that holds `MEMORY` may take the heap lock
   (`memory::stats`), but never the reverse. The global allocator takes only
   the heap lock.
+
+## Interrupt context
+
+- **I1 — IRQ handlers only touch atomics and the PIC.**
+  - The timer handler (vector 32) does three things: `clock::tick` (one atomic
+    add), `task::wake` (one atomic store), and EOI.
+  - The spurious IRQ 7/15 handlers (vectors 39 and 47) read the PIC's
+    in-service register and send an EOI only when 8259 rules require it.
+  - IRQ handlers never allocate, print, take any lock (console, `MEMORY`, or
+    heap), or run task code. Tasks run only from the executor, never in
+    interrupt context.
+- **I2 — Interrupts are enabled exactly once, and only when fully set up.**
+  - `arch::init` disables interrupts on entry.
+  - `arch::start_timer` enables them only after the IDT (with IRQ vectors) is
+    loaded, the PICs are remapped to vectors 32–47 with every line masked
+    except IRQ 0, and the PIT is programmed.
+  - A second call does nothing.
+  - PIC and PIT programming happens only there, with interrupts disabled.
+- **I3 — No lock is shared with an interrupt handler.** Because of I1,
+  interrupts may arrive while task code holds any lock without risking a
+  deadlock. A future lock that an IRQ handler must take has to be held with
+  interrupts disabled for its whole critical section, and needs an update
+  here first.
+- **I4 — The idle path cannot lose a wake.**
+  - The executor checks the wake flag with interrupts disabled, then halts
+    with `sti; hlt`. `sti` takes effect only once `hlt` has begun, so an
+    interrupt that is already pending still ends the halt.
+  - The `timer` test checks both halves: tasks keep making progress (the CPU
+    wakes), and there are at most `2 × ticks + 2` rounds (the CPU sleeps).
+- **I5 — Fatal paths run with interrupts disabled.** The panic handler
+  disables interrupts first, and `halt_forever` is `cli; hlt`, so timer
+  interrupts cannot wake or disturb a stopped kernel.
+- **I6 — Unexpected vectors fail loudly.** Only vectors 3, 8, 14, 32, 39, and
+  47 have handlers. Every other IRQ line is masked. A vector without an IDT
+  entry faults, and that ends in the double-fault panic report rather than
+  being silently ignored.
+- **I7 — Handlers keep no FPU/SSE state.** The kernel target
+  (`x86_64-unknown-none`) uses soft-float and no red zone, so
+  `x86-interrupt` handlers need not save SIMD registers, and they cannot
+  corrupt data below the interrupted stack pointer.
