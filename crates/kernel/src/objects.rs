@@ -26,7 +26,7 @@ static TABLE: Mutex<HandleTable<KernelObject, CAPACITY>> = Mutex::new(HandleTabl
 /// Handles the kernel holds for its own objects, to delegate later.
 #[allow(
     dead_code,
-    reason = "held for delegation; the first reader is the M7 syscall path"
+    reason = "only the console is delegated so far; tests read the others"
 )]
 pub struct BootHandles {
     pub console: Handle,
@@ -81,6 +81,23 @@ fn register(
         return Err(AxiomError::InvalidHandle);
     }
     Ok(handle)
+}
+
+/// Delegates the kernel console into `destination` with `rights`, which must
+/// be a subset of the console's rights (invariant H4).
+pub fn delegate_console<const M: usize>(
+    rights: Rights,
+    destination: &mut HandleTable<KernelObject, M>,
+) -> Result<Handle, AxiomError> {
+    let table = TABLE.lock();
+    let console = BOOT_HANDLES.get().ok_or(AxiomError::Busy)?.console;
+    table.delegate_to(console, rights, destination)
+}
+
+/// The kernel's bootstrap handles, once `init` has run.
+#[allow(dead_code, reason = "read by the user-negative test")]
+pub fn boot_handles() -> Option<&'static BootHandles> {
+    BOOT_HANDLES.get()
 }
 
 /// Table statistics (no indices, generations, or addresses).

@@ -6,6 +6,10 @@
 mod memory;
 #[cfg(feature = "test-timer")]
 mod timer;
+#[cfg(feature = "test-user")]
+mod user;
+#[cfg(feature = "test-user-negative")]
+mod user_negative;
 
 use crate::arch;
 #[cfg(feature = "test-breakpoint")]
@@ -18,7 +22,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-memory") as usize
     + cfg!(feature = "test-heap-oom") as usize
     + cfg!(feature = "test-timer") as usize
-    + cfg!(feature = "test-shell") as usize;
+    + cfg!(feature = "test-shell") as usize
+    + cfg!(feature = "test-user") as usize
+    + cfg!(feature = "test-user-negative") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -42,6 +48,10 @@ pub fn run() -> ! {
     memory::run();
     #[cfg(feature = "test-timer")]
     timer::run();
+    #[cfg(feature = "test-user")]
+    user::run();
+    #[cfg(feature = "test-user-negative")]
+    user_negative::run();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(feature = "test-shell")]
     crate::shell::run();

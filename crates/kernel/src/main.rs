@@ -18,6 +18,7 @@ mod objects;
 mod qemu_tests;
 mod shell;
 mod task;
+mod usermode;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -28,10 +29,15 @@ use bootloader_api::{BootInfo, entry_point};
 use crate::console::println;
 
 /// Asks the bootloader to map all physical memory, which the paging code uses
-/// to reach page tables (see docs/invariants.md).
+/// to reach page tables (docs/invariants.md P1), and to place every mapping it
+/// chooses (kernel image, stack, boot info, framebuffer, physical alias) in
+/// the upper half below level-4 entry 510. The lower half is left for the user
+/// window, and entry 510 for kernel-managed mappings (ADR 0009).
 static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
+    config.mappings.dynamic_range_end = Some(memory::KERNEL_MANAGED_START - 1);
     config
 };
 
@@ -46,6 +52,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     if let Err(error) = objects::init() {
         panic!("object table initialization failed: {error:?}");
+    }
+    if let Err(error) = usermode::init() {
+        panic!("user-mode initialization failed: {error:?}");
     }
     println!("Axiom: booted");
     report_memory();

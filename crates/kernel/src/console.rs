@@ -28,6 +28,13 @@ pub fn write_str(text: &str) {
     }
 }
 
+/// Writes raw bytes (for example, user program output) to the console.
+pub fn write_bytes(bytes: &[u8]) {
+    if let Some(port) = CONSOLE.lock().as_mut() {
+        port.write_bytes(bytes);
+    }
+}
+
 /// Reads one pending input byte, if any. Task context only.
 pub fn try_read_byte() -> Option<u8> {
     CONSOLE.lock().as_mut()?.try_read_byte()

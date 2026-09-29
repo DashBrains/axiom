@@ -10,6 +10,7 @@ mod pit;
 mod port;
 #[cfg(feature = "qemu-test")]
 pub mod qemu;
+pub mod ring3;
 pub mod serial;
 #[cfg(any(
     feature = "test-breakpoint",
@@ -51,6 +52,17 @@ pub fn start_timer() {
         pit::init();
     }
     cpu_interrupts::enable();
+}
+
+/// Sets `RSP0`, the stack used when ring-3 code enters the kernel.
+///
+/// # Safety
+///
+/// `top` must be the 16-byte-aligned top of a mapped kernel stack used for
+/// nothing else, and no ring-3 code may be running.
+pub unsafe fn set_kernel_entry_stack(top: u64) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { gdt::set_kernel_entry_stack(top) };
 }
 
 /// Masks maskable interrupts.

@@ -15,9 +15,10 @@ use super::MemoryError;
 use super::frame::{FRAME_SIZE, FrameAllocator};
 use crate::arch::paging::KernelPageTable;
 
-/// Virtual base of the heap. It lies outside every bootloader mapping; if it
-/// ever collides, mapping fails with `AlreadyMapped` instead of replacing.
-pub const HEAP_START: u64 = 0x4444_4444_0000;
+/// Virtual base of the heap: the start of the kernel-managed region
+/// (level-4 entry 510), which the bootloader is configured never to use. A
+/// collision would still fail with `AlreadyMapped` instead of replacing.
+pub const HEAP_START: u64 = super::KERNEL_MANAGED_START;
 pub const HEAP_SIZE: usize = 256 * 1024;
 
 struct KernelHeap(Mutex<Heap>);

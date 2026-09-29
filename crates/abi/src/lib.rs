@@ -181,6 +181,56 @@ impl AxiomError {
     }
 }
 
+/// System-call interface: `int 0x80` with a register convention (ADR 0009).
+///
+/// - `rax` holds the syscall number.
+/// - Arguments go in `rdi`, `rsi`, `rdx`, then `r10`, `r8`, `r9`.
+/// - On return, `rax` holds the status ([`syscall::STATUS_OK`], or an
+///   [`AxiomError`] code) and `rdx` holds the value.
+pub mod syscall {
+    /// Software-interrupt vector of the syscall gate.
+    pub const VECTOR: u8 = 0x80;
+    /// `write(handle, pointer, length)`: writes bytes to a console handle and
+    /// returns the byte count in `rdx`.
+    pub const WRITE: u64 = 1;
+    /// `exit(code)`: ends the calling user context; never returns.
+    pub const EXIT: u64 = 2;
+    /// Largest `length` accepted by `write`.
+    pub const MAX_WRITE_LEN: u64 = 1024;
+    /// Status for success; any other status is an `AxiomError` code.
+    pub const STATUS_OK: u64 = 0;
+}
+
+/// The user address window (ADR 0009): the only virtual range that is ever
+/// mapped user-accessible.
+pub mod user {
+    use crate::AxiomError;
+
+    /// First user address (inclusive); lies in level-4 entry 1.
+    pub const WINDOW_START: u64 = 0x0000_0080_0000_0000;
+    /// End of the user window (exclusive): 1 GiB after the start.
+    pub const WINDOW_END: u64 = 0x0000_0080_4000_0000;
+    pub const PAGE_SIZE: u64 = 4096;
+
+    /// Checks that `[start, start + len)` lies entirely inside the user
+    /// window, without overflow, and returns its exclusive end. An empty
+    /// range must still start inside the window (or exactly at its end).
+    pub const fn range(start: u64, len: u64) -> Result<u64, AxiomError> {
+        let Some(end) = start.checked_add(len) else {
+            return Err(AxiomError::InvalidArgument);
+        };
+        if start < WINDOW_START || end > WINDOW_END {
+            return Err(AxiomError::InvalidArgument);
+        }
+        Ok(end)
+    }
+
+    /// Whether the page-aligned page at `page` lies in the user window.
+    pub const fn is_page(page: u64) -> bool {
+        page.is_multiple_of(PAGE_SIZE) && range(page, PAGE_SIZE).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +288,62 @@ mod tests {
         }
         assert_eq!(AxiomError::from_code(0), None);
         assert_eq!(AxiomError::from_code(7), None);
+    }
+
+    #[test]
+    fn user_range_accepts_the_whole_window_and_its_edges() {
+        use user::*;
+        let size = WINDOW_END - WINDOW_START;
+        assert_eq!(range(WINDOW_START, size), Ok(WINDOW_END));
+        assert_eq!(range(WINDOW_START, 1), Ok(WINDOW_START + 1));
+        assert_eq!(range(WINDOW_END - 1, 1), Ok(WINDOW_END));
+        assert_eq!(range(WINDOW_START, 0), Ok(WINDOW_START));
+        assert_eq!(range(WINDOW_END, 0), Ok(WINDOW_END));
+    }
+
+    #[test]
+    fn user_range_rejects_anything_outside() {
+        use user::*;
+        let bad = Err(AxiomError::InvalidArgument);
+        assert_eq!(range(WINDOW_START - 1, 1), bad, "one byte below");
+        assert_eq!(range(WINDOW_START - 1, 2), bad, "straddles the start");
+        assert_eq!(range(WINDOW_END, 1), bad, "one byte past the end");
+        assert_eq!(range(WINDOW_END - 1, 2), bad, "straddles the end");
+        assert_eq!(
+            range(WINDOW_START, WINDOW_END - WINDOW_START + 1),
+            bad,
+            "too long"
+        );
+        assert_eq!(range(0, 1), bad, "page zero");
+        assert_eq!(range(0xffff_ff00_0000_0000, 8), bad, "kernel half");
+    }
+
+    #[test]
+    fn user_range_rejects_overflow() {
+        use user::*;
+        let bad = Err(AxiomError::InvalidArgument);
+        assert_eq!(range(u64::MAX, 1), bad);
+        assert_eq!(range(WINDOW_START, u64::MAX), bad);
+        assert_eq!(range(u64::MAX - 10, 100), bad);
+    }
+
+    #[test]
+    fn user_pages_must_be_aligned_and_inside() {
+        use user::*;
+        assert!(is_page(WINDOW_START));
+        assert!(is_page(WINDOW_END - PAGE_SIZE));
+        assert!(!is_page(WINDOW_END));
+        assert!(!is_page(WINDOW_START + 8));
+        assert!(!is_page(WINDOW_START - PAGE_SIZE));
+    }
+
+    #[test]
+    fn user_window_is_one_level_4_entry_above_the_identity_mappings() {
+        use user::*;
+        // Level-4 entry 0 covers [0, 512 GiB), where the bootloader's
+        // identity mappings live; the window must not touch it.
+        const LEVEL_4_SPAN: u64 = 1 << 39;
+        assert_eq!(WINDOW_START / LEVEL_4_SPAN, 1);
+        assert_eq!((WINDOW_END - 1) / LEVEL_4_SPAN, 1);
     }
 }

@@ -73,7 +73,13 @@ impl SerialPort {
 
     /// Writes `text`, translating `\n` to `\r\n` for serial terminals.
     pub fn write_str(&mut self, text: &str) {
-        for byte in text.bytes() {
+        self.write_bytes(text.as_bytes());
+    }
+
+    /// Writes raw bytes (for example, user output), translating `\n` to
+    /// `\r\n`.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
             if byte == b'\n' {
                 self.write_byte(b'\r');
             }

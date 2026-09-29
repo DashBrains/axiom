@@ -12,8 +12,11 @@
 #   memory        heap and frame-allocator checks pass; success (33)
 #   heap-oom      oversized allocation takes the fatal path; failure (35)
 #   timer         ticks advance and two tasks share the executor; success (33)
-#   shell         scripted serial session (all seven commands), ends with
+#   shell         scripted serial session (all eight commands), ends with
 #                 `reboot`; QEMU status 0
+#   user          ring-3 program writes via int 0x80, exits; kernel responsive
+#   user-negative bad syscall arguments/handles rejected, ring-3 faults
+#                 contained; success (33)
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -39,14 +42,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -172,6 +175,7 @@ readonly shell_steps=(
     'mem\r'
     'uptime\r'
     'objects\r'
+    'usermode\r'
     'clear\r'
 )
 # The boot prompt plus one per step; `reboot` does not prompt.
@@ -264,7 +268,7 @@ check_case() {
             if ((prompts != shell_expected_prompts)); then
                 fail_case "expected $shell_expected_prompts prompts, found $prompts"
             fi
-            expect_lines '^help  echo  clear  mem  uptime  objects  reboot$' 1
+            expect_lines '^help  echo  clear  mem  uptime  objects  usermode  reboot$' 1
             expect_lines '^hello$' 1
             expect_lines '^fixed$' 1
             expect_lines '^deleted$' 1
@@ -275,8 +279,22 @@ check_case() {
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
             expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0\)$' 1
+            expect_lines '^hello from ring 3$' 1
+            expect_lines '^usermode: exited with 7$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
             expect_lines '^rebooting$' 1
+            ;;
+        user)
+            expect_status "$status_success"
+            expect_lines '^hello from ring 3$' 2
+            expect_lines '^test user: hello exited with 7$' 1
+            expect_lines '^test user: ok, [1-9][0-9]* timer ticks taken in ring 3, kernel responsive after 3 user programs ' 1
+            ;;
+        user-negative)
+            expect_status "$status_success"
+            expect_lines '^user-negative: .* ok$' 24
+            expect_lines '^user-negative: delegated console value equals the kernel.s console value: true$' 1
+            expect_lines '^test user-negative: 24 checks passed$' 1
             ;;
         timer)
             expect_status "$status_success"

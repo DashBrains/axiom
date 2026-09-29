@@ -34,19 +34,25 @@ changing memory, paging, allocation, or interrupt code.
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
   (in `main.rs`) asks the bootloader to map all physical memory at a dynamic
-  offset. That mapping is permanent and never changed by the kernel. It
-  aliases all RAM, and the kernel uses it only to reach page-table frames
-  (inside `arch::paging`).
+  offset in the upper half (ADR 0009). That mapping is permanent,
+  supervisor-only, and never changed by the kernel. It aliases all RAM, and
+  the kernel uses it (inside `arch::paging`) only to reach page-table frames
+  and to initialize a freshly allocated frame before it is mapped (U3).
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
   mappings stay exactly as the bootloader created them.
-- **P3 — The kernel only adds mappings, and never replaces one.**
-  `KernelPageTable::map_data_page` fails with `MapError::AlreadyMapped` instead
-  of overwriting, so no live page changes its backing frame. New mappings are
-  kernel-only, writable, and no-execute.
+- **P3 — Kernel mappings are add-only, and no mapping is ever replaced.**
+  `map_data_page` and `map_user_page` fail with `MapError::AlreadyMapped`
+  instead of overwriting, so no live page changes its backing frame. Kernel
+  mappings are kernel-only, writable, and no-execute, and are never removed.
+  The only removals are user pages inside the user window
+  (`unmap_user_page`, which refuses any other address) at user-context
+  teardown (U9).
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
-  HEAP_SIZE)` (`0x4444_4444_0000`, 256 KiB) is mapped once in `memory::init`
-  to 64 fresh frames and never unmapped.
+  HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
+  level-4 entry 510, 256 KiB) is mapped once in `memory::init` to 64 fresh
+  frames and never unmapped. Entry 510 also holds the ring-0 entry stack
+  (U4), which is likewise permanent and has an unmapped guard page below it.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
   called only from `memory::init` when no other `KernelPageTable` exists. All
   later page-table changes go through the instance stored in `MEMORY`.
@@ -54,9 +60,11 @@ changing memory, paging, allocation, or interrupt code.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
-  (interrupts off, then GDT, TSS, and IDT), then `memory::init`. It then prints
-  the banner and memory summary, and finally calls `arch::start_timer`, which
-  enables interrupts. Nothing allocates before `memory::init` returns.
+  (interrupts off, then GDT, TSS, and IDT), then `memory::init`,
+  `objects::init`, and `usermode::init` (ring-0 entry stack and `RSP0`). It
+  then prints the banner and memory summary, and finally calls
+  `arch::start_timer`, which enables interrupts. Nothing allocates before
+  `memory::init` returns.
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -111,10 +119,19 @@ changing memory, paging, allocation, or interrupt code.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
-- **I6 — Unexpected vectors fail loudly.** Only vectors 3, 8, 14, 32, 39, and
-  47 have handlers. Every other IRQ line is masked. A vector without an IDT
-  entry faults, and that ends in the double-fault panic report rather than
-  being silently ignored.
+- **I6 — Unexpected vectors fail loudly.**
+  - The IDT has handlers for exceptions 0, 1, 3–8, 10–14, 16, 17, and 19,
+    the IRQ vectors 32, 39, and 47, and the syscall gate 0x80.
+  - Every other IRQ line is masked.
+  - A vector without an IDT entry faults. From CPL 0, that ends in the panic
+    path. From CPL 3, it is contained (U8); gates other than 0x80 have DPL 0,
+    so `int n` from ring 3 raises a contained #GP.
+- **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
+  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`
+  (the guarded ring-0 entry stack). The timer handler behaves the same from
+  either ring and returns to ring 3 with `iretq`. Syscalls run with
+  interrupts enabled; they may take normal locks, because no kernel code
+  holding one is suspended while user code runs (U5).
 - **I7 — Handlers keep no FPU/SSE state.** The kernel target
   (`x86_64-unknown-none`) uses soft-float and no red zone, so
   `x86-interrupt` handlers need not save SIMD registers, and they cannot
@@ -153,9 +170,12 @@ changing memory, paging, allocation, or interrupt code.
   so the raw value 0 is never valid. Close bumps the slot's generation. A slot
   whose generation would wrap past 65535 is retired permanently rather than
   reused. Checked by the stale-reuse and wraparound host tests.
-- **H4 — Rights never increase.** Duplicate requires `DUPLICATE` on the source
-  and grants a subset of the source's rights; anything else is `AccessDenied`
-  and allocates nothing.
+- **H4 — Rights never increase.** Duplicate within a table, and delegation
+  into another table (`delegate_to`), both require `DUPLICATE` on the source
+  and grant a subset of the source's rights. Anything else is `AccessDenied`
+  and allocates nothing. A delegated handle is valid only in its destination
+  table. Checked by the `handle-table` host tests and the `user-negative`
+  case.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
@@ -166,3 +186,47 @@ changing memory, paging, allocation, or interrupt code.
   task, heap) live forever. Closing a handle affects only that handle: it does
   not destroy the object or revoke duplicates. ARCHITECTURE.md §4 step 5 is
   not implemented.
+
+## User mode
+
+Established in M7 (ADR 0009). The `user` and `user-negative` QEMU cases and
+the `abi`/`handle-table` host tests check these rules.
+
+- **U1 — The user window is the only user-accessible memory.**
+  - The window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all in
+    level-4 entry 1, which the kernel and bootloader leave unused.
+  - Only pages inside it are ever mapped with `USER_ACCESSIBLE`. Every kernel
+    mapping, the heap, and the physical alias stay supervisor-only.
+  - `abi::user::range` is the single overflow-safe window check.
+- **U2 — W^X for user pages.** User code pages are present, user, and
+  executable, but not writable. User data and stack pages are writable and
+  no-execute. No user page is both writable and executable. An unmapped
+  guard page sits below every user stack.
+- **U3 — User frames are initialized before mapping.** A frame is zeroed, and
+  code is copied into it, through the physical alias while the kernel still
+  owns its `Frame` token exclusively. Only then is it mapped into the window.
+  User code never sees stale memory contents.
+- **U4 — Entering ring 3 grants no privilege.** The `iretq` frame uses RPL-3
+  selectors and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear).
+  General registers are cleared, except the documented entry arguments. The
+  TSS has no I/O bitmap, so privileged instructions raise #GP (checked by
+  the `user-negative` case). `TSS.RSP0` points at a dedicated 16 KiB ring-0
+  entry stack with an unmapped guard page below it.
+- **U5 — No kernel locks are held in ring 3.** The caller of `enter_user`
+  holds no lock while user code runs. One user context runs at a time.
+- **U6 — Syscalls validate everything before acting.** For `write`, that
+  means the handle (through the caller's own table), the length bound, the
+  window range, and user-present mappings at all four levels. Only then is
+  anything copied. Unknown syscall numbers return `InvalidArgument`.
+- **U7 — Validated user pages cannot fault mid-copy.** On one CPU, with one
+  context and no unmapping while its syscall runs, a page validated at the
+  start of a syscall stays mapped until it returns. This is why copies need
+  no exception fix-ups.
+- **U8 — User faults are contained.** Every exception taken with CPL 3 in the
+  saved frame records its reason in atomics (no locks, no allocation) and
+  unwinds to `enter_user`'s caller. The same exceptions from CPL 0 stay
+  fatal, and a double fault is always fatal.
+- **U9 — Teardown runs in task context.** When a context ends, its handle
+  table is dropped and its user pages are unmapped by the owning code after
+  the unwind, never inside an exception handler. Unmapped user frames are not
+  reused before M9 (F2), so they cannot be aliased.

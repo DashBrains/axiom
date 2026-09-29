@@ -146,6 +146,24 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         self.insert(entry.kind, rights, entry.object)
     }
 
+    /// Delegates `handle` into another table: the source must hold
+    /// `DUPLICATE`, and `rights` must be a subset of the source's rights.
+    /// The new handle is valid only in `destination`. Handle values are
+    /// per-table identifiers, so it may be numerically equal to an unrelated
+    /// handle here.
+    pub fn delegate_to<const M: usize>(
+        &self,
+        handle: Handle,
+        rights: Rights,
+        destination: &mut HandleTable<T, M>,
+    ) -> Result<Handle, AxiomError> {
+        let entry = *self.live_entry(handle)?;
+        if !entry.rights.contains(Rights::DUPLICATE) || !entry.rights.contains(rights) {
+            return Err(AxiomError::AccessDenied);
+        }
+        destination.insert(entry.kind, rights, entry.object)
+    }
+
     pub fn stats(&self) -> TableStats {
         let mut stats = TableStats {
             capacity: N,
@@ -404,5 +422,88 @@ mod tests {
         assert_eq!(stats.count(ObjectKind::Task), 1);
         assert_eq!(stats.count(ObjectKind::MemoryRegion), 1);
         assert_eq!(stats.count(ObjectKind::Channel), 0);
+    }
+
+    #[test]
+    fn delegation_grants_a_subset_in_the_destination_only() {
+        let mut kernel = Table::<4>::new();
+        let mut user = Table::<4>::new();
+        let other = kernel.insert(ObjectKind::Task, Rights::READ, 1).unwrap();
+        let console = kernel.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let delegated = kernel
+            .delegate_to(console, Rights::WRITE, &mut user)
+            .unwrap();
+        assert_eq!(
+            user.get(delegated, ObjectKind::Console, Rights::WRITE),
+            Ok(7)
+        );
+        assert_eq!(
+            user.get(delegated, ObjectKind::Console, Rights::READ),
+            Err(AxiomError::AccessDenied)
+        );
+        // Values are per-table: the user's first handle equals the kernel's
+        // first handle numerically, yet refers to a different entry.
+        assert_eq!(delegated, other);
+        assert_eq!(
+            kernel.get(delegated, ObjectKind::Console, Rights::NONE),
+            Err(AxiomError::WrongKind)
+        );
+        // A kernel handle with no counterpart in the user table is invalid there.
+        assert_eq!(
+            user.get(console, ObjectKind::Console, Rights::NONE),
+            Err(AxiomError::InvalidHandle)
+        );
+        assert_eq!(kernel.stats().in_use, 2, "the source table is unchanged");
+    }
+
+    #[test]
+    fn delegation_cannot_escalate_rights() {
+        let kernel = {
+            let mut table = Table::<4>::new();
+            table.insert(ObjectKind::Console, RWD, 7).unwrap();
+            table
+        };
+        let console = Handle::new(0, FIRST_GENERATION);
+        let mut user = Table::<4>::new();
+        assert_eq!(
+            kernel.delegate_to(console, RWD.union(Rights::ADMIN), &mut user),
+            Err(AxiomError::AccessDenied)
+        );
+        assert_eq!(user.stats().in_use, 0);
+    }
+
+    #[test]
+    fn delegation_requires_the_duplicate_right() {
+        let mut kernel = Table::<4>::new();
+        let console = kernel.insert(ObjectKind::Console, RW, 7).unwrap();
+        let mut user = Table::<4>::new();
+        assert_eq!(
+            kernel.delegate_to(console, Rights::WRITE, &mut user),
+            Err(AxiomError::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn delegation_into_a_full_table_fails() {
+        let mut kernel = Table::<4>::new();
+        let console = kernel.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let mut user = Table::<1>::new();
+        kernel
+            .delegate_to(console, Rights::WRITE, &mut user)
+            .unwrap();
+        assert_eq!(
+            kernel.delegate_to(console, Rights::WRITE, &mut user),
+            Err(AxiomError::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn delegation_from_an_invalid_handle_fails() {
+        let kernel = Table::<4>::new();
+        let mut user = Table::<4>::new();
+        assert_eq!(
+            kernel.delegate_to(Handle::new(0, FIRST_GENERATION), Rights::NONE, &mut user),
+            Err(AxiomError::InvalidHandle)
+        );
     }
 }

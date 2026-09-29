@@ -36,7 +36,7 @@ memory summary, starts the 100 Hz timer, and runs the serial shell:
 ```text
 Axiom 0.1
 axiom> help
-help  echo  clear  mem  uptime  objects  reboot
+help  echo  clear  mem  uptime  objects  usermode  reboot
 axiom> echo hello
 hello
 axiom>
@@ -50,6 +50,7 @@ axiom>
 | `mem` | Physical memory and heap statistics |
 | `uptime` | Timer ticks and seconds since the timer started |
 | `objects` | Handle table statistics: slots in use and a count per object kind |
+| `usermode` | Run the embedded ring-3 program: it prints `hello from ring 3` through the `int 0x80` syscall and exits with 7 |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
@@ -85,7 +86,9 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
-| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `clear`, then `reboot` | 0 (reset) |
+| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `usermode`, `clear`, then `reboot` | 0 (reset) |
+| `user` | A ring-3 program writes through `int 0x80` and exits 7; timer ticks are taken in ring 3; the kernel stays responsive | 33 |
+| `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
 The `shell` case drives the guest over a FIFO. It sends each line only after
 the previous `axiom> ` prompt appears (`AXIOM_STEP_TIMEOUT`, default 30 s per

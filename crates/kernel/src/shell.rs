@@ -7,7 +7,8 @@ use shell_core::{Command, Console, Invocation, Shell};
 use crate::task::{Executor, Task, TaskContext};
 use abi::ObjectKind;
 
-use crate::{arch, clock, console, memory, objects};
+use crate::arch::ring3::UserReturn;
+use crate::{arch, clock, console, memory, objects, usermode};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
@@ -18,7 +19,7 @@ const MAX_BYTES_PER_POLL: usize = 64;
 /// Handler context. Kernel services are global, so it carries no state.
 pub struct Kernel;
 
-static COMMANDS: [Command<Kernel>; 7] = [
+static COMMANDS: [Command<Kernel>; 8] = [
     Command {
         name: "help",
         summary: "list commands, or describe one: help <command>",
@@ -48,6 +49,11 @@ static COMMANDS: [Command<Kernel>; 7] = [
         name: "objects",
         summary: "report handle table statistics",
         run: objects,
+    },
+    Command {
+        name: "usermode",
+        summary: "run the embedded ring-3 hello program",
+        run: usermode_command,
     },
     Command {
         name: "reboot",
@@ -88,6 +94,16 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
         stats.count(ObjectKind::MemoryRegion),
         stats.count(ObjectKind::Channel)
     );
+}
+
+fn usermode_command(inv: &mut Invocation<'_, Kernel>) {
+    let _ = match usermode::run_hello() {
+        Ok(UserReturn::Exited(code)) => writeln!(inv.out, "usermode: exited with {code}"),
+        Ok(UserReturn::Faulted { kind, rip, .. }) => {
+            writeln!(inv.out, "usermode: terminated by {kind:?} at {rip:#x}")
+        }
+        Err(error) => writeln!(inv.out, "usermode: {error:?}"),
+    };
 }
 
 fn reboot(inv: &mut Invocation<'_, Kernel>) {

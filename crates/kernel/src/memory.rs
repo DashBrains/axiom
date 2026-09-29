@@ -10,8 +10,13 @@ use bootloader_api::BootInfo;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use spin::Mutex;
 
-use crate::arch::paging::{KernelPageTable, MapError};
+use crate::arch::paging::{KernelPageTable, MapError, UserAccess, UserPage};
+use frame::FRAME_SIZE;
 pub use frame::{Frame, FrameAllocator};
+
+/// Start of the kernel-managed region: level-4 entry 510. The bootloader's
+/// dynamic range ends just below it (ADR 0009).
+pub const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
 /// Errors reported across the memory subsystem boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +53,8 @@ impl From<MapError> for abi::AxiomError {
             MapError::InvalidOffset
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
-            | MapError::HugePage => Self::InvalidArgument,
+            | MapError::HugePage
+            | MapError::NotMapped => Self::InvalidArgument,
         }
     }
 }
@@ -183,4 +189,58 @@ pub fn translate(virt: u64) -> Option<u64> {
 pub fn regions() -> Result<&'static [MemoryRegion], MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory.as_ref().ok_or(MemoryError::NotInitialized)?.regions)
+}
+
+/// Whether level-4 entry `index` is present in the active page table.
+pub fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
+    Ok(memory.page_table.level_4_entry_present(index))
+}
+
+/// Maps `pages` fresh kernel data pages starting one page above `base`,
+/// leaving the page at `base` unmapped as a guard, and returns the stack top.
+pub fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    for page in 1..=pages {
+        let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
+        memory
+            .page_table
+            .map_data_page(base + page * FRAME_SIZE, frame, &mut memory.frames)?;
+    }
+    Ok(base + (pages + 1) * FRAME_SIZE)
+}
+
+/// Allocates a frame, initializes it with `fill` (after zeroing) through the
+/// physical alias, and maps it at `virt` in the user window (invariant U3).
+pub fn map_user_page(
+    virt: u64,
+    kind: UserPage,
+    fill: impl FnOnce(&mut [u8; FRAME_SIZE as usize]),
+) -> Result<(), MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
+    memory.page_table.fill_frame(&frame, |bytes| {
+        bytes.fill(0);
+        fill(bytes);
+    });
+    memory
+        .page_table
+        .map_user_page(virt, frame, kind, &mut memory.frames)?;
+    Ok(())
+}
+
+/// Unmaps a user page; its frame is not reused (F2).
+pub fn unmap_user_page(virt: u64) -> Result<(), MemoryError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+    Ok(memory.page_table.unmap_user_page(virt)?)
+}
+
+/// Effective user access to the page containing `virt`, if it is mapped
+/// user-accessible at every level.
+pub fn user_access(virt: u64) -> Option<UserAccess> {
+    MEMORY.lock().as_ref()?.page_table.user_access(virt)
 }
