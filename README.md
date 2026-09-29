@@ -1,5 +1,7 @@
 # Axiom
 
+[![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
+
 A small, bootable Rust operating-system prototype for x86_64 UEFI, run under
 QEMU with a serial console. See [`docs/BUILD_SPEC.md`](docs/BUILD_SPEC.md) for
 the build brief and [`docs/status.md`](docs/status.md) for milestone progress.
@@ -96,16 +98,34 @@ missing output; the script prints the serial log of each failed case.
 ## Checks
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo metadata --format-version 1 --no-deps > /dev/null
-cargo test --workspace --exclude kernel
-for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault \
-    test-memory test-heap-oom test-timer test-shell; do
-    cargo clippy --workspace --all-targets --features "kernel/$f" -- -D warnings
-done
-tools/test-serial.sh
+tools/ci.sh           # everything below, exactly as CI runs it
+tools/ci.sh checks    # without QEMU
+tools/ci.sh qemu      # QEMU cases only
 ```
+
+`tools/ci.sh checks` runs `cargo fmt --all --check`, `cargo metadata`, and
+`cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
+every `qemu-test`/`test-*` kernel feature (read from
+`crates/kernel/Cargo.toml`), then runs `cargo test --workspace --exclude
+kernel` and `tools/build-image.sh --release`. `tools/ci.sh qemu` runs
+`tools/test-serial.sh`.
+
+## Continuous integration and releases
+
+- **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
+  requests, and manual dispatch. Both jobs run on Ubuntu 24.04:
+  `tools/ci.sh checks`, and `tools/ci.sh qemu` with the distribution's
+  `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
+  log is uploaded as the `serial-logs` artifact.
+- **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
+  pushed. The workflow checks that the tag matches the workspace version and
+  that `docs/releases/vX.Y.Z.md` exists, runs `tools/ci.sh all` and the
+  release-build QEMU cases, and then publishes a GitHub release with the
+  UEFI image and `SHA256SUMS`.
+
+To cut a release, bump `version` in `Cargo.toml` if needed and add
+`docs/releases/vX.Y.Z.md`. Push `main`, wait for CI to pass, then push the
+tag with `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and `git push origin vX.Y.Z`.
 
 ## Layout
 
@@ -122,5 +142,7 @@ tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases
 tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)
-docs/                   spec, status ledger, invariants, ADRs
+tools/ci.sh             every required check, as run by CI
+.github/workflows/      CI and tag-driven release workflows
+docs/                   spec, status ledger, invariants, ADRs, release notes
 ```
