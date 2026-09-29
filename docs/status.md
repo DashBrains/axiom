@@ -67,7 +67,7 @@ M5 — interactive serial shell: complete
 - Only verified on macOS arm64 with QEMU 11.1.1
 
 ## Next milestone
-M6 — typed objects and handles; do not start automatically
+M6 — typed objects and handles, as revised in `docs/BUILD_SPEC.md` after M5; do not start automatically
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -75,3 +75,4 @@ M6 — typed objects and handles; do not start automatically
 - M2 — exception and panic foundation: complete (commit `91aafc1`)
 - M3 — memory foundation: complete (commit `efc81cc`); `BUILD_SPEC.md` then revised for M4–M7 (commit `c66916c`)
 - M4 — timer and cooperative execution: complete (commit `6145e1f`); no post-M4 plan revision
+- M5 — interactive serial shell: complete (commit `4c11799`); `BUILD_SPEC.md` then revised for M4–M5 lessons, tightened M6, and split the old M7 into M7 (ring 3 + syscalls) and M8 (ELF loader)
