@@ -1,6 +1,29 @@
-# Axiom: Rust Bootable Prototype Build Brief
+# Axiom Build Specification
 
-## Outcome
+> **Document role:** This is Axiom's living execution plan. It is expected to
+> change as milestones are completed and the implementation teaches us more.
+> Milestones may be revised, split, reordered, added, or removed. Current
+> milestone state belongs in `docs/status.md`; listing a milestone here does
+> not mean it has been started or completed.
+
+## Relationship to the architecture
+
+`docs/ARCHITECTURE.md` describes Axiom's long-term design direction and the
+boundaries the project is trying to preserve. It changes slowly and
+deliberately. This file translates that direction into the next buildable,
+testable increments and changes much more often.
+
+When the two documents disagree:
+
+1. Do not silently force the implementation to match either document.
+2. Record the conflict in `docs/status.md`.
+3. If the long-term design changed, update `ARCHITECTURE.md` and add an ADR.
+4. If only sequencing or implementation detail changed, update this file.
+
+No milestone in this file is complete by default. Completion requires the
+acceptance criteria to be run and recorded in `docs/status.md`.
+
+## Current planning horizon
 
 Build a small, bootable Rust operating-system prototype that starts in QEMU,
 prints diagnostics, exposes an interactive serial shell, and runs a few tiny
@@ -9,7 +32,7 @@ microkernel described in the architectural exploration.  It is the smallest
 vertical slice that proves the foundation and leaves clean seams for that
 future system.
 
-The first demonstrable image should boot to:
+The current Axiom 0.1 planning target should boot to:
 
 ```text
 Axiom 0.1
@@ -105,7 +128,8 @@ axiom/
 │   ├── run-qemu.sh
 │   └── test-serial.sh
 ├── docs/
-│   ├── architecture.md
+│   ├── ARCHITECTURE.md
+│   ├── BUILD_SPEC.md
 │   ├── invariants.md
 │   ├── status.md              # milestone ledger maintained by coding agents
 │   └── adr/
@@ -119,13 +143,14 @@ wire-safe request types.  It must not import kernel implementation modules.
 
 ## How to use this document with a coding agent
 
-Put this file at `docs/BUILD_SPEC.md` in the repository. Start a fresh agent
-session for each milestone and give it exactly this instruction:
+Put this file at `docs/BUILD_SPEC.md` in the repository. At the start of a
+milestone, use a fresh agent session and give it this instruction:
 
 ```text
-Read docs/BUILD_SPEC.md and docs/status.md. Implement only milestone M<N>.
-Follow its scope, acceptance criteria, and stop conditions. Do not begin the
-next milestone. Verify the result and update docs/status.md before finishing.
+Read AGENTS.md, docs/ARCHITECTURE.md, docs/BUILD_SPEC.md, and docs/status.md.
+Implement only milestone M<N> as it is currently specified. Follow its scope,
+acceptance criteria, and stop conditions. Do not begin the next milestone.
+Verify the result and update docs/status.md before finishing.
 ```
 
 The agent must inspect the repository before editing. Existing code and tests
@@ -160,9 +185,18 @@ An agent may fix a regression it introduced during the current milestone. It
 must not opportunistically refactor unrelated code, upgrade dependencies, or
 implement a future milestone.
 
+After a milestone is accepted, revise this document before starting the next
+one. Incorporate what was learned, tighten vague acceptance criteria, and
+change the remaining roadmap when evidence justifies it. Preserve useful
+history in Git and ADRs rather than keeping obsolete milestone text here.
+
 ---
 
-## Build sequence and acceptance tests
+## Current milestone plan and acceptance tests
+
+**Initial state:** M0–M7 are planned and not complete. `docs/status.md` becomes
+the source of current state once work begins. This table is a planning horizon,
+not a permanent roadmap.
 
 | Milestone | Build | Visible proof | Explicitly defer |
 |---|---|---|---|
@@ -175,8 +209,9 @@ implement a future milestone.
 | M6 | Typed object and handle table | Rights/stale-handle tests pass; `objects` works | Delegation and IPC |
 | M7 | Ring 3, syscall path, static ELF `hello` | User program prints and exits without kernel failure | POSIX and dynamic linking |
 
-M0–M6 define Axiom 0.1. M7 is the first post-0.1 architecture milestone and
-must not begin until the complete scripted QEMU test is consistently green.
+Under the current plan, M0–M6 define Axiom 0.1 and M7 is the first post-0.1
+architecture milestone. This boundary may change when the plan is revised, but
+M7 must not begin unless its then-current prerequisites are verified.
 
 ---
 
@@ -471,10 +506,11 @@ At that point the prototype becomes meaningfully aligned with the intended
 service-based architecture. Before then, calling it a microkernel would be
 marketing rather than engineering.
 
-## First release definition
+## Current first-release definition
 
 Axiom 0.1 is complete when a fresh developer can clone it, install documented
 prerequisites, run one command, see the serial shell in QEMU, execute all seven
 basic commands, and run the complete scripted test suite verifying boot,
 exceptions, memory, task progress, shell interaction, and handle validation.
-Everything else—including user mode—is a later milestone.
+Everything else—including user mode—is outside the current 0.1 scope. This
+definition is expected to be revisited after each accepted milestone.
