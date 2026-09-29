@@ -58,7 +58,7 @@ M6 — typed objects and handles: complete
 - Only verified on macOS arm64 with QEMU 11.1.1
 
 ## Next milestone
-M7 — ring 3 and the syscall path (post-0.1), as revised in `docs/BUILD_SPEC.md` after M6 (upper-half kernel layout first, `int 0x80` syscalls, user-fault containment); do not start automatically
+M7 — ring 3 and validated syscall boundary, as specified in the post-0.1 roadmap in `docs/BUILD_SPEC.md` (M7–M23); do not start automatically
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -69,3 +69,5 @@ M7 — ring 3 and the syscall path (post-0.1), as revised in `docs/BUILD_SPEC.md
 - M5 — interactive serial shell: complete (commit `4c11799`); `BUILD_SPEC.md` then revised, splitting the old M7 into M7 and M8 (commit `f487393`)
 - M6 — typed objects and handles: complete (commit `a9415ac`); Axiom 0.1 reached; `BUILD_SPEC.md` then revised for the post-0.1 horizon (M7, M8)
 - After 0.1: CI and tag-driven releases added (`tools/ci.sh`, `.github/workflows/`, [ADR 0008](adr/0008-ci-and-releases.md)). `tools/ci.sh all` verified on macOS (checks) and in an Ubuntu 24.04 container matching the CI runner (all checks, and QEMU 8.2.2 with Ubuntu OVMF, 9/9 cases)
+- `v0.1.0` tagged (annotated) on `9f7168e` and pushed, which triggers the release workflow
+- `BUILD_SPEC.md` replaced by the post-0.1 roadmap (M7–M23, release horizons 0.2–0.4), with the 0.1 plan archived at `docs/archive/BUILD_SPEC-0.1.0.md`

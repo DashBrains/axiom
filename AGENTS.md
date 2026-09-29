@@ -12,7 +12,8 @@ repository state and milestone handoff are recorded in `docs/status.md`.
 
 ## Start of every task
 
-1. Read this file, `docs/BUILD_SPEC.md`, and `docs/status.md` before editing.
+1. Read this file, `docs/ARCHITECTURE.md`, `docs/BUILD_SPEC.md`,
+   `docs/invariants.md`, and `docs/status.md` before editing.
 2. Inspect the existing repository and test commands. Treat working code and
    tests as authoritative evidence of the current state.
 3. Identify the single requested milestone or narrowly scoped task.

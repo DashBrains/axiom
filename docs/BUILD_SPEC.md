@@ -1,669 +1,980 @@
 # Axiom Build Specification
 
-> **Document role:** This is Axiom's living execution plan. It is expected to
-> change as milestones are completed and the implementation teaches us more.
-> Milestones may be revised, split, reordered, added, or removed. Current
-> milestone state belongs in `docs/status.md`; listing a milestone here does
-> not mean it has been started or completed.
+> **Living document.** This file is the current execution plan after the
+> Axiom 0.1.0 release. It is expected to change as milestones are completed
+> and implementation evidence changes the plan. Milestones may be split,
+> reordered, tightened, added, or removed. Completion is recorded only in
+> `docs/status.md`.
 
-## Relationship to the architecture
+The build plan used to reach 0.1.0 is preserved unchanged at
+`docs/archive/BUILD_SPEC-0.1.0.md`. Git and the archive preserve history; this
+file should describe the plan we intend to execute now.
 
-`docs/ARCHITECTURE.md` describes Axiom's long-term design direction and the
-boundaries the project is trying to preserve. It changes slowly and
-deliberately. This file translates that direction into the next buildable,
-testable increments and changes much more often.
+## Starting point
 
-When the two documents disagree:
+Axiom 0.1.0 is released. M0–M6 are complete. The current system provides:
 
-1. Do not silently force the implementation to match either document.
-2. Record the conflict in `docs/status.md`.
-3. If the long-term design changed, update `ARCHITECTURE.md` and add an ADR.
-4. If only sequencing or implementation detail changed, update this file.
+- x86_64 UEFI boot under QEMU q35;
+- serial diagnostics and an interactive kernel shell;
+- exception and panic reporting;
+- physical-frame allocation, add-only paging, and a fixed 256 KiB heap;
+- a 100 Hz PIT timer and cooperative kernel-task executor;
+- typed handles with generation, kind, and rights checks;
+- 46 host tests and nine deterministic QEMU cases in the release record.
 
-No milestone in this file is complete by default. Completion requires the
-acceptance criteria to be run and recorded in `docs/status.md`.
+M7 is **not implemented**. It is the first milestone in this document.
 
-## Current planning horizon
+## Relationship to other documents
 
-**Axiom 0.1 is reached** (M0–M6, commit `a9415ac`; the readiness check is
-recorded in `docs/status.md`). The kernel boots under UEFI in QEMU, prints
-diagnostics, and runs a serial shell with seven commands:
+- `docs/ARCHITECTURE.md` is the slower-changing architectural direction.
+- `docs/invariants.md` records rules implemented code must preserve.
+- `docs/status.md` is the authoritative milestone ledger.
+- `docs/adr/` records material design decisions and rejected alternatives.
+- `docs/releases/v0.1.0.md` describes the released baseline.
 
-```text
-Axiom 0.1
-axiom> help
-help  echo  clear  mem  uptime  objects  reboot
-axiom> echo hello
-hello
-axiom>
-```
+When implementation evidence conflicts with this plan, stop and update the
+plan. When the long-term boundary or invariant changes, also update the
+architecture or invariants and create an ADR.
 
-`Axiom 0.1` is the user-facing banner. The machine-checked boot marker stays
-`Axiom: booted`, and the `boot` test case keeps asserting that it appears
-exactly once.
+## Release horizons
 
-The next horizon is the first post-0.1 architecture step: running code in
-ring 3 behind a validated syscall boundary (M7), then loading it from a
-static ELF (M8). This is still a small, modular monolithic prototype, not the
-capability-based microkernel described in `ARCHITECTURE.md`.
+These are planning targets, not promises. Reconfirm each boundary after the
+preceding milestone.
 
-Target: `x86_64`, UEFI boot, QEMU, serial console.  Defer GUI, networking,
-disk filesystems, USB, SMP, POSIX, and hardware-driver breadth.
-
----
-
-## Design decisions
-
-| Area | Prototype decision | Why | Record |
-|---|---|---|---|
-| Language | Rust nightly (pinned), narrowly scoped `unsafe` | Makes low-level work possible while containing memory-unsafety | `rust-toolchain.toml` |
-| Boot | UEFI via `bootloader` 0.11 and a host `boot-image` tool; QEMU/OVMF | Faster than an in-house boot protocol; every build step stays visible | ADR 0001 |
-| Platform | x86_64 only | Avoids multi-architecture work before core invariants exist | — |
-| Console | COM1 serial; locked writer plus exception-safe writer; polled input | Reliable under QEMU and easy to capture | ADR 0003, ADR 0006 |
-| Exceptions | IDT plus a GDT/TSS whose IST stack serves double faults; fatal exceptions use the panic path | Stack overflow is diagnosable; one fatal reporter | ADR 0003 |
-| Memory | Frame allocator + paging over the bootloader's physical-memory mapping; fixed linked-list heap | Real frame ownership from the start; heap with free/reuse | ADR 0004, `invariants.md` |
-| Timer | 8259 PIC + PIT at 100 Hz; the interrupt handler only touches atomics | Port I/O only; no MMIO mapping needed yet | ADR 0005 |
-| Execution | Kernel-resident cooperative tasks; fixed-capacity round-robin executor that sleeps between rounds | Gets an interactive shell working before user-mode/ELF complexity | ADR 0005 |
-| Shell | Hardware-independent logic in the host-tested `shell-core` crate; kernel glue in `shell.rs` | Edge cases get unit tests; the kernel stays thin | ADR 0006 |
-| Handles | `abi` types (dependency-free) + a host-tested `handle-table` crate; 64 slots; slot → generation → kind → rights validation | Opaque, validated authority from the start | ADR 0007, invariants H1–H7 |
-| Testing | One QEMU image per case, selected by a `test-*` feature; `isa-debug-exit` 33/35; the interactive shell is driven over a pipe; host tests for logic crates | Deterministic, scriptable pass/fail | ADR 0002, 0003, 0006 |
-| Kernel shape | Small, modular monolithic prototype evolving toward service isolation | A practical bootstrap path; do not pretend it is a microkernel on day one | ARCHITECTURE.md |
-
-### Non-negotiable rules
-
-1. The system must keep booting after every completed milestone.
-2. Every low-level `unsafe` block needs a nearby safety comment.
-3. No user-space pointers or raw integer IDs become trusted authority.
-4. Keep architecture-specific code below a narrow `arch/x86_64` boundary.
-5. Use versioned traits/protocol types at service boundaries; do not couple modules through private structures.
-6. Optimize only after a reproducible benchmark exists.
-7. Changes to memory, paging, allocation, interrupt-context, console, handle, or user-mode rules update `docs/invariants.md` in the same milestone.
-8. `abi` layouts and error codes are an interface. Once user code depends on them (M7), changing one needs an ADR.
-
----
-
-## High-level shape
-
-```text
-                 +-----------------------------+
-                 |  User program (ring 3, M7+)  |
-                 +--------------+--------------+
-                                | syscall (validated handles, pointers)
-                 +--------------v--------------+
-                 |     Shell and tiny apps      |
-                 | help / echo / mem / objects  |
-                 +--------------+--------------+
-                                |
-                 +--------------v--------------+
-                 |        Kernel services       |
-                 | console | command | clock    |
-                 +--------------+--------------+
-                                |
-                 +--------------v--------------+
-                 |       Core kernel layer      |
-                 | boot | memory | interrupts   |
-                 | tasks | objects | handles    |
-                 +--------------+--------------+
-                                |
-                 +--------------v--------------+
-                 | x86_64 / UEFI / QEMU hardware|
-                 +-----------------------------+
-```
-
-The shell is a kernel task.  Later, its command parser can be retained while
-its execution moves into a first user process.  This avoids throwing away the
-earliest work.
-
----
-
-## Repository layout
-
-Current layout, with planned additions marked:
-
-```text
-axiom/
-├── Cargo.toml                 # workspace only
-├── rust-toolchain.toml        # pinned nightly, components, x86_64-unknown-none
-├── .cargo/config.toml         # per-package feature unification (ADR 0001)
-├── crates/
-│   ├── kernel/                # no_std kernel binary, forced to x86_64-unknown-none
-│   │   └── src/
-│   │       ├── main.rs        # boot orchestration and panic handler only
-│   │       ├── arch/x86_64/   # port I/O, serial, GDT/TSS, IDT, PIC/PIT, paging, reboot, QEMU exit
-│   │       │                  #   planned (M7): user segments, syscall gate, ring-3 entry/exit
-│   │       ├── console.rs     # locked COM1 console, exception-safe writer, input
-│   │       ├── memory.rs      # frame allocator, heap, stats (+ memory/)
-│   │       ├── clock.rs       # tick counter and uptime
-│   │       ├── task.rs        # cooperative executor
-│   │       ├── shell.rs       # shell task and kernel command table
-│   │       ├── objects.rs     # kernel object registry and handle table
-│   │       ├── qemu_tests.rs  # feature-selected QEMU test cases (+ qemu_tests/)
-│   │       ├── usermode.rs    # planned (M7): user window, checked user copies, syscall dispatch
-│   │       └── loader.rs      # planned (M8): ELF validation and mapping
-│   ├── boot-image/            # host tool: kernel ELF (+ ramdisk, M8) -> UEFI disk image
-│   ├── shell-core/            # no_std, host-tested: console trait, line editor, dispatch
-│   ├── abi/                   # no_std, host-tested: Handle, Rights, ObjectKind, AxiomError
-│   │                          #   planned (M7): syscall numbers
-│   ├── handle-table/          # no_std, host-tested: bounded handle table
-│   ├── <elf-check crate>/     # planned (M8): no_std, host-tested ELF header/segment validation
-│   ├── user-hello/            # planned (M8): statically linked ring-3 program
-│   └── protocol/              # planned (post-M8): IPC request/response schemas
-├── tools/
-│   ├── build-image.sh         # kernel + UEFI image (--release, --test, --test-case)
-│   ├── qemu-env.sh            # shared QEMU/OVMF discovery
-│   ├── run-qemu.sh            # the documented build-and-run command
-│   └── test-serial.sh         # QEMU test-case runner (including the interactive shell case)
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── BUILD_SPEC.md
-│   ├── invariants.md
-│   ├── status.md              # milestone ledger maintained by coding agents
-│   └── adr/
-└── README.md
-```
-
-Interrupt, descriptor-table, and privilege-transition code lives under
-`arch/x86_64/`. Arch-neutral modules hold only state and logic that non-arch
-code consumes.
-
-Keep `abi` deliberately boring: handle values, rights, errors, and (from M7)
-syscall numbers.  It must not import kernel implementation modules.
-
-The kernel crate cannot run host tests: it is forced to a bare-metal target
-and its binary has `test = false` (ADR 0001). Hardware-independent logic that
-deserves unit tests goes in a small `no_std` library crate that also builds
-for the host. `shell-core`, `abi`, and `handle-table` all follow this pattern:
-`#![cfg_attr(not(test), no_std)]`, no external dependencies, and the kernel
-supplying anything hardware-specific. Pointer-range arithmetic (M7) and ELF
-validation (M8) should follow it too.
-
----
-
-## How to use this document with a coding agent
-
-Put this file at `docs/BUILD_SPEC.md` in the repository. At the start of a
-milestone, use a fresh agent session and give it this instruction:
-
-```text
-Read AGENTS.md, docs/ARCHITECTURE.md, docs/BUILD_SPEC.md, and docs/status.md.
-Implement only milestone M<N> as it is currently specified. Follow its scope,
-acceptance criteria, and stop conditions. Do not begin the next milestone.
-Verify the result and update docs/status.md before finishing.
-```
-
-The agent must inspect the repository before editing. Existing code and tests
-are authoritative; this document defines direction, not permission to replace
-working code wholesale. If a milestone's prerequisites are not actually
-complete, the agent must stop, document the mismatch, and avoid compensating
-with unrelated implementation.
-
-Every run ends with `docs/status.md` containing:
-
-```markdown
-## Current milestone
-M<N> — <name>: complete | blocked
-
-## Verified
-- `<command>` — pass/fail and one-line result
-
-## Changed
-- `<path>` — purpose
-
-## Decisions
-- Decision and short rationale; link an ADR if architectural
-
-## Known limitations
-- Concrete limitation or `None added`
-
-## Next milestone
-M<N+1> — <name>; do not start automatically
-```
-
-An agent may fix a regression it introduced during the current milestone. It
-must not opportunistically refactor unrelated code, upgrade dependencies, or
-implement a future milestone.
-
-After a milestone is accepted, revise this document before starting the next
-one. Incorporate what was learned, tighten vague acceptance criteria, and
-change the remaining roadmap when evidence justifies it. Preserve useful
-history in Git and ADRs rather than keeping obsolete milestone text here.
-
----
-
-## Current milestone plan and acceptance tests
-
-**Current state:** M0–M6 are complete, and together they are Axiom 0.1 (see
-`docs/status.md`). M7 and M8 are planned and not started. This table is a
-planning horizon, not a permanent roadmap.
-
-| Milestone | Build | Visible proof | Explicitly defer |
-|---|---|---|---|
-| M0 ✓ | Workspace, toolchain, image builder, QEMU runner | One documented command builds and starts QEMU | Kernel features |
-| M1 ✓ | UEFI entry, serial output, controlled QEMU exit | Script observes `Axiom: booted` | Input and allocation |
-| M2 ✓ | Exceptions, IDT, panic path | Intentional breakpoint returns; panic test reports success | IRQ devices and recovery |
-| M3 ✓ | Memory-map parsing, frame allocator, small heap | Frame and allocation tests pass in QEMU | Swapping and reclamation |
-| M4 ✓ | PIT timer IRQ and cooperative executor | Two tasks make progress; uptime advances | Preemption and SMP |
-| M5 ✓ | Serial input, line editor, command shell, interactive test harness | Script executes `help` and `echo hello` | Files and external programs |
-| M6 ✓ | `abi` crate, typed object and handle table, `objects` | Rights/stale-handle tests pass; `objects` works | Delegation and IPC |
-| M7 | Upper-half kernel layout, ring 3, `int 0x80` syscalls, user-fault containment | Embedded user code calls `write`/`exit`; bad pointers, bad handles, and user faults are contained | ELF loading, multiple processes |
-| M8 | Static ELF loader; `hello` delivered as a ramdisk | User program prints and exits; malformed ELFs are rejected | POSIX and dynamic linking |
-
-M7 must not begin unless its prerequisites below are verified.
-
----
-
-## Completed milestones
-
-The original instructions are in Git history: M0–M3 in
-`git show c46f585:docs/BUILD_SPEC.md`, M4–M5 in
-`git show c66916c:docs/BUILD_SPEC.md`, and M6 in
-`git show f487393:docs/BUILD_SPEC.md`. What they left behind:
-
-| Milestone | Commit | Result | Record |
-|---|---|---|---|
-| M0 — reproducible scaffold | `3f655f5` | Pinned nightly, workspace, `boot-image`, `tools/run-qemu.sh` | ADR 0001 |
-| M1 — serial boot proof | `1fb7770` | COM1 writer, `Axiom: booted`, test-mode QEMU exit, `tools/test-serial.sh` | ADR 0002 |
-| M2 — exceptions and panic | `91aafc1` | GDT/TSS with IST, IDT (breakpoint, page fault, double fault), allocation-free panic path, locked console | ADR 0003 |
-| M3 — memory foundation | `efc81cc` | Usable-only frame allocator with `Frame` tokens, add-only paging, 256 KiB heap, `memory::stats()` | ADR 0004, `invariants.md` F/P/A |
-| M4 — timer and executor | `6145e1f` | PIC/PIT at 100 Hz, atomic-only IRQ handler, `clock`, round-robin executor with a lossless `sti; hlt` idle | ADR 0005, invariants I1–I7 |
-| M5 — serial shell | `4c11799` | `shell-core` (27 host tests), polled input, six commands, 8042 `reboot`, interactive `shell` case | ADR 0006, invariants C1–C4 |
-| M6 — objects and handles | `a9415ac` | `abi`, `handle-table` (19 host tests), boot objects, `objects` command, fresh-clone 0.1 check | ADR 0007, invariants H1–H7 |
-
-Checks that must stay green:
-- the host unit tests (`cargo test --workspace --exclude kernel`, 46 tests at
-  0.1);
-- the QEMU cases `boot`, `breakpoint`, `panic`, `page-fault`, `double-fault`,
-  `memory`, `heap-oom`, `timer`, and `shell`.
-
-### Lessons carried forward
-
-- **QEMU exit statuses:** `isa-debug-exit` cannot produce status 0. Test success
-  is 33, and the panic path's failure is 35. `reboot` resets through the 8042,
-  which under `-no-reboot` exits with status 0. The exit device is compiled only
-  into test images (ADR 0002).
-- **Shared crates:** a dependency shared by the kernel and host crates can leak
-  host-only features (such as `std`) into the kernel. Per-package feature
-  unification in `.cargo/config.toml` handles this; keep it when adding
-  dependencies.
-- **Host scripts:** tools must run under macOS bash 3.2:
-  - no `timeout(1)`, no associative arrays, no fractional `read -t`;
-  - guard empty-array expansion under `set -u`;
-  - use `grep -a` on serial transcripts, which contain control characters.
-- **Mutation checks:** for invariant-checking tests, break the invariant on
-  purpose once and confirm the test fails before trusting it. Done in every
-  milestone since M3; record each in `status.md`.
-- **Clean builds:** verify from a clean `cargo clean` build, because a cached
-  build can hide feature-unification or dependency problems.
-- **Timer everywhere:** every image runs with the timer on, so all cases
-  exercise interrupts. QEMU's TCG clock is emulated time: count ticks, never
-  measure wall-clock rates.
-- **Serial input timing:** input must be sent only after the first prompt.
-  COM1 initialization clears the UART FIFOs, and earlier input is lost.
-- **Dead code:** the normal image is the dead-code authority, and test images
-  allow dead code crate-wide. An API used only by tests gets a narrow
-  `allow(dead_code, reason = …)`.
-- **Kernel address layout:** every kernel mapping sits in the lower canonical
-  half: the kernel image at `0x100_0000_0000`, its stack at `0x180_0000_0000`
-  (with a guard page below), the heap at `0x4444_4444_0000`, and the dynamic
-  physical-memory alias. `BootloaderConfig::mappings` can move them:
-  `kernel_base`, `dynamic_range_start`/`dynamic_range_end`, and the
-  individual mappings. The kernel's own `HEAP_START` constant is separate.
-- **Handler coverage:** only #BP, #PF, and #DF have handlers today.
-  - Any other exception ends in a double fault.
-  - A page fault always panics.
-  - That is fine while every fault is a kernel bug, but not once ring-3 code
-    can fault.
-- **Kernel-side handle operations:** close and duplicate are exercised only by
-  host tests so far, and M7 is their first kernel caller.
-- **Fresh-clone check for uncommitted work:** snapshot the working tree as a
-  commit object through a scratch index
-  (`GIT_INDEX_FILE=… git add -A; git write-tree; git commit-tree`). Then
-  `git clone` into a temporary directory and check out that object. The real
-  index and branches stay untouched (used for the 0.1 check).
-
----
-
-## First code architecture
-
-### Console contract
-
-```rust
-pub trait Console {
-    fn write_str(&mut self, text: &str);
-    fn try_read_byte(&mut self) -> Option<u8>;
-}
-```
-
-Implemented:
-- **Trait:** lives in `shell-core`; the kernel's `SerialConsole` implements it
-  over `console.rs`.
-- **Output:** a spin-locked global, plus `force_write_fmt` for exception and
-  panic paths (ADR 0003).
-- **Input:** polled from the shell task, at most 64 bytes per poll (ADR 0006,
-  invariants C1 and C2).
-
-The upgrade path is the COM1 IRQ with a fixed-size ring buffer. Take it only
-when a test or real hardware shows input loss.
-
-### Tasks
-
-```rust
-pub trait Task {
-    /// Returns true only when the task is permanently complete.
-    fn poll(&mut self, cx: &mut TaskContext) -> bool;
-}
-```
-
-Implemented (ADR 0005):
-- **Slots:** fixed capacity, borrowed `&mut dyn Task` slots, round-robin.
-- **Pacing:** about one round per timer tick when idle.
-- **`TaskContext`:** carries only the tick count.
-
-With no preemption, a ring-3 program that runs inside a task's poll (M7)
-blocks the executor until it makes a syscall that returns control.
-
-### Objects and handles
-
-Implemented (ADR 0007, invariants H1–H7):
-- **`Handle(u32)`:** bits 0–15 are the slot index and bits 16–31 the
-  generation; generation 0 is never issued.
-- **`Rights`:** READ, WRITE, ADMIN, and DUPLICATE, as a hand-written `u16`
-  newtype.
-- **`ObjectKind`:** Task, Channel, MemoryRegion, and Console.
-- **`HandleTable<T, N>`:**
-  - lookup checks slot and generation (`InvalidHandle`), then kind
-    (`WrongKind`), then rights (`AccessDenied`);
-  - close bumps the generation and retires the slot at wraparound;
-  - duplicate needs DUPLICATE and grants a subset of rights;
-  - a full table returns `OutOfMemory`.
-- **Kernel table:** 64 slots in `objects.rs`. The kernel holds bootstrap
-  handles for the console (READ, WRITE, DUPLICATE), the shell task (READ,
-  ADMIN), and the heap (READ, WRITE).
-
-Liveness and revocation are not implemented.
-
-### Errors
-
-```rust
-pub enum AxiomError { InvalidHandle = 1, AccessDenied = 2, OutOfMemory = 3, Busy = 4, InvalidArgument = 5, WrongKind = 6 }
-```
-
-Implemented in `abi` with stable codes. Subsystems keep their own detailed
-enums internally (`MemoryError`, `MapError`, `SpawnError`) and convert at the
-boundary (ADR 0007). From M7, syscalls return these codes to user code.
-
-Avoid `unwrap()` in kernel paths except in tests that intentionally halt.
-
----
-
-## Boot and run loop
-
-```text
-UEFI firmware
-  -> bootloader loads kernel, maps all physical memory
-  -> kernel: console -> GDT/TSS/IDT -> memory (frames, paging, heap) -> objects
-  -> kernel prints `Axiom: booted` and the memory summary
-  -> kernel starts the PIT timer and enables interrupts
-  -> executor runs ShellTask, which prints `Axiom 0.1` and prompts
-  -> command dispatches to an in-kernel service; result prints to serial
-```
-
-Commands (all implemented):
-
-| Command | Behavior | Data source |
+| Release | Current proposed outcome | Milestones |
 |---|---|---|
-| `help [command]` | List commands, or describe one | command table |
-| `echo <text>` | Print text | — |
-| `clear` | Emit ANSI clear sequence | — |
-| `mem` | Report discovered/allocated memory statistics | `memory::stats()` |
-| `uptime` | Report timer ticks and elapsed time | `clock::uptime()` |
-| `objects` | Report handle table statistics | `objects::stats()` |
-| `reboot` | Reset via the 8042 (QEMU exits under `-no-reboot`) | — |
+| 0.2 | Preemptible user programs loaded from validated ELF images | M7–M10 |
+| 0.3 | User shell and tools can edit files that survive reboot | M11–M16 |
+| 0.4 | A user program can resolve a name and fetch an HTTP/HTTPS resource | M17–M22 |
+| Later | Limited Git fetch/clone built on the filesystem and HTTPS stack | M23 |
 
-The shell is a command dispatcher: `shell-core` provides dispatch, and the
-kernel's `shell.rs` holds the static command table. Command logic never goes
-in the kernel entry point.
+The primary path is user mode, then filesystem, then networking. A clone tool
+depends on all three and is intentionally last.
+
+## Non-negotiable rules
+
+1. Keep every completed QEMU case and host test green.
+2. Implement only one milestone per agent run.
+3. Every `unsafe` block has a nearby `SAFETY:` comment naming its invariant.
+4. Never trust a user pointer, syscall number, length, handle, ELF field,
+   device descriptor, packet field, or on-disk field before validation.
+5. User-visible handles resolve only through the calling process's handle
+   table. Handle values are identifiers, not secrets.
+6. Rights never increase through duplication, transfer, or process creation.
+7. Interrupt, exception, panic, and early-boot paths do not allocate or take
+   locks that normal code can hold when interrupted.
+8. Architecture-specific mechanisms stay under `arch/x86_64` behind narrow
+   interfaces.
+9. Public ABI layouts, syscall numbers, object kinds, rights, and error codes
+   require an ADR to change once consumed by user code.
+10. Optimize after a reproducible benchmark. Prefer the simplest mechanism
+    whose correctness can be tested.
+11. Disk tests use a separate data image. Never use the UEFI boot image as a
+    writable test filesystem.
+12. No `Co-authored-by` trailers or agent/model attribution in commits.
+
+## Agent workflow
+
+For each milestone, start a fresh coding-agent session with:
+
+```text
+Read AGENTS.md, docs/ARCHITECTURE.md, docs/BUILD_SPEC.md,
+docs/invariants.md, and docs/status.md. Implement only milestone M<N>.
+Confirm its prerequisites, follow its scope and stop conditions, run its
+acceptance checks plus all regression checks, update docs/status.md, and do
+not start the next milestone.
+```
+
+Before editing, the agent must inspect the current repository because code and
+tests outrank stale planning text. If prerequisites are missing, mark the
+milestone blocked instead of silently implementing multiple milestones.
+
+After an accepted milestone, revise all remaining milestone scopes in this
+file before beginning the next one. Remove obsolete planning text; preserve
+important reasoning in ADRs and history.
+
+## Regression checks
+
+Every milestone runs the repository's current complete check set. The
+canonical command is the same one CI runs:
+
+```sh
+tools/ci.sh all
+```
+
+At the 0.1.0 baseline it runs:
+- `cargo fmt --all --check` and `cargo metadata`;
+- `cargo clippy --workspace --all-targets -- -D warnings`, repeated for every
+  `qemu-test`/`test-*` kernel feature (discovered from
+  `crates/kernel/Cargo.toml`);
+- `cargo test --workspace --exclude kernel`;
+- `tools/build-image.sh --release`;
+- `tools/test-serial.sh`.
+
+In addition, boot the normal image with `tools/run-qemu.sh` and drive the shell
+through stdin, ending with `reboot`. This is an interactive smoke test, not a
+deterministic check. On macOS, also run `tools/ci.sh` locally, because CI only
+covers Linux and the scripts must keep working under bash 3.2.
+
+Extend `tools/test-serial.sh`, the README test table, and CI when a milestone
+adds a QEMU case. Tests require deterministic timeouts and defined guest exit
+paths.
+
+## Engineering notes carried forward
+
+These are hard-won facts from M0–M6. The full list is under "Lessons carried
+forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
+
+- **Adding a QEMU case:**
+  1. Add a `test-<name> = ["qemu-test"]` kernel feature and count it in the
+     at-most-one check in `qemu_tests.rs`.
+  2. Success ends in `ExitCode::Success` (status 33). Expected fatal behavior
+     ends in the panic path (35). `reboot` exits with 0 under `-no-reboot`.
+  3. Add the case to `tools/test-serial.sh` with exact line patterns, and to
+     the README table. Interactive steps go in `shell_steps`.
+  4. Assert on counts and exact lines, never on wall-clock time. QEMU's TCG
+     clock is emulated, and every image runs with the timer on.
+- **Serial input:** send input only after the first prompt. COM1
+  initialization clears the UART FIFOs.
+- **Host scripts:** must run under macOS bash 3.2:
+  - no `timeout(1)`, associative arrays, fractional `read -t`, or `source <(…)`;
+  - guard empty arrays under `set -u`;
+  - use `grep -a` on transcripts.
+- **Dead code:** checked on the normal image only; test images allow it
+  crate-wide.
+- **Shared dependencies:** keep per-package feature unification
+  (`.cargo/config.toml`, ADR 0001) so host-only features do not leak into
+  the kernel.
+- **Mutation checks:** for every invariant-checking test, break the invariant
+  once and confirm the test fails, then record it in `status.md`.
+- **Fresh-clone check for uncommitted work:** use a scratch-index snapshot
+  (`GIT_INDEX_FILE=… git add -A; git write-tree; git commit-tree`), clone into
+  a temporary directory, and check it out there.
+- **Address layout at 0.1.0:**
+  - kernel image at `0x100_0000_0000`;
+  - kernel stack at `0x180_0000_0000`, with a guard page below;
+  - heap at `0x4444_4444_0000`;
+  - a dynamic physical-memory alias;
+  - identity-mapped GDT and context-switch pages. The bootloader maps these
+    (the GDT is at `0x120000` in current boots), and no `BootloaderConfig`
+    option moves them.
+- **Handler coverage at 0.1.0:** only #BP, #PF, and #DF have handlers. Any
+  other exception, including a vector with no IDT entry, ends in a double
+  fault.
+
+## Current roadmap
+
+| Milestone | Outcome | State |
+|---|---|---|
+| M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Not started |
+| M8 | Workspace-built static ELF `hello` loaded from ramdisk | Not started |
+| M9 | First-class process/address-space objects and per-process resources | Not started |
+| M10 | Preemptive user scheduling and blocking waits | Not started |
+| M11 | VFS and writable RAM filesystem with file-handle syscalls | Not started |
+| M12 | Initramfs userland, program lookup, and user-space shell/tools | Not started |
+| M13 | PCI discovery, DMA primitives, and VirtIO block device | Not started |
+| M14 | Read-only FAT32 on a separate data disk | Not started |
+| M15 | Writable FAT32 with persistence and recovery rules | Not started |
+| M16 | User-space text editor | Not started |
+| M17 | VirtIO network device and bounded packet buffers | Not started |
+| M18 | Ethernet, ARP, IPv4, and ICMP (`ping`) | Not started |
+| M19 | UDP, DHCP, and DNS | Not started |
+| M20 | TCP client | Not started |
+| M21 | HTTP client and curl-like user program | Not started |
+| M22 | TLS, certificate validation, and HTTPS | Not started |
+| M23 | Limited Git smart-HTTP clone | Not started |
 
 ---
 
-## Development environment
+## M7 — ring 3 and validated syscall boundary
 
-Documented in `README.md` with exact versions:
+### Prerequisites
+
+- `docs/status.md` records M6 complete and the 0.1 readiness check passing.
+- The full baseline check set passes on the current tree.
+- An ADR and new U-series invariants are drafted before page-table or
+  privilege-transition code is written.
+
+### Scope
+
+**Address layout.** Move kernel-controlled mappings to the upper canonical
+half when supported by the bootloader configuration:
+- the kernel image (`mappings.kernel_base`);
+- boot info, stacks, the framebuffer, and the physical-memory alias
+  (`dynamic_range_start`/`dynamic_range_end`);
+- the heap (`HEAP_START`).
+
+Reserve a fixed lower-half user window with page zero excluded. One
+overflow-safe function determines whether `[start, start + len)` is entirely
+in the user window.
+
+The bootloader's identity-mapped GDT and context-switch pages cannot be moved
+by configuration, and they sit at low addresses. Either:
+- place the user window entirely above them, proving no overlap with a
+  translation check; or
+- unmap them once the kernel's own GDT is loaded. This changes invariant P2
+  and needs the ADR to justify it.
+
+If any other mapping cannot move, stop and prove a non-overlapping fallback
+layout in the ADR. The M1–M6 cases (especially `page-fault`, `double-fault`,
+and `memory`) must stay green after the move.
+
+**Privilege transition.** Add ring-3 code/data GDT entries and a dedicated,
+bounded kernel entry stack in `TSS.RSP0`. Keep the double-fault IST. Enter user
+mode with a constructed `iretq` frame:
+- **User `RFLAGS`:** IF=1 (timer IRQs keep running and return to ring 3), with
+  IOPL=0 and AC, NT, and TF clear.
+- **No I/O bitmap:** the TSS has none, so `in`, `out`, `cli`, `sti`, and `hlt`
+  in ring 3 raise #GP.
+- **No locks in ring 3:** the kernel caller of `enter_user` holds no lock
+  while user code runs.
+
+**Syscall mechanism.** Use an `int 0x80` gate with DPL 3. The CPU switches to
+the trusted `TSS.RSP0` stack. Do not introduce `syscall`/`sysret` before a
+benchmark justifies the extra assembly and return-path risk.
+
+**Paging.** Add explicit user code and data mapping helpers. User code is RX;
+user data and stack are RW/NX; no page is W+X. Ensure `USER_ACCESSIBLE` is
+present at every required parent level. Kernel mappings and the physical alias
+remain supervisor-only. Add one unmapped guard page below the user stack.
+
+**Single user context.** Create a bounded context containing:
+- its user mappings;
+- its kernel entry stack;
+- its exit/fault state;
+- its own `HandleTable<KernelObject, N>`, reusing today's `KernelObject`
+  references. `ObjectId` and the object arena arrive in M9.
+
+The global kernel handle table is never directly exposed.
+
+**Delegation.** `HandleTable::duplicate` only works within one table, and
+`get` returns only the object. Add a cross-table delegation operation to
+`handle-table`. It resolves a source handle (which must hold `DUPLICATE`),
+checks that the requested rights are a subset, and inserts the same kind and
+object into a destination table. Host-test it, and extend invariant H4 to
+cover it.
+
+Use it to delegate only a WRITE console reference into the user table.
+Syscalls resolve handles through the user table, and all its handles close
+when the context ends.
+
+**ABI.** Add fixed syscall numbers and register conventions to `abi`:
 
 ```text
-rustup, which installs the pinned nightly from rust-toolchain.toml
-  (rust-src, llvm-tools-preview, rustfmt, clippy, x86_64-unknown-none)
-QEMU (qemu-system-x86_64) with x86_64 edk2/OVMF firmware
-bash 3.2 or newer, mkfifo, grep, sleep
+write(handle, pointer, length) -> bytes written or AxiomError
+exit(code)                     -> does not return to user code
 ```
 
-The run command directs serial output to the host terminal and disables
-graphics.
+The ABI ADR fixes, before any user code depends on them (rule 9):
+- the argument registers;
+- the result encoding: how a byte count and an `AxiomError` code are
+  distinguished, for example a status register plus a value register;
+- the maximum `write` length, as a named `abi` constant.
 
-Required checks before declaring a milestone complete:
+Unknown syscalls return `InvalidArgument`. `write` rejects oversized requests,
+overflowing ranges, kernel addresses, unmapped pages, non-user mappings,
+incorrect kinds, stale handles, and missing rights before copying.
 
-```text
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --features kernel/<f> -- -D warnings   # every test-* feature
-cargo test --workspace --exclude kernel
-tools/build-image.sh --release
-tools/test-serial.sh                         # every QEMU case
-tools/run-qemu.sh                            # normal image: drive the shell by hand or via stdin, end with `reboot`
-```
+**Fault containment.** Every exception raised while the saved CS is at CPL 3
+terminates the user context, not just #PF, #GP, #UD, and #DE. That includes,
+for example, #SS from a bad stack pointer, #AC, #OF, #BR, #NM, and the #NP
+from invoking a vector with no IDT entry. Install handlers for every vector a
+user program can reach.
 
-### Adding a QEMU test case
+The same faults from CPL 0 keep the existing fatal path, and a double fault
+is always fatal.
 
-1. Add a `test-<name> = ["qemu-test"]` kernel feature and count it in the
-   at-most-one check in `qemu_tests.rs`.
-2. Implement the case in `qemu_tests.rs` (or `qemu_tests/<name>.rs`). Success
-   ends in `ExitCode::Success` (33); expected fatal behavior ends in the panic
-   path (35).
-3. Add the case to `tools/test-serial.sh`, with its expected status and exact
-   line patterns, and to the README table.
-4. Assert on counts and exact lines, never on wall-clock time.
+The handler only records a structured reason and unwinds to `enter_user`'s
+caller. Cleanup (closing the user's handles, unmapping, and freeing its
+stack) runs there, in task context, never inside the exception handler
+(rule 7).
 
-To extend the interactive session instead:
-- add steps to `shell_steps` in `tools/test-serial.sh`;
-- add their expected lines to the `shell` branch of `check_case`;
-- note that the expected prompt total is derived from the step count.
+Validated pages cannot concurrently unmap in M7. State this as the U-series
+rule that makes checked user copies safe without exception fix-ups.
+
+**Test program.** Map a small embedded machine-code program. It writes a known
+line, exits with a known status, and returns control to the kernel shell or test
+harness.
+
+### Acceptance
+
+- Host tests cover user-range boundaries and arithmetic overflow.
+- A positive QEMU case writes through `int 0x80`, exits, and proves the kernel
+  remains responsive.
+- Negative cases cover:
+  - kernel, unmapped, overflowing, and oversized buffers;
+  - stale, wrong-kind, and read-only handles;
+  - an unknown syscall;
+  - contained #PF, #GP (including a privileged instruction), #UD, #DE, and
+    #SS faults.
+- Tests prove the global kernel handle values cannot be used by the user
+  context unless explicitly delegated.
+  - Both tables allocate from slot 0 with generation 1, so a delegated user
+    handle often has the same numeric value as a kernel handle.
+  - The test must use a kernel handle with no counterpart in the user table,
+    and must not assume values are unique across tables (rule 5).
+- Host tests cover the cross-table delegation operation: rights subset,
+  missing `DUPLICATE`, and a full destination table.
+- Existing host and QEMU tests remain green.
+
+### Stop before
+
+ELF parsing, multiple simultaneous processes, preemption, filesystem calls,
+IPC, `syscall`/`sysret`, POSIX, the object arena and `ObjectId` (M9), or moving
+the shell to user space.
 
 ---
 
-## Milestone instructions
+## M8 — validated static ELF program
 
-Each subsection is the complete scope for one agent run. The short invocation
-under “How to use this document” is sufficient; the agent reads the relevant
-subsection here.
+### Prerequisite
 
-### M7 — ring 3 and the syscall path (post-0.1)
+M7 is accepted and all M7 user/fault cases pass.
 
-**Prerequisites:**
-- `docs/status.md` records the passing Axiom 0.1 readiness check.
-- `cargo test --workspace --exclude kernel` and `tools/test-serial.sh` pass
-  on the current tree.
+### Scope
 
-**Step 1 — decide the layout before any code.** Extend `docs/invariants.md`
-with user-mode rules (a U-series), and record the address layout in an ADR:
-- **Kernel mappings:** move every kernel mapping to the upper canonical half
-  (`0xffff_8000_0000_0000` and above):
-  - `BootloaderConfig::mappings.kernel_base` (image);
-  - `dynamic_range_start`/`dynamic_range_end` (stack, boot info,
-    framebuffer, physical-memory alias);
-  - the kernel's `HEAP_START`.
-
-  Confirm the result from the bootloader log and a translation check.
-- **User window:** a fixed range in the lower canonical half, sized for the
-  prototype and with page 0 excluded. "Is this a user range?" becomes one
-  checked function over `[start, start + len)` that rejects overflow.
-- **Fallback:** if a mapping cannot move, stop and record why. Then reserve
-  an explicit user window that no kernel mapping can use, and prove it (for
-  example, the M3 translation probes).
-
-The M1–M6 cases (especially `page-fault`, `double-fault`, and `memory`) must
-stay green after the move.
-
-**Step 2 — scope.**
-- **Syscall mechanism:** use `int 0x80`, an IDT gate with DPL 3. The CPU
-  switches to `TSS.RSP0` on entry, which avoids STAR MSR segment ordering,
-  `swapgs`, and manual stack switching. `syscall`/`sysret` is deferred until a
-  benchmark justifies it (rule 6), and the ADR records this.
-- **Descriptor tables:**
-  - add ring-3 code and data segments to the GDT;
-  - set `TSS.RSP0` to a dedicated kernel stack for ring-3 → ring-0
-    transitions (with a guard page, or a documented size bound);
-  - the double-fault IST stays.
-- **Paging:**
-  - user mappings set `USER_ACCESSIBLE` and follow W^X: code is read-execute;
-    data and stack are read-write and no-execute;
-  - kernel mappings, the heap, and the physical-memory alias stay
-    supervisor-only;
-  - user frames come from the frame allocator as `Frame` tokens (ownership
-    rules F1–F5 apply).
-- **Entry and exit:** `enter_user(entry, stack)` saves the kernel context and
-  `iretq`s to ring 3. `exit`, or a contained user fault, returns to
-  `enter_user`'s caller, with the exit code or fault reason, on the kernel
-  stack it came from.
-- **Syscall ABI in `abi`:** fixed numbers, arguments in registers, and the
-  result as a value or an `AxiomError` code.
-  - `write(handle, ptr, len)` resolves `handle` with kind `Console` and right
-    `WRITE`, validates `[ptr, ptr + len)` against the user window and its
-    `USER` mappings, bounds `len` (for example 4 KiB), and copies before
-    printing.
-  - `exit(code)`.
-  - Unknown numbers return `InvalidArgument`.
-- **Delegation:** the user program's console handle is made with
-  `duplicate(console, WRITE)` (the first kernel use of duplicate) and closed
-  on exit.
-- **User-pointer copies:** prefer validation up front (walk the page tables
-  and check `USER` and permissions) over fault fix-ups. On one CPU with no
-  concurrent unmapping, validated memory cannot fault mid-copy. The rule goes
-  in invariants U-series.
-- **User-fault containment:** faults from ring 3 end the user program and
-  return to `enter_user`'s caller; they never panic the kernel. Cover at least
-  #PF, #GP, #UD, and #DE, and decide from the saved CS privilege level. Kernel
-  faults keep today's panic path, and the double fault stays fatal.
-- **User code:** a small hand-written program, assembled into the kernel and
-  mapped into the user window. ELF loading is M8.
-
-With no preemption, a user program that never makes a syscall or faults would
-stall the kernel. This is accepted for M7 and must be documented.
-
-**Acceptance:** new QEMU cases (for example `user` and `user-negative`):
-- **Positive:** embedded user code writes a known line through `int 0x80` and
-  exits with a known code. The kernel prints the exit code and then proves
-  it's still responsive, for example by running a second program or exiting
-  33.
-- **Negative:** each is rejected with the expected `AxiomError`, or contained
-  as a fault, while the kernel keeps running:
-  - `write` with a pointer into kernel memory, an unmapped user pointer, and a
-    range that overflows or leaves the window;
-  - an oversized length;
-  - a stale handle, a wrong-kind handle, and a handle without `WRITE`;
-  - an unknown syscall number;
-  - a user page fault, a privileged instruction (#GP), and an invalid opcode
-    (#UD).
-- **Host tests:** the range checks live in a host-testable crate and cover
-  overflow and window edges.
-- **Invariants:** the U-series and the layout ADR exist.
-- **Regressions:** every earlier case, the host tests, and the normal
-  shell image stay green.
-
-**Stop before:** ELF loading, multiple processes or address spaces, `fork`,
-POSIX, IPC, preemption, `syscall`/`sysret`, or moving the shell to user space.
-
-### M8 — static ELF `hello` (post-0.1)
-
-**Prerequisite:** M7's QEMU cases and host tests pass.
-
-**Build and delivery:**
-- **Build:** `crates/user-hello` is a statically linked ring-3 program for a
-  bare-metal target, with its own linker script that places it in the user
-  window. It uses only the M7 syscall ABI from `abi`. Keep ADR 0001's
-  feature-unification setup in mind.
-- **Delivery:** as the bootloader ramdisk. `tools/build-image.sh` builds
-  `user-hello` first, and `boot-image` passes it to `UefiBoot::set_ramdisk`.
-  The kernel reads it through `BootInfo.ramdisk_addr`/`ramdisk_len`. This
-  avoids nested cargo builds and `-Z bindeps` (ADR 0001). The ramdisk region
-  is bootloader-owned and read-only to the loader, and the invariants must say
-  so.
-
-**Loader.** ELF validation (header, program headers, segment bounds, and
-flags) lives in a hardware-independent, host-testable crate. The kernel side
-maps validated segments and a user stack, then enters through M7's
-`enter_user`.
-- **Accept:** only `ET_EXEC`, class 64, little-endian, `EM_X86_64`, and
-  `PT_LOAD` segments.
-- **Reject:**
-  - overlapping segments;
+- Add a workspace `user-hello` crate with a bare-metal target and linker script.
+- Use only the shared `abi`; no kernel imports or host services.
+- Build the program before the kernel image and deliver its ELF as the
+  bootloader ramdisk.
+- Put hardware-independent ELF validation in a small `no_std`, host-tested
+  crate.
+- Accept ELF64 little-endian `ET_EXEC`, `EM_X86_64`, and `PT_LOAD` segments.
+- Require page-compatible alignment: `p_offset ≡ p_vaddr (mod 4096)`.
+- Reject:
+  - truncated tables and overflow;
   - `filesz > memsz`;
-  - offsets or sizes out of bounds, including overflow;
   - segments outside the user window;
-  - segments that are both writable and executable;
-  - an entry point outside an executable segment.
+  - W+X segments;
+  - entry points outside executable segments;
+  - overlaps, including segments that share a page, even when their bytes
+    don't overlap. Two segments in one page with different permissions would
+    break W^X or the mapping.
+- Map segments with W^X permissions, zero BSS, map a guarded user stack, and
+  enter through M7.
 
-**Acceptance:**
-- A QEMU case shows `hello from user mode` printed through `write`, the exit
-  code reported, and the kernel still responsive.
-- Host tests reject each malformed input above, plus bad magic, a truncated
-  header, and a program header table out of bounds. At least two malformed
-  images are also rejected in QEMU without harming the kernel.
-- A shell command to run the ramdisk program is optional. If added, the
-  `shell` case covers it.
+### Acceptance
 
-**Stop before:** `fork`, POSIX, dynamic linking, filesystem loading, multiple
-processes, IPC, or moving the shell to user space.
+- `hello from user mode` is printed through the syscall ABI and returns a
+  known exit status without harming the kernel.
+- Host tests cover every malformed-ELF class above.
+- At least two malformed images are rejected in QEMU.
+- Existing tests remain green.
 
----
+### Stop before
 
-## Prompt guardrails for future work
-
-Append these to any larger coding request:
-
-```text
-Treat the existing repository as authoritative. Make the smallest coherent
-change; do not rewrite working boot code or add unrelated dependencies. Keep
-the system bootable after the change. State the architectural boundary touched,
-list changed files, run the relevant tests, and distinguish verified behavior
-from unimplemented future design. Never silently substitute host OS services
-for kernel behavior.
-```
+Dynamic linking, filesystem loading, multiple processes, preemption, POSIX,
+or general-purpose ELF features.
 
 ---
 
-## When to introduce real process isolation
+## M9 — process and address-space objects
 
-Only after the serial shell, timer, memory mapping, and handle validation are
-stable (true since 0.1), introduce the following in this order:
+### Prerequisite
+
+M8 loads, runs, and contains one ELF program reliably.
+
+### Scope
+
+Turn the single M7 context into explicit kernel-owned resources:
+
+- `Process` object: lifecycle, exit state, parent-independent identity, and
+  process-owned handle table;
+- `AddressSpace` object: page-table root, user mappings, and ownership record;
+- `Thread` object: saved general registers, instruction/stack pointers,
+  kernel stack, and runnable/blocked/exited state;
+- a small object arena using copyable `ObjectId` values in handle tables;
+- reference/liveness rules so closing the last handle cannot leave a dangling
+  object reference;
+- frame and page-table reclamation sufficient to run and destroy programs
+  repeatedly without monotonically exhausting memory;
+- structured `spawn`, `wait`, `yield`, `close`, and `duplicate` ABI operations.
+
+**Frame reclamation breaks an M3 invariant.** The M3 frame allocator is
+allocate-only, and invariant F2 says handed-out frames are never freed. M9
+must:
+- add a free path (for example a free list or bitmap) that accepts only
+  `Frame` tokens;
+- rewrite the F-series invariants, including the rule that a freed frame is
+  unmapped everywhere before reuse;
+- record the allocator change in an ADR.
+
+**Spawn source.** Until M12 introduces a multi-program initramfs, the only
+program is the ramdisk's `user-hello`. The kernel acts as the parent for
+spawn, wait, and rights checks, spawning the ramdisk image. A user-space
+parent that spawns another program waits for M12, unless M9 deliberately adds
+a minimal multi-image ramdisk format (record the choice in the ADR).
+
+Do not expose global kernel handles. Child processes receive only explicitly
+duplicated handles with equal or reduced rights.
+
+### Acceptance
+
+- Run and destroy `user-hello` repeatedly without increasing live process,
+  thread, handle, mapping, or frame counts after each cycle.
+- A stale process/thread handle fails after object destruction.
+- Handle rights cannot escalate across spawn or duplicate.
+- A parent (the kernel, per the spawn source above) can wait for and retrieve
+  an exit status.
+
+### Stop before
+
+Concurrent user execution, preemption, `fork`, shared writable address spaces,
+signals, IPC services, or POSIX process semantics.
+
+---
+
+## M10 — preemptive user scheduling and blocking waits
+
+### Prerequisite
+
+M9 can create and destroy independent process/thread objects without leaks.
+
+### Scope
+
+- Extend the scheduler from borrowed kernel tasks to owned schedulable thread
+  contexts.
+- Preempt user threads on the timer tick. Keep interrupt work minimal, and
+  choose the next thread after returning to controlled scheduler code.
+- **Preemption rule:** preempt only when the interrupted context is at CPL 3.
+  Kernel code is never preempted, and a thread never blocks or switches while
+  holding a spin lock. On one CPU, this keeps every existing spin lock
+  deadlock-free. Record it as an invariant.
+- **Console input without polling:** a blocking wait on console input needs
+  the COM1 receive interrupt, with its handler moving bytes into a bounded
+  ring buffer and waking the reader. That changes invariants C1 ("no IRQ reads
+  the UART") and I1, and needs an ADR.
+- Add runnable, blocked, and exited queues with fixed or explicitly bounded
+  capacity.
+- Add blocking waits for console input, child exit, and timers.
+- Preserve the existing cooperative kernel-task path or migrate it behind a
+  common scheduler interface without rewriting shell logic unnecessarily.
+- Define register/FPU policy. Continue soft-float initially and reject user
+  assumptions not supported by the ABI.
+
+### Acceptance
+
+- A non-yielding user loop cannot freeze the kernel or another user program.
+- Two user programs make measurable progress under timer preemption.
+- A blocked reader consumes no polling rounds until input arrives.
+- Exit and fault cleanup still releases resources.
+
+### Stop before
+
+SMP, real-time classes, priorities, signals, `fork`, or arbitrary shared memory.
+
+---
+
+## M11 — VFS and writable RAM filesystem
+
+### Prerequisite
+
+M10 provides preemptible user threads and blocking waits.
+
+### Scope
+
+- Define protocol-shaped VFS interfaces for lookup, open, read, write, seek,
+  close, create, truncate, unlink, mkdir, rmdir, rename, stat, and readdir.
+  M15 deletes files, and M16's safe save depends on rename, so both belong in
+  the interface from the start. A backend may return an explicit "unsupported"
+  error for operations it has not implemented yet.
+- Implement one in-kernel RAM filesystem as prototype scaffolding. Keep its
+  interface independent enough to move behind IPC later.
+- Add `File`, `Directory`, and any required rights to the ABI/object model.
+- Expose file operations only through process-owned handles.
+- Normalize and validate paths; reject embedded NUL, invalid UTF-8 policy
+  violations, excessive length/depth, `..` escape, integer overflow, and
+  directory/file type mismatches.
+- Define open-file-description semantics: offset ownership, append behavior,
+  close, duplicate, and what is shared between duplicates.
+- Expand or make the heap grow deliberately before using unbounded-looking
+  filesystem data structures. Every structure retains an enforced limit.
+
+### Acceptance
+
+- QEMU creates directories and files, writes across internal buffer/page
+  boundaries, seeks, reads identical bytes, truncates, lists, and closes.
+- Rights tests reject writing a read-only handle and directory/file misuse.
+- Path and capacity exhaustion return errors without corrupting the tree.
+- Closing the last reference reclaims the open-file description.
+
+### Stop before
+
+Persistent storage, mounts, symlinks, permissions by user identity, mmap,
+filesystem services, or POSIX completeness.
+
+---
+
+## M12 — initramfs userland and user-space shell
+
+### Prerequisite
+
+M11 file syscalls and RAM filesystem tests pass.
+
+### Scope
+
+- Package multiple validated ELF programs in a deterministic initramfs.
+- Add program lookup and spawn-by-path without embedding each application in
+  kernel code.
+- Add user ABI/runtime wrappers for process, console, and file operations.
+- Port `shell-core` into a user-space `sh` program.
+- Add small user programs: `hello`, `ls`, `cat`, `write`, `mkdir`, and `stat`.
+- The kernel shell remains available as a recovery/debug console until the
+  user shell is proven reliable.
+
+### Acceptance
 
 ```text
-address space object
-  -> user/supervisor page permissions
-  -> controlled syscall entry
-  -> statically linked `hello` ELF loader
-  -> one user process and return path
-  -> channel IPC with capability transfer
-  -> move shell into first user process
+axiom$ mkdir /notes
+axiom$ write /notes/hello.txt hello
+axiom$ cat /notes/hello.txt
+hello
+axiom$ ls /notes
+hello.txt
 ```
 
-M7 covers user/supervisor permissions, the syscall entry, and the return path,
-using a fixed layout rather than a full address-space object. M8 covers the
-ELF loader. A first-class address-space object, per-process handle tables,
-and channel IPC come after M8, and each needs its own plan revision.
+The shell launches distinct ELF programs, unknown programs return an error,
+and one crashed application does not terminate the shell or kernel.
 
-At that point the prototype becomes meaningfully aligned with the intended
-service-based architecture. Before then, calling it a microkernel would be
-marketing rather than engineering.
+### Stop before
 
-## First-release definition (met)
+Pipelines, redirection syntax, environment variables, dynamic linking,
+persistent files, or replacing the recovery shell.
 
-Axiom 0.1 is complete when a fresh developer can clone it, install documented
-prerequisites, run one command, see the serial shell in QEMU, execute all seven
-basic commands, and run the complete scripted test suite verifying boot,
-exceptions, memory, task progress, shell interaction, and handle validation.
+---
 
-This was met at `a9415ac`, with the readiness check recorded in
-`docs/status.md`. Tagging that commit (for example `v0.1.0`) is left to the
-maintainer. The next release boundary (0.2) is not defined yet. The proposal
-is "M7 + M8: a user program loads, runs, and is contained", to be confirmed
-when M8 is planned in detail.
+## M13 — PCI, DMA, and VirtIO block device
+
+### Prerequisite
+
+M12 boots to a reliable user-space shell and existing tests remain green.
+
+### Scope
+
+- Add bounded PCI discovery for the QEMU q35 configuration.
+- **MMIO mappings:** today's paging layer maps only owned RAM `Frame`s
+  (invariants F4 and P3). Add a separate, uncached MMIO mapping API for BARs,
+  with its own invariants: device memory never comes from the frame
+  allocator, and is never handed to it. Do not expose the physical-memory
+  alias to drivers or user code.
+- Add DMA-buffer ownership primitives returning both kernel virtual and device
+  physical addresses. Buffers are pinned for the request lifetime.
+- **Transport:** implement one VirtIO block transport/device variant that both
+  pinned QEMU versions support (11.1 on macOS, 8.2 in CI), and record the
+  choice in an ADR.
+  - Legacy/transitional VirtIO with an I/O-port BAR needs no MMIO mapping.
+  - Modern VirtIO needs MMIO, so weigh the two.
+- **Completion:** use bounded polling. The PIC-only interrupt design
+  (ADR 0005) cannot deliver MSI, and PCI INTx routing through the legacy PIC
+  is not worth building. Device interrupts wait for a dedicated APIC/IOAPIC
+  step, which must be planned explicitly if a later milestone needs it.
+- Implement descriptor/available/used queues, read, write, flush, timeout,
+  and device-error paths.
+- Add a separate disposable data-disk image to runners and CI.
+
+### Acceptance
+
+- Read known sectors, write a noncritical sector, flush, reread, and compare.
+- Reject out-of-range sectors and malformed device responses.
+- A timeout or device error does not deadlock the kernel.
+- The UEFI boot disk is never selected as the writable test disk.
+
+### Stop before
+
+Partitions, filesystems, general driver framework, hotplug, multiple devices,
+IOMMU isolation, or real hardware support.
+
+---
+
+## M14 — read-only FAT32 data filesystem
+
+### Prerequisite
+
+M13 reliably reads the separate data disk.
+
+### Scope
+
+- Parse MBR/GPT only as needed for the controlled test image, or use a
+  documented whole-disk FAT32 volume; choose in an ADR.
+- Validate FAT32 boot sector, geometry, FAT chains, directory entries, sizes,
+  cluster arithmetic, loops, and all disk bounds.
+- Mount the volume read-only through the M11 VFS.
+- Support root/subdirectories, short names, regular-file reads, seek, stat,
+  and readdir. Long-file-name support may be deferred if explicitly rejected.
+- **Name case policy:** decide it in the ADR, because M15 and M16 depend on it.
+  A lowercase name such as `hello.txt` survives only through long-file-name
+  entries or the NT lowercase flags in the directory entry. Otherwise the host
+  sees `HELLO.TXT`.
+- Create the test image deterministically with a repository-owned host tool or
+  committed fixture-generation logic, not an undocumented host dependency.
+  The `fatfs` crate is already in the lockfile (through `bootloader`) and can
+  build it. Note that FAT32 needs at least 65,525 clusters, which sets the
+  minimum image size.
+
+### Acceptance
+
+- `ls` and `cat` operate on known files from the data image.
+- Reads spanning clusters return exact bytes.
+- Corrupt FAT chains, invalid clusters, loops, truncation, and oversized
+  metadata are rejected without panic or out-of-bounds I/O.
+- The host can inspect the same image and see the expected content.
+
+### Stop before
+
+Any filesystem write, deletion, repair, journaling, or using the boot volume.
+
+---
+
+## M15 — writable FAT32 and persistence
+
+### Prerequisite
+
+M14 read-only mounting and corruption tests pass.
+
+### Scope
+
+Implement writes incrementally:
+
+1. overwrite bytes without changing file size;
+2. extend an existing file and update its cluster chain;
+3. create a file;
+4. truncate and delete a file;
+5. create a directory;
+6. flush all metadata and data in a documented order.
+
+**Harness.** `tools/test-serial.sh` boots each case once, so it cannot test
+persistence yet. Extend it with multi-boot cases that run two or more QEMU
+boots in sequence against the same data-disk image, checking each boot's
+transcript. M16 reuses this.
+
+Define partial-write, disk-full, flush-failure, and unclean-shutdown behavior.
+FAT32 is a bootstrap format and is not claimed to provide crash-atomic updates.
+On detected inconsistency, prefer refusing writes or mounting read-only over
+guessing repairs.
+
+### Acceptance
+
+The automated persistence scenario creates `/notes/hello.txt`, writes content,
+flushes, reboots, remounts, and reads identical content. Host inspection sees
+the same file. Disk-full and injected I/O failures leave the volume mountable
+or produce a documented safe refusal.
+
+### Stop before
+
+Journaling, snapshots, permissions, mmap, concurrent writers to one file, or a
+new native on-disk format.
+
+---
+
+## M16 — user-space text editor
+
+### Prerequisite
+
+M15 persistence is reliable and available through user file handles.
+
+### Scope
+
+- Add a small user-space editor, not a kernel command.
+- Separate terminal input/ANSI rendering, text-buffer operations, and file I/O
+  into testable modules.
+- Support opening or creating one file, insertion, backspace/delete, newline,
+  cursor movement, save, save-as, quit, and a dirty-buffer warning.
+- Enforce an explicit maximum file/buffer size and report allocation or disk
+  errors without losing the original file.
+- Save through a temporary file plus rename only if the filesystem implements
+  those semantics safely; otherwise document the weaker FAT32 save behavior.
+
+### Acceptance
+
+- Scripted terminal input opens, edits, saves, reopens, and verifies content.
+- Reboot preserves the edit.
+- Quitting with unsaved changes requires an explicit second action.
+- Oversized input and storage failure do not corrupt memory or silently report
+  success.
+
+### Stop before
+
+Multiple buffers, syntax highlighting, Unicode grapheme editing, undo history,
+plugins, or a GUI.
+
+---
+
+## M17 — VirtIO network device and packet buffers
+
+### Prerequisite
+
+M16 completes the persistent-files release horizon. Reconfirm the networking
+roadmap before starting.
+
+### Scope
+
+- Reuse M13 PCI/DMA primitives.
+- Implement one VirtIO network device supported by the CI QEMU version.
+- Add bounded RX/TX buffer pools with explicit device/kernel ownership.
+- Validate descriptor lengths and device-written metadata before use.
+- Add deterministic QEMU network configuration isolated from the public
+  Internet for tests. Record the topology for M17–M22 in an ADR, covering the
+  peer for raw frames, the ICMP target, the DHCP server, a controlled DNS
+  server, and the HTTP/TLS test servers. The candidates are QEMU user
+  networking with `guestfwd`/`hostfwd` to repository-owned host-side test
+  servers, or a socket netdev to a second QEMU peer. Every piece must run
+  identically on macOS and Linux CI without root.
+
+### Acceptance
+
+- Transmit and receive known Ethernet frames against a controlled test peer.
+- Buffer exhaustion drops or backpressures according to a documented policy.
+- Malformed completions and oversized frames are rejected without memory
+  corruption.
+
+### Stop before
+
+IP, sockets, DHCP, DNS, TCP, TLS, bridging, or real NIC drivers.
+
+---
+
+## M18 — Ethernet, ARP, IPv4, and ICMP
+
+### Prerequisite
+
+M17 reliably exchanges raw frames.
+
+### Scope
+
+- Ethernet II framing and ethertype dispatch.
+- ARP cache with bounded entries, expiry, request coalescing, and validation.
+- IPv4 parsing/serialization with checksum validation, length checks, TTL, and
+  a deliberately limited fragmentation policy (initially reject fragments).
+- ICMP echo request/reply and a user-space `ping` tool.
+- Static address configuration for deterministic tests.
+
+### Acceptance
+
+`ping` reaches a controlled QEMU peer; ARP resolution is observed; malformed
+frames, bad checksums, fragments, and oversized lengths are safely rejected.
+
+### Stop before
+
+IPv6, routing, UDP, DHCP, DNS, TCP, firewalling, or raw-socket exposure.
+
+---
+
+## M19 — UDP, DHCP, and DNS
+
+### Prerequisite
+
+M18 IPv4 and ICMP tests pass.
+
+### Scope
+
+- Bounded UDP endpoints and receive queues.
+- DHCP client with timeouts, retransmission bounds, and lease state.
+- DNS client supporting A records, transaction validation, compression-pointer
+  loop prevention, response bounds, and TTL-based cache expiry.
+- User-facing commands for address/status and name lookup.
+
+### Acceptance
+
+The guest acquires an address from the controlled QEMU environment, resolves a
+known test hostname, and rejects mismatched, truncated, cyclic, and oversized
+DNS responses without panic.
+
+QEMU user networking's built-in DNS forwards to the host's real resolver, so
+it is not hermetic. Test resolution goes to the controlled DNS server from the
+M17 topology ADR, which also has to produce the malformed responses.
+
+### Stop before
+
+IPv6, multicast APIs, TCP, general socket compatibility, mDNS, or DNSSEC.
+
+---
+
+## M20 — TCP client
+
+### Prerequisite
+
+M19 provides stable IP configuration and DNS.
+
+### Scope
+
+Implement a client-focused bounded TCP state machine:
+
+- active open and close;
+- sequence/window validation;
+- retransmission with bounded timers/retries;
+- ordered receive buffering;
+- MSS negotiation sufficient for the controlled environment;
+- application backpressure and cancellation.
+
+Start with one or a very small bounded number of connections. Do not promise
+full RFC coverage.
+
+### Acceptance
+
+- Connect to a controlled server, exchange payload larger than one segment,
+  close cleanly, and recover from an injected lost packet.
+- Invalid sequence numbers, resets, timeouts, and buffer exhaustion produce
+  deterministic errors rather than hangs.
+
+### Stop before
+
+TCP server/listen, congestion-control breadth, IPv6, POSIX sockets, TLS, or HTTP.
+
+---
+
+## M21 — HTTP client and curl-like program
+
+### Prerequisite
+
+M20 TCP client tests pass.
+
+### Scope
+
+- Implement bounded HTTP/1.1 client parsing: status line, headers, content
+  length, chunked transfer, connection close, limits, and cancellation.
+- Add a user-space `fetch` or `curl`-like program for `http://` URLs.
+- Stream response data to stdout or a file handle; do not require buffering the
+  entire body.
+- Reject unsupported redirects initially or follow a small bounded number.
+
+### Acceptance
+
+- Fetch known small and multi-segment resources from a controlled server.
+- Save a response to the persistent filesystem and verify its bytes.
+- Reject oversized headers, invalid chunk framing, conflicting lengths, and
+  response timeout safely.
+
+### Stop before
+
+HTTPS, cookies, compression, authentication, proxying, HTTP/2, or claiming
+general curl compatibility.
+
+---
+
+## M22 — TLS and HTTPS
+
+### Prerequisite
+
+M21 HTTP is stable and filesystem-backed configuration is available.
+
+### Scope
+
+- **Wall-clock time:** certificate validity checks need real time, and Axiom
+  only counts ticks since boot. Add a reviewed source first: the CMOS
+  real-time clock through port I/O, or a network time source. Document its
+  trust and accuracy limits.
+- **Memory:** a TLS stack and certificate parsing need far more than the
+  0.1.0 heap (256 KiB). Confirm that M11's deliberate heap growth covers it,
+  and enforce per-connection limits.
+- Prefer a small audited `no_std`-compatible TLS implementation only after a
+  dependency/security review; do not improvise cryptography.
+- Provide entropy through an explicitly reviewed platform mechanism, for
+  example RDRAND or a VirtIO RNG device.
+- Validate hostname, certificate chain, validity period, signature algorithm,
+  and trust anchor. Store trust anchors as a versioned system resource.
+- Extend the curl-like tool to `https://` while retaining strict size and
+  timeout limits.
+
+### Acceptance
+
+- Connect to a controlled valid TLS server and fetch an HTTPS resource.
+- Reject wrong hostname, expired/not-yet-valid certificate, unknown issuer,
+  invalid signature, and protocol downgrade.
+- Record the exact supported TLS versions and algorithms.
+
+### Stop before
+
+Client certificates, broad cipher compatibility, QUIC, HTTP/2, browser PKI
+features, or production-security claims.
+
+---
+
+## M23 — limited Git smart-HTTP clone
+
+### Prerequisite
+
+Persistent filesystem, DNS, TCP, HTTPS, and streaming file writes are stable.
+Reconfirm that this milestone is still worth implementing rather than porting
+an existing user-space Git implementation.
+
+### Scope
+
+Implement a deliberately limited clone path:
+
+- HTTPS smart protocol discovery and one fetch negotiation path;
+- one branch and one remote;
+- SHA-1 repositories only initially, explicitly rejecting unsupported object
+  formats;
+- pkt-line framing and strict response limits;
+- packfile receipt, checksum verification, object decompression, delta bounds,
+  object database creation, refs, and working-tree checkout;
+- no credentials, pushes, submodules, LFS, hooks, partial clone, or alternates.
+
+Treat all repository names, paths, pack offsets, sizes, deltas, and compressed
+data as hostile input.
+
+### Acceptance
+
+- Clone a small controlled repository over HTTPS onto the Axiom data disk.
+- Reboot and verify refs, objects, and working-tree file contents.
+- Reject truncated/corrupt packfiles, hash mismatch, path traversal, excessive
+  object sizes, and unsupported capabilities without leaving a falsely
+  successful checkout.
+
+### Stop before
+
+Push, authentication, arbitrary public-repository compatibility, submodules,
+LFS, hooks, merge, rebase, or claiming full Git compatibility.
+
+---
+
+## Planning notes
+
+### Why filesystem precedes networking
+
+Filesystem work creates visible utility sooner and is required by the editor,
+TLS trust store, downloaded files, and clone. Networking also depends on new
+PCI/DMA/driver infrastructure and a long protocol stack. The block-device path
+reuses the same PCI/DMA foundation with fewer protocols, making it the safer
+first hardware expansion.
+
+### Kernel-resident VFS is temporary
+
+M11 deliberately implements VFS and RAMFS in the kernel to establish semantics
+and a useful vertical slice. Interfaces should be shaped like explicit service
+protocols so a later milestone can move policy-heavy filesystem code behind
+channel IPC. Do not call Axiom a microkernel while these components remain
+kernel resident.
+
+### Drivers and the network stack are also kernel-resident for now
+
+The VirtIO drivers (M13, M17) and the network stack up to TCP (M18–M20) are
+also in-kernel prototype scaffolding. `ARCHITECTURE.md` §10–§11 place
+drivers, filesystems, and networking in isolated services once the primitives
+exist.
+
+Protocol parsing above TCP belongs in user space from the start: the HTTP
+client (M21), TLS and certificate validation (M22), and the Git client (M23)
+are user-space libraries and programs. The kernel's exposure ends at the TCP
+client interface.
+
+### Open question: IPC before networking
+
+No milestone in M7–M23 introduces channel IPC. As written, 0.4 ends with the
+VFS, FAT32, block and network drivers, and TCP all in the kernel. Decide at the
+post-M16 revision whether a channel-IPC milestone, and moving at least one
+component behind it, should precede M17. That would keep the architecture
+honest before the largest kernel-resident subsystem (networking) lands.
+
+### FAT32 is a bootstrap format
+
+FAT32 is chosen for host interoperability and inspectable test images, not as
+the final Axiom filesystem. Its weak crash behavior must be documented. A
+future native filesystem decision requires a separate design and ADR.
+
+### Scope guardrail
+
+The table is a horizon, not a commitment to implement M7–M23 unchanged. After
+every accepted milestone, rewrite the remaining plan around the evidence. In
+particular, split any milestone whose implementation cannot remain reviewable
+and independently testable.
