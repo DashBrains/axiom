@@ -363,8 +363,10 @@ unsafe extern "sysv64" fn syscall_entry() {
     )
 }
 
-/// Test programs, assembled into the kernel and copied into a user code page
-/// (the ELF loader is M8). Position-independent; each entry is a symbol.
+/// Test programs, assembled into test kernels only and copied into a user
+/// code page. Real programs are ELF images loaded from the ramdisk (M8).
+/// Position-independent; each entry is a symbol.
+#[cfg(feature = "qemu-test")]
 pub mod programs {
     use abi::syscall::{EXIT, WRITE};
 
@@ -484,10 +486,6 @@ pub mod programs {
 
     /// An entry point in the program image.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[allow(
-        dead_code,
-        reason = "the normal image runs only Hello; the QEMU cases run the rest"
-    )]
     pub enum Program {
         /// `hello(console)`: writes "hello from ring 3", exits 7.
         Hello,

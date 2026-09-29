@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the kernel and wrap it into a UEFI-bootable disk image.
+# Build the user program and the kernel, and wrap them into a UEFI-bootable
+# disk image. The user program (`user-hello`, a static ELF) is delivered as
+# the bootloader ramdisk (ADR 0010).
 #
 # Usage: tools/build-image.sh [--release] [--test] [--test-case NAME]
 #   --test            build with the `qemu-test` feature (exits QEMU via
@@ -41,10 +43,16 @@ while (($#)); do
     shift
 done
 
+profile_args=()
+if [[ "$profile" == release ]]; then
+    profile_args=(--release)
+fi
+cargo build -p user-hello ${profile_args[@]+"${profile_args[@]}"}
 cargo build -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
 
 kernel_elf="target/x86_64-unknown-none/${profile}/kernel"
+user_elf="target/x86_64-unknown-none/${profile}/user-hello"
 image="target/axiom-uefi-${profile}${suffix}.img"
 
-cargo run -q -p boot-image -- "$kernel_elf" "$image" >&2
+cargo run -q -p boot-image -- "$kernel_elf" "$image" --ramdisk "$user_elf" >&2
 echo "$image"

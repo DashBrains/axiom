@@ -17,6 +17,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../abi" }
+elf-check = { path = "../elf-check" }
 bootloader_api = "=0.11.17"
 handle-table = { path = "../handle-table" }
 linked_list_allocator = { version = "=0.10.6", default-features = false }
@@ -38,3 +39,5 @@ test-timer = ["qemu-test"]
 test-shell = ["qemu-test"]
 test-user = ["qemu-test"]
 test-user-negative = ["qemu-test"]
+test-elf = ["qemu-test"]
+test-elf-malformed = ["qemu-test"]

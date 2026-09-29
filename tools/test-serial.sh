@@ -17,6 +17,8 @@
 #   user          ring-3 program writes via int 0x80, exits; kernel responsive
 #   user-negative bad syscall arguments/handles rejected, ring-3 faults
 #                 contained; success (33)
+#   elf           ramdisk ELF validated, mapped W^X, prints, exits 42 (33)
+#   elf-malformed corrupted ELF images rejected before mapping (33)
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -42,14 +44,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -279,8 +281,8 @@ check_case() {
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
             expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0\)$' 1
-            expect_lines '^hello from ring 3$' 1
-            expect_lines '^usermode: exited with 7$' 1
+            expect_lines '^hello from user mode$' 1
+            expect_lines '^usermode: exited with 42$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
             expect_lines '^rebooting$' 1
             ;;
@@ -295,6 +297,17 @@ check_case() {
             expect_lines '^user-negative: .* ok$' 24
             expect_lines '^user-negative: delegated console value equals the kernel.s console value: true$' 1
             expect_lines '^test user-negative: 24 checks passed$' 1
+            ;;
+        elf)
+            expect_status "$status_success"
+            expect_lines '^hello from user mode$' 2
+            expect_lines '^test elf: ok, [0-9]+ byte image, [1-9] segments mapped W\^X, entry 0x[0-9a-f]+, exited 42 twice, kernel responsive$' 1
+            ;;
+        elf-malformed)
+            expect_status "$status_success"
+            expect_lines '^elf-malformed: .* rejected as [A-Za-z]+ ok$' 6
+            expect_lines '^hello from user mode$' 1
+            expect_lines '^test elf-malformed: 6 malformed images rejected, valid image still runs$' 1
             ;;
         timer)
             expect_status "$status_success"

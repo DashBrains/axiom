@@ -1,5 +1,7 @@
-//! User contexts (M7): the user-window layout, loading the embedded test
-//! program, syscall dispatch, and teardown (ADR 0009; invariants U1–U9).
+//! User contexts: the user-window layout, the guarded user stack, syscall
+//! dispatch, and teardown (ADR 0009; invariants U1–U9). Programs are loaded
+//! into a context by `loader` (ELF from the ramdisk, M8) or, in test kernels,
+//! from the embedded M7 test programs.
 //!
 //! One context runs at a time. It owns its user pages and a private handle
 //! table, and it ends when its program exits or faults; teardown then runs in
@@ -12,6 +14,7 @@ use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use handle_table::HandleTable;
 
 use crate::arch::paging::UserPage;
+#[cfg(feature = "qemu-test")]
 use crate::arch::ring3::programs::{self, Program};
 use crate::arch::ring3::{self, SyscallFrame, UserEntry, UserReturn};
 use crate::objects::{self, KernelObject};
@@ -19,13 +22,19 @@ use crate::{arch, console, memory};
 
 /// Handle slots in each user context's private table.
 pub const HANDLE_CAPACITY: usize = 16;
-/// Where the program image is mapped (read + execute).
+/// Where the embedded test-program image is mapped (read + execute).
+#[cfg(feature = "qemu-test")]
 pub const CODE_BASE: u64 = user::WINDOW_START + 0x40_0000;
 /// Top of the user stack (read + write, no-execute).
 pub const STACK_TOP: u64 = user::WINDOW_START + 0x80_0000;
 /// Mapped user stack pages; the page below them stays unmapped as a guard.
 pub const STACK_PAGES: u64 = 4;
-const MAX_PAGES: usize = 1 + STACK_PAGES as usize;
+/// Most pages a context may map: ELF segments (`loader::MAX_PROGRAM_PAGES`)
+/// plus the stack.
+const MAX_PAGES: usize = 64;
+/// First page of the stack's guard page and the stack itself, which no
+/// program segment may use.
+pub const STACK_REGION: (u64, u64) = (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
 /// Level-4 entry holding the user window (U1).
 const USER_LEVEL_4_INDEX: u16 = 1;
 /// Ring-0 entry stack (`RSP0`): kernel-managed region, 1 GiB in, guard page
@@ -61,30 +70,44 @@ pub struct UserContext {
 }
 
 impl UserContext {
-    /// Maps the program image (code, read + execute) and the user stack
-    /// (data, read + write, no-execute) into the user window.
+    /// A context with nothing mapped and an empty handle table.
+    pub(crate) fn empty() -> Self {
+        Self {
+            handles: HandleTable::new(),
+            pages: [0; MAX_PAGES],
+            page_count: 0,
+        }
+    }
+
+    /// Maps the embedded test-program image (code, read + execute) and the
+    /// user stack (test kernels only; real programs come from `loader`).
+    #[cfg(feature = "qemu-test")]
     pub fn new() -> Result<Self, AxiomError> {
         let image = programs::image();
         if image.len() as u64 > user::PAGE_SIZE {
             return Err(AxiomError::InvalidArgument);
         }
-        let mut context = Self {
-            handles: HandleTable::new(),
-            pages: [0; MAX_PAGES],
-            page_count: 0,
-        };
-        context.map(CODE_BASE, UserPage::Code, |bytes| {
+        let mut context = Self::empty();
+        context.map_page(CODE_BASE, UserPage::Code, |bytes| {
             if let Some(code) = bytes.get_mut(..image.len()) {
                 code.copy_from_slice(image);
             }
         })?;
-        for page in 1..=STACK_PAGES {
-            context.map(STACK_TOP - page * user::PAGE_SIZE, UserPage::Data, |_| {})?;
-        }
+        context.map_stack()?;
         Ok(context)
     }
 
-    fn map(
+    /// Maps the user stack (read + write, no-execute) below `STACK_TOP`,
+    /// leaving the page below it unmapped as a guard (U2).
+    pub(crate) fn map_stack(&mut self) -> Result<(), AxiomError> {
+        for page in 1..=STACK_PAGES {
+            self.map_page(STACK_TOP - page * user::PAGE_SIZE, UserPage::Data, |_| {})?;
+        }
+        Ok(())
+    }
+
+    /// Maps one zeroed page at `virt`, initialized by `fill` (U3).
+    pub(crate) fn map_page(
         &mut self,
         virt: u64,
         kind: UserPage,
@@ -122,12 +145,18 @@ impl UserContext {
         self.handles.insert(kind, rights, object)
     }
 
-    /// Runs `program` with `args` in `rdi`, `rsi`, `rdx`, `rcx` until it
-    /// exits or faults. The context ends either way and is torn down when
-    /// this returns (U9). The caller must hold no lock (U5).
-    pub fn run(mut self, program: Program, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
+    /// Runs an embedded test program (test kernels only).
+    #[cfg(feature = "qemu-test")]
+    pub fn run(self, program: Program, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
+        self.run_at(CODE_BASE + programs::offset(program), args)
+    }
+
+    /// Runs the loaded program from `rip` with `args` in `rdi`, `rsi`, `rdx`,
+    /// `rcx` until it exits or faults. The context ends either way and is
+    /// torn down when this returns (U9). The caller must hold no lock (U5).
+    pub fn run_at(mut self, rip: u64, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
         let entry = UserEntry {
-            rip: CODE_BASE + programs::offset(program),
+            rip,
             rsp: STACK_TOP,
             args,
         };
@@ -152,7 +181,9 @@ impl Drop for UserContext {
     }
 }
 
-/// Runs the hello program with a WRITE-only console handle.
+/// Runs the embedded M7 hello program with a WRITE-only console handle
+/// (test kernels only).
+#[cfg(feature = "qemu-test")]
 pub fn run_hello() -> Result<UserReturn, AxiomError> {
     let mut context = UserContext::new()?;
     let console = context.delegate_console(Rights::WRITE)?;

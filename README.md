@@ -50,7 +50,7 @@ axiom>
 | `mem` | Physical memory and heap statistics |
 | `uptime` | Timer ticks and seconds since the timer started |
 | `objects` | Handle table statistics: slots in use and a count per object kind |
-| `usermode` | Run the embedded ring-3 program: it prints `hello from ring 3` through the `int 0x80` syscall and exits with 7 |
+| `usermode` | Load and run the user program from the boot ramdisk (`user-hello`, a static ELF): it prints `hello from user mode` through the `int 0x80` syscall and exits with 42 |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
@@ -88,6 +88,8 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
 | `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `usermode`, `clear`, then `reboot` | 0 (reset) |
 | `user` | A ring-3 program writes through `int 0x80` and exits 7; timer ticks are taken in ring 3; the kernel stays responsive | 33 |
+| `elf` | The ramdisk ELF is validated, mapped W^X (checked page by page), run twice (exit 42), and the kernel stays responsive | 33 |
+| `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped | 33 |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
 The `shell` case drives the guest over a FIFO. It sends each line only after
@@ -141,7 +143,9 @@ crates/boot-image/      host tool: kernel ELF -> UEFI disk image
 crates/shell-core/      no_std line editor, command dispatch, shell session (host-tested)
 crates/abi/             no_std shared types: Handle, Rights, ObjectKind, AxiomError (host-tested)
 crates/handle-table/    no_std bounded handle table with generation/kind/rights checks (host-tested)
-tools/build-image.sh    build kernel and image
+crates/elf-check/       no_std validation of static ELF64 x86_64 executables (host-tested)
+crates/user-hello/      ring-3 hello program, static ET_EXEC in the user window, shipped as the ramdisk
+tools/build-image.sh    build user-hello, the kernel, and the image (user-hello as ramdisk)
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases
 tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)

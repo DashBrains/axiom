@@ -199,7 +199,8 @@ the `abi`/`handle-table` host tests check these rules.
     mapping, the heap, and the physical alias stay supervisor-only.
   - `abi::user::range` is the single overflow-safe window check.
 - **U2 — W^X for user pages.** User code pages are present, user, and
-  executable, but not writable. User data and stack pages are writable and
+  executable, but not writable. Read-only pages (ELF rodata) are neither
+  writable nor executable. User data and stack pages are writable and
   no-execute. No user page is both writable and executable. An unmapped
   guard page sits below every user stack.
 - **U3 — User frames are initialized before mapping.** A frame is zeroed, and
@@ -230,3 +231,24 @@ the `abi`/`handle-table` host tests check these rules.
   table is dropped and its user pages are unmapped by the owning code after
   the unwind, never inside an exception handler. Unmapped user frames are not
   reused before M9 (F2), so they cannot be aliased.
+- **U10 — Program images are untrusted, and the ramdisk is read-only.** The
+  boot ramdisk is bootloader-owned memory (non-usable frames, never handed
+  out), mapped supervisor-only in the kernel's half. The kernel records it
+  once in `loader::init` and only ever reads it. Every byte of an image is
+  treated as hostile until `elf_check::validate` accepts it.
+- **U11 — Validation precedes mapping.** `loader::load` maps nothing until the
+  whole image passes validation: header, program header table, and every
+  `PT_LOAD` segment against the window, the stack reservation, alignment,
+  W^X, page-level overlap, the entry point, and the page budget. A rejected
+  image leaves nothing mapped, and a mapping failure after validation tears
+  down the partial context (U9). Checked by the `elf-check` host tests and
+  the `elf-malformed` case.
+- **U12 — Loaded segments keep W^X and zero-fill.**
+  - Each page's kind comes from the validated segment permissions: R+X →
+    code, R → read-only, R+W → data.
+  - Only the segment's file-backed bytes are copied; the rest of each zeroed
+    frame is the BSS.
+  - No two segments share a page, and no segment touches the stack or its
+    guard page.
+  - Checked by the `elf` case, which compares the hardware-level access of
+    every mapped page with the segment's permissions.

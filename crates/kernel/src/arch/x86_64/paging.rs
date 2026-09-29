@@ -26,6 +26,8 @@ pub enum UserPage {
     Code,
     /// Read and write; never executable.
     Data,
+    /// Read only; never writable or executable.
+    ReadOnly,
 }
 
 /// Effective access to a user page: the permissions granted at all four
@@ -162,6 +164,7 @@ impl KernelPageTable {
         let flags = match kind {
             UserPage::Code => base,
             UserPage::Data => base | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+            UserPage::ReadOnly => base | PageTableFlags::NO_EXECUTE,
         };
         let parent_flags = base | PageTableFlags::WRITABLE;
         // SAFETY: `virt` is in the user window, which no kernel mapping uses

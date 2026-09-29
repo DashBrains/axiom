@@ -8,7 +8,7 @@ use crate::task::{Executor, Task, TaskContext};
 use abi::ObjectKind;
 
 use crate::arch::ring3::UserReturn;
-use crate::{arch, clock, console, memory, objects, usermode};
+use crate::{arch, clock, console, loader, memory, objects};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
@@ -52,7 +52,7 @@ static COMMANDS: [Command<Kernel>; 8] = [
     },
     Command {
         name: "usermode",
-        summary: "run the embedded ring-3 hello program",
+        summary: "run the user-mode program from the boot ramdisk",
         run: usermode_command,
     },
     Command {
@@ -97,7 +97,7 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
 }
 
 fn usermode_command(inv: &mut Invocation<'_, Kernel>) {
-    let _ = match usermode::run_hello() {
+    let _ = match loader::run_ramdisk_program() {
         Ok(UserReturn::Exited(code)) => writeln!(inv.out, "usermode: exited with {code}"),
         Ok(UserReturn::Faulted { kind, rip, .. }) => {
             writeln!(inv.out, "usermode: terminated by {kind:?} at {rip:#x}")

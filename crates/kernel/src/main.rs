@@ -12,6 +12,7 @@ extern crate alloc;
 mod arch;
 mod clock;
 mod console;
+mod loader;
 mod memory;
 mod objects;
 #[cfg(feature = "qemu-test")]
@@ -56,6 +57,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if let Err(error) = usermode::init() {
         panic!("user-mode initialization failed: {error:?}");
     }
+    loader::init(boot_info);
     println!("Axiom: booted");
     report_memory();
     arch::start_timer();

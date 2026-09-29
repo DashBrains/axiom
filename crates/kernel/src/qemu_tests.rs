@@ -2,6 +2,10 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(feature = "test-elf")]
+mod elf;
+#[cfg(feature = "test-elf-malformed")]
+mod elf_malformed;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-timer")]
@@ -24,7 +28,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-timer") as usize
     + cfg!(feature = "test-shell") as usize
     + cfg!(feature = "test-user") as usize
-    + cfg!(feature = "test-user-negative") as usize;
+    + cfg!(feature = "test-user-negative") as usize
+    + cfg!(feature = "test-elf") as usize
+    + cfg!(feature = "test-elf-malformed") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -52,6 +58,10 @@ pub fn run() -> ! {
     user::run();
     #[cfg(feature = "test-user-negative")]
     user_negative::run();
+    #[cfg(feature = "test-elf")]
+    elf::run();
+    #[cfg(feature = "test-elf-malformed")]
+    elf_malformed::run();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(feature = "test-shell")]
     crate::shell::run();
