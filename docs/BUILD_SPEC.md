@@ -12,17 +12,25 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released. M0–M6 are complete. The current system provides:
+Axiom 0.1.0 is released (M0–M6). Since then, M7 and M8 are complete. The
+current system provides:
 
-- x86_64 UEFI boot under QEMU q35;
+- x86_64 UEFI boot under QEMU q35, with every kernel mapping in the upper
+  half and a 1 GiB user window in the lower half;
 - serial diagnostics and an interactive kernel shell;
-- exception and panic reporting;
-- physical-frame allocation, add-only paging, and a fixed 256 KiB heap;
+- exception and panic reporting; every exception taken in ring 3 is contained;
+- physical-frame allocation (allocate-only), kernel paging that only adds
+  mappings, user-window mapping with W^X, and a fixed 256 KiB heap;
 - a 100 Hz PIT timer and cooperative kernel-task executor;
-- typed handles with generation, kind, and rights checks;
-- 46 host tests and nine deterministic QEMU cases in the release record.
+- typed handles with generation, kind, and rights checks, plus cross-table
+  delegation;
+- ring 3 behind an `int 0x80` syscall gate (`write`, `exit`), with validated
+  handles and pointers;
+- a workspace-built static ELF (`user-hello`) delivered as the ramdisk,
+  validated by the host-tested `elf-check`, and loaded W^X;
+- 80 host tests and 13 deterministic QEMU cases.
 
-M7 is **not implemented**. It is the first milestone in this document.
+M9 is the next milestone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -102,14 +110,20 @@ canonical command is the same one CI runs:
 tools/ci.sh all
 ```
 
-At the 0.1.0 baseline it runs:
+It runs:
 - `cargo fmt --all --check` and `cargo metadata`;
 - `cargo clippy --workspace --all-targets -- -D warnings`, repeated for every
   `qemu-test`/`test-*` kernel feature (discovered from
   `crates/kernel/Cargo.toml`);
 - `cargo test --workspace --exclude kernel`;
-- `tools/build-image.sh --release`;
+- `tools/build-image.sh --release`, which builds `user-hello` first and ships it
+  as the ramdisk;
 - `tools/test-serial.sh`.
+
+Also run `tools/test-serial.sh --release`, and repeat `tools/ci.sh all` in an
+Ubuntu 24.04 container with the CI runner's packages (`qemu-system-x86`,
+`ovmf`) before pushing. QEMU versions differ in exception behavior: the M7
+non-canonical-stack check reports #GP under QEMU 11.1 and #PF under QEMU 8.2.
 
 In addition, boot the normal image with `tools/run-qemu.sh` and drive the shell
 through stdin, ending with `reboot`. This is an interactive smoke test, not a
@@ -122,8 +136,8 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M6. The full list is under "Lessons carried
-forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
+These are hard-won facts from M0–M8. The earlier full list is under "Lessons
+carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
   1. Add a `test-<name> = ["qemu-test"]` kernel feature and count it in the
@@ -150,24 +164,42 @@ forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Fresh-clone check for uncommitted work:** use a scratch-index snapshot
   (`GIT_INDEX_FILE=… git add -A; git write-tree; git commit-tree`), clone into
   a temporary directory, and check it out there.
-- **Address layout at 0.1.0:**
-  - kernel image at `0x100_0000_0000`;
-  - kernel stack at `0x180_0000_0000`, with a guard page below;
-  - heap at `0x4444_4444_0000`;
-  - a dynamic physical-memory alias;
-  - identity-mapped GDT and context-switch pages. The bootloader maps these
-    (the GDT is at `0x120000` in current boots), and no `BootloaderConfig`
-    option moves them.
-- **Handler coverage at 0.1.0:** only #BP, #PF, and #DF have handlers. Any
-  other exception, including a vector with no IDT entry, ends in a double
-  fault.
+- **Address layout (ADR 0009):**
+  - level-4 entry 0 holds the bootloader's identity-mapped GDT and
+    context-switch pages, which are untouched;
+  - entry 1 is the user window `[0x80_0000_0000, 0x80_4000_0000)`;
+  - entries 256–509 hold the bootloader's dynamic mappings: the kernel image
+    at `0xffff_8000_0000_0000`, the stack with its guard, boot info, the
+    framebuffer, the physical alias, and the ramdisk;
+  - entry 510 holds kernel-managed mappings: the heap at
+    `0xffff_ff00_0000_0000`, and the guarded ring-0 entry stack 1 GiB above
+    it.
+- **Exception handlers:** every user-reachable exception (vectors 0, 1, 3–8,
+  10–14, 16, 17, and 19) has a handler. At CPL 3 it is contained; at CPL 0 it
+  panics. The `int 0x80` gate is the only DPL-3 gate.
+- **QEMU fault differences:** QEMU's TCG does not raise #SS for non-canonical
+  stack accesses. The #SS vector is exercised by loading a not-present
+  segment into SS, using a descriptor that only the `test-user-negative`
+  image adds. Assert containment rather than a specific vector where QEMU
+  versions disagree.
+- **User test programs:** hand-written user code for QEMU cases lives in
+  `ring3::programs` (test kernels only). Real programs are ELF images. One
+  user context exists at a time: create the next only after the previous one
+  is dropped, or mapping the same window pages fails.
+- **User program builds:** a user binary is a workspace crate with
+  `forced-target = "x86_64-unknown-none"`. Its own `build.rs` passes
+  `-T link.ld --no-pie --strip-debug` with `rustc-link-arg-bins`, so only that
+  binary becomes an `ET_EXEC` and the kernel stays a static PIE (ADR 0010).
+- **Lint the whole workspace:** per-crate clippy runs missed a lint in
+  `user-hello` that `tools/ci.sh` caught. Always finish with `tools/ci.sh
+  all`.
 
 ## Current roadmap
 
 | Milestone | Outcome | State |
 |---|---|---|
-| M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Not started |
-| M8 | Workspace-built static ELF `hello` loaded from ramdisk | Not started |
+| M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Complete (`4122abf`) |
+| M8 | Workspace-built static ELF `hello` loaded from ramdisk | Complete (`e92a6ef`) |
 | M9 | First-class process/address-space objects and per-process resources | Not started |
 | M10 | Preemptive user scheduling and blocking waits | Not started |
 | M11 | VFS and writable RAM filesystem with file-handle syscalls | Not started |
@@ -186,185 +218,31 @@ forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 ---
 
-## M7 — ring 3 and validated syscall boundary
+## Completed since 0.1.0
 
-### Prerequisites
+The original instructions are in Git history: M7 and M8 in
+`git show 05bd6e2:docs/BUILD_SPEC.md`, and M0–M6 in
+`docs/archive/BUILD_SPEC-0.1.0.md`.
 
-- `docs/status.md` records M6 complete and the 0.1 readiness check passing.
-- The full baseline check set passes on the current tree.
-- An ADR and new U-series invariants are drafted before page-table or
-  privilege-transition code is written.
+| Milestone | Result | Record |
+|---|---|---|
+| M7 — ring 3 and syscalls | Upper-half kernel layout; user window in level-4 entry 1; ring-3 GDT segments and a guarded `RSP0` stack; `int 0x80` trap gate (`write`, `exit`); validated handles and pointers; every CPL-3 exception contained; per-context handle table fed by `delegate_to`; QEMU cases `user` and `user-negative` | ADR 0009, invariants U1–U9, I8 |
+| M8 — static ELF program | `user-hello` (static `ET_EXEC` at `0x80_1000_0000`) shipped as the ramdisk; `elf-check` validator (24 host tests); validate-then-map loader with R/RX/RW page kinds and zeroed BSS; `usermode` runs the ELF; QEMU cases `elf` and `elf-malformed` | ADR 0010, invariants U10–U12 |
 
-### Scope
-
-**Address layout.** Move kernel-controlled mappings to the upper canonical
-half when supported by the bootloader configuration:
-- the kernel image (`mappings.kernel_base`);
-- boot info, stacks, the framebuffer, and the physical-memory alias
-  (`dynamic_range_start`/`dynamic_range_end`);
-- the heap (`HEAP_START`).
-
-Reserve a fixed lower-half user window with page zero excluded. One
-overflow-safe function determines whether `[start, start + len)` is entirely
-in the user window.
-
-The bootloader's identity-mapped GDT and context-switch pages cannot be moved
-by configuration, and they sit at low addresses. Either:
-- place the user window entirely above them, proving no overlap with a
-  translation check; or
-- unmap them once the kernel's own GDT is loaded. This changes invariant P2
-  and needs the ADR to justify it.
-
-If any other mapping cannot move, stop and prove a non-overlapping fallback
-layout in the ADR. The M1–M6 cases (especially `page-fault`, `double-fault`,
-and `memory`) must stay green after the move.
-
-**Privilege transition.** Add ring-3 code/data GDT entries and a dedicated,
-bounded kernel entry stack in `TSS.RSP0`. Keep the double-fault IST. Enter user
-mode with a constructed `iretq` frame:
-- **User `RFLAGS`:** IF=1 (timer IRQs keep running and return to ring 3), with
-  IOPL=0 and AC, NT, and TF clear.
-- **No I/O bitmap:** the TSS has none, so `in`, `out`, `cli`, `sti`, and `hlt`
-  in ring 3 raise #GP.
-- **No locks in ring 3:** the kernel caller of `enter_user` holds no lock
-  while user code runs.
-
-**Syscall mechanism.** Use an `int 0x80` gate with DPL 3. The CPU switches to
-the trusted `TSS.RSP0` stack. Do not introduce `syscall`/`sysret` before a
-benchmark justifies the extra assembly and return-path risk.
-
-**Paging.** Add explicit user code and data mapping helpers. User code is RX;
-user data and stack are RW/NX; no page is W+X. Ensure `USER_ACCESSIBLE` is
-present at every required parent level. Kernel mappings and the physical alias
-remain supervisor-only. Add one unmapped guard page below the user stack.
-
-**Single user context.** Create a bounded context containing:
-- its user mappings;
-- its kernel entry stack;
-- its exit/fault state;
-- its own `HandleTable<KernelObject, N>`, reusing today's `KernelObject`
-  references. `ObjectId` and the object arena arrive in M9.
-
-The global kernel handle table is never directly exposed.
-
-**Delegation.** `HandleTable::duplicate` only works within one table, and
-`get` returns only the object. Add a cross-table delegation operation to
-`handle-table`. It resolves a source handle (which must hold `DUPLICATE`),
-checks that the requested rights are a subset, and inserts the same kind and
-object into a destination table. Host-test it, and extend invariant H4 to
-cover it.
-
-Use it to delegate only a WRITE console reference into the user table.
-Syscalls resolve handles through the user table, and all its handles close
-when the context ends.
-
-**ABI.** Add fixed syscall numbers and register conventions to `abi`:
-
-```text
-write(handle, pointer, length) -> bytes written or AxiomError
-exit(code)                     -> does not return to user code
-```
-
-The ABI ADR fixes, before any user code depends on them (rule 9):
-- the argument registers;
-- the result encoding: how a byte count and an `AxiomError` code are
-  distinguished, for example a status register plus a value register;
-- the maximum `write` length, as a named `abi` constant.
-
-Unknown syscalls return `InvalidArgument`. `write` rejects oversized requests,
-overflowing ranges, kernel addresses, unmapped pages, non-user mappings,
-incorrect kinds, stale handles, and missing rights before copying.
-
-**Fault containment.** Every exception raised while the saved CS is at CPL 3
-terminates the user context, not just #PF, #GP, #UD, and #DE. That includes,
-for example, #SS from a bad stack pointer, #AC, #OF, #BR, #NM, and the #NP
-from invoking a vector with no IDT entry. Install handlers for every vector a
-user program can reach.
-
-The same faults from CPL 0 keep the existing fatal path, and a double fault
-is always fatal.
-
-The handler only records a structured reason and unwinds to `enter_user`'s
-caller. Cleanup (closing the user's handles, unmapping, and freeing its
-stack) runs there, in task context, never inside the exception handler
-(rule 7).
-
-Validated pages cannot concurrently unmap in M7. State this as the U-series
-rule that makes checked user copies safe without exception fix-ups.
-
-**Test program.** Map a small embedded machine-code program. It writes a known
-line, exits with a known status, and returns control to the kernel shell or test
-harness.
-
-### Acceptance
-
-- Host tests cover user-range boundaries and arithmetic overflow.
-- A positive QEMU case writes through `int 0x80`, exits, and proves the kernel
-  remains responsive.
-- Negative cases cover:
-  - kernel, unmapped, overflowing, and oversized buffers;
-  - stale, wrong-kind, and read-only handles;
-  - an unknown syscall;
-  - contained #PF, #GP (including a privileged instruction), #UD, #DE, and
-    #SS faults.
-- Tests prove the global kernel handle values cannot be used by the user
-  context unless explicitly delegated.
-  - Both tables allocate from slot 0 with generation 1, so a delegated user
-    handle often has the same numeric value as a kernel handle.
-  - The test must use a kernel handle with no counterpart in the user table,
-    and must not assume values are unique across tables (rule 5).
-- Host tests cover the cross-table delegation operation: rights subset,
-  missing `DUPLICATE`, and a full destination table.
-- Existing host and QEMU tests remain green.
-
-### Stop before
-
-ELF parsing, multiple simultaneous processes, preemption, filesystem calls,
-IPC, `syscall`/`sysret`, POSIX, the object arena and `ObjectId` (M9), or moving
-the shell to user space.
-
----
-
-## M8 — validated static ELF program
-
-### Prerequisite
-
-M7 is accepted and all M7 user/fault cases pass.
-
-### Scope
-
-- Add a workspace `user-hello` crate with a bare-metal target and linker script.
-- Use only the shared `abi`; no kernel imports or host services.
-- Build the program before the kernel image and deliver its ELF as the
-  bootloader ramdisk.
-- Put hardware-independent ELF validation in a small `no_std`, host-tested
-  crate.
-- Accept ELF64 little-endian `ET_EXEC`, `EM_X86_64`, and `PT_LOAD` segments.
-- Require page-compatible alignment: `p_offset ≡ p_vaddr (mod 4096)`.
-- Reject:
-  - truncated tables and overflow;
-  - `filesz > memsz`;
-  - segments outside the user window;
-  - W+X segments;
-  - entry points outside executable segments;
-  - overlaps, including segments that share a page, even when their bytes
-    don't overlap. Two segments in one page with different permissions would
-    break W^X or the mapping.
-- Map segments with W^X permissions, zero BSS, map a guarded user stack, and
-  enter through M7.
-
-### Acceptance
-
-- `hello from user mode` is printed through the syscall ABI and returns a
-  known exit status without harming the kernel.
-- Host tests cover every malformed-ELF class above.
-- At least two malformed images are rejected in QEMU.
-- Existing tests remain green.
-
-### Stop before
-
-Dynamic linking, filesystem loading, multiple processes, preemption, POSIX,
-or general-purpose ELF features.
+What M9 and M10 inherit, which the plans below account for:
+- **One address space:** the user window lives in the kernel's own page
+  tables. User pages are unmapped at teardown, but their frames are dropped,
+  not freed (F2).
+- **One context at a time:** the entry and exit machinery in `ring3` holds
+  single global state: the saved kernel stack pointer, an `ACTIVE` flag, the
+  exit result, and `usermode::CURRENT`. The ring-0 entry stack (`RSP0`) is
+  shared.
+- **Run to completion:** `UserContext::run_at` returns only when the program
+  exits or faults. Nothing preempts it.
+- **Frame accounting:** `memory::stats().allocated_frames` counts frames ever
+  handed out, and only grows. It is not a count of frames in use.
+- **Handle tables:** `HandleTable<KernelObject, N>` stores a fixed enum of
+  boot objects. There is no object arena or liveness tracking yet.
 
 ---
 
@@ -372,7 +250,8 @@ or general-purpose ELF features.
 
 ### Prerequisite
 
-M8 loads, runs, and contains one ELF program reliably.
+M8 loads, runs, and contains one ELF program reliably, and the M7 and M8 QEMU
+cases pass.
 
 ### Scope
 
@@ -399,6 +278,30 @@ must:
   unmapped everywhere before reuse;
 - record the allocator change in an ADR.
 
+**Per-process page tables.** An `AddressSpace` gets its own level-4 table.
+- **Kernel half:** it shares the kernel's upper-half entries (256–511) by
+  copying them when the table is created.
+- **Future kernel entries:** a kernel mapping later created in a new upper
+  level-4 entry would be missing from existing address spaces. So either
+  pre-create every kernel-half level-4 entry at boot, or confine new kernel
+  mappings to entries that already exist. Record the rule as an invariant.
+- **Switching:** entering and leaving a program switches CR3. A single CPU
+  needs no TLB shootdown, but unmapping must still invalidate the pages it
+  removes.
+
+**Frame accounting.** Add a frames-in-use statistic, distinct from the
+ever-allocated count. The leak checks below compare frames in use.
+
+**Unmapping returns frames.** `unmap_user_page` currently drops the frame.
+With reclamation, unmapping and address-space destruction must return every
+user frame and every user-half page-table frame, after the TLB invalidation
+and never while any mapping still refers to them.
+
+**Syscalls.** `close` and `duplicate` become syscalls tested from ring 3 with
+the embedded probe program in test kernels. `spawn` and `wait` are kernel
+APIs with the kernel as parent (see the spawn source below). Freeze the new
+numbers and argument conventions in an ABI ADR (rule 9).
+
 **Spawn source.** Until M12 introduces a multi-program initramfs, the only
 program is the ramdisk's `user-hello`. The kernel acts as the parent for
 spawn, wait, and rights checks, spawning the ramdisk image. A user-space
@@ -410,8 +313,12 @@ duplicated handles with equal or reduced rights.
 
 ### Acceptance
 
-- Run and destroy `user-hello` repeatedly without increasing live process,
-  thread, handle, mapping, or frame counts after each cycle.
+- Run and destroy `user-hello` repeatedly (for example 50 times) without
+  increasing live process, thread, handle, mapping, or frames-in-use counts
+  after each cycle. Also run a program that faults, and one rejected by the
+  loader, in the same loop.
+- Kernel-half mappings are identical in every address space, and user pages
+  of one address space are absent from the kernel's own table.
 - A stale process/thread handle fails after object destruction.
 - Handle rights cannot escalate across spawn or duplicate.
 - A parent (the kernel, per the spawn source above) can wait for and retrieve
@@ -434,6 +341,14 @@ M9 can create and destroy independent process/thread objects without leaks.
 
 - Extend the scheduler from borrowed kernel tasks to owned schedulable thread
   contexts.
+- **Replace M7's single-context machinery.** Each thread gets its own kernel
+  stack, installed in `TSS.RSP0` on every switch, and its own saved user
+  register state. The global resume stack pointer, `ACTIVE` flag, and
+  `CURRENT` pointer go away.
+- **Timer entry from ring 3:** the timer handler is currently an
+  `x86-interrupt` function that cannot switch threads. From CPL 3, it needs
+  either a naked entry that saves the full register state, or a
+  "reschedule on return to user" flag checked on a common return path.
 - Preempt user threads on the timer tick. Keep interrupt work minimal, and
   choose the next thread after returning to controlled scheduler code.
 - **Preemption rule:** preempt only when the interrupted context is at CPL 3.
@@ -449,8 +364,12 @@ M9 can create and destroy independent process/thread objects without leaks.
 - Add blocking waits for console input, child exit, and timers.
 - Preserve the existing cooperative kernel-task path or migrate it behind a
   common scheduler interface without rewriting shell logic unnecessarily.
-- Define register/FPU policy. Continue soft-float initially and reject user
-  assumptions not supported by the ABI.
+- **SIMD/FPU policy:** decide it and record it in the ADR. `user-hello` is
+  soft-float, but nothing stops a user program from executing SSE, and the
+  kernel saves no SIMD state. Either disable SIMD for ring 3 (so the
+  resulting #UD or #NM is contained) or save and restore it per thread.
+- **Blocking console reads:** add a `read` syscall, with the same validation
+  rules as `write`, so a user program can block on console input.
 
 ### Acceptance
 
@@ -513,9 +432,18 @@ M11 file syscalls and RAM filesystem tests pass.
 
 ### Scope
 
-- Package multiple validated ELF programs in a deterministic initramfs.
+- Package multiple validated ELF programs in a deterministic initramfs. It
+  replaces M8's single-ELF ramdisk, uses the same `boot-image --ramdisk`
+  delivery, and needs a documented archive format (ADR). Every contained
+  program still passes `elf-check`, and the archive parser is host-tested
+  like `elf-check`.
 - Add program lookup and spawn-by-path without embedding each application in
-  kernel code.
+  kernel code. The kernel shell's `usermode` command becomes a spawn by
+  name.
+- Each user program is a workspace crate built like `user-hello` (its own
+  `build.rs` link arguments and linker script). Factor the shared runtime
+  (`_start`, syscall wrappers, panic handler) into a `no_std` user-runtime
+  crate instead of copying it.
 - Add user ABI/runtime wrappers for process, console, and file operations.
 - Port `shell-core` into a user-space `sh` program.
 - Add small user programs: `hello`, `ls`, `cat`, `write`, `mkdir`, and `stat`.

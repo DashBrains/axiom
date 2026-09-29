@@ -70,7 +70,7 @@ M8 — validated static ELF program: complete
 - **GitHub CI:** hasn't run this work yet (not pushed).
 
 ## Next milestone
-M9 — process and address-space objects; not started. Per the spec, revise `docs/BUILD_SPEC.md` after M8 is accepted, before starting M9 (the post-M7 revision is also outstanding).
+M9 — process and address-space objects, as revised in `docs/BUILD_SPEC.md` after M8 (per-process page tables, frames-in-use accounting, frame return on unmap); not started.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -84,3 +84,4 @@ M9 — process and address-space objects; not started. Per the spec, revise `doc
 - `v0.1.0` tagged (annotated) on `9f7168e` and pushed, which triggers the release workflow
 - `BUILD_SPEC.md` replaced by the post-0.1 roadmap (M7–M23, release horizons 0.2–0.4), with the 0.1 plan archived at `docs/archive/BUILD_SPEC-0.1.0.md`
 - M7 — ring 3 and validated syscall boundary: complete (commit `4122abf`); no post-M7 plan revision
+- M8 — validated static ELF program: complete (commit `e92a6ef`); `BUILD_SPEC.md` then revised for M7–M8 lessons (M9, M10, M12 tightened)
