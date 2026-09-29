@@ -12,7 +12,8 @@
 #   memory        heap and frame-allocator checks pass; success (33)
 #   heap-oom      oversized allocation takes the fatal path; failure (35)
 #   timer         ticks advance and two tasks share the executor; success (33)
-#   shell         scripted serial session, ends with `reboot`; QEMU status 0
+#   shell         scripted serial session (all seven commands), ends with
+#                 `reboot`; QEMU status 0
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -170,6 +171,7 @@ readonly shell_steps=(
     'frobnicate\r'
     'mem\r'
     'uptime\r'
+    'objects\r'
     'clear\r'
 )
 # The boot prompt plus one per step; `reboot` does not prompt.
@@ -262,7 +264,7 @@ check_case() {
             if ((prompts != shell_expected_prompts)); then
                 fail_case "expected $shell_expected_prompts prompts, found $prompts"
             fi
-            expect_lines '^help  echo  clear  mem  uptime  reboot$' 1
+            expect_lines '^help  echo  clear  mem  uptime  objects  reboot$' 1
             expect_lines '^hello$' 1
             expect_lines '^fixed$' 1
             expect_lines '^deleted$' 1
@@ -272,6 +274,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
+            expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0\)$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
             expect_lines '^rebooting$' 1
             ;;

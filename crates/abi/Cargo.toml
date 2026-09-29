@@ -1,0 +1,8 @@
+[package]
+name = "abi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Stable, no_std types shared across Axiom's kernel boundary"
+
+[dependencies]

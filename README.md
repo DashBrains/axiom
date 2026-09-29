@@ -34,7 +34,7 @@ memory summary, starts the 100 Hz timer, and runs the serial shell:
 ```text
 Axiom 0.1
 axiom> help
-help  echo  clear  mem  uptime  reboot
+help  echo  clear  mem  uptime  objects  reboot
 axiom> echo hello
 hello
 axiom>
@@ -47,6 +47,7 @@ axiom>
 | `clear` | Clear the terminal (ANSI) |
 | `mem` | Physical memory and heap statistics |
 | `uptime` | Timer ticks and seconds since the timer started |
+| `objects` | Handle table statistics: slots in use and a count per object kind |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
@@ -82,7 +83,7 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
-| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `clear`, then `reboot` | 0 (reset) |
+| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `clear`, then `reboot` | 0 (reset) |
 
 The `shell` case drives the guest over a FIFO. It sends each line only after
 the previous `axiom> ` prompt appears (`AXIOM_STEP_TIMEOUT`, default 30 s per
@@ -115,6 +116,8 @@ rust-toolchain.toml     pinned nightly toolchain
 crates/kernel/          no_std kernel binary (always built for x86_64-unknown-none)
 crates/boot-image/      host tool: kernel ELF -> UEFI disk image
 crates/shell-core/      no_std line editor, command dispatch, shell session (host-tested)
+crates/abi/             no_std shared types: Handle, Rights, ObjectKind, AxiomError (host-tested)
+crates/handle-table/    no_std bounded handle table with generation/kind/rights checks (host-tested)
 tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases

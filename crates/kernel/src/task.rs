@@ -35,6 +35,15 @@ pub enum SpawnError {
     Full,
 }
 
+/// A full executor is a temporary condition: a slot frees when a task ends.
+impl From<SpawnError> for abi::AxiomError {
+    fn from(error: SpawnError) -> Self {
+        match error {
+            SpawnError::Full => Self::Busy,
+        }
+    }
+}
+
 /// Set by interrupt handlers to request another executor round.
 static WAKE: AtomicBool = AtomicBool::new(false);
 

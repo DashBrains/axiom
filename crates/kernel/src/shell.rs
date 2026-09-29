@@ -5,7 +5,9 @@
 use shell_core::{Command, Console, Invocation, Shell};
 
 use crate::task::{Executor, Task, TaskContext};
-use crate::{arch, clock, console, memory};
+use abi::ObjectKind;
+
+use crate::{arch, clock, console, memory, objects};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
@@ -16,7 +18,7 @@ const MAX_BYTES_PER_POLL: usize = 64;
 /// Handler context. Kernel services are global, so it carries no state.
 pub struct Kernel;
 
-static COMMANDS: [Command<Kernel>; 6] = [
+static COMMANDS: [Command<Kernel>; 7] = [
     Command {
         name: "help",
         summary: "list commands, or describe one: help <command>",
@@ -43,6 +45,11 @@ static COMMANDS: [Command<Kernel>; 6] = [
         run: uptime,
     },
     Command {
+        name: "objects",
+        summary: "report handle table statistics",
+        run: objects,
+    },
+    Command {
         name: "reboot",
         summary: "reset the machine",
         run: reboot,
@@ -66,6 +73,20 @@ fn uptime(inv: &mut Invocation<'_, Kernel>) {
         now.ticks,
         now.millis / 1000,
         now.millis % 1000
+    );
+}
+
+fn objects(inv: &mut Invocation<'_, Kernel>) {
+    let stats = objects::stats();
+    let _ = writeln!(
+        inv.out,
+        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {})",
+        stats.in_use,
+        stats.capacity,
+        stats.count(ObjectKind::Console),
+        stats.count(ObjectKind::Task),
+        stats.count(ObjectKind::MemoryRegion),
+        stats.count(ObjectKind::Channel)
     );
 }
 

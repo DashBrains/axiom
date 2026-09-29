@@ -28,6 +28,31 @@ pub enum MemoryError {
     Map(MapError),
 }
 
+/// Maps memory errors onto the shared ABI error set.
+impl From<MemoryError> for abi::AxiomError {
+    fn from(error: MemoryError) -> Self {
+        match error {
+            MemoryError::AlreadyInitialized | MemoryError::NotInitialized => Self::Busy,
+            MemoryError::MissingPhysicalMemoryMapping => Self::InvalidArgument,
+            MemoryError::OutOfFrames => Self::OutOfMemory,
+            MemoryError::Map(error) => error.into(),
+        }
+    }
+}
+
+/// Maps paging errors onto the shared ABI error set.
+impl From<MapError> for abi::AxiomError {
+    fn from(error: MapError) -> Self {
+        match error {
+            MapError::OutOfFrames => Self::OutOfMemory,
+            MapError::InvalidOffset
+            | MapError::InvalidAddress
+            | MapError::AlreadyMapped
+            | MapError::HugePage => Self::InvalidArgument,
+        }
+    }
+}
+
 impl From<MapError> for MemoryError {
     fn from(error: MapError) -> Self {
         match error {

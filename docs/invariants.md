@@ -136,3 +136,33 @@ changing memory, paging, allocation, or interrupt code.
 - **C4 — Only `arch::reboot` drives the 8042 controller.** It pulses the reset
   line and falls back to a triple fault through an empty IDT. It never
   returns.
+
+## Handles and objects
+
+- **H1 — Handles are opaque tokens.** An `abi::Handle` is a 32-bit value
+  (bits 0–15 slot index, bits 16–31 generation), never a pointer. The
+  `KernelObject` reference it resolves to never leaves the kernel, and the
+  `objects` command prints only counts: no indices, generations, or
+  addresses.
+- **H2 — Every lookup validates in order.** `HandleTable::get` checks that the
+  slot exists and is occupied, and that the generation matches (both
+  `InvalidHandle`). It then checks the kind (`WrongKind`) and the required
+  rights (`AccessDenied`). Close and duplicate apply the same slot and
+  generation check first. Checked by the `handle-table` host tests.
+- **H3 — A stale handle never becomes valid again.** Generations start at 1,
+  so the raw value 0 is never valid. Close bumps the slot's generation. A slot
+  whose generation would wrap past 65535 is retired permanently rather than
+  reused. Checked by the stale-reuse and wraparound host tests.
+- **H4 — Rights never increase.** Duplicate requires `DUPLICATE` on the source
+  and grants a subset of the source's rights; anything else is `AccessDenied`
+  and allocates nothing.
+- **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
+  static array. When it is full, insert and duplicate return `OutOfMemory`.
+- **H6 — Task context only.** The `TABLE` lock is taken only from task context
+  (boot, `objects::stats`), never from interrupt, exception, or panic paths.
+  No other lock is held while it is taken, and `objects` copies the statistics
+  out before printing.
+- **H7 — No liveness or revocation yet.** The boot objects (console, shell
+  task, heap) live forever. Closing a handle affects only that handle: it does
+  not destroy the object or revoke duplicates. ARCHITECTURE.md §4 step 5 is
+  not implemented.

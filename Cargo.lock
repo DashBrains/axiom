@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -177,6 +181,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "handle-table"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -197,7 +208,9 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "bootloader_api",
+ "handle-table",
  "linked_list_allocator",
  "shell-core",
  "spin",
