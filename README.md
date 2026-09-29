@@ -28,14 +28,28 @@ tools/run-qemu.sh
 
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
-the serial port on your terminal. Quit QEMU with `Ctrl-A` then `X`.
+the serial port on your terminal. The kernel prints `Axiom: booted` and then
+halts; quit QEMU with `Ctrl-A` then `X`.
 
 Options:
 
 - `tools/run-qemu.sh --release` for an optimized kernel.
 - `tools/run-qemu.sh -- <qemu args>` to pass extra arguments to QEMU.
 - `OVMF_CODE=/path/to/OVMF_CODE.fd` to override firmware detection.
-- `tools/build-image.sh [--release]` builds the image without booting it.
+- `tools/build-image.sh [--release] [--test]` builds the image without booting
+  it; `--test` enables the kernel's `qemu-test` feature.
+
+## Automated boot test
+
+```sh
+tools/test-serial.sh
+```
+
+Builds a test-mode image (`target/axiom-uefi-debug-test.img`), boots it with
+QEMU's `isa-debug-exit` device, and requires exactly one `Axiom: booted`
+serial line followed by a deterministic QEMU exit (host status 33). It fails
+on timeout (`AXIOM_TEST_TIMEOUT`, default 60 s), any other QEMU status, or a
+missing or repeated banner. The serial log is kept at `target/test-serial.log`.
 
 ## Checks
 
@@ -43,7 +57,8 @@ Options:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo metadata --format-version 1 --no-deps > /dev/null
-tools/build-image.sh
+cargo clippy -p kernel --features qemu-test -- -D warnings
+tools/test-serial.sh
 ```
 
 ## Layout
@@ -55,5 +70,7 @@ crates/kernel/          no_std kernel binary (always built for x86_64-unknown-no
 crates/boot-image/      host tool: kernel ELF -> UEFI disk image
 tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
+tools/test-serial.sh    automated serial boot test
+tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)
 docs/                   spec, status ledger, ADRs
 ```

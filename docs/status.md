@@ -1,44 +1,55 @@
 # Axiom status
 
 ## Current milestone
-M0 — reproducible project scaffold: complete
+M1 — serial boot proof: complete
 
 ## Verified
-- `rustup show active-toolchain` — pass; `nightly-2026-09-27` selected by `rust-toolchain.toml`
-- `cargo fmt --all --check` — pass; no formatting changes
-- `cargo metadata --format-version 1 --no-deps` — pass; workspace members `kernel`, `boot-image`
-- `cargo clippy --workspace --all-targets -- -D warnings` — pass; kernel checked for `x86_64-unknown-none`, `boot-image` for the host
-- `cargo build --workspace` — pass; also builds the `bootloader` UEFI stage (`bootloader-x86_64-uefi.efi`)
-- `tools/build-image.sh` and `tools/build-image.sh --release` — pass; wrote `target/axiom-uefi-{debug,release}.img` (2.1 MiB each)
-- `tools/run-qemu.sh` — pass; QEMU 11.1.1 launched headless with edk2 firmware, serial showed `BdsDxe: starting Boot0001`, `UEFI bootloader started`, and `Jumping to kernel entry point`; the placeholder kernel then spins until QEMU is killed (stopped after 20 s)
-- `cargo test -p test-support` — not run; crate intentionally not created in M0
+- `tools/test-serial.sh` — pass; serial log has exactly one `Axiom: booted` line, and QEMU exited through isa-debug-exit with status 33 in about 3 s with no manual input
+- `tools/test-serial.sh` ×5 plus `tools/test-serial.sh --release` — pass; 6/6 consistent
+- `AXIOM_TEST_TIMEOUT=1 tools/test-serial.sh` — fails as intended (`QEMU did not exit within 1s`, exit 1)
+- `QEMU=false tools/test-serial.sh` — fails as intended (`QEMU exit status 1 (expected 33 ...)`, exit 1)
+- `tools/test-serial.sh` with a fake QEMU that exits 33 but writes no banner, or two banners — fails as intended (`found 0` / `found 2`)
+- `tools/run-qemu.sh` — pass; normal mode printed one `Axiom: booted` after the bootloader handoff, then stayed halted until killed after 12 s
+- `cargo fmt --all --check` — pass
+- `cargo clippy --workspace --all-targets -- -D warnings` — pass
+- `cargo clippy -p kernel --features qemu-test -- -D warnings` — pass
+- `cargo metadata --format-version 1 --no-deps` — pass
+- `tools/build-image.sh --release` — pass
 
 ## Changed
-- `Cargo.toml` — workspace-only manifest (resolver 3, edition 2024, shared package metadata)
-- `Cargo.lock` — locked dependency graph
-- `rust-toolchain.toml` — pins `nightly-2026-09-27` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`, and the `x86_64-unknown-none` target
-- `crates/kernel/Cargo.toml` — `no_std` kernel binary forced to `x86_64-unknown-none`; depends on `bootloader_api =0.11.17`
-- `crates/kernel/src/main.rs` — minimal `bootloader_api` entry point and panic handler that spin; exists only so an image can be built and booted
-- `crates/boot-image/Cargo.toml`, `crates/boot-image/src/main.rs` — host tool wrapping the kernel ELF into a UEFI disk image (`bootloader =0.11.17`, UEFI feature only)
-- `tools/build-image.sh` — builds the kernel and the UEFI image; prints the image path
-- `tools/run-qemu.sh` — the documented build-and-run command; headless QEMU, serial on stdio, OVMF auto-detection or `OVMF_CODE` override
-- `README.md` — host prerequisites with exact versions, one run command, checks, and layout
-- `docs/adr/0001-uefi-image-workflow.md` — image workflow decision
+- `crates/kernel/src/main.rs` — entry point initializes COM1, prints `Axiom: booted`, then halts (normal mode) or exits QEMU with success (`qemu-test`); the panic handler halts
+- `crates/kernel/src/arch/mod.rs` — architecture boundary; re-exports only `halt_forever`, `serial`, and (test mode) `qemu`
+- `crates/kernel/src/arch/x86_64/mod.rs` — `halt_forever` (`cli; hlt` loop)
+- `crates/kernel/src/arch/x86_64/port.rs` — `inb`/`outb`/`outl` port I/O with safety contracts
+- `crates/kernel/src/arch/x86_64/serial.rs` — polled, output-only 16550 COM1 writer (38400 8N1, FIFOs on, interrupts off, `\n` → `\r\n`)
+- `crates/kernel/src/arch/x86_64/qemu.rs` — isa-debug-exit driver (`qemu-test` feature only)
+- `crates/kernel/Cargo.toml` — `qemu-test` feature
+- `tools/build-image.sh` — `--test` flag builds `target/axiom-uefi-<profile>-test.img` with `qemu-test`
+- `tools/qemu-env.sh` — QEMU/OVMF discovery and common machine arguments, moved out of `run-qemu.sh` so both runners share them
+- `tools/run-qemu.sh` — now sources `qemu-env.sh`; behavior unchanged
+- `tools/test-serial.sh` — automated serial boot test with timeout, exit-status, and exact-banner-count checks
+- `README.md` — boot test, updated checks and layout
+- `docs/adr/0002-qemu-test-mode.md` — test-mode and QEMU exit decision
 - `docs/status.md` — this ledger
 
 ## Decisions
-- UEFI image through `bootloader`/`bootloader_api` 0.11.17 (exact pins), UEFI only, with no BIOS image — see [ADR 0001](adr/0001-uefi-image-workflow.md)
-- Kernel uses `forced-target = "x86_64-unknown-none"` instead of `-Z bindeps` or `.cargo/config.toml`, so the root stays workspace-only and `cargo clippy --workspace` works for mixed host/bare-metal crates — ADR 0001
-- A host `boot-image` crate plus shell scripts builds the image, instead of a build-script-driven image, so each step is visible and reproducible
-- `-nographic` QEMU with serial and monitor muxed on stdio (quit with `Ctrl-A X`); OVMF code only as read-only pflash, with no persistent vars store
-- Created only the directories current code needs: no `abi`, `protocol`, `test-support`, `.cargo/config.toml`, `architecture.md`, or `invariants.md` yet
-- Host QEMU installed via Homebrew (`brew install qemu`), which also provides the edk2 firmware
+- Test mode is the compile-time `qemu-test` feature, so normal images never write to the QEMU exit port — see [ADR 0002](adr/0002-qemu-test-mode.md)
+- Exit status 33 (`ExitCode::Success = 0x10` via isa-debug-exit) is the only success status for `test-serial.sh`, since isa-debug-exit cannot produce status 0 — ADR 0002
+- Port I/O uses inline `asm!` instead of the `x86_64` crate, which avoids a new dependency for three instructions
+- `SerialPort::com1` is `unsafe`, with an exclusive-ownership contract; no lock or global console yet, because the spec defers locking until concurrency exists
+- The `Console` trait is not introduced yet: `try_read_byte` is serial input (M5), and M1 only needs a writer
+- The test timeout is a bash watchdog, since macOS has no `timeout(1)`; its default is 60 s and `AXIOM_TEST_TIMEOUT` overrides it
+- The serial capture goes to `target/test-serial.log` through `-serial file:` and is kept for inspecting failures
+- The panic handler only halts; panic diagnostics and a test-mode failure exit belong to M2
 
 ## Known limitations
-- The kernel prints nothing and spins; `tools/run-qemu.sh` never exits on its own (quit with `Ctrl-A X`). Serial output and deterministic exit belong to M1.
-- No automated QEMU test yet; the M0 launch was checked by hand with a 20 s capture.
-- Only verified on macOS arm64; Linux OVMF paths are auto-detected but untested.
-- The `.gitignore` change in the working tree (JetBrains/Junie entries) came from outside this session and is not part of M0.
+- A panic in a test image halts instead of exiting, so the test reports it as a timeout rather than a panic (M2 scope)
+- No IDT exists; `halt_forever` keeps interrupts disabled, and an NMI would fault (M2 scope)
+- The serial writer assumes a 16550-compatible COM1 at `0x3F8`, with no loopback self-test
+- Only verified on macOS arm64 with QEMU 11.1.1; Linux OVMF paths are auto-detected but untested
 
 ## Next milestone
-M1 — serial boot proof; do not start automatically
+M2 — exception and panic foundation; do not start automatically
+
+## History
+- M0 — reproducible project scaffold: complete (commit `3f655f5`)
