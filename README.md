@@ -36,20 +36,32 @@ Options:
 - `tools/run-qemu.sh --release` for an optimized kernel.
 - `tools/run-qemu.sh -- <qemu args>` to pass extra arguments to QEMU.
 - `OVMF_CODE=/path/to/OVMF_CODE.fd` to override firmware detection.
-- `tools/build-image.sh [--release] [--test]` builds the image without booting
-  it; `--test` enables the kernel's `qemu-test` feature.
+- `tools/build-image.sh [--release] [--test] [--test-case NAME]` builds the
+  image without booting it; `--test` enables the kernel's `qemu-test`
+  feature, and `--test-case NAME` enables `test-NAME`.
 
-## Automated boot test
+## Automated QEMU tests
 
 ```sh
-tools/test-serial.sh
+tools/test-serial.sh              # all cases
+tools/test-serial.sh boot panic   # selected cases
 ```
 
-Builds a test-mode image (`target/axiom-uefi-debug-test.img`), boots it with
-QEMU's `isa-debug-exit` device, and requires exactly one `Axiom: booted`
-serial line followed by a deterministic QEMU exit (host status 33). It fails
-on timeout (`AXIOM_TEST_TIMEOUT`, default 60 s), any other QEMU status, or a
-missing or repeated banner. The serial log is kept at `target/test-serial.log`.
+Each case builds its own test-mode image (`target/axiom-uefi-debug-test*.img`),
+boots it with QEMU's `isa-debug-exit` device, and checks the serial log
+(`target/test-serial-CASE.log`) and QEMU's exit status:
+
+| Case | Expected serial output | QEMU status |
+|---|---|---|
+| `boot` | exactly one `Axiom: booted` | 33 (success) |
+| `breakpoint` | `EXCEPTION: BREAKPOINT at 0x…`, then `test breakpoint: returned` | 33 |
+| `panic` | `KERNEL PANIC at …: intentional test panic` | 35 (failure exit) |
+| `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
+| `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
+
+Every case also requires exactly one boot banner. A case fails on timeout
+(`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
+missing output; the script prints the serial log of each failed case.
 
 ## Checks
 
@@ -57,7 +69,9 @@ missing or repeated banner. The serial log is kept at `target/test-serial.log`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo metadata --format-version 1 --no-deps > /dev/null
-cargo clippy -p kernel --features qemu-test -- -D warnings
+for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault; do
+    cargo clippy --workspace --all-targets --features "kernel/$f" -- -D warnings
+done
 tools/test-serial.sh
 ```
 
@@ -66,11 +80,12 @@ tools/test-serial.sh
 ```text
 Cargo.toml              workspace manifest
 rust-toolchain.toml     pinned nightly toolchain
+.cargo/config.toml      per-package feature resolution (see ADR 0001)
 crates/kernel/          no_std kernel binary (always built for x86_64-unknown-none)
 crates/boot-image/      host tool: kernel ELF -> UEFI disk image
 tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
-tools/test-serial.sh    automated serial boot test
+tools/test-serial.sh    automated QEMU test cases
 tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)
 docs/                   spec, status ledger, ADRs
 ```

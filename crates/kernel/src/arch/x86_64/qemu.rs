@@ -16,6 +16,8 @@ const ISA_DEBUG_EXIT_PORT: u16 = 0xF4;
 pub enum ExitCode {
     /// Host status 33.
     Success = 0x10,
+    /// Host status 35.
+    Failure = 0x11,
 }
 
 /// Terminates QEMU with `code`. If the device is absent, the write is

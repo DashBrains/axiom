@@ -31,9 +31,21 @@ inside a build script.
 
 ## Consequences
 
-- No `-Z bindeps` and no `.cargo/config.toml` are required.
+- No `-Z bindeps` is required.
 - The workspace depends on the unstable `per-package-target` cargo feature; if
   it changes, fall back to building the kernel with an explicit `--target` and
   excluding it from `default-members`.
 - Building the image requires network access on the first build, because the
   `bootloader` build script compiles its UEFI stage from crates.io.
+
+## Update (M2): per-package feature resolution
+
+`forced-target` does not separate dependency features by target. Once the
+kernel gained `x86_64` (which depends on `bitflags`), the host-only
+`bitflags/std` feature enabled through `boot-image` → `bootloader` →
+`tempfile` → `rustix` was unified into the kernel's bare-metal copy, and
+`cargo build --workspace` failed. `.cargo/config.toml` now enables the nightly
+`feature-unification = "package"` resolver setting, so each package gets only
+the features that it and its own dependencies request. If that setting
+changes, the fallback above (explicit `--target`, kernel outside
+`default-members`) still applies.

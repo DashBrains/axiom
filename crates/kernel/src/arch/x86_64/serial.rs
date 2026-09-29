@@ -1,4 +1,11 @@
 //! Minimal polled, output-only 16550 UART driver for COM1.
+//!
+//! A `SerialPort` holds nothing but the port base, and every access is port
+//! I/O, so two handles writing at once can only interleave bytes; they cannot
+//! corrupt memory. Normal code goes through the locked `console`; exception
+//! and panic paths may use [`SerialPort::com1_emergency`].
+
+use core::fmt;
 
 use super::port::{inb, outb};
 
@@ -21,7 +28,7 @@ const FIFO_ENABLE_CLEAR: u8 = 0xC7;
 const MODEM_DTR_RTS: u8 = 0x03;
 const LINE_STATUS_TX_EMPTY: u8 = 1 << 5;
 
-/// Exclusive handle to a UART's registers.
+/// Handle to a UART's registers.
 pub struct SerialPort {
     base: u16,
 }
@@ -31,13 +38,14 @@ impl SerialPort {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that no other code accesses COM1's registers
-    /// while the returned value exists (at most one `SerialPort` for COM1).
+    /// Call at most once, before any other COM1 access. No other code may use
+    /// COM1 while it is being reprogrammed.
     pub unsafe fn com1() -> Self {
         let port = Self { base: COM1_BASE };
         let [divisor_low, divisor_high] = BAUD_DIVISOR.to_le_bytes();
-        // SAFETY: the caller grants exclusive access to COM1; these writes
-        // only reconfigure the UART and leave its interrupts disabled.
+        // SAFETY: the caller guarantees nothing else uses COM1 during
+        // initialization; these writes only reconfigure the UART and leave its
+        // interrupts disabled.
         unsafe {
             port.write_reg(REG_INTERRUPT_ENABLE, 0x00);
             port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_DLAB);
@@ -48,6 +56,18 @@ impl SerialPort {
             port.write_reg(REG_MODEM_CONTROL, MODEM_DTR_RTS);
         }
         port
+    }
+
+    /// Returns a COM1 handle without reinitializing the UART, for exception
+    /// and panic paths that must not wait for the console lock.
+    ///
+    /// # Safety
+    ///
+    /// COM1 port I/O cannot violate memory safety, but the caller accepts
+    /// that output may interleave with another handle's, or be garbled if
+    /// COM1 is still being initialized.
+    pub unsafe fn com1_emergency() -> Self {
+        Self { base: COM1_BASE }
     }
 
     /// Writes `text`, translating `\n` to `\r\n` for serial terminals.
@@ -61,8 +81,8 @@ impl SerialPort {
     }
 
     fn write_byte(&mut self, byte: u8) {
-        // SAFETY: `self` owns this UART exclusively (see `com1`). Polling the
-        // line status and writing the data register touch no memory. A
+        // SAFETY: COM1 has been initialized (see the constructors). Polling
+        // the line status and writing the data register touch no memory. A
         // missing UART reads as 0xFF, so the loop cannot spin forever.
         unsafe {
             while inb(self.base + REG_LINE_STATUS) & LINE_STATUS_TX_EMPTY == 0 {
@@ -74,9 +94,16 @@ impl SerialPort {
 
     /// # Safety
     ///
-    /// `self` must own this UART exclusively.
+    /// `self.base` must be a UART the caller may program.
     unsafe fn write_reg(&self, reg: u16, value: u8) {
         // SAFETY: forwarded from this function's contract.
         unsafe { outb(self.base + reg, value) };
+    }
+}
+
+impl fmt::Write for SerialPort {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        SerialPort::write_str(self, text);
+        Ok(())
     }
 }

@@ -3,7 +3,14 @@
 
 mod x86_64;
 
+#[cfg(not(feature = "qemu-test"))]
 pub use self::x86_64::halt_forever;
 #[cfg(feature = "qemu-test")]
 pub use self::x86_64::qemu;
-pub use self::x86_64::serial;
+#[cfg(any(
+    feature = "test-breakpoint",
+    feature = "test-page-fault",
+    feature = "test-double-fault"
+))]
+pub use self::x86_64::testing;
+pub use self::x86_64::{init, serial};

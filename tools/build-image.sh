@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Build the kernel and wrap it into a UEFI-bootable disk image.
 #
-# Usage: tools/build-image.sh [--release] [--test]
-#   --test  build with the `qemu-test` feature (exits QEMU via isa-debug-exit)
+# Usage: tools/build-image.sh [--release] [--test] [--test-case NAME]
+#   --test            build with the `qemu-test` feature (exits QEMU via
+#                     isa-debug-exit) for the plain boot test
+#   --test-case NAME  build test case NAME (kernel feature `test-NAME`)
 # Prints the path of the generated image on the last line of stdout.
 set -euo pipefail
 
@@ -22,8 +24,17 @@ while (($#)); do
             suffix="-test"
             cargo_args+=(--features qemu-test)
             ;;
+        --test-case)
+            if (($# < 2)); then
+                echo "error: --test-case needs a name" >&2
+                exit 2
+            fi
+            suffix="-test-$2"
+            cargo_args+=(--features "test-$2")
+            shift
+            ;;
         *)
-            echo "usage: $0 [--release] [--test]" >&2
+            echo "usage: $0 [--release] [--test] [--test-case NAME]" >&2
             exit 2
             ;;
     esac
