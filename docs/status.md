@@ -58,7 +58,7 @@ M6 — typed objects and handles: complete
 - Only verified on macOS arm64 with QEMU 11.1.1
 
 ## Next milestone
-M7 — ring 3 and the syscall path (post-0.1); do not start automatically. Per the spec, the post-M6 `BUILD_SPEC.md` revision comes first.
+M7 — ring 3 and the syscall path (post-0.1), as revised in `docs/BUILD_SPEC.md` after M6 (upper-half kernel layout first, `int 0x80` syscalls, user-fault containment); do not start automatically
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -67,3 +67,4 @@ M7 — ring 3 and the syscall path (post-0.1); do not start automatically. Per t
 - M3 — memory foundation: complete (commit `efc81cc`); `BUILD_SPEC.md` then revised for M4–M7 (commit `c66916c`)
 - M4 — timer and cooperative execution: complete (commit `6145e1f`); no post-M4 plan revision
 - M5 — interactive serial shell: complete (commit `4c11799`); `BUILD_SPEC.md` then revised, splitting the old M7 into M7 and M8 (commit `f487393`)
+- M6 — typed objects and handles: complete (commit `a9415ac`); Axiom 0.1 reached; `BUILD_SPEC.md` then revised for the post-0.1 horizon (M7, M8)
