@@ -43,6 +43,10 @@ hello
 axiom>
 ```
 
+`Axiom 0.1` is the user-facing banner printed before the first prompt. The
+machine-checked boot marker stays `Axiom: booted`, and the `boot` test case
+keeps asserting that it appears exactly once.
+
 Target: `x86_64`, UEFI boot, QEMU, serial console.  Defer GUI, networking,
 disk filesystems, USB, SMP, POSIX, and hardware-driver breadth.
 
@@ -50,16 +54,18 @@ disk filesystems, USB, SMP, POSIX, and hardware-driver breadth.
 
 ## Design decisions
 
-| Area | Prototype decision | Why |
-|---|---|---|
-| Language | Rust nightly, narrowly scoped `unsafe` | Makes low-level work possible while containing memory-unsafety |
-| Boot | UEFI, `bootloader` crate, QEMU/OVMF | Faster initial development than writing an in-house boot protocol |
-| Platform | x86_64 only | Avoids multi-architecture work before core invariants exist |
-| Console | UART/serial as primary; optional framebuffer later | Reliable under QEMU and easy to test/capture |
-| Execution | Kernel-resident cooperative tasks initially | Gets an interactive shell working before user-mode/ELF complexity |
-| Kernel shape | Small, modular monolithic prototype evolving toward service isolation | A practical bootstrap path; do not pretend it is a microkernel on day one |
-| Memory | Bump allocator first; frame allocator + paging second | Establishes bootability before sophisticated allocation |
-| Interface | Internal typed handles and explicit error values | Preserves the eventual object/capability direction |
+| Area | Prototype decision | Why | Record |
+|---|---|---|---|
+| Language | Rust nightly (pinned), narrowly scoped `unsafe` | Makes low-level work possible while containing memory-unsafety | `rust-toolchain.toml` |
+| Boot | UEFI via `bootloader` 0.11 and a host `boot-image` tool; QEMU/OVMF | Faster than an in-house boot protocol; every build step stays visible | ADR 0001 |
+| Platform | x86_64 only | Avoids multi-architecture work before core invariants exist | — |
+| Console | COM1 serial first; framebuffer optional later | Reliable under QEMU and easy to capture | ADR 0003 |
+| Exceptions | IDT plus a GDT/TSS whose IST stack serves double faults; fatal exceptions use the panic path | Stack overflow is diagnosable; one fatal reporter | ADR 0003 |
+| Memory | Frame allocator + paging over the bootloader's physical-memory mapping; fixed linked-list heap | Real frame ownership from the start; heap with free/reuse | ADR 0004, `invariants.md` |
+| Testing | One QEMU image per test case, selected by a `test-*` feature; `isa-debug-exit` status 33/35 | Deterministic, scriptable pass/fail | ADR 0002, ADR 0003 |
+| Execution | Kernel-resident cooperative tasks initially | Gets an interactive shell working before user-mode/ELF complexity | — |
+| Kernel shape | Small, modular monolithic prototype evolving toward service isolation | A practical bootstrap path; do not pretend it is a microkernel on day one | ARCHITECTURE.md |
+| Interface | Internal typed handles and explicit error values | Preserves the eventual object/capability direction | — |
 
 ### Non-negotiable rules
 
@@ -69,6 +75,7 @@ disk filesystems, USB, SMP, POSIX, and hardware-driver breadth.
 4. Keep architecture-specific code below a narrow `arch/x86_64` boundary.
 5. Use versioned traits/protocol types at service boundaries; do not couple modules through private structures.
 6. Optimize only after a reproducible benchmark exists.
+7. Changes to memory, paging, allocation, or interrupt-context rules update `docs/invariants.md` in the same milestone.
 
 ---
 
@@ -104,29 +111,34 @@ throwing away the earliest work.
 
 ## Repository layout
 
+Current layout, with planned additions marked:
+
 ```text
 axiom/
 ├── Cargo.toml                 # workspace only
-├── rust-toolchain.toml        # pinned nightly and components
-├── .cargo/config.toml         # target and runner configuration
+├── rust-toolchain.toml        # pinned nightly, components, x86_64-unknown-none
+├── .cargo/config.toml         # per-package feature unification (ADR 0001)
 ├── crates/
-│   ├── kernel/                # no_std kernel entry point
+│   ├── kernel/                # no_std kernel binary, forced to x86_64-unknown-none
 │   │   └── src/
-│   │       ├── main.rs
-│   │       ├── arch/x86_64/
-│   │       ├── boot.rs
-│   │       ├── console.rs
-│   │       ├── interrupts.rs
-│   │       ├── memory.rs
-│   │       ├── objects.rs
-│   │       ├── task.rs
-│   │       └── shell.rs
-│   ├── abi/                   # stable, no_std shared types only
-│   ├── protocol/              # future IPC request/response schemas
-│   └── test-support/          # host-side parsing/unit-test helpers
+│   │       ├── main.rs        # boot orchestration and panic handler only
+│   │       ├── arch/x86_64/   # port I/O, serial, GDT/TSS, IDT, paging, QEMU exit
+│   │       ├── console.rs     # locked COM1 console and exception-safe writer
+│   │       ├── memory.rs      # frame allocator, heap, stats (+ memory/)
+│   │       ├── qemu_tests.rs  # feature-selected QEMU test cases (+ qemu_tests/)
+│   │       ├── task.rs        # planned (M4)
+│   │       ├── clock.rs       # planned (M4)
+│   │       ├── shell.rs       # planned (M5)
+│   │       └── objects.rs     # planned (M6)
+│   ├── boot-image/            # host tool: kernel ELF -> UEFI disk image
+│   ├── abi/                   # planned (M6): stable, no_std shared types only
+│   ├── protocol/              # planned (post-0.1): IPC request/response schemas
+│   └── <logic crates>/        # planned (M5+): hardware-independent, host-testable
 ├── tools/
-│   ├── run-qemu.sh
-│   └── test-serial.sh
+│   ├── build-image.sh         # kernel + UEFI image (--release, --test, --test-case)
+│   ├── qemu-env.sh            # shared QEMU/OVMF discovery
+│   ├── run-qemu.sh            # the documented build-and-run command
+│   └── test-serial.sh         # QEMU test-case runner
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── BUILD_SPEC.md
@@ -136,8 +148,17 @@ axiom/
 └── README.md
 ```
 
+Interrupt and timer hardware code lives under `arch/x86_64/`. Add an
+arch-neutral module (for example `clock.rs`) only for state that non-arch code
+consumes.
+
 Keep `abi` deliberately boring: handle values, rights bitflags, errors, and
 wire-safe request types.  It must not import kernel implementation modules.
+
+The kernel crate cannot run host tests: it is forced to a bare-metal target
+and its binary has `test = false` (ADR 0001). Hardware-independent logic that
+deserves unit tests (line editing, command parsing, handle tables) goes in
+small `no_std` library crates that also build for the host.
 
 ---
 
@@ -194,24 +215,58 @@ history in Git and ADRs rather than keeping obsolete milestone text here.
 
 ## Current milestone plan and acceptance tests
 
-**Initial state:** M0–M7 are planned and not complete. `docs/status.md` becomes
-the source of current state once work begins. This table is a planning horizon,
-not a permanent roadmap.
+**Current state:** M0–M3 are complete (see `docs/status.md`). M4–M7 are
+planned and not started. This table is a planning horizon, not a permanent
+roadmap.
 
 | Milestone | Build | Visible proof | Explicitly defer |
 |---|---|---|---|
-| M0 | Workspace, toolchain, image builder, QEMU runner | One documented command builds and starts QEMU | Kernel features |
-| M1 | UEFI entry, serial output, controlled QEMU exit | Script observes `Axiom: booted` | Input and allocation |
-| M2 | Exceptions, IDT, panic path | Intentional breakpoint returns; panic test reports success | IRQ devices and recovery |
-| M3 | Memory-map parsing, frame allocator, small heap | Frame and allocation tests pass in QEMU | Swapping and reclamation |
-| M4 | Timer IRQ and cooperative executor | Two tasks make progress; uptime advances | Preemption and SMP |
-| M5 | Serial input, line editor, command shell | Script executes `help` and `echo hello` | Files and external programs |
-| M6 | Typed object and handle table | Rights/stale-handle tests pass; `objects` works | Delegation and IPC |
+| M0 ✓ | Workspace, toolchain, image builder, QEMU runner | One documented command builds and starts QEMU | Kernel features |
+| M1 ✓ | UEFI entry, serial output, controlled QEMU exit | Script observes `Axiom: booted` | Input and allocation |
+| M2 ✓ | Exceptions, IDT, panic path | Intentional breakpoint returns; panic test reports success | IRQ devices and recovery |
+| M3 ✓ | Memory-map parsing, frame allocator, small heap | Frame and allocation tests pass in QEMU | Swapping and reclamation |
+| M4 | PIT timer IRQ and cooperative executor | Two tasks make progress; uptime advances | Preemption and SMP |
+| M5 | Serial input, line editor, command shell, interactive test harness | Script executes `help` and `echo hello` | Files and external programs |
+| M6 | `abi` crate, typed object and handle table | Rights/stale-handle tests pass; `objects` works | Delegation and IPC |
 | M7 | Ring 3, syscall path, static ELF `hello` | User program prints and exits without kernel failure | POSIX and dynamic linking |
 
 Under the current plan, M0–M6 define Axiom 0.1 and M7 is the first post-0.1
 architecture milestone. This boundary may change when the plan is revised, but
 M7 must not begin unless its then-current prerequisites are verified.
+
+---
+
+## Completed milestones
+
+The original instructions for these milestones are in Git history
+(`git show c46f585:docs/BUILD_SPEC.md`). What they left behind:
+
+| Milestone | Commit | Result | Record |
+|---|---|---|---|
+| M0 — reproducible scaffold | `3f655f5` | Pinned nightly, workspace, `boot-image`, `tools/run-qemu.sh` | ADR 0001 |
+| M1 — serial boot proof | `1fb7770` | COM1 writer, `Axiom: booted`, test-mode QEMU exit, `tools/test-serial.sh` | ADR 0002 |
+| M2 — exceptions and panic | `91aafc1` | GDT/TSS with IST, IDT (breakpoint, page fault, double fault), allocation-free panic path, locked console | ADR 0003 |
+| M3 — memory foundation | `efc81cc` | Usable-only frame allocator with `Frame` tokens, add-only paging, 256 KiB heap, `memory::stats()` | ADR 0004, `invariants.md` |
+
+QEMU test cases that must stay green: `boot`, `breakpoint`, `panic`,
+`page-fault`, `double-fault`, `memory`, `heap-oom`.
+
+### Lessons carried forward
+
+- **QEMU exit statuses:** `isa-debug-exit` cannot produce status 0. Test success
+  is 33, and the panic path's failure is 35. The exit device is compiled only
+  into test images (ADR 0002).
+- **Shared crates:** a dependency shared by the kernel and host crates can leak
+  host-only features (such as `std`) into the kernel. Per-package feature
+  unification in `.cargo/config.toml` handles this; keep it when adding
+  dependencies.
+- **Host scripts:** tools must run under macOS bash 3.2. That means no
+  `timeout(1)`, no associative arrays, and guarded empty-array expansion under
+  `set -u`.
+- **Mutation checks:** for invariant-checking tests, break the invariant on
+  purpose once and confirm the test fails before trusting it (done in M3).
+- **Clean builds:** verify from a clean `cargo clean` build, because a cached
+  build can hide feature-unification or dependency problems.
 
 ---
 
@@ -226,9 +281,11 @@ pub trait Console {
 }
 ```
 
-Start with serial UART.  Wrap it behind a lock only after interrupts or
-multiple tasks can write concurrently.  Shell input must handle backspace,
-Enter, empty lines, and a fixed maximum line length without allocation.
+Output is implemented: a spin-locked global COM1 console (`console.rs`), plus
+`force_write_fmt` for exception and panic paths, which never waits for the
+lock (ADR 0003). Input (`try_read_byte`) arrives in M5. Shell input must handle
+backspace, Enter, empty lines, and a fixed maximum line length without
+allocation.
 
 ### Tasks
 
@@ -262,11 +319,16 @@ missing rights.  Treat handles as opaque values, never pointers.
 
 ### Errors
 
-Use a small structured error enum across module boundaries:
+Target shared error enum, introduced in `abi` in M6:
 
 ```rust
 pub enum AxiomError { InvalidHandle, AccessDenied, OutOfMemory, Busy, InvalidArgument }
 ```
+
+Until then, subsystems return their own structured enums (`MemoryError`,
+`MapError`). From M6 on, they convert to `AxiomError` at the `abi` boundary
+(for example, `OutOfFrames` → `OutOfMemory`) and keep their detailed enums
+internally.
 
 Avoid `unwrap()` in kernel paths except in tests that intentionally halt.
 
@@ -276,26 +338,26 @@ Avoid `unwrap()` in kernel paths except in tests that intentionally halt.
 
 ```text
 UEFI firmware
-  -> bootloader loads kernel
-  -> kernel configures serial + IDT + memory
-  -> kernel prints banner
-  -> kernel starts timer and task executor
-  -> ShellTask reads a line
+  -> bootloader loads kernel, maps all physical memory
+  -> kernel: console -> GDT/TSS/IDT -> memory (frames, paging, heap)   [done]
+  -> kernel prints `Axiom: booted` and the memory summary               [done]
+  -> kernel starts timer and task executor                              [M4]
+  -> ShellTask prints `Axiom 0.1`, reads a line                         [M5]
   -> command dispatches to an in-kernel service
   -> result prints to serial
 ```
 
 Initial commands:
 
-| Command | Behavior |
-|---|---|
-| `help` | List supported commands |
-| `echo <text>` | Print text |
-| `clear` | Emit ANSI clear sequence |
-| `mem` | Report discovered/allocated memory statistics |
-| `uptime` | Report timer ticks and elapsed time |
-| `objects` | Show debug view of object/handle table |
-| `reboot` | Exit QEMU initially; real reset later |
+| Command | Behavior | Data source |
+|---|---|---|
+| `help` | List supported commands | command table |
+| `echo <text>` | Print text | — |
+| `clear` | Emit ANSI clear sequence | — |
+| `mem` | Report discovered/allocated memory statistics | `memory::stats()` (M3) |
+| `uptime` | Report timer ticks and elapsed time | clock (M4) |
+| `objects` | Show debug view of object/handle table | handle table (M6) |
+| `reboot` | Reset the machine (QEMU exits under `-no-reboot`) | — |
 
 The shell must be a command dispatcher, not a pile of `if` statements in the
 kernel entry point.  Use a `Command` trait or static command table.
@@ -304,28 +366,41 @@ kernel entry point.  Use a `Command` trait or static command table.
 
 ## Development environment
 
-Install only what the current milestone requires.  A reasonable initial set:
+Documented in `README.md` with exact versions:
 
 ```text
-Rust nightly + rust-src + llvm-tools-preview
-cargo bootimage (or current bootloader image workflow)
-QEMU system x86_64
-OVMF firmware
+rustup, which installs the pinned nightly from rust-toolchain.toml
+  (rust-src, llvm-tools-preview, rustfmt, clippy, x86_64-unknown-none)
+QEMU (qemu-system-x86_64) with x86_64 edk2/OVMF firmware
+bash 3.2 or newer
 ```
 
-Use a pinned `rust-toolchain.toml`.  Record exact tool versions in the README.
-The run command must direct serial output to the host terminal and disable
-graphics unless debugging framebuffer work.
+The run command directs serial output to the host terminal and disables
+graphics.
 
-Suggested checks:
+Required checks before declaring a milestone complete:
 
 ```text
-cargo fmt --check
-cargo clippy --workspace --all-targets
-cargo test -p test-support
-tools/run-qemu.sh
-tools/test-serial.sh   # assert banner and shell command output
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features kernel/<f> -- -D warnings   # every test-* feature
+cargo test --workspace --exclude kernel      # once host-testable crates exist (M5+)
+tools/build-image.sh --release
+tools/test-serial.sh                         # every QEMU case
+tools/run-qemu.sh                            # normal boot, checked by hand for panics
 ```
+
+### Adding a QEMU test case
+
+1. Add a `test-<name> = ["qemu-test"]` kernel feature and count it in the
+   at-most-one check in `qemu_tests.rs`.
+2. Implement the case in `qemu_tests.rs` (or `qemu_tests/<name>.rs`). Success
+   ends in `ExitCode::Success` (33); expected fatal behavior ends in the panic
+   path (35).
+3. Add the case to `tools/test-serial.sh`, with its expected status and exact
+   line patterns, and to the README table.
+4. Assert on counts and exact lines, never on wall-clock time. QEMU's TCG
+   clock does not run in real time.
 
 ---
 
@@ -335,137 +410,217 @@ Each subsection is the complete scope for one agent run. The short invocation
 under “How to use this document” is sufficient; the agent reads the relevant
 subsection here.
 
-### M0 — reproducible project scaffold
-
-**Prerequisite:** Empty or newly initialized repository.
-
-Build the Cargo workspace, pin the Rust nightly toolchain and required
-components, select a maintained UEFI-compatible boot/image workflow, and add a
-headless QEMU runner. Create the directory skeleton only where current code
-needs it. Document exact host prerequisites and one build/run command. Create
-`docs/status.md` and record exact versions chosen.
-
-**Acceptance:** Formatting and workspace metadata checks pass; the image build
-completes; QEMU can be launched by the documented command. A kernel banner is
-not required yet.
-
-**Stop before:** Serial driver, allocator, interrupts, shell, or user mode.
-
-### M1 — serial boot proof
-
-**Prerequisite:** M0 is verified.
-
-Implement the UEFI x86_64 kernel entry point and the smallest COM1 serial
-writer. Print `Axiom: booted`, then reach a safe halt loop. Add a test-mode
-QEMU exit device so automation can terminate deterministically. Add
-`tools/test-serial.sh` (or a portable equivalent) that fails on timeout,
-nonzero QEMU status, or missing banner.
-
-**Acceptance:** The serial test captures exactly one boot banner and exits
-without manual input. Normal run mode may remain halted for inspection.
-
-**Stop before:** Serial input, heap allocation, IDT, timer, or shell.
-
-### M2 — exception and panic foundation
-
-**Prerequisite:** M1 serial test passes unchanged.
-
-Create the GDT/TSS only if required by the selected interrupt design, install
-an IDT, and add handlers for breakpoint, page fault, and double fault. The
-panic handler must print useful diagnostics without heap allocation and then
-exit QEMU in test mode or halt in normal mode. Keep handlers minimal. Add a
-QEMU test for an intentional breakpoint and a separately selected panic test;
-normal boot must not deliberately panic.
-
-**Acceptance:** Normal boot still passes M1; breakpoint returns safely; the
-panic path prints a recognizable message and terminates deterministically.
-
-**Stop before:** Hardware IRQs, timer scheduling, heap, or input.
-
-### M3 — memory foundation
-
-**Prerequisite:** M2 tests pass.
-
-Parse the bootloader memory map into a physical-frame allocator that excludes
-reserved regions. Establish the kernel's paging abstraction without remapping
-unrelated memory. Add a small heap using a simple allocator appropriate for a
-prototype. Define and document invariants for frame ownership, mapping
-lifetimes, and allocator initialization. Ensure allocation failure returns an
-error or enters a documented fatal path; never invoke undefined behavior.
-
-**Acceptance:** QEMU tests allocate/free representative values, allocate
-enough objects to cross multiple frames, and verify that reserved frames are
-never handed out. The boot and exception tests remain green. The `mem` data
-source exists, even though the shell does not yet expose it.
-
-**Stop before:** Swapping, demand paging, NUMA, general user mappings, or a
-sophisticated production allocator.
-
 ### M4 — timer and cooperative execution
 
-**Prerequisite:** M3 tests pass.
+**Prerequisite:** `tools/test-serial.sh` passes every current case.
 
-Configure one QEMU-supported timer source and its interrupt routing. The ISR
-may acknowledge the interrupt and update atomics or enqueue a wake event; it
-must not allocate, print, or run arbitrary task code. Implement a small
-cooperative executor with a fixed or bounded task set. Run two deterministic
-test tasks and maintain monotonic tick/uptime state.
+**Timer source.** Use the legacy 8259 PIC pair with the PIT:
+- Remap the PICs to vectors 32–47 and mask every line except IRQ 0.
+- Program the PIT at a documented rate (100 Hz is suggested).
 
-**Acceptance:** A QEMU test proves timer ticks increase and both tasks make
-progress without starving each other. All earlier tests remain green.
+This needs only port I/O, so paging stays unchanged. First confirm that
+IRQ 0 is actually delivered after `ExitBootServices` under OVMF. If it is not,
+stop and revise the plan. The alternative, a LAPIC timer, needs an MMIO
+mapping API that the paging layer does not have yet (it maps only owned RAM
+frames; invariants F4 and P3).
 
-**Stop before:** Preemption, priorities, SMP, async ecosystem integration, or
-user threads.
+**Interrupt handler.** The IRQ 0 handler:
+- increments an atomic tick counter;
+- optionally sets a wake flag;
+- sends EOI.
+
+It must not allocate, print, take the console, `MEMORY`, or heap locks, or
+run task code (invariant A5). Handle spurious IRQ 7/15 correctly.
+
+**Enabling interrupts.** Interrupts are now enabled in normal execution.
+- **Fatal path:** keeps `cli; hlt`.
+- **Executor idle:** uses an atomic `sti; hlt` sequence, so a tick cannot be
+  lost between checking for work and halting.
+- **Shared state:** state shared with the handler is atomic. If a lock is ever
+  shared with an interrupt handler, it must be taken with interrupts disabled.
+- **Invariants:** record these rules in `docs/invariants.md`.
+
+**Executor.**
+- **Scheduling:** a fixed-capacity, round-robin cooperative executor over the
+  `Task` trait. A task that returns `true` is retired.
+- **Clock:** a monotonic tick and uptime data source that the future `uptime`
+  command will use.
+- **Normal boot:** starts the executor and idles with interrupts enabled; it
+  has no demo tasks.
+
+**Acceptance:**
+- A new QEMU case (for example `timer`) runs two deterministic tasks. Each
+  counts its polls and yields. The case stops once the tick count reaches a
+  threshold (for example, 10 ticks).
+- The case asserts that:
+  - ticks strictly increased;
+  - uptime never decreased across reads;
+  - both tasks made progress;
+  - neither task starved: under round-robin, their poll counts differ by at
+    most one.
+- It prints one summary line, which the runner checks.
+- Every earlier case stays green.
+- Normal boot still prints the banner and memory line, does not panic, and
+  idles.
+- An ADR records the timer choice, and `invariants.md` gains the
+  interrupt-context rules.
+
+**Stop before:** Preemption, priorities, SMP, APIC/HPET, async ecosystem
+integration, or user threads.
 
 ### M5 — interactive serial shell
 
-**Prerequisite:** M4 tests pass.
+**Prerequisite:** `tools/test-serial.sh` passes every current case, including
+the M4 timer case.
 
-Add interrupt-driven or safely polled serial input, a bounded line editor, and
-a shell task. Support printable ASCII, backspace, Enter, empty lines, excess
-input without buffer corruption, and repeated commands. Use a static command
-registry or a small command trait. Implement `help`, `echo`, `clear`, `mem`,
-`uptime`, and `reboot`. `reboot` may use the QEMU exit device in the prototype.
+**Input.** Implement `try_read_byte` in one of two ways:
+- poll COM1's data-ready bit from the shell task (the simplest option with a
+  cooperative executor);
+- use the COM1 IRQ, with its handler filling a fixed-size ring buffer (no
+  allocation).
 
-**Acceptance:** An automated session observes `axiom>`, sends `help` and
-`echo hello`, verifies their output, exercises backspace and an overlong line,
-and exits cleanly. No command logic lives in the kernel entry point.
+**Line editor.** A fixed buffer (128 bytes is suggested) with these rules:
+- **Printable ASCII:** echoed.
+- **Backspace:** `0x08` or `0x7F` erases with `\b \b`.
+- **Enter:** `\r` or `\n` ends a line, and `\r\n` counts as one Enter.
+- **Other control bytes:** ignored.
+- **Overflow:** input past the buffer is dropped without corrupting it. On
+  Enter, the line is reported as too long and not executed.
+
+Put the line editor and command parser in a hardware-independent `no_std`
+library crate, and unit-test the edge cases on the host.
+
+**Commands.** Use a static command table of name, help text, and handler.
+- **Set:** `help`, `echo`, `clear`, `mem` (from `memory::stats()`), `uptime`
+  (from the M4 clock), and `reboot`.
+- **Banner:** print `Axiom 0.1` before the first prompt; `Axiom: booted`
+  remains the boot marker.
+- **`reboot`:** the exit device is test-only (ADR 0002), so `reboot` resets the
+  machine instead: pulse the 8042 reset line (port `0x64` ← `0xFE`), with a
+  deliberate triple fault as fallback. The runners use `-no-reboot`, so QEMU
+  then exits with status 0. Using the exit device instead requires revising
+  ADR 0002.
+
+**Test harness.** `tools/test-serial.sh` currently only captures output
+(`-serial file:`, stdin from `/dev/null`). Add a bidirectional mode with no new
+host dependencies, for example QEMU `-serial pipe:` FIFOs driven from bash.
+Wait for each `axiom> ` prompt before sending the next line, apply a timeout to
+every step, and keep the full transcript as the case's log.
+
+**Acceptance:**
+- A `shell` case:
+  - sees `Axiom 0.1` and `axiom> `;
+  - `help` lists exactly the six M5 commands;
+  - `echo hello` prints `hello`;
+  - a line corrected with backspace runs as corrected;
+  - an empty line re-prompts;
+  - an overlong line produces the documented error, and the next command
+    still works;
+  - `mem` and `uptime` print their data;
+  - `reboot` ends QEMU with status 0 within the timeout.
+- Host unit tests for the line editor and parser pass.
+- No command logic lives in the kernel entry point.
+- Every earlier case stays green.
 
 **Stop before:** Filesystem, keyboard driver, pipelines, scripting language,
 external executables, or user mode.
 
 ### M6 — typed objects and handles
 
-**Prerequisite:** M5 shell test passes.
+**Prerequisite:** `tools/test-serial.sh` passes every current case, including
+`shell`.
 
-Implement opaque `Handle` values, `ObjectKind`, rights flags, generations, and
-a bounded handle table returning `AxiomError`. A handle is an index/generation
-token, never a pointer. Validate slot, generation, type, and rights on every
-lookup. Implement close and restricted duplicate operations. Expose only a
-debug `objects` shell command with non-sensitive table statistics.
+**The `abi` crate.** Create `crates/abi` as `no_std` and host-buildable, with
+no kernel imports. It holds:
+- `Handle(u32)`, an opaque token with a documented index/generation bit split;
+- `Rights` (bitflags);
+- `ObjectKind`;
+- `AxiomError`.
 
-**Acceptance:** Host-side or freestanding tests cover valid lookup, invalid
-slot, stale generation after reuse, incorrect kind, denied rights, close, and
-rights reduction. The complete serial-shell test remains green.
+Kernel error enums convert to `AxiomError` at this boundary.
+
+**Handle table.** A bounded, fixed-capacity table with entries
+`{ kind, rights, generation, state }`.
+- **Lookup:** validates slot, generation, kind, and rights, in that order.
+  Decide whether a kind mismatch is `InvalidHandle` or a new variant, and
+  record the decision in an ADR.
+- **Close:** invalidates the handle and bumps the generation.
+- **Duplicate:** returns rights that are a subset of the source. Requesting
+  more is `AccessDenied`.
+- **Edge cases:** document generation wraparound (for example, retire the slot)
+  and table-full behavior.
+- **Out of scope:** liveness and revocation (ARCHITECTURE.md §4, step 5) are
+  not implemented; state that explicitly.
+
+**`objects` command.** A debug command that prints only non-sensitive
+statistics: capacity, handles in use, and counts per kind.
+
+**Acceptance:**
+- Host tests (preferred) or QEMU tests cover:
+  - valid lookup;
+  - invalid slot;
+  - stale generation after reuse;
+  - wrong kind;
+  - denied rights;
+  - close;
+  - duplicate with reduced rights;
+  - duplicate that tries to escalate rights (rejected);
+  - a full table.
+- The `shell` case adds `objects`, and `help` lists all seven commands.
+- A run of the README's instructions from a fresh clone passes the whole
+  suite. That run is the Axiom 0.1 candidate check.
 
 **Stop before:** Capability transfer, revocation trees, channels, process
 tables, or claiming formal capability security.
 
 ### M7 — first user-mode program (post-0.1)
 
-**Prerequisite:** M0–M6 are verified together by one clean test run and the
-memory invariants have been reviewed.
+**Prerequisites:**
+- M0–M6 are verified together by one clean test run from a fresh clone.
+- `docs/invariants.md` has been reviewed and extended for user mappings before
+  any code is written.
 
-Introduce user/supervisor page permissions, a minimal ring-3 execution
-context, a controlled syscall entry/return path, and a loader for one statically
-linked ELF program built in the workspace. The only required syscalls are
-`write` to a delegated console capability and `exit`. The user program prints
-`hello from user mode` and exits; malformed ELF input and invalid user pointers
-must fail without kernel memory access or kernel panic.
+**Scope.** Introduce:
+- user/supervisor page permissions;
+- a minimal ring-3 execution context;
+- a controlled syscall entry and return path;
+- a loader for one statically linked ELF program built in the workspace.
 
-**Acceptance:** A QEMU test proves the user program runs, prints through the
-syscall path, exits, and leaves the kernel responsive. Negative tests reject
-an invalid pointer and malformed executable.
+The only required syscalls are `write`, to a console capability delegated as
+an M6 handle, and `exit`. The user program prints `hello from user mode` and
+exits. Malformed ELF input and invalid user pointers must fail without kernel
+memory access or a kernel panic.
+
+**Known work items:**
+- **GDT and TSS:** add user code and data segments in the order
+  `syscall`/`sysret` requires (in the STAR MSR layout, user data precedes user
+  code), and set `TSS.RSP0` for ring-3 → ring-0 transitions. The double-fault
+  IST stack stays.
+- **Paging:**
+  - user mappings set `USER_ACCESSIBLE` and follow W^X: code is read-execute;
+    data and stack are read-write and no-execute;
+  - the physical-memory alias and the heap stay supervisor-only;
+  - add invariants for user-mapping ownership and lifetime.
+- **Loading:**
+  - there is no filesystem, so embed the ELF in the kernel (`include_bytes!`)
+    or use the bootloader's ramdisk;
+  - the user crate builds for a bare-metal target with its own linker script;
+  - keep the feature-unification setup (ADR 0001) in mind.
+- **User pointers:**
+  - validate that each range lies wholly in the user half, has no overflow,
+    and is mapped with `USER` before any access;
+  - copy through a checked routine;
+  - a fault during a copy must not panic the kernel.
+
+**Acceptance:**
+- A QEMU test proves that the user program runs, prints through the syscall
+  path, exits, and leaves the kernel responsive.
+- Negative tests reject:
+  - pointers to kernel addresses, to unmapped memory, and ranges that
+    overflow;
+  - malformed executables: bad magic, a truncated header, a segment outside
+    the user range.
+- The kernel keeps running after each rejection.
 
 **Stop before:** `fork`, POSIX, dynamic linking, filesystem loading, multiple
 processes, IPC, or moving the shell to user space.
