@@ -4,29 +4,61 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 
+extern crate alloc;
+
 mod arch;
 mod console;
+mod memory;
 #[cfg(feature = "qemu-test")]
 mod qemu_tests;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{BootInfo, entry_point};
 
 use crate::console::println;
 
-entry_point!(kernel_main);
+/// Asks the bootloader to map all physical memory, which the paging code uses
+/// to reach page tables (see docs/invariants.md).
+static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
 
-fn kernel_main(_boot_info: &'static mut BootInfo) -> ! {
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     console::init();
     arch::init();
+    if let Err(error) = memory::init(boot_info) {
+        panic!("memory initialization failed: {error:?}");
+    }
     println!("Axiom: booted");
+    report_memory();
 
     #[cfg(feature = "qemu-test")]
     qemu_tests::run();
     #[cfg(not(feature = "qemu-test"))]
     arch::halt_forever();
+}
+
+fn report_memory() {
+    match memory::stats() {
+        Ok(stats) => println!(
+            "Axiom: memory {} KiB usable in {} regions, {}/{} frames allocated, heap {}/{} KiB used",
+            stats.usable_bytes / 1024,
+            stats.regions,
+            stats.allocated_frames,
+            stats.usable_frames,
+            stats.heap_used / 1024,
+            stats.heap_size / 1024
+        ),
+        Err(error) => println!("Axiom: memory statistics unavailable: {error:?}"),
+    }
 }
 
 static PANICKING: AtomicBool = AtomicBool::new(false);

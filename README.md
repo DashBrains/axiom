@@ -28,8 +28,8 @@ tools/run-qemu.sh
 
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
-the serial port on your terminal. The kernel prints `Axiom: booted` and then
-halts; quit QEMU with `Ctrl-A` then `X`.
+the serial port on your terminal. The kernel prints `Axiom: booted` and a
+memory summary, then halts; quit QEMU with `Ctrl-A` then `X`.
 
 Options:
 
@@ -58,6 +58,8 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `panic` | `KERNEL PANIC at …: intentional test panic` | 35 (failure exit) |
 | `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
+| `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
+| `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 
 Every case also requires exactly one boot banner. A case fails on timeout
 (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
@@ -69,7 +71,8 @@ missing output; the script prints the serial log of each failed case.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo metadata --format-version 1 --no-deps > /dev/null
-for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault; do
+for f in qemu-test test-breakpoint test-panic test-page-fault test-double-fault \
+    test-memory test-heap-oom; do
     cargo clippy --workspace --all-targets --features "kernel/$f" -- -D warnings
 done
 tools/test-serial.sh
@@ -87,5 +90,5 @@ tools/build-image.sh    build kernel and image
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases
 tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)
-docs/                   spec, status ledger, ADRs
+docs/                   spec, status ledger, invariants, ADRs
 ```

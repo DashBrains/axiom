@@ -2,6 +2,9 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(feature = "test-memory")]
+mod memory;
+
 use crate::arch;
 #[cfg(feature = "test-breakpoint")]
 use crate::console::println;
@@ -9,7 +12,9 @@ use crate::console::println;
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-panic") as usize
     + cfg!(feature = "test-page-fault") as usize
-    + cfg!(feature = "test-double-fault") as usize;
+    + cfg!(feature = "test-double-fault") as usize
+    + cfg!(feature = "test-memory") as usize
+    + cfg!(feature = "test-heap-oom") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -29,6 +34,13 @@ pub fn run() -> ! {
     arch::testing::page_fault(0xdeadbeef000);
     #[cfg(feature = "test-double-fault")]
     arch::testing::overflow_stack();
+    #[cfg(feature = "test-memory")]
+    memory::run();
+    #[cfg(feature = "test-heap-oom")]
+    {
+        let too_big = alloc::vec![0u8; crate::memory::heap::HEAP_SIZE * 2];
+        core::hint::black_box(&too_big);
+    }
 
     #[allow(unreachable_code)]
     arch::qemu::exit(arch::qemu::ExitCode::Success)

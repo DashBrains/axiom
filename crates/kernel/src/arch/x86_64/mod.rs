@@ -1,8 +1,9 @@
 //! x86_64 support: port I/O, COM1 serial output, descriptor tables, exception
-//! handlers, halting, and QEMU test exit.
+//! handlers, paging, halting, and QEMU test exit.
 
 mod gdt;
 mod interrupts;
+pub mod paging;
 mod port;
 #[cfg(feature = "qemu-test")]
 pub mod qemu;

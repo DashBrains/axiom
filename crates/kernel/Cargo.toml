@@ -17,6 +17,7 @@ bench = false
 
 [dependencies]
 bootloader_api = "=0.11.17"
+linked_list_allocator = { version = "=0.10.6", default-features = false }
 spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 
@@ -28,3 +29,5 @@ test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
 test-page-fault = ["qemu-test"]
 test-double-fault = ["qemu-test"]
+test-memory = ["qemu-test"]
+test-heap-oom = ["qemu-test"]
