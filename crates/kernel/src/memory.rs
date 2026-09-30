@@ -302,6 +302,16 @@ pub fn user_frame(root: u64, virt: u64) -> Option<u64> {
     memory.page_table.user_frame(root, virt)
 }
 
+/// Runs `f` on the user page at `virt` in the live address space `root`
+/// (test kernels).
+#[cfg(feature = "qemu-test")]
+pub fn with_user_page(root: u64, virt: u64, f: impl FnOnce(&mut [u8; 4096])) -> Option<()> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    memory.is_space(root).then_some(())?;
+    memory.page_table.with_user_page(root, virt, f)
+}
+
 /// Whether the live address space `root` shares the kernel's kernel half.
 #[cfg(feature = "qemu-test")]
 pub fn kernel_half_matches(root: u64) -> bool {

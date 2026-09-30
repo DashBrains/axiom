@@ -23,6 +23,7 @@ handle-table = { path = "../handle-table" }
 object-arena = { path = "../object-arena" }
 linked_list_allocator = { version = "=0.10.6", default-features = false }
 shell-core = { path = "../shell-core" }
+vfs = { path = "../vfs" }
 spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 
@@ -46,3 +47,5 @@ test-process = ["qemu-test"]
 test-handles = ["qemu-test"]
 test-sched = ["qemu-test"]
 test-input = ["qemu-test"]
+test-fs = ["qemu-test"]
+test-fs-negative = ["qemu-test"]

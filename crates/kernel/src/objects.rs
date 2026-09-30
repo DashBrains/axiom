@@ -7,7 +7,8 @@
 //!   process's reference to its address space and thread.
 //! - **Destruction:** releasing the last reference destroys the object. That
 //!   work (freeing an address space's frames, a thread's kernel stack, a
-//!   process's handles) runs after the `OBJECTS` lock is dropped (O3).
+//!   process's handles, a file or directory's node pin) runs after the
+//!   `OBJECTS` lock is dropped (O3).
 //! - **Context:** everything here runs in task or syscall context, never from
 //!   interrupt, exception, or panic paths (H6). Lock order is `OBJECTS`, then
 //!   `MEMORY`, then the console (A6).
@@ -18,7 +19,7 @@ use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
 use crate::arch::ring3::UserReturn;
-use crate::{console, memory, scheduler, usermode};
+use crate::{console, fs, memory, scheduler, usermode};
 
 /// Handle slots in the kernel's own table.
 pub const CAPACITY: usize = 64;
@@ -40,6 +41,10 @@ pub enum Object {
     Process(Process),
     Thread(Thread),
     AddressSpace(AddressSpace),
+    /// An open-file description; it pins its node (ADR 0013).
+    File(vfs::OpenFile),
+    /// An open directory; it pins its node.
+    Directory(vfs::NodeId),
 }
 
 impl Object {
@@ -51,6 +56,8 @@ impl Object {
             Self::Process(_) => ObjectKind::Process,
             Self::Thread(_) => ObjectKind::Thread,
             Self::AddressSpace(_) => ObjectKind::AddressSpace,
+            Self::File(_) => ObjectKind::File,
+            Self::Directory(_) => ObjectKind::Directory,
         }
     }
 }
@@ -110,6 +117,8 @@ pub struct BootHandles {
     pub console: Handle,
     pub shell: Handle,
     pub heap: Handle,
+    /// The file system's root directory.
+    pub root: Handle,
 }
 
 static BOOT_HANDLES: Once<BootHandles> = Once::new();
@@ -121,7 +130,9 @@ pub fn arena_error(error: ArenaError) -> AxiomError {
     }
 }
 
-/// Registers the boot objects. Runs once, after memory and before the shell.
+/// Registers the boot objects (the console, the shell task, the heap, and
+/// the file system's root directory). Runs once, after memory and
+/// `fs::init`, and before the shell.
 pub fn init() -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
     if BOOT_HANDLES.get().is_some() {
@@ -138,10 +149,16 @@ pub fn init() -> Result<(), AxiomError> {
         Rights::READ | Rights::ADMIN,
     )?;
     let heap = register(&mut objects, Object::Heap, Rights::READ | Rights::WRITE)?;
+    let root = register(
+        &mut objects,
+        Object::Directory(fs::open_root()?),
+        Rights::READ | Rights::WRITE | Rights::DUPLICATE,
+    )?;
     BOOT_HANDLES.call_once(|| BootHandles {
         console,
         shell,
         heap,
+        root,
     });
     Ok(())
 }
@@ -312,6 +329,10 @@ fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 
             }
         }
         Object::Thread(thread) => usermode::free_kernel_stack(thread.kernel_stack),
+        // The last handle to an open description or directory is gone:
+        // unpin the node, which frees it if it has no name left.
+        Object::File(file) => fs::close(file.node()),
+        Object::Directory(node) => fs::close(node),
         Object::Console | Object::KernelTask | Object::Heap => {}
     }
     count

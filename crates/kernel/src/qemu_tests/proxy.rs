@@ -1,0 +1,266 @@
+//! A syscall proxy for QEMU cases (M11): an embedded ring-3 program that
+//! makes whatever syscalls the kernel test posts to a mailbox page in its
+//! address space. Every operation therefore runs as a real syscall from
+//! ring 3, through the process's own handle table and user pointers.
+//!
+//! The kernel test writes the request and bumps the request sequence, then
+//! lets user threads run until the proxy reports the same sequence done.
+
+use abi::{AxiomError, Handle, Rights, syscall, user};
+
+use crate::arch::paging::UserPage;
+use crate::arch::ring3::programs::Program;
+use crate::memory;
+use crate::scheduler;
+use crate::usermode::UserContext;
+
+/// The mailbox page.
+pub const MAILBOX: u64 = user::WINDOW_START + 0x60_0000;
+/// Scratch data: 3 pages, so buffers can cross page boundaries.
+pub const DATA: u64 = MAILBOX + user::PAGE_SIZE;
+pub const DATA_PAGES: u64 = 3;
+/// Two path slots on the page after the data.
+pub const PATH_A: u64 = DATA + DATA_PAGES * user::PAGE_SIZE;
+pub const PATH_B: u64 = PATH_A + 2048;
+
+const REQUEST: usize = 0;
+const DONE: usize = 1;
+const NUMBER: usize = 2;
+const ARGS: usize = 3;
+const RAX: usize = 8;
+const RDX: usize = 9;
+
+pub struct Proxy {
+    context: UserContext,
+    root: u64,
+    sequence: u64,
+}
+
+impl Proxy {
+    /// Starts a proxy holding `grants` (kernel handles delegated with the
+    /// given rights); returns the handles in its table.
+    pub fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
+        let mut context = UserContext::new().expect("proxy process");
+        let handles = grants
+            .iter()
+            .map(|&(source, rights)| context.delegate(source, rights).expect("delegate"))
+            .collect();
+        let root = context.root().expect("proxy address space");
+        for page in 0..=DATA_PAGES + 1 {
+            memory::map_user_page(
+                root,
+                MAILBOX + page * user::PAGE_SIZE,
+                UserPage::Data,
+                |_| {},
+            )
+            .expect("map proxy page");
+        }
+        context
+            .start(Program::Proxy, [MAILBOX, 0, 0, 0])
+            .expect("start proxy");
+        (
+            Self {
+                context,
+                root,
+                sequence: 0,
+            },
+            handles,
+        )
+    }
+
+    fn word(&self, index: usize) -> u64 {
+        let mut value = [0u8; 8];
+        self.read(MAILBOX + index as u64 * 8, &mut value);
+        u64::from_le_bytes(value)
+    }
+
+    fn set_word(&mut self, index: usize, value: u64) {
+        self.write(MAILBOX + index as u64 * 8, &value.to_le_bytes());
+    }
+
+    /// Makes syscall `number` with up to five arguments from ring 3.
+    pub fn call(&mut self, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+        self.sequence += 1;
+        self.set_word(NUMBER, number);
+        for (index, arg) in args.into_iter().enumerate() {
+            self.set_word(ARGS + index, arg);
+        }
+        self.set_word(REQUEST, self.sequence);
+        while self.word(DONE) != self.sequence {
+            if let Ok(Some(result)) = self.context.try_wait() {
+                panic!("the syscall proxy stopped: {result:?}");
+            }
+            scheduler::kernel_yield();
+        }
+        match self.word(RAX) {
+            syscall::STATUS_OK => Ok(self.word(RDX)),
+            status => Err(u32::try_from(status)
+                .ok()
+                .and_then(AxiomError::from_code)
+                .expect("a known error code")),
+        }
+    }
+
+    /// Copies `bytes` into the proxy's memory at `virt` (any page span).
+    pub fn write(&mut self, mut virt: u64, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let within = (virt % user::PAGE_SIZE) as usize;
+            let take = bytes.len().min(user::PAGE_SIZE as usize - within);
+            let (now, rest) = bytes.split_at(take);
+            memory::with_user_page(self.root, virt, |page| {
+                page[within..within + take].copy_from_slice(now);
+            })
+            .expect("proxy page mapped");
+            virt += take as u64;
+            bytes = rest;
+        }
+    }
+
+    /// Copies the proxy's memory at `virt` into `out`.
+    pub fn read(&self, mut virt: u64, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            let within = (virt % user::PAGE_SIZE) as usize;
+            let take = out.len().min(user::PAGE_SIZE as usize - within);
+            let (now, rest) = out.split_at_mut(take);
+            memory::with_user_page(self.root, virt, |page| {
+                now.copy_from_slice(&page[within..within + take]);
+            })
+            .expect("proxy page mapped");
+            virt += take as u64;
+            out = rest;
+        }
+    }
+
+    /// Stores `path` in slot `at` and returns its pointer and length.
+    pub fn path(&mut self, at: u64, path: &[u8]) -> (u64, u64) {
+        self.write(at, path);
+        (at, path.len() as u64)
+    }
+
+    // Typed wrappers for the file syscalls.
+
+    pub fn open(&mut self, dir: Handle, path: &str, flags: u64) -> Result<Handle, AxiomError> {
+        self.open_bytes(dir, path.as_bytes(), flags)
+    }
+
+    pub fn open_bytes(
+        &mut self,
+        dir: Handle,
+        path: &[u8],
+        flags: u64,
+    ) -> Result<Handle, AxiomError> {
+        let (pointer, length) = self.path(PATH_A, path);
+        let raw = self.call(syscall::OPEN, [raw(dir), pointer, length, flags, 0])?;
+        Ok(Handle::from_raw(u32::try_from(raw).expect("32-bit handle")))
+    }
+
+    pub fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
+        self.call(syscall::CLOSE, [raw(handle), 0, 0, 0, 0])
+            .map(|_| ())
+    }
+
+    pub fn duplicate(&mut self, handle: Handle, rights: Rights) -> Result<Handle, AxiomError> {
+        let raw_handle = self.call(
+            syscall::DUPLICATE,
+            [raw(handle), u64::from(rights.bits()), 0, 0, 0],
+        )?;
+        Ok(Handle::from_raw(raw_handle as u32))
+    }
+
+    /// Writes `bytes` from user memory at `at`.
+    pub fn write_file(&mut self, file: Handle, at: u64, bytes: &[u8]) -> Result<u64, AxiomError> {
+        self.write(at, bytes);
+        self.call(syscall::WRITE, [raw(file), at, bytes.len() as u64, 0, 0])
+    }
+
+    /// Reads up to `length` bytes into user memory at `at`, and returns them.
+    pub fn read_file(
+        &mut self,
+        file: Handle,
+        at: u64,
+        length: usize,
+    ) -> Result<alloc::vec::Vec<u8>, AxiomError> {
+        let count = self.call(syscall::READ, [raw(file), at, length as u64, 0, 0])? as usize;
+        let mut bytes = alloc::vec![0; count];
+        self.read(at, &mut bytes);
+        Ok(bytes)
+    }
+
+    pub fn seek(&mut self, file: Handle, offset: i64, whence: u64) -> Result<u64, AxiomError> {
+        self.call(syscall::SEEK, [raw(file), offset as u64, whence, 0, 0])
+    }
+
+    pub fn truncate(&mut self, file: Handle, length: u64) -> Result<(), AxiomError> {
+        self.call(syscall::TRUNCATE, [raw(file), length, 0, 0, 0])
+            .map(|_| ())
+    }
+
+    pub fn stat(&mut self, handle: Handle) -> Result<abi::fs::Stat, AxiomError> {
+        self.call(syscall::STAT, [raw(handle), DATA, 0, 0, 0])?;
+        let mut record = [0u8; abi::fs::Stat::SIZE];
+        self.read(DATA, &mut record);
+        Ok(abi::fs::Stat::decode(&record).expect("a valid stat record"))
+    }
+
+    /// Every entry of a directory, in order.
+    pub fn list(
+        &mut self,
+        dir: Handle,
+    ) -> Result<alloc::vec::Vec<(alloc::string::String, abi::fs::NodeKind)>, AxiomError> {
+        let mut entries = alloc::vec::Vec::new();
+        for index in 0.. {
+            let length = self.call(syscall::READDIR, [raw(dir), index, DATA, 256, 0])? as usize;
+            if length == 0 {
+                break;
+            }
+            let mut record = alloc::vec![0; length];
+            self.read(DATA, &mut record);
+            let entry = abi::fs::DirEntry::decode(&record).expect("a valid entry");
+            let name = &record[abi::fs::DirEntry::HEADER_SIZE..][..entry.name_len];
+            entries.push((
+                alloc::string::String::from_utf8(name.to_vec()).expect("UTF-8 name"),
+                entry.kind,
+            ));
+        }
+        Ok(entries)
+    }
+
+    fn path_call(&mut self, number: u64, dir: Handle, path: &[u8]) -> Result<(), AxiomError> {
+        let (pointer, length) = self.path(PATH_A, path);
+        self.call(number, [raw(dir), pointer, length, 0, 0])
+            .map(|_| ())
+    }
+
+    pub fn mkdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+        self.path_call(syscall::MKDIR, dir, path.as_bytes())
+    }
+
+    pub fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+        self.path_call(syscall::UNLINK, dir, path.as_bytes())
+    }
+
+    pub fn rmdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+        self.path_call(syscall::RMDIR, dir, path.as_bytes())
+    }
+
+    pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
+        let (from_pointer, from_length) = self.path(PATH_A, from.as_bytes());
+        let (to_pointer, to_length) = self.path(PATH_B, to.as_bytes());
+        self.call(
+            syscall::RENAME,
+            [raw(dir), from_pointer, from_length, to_pointer, to_length],
+        )
+        .map(|_| ())
+    }
+}
+
+fn raw(handle: Handle) -> u64 {
+    u64::from(handle.to_raw())
+}
+
+/// A deterministic byte pattern.
+pub fn pattern(length: usize, seed: u8) -> alloc::vec::Vec<u8> {
+    (0..length)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed) ^ (index >> 8) as u8)
+        .collect()
+}

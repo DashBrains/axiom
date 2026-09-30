@@ -77,10 +77,12 @@ fn heap() {
     );
 
     // Allocate and free far more than the heap holds, so memory is reused.
+    const CHURN_BLOCK: usize = 32 * 1024;
     let mut churned = 0;
-    for round in 0..64u8 {
-        let block = vec![round; 32 * 1024];
-        assert!(block.iter().all(|&byte| byte == round));
+    for round in 0..5 * HEAP_SIZE / CHURN_BLOCK {
+        let fill = round as u8;
+        let block = vec![fill; CHURN_BLOCK];
+        assert!(block.iter().all(|&byte| byte == fill));
         churned += block.len();
     }
     assert!(churned > 4 * HEAP_SIZE);

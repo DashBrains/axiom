@@ -54,16 +54,16 @@ struct Slot {
     process: u32,
     /// Address-space root to activate for this thread.
     root: u64,
-    /// Blocked on input, or woken by input and not yet switched in: the
-    /// input belongs to this thread (ADR 0012).
-    input_wait: bool,
+    /// Has blocked in a console `read`: the console input belongs to this
+    /// thread until its slot is freed (reaped or killed; ADR 0012).
+    console_reader: bool,
 }
 
 const FREE: Slot = Slot {
     state: ThreadState::Free,
     process: 0,
     root: 0,
-    input_wait: false,
+    console_reader: false,
 };
 
 struct Scheduler {
@@ -93,7 +93,7 @@ pub fn init(kernel_root: u64) {
             state: ThreadState::Running,
             process: 0,
             root: kernel_root,
-            input_wait: false,
+            console_reader: false,
         };
     }
 }
@@ -128,7 +128,7 @@ pub fn start(
         state: ThreadState::Runnable,
         process: process.to_raw(),
         root,
-        input_wait: false,
+        console_reader: false,
     };
     Ok(())
 }
@@ -181,11 +181,16 @@ pub fn remove(slot: usize) {
     }
 }
 
-/// Whether some user thread is waiting for console input: blocked in
-/// `read`, or woken by input and not yet switched in. The kernel shell
-/// leaves input alone meanwhile.
-pub fn input_reader_waiting() -> bool {
-    SCHEDULER.lock().slots.iter().any(|slot| slot.input_wait)
+/// Whether a user thread has claimed console input: it has blocked in a
+/// console `read` and has not been reaped or killed yet. Between its reads
+/// it may be runnable, running, or blocked on something else, and the input
+/// is still its own, so the kernel shell leaves input alone throughout.
+pub fn console_input_claimed() -> bool {
+    SCHEDULER
+        .lock()
+        .slots
+        .iter()
+        .any(|slot| slot.console_reader)
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
@@ -270,7 +275,9 @@ fn set_current_state(state: ThreadState) {
     let current = scheduler.current;
     if let Some(slot) = scheduler.slots.get_mut(current) {
         slot.state = state;
-        slot.input_wait = state == ThreadState::Blocked(Block::Input);
+        if state == ThreadState::Blocked(Block::Input) {
+            slot.console_reader = true;
+        }
     }
 }
 
@@ -320,7 +327,6 @@ fn switch_to_next() -> bool {
             return false;
         };
         target.state = ThreadState::Running;
-        target.input_wait = false;
         let (process, root) = (target.process, target.root);
         scheduler.current = to;
         (from, to, process, root)

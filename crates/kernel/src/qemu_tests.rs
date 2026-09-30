@@ -6,6 +6,10 @@
 mod elf;
 #[cfg(feature = "test-elf-malformed")]
 mod elf_malformed;
+#[cfg(feature = "test-fs")]
+mod fs;
+#[cfg(feature = "test-fs-negative")]
+mod fs_negative;
 #[cfg(feature = "test-handles")]
 mod handles;
 #[cfg(feature = "test-input")]
@@ -14,6 +18,8 @@ mod input;
 mod memory;
 #[cfg(feature = "test-process")]
 mod process;
+#[cfg(any(feature = "test-fs", feature = "test-fs-negative"))]
+mod proxy;
 #[cfg(feature = "test-sched")]
 mod sched;
 #[cfg(feature = "test-timer")]
@@ -27,8 +33,13 @@ use crate::arch;
 #[cfg(feature = "test-breakpoint")]
 use crate::console::println;
 
-/// Everything a process can hold, for leak checks (M9, M10).
-#[cfg(any(feature = "test-process", feature = "test-sched"))]
+/// Everything a process can hold, for leak checks (M9–M11).
+#[cfg(any(
+    feature = "test-process",
+    feature = "test-sched",
+    feature = "test-fs",
+    feature = "test-fs-negative"
+))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Counts {
     frames_in_use: u64,
@@ -40,9 +51,17 @@ pub struct Counts {
     spaces: usize,
     kernel_handles: usize,
     kernel_stacks: u32,
+    files: usize,
+    directories: usize,
+    fs: Option<vfs::Usage>,
 }
 
-#[cfg(any(feature = "test-process", feature = "test-sched"))]
+#[cfg(any(
+    feature = "test-process",
+    feature = "test-sched",
+    feature = "test-fs",
+    feature = "test-fs-negative"
+))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
 
@@ -58,6 +77,9 @@ pub fn counts() -> Counts {
         spaces: objects.live(ObjectKind::AddressSpace),
         kernel_handles: objects.handles.in_use,
         kernel_stacks: crate::usermode::kernel_stacks_in_use(),
+        files: objects.live(ObjectKind::File),
+        directories: objects.live(ObjectKind::Directory),
+        fs: crate::fs::usage(),
     }
 }
 
@@ -76,7 +98,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-process") as usize
     + cfg!(feature = "test-handles") as usize
     + cfg!(feature = "test-sched") as usize
-    + cfg!(feature = "test-input") as usize;
+    + cfg!(feature = "test-input") as usize
+    + cfg!(feature = "test-fs") as usize
+    + cfg!(feature = "test-fs-negative") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -114,6 +138,10 @@ pub fn run() -> ! {
     handles::run_all();
     #[cfg(feature = "test-sched")]
     sched::run();
+    #[cfg(feature = "test-fs")]
+    fs::run();
+    #[cfg(feature = "test-fs-negative")]
+    fs_negative::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

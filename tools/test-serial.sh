@@ -28,6 +28,12 @@
 #                 until the script sends a line, then receives it while the
 #                 shell leaves it alone; the shell then takes input and
 #                 ends with `reboot`; QEMU status 0
+#   fs            RAM file system from ring 3: create, write across page and
+#                 block boundaries, seek, read back, truncate, list, append,
+#                 duplicates, rename, unlink while open, close; counts at
+#                 baseline (33)
+#   fs-negative   file rights, kind misuse, path validation, and capacity
+#                 exhaustion fail cleanly; counts at baseline (33)
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -56,14 +62,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -333,7 +339,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0\); 3 objects live$' 1
+            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 1
             expect_lines '^usermode: started$' 1
             expect_lines '^(axiom> )?hello from user mode$' 1
             expect_lines '^usermode: exited with 42$' 1
@@ -374,6 +380,7 @@ check_case() {
             expect_lines '^sched: two spinners charged [1-9][0-9]* and [1-9][0-9]* ticks, each progressed while the other was runnable, both finished$' 1
             expect_lines '^sched: sleeper switched in [1-3] times over [0-9]+ ticks beside a spinner$' 1
             expect_lines '^sched: killing a blocked thread releases everything$' 1
+            expect_lines '^sched: a console reader keeps the input between reads, until it is reaped$' 1
             expect_lines '^sched: read rejects bad handles, rights, and buffers before blocking$' 1
             expect_lines '^sched: SSE raises #UD and x87 raises #NM in ring 3, both contained$' 1
             expect_lines '^test sched: ok, counts at baseline after every step$' 1
@@ -386,6 +393,16 @@ check_case() {
             expect_lines 'unknown command' 0
             expect_lines '^shell$' 1
             expect_lines '^rebooting$' 1
+            ;;
+        fs)
+            expect_status "$status_success"
+            expect_lines '^fs: ' 8
+            expect_lines '^test fs: ok, tree consistent and counts at baseline$' 1
+            ;;
+        fs-negative)
+            expect_status "$status_success"
+            expect_lines '^fs-negative: .* ok$' 67
+            expect_lines '^test fs-negative: 67 checks passed$' 1
             ;;
         elf)
             expect_status "$status_success"

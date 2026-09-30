@@ -330,6 +330,27 @@ impl KernelPageTable {
         Some(table_phys)
     }
 
+    /// Runs `f` on the bytes of the user page at `virt` in `root`, through
+    /// the physical alias (test kernels: the syscall proxy's mailbox).
+    /// Returns `None` if the page is not mapped user-accessible.
+    #[cfg(feature = "qemu-test")]
+    pub fn with_user_page(
+        &mut self,
+        root: u64,
+        virt: u64,
+        f: impl FnOnce(&mut [u8; PAGE_SIZE]),
+    ) -> Option<()> {
+        let frame = self.user_frame(root, virt)?;
+        let alias = self.mapper.phys_offset() + frame;
+        // SAFETY: `frame` backs a mapped user page, and the physical alias
+        // maps all RAM. The only other access is from ring 3 in the page's
+        // address space, and on one CPU no user thread runs while kernel
+        // code does; `&mut self` excludes concurrent page-table changes.
+        let bytes = unsafe { &mut *alias.as_mut_ptr::<[u8; PAGE_SIZE]>() };
+        f(bytes);
+        Some(())
+    }
+
     /// Whether `root`'s kernel half is identical to the kernel's (P6).
     #[cfg(feature = "qemu-test")]
     pub fn kernel_half_matches(&self, root: u64) -> bool {

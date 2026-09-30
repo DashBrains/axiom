@@ -94,6 +94,8 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; SSE → #UD and x87 → #NM contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `input` | Interactive: a thread blocked in `read` has 0 switch-ins over 20 quiet ticks, then receives `xyz\n` (`got: xyz`, exit 4) while the shell runs beside it and leaves the input alone; the shell then runs `echo shell` and `reboot` | 0 (reset) |
+| `fs` | Through a ring-3 syscall proxy holding a delegated root directory: `mkdir`, create, 9,000 bytes written in 1,000-byte writes across page and block boundaries, seek and identical read-back, truncate down and up, a zero-filled hole, `readdir` in name order, append, shared offsets between duplicates, rename, unlink while open, and close; each open-file description is reclaimed with its last handle, and counts return to baseline | 33 |
+| `fs-negative` | 67 checks: rights (read-only directory and file handles, reduced duplicates, no `ADMIN`), kind misuse (`WrongKind`, `NotDirectory`, `IsDirectory`, `NotEmpty`, `AlreadyExists`), invalid paths (NUL, bad UTF-8, control characters, `..` escape, too long or deep) and pointers, and exhaustion of directory entries, nodes, file size, the data budget, and the handle table, each leaving the tree unchanged | 33 |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
 The `shell` and `input` cases drive the guest over a FIFO. The shell case
@@ -152,6 +154,7 @@ crates/abi/             no_std shared types: Handle, Rights, ObjectKind, AxiomEr
 crates/handle-table/    no_std bounded handle table with generation/kind/rights checks (host-tested)
 crates/elf-check/       no_std validation of static ELF64 x86_64 executables (host-tested)
 crates/object-arena/    no_std reference-counted object arena with generation-checked ids (host-tested)
+crates/vfs/             no_std VFS protocol, path normalization, and bounded RAM file system (host-tested)
 crates/user-hello/      ring-3 hello program, static ET_EXEC in the user window, shipped as the ramdisk
 tools/build-image.sh    build user-hello, the kernel, and the image (user-hello as ramdisk)
 tools/run-qemu.sh       build and boot in QEMU

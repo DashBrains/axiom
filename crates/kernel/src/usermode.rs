@@ -19,7 +19,6 @@ use crate::arch::ring3::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::arch::ring3::programs::{self, Program};
 use crate::arch::ring3::{self, SyscallFrame};
-use crate::clock;
 #[cfg(feature = "qemu-test")]
 use crate::loader::LoadError;
 use crate::objects::{self, Object, arena_error};
@@ -28,6 +27,7 @@ use crate::process;
 #[cfg(feature = "qemu-test")]
 use crate::process::ProgramImage;
 use crate::scheduler::{self, Block};
+use crate::{clock, fs};
 use crate::{console, memory};
 
 /// Where the embedded test-program image is mapped (read + execute).
@@ -183,6 +183,11 @@ impl UserContext {
         process::delegate_into(self.process, console, rights)
     }
 
+    /// Delegates the kernel handle `source` into the process with `rights`.
+    pub fn delegate(&mut self, source: Handle, rights: Rights) -> Result<Handle, AxiomError> {
+        process::delegate_into(self.process, source, rights)
+    }
+
     /// Closes a handle in the process's table.
     #[cfg(feature = "qemu-test")]
     pub fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
@@ -303,18 +308,29 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         }
         syscall::READ => read(process, frame.rdi, frame.rsi, frame.rdx),
         syscall::SLEEP => sleep(frame.rdi),
+        syscall::OPEN => fs::open(process, frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        syscall::SEEK => fs::seek(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::TRUNCATE => fs::truncate(process, frame.rdi, frame.rsi),
+        syscall::STAT => fs::stat(process, frame.rdi, frame.rsi),
+        syscall::READDIR => fs::readdir(process, frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        syscall::MKDIR => fs::mkdir(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::UNLINK => fs::unlink(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::RMDIR => fs::rmdir(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::RENAME => fs::rename(
+            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
+        ),
         _ => Err(AxiomError::InvalidArgument),
     }
 }
 
-fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
+pub(crate) fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
     u32::try_from(raw)
         .map(Handle::from_raw)
         .map_err(|_| AxiomError::InvalidHandle)
 }
 
 /// Runs `f` on the calling process's handle table, under the `OBJECTS` lock.
-fn with_own_handles<R>(
+pub(crate) fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(
         &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
@@ -335,6 +351,13 @@ fn with_own_handles<R>(
 }
 
 /// Checks that the caller's `handle` names the console with `right`.
+/// The kind of the caller's handle (slot and generation checked), so `read`
+/// and `write` can serve both consoles and files.
+fn handle_kind(process: ObjectId, handle: u64) -> Result<ObjectKind, AxiomError> {
+    let handle = user_handle(handle)?;
+    with_own_handles(process, |_, handles| Ok(handles.resolve(handle)?.0))
+}
+
 fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
     with_own_handles(process, |arena, handles| {
@@ -349,7 +372,7 @@ fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), A
 /// Checks that `[pointer, pointer + length)` lies in the user window and is
 /// mapped for user access (and writable, if `write`) in the running
 /// process's address space. Returns its root.
-fn check_user_range(pointer: u64, length: u64, write: bool) -> Result<u64, AxiomError> {
+pub(crate) fn check_user_range(pointer: u64, length: u64, write: bool) -> Result<u64, AxiomError> {
     if length > syscall::MAX_WRITE_LEN {
         return Err(AxiomError::InvalidArgument);
     }
@@ -369,6 +392,9 @@ fn check_user_range(pointer: u64, length: u64, write: bool) -> Result<u64, Axiom
 /// `write(handle, pointer, length)`: everything is validated before any byte
 /// is copied (U6).
 fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+    if handle_kind(process, handle)? == ObjectKind::File {
+        return fs::write(process, user_handle(handle)?, pointer, length);
+    }
     console_handle(process, handle, Rights::WRITE)?;
     check_user_range(pointer, length, false)?;
 
@@ -391,6 +417,9 @@ fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u6
 /// READ, the buffer must be user-writable), then blocks until console input
 /// is available and copies up to `length` bytes. Returns the count.
 fn read(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+    if handle_kind(process, handle)? == ObjectKind::File {
+        return fs::read(process, user_handle(handle)?, pointer, length);
+    }
     console_handle(process, handle, Rights::READ)?;
     check_user_range(pointer, length, true)?;
     if length == 0 {

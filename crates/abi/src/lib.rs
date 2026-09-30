@@ -1,5 +1,5 @@
 //! Stable, wire-safe types shared across Axiom's kernel boundary: handles,
-//! rights, object kinds, and errors.
+//! rights, object kinds, errors, syscall numbers, and file-system records.
 //!
 //! Deliberately boring: plain values with fixed layouts, no dependencies, and
 //! no kernel imports. Nothing here is a pointer or carries authority by
@@ -128,10 +128,14 @@ pub enum ObjectKind {
     Process = 5,
     Thread = 6,
     AddressSpace = 7,
+    /// An open-file description: a file node plus a shared offset.
+    File = 8,
+    /// An open directory node, the base for path operations beneath it.
+    Directory = 9,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -139,6 +143,8 @@ impl ObjectKind {
         Self::Process,
         Self::Thread,
         Self::AddressSpace,
+        Self::File,
+        Self::Directory,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -150,6 +156,8 @@ impl ObjectKind {
             5 => Some(Self::Process),
             6 => Some(Self::Thread),
             7 => Some(Self::AddressSpace),
+            8 => Some(Self::File),
+            9 => Some(Self::Directory),
             _ => None,
         }
     }
@@ -176,6 +184,25 @@ pub enum AxiomError {
     InvalidArgument = 5,
     /// The handle is valid but refers to a different kind of object.
     WrongKind = 6,
+    /// No entry with that name exists.
+    NotFound = 7,
+    /// An entry with that name already exists.
+    AlreadyExists = 8,
+    /// A directory was required, but the node is a file.
+    NotDirectory = 9,
+    /// A file was required, but the node is a directory.
+    IsDirectory = 10,
+    /// The directory still has entries.
+    NotEmpty = 11,
+    /// A file-system limit (nodes, data, file size, directory entries) is
+    /// reached.
+    NoSpace = 12,
+    /// The path is not valid UTF-8, contains NUL or control characters, is
+    /// too long or too deep, has a too-long name, or escapes its base
+    /// directory with `..`.
+    InvalidPath = 13,
+    /// The file system does not implement this operation.
+    Unsupported = 14,
 }
 
 impl AxiomError {
@@ -191,6 +218,14 @@ impl AxiomError {
             4 => Some(Self::Busy),
             5 => Some(Self::InvalidArgument),
             6 => Some(Self::WrongKind),
+            7 => Some(Self::NotFound),
+            8 => Some(Self::AlreadyExists),
+            9 => Some(Self::NotDirectory),
+            10 => Some(Self::IsDirectory),
+            11 => Some(Self::NotEmpty),
+            12 => Some(Self::NoSpace),
+            13 => Some(Self::InvalidPath),
+            14 => Some(Self::Unsupported),
             _ => None,
         }
     }
@@ -205,8 +240,10 @@ impl AxiomError {
 pub mod syscall {
     /// Software-interrupt vector of the syscall gate.
     pub const VECTOR: u8 = 0x80;
-    /// `write(handle, pointer, length)`: writes bytes to a console handle and
-    /// returns the byte count in `rdx`.
+    /// `write(handle, pointer, length)`: writes bytes to a console or file
+    /// handle (which needs `WRITE`) and returns the byte count in `rdx`. A
+    /// file write is all or nothing, at the description's offset (or its end,
+    /// in append mode), and advances the offset.
     pub const WRITE: u64 = 1;
     /// `exit(code)`: ends the calling user context; never returns.
     pub const EXIT: u64 = 2;
@@ -219,14 +256,48 @@ pub mod syscall {
     /// `yield()`: gives up the CPU to the next runnable thread; returns when
     /// the caller is scheduled again.
     pub const YIELD: u64 = 5;
-    /// `read(handle, pointer, length)`: reads console input into user memory
-    /// (the handle needs `READ`; the buffer must be user-writable). Blocks
-    /// until at least one byte is available, then returns the bytes already
-    /// available, up to `length` (possibly fewer), with the count in `rdx`.
+    /// `read(handle, pointer, length)`: reads into user memory from a console
+    /// or file handle (which needs `READ`; the buffer must be user-writable),
+    /// and returns the byte count in `rdx`. Console reads block until at
+    /// least one byte is available, then return the bytes already available,
+    /// up to `length`. File reads never block: they return up to `length`
+    /// bytes from the offset, which they advance, and 0 at end of file.
     pub const READ: u64 = 6;
     /// `sleep(ticks)`: blocks for at least `ticks` timer ticks; `sleep(0)`
     /// yields.
     pub const SLEEP: u64 = 7;
+    /// `open(directory, path, path_length, flags)`: opens `path` beneath a
+    /// directory handle (which needs `READ`, and `WRITE` to create) with the
+    /// rights and options in `flags` (see [`crate::fs`]). Returns a new
+    /// `File` or `Directory` handle in `rdx`.
+    pub const OPEN: u64 = 8;
+    /// `seek(file, offset, whence)`: sets the file description's offset from
+    /// the start, current offset, or end (`offset` is an `i64`). Returns the
+    /// new offset in `rdx`.
+    pub const SEEK: u64 = 9;
+    /// `truncate(file, length)`: sets the file's size (needs `WRITE`);
+    /// extended bytes read as zero.
+    pub const TRUNCATE: u64 = 10;
+    /// `stat(handle, pointer)`: writes a [`crate::fs::Stat`] record for a
+    /// file or directory handle (which needs `READ`) to user memory.
+    pub const STAT: u64 = 11;
+    /// `readdir(directory, index, pointer, length)`: writes the entry at
+    /// `index` (in name order) as a [`crate::fs::DirEntry`] record and returns
+    /// its length in `rdx`, or 0 past the last entry. Needs `READ`.
+    pub const READDIR: u64 = 12;
+    /// `mkdir(directory, path, path_length)`: creates a directory (needs
+    /// `READ` and `WRITE` on the base).
+    pub const MKDIR: u64 = 13;
+    /// `unlink(directory, path, path_length)`: removes a file's name (needs
+    /// `READ` and `WRITE`); the file lives on while it is open.
+    pub const UNLINK: u64 = 14;
+    /// `rmdir(directory, path, path_length)`: removes an empty directory
+    /// (needs `READ` and `WRITE`).
+    pub const RMDIR: u64 = 15;
+    /// `rename(directory, from, from_length, to, to_length)`: moves an entry
+    /// beneath the same base (needs `READ` and `WRITE`). A file replaces an
+    /// existing file atomically.
+    pub const RENAME: u64 = 16;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -263,6 +334,128 @@ pub mod user {
     }
 }
 
+/// File-system contract (ADR 0013): open flags, limits, and the records
+/// `stat` and `readdir` write to user memory (little-endian).
+pub mod fs {
+    use crate::Rights;
+
+    /// Rights a file or directory handle can hold; `open` requests a subset
+    /// of these in the low 16 bits of its flags.
+    pub const OPEN_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+    /// Create the file if the name does not exist.
+    pub const CREATE: u64 = 1 << 16;
+    /// With `CREATE`: fail with `AlreadyExists` if the name exists.
+    pub const EXCLUSIVE: u64 = 1 << 17;
+    /// Set the file's size to 0 on open (needs `WRITE`).
+    pub const TRUNCATE: u64 = 1 << 18;
+    /// Every write goes to the end of the file (needs `WRITE`).
+    pub const APPEND: u64 = 1 << 19;
+    /// The node must be a directory (`NotDirectory` otherwise).
+    pub const DIRECTORY: u64 = 1 << 20;
+    /// Every option bit `open` accepts.
+    pub const OPTIONS: u64 = CREATE | EXCLUSIVE | TRUNCATE | APPEND | DIRECTORY;
+
+    /// `seek` origins.
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CURRENT: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+
+    /// Longest path, in bytes.
+    pub const MAX_PATH: usize = 256;
+    /// Longest name (one path component), in bytes.
+    pub const MAX_NAME: usize = 64;
+    /// Most components in a normalized path.
+    pub const MAX_DEPTH: usize = 16;
+
+    /// What a node is.
+    #[repr(u32)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum NodeKind {
+        File = 1,
+        Directory = 2,
+    }
+
+    impl NodeKind {
+        pub const fn from_u32(value: u32) -> Option<Self> {
+            match value {
+                1 => Some(Self::File),
+                2 => Some(Self::Directory),
+                _ => None,
+            }
+        }
+    }
+
+    /// `stat` result: the node's kind and size (bytes for a file, entries
+    /// for a directory).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Stat {
+        pub kind: NodeKind,
+        pub size: u64,
+    }
+
+    impl Stat {
+        /// Encoded size: kind (u32), reserved (u32, zero), size (u64).
+        pub const SIZE: usize = 16;
+
+        pub fn encode(&self) -> [u8; Self::SIZE] {
+            let mut bytes = [0; Self::SIZE];
+            bytes[..4].copy_from_slice(&(self.kind as u32).to_le_bytes());
+            bytes[8..].copy_from_slice(&self.size.to_le_bytes());
+            bytes
+        }
+
+        pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+            let [k0, k1, k2, k3, r0, r1, r2, r3, s @ ..] = *bytes;
+            if u32::from_le_bytes([r0, r1, r2, r3]) != 0 {
+                return None;
+            }
+            Some(Self {
+                kind: NodeKind::from_u32(u32::from_le_bytes([k0, k1, k2, k3]))?,
+                size: u64::from_le_bytes(s),
+            })
+        }
+    }
+
+    /// `readdir` record header: kind (u32) and name length (u32), followed
+    /// by the name's UTF-8 bytes.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct DirEntry {
+        pub kind: NodeKind,
+        pub name_len: usize,
+    }
+
+    impl DirEntry {
+        pub const HEADER_SIZE: usize = 8;
+
+        /// Writes the header and `name` to `out`; returns the record length,
+        /// or `None` if `out` is too small.
+        pub fn encode(kind: NodeKind, name: &[u8], out: &mut [u8]) -> Option<usize> {
+            let total = Self::HEADER_SIZE.checked_add(name.len())?;
+            let record = out.get_mut(..total)?;
+            let (header, rest) = record.split_at_mut(Self::HEADER_SIZE);
+            header[..4].copy_from_slice(&(kind as u32).to_le_bytes());
+            header[4..].copy_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
+            rest.copy_from_slice(name);
+            Some(total)
+        }
+
+        /// Reads a record header, checking that the name fits in `bytes`.
+        pub fn decode(bytes: &[u8]) -> Option<Self> {
+            let [k0, k1, k2, k3, n0, n1, n2, n3] = *bytes.get(..Self::HEADER_SIZE)? else {
+                return None;
+            };
+            let name_len = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
+            if bytes.len() < Self::HEADER_SIZE.checked_add(name_len)? {
+                return None;
+            }
+            Some(Self {
+                kind: NodeKind::from_u32(u32::from_le_bytes([k0, k1, k2, k3]))?,
+                name_len,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +472,18 @@ mod tests {
             syscall::SLEEP,
         ];
         assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
+        let file_numbers = [
+            syscall::OPEN,
+            syscall::SEEK,
+            syscall::TRUNCATE,
+            syscall::STAT,
+            syscall::READDIR,
+            syscall::MKDIR,
+            syscall::UNLINK,
+            syscall::RMDIR,
+            syscall::RENAME,
+        ];
+        assert_eq!(file_numbers, [8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -323,19 +528,70 @@ mod tests {
             assert_eq!(kind.index(), position);
         }
         assert_eq!(ObjectKind::from_u8(0), None);
-        assert_eq!(ObjectKind::from_u8(8), None);
+        assert_eq!(ObjectKind::from_u8(10), None);
     }
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=6 {
+        for code in 1..=14 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(7), None);
+        assert_eq!(AxiomError::from_code(15), None);
+    }
+
+    #[test]
+    fn stat_records_round_trip() {
+        let stat = fs::Stat {
+            kind: fs::NodeKind::File,
+            size: 0x0102_0304_0506_0708,
+        };
+        let bytes = stat.encode();
+        assert_eq!(bytes[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(fs::Stat::decode(&bytes), Some(stat));
+        let mut bad_kind = bytes;
+        bad_kind[0] = 3;
+        assert_eq!(fs::Stat::decode(&bad_kind), None);
+        let mut reserved = bytes;
+        reserved[4] = 1;
+        assert_eq!(fs::Stat::decode(&reserved), None);
+    }
+
+    #[test]
+    fn dir_entry_records_round_trip() {
+        let mut out = [0u8; 16];
+        assert_eq!(
+            fs::DirEntry::encode(fs::NodeKind::Directory, b"docs", &mut out),
+            Some(12)
+        );
+        assert_eq!(out[..12], [2, 0, 0, 0, 4, 0, 0, 0, b'd', b'o', b'c', b's']);
+        assert_eq!(
+            fs::DirEntry::decode(&out[..12]),
+            Some(fs::DirEntry {
+                kind: fs::NodeKind::Directory,
+                name_len: 4
+            })
+        );
+        // Too small to hold the record, or a name longer than the bytes.
+        assert_eq!(
+            fs::DirEntry::encode(fs::NodeKind::File, b"long-name", &mut out),
+            None
+        );
+        assert_eq!(fs::DirEntry::decode(&out[..11]), None);
+        assert_eq!(fs::DirEntry::decode(&out[..7]), None);
+    }
+
+    #[test]
+    fn open_flags_do_not_overlap_rights() {
+        assert_eq!(fs::OPTIONS & 0xffff, 0);
+        assert_eq!(
+            fs::OPEN_RIGHTS,
+            Rights::READ | Rights::WRITE | Rights::DUPLICATE
+        );
+        assert!(!fs::OPEN_RIGHTS.contains(Rights::ADMIN));
     }
 
     #[test]

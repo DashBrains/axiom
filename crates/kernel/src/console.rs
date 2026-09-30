@@ -61,17 +61,35 @@ pub fn receive_interrupt() {
         let Some(byte) = port.try_read_byte() else {
             break;
         };
-        let head = INPUT_HEAD.load(Ordering::Relaxed);
-        let next = (head + 1) % INPUT_CAPACITY;
-        if next == INPUT_TAIL.load(Ordering::Acquire) {
-            INPUT_DROPPED.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        if let Some(cell) = INPUT.get(head) {
-            cell.store(byte, Ordering::Relaxed);
-        }
-        INPUT_HEAD.store(next, Ordering::Release);
+        push_input(byte);
     }
+}
+
+/// Appends one byte to the input ring, or drops it if the ring is full.
+/// Only the single producer may call this.
+fn push_input(byte: u8) {
+    let head = INPUT_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) % INPUT_CAPACITY;
+    if next == INPUT_TAIL.load(Ordering::Acquire) {
+        INPUT_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(cell) = INPUT.get(head) {
+        cell.store(byte, Ordering::Relaxed);
+    }
+    INPUT_HEAD.store(next, Ordering::Release);
+}
+
+/// Adds bytes to the input ring as if they had arrived on COM1 (test
+/// kernels with no serial input). Interrupts are disabled meanwhile, so the
+/// receive handler cannot produce at the same time.
+#[cfg(feature = "test-sched")]
+pub fn inject_input(bytes: &[u8]) {
+    crate::arch::disable_interrupts();
+    for &byte in bytes {
+        push_input(byte);
+    }
+    crate::arch::enable_interrupts();
 }
 
 /// Whether input is waiting in the ring.

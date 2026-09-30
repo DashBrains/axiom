@@ -12,6 +12,7 @@ extern crate alloc;
 mod arch;
 mod clock;
 mod console;
+mod fs;
 mod loader;
 mod memory;
 mod objects;
@@ -52,6 +53,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     arch::init();
     if let Err(error) = memory::init(boot_info) {
         panic!("memory initialization failed: {error:?}");
+    }
+    if let Err(error) = fs::init() {
+        panic!("file system initialization failed: {error:?}");
     }
     if let Err(error) = objects::init() {
         panic!("object table initialization failed: {error:?}");

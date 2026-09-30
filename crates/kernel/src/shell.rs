@@ -5,7 +5,8 @@
 //! `usermode` starts its child and returns at once; the task polls the child
 //! with `process::try_wait` and reports its exit, so the shell stays
 //! responsive while the child runs (ADR 0012). Console input goes to a user
-//! thread while one is waiting in `read`, and to the shell otherwise.
+//! thread once it has blocked in `read`, until it is reaped or killed, and
+//! to the shell otherwise.
 
 use shell_core::{Command, Console, Invocation, Shell};
 
@@ -95,7 +96,7 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
     let handles = stats.handles;
     let _ = writeln!(
         inv.out,
-        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}); {} objects live",
+        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}, file {}, directory {}); {} objects live",
         handles.in_use,
         handles.capacity,
         handles.count(ObjectKind::Console),
@@ -105,6 +106,8 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
         handles.count(ObjectKind::Process),
         handles.count(ObjectKind::Thread),
         handles.count(ObjectKind::AddressSpace),
+        handles.count(ObjectKind::File),
+        handles.count(ObjectKind::Directory),
         stats.live_objects
     );
 }
@@ -191,8 +194,9 @@ impl ShellTask {
 impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
         reap_child(&mut self.kernel);
-        // A user thread waiting in `read` owns the input (ADR 0012).
-        let budget = if scheduler::input_reader_waiting() {
+        // A user thread that reads the console owns its input until it is
+        // reaped or killed (ADR 0012).
+        let budget = if scheduler::console_input_claimed() {
             0
         } else {
             MAX_BYTES_PER_POLL

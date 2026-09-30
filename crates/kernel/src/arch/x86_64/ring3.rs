@@ -347,7 +347,7 @@ unsafe extern "sysv64" fn syscall_entry() {
 /// Position-independent; each entry is a symbol.
 #[cfg(feature = "qemu-test")]
 pub mod programs {
-    use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE};
+    use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE, YIELD};
 
     core::arch::global_asm!(
         ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -549,6 +549,33 @@ pub mod programs {
         "axiom_user_x87:",
         "fninit",
         "ud2",
+        // proxy(mailbox): runs syscalls on request (test kernels drive it).
+        // Mailbox words: 0 request sequence (written by the kernel), 1 done
+        // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
+        // With nothing requested, it yields.
+        ".global axiom_user_proxy",
+        "axiom_user_proxy:",
+        "mov rbx, rdi",
+        "12:",
+        "mov rax, [rbx]",
+        "cmp rax, [rbx + 8]",
+        "jne 13f",
+        "mov eax, {yield_}",
+        "int 0x80",
+        "jmp 12b",
+        "13:",
+        "mov rax, [rbx + 16]",
+        "mov rdi, [rbx + 24]",
+        "mov rsi, [rbx + 32]",
+        "mov rdx, [rbx + 40]",
+        "mov r10, [rbx + 48]",
+        "mov r8, [rbx + 56]",
+        "int 0x80",
+        "mov [rbx + 64], rax",
+        "mov [rbx + 72], rdx",
+        "mov rax, [rbx]",
+        "mov [rbx + 8], rax",
+        "jmp 12b",
         ".global axiom_user_end",
         "axiom_user_end:",
         ".popsection",
@@ -558,6 +585,7 @@ pub mod programs {
         duplicate = const DUPLICATE,
         read = const READ,
         sleep = const SLEEP,
+        yield_ = const YIELD,
     );
 
     unsafe extern "C" {
@@ -577,6 +605,7 @@ pub mod programs {
         static axiom_user_sleeper: u8;
         static axiom_user_simd: u8;
         static axiom_user_x87: u8;
+        static axiom_user_proxy: u8;
         static axiom_user_load: u8;
         static axiom_user_store: u8;
         static axiom_user_jump: u8;
@@ -612,6 +641,9 @@ pub mod programs {
         Simd,
         /// Executes an x87 instruction (#NM while SIMD is disabled).
         X87,
+        /// `proxy(mailbox)`: makes the syscalls the kernel posts to the
+        /// mailbox page, forever.
+        Proxy,
         /// Reads 8 bytes at the address in `rdi`.
         Load,
         /// Writes 8 bytes at the address in `rdi`.
@@ -646,6 +678,7 @@ pub mod programs {
             Program::Sleeper => &raw const axiom_user_sleeper,
             Program::Simd => &raw const axiom_user_simd,
             Program::X87 => &raw const axiom_user_x87,
+            Program::Proxy => &raw const axiom_user_proxy,
             Program::Load => &raw const axiom_user_load,
             Program::Store => &raw const axiom_user_store,
             Program::Jump => &raw const axiom_user_jump,

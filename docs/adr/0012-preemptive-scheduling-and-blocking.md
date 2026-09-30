@@ -1,6 +1,6 @@
 # ADR 0012: Preemptive user scheduling, blocking waits, and console input
 
-- Status: accepted (M10)
+- Status: accepted (M10); input sharing amended in M11
 - Date: 2026-09-30
 
 ## Context
@@ -91,10 +91,15 @@ thread, so the victim is never the running thread.
   and sends EOI. It takes no lock and allocates nothing.
 - Consumers (the shell task and the `read` syscall) never run concurrently,
   because neither is preempted, so the ring needs only atomics.
-- **Sharing:** while a user thread is waiting in `read`, the input is that
-  thread's. This covers both a blocked reader and one woken by input that
-  has not run yet. The shell leaves input alone until the reader has run;
-  otherwise, input goes to the shell.
+- **Sharing:** once a user thread has blocked in a console `read`, it owns
+  the input until it is reaped or killed, like a foreground job. The shell
+  reads nothing meanwhile; otherwise, input goes to the shell.
+  - *Amended in M11.* M10 gave the reader the input only while it was
+    waiting in `read`. A reader that reads a line in several calls is
+    runnable between them, and preemptible in ring 3. Under QEMU 8.2 the
+    shell took the rest of the line in that gap: the `input` case failed in
+    the Ubuntu container. The claim now lasts for the thread's lifetime, and
+    the `sched` case checks it deterministically.
 
 **SIMD and FPU policy.** The kernel saves no x87/SSE/AVX state, so it
 disables them:

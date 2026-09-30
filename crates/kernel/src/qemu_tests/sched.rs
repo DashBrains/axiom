@@ -65,6 +65,10 @@ pub fn run() {
     assert_eq!(counts(), baseline, "after killing a blocked thread");
     println!("sched: killing a blocked thread releases everything");
 
+    console_reader_keeps_input();
+    assert_eq!(counts(), baseline, "after the console reader");
+    println!("sched: a console reader keeps the input between reads, until it is reaped");
+
     read_validation();
     assert_eq!(counts(), baseline, "after read validation");
     println!("sched: read rejects bad handles, rights, and buffers before blocking");
@@ -208,6 +212,40 @@ fn kill_blocked() {
     });
     drop(sleeper);
     assert_eq!(scheduler::state(slot), ThreadState::Free);
+}
+
+/// Console input stays claimed by a thread that has blocked in `read`,
+/// even once it is no longer waiting in `read`, so the shell cannot take
+/// bytes meant for it between two reads (found under QEMU 8.2).
+fn console_reader_keeps_input() {
+    let mut reader = UserContext::new().expect("context");
+    let console = reader.delegate_console(Rights::READ).expect("delegate");
+    reader
+        .start(
+            Program::Probe,
+            [
+                syscall::READ,
+                u64::from(console.to_raw()),
+                usermode::STACK_TOP - 64,
+                8,
+            ],
+        )
+        .expect("start reader");
+    let slot = reader.slot().expect("slot");
+    assert!(!scheduler::console_input_claimed());
+    wait_until(|| scheduler::state(slot) == ThreadState::Blocked(Block::Input));
+    assert!(scheduler::console_input_claimed());
+    crate::console::inject_input(b"ab");
+    wait_until(|| matches!(scheduler::state(slot), ThreadState::Finished(_)));
+    assert!(
+        scheduler::console_input_claimed(),
+        "a reader that is not waiting in read still owns the input"
+    );
+    assert_eq!(
+        reader.try_wait(),
+        Ok(Some(UserReturn::Exited(syscall::STATUS_OK)))
+    );
+    assert!(!scheduler::console_input_claimed(), "reaping releases it");
 }
 
 fn probe(rights: Rights, number: u64, pointer: u64, length: u64) -> UserReturn {

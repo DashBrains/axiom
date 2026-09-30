@@ -220,6 +220,7 @@ dependencies = [
  "object-arena",
  "shell-core",
  "spin",
+ "vfs",
  "x86_64",
 ]
 
@@ -423,6 +424,13 @@ dependencies = [
  "getrandom",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]

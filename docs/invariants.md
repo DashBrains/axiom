@@ -57,8 +57,8 @@ changing memory, paging, allocation, or interrupt code.
   address space is destroyed (U9).
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
-  level-4 entry 510, 256 KiB) is mapped once in `memory::init` to 64 fresh
-  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
+  level-4 entry 510, 2 MiB since M11) is mapped once in `memory::init` to 512
+  fresh frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
   stacks of 4 pages, each with an unmapped guard page. The pool is mapped once
   by `usermode::init` and never unmapped; slots are reused.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
@@ -81,8 +81,9 @@ changing memory, paging, allocation, or interrupt code.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
-  (interrupts off, then GDT, TSS, and IDT), then `memory::init`,
-  `objects::init`, `usermode::init` (the ring-0 stack pool), and
+  (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `fs::init`
+  (the empty RAM file system), `objects::init` (which pins the root for its
+  boot handle), `usermode::init` (the ring-0 stack pool), and
   `scheduler::init` (the boot context becomes the kernel thread). It then
   prints the banner and memory summary, and finally calls
   `arch::start_timer`, which enables interrupts. Nothing allocates before
@@ -110,7 +111,9 @@ changing memory, paging, allocation, or interrupt code.
   then `MEMORY`, then the heap lock or the console lock. Code holding `MEMORY`
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
-  runs after `OBJECTS` is released (O3).
+  runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
+  after `OBJECTS` and before the heap: file syscalls may take it while holding
+  `OBJECTS`, and code holding `FS` takes no other kernel lock (V5).
 ## Interrupt context
 
 - **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**
@@ -178,10 +181,11 @@ changing memory, paging, allocation, or interrupt code.
 - **C1 — Serial input arrives only through the receive interrupt.** The
   COM1 handler is the ring's single producer. The shell task and the `read`
   syscall consume through `console::try_read_byte`; they never run
-  concurrently (neither is preempted), so the ring needs no lock. While a
-  user thread is waiting in `read` (blocked, or woken and not yet run), the
-  shell reads nothing, so the input is the reader's (ADR 0012). Checked by
-  the `input` case.
+  concurrently (neither is preempted), so the ring needs no lock. Once a
+  user thread has blocked in a console `read`, it owns the input until it is
+  reaped or killed, and the shell reads nothing meanwhile (ADR 0012, as
+  amended in M11). Checked by the `input` case, and deterministically by the
+  `sched` case (the claim outlives the `read`).
 - **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
   bytes (a missing UART, which reads as always "ready", cannot trap the
   handler), the input ring holds 255 bytes and drops the rest, and each shell
@@ -228,8 +232,8 @@ changing memory, paging, allocation, or interrupt code.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing a handle never revokes other handles to the same object.
-  The boot objects (console, shell task, heap) are held by the kernel table
-  and never destroyed. ARCHITECTURE.md §4 step 5 (revocation) is not
+  The boot objects (console, shell task, heap, and the root directory) are
+  held by the kernel table and never destroyed. ARCHITECTURE.md §4 step 5 (revocation) is not
   implemented.
 ## User mode
 
@@ -266,7 +270,9 @@ the `abi`/`handle-table` host tests check these rules.
 - **U6 — Syscalls validate everything before acting.** For `write`, that
   means the handle (through the caller's own table), the length bound, the
   window range, and user-present mappings at all four levels. Only then is
-  anything copied. Unknown syscall numbers return `InvalidArgument`.
+  anything copied. File syscalls follow the same order: the handle (slot,
+  generation, kind, rights), then flags and lengths, then user memory, and
+  only then the file system (ADR 0013). Unknown syscall numbers return `InvalidArgument`.
 - **U7 — Validated user pages cannot fault mid-copy.** Syscalls validate
   against the running process's address space (the active CR3). User pages
   are removed only when the address space is destroyed, which requires its
@@ -325,7 +331,8 @@ and `handles` QEMU cases check these rules.
   arena under `OBJECTS`, and are finalized after it is released:
   - a process closes its handles and drops its address space and thread;
   - an address space frees its frames;
-  - a thread returns its stack slot.
+  - a thread returns its stack slot;
+  - an open-file description or directory unpins its node (V3).
 
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
@@ -372,3 +379,35 @@ rules.
   case (0 switch-ins over 20 quiet ticks).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
   kernel thread, in fixed arrays; no scheduler path allocates.
+
+## Files
+
+Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
+`fs-negative` QEMU cases check these rules.
+
+- **V1 — Files are reachable only through handles.** There is no ambient
+  root. Every path is resolved beneath a `Directory` handle from the
+  caller's own table, and a `..` that would leave it is `InvalidPath`. The
+  kernel's root handle reaches a process only by delegation.
+- **V2 — Rights never grow through the tree.** Traversal needs `READ` on
+  the base; creating, removing, or renaming entries also needs `WRITE`. A
+  handle opened beneath a directory handle holds at most that handle's
+  rights, and never `ADMIN`. File reads and writes need `READ` and `WRITE`
+  on the file handle.
+- **V3 — Pins keep nodes alive.** Each `File` or `Directory` object pins
+  its node. A node is freed only when it has neither a name nor a pin. So
+  an unlinked or replaced file stays readable through open handles, and no
+  object ever refers to a freed node. Closing the last handle to a
+  description destroys it and releases its pin.
+- **V4 — Limits hold, and failures change nothing.** `RamFs` enforces node,
+  data, file-size, and per-directory limits, and every allocation is
+  fallible and made before any change. Writes are all or nothing. A failed
+  create, write, truncate, rename, or open leaves the tree and its usage
+  exactly as they were, including pins. `RamFs::check` verifies the whole
+  structure.
+- **V5 — The file system is task-context only.** `FS` is taken only from
+  syscalls, object destruction, and boot, never from interrupt, exception,
+  or panic paths. While it is held, only the heap lock may be taken.
+- **V6 — Directories stay a tree.** A directory cannot be renamed beneath
+  itself, and only an empty directory can be removed. Every linked node
+  except the root is named by exactly one entry.
