@@ -12,25 +12,28 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7 and M8 are complete. The
-current system provides:
+Axiom 0.1.0 is released (M0–M6). Since then, M7, M8, and M9 are complete.
+The current system provides:
 
 - x86_64 UEFI boot under QEMU q35, with every kernel mapping in the upper
   half and a 1 GiB user window in the lower half;
 - serial diagnostics and an interactive kernel shell;
 - exception and panic reporting; every exception taken in ring 3 is contained;
-- physical-frame allocation (allocate-only), kernel paging that only adds
-  mappings, user-window mapping with W^X, and a fixed 256 KiB heap;
+- physical-frame allocation with checked reclamation, kernel paging that only
+  adds mappings (with the kernel half frozen once processes exist),
+  per-process address spaces with W^X user pages, and a fixed 256 KiB heap;
 - a 100 Hz PIT timer and cooperative kernel-task executor;
 - typed handles with generation, kind, and rights checks, plus cross-table
-  delegation;
-- ring 3 behind an `int 0x80` syscall gate (`write`, `exit`), with validated
-  handles and pointers;
+  delegation, over a reference-counted object arena;
+- processes, threads, and address spaces as kernel objects: `spawn`, `wait`,
+  and `close` with the kernel as parent, leak-free across repeated runs;
+- ring 3 behind an `int 0x80` syscall gate (`write`, `exit`, `close`,
+  `duplicate`, `yield`), with validated handles and pointers;
 - a workspace-built static ELF (`user-hello`) delivered as the ramdisk,
   validated by the host-tested `elf-check`, and loaded W^X;
-- 80 host tests and 13 deterministic QEMU cases.
+- 90 host tests and 15 deterministic QEMU cases.
 
-M9 is the next milestone. It is **not implemented**.
+M10 is the next milestone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -183,9 +186,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   image adds. Assert containment rather than a specific vector where QEMU
   versions disagree.
 - **User test programs:** hand-written user code for QEMU cases lives in
-  `ring3::programs` (test kernels only). Real programs are ELF images. One
-  user context exists at a time: create the next only after the previous one
-  is dropped, or mapping the same window pages fails.
+  `ring3::programs` (test kernels only). Real programs are ELF images. Since
+  M9, several processes can coexist, each in its own address space. Only one
+  thread runs at a time until M10.
 - **User program builds:** a user binary is a workspace crate with
   `forced-target = "x86_64-unknown-none"`. Its own `build.rs` passes
   `-T link.ld --no-pie --strip-debug` with `rustc-link-arg-bins`, so only that
@@ -193,6 +196,18 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Lint the whole workspace:** per-crate clippy runs missed a lint in
   `user-hello` that `tools/ci.sh` caught. Always finish with `tools/ci.sh
   all`.
+- **Processes (ADR 0011):**
+  - User pages live only in per-process address spaces; the kernel's own
+    table never maps them.
+  - The kernel half (level-4 entries 256–511) freezes when the first address
+    space is created. Any new kernel-managed mapping must go under an existing
+    entry, or be mapped at boot before that point (as the ring-0 stack pool
+    is).
+  - Grants passed to `spawn` arrive in `rdi`, `rsi`, `rdx`, `rcx`, in order.
+- **Leak checks:** compare frames in use (not the ever-allocated count), user
+  pages, address spaces, live objects by kind, kernel handles, and ring-0
+  stack slots against a baseline after every cycle, as the `process` case
+  does.
 
 ## Current roadmap
 
@@ -200,7 +215,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 |---|---|---|
 | M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Complete (`4122abf`) |
 | M8 | Workspace-built static ELF `hello` loaded from ramdisk | Complete (`e92a6ef`) |
-| M9 | First-class process/address-space objects and per-process resources | Not started |
+| M9 | First-class process/address-space objects and per-process resources | Complete (`fce992f`) |
 | M10 | Preemptive user scheduling and blocking waits | Not started |
 | M11 | VFS and writable RAM filesystem with file-handle syscalls | Not started |
 | M12 | Initramfs userland, program lookup, and user-space shell/tools | Not started |
@@ -221,113 +236,38 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 ## Completed since 0.1.0
 
 The original instructions are in Git history: M7 and M8 in
-`git show 05bd6e2:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 05bd6e2:docs/BUILD_SPEC.md`, M9 in
+`git show 41cdb2f:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
 |---|---|---|
 | M7 — ring 3 and syscalls | Upper-half kernel layout; user window in level-4 entry 1; ring-3 GDT segments and a guarded `RSP0` stack; `int 0x80` trap gate (`write`, `exit`); validated handles and pointers; every CPL-3 exception contained; per-context handle table fed by `delegate_to`; QEMU cases `user` and `user-negative` | ADR 0009, invariants U1–U9, I8 |
 | M8 — static ELF program | `user-hello` (static `ET_EXEC` at `0x80_1000_0000`) shipped as the ramdisk; `elf-check` validator (24 host tests); validate-then-map loader with R/RX/RW page kinds and zeroed BSS; `usermode` runs the ELF; QEMU cases `elf` and `elf-malformed` | ADR 0010, invariants U10–U12 |
+| M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 
-What M9 and M10 inherit, which the plans below account for:
-- **One address space:** the user window lives in the kernel's own page
-  tables. User pages are unmapped at teardown, but their frames are dropped,
-  not freed (F2).
-- **One context at a time:** the entry and exit machinery in `ring3` holds
-  single global state: the saved kernel stack pointer, an `ACTIVE` flag, the
-  exit result, and `usermode::CURRENT`. The ring-0 entry stack (`RSP0`) is
-  shared.
-- **Run to completion:** `UserContext::run_at` returns only when the program
-  exits or faults. Nothing preempts it.
-- **Frame accounting:** `memory::stats().allocated_frames` counts frames ever
-  handed out, and only grows. It is not a count of frames in use.
-- **Handle tables:** `HandleTable<KernelObject, N>` stores a fixed enum of
-  boot objects. There is no object arena or liveness tracking yet.
-
----
-
-## M9 — process and address-space objects
-
-### Prerequisite
-
-M8 loads, runs, and contains one ELF program reliably, and the M7 and M8 QEMU
-cases pass.
-
-### Scope
-
-Turn the single M7 context into explicit kernel-owned resources:
-
-- `Process` object: lifecycle, exit state, parent-independent identity, and
-  process-owned handle table;
-- `AddressSpace` object: page-table root, user mappings, and ownership record;
-- `Thread` object: saved general registers, instruction/stack pointers,
-  kernel stack, and runnable/blocked/exited state;
-- a small object arena using copyable `ObjectId` values in handle tables;
-- reference/liveness rules so closing the last handle cannot leave a dangling
-  object reference;
-- frame and page-table reclamation sufficient to run and destroy programs
-  repeatedly without monotonically exhausting memory;
-- structured `spawn`, `wait`, `yield`, `close`, and `duplicate` ABI operations.
-
-**Frame reclamation breaks an M3 invariant.** The M3 frame allocator is
-allocate-only, and invariant F2 says handed-out frames are never freed. M9
-must:
-- add a free path (for example a free list or bitmap) that accepts only
-  `Frame` tokens;
-- rewrite the F-series invariants, including the rule that a freed frame is
-  unmapped everywhere before reuse;
-- record the allocator change in an ADR.
-
-**Per-process page tables.** An `AddressSpace` gets its own level-4 table.
-- **Kernel half:** it shares the kernel's upper-half entries (256–511) by
-  copying them when the table is created.
-- **Future kernel entries:** a kernel mapping later created in a new upper
-  level-4 entry would be missing from existing address spaces. So either
-  pre-create every kernel-half level-4 entry at boot, or confine new kernel
-  mappings to entries that already exist. Record the rule as an invariant.
-- **Switching:** entering and leaving a program switches CR3. A single CPU
-  needs no TLB shootdown, but unmapping must still invalidate the pages it
-  removes.
-
-**Frame accounting.** Add a frames-in-use statistic, distinct from the
-ever-allocated count. The leak checks below compare frames in use.
-
-**Unmapping returns frames.** `unmap_user_page` currently drops the frame.
-With reclamation, unmapping and address-space destruction must return every
-user frame and every user-half page-table frame, after the TLB invalidation
-and never while any mapping still refers to them.
-
-**Syscalls.** `close` and `duplicate` become syscalls tested from ring 3 with
-the embedded probe program in test kernels. `spawn` and `wait` are kernel
-APIs with the kernel as parent (see the spawn source below). Freeze the new
-numbers and argument conventions in an ABI ADR (rule 9).
-
-**Spawn source.** Until M12 introduces a multi-program initramfs, the only
-program is the ramdisk's `user-hello`. The kernel acts as the parent for
-spawn, wait, and rights checks, spawning the ramdisk image. A user-space
-parent that spawns another program waits for M12, unless M9 deliberately adds
-a minimal multi-image ramdisk format (record the choice in the ADR).
-
-Do not expose global kernel handles. Child processes receive only explicitly
-duplicated handles with equal or reduced rights.
-
-### Acceptance
-
-- Run and destroy `user-hello` repeatedly (for example 50 times) without
-  increasing live process, thread, handle, mapping, or frames-in-use counts
-  after each cycle. Also run a program that faults, and one rejected by the
-  loader, in the same loop.
-- Kernel-half mappings are identical in every address space, and user pages
-  of one address space are absent from the kernel's own table.
-- A stale process/thread handle fails after object destruction.
-- Handle rights cannot escalate across spawn or duplicate.
-- A parent (the kernel, per the spawn source above) can wait for and retrieve
-  an exit status.
-
-### Stop before
-
-Concurrent user execution, preemption, `fork`, shared writable address spaces,
-signals, IPC services, or POSIX process semantics.
+What M10 inherits, which its plan below accounts for:
+- **One running thread, run to completion.** `process::wait` calls
+  `usermode::run_thread`, which switches CR3 and `RSP0` and enters ring 3
+  through `ring3::enter`. It returns only when the program exits or faults.
+  The kernel shell's `usermode` command therefore blocks the shell while the
+  child runs.
+- **Global ring-3 state.** `ring3` keeps one saved kernel stack pointer
+  (`RESUME_RSP`), an `ACTIVE` flag, and the exit or fault result in statics.
+  `usermode` keeps the running process and root in `CURRENT_PROCESS` and
+  `CURRENT_ROOT`.
+- **Threads hold entry state only.** A `Thread` object stores the entry
+  point, user stack top, argument registers, and a ring-0 stack slot, but no
+  saved register context.
+- **The kernel side is one context.** The boot stack runs the cooperative
+  executor (the shell task). It is not a schedulable thread.
+- **Fixed limits.** 8 ring-0 stack slots (so at most 8 threads), 16 address
+  spaces, and 64 objects.
+- **Test patterns to reuse:**
+  - the `process` case's `Counts` baseline (frames in use, user pages,
+    address spaces, objects by kind, kernel handles, ring-0 stacks);
+  - the embedded `Spin` program (a ring-3 loop that exits after N
+    iterations).
 
 ---
 
@@ -335,52 +275,80 @@ signals, IPC services, or POSIX process semantics.
 
 ### Prerequisite
 
-M9 can create and destroy independent process/thread objects without leaks.
+M9's `process` and `handles` cases pass, and repeated spawn/destroy leaks
+nothing.
 
 ### Scope
 
-- Extend the scheduler from borrowed kernel tasks to owned schedulable thread
-  contexts.
-- **Replace M7's single-context machinery.** Each thread gets its own kernel
-  stack, installed in `TSS.RSP0` on every switch, and its own saved user
-  register state. The global resume stack pointer, `ACTIVE` flag, and
-  `CURRENT` pointer go away.
-- **Timer entry from ring 3:** the timer handler is currently an
-  `x86-interrupt` function that cannot switch threads. From CPL 3, it needs
-  either a naked entry that saves the full register state, or a
-  "reschedule on return to user" flag checked on a common return path.
-- Preempt user threads on the timer tick. Keep interrupt work minimal, and
-  choose the next thread after returning to controlled scheduler code.
-- **Preemption rule:** preempt only when the interrupted context is at CPL 3.
-  Kernel code is never preempted, and a thread never blocks or switches while
-  holding a spin lock. On one CPU, this keeps every existing spin lock
+- **Schedulable threads.**
+  - Each `Thread` gains a saved kernel context: callee-saved registers and a
+    kernel stack pointer on its own ring-0 stack. A thread interrupted or
+    blocked in ring 0 keeps its ring-3 state as the interrupt frame on that
+    stack.
+  - `switch_to(next)` saves the current thread's kernel context, and installs
+    the next thread's stack pointer, `TSS.RSP0`, CR3, `CURRENT_PROCESS`, and
+    `CURRENT_ROOT`.
+  - The `ring3` globals (`RESUME_RSP`, `ACTIVE`, the result statics) become
+    per-thread state, or go away.
+- **The kernel as a thread.** The boot context (the cooperative executor with
+  the shell task) becomes the kernel's own schedulable thread, and doubles as
+  the idle loop. Kernel tasks keep their cooperative `Task` interface; shell
+  logic is not rewritten.
+- **Preemption.** The timer preempts only when the interrupted context is at
+  CPL 3. Kernel code is never preempted, and no thread blocks or switches
+  while holding a spin lock. On one CPU, that keeps every existing lock
   deadlock-free. Record it as an invariant.
-- **Console input without polling:** a blocking wait on console input needs
-  the COM1 receive interrupt, with its handler moving bytes into a bounded
-  ring buffer and waking the reader. That changes invariants C1 ("no IRQ reads
-  the UART") and I1, and needs an ADR.
-- Add runnable, blocked, and exited queues with fixed or explicitly bounded
-  capacity.
-- Add blocking waits for console input, child exit, and timers.
-- Preserve the existing cooperative kernel-task path or migrate it behind a
-  common scheduler interface without rewriting shell logic unnecessarily.
-- **SIMD/FPU policy:** decide it and record it in the ADR. `user-hello` is
+  - The current timer handler is an `x86-interrupt` function and cannot
+    switch. From CPL 3, use either a naked entry that saves the full register
+    state and calls the scheduler, or a "reschedule before returning to user"
+    flag checked on a common return path.
+  - The interrupt handler itself still only counts ticks and sets flags (I1).
+- **Thread exit.** A finished thread cannot free the ring-0 stack it is
+  running on. It switches away first, and a later step reclaims the stack
+  slot and drops the thread's references. The M9 leak checks must still hold.
+- **Queues.** Runnable, blocked, and finished threads live in fixed or
+  explicitly bounded structures. With 8 ring-0 stacks, at most 8 user
+  threads.
+- **Waiting.**
+  - Blocking waits cover child exit, timers, and console input.
+  - Kernel code that must stay responsive (the shell task) uses a
+    non-blocking `try_wait` polled from its cooperative task, so `usermode`
+    no longer freezes the shell.
+  - A blocking `wait` for user-space parents is exposed only with user
+    `spawn` (M12).
+- **Console input without polling.** A `read(handle, pointer, length)`
+  syscall, with the same validation rules as `write` and the READ right. It
+  blocks on console input. That needs the COM1 receive interrupt, with its
+  handler moving bytes into a bounded ring buffer and waking the reader, which
+  changes invariants C1 ("no IRQ reads the UART") and I1 and needs an ADR.
+  Define how the kernel shell and user readers share input.
+- **SIMD/FPU policy.** Decide it and record it in the ADR. `user-hello` is
   soft-float, but nothing stops a user program from executing SSE, and the
   kernel saves no SIMD state. Either disable SIMD for ring 3 (so the
   resulting #UD or #NM is contained) or save and restore it per thread.
-- **Blocking console reads:** add a `read` syscall, with the same validation
-  rules as `write`, so a user program can block on console input.
+- **Freeze the new ABI.** `read`, and any change to `yield`, go in an ABI
+  ADR (rule 9).
 
 ### Acceptance
 
-- A non-yielding user loop cannot freeze the kernel or another user program.
-- Two user programs make measurable progress under timer preemption.
-- A blocked reader consumes no polling rounds until input arrives.
-- Exit and fault cleanup still releases resources.
+- A spinning user program (for example the embedded `Spin` with a very large
+  count) does not freeze the kernel. The kernel thread keeps running, timer
+  ticks keep advancing, and a second program still runs.
+- Two spinning programs, started together, both make progress under
+  preemption. Each accumulates timer ticks while the other is runnable, and
+  both finish.
+- A thread blocked in `read` consumes no scheduler rounds until input
+  arrives, then receives exactly the bytes sent. The interactive harness
+  drives this.
+- The shell stays responsive while `usermode` runs a child.
+- Exit, fault, and kill paths still release everything: the M9 `Counts`
+  baseline holds after each cycle, including threads that exit while others
+  run.
 
 ### Stop before
 
-SMP, real-time classes, priorities, signals, `fork`, or arbitrary shared memory.
+SMP, real-time classes, priorities, signals, `fork`, user-space `spawn`/`wait`
+(M12), or arbitrary shared memory.
 
 ---
 
@@ -440,6 +408,9 @@ M11 file syscalls and RAM filesystem tests pass.
 - Add program lookup and spawn-by-path without embedding each application in
   kernel code. The kernel shell's `usermode` command becomes a spawn by
   name.
+- Expose `spawn` and `wait` as syscalls for a user-space parent: the child
+  receives only handles the parent explicitly passes, with equal or fewer
+  rights (H4), and `wait` blocks (M10). Freeze the numbers in an ABI ADR.
 - Each user program is a workspace crate built like `user-hello` (its own
   `build.rs` link arguments and linker script). Factor the shared runtime
   (`_start`, syscall wrappers, panic handler) into a `no_std` user-runtime

@@ -75,7 +75,7 @@ M9 — process and address-space objects: complete
 - **GitHub CI:** hasn't run this work yet (not pushed).
 
 ## Next milestone
-M10 — preemptive user scheduling and blocking waits; not started. Per the spec, revise `docs/BUILD_SPEC.md` after M9 is accepted, before starting M10.
+M10 — preemptive user scheduling and blocking waits, as revised in `docs/BUILD_SPEC.md` after M9 (per-thread kernel contexts, kernel as a thread, deferred stack reclamation, non-blocking `try_wait` for the shell, `read` syscall); not started.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -90,3 +90,4 @@ M10 — preemptive user scheduling and blocking waits; not started. Per the spec
 - `BUILD_SPEC.md` replaced by the post-0.1 roadmap (M7–M23, release horizons 0.2–0.4), with the 0.1 plan archived at `docs/archive/BUILD_SPEC-0.1.0.md`
 - M7 — ring 3 and validated syscall boundary: complete (commit `4122abf`); no post-M7 plan revision
 - M8 — validated static ELF program: complete (commit `e92a6ef`); `BUILD_SPEC.md` then revised for M7–M8 lessons (M9, M10, M12 tightened)
+- M9 — process and address-space objects: complete (commit `fce992f`); `BUILD_SPEC.md` then revised (M10 rewritten around M9's single-running-thread model; M12 adds user `spawn`/`wait` syscalls)
