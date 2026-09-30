@@ -62,9 +62,14 @@ fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId,
 }
 
 /// Copies a user path into `buffer` after validating its length and range.
+/// An empty path (the base directory itself) reads no memory, so its
+/// pointer is ignored, as for any zero-length buffer (ADR 0015).
 fn copy_path(pointer: u64, length: u64, buffer: &mut [u8; MAX_PATH]) -> Result<&[u8], AxiomError> {
     if length > MAX_PATH as u64 {
         return Err(AxiomError::InvalidPath);
+    }
+    if length == 0 {
+        return Ok(&[]);
     }
     check_user_range(pointer, length, false)?;
     let path = buffer

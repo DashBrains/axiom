@@ -1,0 +1,11 @@
+[package]
+name = "mkinitramfs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Host tool: packs validated user programs into Axiom's initramfs archive"
+
+[dependencies]
+abi = { path = "../abi" }
+elf-check = { path = "../elf-check" }
+initramfs = { path = "../initramfs" }

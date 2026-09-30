@@ -68,6 +68,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(error) => panic!("scheduler initialization failed: {error:?}"),
     }
     loader::init(boot_info);
+    loader::install_boot_programs();
     println!("Axiom: booted");
     report_memory();
     arch::start_timer();

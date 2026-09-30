@@ -1,22 +1,26 @@
-//! `test-elf-malformed`: corrupted copies of the real `user-hello` image are
+//! `test-elf-malformed`: corrupted copies of the real `hello` image are
 //! rejected by the loader before anything is mapped, and the kernel keeps
-//! running the valid image afterwards.
+//! running the valid image afterwards. The boot-time installer rejects
+//! malformed archives without creating anything, and skips a malformed
+//! program inside a valid archive (M12).
 
 use alloc::vec::Vec;
 
+use abi::AxiomError;
 use elf_check::ElfError;
+use initramfs::ArchiveError;
 
 use crate::arch::ring3::UserReturn;
 use crate::console::println;
-use crate::loader::{self, LoadError};
-use crate::memory;
+use crate::loader::{self, InstallError, LoadError};
+use crate::{fs, memory};
 
 const PROGRAM_HEADERS_OFFSET: usize = 32;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const PT_LOAD: u32 = 1;
 
 pub fn run() {
-    let image = loader::ramdisk().expect("boot ramdisk");
+    let image = loader::boot_program("hello").expect("hello in the boot archive");
     let first_load = first_load_header(image);
     let rodata_vaddr = nth_load_vaddr(image, 1);
 
@@ -71,9 +75,75 @@ pub fn run() {
         ElfError::NotExecutable,
     );
 
+    let archives = archives(image);
+
     // The valid image still loads and runs.
-    assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));
-    println!("test elf-malformed: {rejected} malformed images rejected, valid image still runs");
+    assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
+    println!(
+        "test elf-malformed: {rejected} malformed images and {archives} malformed archives rejected, valid image still runs"
+    );
+}
+
+/// Installs archives built here. Returns how many malformed ones were
+/// rejected.
+fn archives(image: &[u8]) -> usize {
+    let mut bad_elf = image.to_vec();
+    bad_elf[1] = b'X';
+    let good = initramfs::build(&[("good", image), ("bad", &bad_elf)]).expect("build archive");
+
+    let mut rejected = 0;
+    let mut corruptions: [(&str, Vec<u8>, ArchiveError); 3] = [
+        ("bad magic", good.clone(), ArchiveError::BadMagic),
+        (
+            "truncated",
+            good[..good.len() - 16].to_vec(),
+            ArchiveError::DataOutOfBounds,
+        ),
+        (
+            "trailing bytes",
+            [good.as_slice(), &[0; 16]].concat(),
+            ArchiveError::TrailingBytes,
+        ),
+    ];
+    corruptions[0].1[0] = b'X';
+    for (name, bytes, expected) in &corruptions {
+        let before = fs::usage();
+        assert_eq!(
+            loader::install(bytes, b"test-bin"),
+            Err(InstallError::Archive(*expected)),
+            "{name}"
+        );
+        assert_eq!(fs::usage(), before, "{name}: nothing was created");
+        rejected += 1;
+        println!("elf-malformed: archive with {name} rejected as {expected:?} ok");
+    }
+
+    // A valid archive installs its valid program and skips the bad one.
+    assert_eq!(
+        loader::install(&good, b"test-bin"),
+        Ok(loader::Installed {
+            programs: 1,
+            rejected: 1
+        })
+    );
+    let found = |name: &str| {
+        fs::with_fs(|fs| {
+            let root = vfs::FileSystem::root(fs);
+            let dir = vfs::FileSystem::lookup(fs, root, "test-bin")?;
+            vfs::FileSystem::lookup(fs, dir, name)
+        })
+        .is_ok()
+    };
+    assert!(found("good") && !found("bad"));
+    println!(
+        "elf-malformed: an archive's malformed program is skipped, the valid one installed ok"
+    );
+    assert_eq!(
+        loader::install(&good, b"test-bin"),
+        Err(InstallError::FileSystem(AxiomError::AlreadyExists))
+    );
+    fs::check().expect("consistent tree");
+    rejected
 }
 
 fn first_load_header(image: &[u8]) -> usize {

@@ -2,11 +2,14 @@
 //! kernel data sources. Command logic lives here and in `shell-core`, never in
 //! the entry point.
 //!
-//! `usermode` starts its child and returns at once; the task polls the child
-//! with `process::try_wait` and reports its exit, so the shell stays
-//! responsive while the child runs (ADR 0012). Console input goes to a user
-//! thread once it has blocked in `read`, until it is reaped or killed, and
-//! to the shell otherwise.
+//! `usermode <program> [args]` starts `/bin/<program>` and returns at once;
+//! the task polls the child with `process::try_wait` and reports its exit
+//! (ADR 0012, ADR 0015). The child is the foreground job: from the moment
+//! it starts until it is reaped, console input is its own, and the kernel
+//! shell reads none (C1). So `usermode sh` hands the console to the user
+//! shell, and its `exit` (or crash) hands it back. Input also goes to any
+//! other user thread that has blocked in `read`, until it is reaped or
+//! killed.
 
 use shell_core::{Command, Console, Invocation, Shell};
 
@@ -14,6 +17,7 @@ use crate::task::{Executor, Task, TaskContext};
 use abi::{Handle, ObjectKind};
 
 use crate::arch::ring3::UserReturn;
+use crate::loader::LoadError;
 use crate::{arch, clock, console, loader, memory, objects, process, scheduler};
 
 /// Maximum characters per input line.
@@ -61,7 +65,7 @@ static COMMANDS: [Command<Kernel>; 8] = [
     },
     Command {
         name: "usermode",
-        summary: "start the user-mode program from the boot ramdisk",
+        summary: "run a program from /bin: usermode <program> [arguments]",
         run: usermode_command,
     },
     Command {
@@ -117,12 +121,20 @@ fn usermode_command(inv: &mut Invocation<'_, Kernel>) {
         let _ = writeln!(inv.out, "usermode: a program is already running");
         return;
     }
-    let _ = match loader::start_ramdisk_program() {
+    let Some((name, args)) = shell_core::split(inv.args) else {
+        let _ = writeln!(inv.out, "usage: usermode <program> [arguments]");
+        return;
+    };
+    let _ = match loader::start_program(name, args.as_bytes()) {
         Ok(child) => {
             inv.ctx.child = Some(child);
             writeln!(inv.out, "usermode: started")
         }
-        Err(error) => writeln!(inv.out, "usermode: {error:?}"),
+        Err(LoadError::NotFound) => writeln!(inv.out, "usermode: no program named {name} in /bin"),
+        Err(LoadError::Invalid(error)) => {
+            writeln!(inv.out, "usermode: {name}: not a valid program ({error:?})")
+        }
+        Err(LoadError::Map(error)) => writeln!(inv.out, "usermode: {name}: {error:?}"),
     };
 }
 
@@ -194,9 +206,9 @@ impl ShellTask {
 impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
         reap_child(&mut self.kernel);
-        // A user thread that reads the console owns its input until it is
-        // reaped or killed (ADR 0012).
-        let budget = if scheduler::console_input_claimed() {
+        // The foreground child, and any user thread that reads the console,
+        // owns its input until it is reaped or killed (ADR 0012, C1).
+        let budget = if self.kernel.child.is_some() || scheduler::console_input_claimed() {
             0
         } else {
             MAX_BYTES_PER_POLL

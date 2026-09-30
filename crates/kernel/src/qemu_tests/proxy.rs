@@ -137,6 +137,52 @@ impl Proxy {
         (at, path.len() as u64)
     }
 
+    /// Starts the program in `file` with `grants` and `args` (ADR 0015).
+    pub fn spawn(
+        &mut self,
+        file: Handle,
+        grants: &[(Handle, Rights)],
+        args: &[u8],
+    ) -> Result<Handle, AxiomError> {
+        let mut records = alloc::vec::Vec::new();
+        for &(handle, rights) in grants {
+            records.extend_from_slice(&abi::process::Grant { handle, rights }.encode());
+        }
+        self.write(PATH_B, &records);
+        self.write(PATH_A, args);
+        let raw_handle = self.call(
+            syscall::SPAWN,
+            [
+                raw(file),
+                PATH_B,
+                grants.len() as u64,
+                PATH_A,
+                args.len() as u64,
+            ],
+        )?;
+        Ok(Handle::from_raw(
+            u32::try_from(raw_handle).expect("32-bit handle"),
+        ))
+    }
+
+    /// Blocks in `wait` until the process ends.
+    pub fn wait(&mut self, process: Handle) -> Result<abi::process::ExitStatus, AxiomError> {
+        self.call(syscall::WAIT, [raw(process), DATA, 0, 0, 0])?;
+        let mut record = [0u8; abi::process::ExitStatus::SIZE];
+        self.read(DATA, &mut record);
+        Ok(abi::process::ExitStatus::decode(&record).expect("a valid exit status"))
+    }
+
+    /// The kind and rights of each handle a child of the proxy was started
+    /// with, and its handle count.
+    #[cfg(feature = "test-spawn")]
+    pub fn child_grants(
+        &self,
+        child: Handle,
+    ) -> Result<(alloc::vec::Vec<(abi::ObjectKind, Rights)>, usize), AxiomError> {
+        crate::process::child_grants(self.context.handle(), child)
+    }
+
     // Typed wrappers for the file syscalls.
 
     pub fn open(&mut self, dir: Handle, path: &str, flags: u64) -> Result<Handle, AxiomError> {

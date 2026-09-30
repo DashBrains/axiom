@@ -117,7 +117,7 @@ fn spinner_does_not_freeze_the_kernel() {
     assert!(charged >= 3, "spinner charged only {charged} ticks");
 
     // Another program still runs to completion beside the spinner.
-    assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));
+    assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
     assert_eq!(spin.try_wait(), Ok(None), "the spinner is still running");
     assert!(scheduler::ticks_charged(slot) >= charged);
     println!(

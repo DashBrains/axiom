@@ -83,7 +83,7 @@ fn push_input(byte: u8) {
 /// Adds bytes to the input ring as if they had arrived on COM1 (test
 /// kernels with no serial input). Interrupts are disabled meanwhile, so the
 /// receive handler cannot produce at the same time.
-#[cfg(feature = "test-sched")]
+#[cfg(any(feature = "test-sched", feature = "test-spawn"))]
 pub fn inject_input(bytes: &[u8]) {
     crate::arch::disable_interrupts();
     for &byte in bytes {

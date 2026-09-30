@@ -18,10 +18,16 @@ mod input;
 mod memory;
 #[cfg(feature = "test-process")]
 mod process;
-#[cfg(any(feature = "test-fs", feature = "test-fs-negative"))]
+#[cfg(any(
+    feature = "test-fs",
+    feature = "test-fs-negative",
+    feature = "test-spawn"
+))]
 mod proxy;
 #[cfg(feature = "test-sched")]
 mod sched;
+#[cfg(feature = "test-spawn")]
+mod spawn;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-user")]
@@ -38,9 +44,10 @@ use crate::console::println;
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
-    feature = "test-fs-negative"
+    feature = "test-fs-negative",
+    feature = "test-spawn"
 ))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
     frames_in_use: u64,
     user_pages: u64,
@@ -60,7 +67,8 @@ pub struct Counts {
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
-    feature = "test-fs-negative"
+    feature = "test-fs-negative",
+    feature = "test-spawn"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -100,7 +108,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-sched") as usize
     + cfg!(feature = "test-input") as usize
     + cfg!(feature = "test-fs") as usize
-    + cfg!(feature = "test-fs-negative") as usize;
+    + cfg!(feature = "test-fs-negative") as usize
+    + cfg!(feature = "test-spawn") as usize
+    + cfg!(feature = "test-userland") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -142,11 +152,13 @@ pub fn run() -> ! {
     fs::run();
     #[cfg(feature = "test-fs-negative")]
     fs_negative::run();
+    #[cfg(feature = "test-spawn")]
+    spawn::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
-    #[cfg(feature = "test-shell")]
+    #[cfg(any(feature = "test-shell", feature = "test-userland"))]
     crate::shell::run();
     #[cfg(feature = "test-heap-oom")]
     {

@@ -34,6 +34,14 @@
 #                 baseline (33)
 #   fs-negative   file rights, kind misuse, path validation, and capacity
 #                 exhaustion fail cleanly; counts at baseline (33)
+#   spawn         user-space spawn/wait from ring 3: /bin programs run and
+#                 crash contained, children hold exactly their grants,
+#                 malformed requests and non-programs are refused, cycles
+#                 (including a scripted sh) and kills leak nothing (33)
+#   userland      interactive: `usermode sh`, then the M12 acceptance
+#                 transcript in the user shell, `exit` back to the kernel
+#                 shell with counts unchanged, and a second sh session;
+#                 ends with `reboot`; QEMU status 0
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -62,14 +70,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -116,7 +124,7 @@ run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
-    if [[ "$case" == shell || "$case" == input ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
         rm -f "$pipe_base.in" "$pipe_base.out"
         mkfifo "$pipe_base.in"
         : >"$pipe_base.out"
@@ -140,20 +148,20 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
-    if [[ "$case" == shell || "$case" == input ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
         shell_transcript="$pipe_base.out"
-        if [[ "$case" == shell ]]; then
-            drive_shell
-        else
-            drive_input
-        fi
+        case "$case" in
+            shell) drive_shell ;;
+            input) drive_input ;;
+            userland) drive_userland ;;
+        esac
     fi
 
     status=0
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
-    if [[ "$case" == shell || "$case" == input ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
@@ -220,6 +228,8 @@ readonly shell_steps=(
     'uptime\r'
     'objects\r'
     'usermode\r'
+    'usermode nosuch\r'
+    'usermode hello\r'
     '@usermode: exited with'
     'clear\r'
 )
@@ -251,6 +261,100 @@ drive_input() {
     printf 'echo shell\r' >&4
     wait_for_prompts 2 "echo shell" || return 0
     printf 'reboot\r' >&4
+}
+
+# Waits until the transcript holds at least $2 copies of the fixed string
+# $1. $3 names the step.
+wait_for_count() {
+    local text=$1 want=$2 tries=$((step_timeout_secs * 10)) have
+    while ((tries-- > 0)); do
+        have="$(grep -a -o -F -- "$text" "$shell_transcript" | wc -l | tr -d ' ')"
+        if ((have >= want)); then
+            return 0
+        fi
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then
+            fail_case "QEMU exited while waiting for '$text' #$want (after $3)"
+            return 1
+        fi
+        sleep 0.1
+    done
+    fail_case "no '$text' #$want within ${step_timeout_secs}s (after $3)"
+    kill "$qemu_pid" 2>/dev/null || true
+    return 1
+}
+
+# The userland session. `k:LINE` is sent to the kernel shell and waits for
+# its next prompt; `u:LINE` is sent to the user shell (`sh`) and waits for
+# its next prompt; `x:LINE` is `exit` in the user shell: it waits for the
+# kernel shell's exit report and prompt. `usermode sh` prints a kernel
+# prompt and then the user shell's first prompt.
+readonly userland_steps=(
+    'k:objects'
+    'k:mem'
+    's:usermode sh'
+    'u:mkdir /notes'
+    'u:write /notes/hello.txt hello'
+    'u:cat /notes/hello.txt'
+    'u:ls /notes'
+    'u:stat /notes/hello.txt'
+    'u:ls'
+    'u:hello'
+    'u:crash'
+    'u:frobnicate'
+    'u:cat /notes/missing.txt'
+    'u:mkdir /notes'
+    'x:exit'
+    'k:objects'
+    'k:mem'
+    's:usermode sh'
+    'u:cat /notes/hello.txt'
+    'x:exit'
+)
+
+drive_userland() {
+    local step kind line kernel=1 user=0 exits=0
+    wait_for_count "$shell_prompt" "$kernel" "boot" || return 0
+    for step in "${userland_steps[@]}"; do
+        kind="${step%%:*}"
+        line="${step#*:}"
+        printf '%s\r' "$line" >&4
+        case "$kind" in
+            k)
+                kernel=$((kernel + 1))
+                wait_for_count "$shell_prompt" "$kernel" "$line" || return 0
+                ;;
+            s)
+                kernel=$((kernel + 1))
+                user=$((user + 1))
+                wait_for_count "$shell_prompt" "$kernel" "$line" || return 0
+                wait_for_count "axiom$ " "$user" "$line" || return 0
+                ;;
+            u)
+                user=$((user + 1))
+                wait_for_count "axiom$ " "$user" "$line" || return 0
+                ;;
+            x)
+                kernel=$((kernel + 1))
+                exits=$((exits + 1))
+                wait_for_count "usermode: exited with 0" "$exits" "$line" || return 0
+                wait_for_count "$shell_prompt" "$kernel" "$line" || return 0
+                ;;
+        esac
+    done
+    printf 'reboot\r' >&4
+}
+
+# expect_next ERE NEXT: the line after the first line matching ERE is
+# exactly NEXT (lines listed after it, one per argument).
+expect_next() {
+    local anchor=$1 expected
+    shift
+    expected="$(printf '%s\n' "$@")"
+    local actual
+    actual="$(clean_log | grep -a -A "$#" -E -- "$anchor" | head -n "$(($# + 1))" | tail -n "$#" || true)"
+    if [[ "$actual" != "$expected" ]]; then
+        fail_case "after '$anchor': expected [$(echo $expected)], found [$(echo $actual)]"
+    fi
 }
 
 case_failed=0
@@ -340,10 +444,46 @@ check_case() {
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
             expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 1
+            expect_lines '^usage: usermode <program> \[arguments\]$' 1
+            expect_lines '^usermode: no program named nosuch in /bin$' 1
             expect_lines '^usermode: started$' 1
             expect_lines '^(axiom> )?hello from user mode$' 1
             expect_lines '^usermode: exited with 42$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
+            expect_lines '^rebooting$' 1
+            ;;
+        userland)
+            expect_status 0
+            # The M12 acceptance transcript.
+            expect_lines '^axiom\$ mkdir /notes$' 2
+            expect_lines '^axiom\$ write /notes/hello.txt hello$' 1
+            expect_next '^axiom\$ cat /notes/hello.txt$' 'hello'
+            expect_lines '^hello$' 2
+            expect_next '^axiom\$ ls /notes$' 'hello.txt'
+            expect_next '^axiom\$ ls$' 'bin/' 'notes/'
+            expect_lines '^/notes/hello.txt: file, 6 bytes$' 1
+            # Distinct programs, an unknown one, a crash, and failures.
+            expect_lines '^hello from user mode$' 1
+            expect_lines '^sh: hello exited with 42$' 1
+            expect_lines '^crash: writing to an unmapped address$' 1
+            expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 1
+            expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
+            expect_lines '^cat: /notes/missing.txt: NotFound$' 1
+            expect_lines '^sh: cat exited with 1$' 1
+            expect_lines '^mkdir: /notes: AlreadyExists$' 1
+            expect_lines '^sh: mkdir exited with 1$' 1
+            # Back in the kernel shell after each `exit`, with nothing
+            # leaked: the same objects line, and the same frames in use.
+            expect_lines '^(axiom> )?Axiom user shell$' 2
+            expect_lines '^usermode: exited with 0$' 2
+            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 2
+            local frames
+            frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
+            if ((frames != 1)); then
+                fail_case "frames in use differ between the two mem reports"
+            fi
+            expect_lines '^memory: .* 0 user pages in 0 address spaces, ' 2
+            expect_lines 'KERNEL PANIC' 0
             expect_lines '^rebooting$' 1
             ;;
         user)
@@ -404,6 +544,19 @@ check_case() {
             expect_lines '^fs-negative: .* ok$' 67
             expect_lines '^test fs-negative: 67 checks passed$' 1
             ;;
+        spawn)
+            expect_status "$status_success"
+            # Shell prompts have no newline, so a check line may follow one.
+            expect_lines '^(axiom[$>] )*spawn: .* ok$' 45
+            expect_lines '^test spawn: 45 checks passed$' 1
+            expect_lines 'hello from user mode$' 24
+            expect_lines '^sh: hello exited with 42$' 11
+            expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 10
+            expect_lines 'Axiom user shell$' 10
+            # The kernel shell never saw the lines meant for its child.
+            expect_lines '^usermode: exited with 0$' 1
+            expect_lines 'unknown command' 0
+            ;;
         elf)
             expect_status "$status_success"
             expect_lines '^hello from user mode$' 2
@@ -411,9 +564,11 @@ check_case() {
             ;;
         elf-malformed)
             expect_status "$status_success"
-            expect_lines '^elf-malformed: .* rejected as [A-Za-z]+ ok$' 6
+            expect_lines '^elf-malformed: .* rejected as [A-Za-z]+ ok$' 9
+            expect_lines '^initramfs: bad rejected: BadMagic$' 1
+            expect_lines '^elf-malformed: an archive.s malformed program is skipped, the valid one installed ok$' 1
             expect_lines '^hello from user mode$' 1
-            expect_lines '^test elf-malformed: 6 malformed images rejected, valid image still runs$' 1
+            expect_lines '^test elf-malformed: 6 malformed images and 3 malformed archives rejected, valid image still runs$' 1
             ;;
         timer)
             expect_status "$status_success"

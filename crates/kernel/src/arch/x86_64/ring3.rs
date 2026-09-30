@@ -25,8 +25,9 @@ const USER_RFLAGS: u64 = 0x202;
 pub struct UserEntry {
     pub rip: u64,
     pub rsp: u64,
-    /// Initial `rdi`, `rsi`, `rdx`, `rcx`; every other register starts at 0.
-    pub args: [u64; 4],
+    /// Initial `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` (ADR 0015); every
+    /// other register starts at 0.
+    pub args: [u64; 6],
 }
 
 /// A CPU exception taken while running user code.
@@ -48,6 +49,28 @@ pub enum FaultKind {
     SimdFloatingPoint,
 }
 
+impl FaultKind {
+    /// The exception's vector number.
+    pub const fn vector(self) -> u8 {
+        match self {
+            Self::DivideError => 0,
+            Self::Debug => 1,
+            Self::Overflow => 4,
+            Self::BoundRange => 5,
+            Self::InvalidOpcode => 6,
+            Self::DeviceNotAvailable => 7,
+            Self::InvalidTss => 10,
+            Self::SegmentNotPresent => 11,
+            Self::StackSegment => 12,
+            Self::GeneralProtection => 13,
+            Self::PageFault => 14,
+            Self::X87FloatingPoint => 16,
+            Self::AlignmentCheck => 17,
+            Self::SimdFloatingPoint => 19,
+        }
+    }
+}
+
 /// How a user program left ring 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserReturn {
@@ -61,6 +84,16 @@ pub enum UserReturn {
         address: u64,
         error: u64,
     },
+}
+
+impl UserReturn {
+    /// The ABI record `wait` reports (ADR 0015).
+    pub const fn status(self) -> abi::process::ExitStatus {
+        match self {
+            Self::Exited(code) => abi::process::ExitStatus::Exited(code),
+            Self::Faulted { kind, .. } => abi::process::ExitStatus::Faulted(kind.vector()),
+        }
+    }
 }
 
 /// Registers saved by `syscall_entry`, followed by the CPU's interrupt frame.
@@ -97,9 +130,9 @@ impl SyscallFrame {
 }
 
 /// Words `prepare_user_stack` writes: the kernel context `switch_context`
-/// pops, the return into `user_start`, four argument registers, and an
+/// pops, the return into `user_start`, six argument registers, and an
 /// `iretq` frame.
-const INITIAL_FRAME_WORDS: usize = 17;
+const INITIAL_FRAME_WORDS: usize = 19;
 
 /// Prepares a fresh ring-0 stack so that switching to it enters user code at
 /// `entry`. Returns the saved stack pointer to hand to `switch_context`.
@@ -124,11 +157,13 @@ pub unsafe fn prepare_user_stack(stack_top: u64, entry: &UserEntry) -> Result<u6
         0,
         0,
         user_start as unsafe extern "sysv64" fn() as usize as u64,
-        // Popped by `user_start` into rdi, rsi, rdx, rcx.
+        // Popped by `user_start` into rdi, rsi, rdx, rcx, r8, r9.
         entry.args[0],
         entry.args[1],
         entry.args[2],
         entry.args[3],
+        entry.args[4],
+        entry.args[5],
         // The `iretq` frame: rip, cs, rflags, rsp, ss (U4).
         entry.rip,
         u64::from(code_selector),
@@ -282,11 +317,11 @@ unsafe extern "sysv64" fn user_start() {
         "pop rsi",
         "pop rdx",
         "pop rcx",
+        "pop r8",
+        "pop r9",
         "xor eax, eax",
         "xor ebx, ebx",
         "xor ebp, ebp",
-        "xor r8d, r8d",
-        "xor r9d, r9d",
         "xor r10d, r10d",
         "xor r11d, r11d",
         "xor r12d, r12d",

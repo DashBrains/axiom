@@ -88,7 +88,8 @@ pub enum ProcessState {
 pub struct Thread {
     pub entry: u64,
     pub stack_top: u64,
-    pub args: [u64; 4],
+    /// Initial `rdi`..`rcx` (granted handles), `r8`/`r9` (arguments).
+    pub args: [u64; 6],
     /// Slot in the ring-0 stack pool (`usermode::kernel_stack_top`).
     pub kernel_stack: usize,
 }
@@ -228,17 +229,17 @@ pub(crate) fn with_objects<R>(
     f(arena, kernel)
 }
 
-/// Delegates the kernel handle `source` into `destination` with `rights`
-/// (a subset of the source's; the source must hold `DUPLICATE`), taking a
-/// new reference to the object (H4).
-pub(crate) fn delegate<const M: usize>(
+/// Delegates `source` from `table` (the kernel's, or a parent process's)
+/// into `destination` with `rights` (a subset of the source's; the source
+/// must hold `DUPLICATE`), taking a new reference to the object (H4).
+pub(crate) fn delegate<const N: usize, const M: usize>(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
-    kernel: &HandleTable<ObjectId, CAPACITY>,
+    table: &HandleTable<ObjectId, N>,
     source: Handle,
     rights: Rights,
     destination: &mut HandleTable<ObjectId, M>,
 ) -> Result<Handle, AxiomError> {
-    let handle = kernel.delegate_to(source, rights, destination)?;
+    let handle = table.delegate_to(source, rights, destination)?;
     let (_, _, id) = destination.resolve(handle)?;
     if let Err(error) = arena.retain(id) {
         // Undo the insert; the reference was never taken.

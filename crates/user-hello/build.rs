@@ -7,5 +7,10 @@ fn main() {
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rustc-link-arg-bins=-T{manifest_dir}/link.ld");
     println!("cargo:rustc-link-arg-bins=--no-pie");
-    println!("cargo:rustc-link-arg-bins=--strip-debug");
+    // No symbols either: their names hash the checkout path, which would
+    // make the boot archive differ between machines (ADR 0014).
+    println!("cargo:rustc-link-arg-bins=--strip-all");
+    // No RELRO: nothing is relocated at run time, and a RELRO segment would
+    // share a page with `.bss` (elf-check refuses overlapping pages).
+    println!("cargo:rustc-link-arg-bins=-znorelro");
 }

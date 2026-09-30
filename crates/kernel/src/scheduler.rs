@@ -13,7 +13,8 @@
 //!   reaches it. When it has nothing to do, it runs user threads before
 //!   halting (S3).
 //! - **Blocked threads:** they are never switched in until their condition
-//!   holds (input available, or a deadline reached) (S6).
+//!   holds (input available, a deadline reached, or a child's thread
+//!   finished) (S6).
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -35,6 +36,8 @@ pub enum Block {
     Input,
     /// Until the tick count reaches this value.
     Until(u64),
+    /// Until the user thread in this slot has finished (`wait`; M12).
+    Child(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,8 +285,9 @@ fn set_current_state(state: ThreadState) {
 }
 
 /// Whether the thread in `index` can run now; wakes a blocked thread whose
-/// condition holds.
-fn ready(slot: &mut Slot, index: usize) -> bool {
+/// condition holds. `ended[i]` says whether slot `i` has finished (or was
+/// freed, which a waiter rechecks).
+fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
     match slot.state {
         ThreadState::Runnable => true,
         ThreadState::Blocked(Block::Input) if console::input_available() => {
@@ -291,6 +295,10 @@ fn ready(slot: &mut Slot, index: usize) -> bool {
             true
         }
         ThreadState::Blocked(Block::Until(deadline)) if clock::ticks() >= deadline => {
+            slot.state = ThreadState::Runnable;
+            true
+        }
+        ThreadState::Blocked(Block::Child(child)) if ended.get(child).copied().unwrap_or(true) => {
             slot.state = ThreadState::Runnable;
             true
         }
@@ -307,13 +315,18 @@ fn switch_to_next() -> bool {
     let (from, to, process, root) = {
         let mut scheduler = SCHEDULER.lock();
         let from = scheduler.current;
+        let ended: [bool; THREADS] = core::array::from_fn(|index| {
+            scheduler.slots.get(index).is_none_or(|slot| {
+                matches!(slot.state, ThreadState::Finished(_) | ThreadState::Free)
+            })
+        });
         let next = (1..THREADS)
             .map(|step| (from + step) % THREADS)
             .find(|&index| {
                 scheduler
                     .slots
                     .get_mut(index)
-                    .is_some_and(|slot| ready(slot, index))
+                    .is_some_and(|slot| ready(slot, index, &ended))
             });
         let Some(to) = next else {
             return false;

@@ -19,7 +19,21 @@ pub struct Invocation<'a, C: 'static> {
     pub ctx: &'a mut C,
     /// The full command table (used by `help`).
     pub commands: &'static [Command<C>],
+    quit: bool,
 }
+
+impl<C> Invocation<'_, C> {
+    /// Ends the session after this command: the shell prints no further
+    /// prompt and reads no more input.
+    pub fn quit(&mut self) {
+        self.quit = true;
+    }
+}
+
+/// Runs a line whose name matches no command (for example, by starting a
+/// program with that name). Returns `false` if it does not know the name
+/// either, so the shell reports an unknown command.
+pub type Fallback<C> = fn(&mut Invocation<'_, C>, &str) -> bool;
 
 /// Outcome of [`dispatch`].
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +42,8 @@ pub enum Dispatch<'a> {
     Empty,
     /// A command ran.
     Ran,
+    /// A command ran and ended the session.
+    Quit,
     /// No command has this name.
     Unknown(&'a str),
 }
@@ -52,19 +68,40 @@ pub fn dispatch<'l, C>(
     out: &mut dyn Write,
     ctx: &mut C,
 ) -> Dispatch<'l> {
+    dispatch_or(commands, line, out, ctx, None)
+}
+
+/// Runs the command named on `line`; a name that matches no command goes
+/// to `fallback`, if any.
+pub fn dispatch_or<'l, C>(
+    commands: &'static [Command<C>],
+    line: &'l str,
+    out: &mut dyn Write,
+    ctx: &mut C,
+    fallback: Option<Fallback<C>>,
+) -> Dispatch<'l> {
     let Some((name, args)) = split(line) else {
         return Dispatch::Empty;
     };
-    let Some(command) = commands.iter().find(|command| command.name == name) else {
-        return Dispatch::Unknown(name);
-    };
-    (command.run)(&mut Invocation {
+    let mut invocation = Invocation {
         args,
         out,
         ctx,
         commands,
-    });
-    Dispatch::Ran
+        quit: false,
+    };
+    match commands.iter().find(|command| command.name == name) {
+        Some(command) => (command.run)(&mut invocation),
+        None => match fallback {
+            Some(fallback) if fallback(&mut invocation, name) => {}
+            _ => return Dispatch::Unknown(name),
+        },
+    }
+    if invocation.quit {
+        Dispatch::Quit
+    } else {
+        Dispatch::Ran
+    }
 }
 
 /// `help`: lists command names; `help <name>` describes one command.
@@ -182,6 +219,61 @@ mod tests {
         assert!(known);
         assert_eq!(ctx.calls, 1);
         assert_eq!(ctx.last_args, "a b");
+    }
+
+    fn quit(inv: &mut Invocation<'_, Counter>) {
+        inv.quit();
+    }
+
+    fn fallback(inv: &mut Invocation<'_, Counter>, name: &str) -> bool {
+        if name == "prog" {
+            inv.ctx.calls += 10;
+            inv.ctx.last_args = inv.args.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    static QUITTING: [Command<Counter>; 1] = [Command {
+        name: "exit",
+        summary: "quit",
+        run: quit,
+    }];
+
+    #[test]
+    fn a_command_can_end_the_session() {
+        let mut out = String::new();
+        let mut ctx = Counter::default();
+        assert_eq!(
+            dispatch(&QUITTING, "exit", &mut out, &mut ctx),
+            Dispatch::Quit
+        );
+        assert_eq!(
+            dispatch(&COMMANDS, "count", &mut out, &mut ctx),
+            Dispatch::Ran
+        );
+    }
+
+    #[test]
+    fn unknown_names_go_to_the_fallback() {
+        let mut out = String::new();
+        let mut ctx = Counter::default();
+        assert_eq!(
+            dispatch_or(&COMMANDS, "prog  a b", &mut out, &mut ctx, Some(fallback)),
+            Dispatch::Ran
+        );
+        assert_eq!((ctx.calls, ctx.last_args.as_str()), (10, "a b"));
+        assert_eq!(
+            dispatch_or(&COMMANDS, "other", &mut out, &mut ctx, Some(fallback)),
+            Dispatch::Unknown("other")
+        );
+        // Commands take precedence over the fallback.
+        assert_eq!(
+            dispatch_or(&COMMANDS, "count", &mut out, &mut ctx, Some(fallback)),
+            Dispatch::Ran
+        );
+        assert_eq!(ctx.calls, 11);
     }
 
     #[test]

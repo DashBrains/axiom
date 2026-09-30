@@ -1,5 +1,5 @@
-//! `test-elf`: the workspace-built `user-hello` ELF, delivered as the boot
-//! ramdisk, is validated, mapped W^X, and run; it prints through `write` and
+//! `test-elf`: the workspace-built `hello` ELF, delivered in the boot
+//! archive, is validated, mapped W^X, and run; it prints through `write` and
 //! exits 42, and the kernel stays responsive.
 
 use elf_check::Permissions;
@@ -9,7 +9,7 @@ use crate::console::println;
 use crate::{clock, loader, memory};
 
 pub fn run() {
-    let image = loader::ramdisk().expect("boot ramdisk");
+    let image = loader::boot_program("hello").expect("hello in the boot archive");
     let plan = elf_check::validate(image, &loader::policy()).expect("valid user-hello");
     let kernel_root = memory::kernel_root().expect("kernel root");
     let before = memory::stats().expect("memory stats");
@@ -61,8 +61,8 @@ pub fn run() {
     assert_eq!(after.frames_in_use, before.frames_in_use, "teardown frees");
     assert_eq!(after.address_spaces, before.address_spaces);
 
-    assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));
-    assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));
+    assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
+    assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
     let now = clock::ticks();
     while clock::ticks() == now {
         core::hint::spin_loop();

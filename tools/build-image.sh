@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build the user program and the kernel, and wrap them into a UEFI-bootable
-# disk image. The user program (`user-hello`, a static ELF) is delivered as
-# the bootloader ramdisk (ADR 0010).
+# Build the user programs and the kernel, and wrap them into a UEFI-bootable
+# disk image. The programs (static ELFs, always built with the release
+# profile to fit the RAM file system) are packed by `mkinitramfs` into the
+# initramfs archive that the bootloader delivers as the ramdisk (ADR 0014);
+# the kernel installs them in /bin.
 #
 # Usage: tools/build-image.sh [--release] [--test] [--test-case NAME]
 #   --test            build with the `qemu-test` feature (exits QEMU via
@@ -43,16 +45,21 @@ while (($#)); do
     shift
 done
 
-profile_args=()
-if [[ "$profile" == release ]]; then
-    profile_args=(--release)
-fi
-cargo build -p user-hello ${profile_args[@]+"${profile_args[@]}"}
+# Archive name = crate name without the `user-` prefix.
+readonly programs=(user-hello user-sh user-ls user-cat user-write user-mkdir user-stat user-crash)
+program_args=()
+pack_args=()
+for program in "${programs[@]}"; do
+    program_args+=(-p "$program")
+    pack_args+=("${program#user-}=target/x86_64-unknown-none/release/$program")
+done
+cargo build --release "${program_args[@]}"
 cargo build -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
 
 kernel_elf="target/x86_64-unknown-none/${profile}/kernel"
-user_elf="target/x86_64-unknown-none/${profile}/user-hello"
+initramfs="target/initramfs.img"
 image="target/axiom-uefi-${profile}${suffix}.img"
 
-cargo run -q -p boot-image -- "$kernel_elf" "$image" --ramdisk "$user_elf" >&2
+cargo run -q -p mkinitramfs -- "$initramfs" "${pack_args[@]}" >&2
+cargo run -q -p boot-image -- "$kernel_elf" "$image" --ramdisk "$initramfs" >&2
 echo "$image"

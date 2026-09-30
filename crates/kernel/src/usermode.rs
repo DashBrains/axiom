@@ -33,13 +33,14 @@ use crate::{console, memory};
 /// Where the embedded test-program image is mapped (read + execute).
 #[cfg(feature = "qemu-test")]
 pub const CODE_BASE: u64 = user::WINDOW_START + 0x40_0000;
-/// Top of the user stack (read + write, no-execute).
-pub const STACK_TOP: u64 = user::WINDOW_START + 0x80_0000;
+/// Top of the user stack (read + write, no-execute), shared with user code
+/// and host tools through the ABI (ADR 0015).
+pub const STACK_TOP: u64 = abi::process::STACK_TOP;
 /// Mapped user stack pages; the page below them stays unmapped as a guard.
-pub const STACK_PAGES: u64 = 4;
+pub const STACK_PAGES: u64 = abi::process::STACK_PAGES;
 /// The stack's guard page and the stack itself, which no program segment
 /// may use.
-pub const STACK_REGION: (u64, u64) = (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
+pub const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
 /// Level-4 entry holding the user window (U1).
 const USER_LEVEL_4_INDEX: u16 = 1;
 /// Ring-0 stack pool (`RSP0`): kernel-managed region, 1 GiB in. Slot `n`
@@ -116,17 +117,31 @@ pub fn kernel_stacks_in_use() -> u32 {
 }
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the
-/// address space `root`, leaving the page below it unmapped as a guard (U2).
-pub fn map_stack(root: u64) -> Result<(), AxiomError> {
+/// address space `root`, leaving the page below it unmapped as a guard (U2),
+/// with `args` copied to its top (ADR 0015). Returns the arguments' address,
+/// which is 16-byte aligned and is also the initial stack pointer.
+pub fn map_stack(root: u64, args: &[u8]) -> Result<u64, AxiomError> {
+    if args.len() > abi::process::MAX_ARGS {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let reserved = args.len().next_multiple_of(16);
+    let address = STACK_TOP - reserved as u64;
     for page in 1..=STACK_PAGES {
         memory::map_user_page(
             root,
             STACK_TOP - page * user::PAGE_SIZE,
             UserPage::Data,
-            |_| {},
+            |bytes| {
+                if page == 1 {
+                    let offset = user::PAGE_SIZE as usize - reserved;
+                    if let Some(slot) = bytes.get_mut(offset..offset + args.len()) {
+                        slot.copy_from_slice(args);
+                    }
+                }
+            },
         )?;
     }
-    Ok(())
+    Ok(address)
 }
 
 /// Maps the embedded test-program image at `CODE_BASE` (test kernels only)
@@ -171,7 +186,7 @@ impl UserContext {
     pub fn new() -> Result<Self, AxiomError> {
         let process = process::spawn(ProgramImage::Embedded, &[]).map_err(|error| match error {
             LoadError::Map(error) => error,
-            LoadError::Invalid(_) | LoadError::NoProgram => AxiomError::InvalidArgument,
+            LoadError::Invalid(_) | LoadError::NotFound => AxiomError::InvalidArgument,
         })?;
         Ok(Self::from_process(process))
     }
@@ -181,6 +196,12 @@ impl UserContext {
     pub fn delegate_console(&mut self, rights: Rights) -> Result<Handle, AxiomError> {
         let console = objects::boot_handles().ok_or(AxiomError::Busy)?.console;
         process::delegate_into(self.process, console, rights)
+    }
+
+    /// The kernel's handle to the process (test kernels).
+    #[cfg(feature = "test-spawn")]
+    pub fn handle(&self) -> Handle {
+        self.process
     }
 
     /// Delegates the kernel handle `source` into the process with `rights`.
@@ -319,6 +340,10 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         syscall::RENAME => fs::rename(
             process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
         ),
+        syscall::SPAWN => crate::process::spawn_syscall(
+            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
+        ),
+        syscall::WAIT => crate::process::wait_syscall(process, frame.rdi, frame.rsi),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

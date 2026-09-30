@@ -30,8 +30,10 @@ tools/run-qemu.sh
 
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
-the serial port on your terminal. The kernel prints `Axiom: booted` and a
-memory summary, starts the 100 Hz timer, and runs the serial shell:
+the serial port on your terminal. The kernel installs the user programs from
+the boot archive in `/bin`, prints `Axiom: booted` and a memory summary,
+starts the 100 Hz timer, and runs the kernel shell, which also serves as the
+recovery console:
 
 ```text
 Axiom 0.1
@@ -50,11 +52,44 @@ axiom>
 | `mem` | Physical memory statistics (frames in use, free list, user pages, address spaces) and heap usage |
 | `uptime` | Timer ticks and seconds since the timer started |
 | `objects` | Kernel handle-table statistics (slots in use, count per kind) and live objects |
-| `usermode` | Spawn the ramdisk program (`user-hello`, a static ELF) as a process in its own address space and start it (`usermode: started`); the shell stays responsive while it runs under the preemptive scheduler. It prints `hello from user mode` through the `int 0x80` syscall and exits with 42; the shell then reports `usermode: exited with 42` and destroys it. One child at a time |
+| `usermode <program> [arguments]` | Start `/bin/<program>` in its own address space with the console and the root directory (`usermode: started`), and report its exit (`usermode: exited with N`). The program owns the console until it exits. One child at a time |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
 ignored. Quit QEMU with `reboot`, or with `Ctrl-A` then `X`.
+
+`usermode sh` starts the user-space shell. It has the builtins `help`,
+`echo`, `clear`, and `exit`, and runs any other name from `/bin`. `exit`
+returns to the kernel shell:
+
+```text
+axiom> usermode sh
+usermode: started
+axiom> Axiom user shell
+axiom$ mkdir /notes
+axiom$ write /notes/hello.txt hello
+axiom$ cat /notes/hello.txt
+hello
+axiom$ ls /notes
+hello.txt
+axiom$ exit
+
+usermode: exited with 0
+axiom>
+```
+
+| Program | Behavior |
+|---|---|
+| `sh` | The user shell |
+| `ls [path]` | List a directory (directories end in `/`) |
+| `cat <path>` | Print a file |
+| `write <path> <text>` | Replace a file's contents with the text and a newline |
+| `mkdir <path>` | Create a directory |
+| `stat <path>` | Print a node's kind and size |
+| `hello` | Print `hello from user mode` and exit with 42 |
+| `crash` | Write to an unmapped address; the page fault ends only this program |
+
+Files live in memory and are lost at reboot.
 
 Options:
 
@@ -86,24 +121,27 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
-| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `usermode`, `clear`, then `reboot` | 0 (reset) |
+| `shell` | Scripted session: `help`, `echo`, backspace/DEL edits, empty line, overlong line, CRLF, unknown command, `mem`, `uptime`, `objects`, `usermode` (usage, an unknown program, then `hello`), `clear`, then `reboot` | 0 (reset) |
 | `user` | A ring-3 program writes through `int 0x80` and exits 7; timer ticks are taken in ring 3; the kernel stays responsive | 33 |
-| `elf` | The ramdisk ELF is validated, mapped W^X (checked page by page), run twice (exit 42), and the kernel stays responsive | 33 |
-| `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped | 33 |
+| `elf` | `hello` from the boot archive is validated, mapped W^X (checked page by page), run twice (exit 42), and the kernel stays responsive | 33 |
+| `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped; three malformed archives install nothing, and a malformed program inside a valid archive is skipped | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; SSE → #UD and x87 → #NM contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
 | `input` | Interactive: a thread blocked in `read` has 0 switch-ins over 20 quiet ticks, then receives `xyz\n` (`got: xyz`, exit 4) while the shell runs beside it and leaves the input alone; the shell then runs `echo shell` and `reboot` | 0 (reset) |
 | `fs` | Through a ring-3 syscall proxy holding a delegated root directory: `mkdir`, create, 9,000 bytes written in 1,000-byte writes across page and block boundaries, seek and identical read-back, truncate down and up, a zero-filled hole, `readdir` in name order, append, shared offsets between duplicates, rename, unlink while open, and close; each open-file description is reclaimed with its last handle, and counts return to baseline | 33 |
 | `fs-negative` | 67 checks: rights (read-only directory and file handles, reduced duplicates, no `ADMIN`), kind misuse (`WrongKind`, `NotDirectory`, `IsDirectory`, `NotEmpty`, `AlreadyExists`), invalid paths (NUL, bad UTF-8, control characters, `..` escape, too long or deep) and pointers, and exhaustion of directory entries, nodes, file size, the data budget, and the handle table, each leaving the tree unchanged | 33 |
+| `spawn` | 45 checks, through a ring-3 syscall proxy acting as a user parent: `/bin` programs run with arguments and report their status; `crash` is contained; a child holds exactly its grants, and rights never grow; malformed requests and non-program files are refused with nothing built; 30 spawn/wait cycles and a scripted `sh` running 20 programs leak nothing; closing a child's handle, or destroying its parent, kills it; running out of threads is `OutOfMemory`; lines typed ahead of `usermode sh` reach `sh`, not the kernel shell | 33 |
+| `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
-The `shell` and `input` cases drive the guest over a FIFO. The shell case
-sends each line only after the previous `axiom> ` prompt appears, and waits
-for the asynchronous `usermode: exited` report and the prompt after it; the
-input case sends its line once the guest reports its reader blocked
-(`AXIOM_STEP_TIMEOUT`, default 30 s per step). Both check the full
-transcript.
+The `shell`, `input`, and `userland` cases drive the guest over a FIFO. The
+shell case sends each line only after the previous `axiom> ` prompt appears,
+and waits for the asynchronous `usermode: exited` report and the prompt after
+it. The input case sends its line once the guest reports its reader blocked.
+The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
+appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All three check
+the full transcript.
 
 Every case also requires exactly one boot banner. A case fails on timeout
 (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
@@ -155,8 +193,11 @@ crates/handle-table/    no_std bounded handle table with generation/kind/rights 
 crates/elf-check/       no_std validation of static ELF64 x86_64 executables (host-tested)
 crates/object-arena/    no_std reference-counted object arena with generation-checked ids (host-tested)
 crates/vfs/             no_std VFS protocol, path normalization, and bounded RAM file system (host-tested)
-crates/user-hello/      ring-3 hello program, static ET_EXEC in the user window, shipped as the ramdisk
-tools/build-image.sh    build user-hello, the kernel, and the image (user-hello as ramdisk)
+crates/initramfs/       no_std canonical boot-archive format: parser and builder (host-tested)
+crates/mkinitramfs/     host tool: packs elf-check-validated programs into the boot archive
+crates/user-runtime/    no_std user runtime: entry, syscall wrappers, panic handler
+crates/user-*/          user programs (sh, ls, cat, write, mkdir, stat, hello, crash), static ET_EXEC each
+tools/build-image.sh    build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh       build and boot in QEMU
 tools/test-serial.sh    automated QEMU test cases
 tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)

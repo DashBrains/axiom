@@ -44,6 +44,7 @@ fn entries(list: &[(String, NodeKind)]) -> Vec<(&str, NodeKind)> {
 pub fn run() {
     let root = objects::boot_handles().expect("boot handles").root;
     let baseline = counts();
+    let data_at_start = fs::usage().expect("fs usage").data_bytes;
     let (mut p, handles) = Proxy::new(&[(root, Rights::READ | Rights::WRITE | Rights::DUPLICATE)]);
     let dir = handles[0];
 
@@ -117,7 +118,7 @@ pub fn run() {
     );
     let usage = fs::usage().expect("fs usage");
     assert_eq!(
-        usage.data_bytes,
+        usage.data_bytes - data_at_start,
         3 * vfs::BLOCK_SIZE as u64,
         "the hole has no blocks"
     );
@@ -128,7 +129,7 @@ pub fn run() {
     // Listing, in name order.
     assert_eq!(
         entries(&p.list(dir).expect("list root")),
-        [("docs", NodeKind::Directory)]
+        [("bin", NodeKind::Directory), ("docs", NodeKind::Directory)]
     );
     let docs = p.open(dir, "docs", READ | DIRECTORY).expect("open docs");
     assert_eq!(

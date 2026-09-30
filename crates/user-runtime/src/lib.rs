@@ -1,0 +1,427 @@
+//! The runtime every Axiom user program links (ADR 0015): the `_start`
+//! entry stub, typed syscall wrappers, console output, and the panic
+//! handler.
+//!
+//! A program provides its entry with [`main!`]:
+//!
+//! ```ignore
+//! #![no_std]
+//! #![no_main]
+//! user_runtime::main!(run);
+//! fn run(start: &user_runtime::Start) -> u64 { 0 }
+//! ```
+//!
+//! The returned value is the exit status. Programs are allocation-free:
+//! there is no user heap.
+
+#![no_std]
+
+use core::arch::{asm, naked_asm};
+use core::fmt;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+pub use abi;
+use abi::fs::{DirEntry, MAX_NAME, NodeKind, Stat};
+use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS};
+use abi::{AxiomError, Handle, Rights, syscall};
+
+/// Exit status after a panic.
+pub const PANIC_STATUS: u64 = 101;
+
+/// What the program was started with: the granted handles (by slot) and
+/// its argument bytes.
+pub struct Start {
+    handles: [Option<Handle>; MAX_GRANTS],
+    args: &'static [u8],
+}
+
+impl Start {
+    /// The handle granted in `slot`, if any.
+    pub fn handle(&self, slot: usize) -> Option<Handle> {
+        self.handles.get(slot).copied().flatten()
+    }
+
+    /// The console, by the shells' convention (slot 0).
+    pub fn console(&self) -> Option<Handle> {
+        self.handle(abi::process::CONSOLE_SLOT)
+    }
+
+    /// The base directory, by the shells' convention (slot 1).
+    pub fn directory(&self) -> Option<Handle> {
+        self.handle(abi::process::DIRECTORY_SLOT)
+    }
+
+    /// The raw argument bytes.
+    pub fn arg_bytes(&self) -> &'static [u8] {
+        self.args
+    }
+
+    /// The arguments as text, or `None` if they are not UTF-8.
+    pub fn args(&self) -> Option<&'static str> {
+        core::str::from_utf8(self.args).ok()
+    }
+}
+
+/// Defines the program's entry: `$run(&Start) -> u64`.
+#[macro_export]
+macro_rules! main {
+    ($run:path) => {
+        #[unsafe(no_mangle)]
+        fn axiom_main(start: &$crate::Start) -> u64 {
+            $run(start)
+        }
+    };
+}
+
+unsafe extern "Rust" {
+    /// Provided by the program through [`main!`].
+    safe fn axiom_main(start: &Start) -> u64;
+}
+
+/// The console granted in slot 0, for the panic handler (0 = none).
+static CONSOLE: AtomicU32 = AtomicU32::new(0);
+
+/// Entry point. The kernel enters it with the stack 16-byte aligned; this
+/// realigns and `call`s, so `rust_start` sees the SysV entry alignment. The
+/// six argument registers pass through untouched.
+///
+/// # Safety
+///
+/// Only the kernel may enter it, once, at program start, with the registers
+/// set by the entry convention (ADR 0015). It never returns.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!("and rsp, -16", "call {}", "ud2", sym rust_start)
+}
+
+extern "C" fn rust_start(h0: u64, h1: u64, h2: u64, h3: u64, args: u64, len: u64) -> ! {
+    let handle = |raw: u64| {
+        u32::try_from(raw)
+            .ok()
+            .filter(|&raw| raw != 0)
+            .map(Handle::from_raw)
+    };
+    let args = match usize::try_from(len) {
+        Ok(len) if len > 0 && len <= MAX_ARGS && args != 0 => {
+            // SAFETY: by the entry convention (ADR 0015), the kernel copied
+            // `len` argument bytes to `args`, inside this process's stack,
+            // which stays mapped for the process's lifetime and is never
+            // written again by the kernel. Nothing here writes to it either.
+            unsafe {
+                core::slice::from_raw_parts(core::ptr::with_exposed_provenance(args as usize), len)
+            }
+        }
+        _ => &[],
+    };
+    let start = Start {
+        handles: [handle(h0), handle(h1), handle(h2), handle(h3)],
+        args,
+    };
+    if let Some(console) = start.console() {
+        CONSOLE.store(console.to_raw(), Ordering::Relaxed);
+    }
+    exit(axiom_main(&start))
+}
+
+/// Makes a syscall with up to five arguments; returns `rdx` on success.
+fn syscall(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+    let status: u64;
+    let value: u64;
+    // SAFETY: `int 0x80` is the Axiom syscall gate. By the ABI in
+    // `abi::syscall`, it reads rax, rdi, rsi, rdx, r10, and r8, writes the
+    // status to rax and the value to rdx, and preserves every other register.
+    // Any memory it touches was validated by the kernel as this process's.
+    unsafe {
+        asm!(
+            "int 0x80",
+            inlateout("rax") number => status,
+            in("rdi") args[0],
+            in("rsi") args[1],
+            inlateout("rdx") args[2] => value,
+            in("r10") args[3],
+            in("r8") args[4],
+            options(nostack),
+        );
+    }
+    if status == syscall::STATUS_OK {
+        Ok(value)
+    } else {
+        Err(u32::try_from(status)
+            .ok()
+            .and_then(AxiomError::from_code)
+            .unwrap_or(AxiomError::InvalidArgument))
+    }
+}
+
+fn raw(handle: Handle) -> u64 {
+    u64::from(handle.to_raw())
+}
+
+fn handle_from(value: u64) -> Result<Handle, AxiomError> {
+    u32::try_from(value)
+        .map(Handle::from_raw)
+        .map_err(|_| AxiomError::InvalidHandle)
+}
+
+/// Ends the program with `code`.
+pub fn exit(code: u64) -> ! {
+    let _ = syscall(syscall::EXIT, [code, 0, 0, 0, 0]);
+    // `exit` never returns; if it somehow did, fault rather than continue.
+    // SAFETY: `ud2` raises #UD, which the kernel contains.
+    unsafe { asm!("ud2", options(nomem, nostack, noreturn)) }
+}
+
+/// Writes up to `MAX_WRITE_LEN` bytes; returns the count written.
+pub fn write(handle: Handle, bytes: &[u8]) -> Result<usize, AxiomError> {
+    let length = bytes.len().min(syscall::MAX_WRITE_LEN as usize);
+    let count = syscall(
+        syscall::WRITE,
+        [raw(handle), bytes.as_ptr() as u64, length as u64, 0, 0],
+    )?;
+    Ok(count as usize)
+}
+
+/// Writes all of `bytes`, in chunks.
+pub fn write_all(handle: Handle, mut bytes: &[u8]) -> Result<(), AxiomError> {
+    while !bytes.is_empty() {
+        let count = write(handle, bytes)?;
+        bytes = bytes.get(count..).ok_or(AxiomError::InvalidArgument)?;
+        if count == 0 {
+            return Err(AxiomError::InvalidArgument);
+        }
+    }
+    Ok(())
+}
+
+/// Reads up to `buffer.len()` (at most `MAX_WRITE_LEN`) bytes. Console reads
+/// block until input arrives; file reads return 0 at end of file.
+pub fn read(handle: Handle, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+    let length = buffer.len().min(syscall::MAX_WRITE_LEN as usize);
+    let count = syscall(
+        syscall::READ,
+        [raw(handle), buffer.as_mut_ptr() as u64, length as u64, 0, 0],
+    )?;
+    Ok(count as usize)
+}
+
+pub fn close(handle: Handle) -> Result<(), AxiomError> {
+    syscall(syscall::CLOSE, [raw(handle), 0, 0, 0, 0]).map(|_| ())
+}
+
+pub fn duplicate(handle: Handle, rights: Rights) -> Result<Handle, AxiomError> {
+    handle_from(syscall(
+        syscall::DUPLICATE,
+        [raw(handle), u64::from(rights.bits()), 0, 0, 0],
+    )?)
+}
+
+pub fn yield_now() {
+    let _ = syscall(syscall::YIELD, [0; 5]);
+}
+
+pub fn sleep(ticks: u64) {
+    let _ = syscall(syscall::SLEEP, [ticks, 0, 0, 0, 0]);
+}
+
+/// Opens `path` beneath `directory` with the rights and options in `flags`
+/// (`abi::fs`).
+pub fn open(directory: Handle, path: &str, flags: u64) -> Result<Handle, AxiomError> {
+    handle_from(syscall(
+        syscall::OPEN,
+        [
+            raw(directory),
+            path.as_ptr() as u64,
+            path.len() as u64,
+            flags,
+            0,
+        ],
+    )?)
+}
+
+pub fn seek(file: Handle, offset: i64, whence: u64) -> Result<u64, AxiomError> {
+    syscall(syscall::SEEK, [raw(file), offset as u64, whence, 0, 0])
+}
+
+pub fn truncate(file: Handle, length: u64) -> Result<(), AxiomError> {
+    syscall(syscall::TRUNCATE, [raw(file), length, 0, 0, 0]).map(|_| ())
+}
+
+pub fn stat(handle: Handle) -> Result<Stat, AxiomError> {
+    let mut record = [0u8; Stat::SIZE];
+    syscall(
+        syscall::STAT,
+        [raw(handle), record.as_mut_ptr() as u64, 0, 0, 0],
+    )?;
+    Stat::decode(&record).ok_or(AxiomError::InvalidArgument)
+}
+
+/// One directory entry: its kind and name.
+pub struct Entry {
+    pub kind: NodeKind,
+    name: [u8; MAX_NAME],
+    len: usize,
+}
+
+impl Entry {
+    pub fn name(&self) -> &str {
+        self.name
+            .get(..self.len)
+            .and_then(|name| core::str::from_utf8(name).ok())
+            .unwrap_or("?")
+    }
+}
+
+/// The entry at `index` in `directory`, or `None` past the last.
+pub fn readdir(directory: Handle, index: u64) -> Result<Option<Entry>, AxiomError> {
+    let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
+    let length = syscall(
+        syscall::READDIR,
+        [
+            raw(directory),
+            index,
+            record.as_mut_ptr() as u64,
+            record.len() as u64,
+            0,
+        ],
+    )? as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    let record = record.get(..length).ok_or(AxiomError::InvalidArgument)?;
+    let header = DirEntry::decode(record).ok_or(AxiomError::InvalidArgument)?;
+    let mut entry = Entry {
+        kind: header.kind,
+        name: [0; MAX_NAME],
+        len: header.name_len,
+    };
+    let name = record
+        .get(DirEntry::HEADER_SIZE..DirEntry::HEADER_SIZE + header.name_len)
+        .ok_or(AxiomError::InvalidArgument)?;
+    entry
+        .name
+        .get_mut(..name.len())
+        .ok_or(AxiomError::InvalidArgument)?
+        .copy_from_slice(name);
+    Ok(Some(entry))
+}
+
+fn path_call(number: u64, directory: Handle, path: &str) -> Result<(), AxiomError> {
+    syscall(
+        number,
+        [
+            raw(directory),
+            path.as_ptr() as u64,
+            path.len() as u64,
+            0,
+            0,
+        ],
+    )
+    .map(|_| ())
+}
+
+pub fn mkdir(directory: Handle, path: &str) -> Result<(), AxiomError> {
+    path_call(syscall::MKDIR, directory, path)
+}
+
+pub fn unlink(directory: Handle, path: &str) -> Result<(), AxiomError> {
+    path_call(syscall::UNLINK, directory, path)
+}
+
+pub fn rmdir(directory: Handle, path: &str) -> Result<(), AxiomError> {
+    path_call(syscall::RMDIR, directory, path)
+}
+
+pub fn rename(directory: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
+    syscall(
+        syscall::RENAME,
+        [
+            raw(directory),
+            from.as_ptr() as u64,
+            from.len() as u64,
+            to.as_ptr() as u64,
+            to.len() as u64,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Starts the program in `file` with `grants` and `args`; returns a
+/// `Process` handle (READ only).
+pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {
+    let mut records = [0u8; MAX_GRANTS * Grant::SIZE];
+    if grants.len() > MAX_GRANTS {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let (chunks, _) = records.as_chunks_mut::<{ Grant::SIZE }>();
+    for (grant, record) in grants.iter().zip(chunks.iter_mut()) {
+        record.copy_from_slice(&grant.encode());
+    }
+    handle_from(syscall(
+        syscall::SPAWN,
+        [
+            raw(file),
+            records.as_ptr() as u64,
+            grants.len() as u64,
+            args.as_ptr() as u64,
+            args.len() as u64,
+        ],
+    )?)
+}
+
+/// Blocks until the process ends; returns how it ended.
+pub fn wait(process: Handle) -> Result<ExitStatus, AxiomError> {
+    let mut record = [0u8; ExitStatus::SIZE];
+    syscall(
+        syscall::WAIT,
+        [raw(process), record.as_mut_ptr() as u64, 0, 0, 0],
+    )?;
+    ExitStatus::decode(&record).ok_or(AxiomError::InvalidArgument)
+}
+
+/// A console (or file) as a `fmt::Write` target. Write errors are dropped:
+/// there is nowhere to report them.
+pub struct Out(pub Handle);
+
+impl fmt::Write for Out {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let _ = write_all(self.0, text.as_bytes());
+        Ok(())
+    }
+}
+
+/// A fixed buffer for formatting a panic message without a heap.
+struct PanicBuffer {
+    bytes: [u8; 192],
+    len: usize,
+}
+
+impl fmt::Write for PanicBuffer {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for &byte in text.as_bytes() {
+            if let Some(slot) = self.bytes.get_mut(self.len) {
+                *slot = byte;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let console = CONSOLE.load(Ordering::Relaxed);
+    if console != 0 {
+        let mut buffer = PanicBuffer {
+            bytes: [0; 192],
+            len: 0,
+        };
+        let _ = fmt::Write::write_fmt(&mut buffer, format_args!("panic: {}\n", info.message()));
+        let _ = write_all(
+            Handle::from_raw(console),
+            buffer.bytes.get(..buffer.len).unwrap_or(&[]),
+        );
+    }
+    exit(PANIC_STATUS)
+}

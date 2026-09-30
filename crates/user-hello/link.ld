@@ -10,7 +10,7 @@ SECTIONS
   .text : ALIGN(4096) { *(.text .text.*) }
 
   . = ALIGN(4096);
-  .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+  .rodata : ALIGN(4096) { *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) }
 
   . = ALIGN(4096);
   .data : ALIGN(4096) { *(.data .data.*) *(.got .got.*) }

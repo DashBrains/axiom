@@ -100,6 +100,9 @@ thread, so the victim is never the running thread.
     shell took the rest of the line in that gap: the `input` case failed in
     the Ubuntu container. The claim now lasts for the thread's lifetime, and
     the `sched` case checks it deterministically.
+  - *Extended in M12.* The kernel shell's `usermode` child owns the input
+    from the moment it starts, and a shell handles one line per poll
+    (ADR 0015).
 
 **SIMD and FPU policy.** The kernel saves no x87/SSE/AVX state, so it
 disables them:

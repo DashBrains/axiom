@@ -1,8 +1,11 @@
-//! User processes (M9; ADR 0011): `spawn`, `wait`, and `close`, with the
-//! kernel as parent.
+//! User processes (M9, M12; ADR 0011, ADR 0015): `spawn`, `wait`, and
+//! `close`, with the kernel or a user process as parent.
 //!
 //! A process owns one address space, one thread, and a private handle table
-//! that holds only what `spawn` delegated into it. `start` hands its thread
+//! that holds only what its parent delegated into it. A user parent reaches
+//! this through the `spawn` and `wait` syscalls (`process::syscalls`); the
+//! handle it gets back holds only READ and cannot be passed on, so closing
+//! it (or the parent's destruction) kills the child. `start` hands its thread
 //! to the scheduler (M10; ADR 0012). `try_wait` reaps a finished thread
 //! without blocking, for kernel tasks that must stay responsive; `wait`
 //! lets user threads run until the child finishes. The exit status stays
@@ -17,6 +20,10 @@ use crate::arch::ring3::{UserEntry, UserReturn};
 use crate::loader::{self, LoadError};
 use crate::objects::{self, AddressSpace, Object, Process, ProcessState, Thread, arena_error};
 use crate::{memory, scheduler, usermode};
+
+mod syscalls;
+
+pub(crate) use syscalls::{spawn as spawn_syscall, wait as wait_syscall};
 
 /// Rights on the kernel's handle to a spawned process: READ to wait for it,
 /// ADMIN to configure it and delegate into it.
@@ -54,13 +61,50 @@ impl Drop for Partial {
     }
 }
 
-/// Creates a process from `image`, delegating each `(kernel handle, rights)`
-/// grant into its handle table, and returns the kernel's handle to it.
-/// The i-th granted handle is passed to the program in the i-th argument
-/// register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run until
-/// `start` (or `wait`).
+/// Where a new process's grants come from: the kernel's own table, or the
+/// handle table of the user process calling `spawn`.
+#[derive(Clone, Copy)]
+pub(crate) enum GrantSource {
+    Kernel,
+    Process(ObjectId),
+}
+
+/// Creates a process from `image`, delegating each `(handle, rights)` grant
+/// from `source` into its handle table (the source handle needs
+/// `DUPLICATE` and every granted right; H4), and returns the kernel's handle
+/// to it. The i-th granted handle is passed to the program in the i-th
+/// argument register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run
+/// until `start` (or `wait`).
+#[cfg(feature = "qemu-test")]
 pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Handle, LoadError> {
-    if grants.len() > MAX_GRANTS {
+    spawn_with_args(image, grants, &[])
+}
+
+/// `spawn`, with argument bytes for the program (`r8`, `r9`; ADR 0015).
+pub fn spawn_with_args(
+    image: ProgramImage<'_>,
+    grants: &[(Handle, Rights)],
+    args: &[u8],
+) -> Result<Handle, LoadError> {
+    let id = create(image, args, GrantSource::Kernel, grants)?;
+    let inserted =
+        objects::with_objects(|_, kernel| kernel.insert(ObjectKind::Process, PROCESS_RIGHTS, id));
+    inserted.map_err(|error| {
+        objects::release(&[id]);
+        LoadError::Map(error)
+    })
+}
+
+/// Builds a process and returns its id, holding one reference that the
+/// caller must store in a handle table or release. Validates the image
+/// before allocating anything (U11); every failure undoes what was built.
+pub(crate) fn create(
+    image: ProgramImage<'_>,
+    args: &[u8],
+    source: GrantSource,
+    grants: &[(Handle, Rights)],
+) -> Result<ObjectId, LoadError> {
+    if grants.len() > MAX_GRANTS || args.len() > abi::process::MAX_ARGS {
         return Err(LoadError::Map(AxiomError::InvalidArgument));
     }
     let plan = match image {
@@ -86,7 +130,7 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
         (ProgramImage::Embedded, _) => usermode::map_embedded(root)?,
         _ => return Err(LoadError::Map(AxiomError::InvalidArgument)),
     };
-    usermode::map_stack(root)?;
+    let args_address = usermode::map_stack(root, args)?;
     let kernel_stack = partial.kernel_stack.unwrap_or_default();
 
     let mut rollback = [None; MAX_GRANTS + 3];
@@ -102,18 +146,18 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
         partial.root = None;
         undo.push(space);
         let mut handles = HandleTable::<ObjectId, { objects::PROCESS_HANDLES }>::new();
-        let mut args = [0; 4];
-        for (&(source, rights), arg) in grants.iter().zip(args.iter_mut()) {
-            let handle = objects::delegate(arena, kernel, source, rights, &mut handles)?;
+        let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
+        for (&(from, rights), register) in grants.iter().zip(registers.iter_mut()) {
+            let handle = delegate_from(arena, kernel, source, from, rights, &mut handles)?;
             let (_, _, id) = handles.resolve(handle)?;
             undo.push(id);
-            *arg = u64::from(handle.to_raw());
+            *register = u64::from(handle.to_raw());
         }
         let thread = arena
             .insert(Object::Thread(Thread {
                 entry,
-                stack_top: usermode::STACK_TOP,
-                args,
+                stack_top: args_address,
+                args: registers,
                 kernel_stack,
             }))
             .map_err(arena_error)?;
@@ -128,15 +172,12 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
                 state: ProcessState::Ready,
             }))
             .map_err(arena_error)?;
-        // The process now owns the references above; only it needs undoing.
+        // The process now owns the references above.
         undo.reset();
-        undo.push(process);
-        let handle = kernel.insert(ObjectKind::Process, PROCESS_RIGHTS, process)?;
-        undo.reset();
-        Ok::<Handle, AxiomError>(handle)
+        Ok::<ObjectId, AxiomError>(process)
     });
     match result {
-        Ok(handle) => Ok(handle),
+        Ok(process) => Ok(process),
         Err(error) => {
             let ids: [ObjectId; MAX_GRANTS + 3] =
                 rollback.map(|id| id.unwrap_or(ObjectId::from_raw(0)));
@@ -147,7 +188,34 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
     }
 }
 
-/// Ids whose references must be released if `spawn` fails midway.
+/// Delegates `handle` from `source`'s table into `destination`.
+fn delegate_from<const M: usize>(
+    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
+    kernel: &HandleTable<ObjectId, { objects::CAPACITY }>,
+    source: GrantSource,
+    handle: Handle,
+    rights: Rights,
+    destination: &mut HandleTable<ObjectId, M>,
+) -> Result<Handle, AxiomError> {
+    match source {
+        GrantSource::Kernel => objects::delegate(arena, kernel, handle, rights, destination),
+        GrantSource::Process(parent) => {
+            // Take the parent's table out, so the arena can be borrowed for
+            // the new reference, then put it back.
+            let table = match arena.get_mut(parent).map_err(arena_error)? {
+                Object::Process(process) => core::mem::take(&mut process.handles),
+                _ => return Err(AxiomError::WrongKind),
+            };
+            let result = objects::delegate(arena, &table, handle, rights, destination);
+            if let Ok(Object::Process(process)) = arena.get_mut(parent) {
+                process.handles = table;
+            }
+            result
+        }
+    }
+}
+
+/// Ids whose references must be released if `create` fails midway.
 struct Undo<'a> {
     ids: &'a mut [Option<ObjectId>; MAX_GRANTS + 3],
     count: usize,
@@ -178,7 +246,7 @@ pub fn start(process: Handle) -> Result<(), AxiomError> {
 
 /// `start` under the `OBJECTS` lock; the scheduler lock is taken inside it
 /// and never switches (S2).
-fn start_locked(
+pub(crate) fn start_locked(
     arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
     id: ObjectId,
 ) -> Result<(), AxiomError> {
@@ -208,26 +276,44 @@ fn start_locked(
     set_state(arena, id, ProcessState::Running)
 }
 
+/// Whether a child has finished, or the scheduler slot to wait on.
+pub(crate) enum Poll {
+    Done(UserReturn),
+    Pending(usize),
+}
+
+/// Reaps the process's thread if it has finished (starting it first if it
+/// has not run yet). Runs under the `OBJECTS` lock; never switches (S2).
+pub(crate) fn poll(
+    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
+    id: ObjectId,
+) -> Result<Poll, AxiomError> {
+    let (state, kernel_stack) = match arena.get(id).map_err(arena_error)? {
+        Object::Process(process) => (process.state, process.kernel_stack),
+        _ => return Err(AxiomError::WrongKind),
+    };
+    match state {
+        ProcessState::Finished(result) => Ok(Poll::Done(result)),
+        ProcessState::Ready => start_locked(arena, id).map(|()| Poll::Pending(kernel_stack)),
+        ProcessState::Running => match scheduler::reap(kernel_stack) {
+            Some(result) => {
+                set_state(arena, id, ProcessState::Finished(result))?;
+                Ok(Poll::Done(result))
+            }
+            None => Ok(Poll::Pending(kernel_stack)),
+        },
+    }
+}
+
 /// The exit status if the process has finished, without blocking; starts
 /// it first if it has not run yet. Needs READ on the process handle.
 pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, ObjectKind::Process, Rights::READ)?;
-        let (state, kernel_stack) = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => (process.state, process.kernel_stack),
-            _ => return Err(AxiomError::WrongKind),
-        };
-        match state {
-            ProcessState::Finished(result) => Ok(Some(result)),
-            ProcessState::Ready => start_locked(arena, id).map(|()| None),
-            ProcessState::Running => match scheduler::reap(kernel_stack) {
-                Some(result) => {
-                    set_state(arena, id, ProcessState::Finished(result))?;
-                    Ok(Some(result))
-                }
-                None => Ok(None),
-            },
-        }
+        Ok(match poll(arena, id)? {
+            Poll::Done(result) => Some(result),
+            Poll::Pending(_) => None,
+        })
     })
 }
 
@@ -296,6 +382,7 @@ fn with_process<R>(
 /// Sets where a not-yet-run process starts and its initial `rdi`..`rcx`.
 #[cfg(feature = "qemu-test")]
 pub fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
+    let [a0, a1, a2, a3] = args;
     with_process(process, Rights::ADMIN, |arena, _, id| {
         let (thread, state) = match arena.get(id).map_err(arena_error)? {
             Object::Process(process) => (process.thread, process.state),
@@ -307,7 +394,7 @@ pub fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), Axio
         match arena.get_mut(thread).map_err(arena_error)? {
             Object::Thread(thread) => {
                 thread.entry = entry;
-                thread.args = args;
+                thread.args = [a0, a1, a2, a3, 0, 0];
                 Ok(())
             }
             _ => Err(AxiomError::WrongKind),
@@ -334,6 +421,42 @@ pub fn delegate_into(
             process.handles = handles;
         }
         result
+    })
+}
+
+/// The kind and rights of each handle a child was started with, read from
+/// its entry registers, and how many handles its table holds (test
+/// kernels). `child` is a handle in `parent`'s own table.
+#[cfg(feature = "test-spawn")]
+pub fn child_grants(
+    parent: Handle,
+    child: Handle,
+) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
+    with_process(parent, Rights::READ, |arena, _, id| {
+        let child = match arena.get(id).map_err(arena_error)? {
+            Object::Process(process) => {
+                process
+                    .handles
+                    .get(child, ObjectKind::Process, Rights::READ)?
+            }
+            _ => return Err(AxiomError::WrongKind),
+        };
+        let Object::Process(process) = arena.get(child).map_err(arena_error)? else {
+            return Err(AxiomError::WrongKind);
+        };
+        let Object::Thread(thread) = arena.get(process.thread).map_err(arena_error)? else {
+            return Err(AxiomError::WrongKind);
+        };
+        let mut grants = alloc::vec::Vec::new();
+        for &raw in thread.args.iter().take(MAX_GRANTS) {
+            if raw != 0 {
+                let handle =
+                    Handle::from_raw(u32::try_from(raw).map_err(|_| AxiomError::InvalidHandle)?);
+                let (kind, rights, _) = process.handles.resolve(handle)?;
+                grants.push((kind, rights));
+            }
+        }
+        Ok((grants, process.handles.stats().in_use))
     })
 }
 

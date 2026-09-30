@@ -1,5 +1,6 @@
 //! Stable, wire-safe types shared across Axiom's kernel boundary: handles,
-//! rights, object kinds, errors, syscall numbers, and file-system records.
+//! rights, object kinds, errors, syscall numbers, file-system records, and
+//! the process entry and spawn contract.
 //!
 //! Deliberately boring: plain values with fixed layouts, no dependencies, and
 //! no kernel imports. Nothing here is a pointer or carries authority by
@@ -203,6 +204,9 @@ pub enum AxiomError {
     InvalidPath = 13,
     /// The file system does not implement this operation.
     Unsupported = 14,
+    /// The file is not a program this kernel can load (it fails ELF
+    /// validation or is too large).
+    InvalidImage = 15,
 }
 
 impl AxiomError {
@@ -226,6 +230,7 @@ impl AxiomError {
             12 => Some(Self::NoSpace),
             13 => Some(Self::InvalidPath),
             14 => Some(Self::Unsupported),
+            15 => Some(Self::InvalidImage),
             _ => None,
         }
     }
@@ -298,6 +303,21 @@ pub mod syscall {
     /// beneath the same base (needs `READ` and `WRITE`). A file replaces an
     /// existing file atomically.
     pub const RENAME: u64 = 16;
+    /// `spawn(file, grants, grant_count, args, args_length)`: loads the
+    /// program in a file handle (which needs `READ`) as a new process and
+    /// starts it (ADR 0015). `grants` points to `grant_count` (at most
+    /// [`crate::process::MAX_GRANTS`]) [`crate::process::Grant`] records;
+    /// each delegates one of the caller's handles (which needs `DUPLICATE`
+    /// and every requested right) into the child. `args` is at most
+    /// [`crate::process::MAX_ARGS`] bytes, copied to the child. Returns a
+    /// `Process` handle with `READ` in `rdx`; closing its last handle kills
+    /// the child.
+    pub const SPAWN: u64 = 17;
+    /// `wait(process, pointer)`: blocks until the process has exited or
+    /// faulted (the handle needs `READ`), then writes a
+    /// [`crate::process::ExitStatus`] record to user memory. Waiting again
+    /// returns the same status.
+    pub const WAIT: u64 = 18;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -456,6 +476,134 @@ pub mod fs {
     }
 }
 
+/// Process contract (ADR 0015): the user memory layout, the entry
+/// convention, and the records `spawn` and `wait` exchange (little-endian).
+///
+/// A program starts at its ELF entry point in ring 3 with:
+/// - `rdi`, `rsi`, `rdx`, `rcx`: the handles its parent granted, in order
+///   (0 where none was granted; 0 is never a valid handle);
+/// - `r8`, `r9`: the address and length of its argument bytes, copied just
+///   below [`STACK_TOP`];
+/// - `rsp`: 16-byte aligned, below the arguments;
+/// - every other general register 0.
+pub mod process {
+    use crate::{Handle, Rights, user};
+
+    /// Top of the user stack (exclusive).
+    pub const STACK_TOP: u64 = user::WINDOW_START + 0x80_0000;
+    /// Mapped stack pages below `STACK_TOP`; the page below them is an
+    /// unmapped guard.
+    pub const STACK_PAGES: u64 = 4;
+    /// The guard page and the stack: no program segment may touch it.
+    pub const STACK_REGION: (u64, u64) =
+        (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
+    /// Most pages a program's segments may use in total.
+    pub const MAX_PROGRAM_PAGES: u64 = 48;
+    /// Largest program file `spawn` reads.
+    pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
+    /// Handles `spawn` can pass (one per argument register).
+    pub const MAX_GRANTS: usize = 4;
+    /// Longest argument string, in bytes.
+    pub const MAX_ARGS: usize = 256;
+    /// Rights on the `Process` handle `spawn` returns: `READ`, to wait. It
+    /// has no `DUPLICATE`, so it cannot be passed on.
+    pub const PROCESS_RIGHTS: Rights = Rights::READ;
+
+    /// Conventional grant order for programs started by the shells.
+    pub const CONSOLE_SLOT: usize = 0;
+    pub const DIRECTORY_SLOT: usize = 1;
+
+    /// One handle to delegate: the caller's handle and the rights the child
+    /// receives.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Grant {
+        pub handle: Handle,
+        pub rights: Rights,
+    }
+
+    impl Grant {
+        /// Encoded size: handle (u32), rights (u32; the high 16 bits zero).
+        pub const SIZE: usize = 8;
+
+        pub fn encode(&self) -> [u8; Self::SIZE] {
+            let mut bytes = [0; Self::SIZE];
+            bytes[..4].copy_from_slice(&self.handle.to_raw().to_le_bytes());
+            bytes[4..].copy_from_slice(&u32::from(self.rights.bits()).to_le_bytes());
+            bytes
+        }
+
+        /// `None` if the rights field has unknown or high bits set.
+        pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+            let [h0, h1, h2, h3, r0, r1, r2, r3] = *bytes;
+            let rights = u16::try_from(u32::from_le_bytes([r0, r1, r2, r3])).ok()?;
+            Some(Self {
+                handle: Handle::from_raw(u32::from_le_bytes([h0, h1, h2, h3])),
+                rights: Rights::from_bits(rights)?,
+            })
+        }
+    }
+
+    /// How a process ended.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum ExitStatus {
+        /// It called `exit(code)`.
+        Exited(u64),
+        /// It raised the CPU exception with this vector and was terminated.
+        Faulted(u8),
+    }
+
+    impl ExitStatus {
+        /// Encoded size: kind (u32: 1 exited, 2 faulted), reserved (u32,
+        /// zero), value (u64: the code or the vector).
+        pub const SIZE: usize = 16;
+
+        pub fn encode(&self) -> [u8; Self::SIZE] {
+            let (kind, value) = match *self {
+                Self::Exited(code) => (1u32, code),
+                Self::Faulted(vector) => (2, u64::from(vector)),
+            };
+            let mut bytes = [0; Self::SIZE];
+            bytes[..4].copy_from_slice(&kind.to_le_bytes());
+            bytes[8..].copy_from_slice(&value.to_le_bytes());
+            bytes
+        }
+
+        pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+            let [k0, k1, k2, k3, r0, r1, r2, r3, v @ ..] = *bytes;
+            if u32::from_le_bytes([r0, r1, r2, r3]) != 0 {
+                return None;
+            }
+            let value = u64::from_le_bytes(v);
+            match u32::from_le_bytes([k0, k1, k2, k3]) {
+                1 => Some(Self::Exited(value)),
+                2 => Some(Self::Faulted(u8::try_from(value).ok()?)),
+                _ => None,
+            }
+        }
+    }
+
+    /// A short name for a CPU exception vector, for diagnostics.
+    pub const fn vector_name(vector: u8) -> &'static str {
+        match vector {
+            0 => "divide error",
+            1 => "debug",
+            4 => "overflow",
+            5 => "bound range",
+            6 => "invalid opcode",
+            7 => "device not available",
+            10 => "invalid TSS",
+            11 => "segment not present",
+            12 => "stack-segment fault",
+            13 => "general protection",
+            14 => "page fault",
+            16 => "x87 floating point",
+            17 => "alignment check",
+            19 => "SIMD floating point",
+            _ => "exception",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +632,7 @@ mod tests {
             syscall::RENAME,
         ];
         assert_eq!(file_numbers, [8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!([syscall::SPAWN, syscall::WAIT], [17, 18]);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -533,14 +682,68 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=14 {
+        for code in 1..=15 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(15), None);
+        assert_eq!(AxiomError::from_code(16), None);
+    }
+
+    #[test]
+    fn grant_records_round_trip() {
+        let grant = process::Grant {
+            handle: Handle::new(3, 9),
+            rights: Rights::READ | Rights::WRITE,
+        };
+        let bytes = grant.encode();
+        assert_eq!(bytes, [3, 0, 9, 0, 3, 0, 0, 0]);
+        assert_eq!(process::Grant::decode(&bytes), Some(grant));
+        let mut unknown = bytes;
+        unknown[4] = 0x10;
+        assert_eq!(process::Grant::decode(&unknown), None);
+        let mut high = bytes;
+        high[6] = 1;
+        assert_eq!(process::Grant::decode(&high), None);
+    }
+
+    #[test]
+    fn exit_status_records_round_trip() {
+        for status in [
+            process::ExitStatus::Exited(0),
+            process::ExitStatus::Exited(u64::MAX),
+            process::ExitStatus::Faulted(14),
+        ] {
+            assert_eq!(process::ExitStatus::decode(&status.encode()), Some(status));
+        }
+        let mut bytes = process::ExitStatus::Faulted(14).encode();
+        assert_eq!(bytes[..4], [2, 0, 0, 0]);
+        bytes[8] = 0;
+        bytes[9] = 1; // vector 256
+        assert_eq!(process::ExitStatus::decode(&bytes), None);
+        let mut kind = process::ExitStatus::Exited(1).encode();
+        kind[0] = 3;
+        assert_eq!(process::ExitStatus::decode(&kind), None);
+        let mut reserved = process::ExitStatus::Exited(1).encode();
+        reserved[5] = 1;
+        assert_eq!(process::ExitStatus::decode(&reserved), None);
+    }
+
+    #[test]
+    fn process_layout_is_consistent() {
+        assert_eq!(process::STACK_TOP % user::PAGE_SIZE, 0);
+        assert!(
+            user::range(
+                process::STACK_REGION.0,
+                process::STACK_REGION.1 - process::STACK_REGION.0
+            )
+            .is_ok()
+        );
+        assert!(process::MAX_ARGS as u64 <= user::PAGE_SIZE);
+        assert!(!process::PROCESS_RIGHTS.contains(Rights::DUPLICATE));
+        assert_eq!(process::vector_name(14), "page fault");
     }
 
     #[test]

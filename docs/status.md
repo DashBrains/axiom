@@ -1,108 +1,109 @@
 # Axiom status
 
 ## Current milestone
-M11 — VFS and writable RAM filesystem: complete
+M12 — initramfs userland and user-space shell: complete
 
 ## Verified
-- **Prerequisites** (on `c8c4b76`, before any M11 change): `docs/status.md` recorded M10 complete (preemptible user threads and blocking waits). A clean worktree checkout passed `tools/ci.sh all`: exit 0, 91 host tests, 17/17 QEMU cases.
-- `cargo test --workspace --exclude kernel` — pass, 116 host tests: `abi` 14 (3 new), `elf-check` 24, `handle-table` 21, `object-arena` 8, `shell-core` 27, `vfs` 22 (new).
-  - **`abi`:** new syscall numbers frozen; error and object-kind codes round-trip; `Stat` and `DirEntry` records encode and decode, rejecting bad kinds, reserved bits, and truncated records; open flags do not overlap rights.
-  - **`vfs` paths:** normalization (slashes, `.`, `..`); `..` escape; NUL, control characters, and invalid or truncated UTF-8; the 256-byte, 64-byte-name, and 16-component limits (measured after normalization); name validity.
-  - **`vfs` RAM file system:** creation and name-ordered listing; writes across block boundaries read back identically; holes use no blocks; truncate shrinks, extends, and zeroes; seek and append; open options and every type mismatch; unlinked or replaced files live until their last close; a removed but open directory accepts no entries; rename moves, replaces, and refuses cycles; node and entry limits; data-budget and file-size limits with no partial writes; stale ids; an unsupported backend. Every test ends with `RamFs::check`.
-- `tools/test-serial.sh fs` — pass (33). A ring-3 syscall proxy, holding only a delegated root directory handle:
-  - created `docs`, `docs/sub`, and `docs/notes.txt`;
-  - wrote 9,000 bytes in 1,000-byte writes from a buffer crossing a user-page boundary, spanning two file-block boundaries;
-  - sought and read everything back identically, including a read across a block boundary, and seeks from each origin;
-  - truncated to 5,000 and back up to 6,000 (the regained bytes are zero), then wrote past the end, leaving a hole that reads as zero and has no block (3 blocks in use);
-  - listed `/` and `docs` in name order;
-  - appended at the end; a duplicate shared the offset, and a second open kept its own;
-  - renamed into `docs/sub`, then unlinked the file while it was still open and readable;
-  - closed each handle. Each description was reclaimed with its last handle (live `File` objects 3 → 3 → 2 → 1 → 0), and the unlinked node was freed with the last description.
-
-  `RamFs::check` passed, and every count (including file-system usage and live File/Directory objects) was back at baseline.
-- `tools/test-serial.sh fs-negative` — pass (33), 67 checks:
-  - **rights:** creating or opening with more rights through a read-only directory; `mkdir`, `unlink`, and `rename` through it; writing or truncating a read-only file handle; reading or `stat` through a write-only one; writing through a reduced duplicate; duplicating without `DUPLICATE` or with added rights; `ADMIN`, unknown options, `TRUNCATE` without `WRITE`, and `EXCLUSIVE` without `CREATE`. The file was intact afterwards.
-  - **misuse:** `read`, `write`, and `seek` on a directory handle; `readdir` on a file; a file or console handle as a path base; `DIRECTORY` on a file; a file inside a path; `TRUNCATE` on a directory; `unlink` of a directory; `rmdir` of a file or a non-empty directory; `mkdir` over a file; exclusive create of an existing file; a missing name; moving a directory beneath itself; renaming a file over a directory.
-  - **paths:** NUL, invalid or truncated UTF-8, control characters, a leading or escaping `..`, an over-long name, path, or depth; renaming onto the base; unmapped, overflowing, and kernel-half path pointers. File-system usage was unchanged afterwards.
-  - **capacity:** the 64-entry directory limit, the 128-node limit (usage stops exactly at it), the 512 KiB file-size limit for writes and truncation, and the 1 MiB data budget (a write needing one more block fails and changes nothing; existing data is intact; overwriting allocated blocks still works). When the process handle table fills, a refused open leaves no pin behind. Removing everything restored the usage exactly.
-- **Existing cases:** all still pass. `shell` expects the new `objects` line (`4/64 handles … file 0, directory 1); 4 objects live`). `memory` now churns 5 × `HEAP_SIZE` instead of a fixed 2 MiB, since the heap grew.
-- **M10 defect found and fixed (console input ownership):** the first Ubuntu 24.04 container run (QEMU 8.2.2) failed the M10 `input` case: `got: xyz` never appeared, and the shell reported `unknown command`. Cause: a reader gave up its claim on input as soon as it was switched in. A reader that reads a line in several calls is runnable, and preemptible in ring 3, between calls. The shell took the rest of the line in that gap, which happened under QEMU 8.2 but not locally. Fix: a thread that has blocked in a console `read` owns the input until it is reaped or killed (`scheduler::console_input_claimed`; ADR 0012 amended, invariant C1 updated). The `sched` case gains a deterministic check: a reader that finished its `read` still owns the input, and reaping releases it. It injects bytes into the input ring with interrupts off (`console::inject_input`, `test-sched` only).
+- **Prerequisites** (on `4518a7c`): `docs/status.md` recorded M11 complete (commit `0527fad`). Its `fs` and `fs-negative` cases and the `vfs` host tests passed on that tree, both on macOS and in the Ubuntu 24.04 container. The only commit since is the docs-only spec revision.
+- `cargo test --workspace --exclude kernel` — pass, 135 host tests: `abi` 17 (3 new), `elf-check` 24, `handle-table` 21, `initramfs` 8 (new), `mkinitramfs` 3 (new), `object-arena` 8, `shell-core` 32 (5 new), `vfs` 22.
+  - **`initramfs`:** round trip in name order; deterministic builds regardless of input order; builder refuses bad names, duplicates, oversized files, and too many entries; parser rejects every corrupted header and entry field, non-canonical offsets, out-of-bounds data, non-zero padding, truncation, and trailing bytes; every single-byte corruption of an archive (3 flip patterns) is either rejected or still in bounds.
+  - **`mkinitramfs`:** refuses non-ELF files; packs an empty set; its policy matches the kernel layout.
+  - **`abi`:** `SPAWN`/`WAIT` numbers (17, 18) and `InvalidImage` (15) frozen; `Grant` and `ExitStatus` records round-trip and reject unknown bits, bad kinds, and reserved bits.
+  - **`shell-core`:** a command can quit (no further prompt or input); unknown names go to a fallback before "unknown command"; a poll stops after each line.
+- `tools/test-serial.sh spawn` — pass (33), 45 checks, from a ring-3 syscall proxy acting as a user parent:
+  - **programs:** `hello` exits 42; `crash` faults with vector 14; `mkdir` and `write` use their arguments (the file holds `spawned text\n`); `cat` of a missing file exits 1, and without a directory handle is a usage error (2); a 256-byte argument string is accepted;
+  - **grants:** `wait` reports the exit, twice; the child holds exactly the granted handles and rights, in register order; the process handle cannot be duplicated, and is invalid once closed; granting more rights than held, a handle without `DUPLICATE`, or an invalid handle is refused; `write` given a read-only directory exits 1 and creates nothing;
+  - **cycles:** 30 spawn/wait/close cycles (`hello`, `crash`, `ls /bin`), then `sh` running a 10 × `hello` + `crash` script from the input ring, each leave counts (including file-system usage) at baseline;
+  - **refusals:** 5 grants, 257 bytes of arguments, unmapped and kernel-half pointers, unknown rights bits, a directory or console as the program, a file without `READ`, and `wait` on a console are refused; text, bad-magic, truncated, and oversized files are `InvalidImage`; counts unchanged;
+  - **lifetimes:** closing the handle of an `sh` blocked in `read` kills it and releases its console claim; the proxy plus 7 `sh` children use all 8 ring-0 stacks, and the next spawn is `OutOfMemory`; dropping the proxy kills all 7, back to baseline;
+  - **foreground input:** the kernel shell task given `usermode sh`, `hello`, and `exit` all at once leaves the last two lines to `sh`, which runs `hello` and exits; the kernel shell reaps it, and never reports an unknown command.
+- `tools/test-serial.sh userland` — pass (0; interactive). The M12 acceptance transcript through the real user shell, started by `usermode sh`:
+  - `mkdir /notes`, `write /notes/hello.txt hello`, `cat /notes/hello.txt` → `hello`, `ls /notes` → `hello.txt`, `stat` → `file, 6 bytes`, `ls` → `bin/`, `notes/`;
+  - `hello` (`sh: hello exited with 42`), `crash` (`sh: crash terminated by page fault (vector 14)`), `frobnicate` (`unknown command`), `cat /notes/missing.txt` (`NotFound`, exit 1), `mkdir /notes` again (`AlreadyExists`, exit 1);
+  - `exit` → `usermode: exited with 0`, then `objects` and `mem` in the kernel shell match their pre-`sh` output (4 handles, 4 objects; the same frames in use; 0 user pages);
+  - a second `usermode sh` still reads `hello` from `/notes/hello.txt`, then `exit` and `reboot`.
+- `tools/test-serial.sh elf-malformed` — now also: archives with bad magic, truncation, and trailing bytes are rejected by the boot installer with file-system usage unchanged; a valid archive with one malformed program installs the good one and reports `initramfs: bad rejected: BadMagic`; installing over an existing directory is refused.
+- **Existing cases:** all still pass. `elf`, `elf-malformed`, `process`, and `sched` take `hello` from the boot archive. `fs` measures data usage relative to boot and lists `bin` in `/`. `shell` runs `usermode` (usage), `usermode nosuch`, and `usermode hello`.
 - **Mutation checks** (each reverted; the tests pass again):
-  - skipping the "requested rights ⊆ directory rights" check → `fs-negative` fails at `opening with more rights than the directory handle is AccessDenied`;
-  - a destroyed `File` object not unpinning its node → `fs` fails the baseline comparison;
-  - a failed handle insert not unpinning → `fs-negative` fails at `pins are unchanged`;
-  - file handles checked without rights → `fs-negative` fails at `writing a read-only file handle is AccessDenied`;
-  - `..` clamped at the base instead of rejected → host tests `dot_dot_cannot_escape_the_base` and `open_options_and_type_mismatches` fail;
-  - the data budget not enforced → `data_and_file_size_limits_fail_without_partial_writes` fails;
-  - truncate not zeroing the tail → `truncate_shrinks_extends_and_zeroes` fails;
-  - rename cycle check removed → `rename_moves_replaces_and_refuses_cycles` fails;
-  - unpinned, unlinked nodes never freed → three unlink/replace/rmdir tests fail;
-  - the input claim cleared when the reader is switched in (the old M10 behavior) → `sched` fails at `a reader that is not waiting in read still owns the input`.
-- `cargo clean` then `tools/ci.sh all` — exit 0: fmt, metadata, 20 clippy runs with `-D warnings` (the workspace plus all 19 kernel test features), 116 host tests, the release image, and 19/19 QEMU cases. `tools/test-serial.sh --release` — 19/19.
-- `tools/run-qemu.sh` driven through stdin (normal image):
-  - `mem`: 549 frames in use (the 2 MiB heap), heap 7/2048 KiB;
-  - `objects`: 4 handles, including `directory 1`;
-  - `usermode`: started, `hello from user mode`, exited with 42;
-  - `uptime`, `objects` (unchanged), `mem` (still 549 frames in use), then `reboot`.
+  - grants resolved in the kernel's table instead of the caller's → `spawn` fails at `mkdir with arguments creates a directory`;
+  - the returned process handle given `DUPLICATE` → `spawn` fails at `the process handle cannot be duplicated`;
+  - arguments not copied to the child's stack → `spawn` fails at `mkdir with arguments creates a directory`;
+  - `wait` reporting a still-running child as exited → the proxy dies (`the syscall proxy stopped: Exited(0)`);
+  - the boot installer skipping `elf-check` → `elf-malformed` fails;
+  - the kernel shell's foreground-child claim removed → `spawn` fails at `sh ran them and exited; the kernel shell reaped it` (the kernel shell ate `hello` and `exit`);
+  - archive trailing-bytes check removed → `padding_truncation_and_trailing_bytes_are_rejected` fails;
+  - canonical-offset check weakened → `offsets_and_lengths_must_be_canonical_and_in_bounds` and the single-byte-corruption test fail;
+  - duplicate names allowed → `entry_corruption_is_rejected` fails;
+  - a shell poll not stopping after a line → `a_poll_stops_after_each_line` fails;
+  - grant rights truncated to 16 bits → `grant_records_round_trip` fails.
+- `cargo clean`, then `tools/ci.sh all` — exit 0: fmt, metadata, 22 clippy runs with `-D warnings` (the workspace plus all 21 kernel test features), 135 host tests, the release image, and 21/21 QEMU cases. `tools/test-serial.sh --release` — 21/21.
+- **Reproducible archive:** `target/initramfs.img` is 131,680 bytes, SHA-256 `f320db2b…c9cf`, both on macOS and in the Ubuntu 24.04 container.
+  - The first container run produced a different archive. Only the programs' symbol tables differed: symbol names hash the package ID, which includes the checkout path.
+  - Programs now link with `--strip-all`, and the two builds are byte-identical. The full checks below were rerun after that change.
+- **Interactive smoke test:** `tools/run-qemu.sh` on the normal image, driven through stdin:
+  - `mem`, then `usermode` (prints the usage), then `usermode sh`;
+  - in `sh`: `help`, `ls /bin` (all 8 programs), `mkdir /a`, `write /a/b.txt one two`, `cat` (`one two`), `stat /a` (`directory, 1 entries`), `echo hi`, `hello`, `crash` (contained), `exit`;
+  - back in the kernel shell: `objects` (4 handles), `mem` (still 549 frames in use, 0 user pages), `usermode ls /a` (`b.txt`), `uptime`, `reboot`.
 
-  No panic or exception.
-- **Ubuntu 24.04 container matching the CI runner** (`ubuntu:24.04`, QEMU 8.2.2, source copied without `target/`): `tools/ci.sh all` exit 0 — 20 clippy runs, 116 host tests, 19/19 QEMU cases, including `input`, `sched`, `fs`, and `fs-negative`. The first container run failed `input` and led to the M10 fix below. This run is on the final tree. M10's own container check, which never completed, is covered by it.
+  No panic.
+- **Ubuntu 24.04 container matching the CI runner** (`ubuntu:24.04`, QEMU 8.2.2, source copied without `target/`), final tree: `tools/ci.sh all` exit 0 — 22 clippy runs, 135 host tests, 21/21 QEMU cases, including `spawn` and `userland`, and the same archive hash as macOS. An earlier container run, before `--strip-all`, also passed 21/21.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - §4: files and directories are typed handles, resolved through the holder's table, with rights that only shrink;
-  - §10 and §14: paths are resolved beneath a directory handle (directory authority plus relative path), and open files are handles, so repeated I/O does no traversal.
+  - §4: a child receives only handles its parent explicitly delegates, with equal or fewer rights, and the process handle cannot be passed on;
+  - §14: programs are opened like files, beneath a directory handle, and spawned from the resulting `File` handle; no ambient program namespace.
 
-  **Recorded deviation:** path resolution and the file system are in the kernel, not in services (no IPC yet). ADR 0013 records it as scaffolding, with the `FileSystem` trait as the seam.
+  Path resolution and the file system remain in the kernel (ADR 0013), unchanged.
 
 ## Changed
-- `crates/vfs/` — new crate:
-  - `lib.rs`: the `FileSystem` node protocol (mutating operations default to `Unsupported`), the namespace functions, `OpenOptions`, and `OpenFile`;
-  - `path.rs`: normalization and name validation;
-  - `ramfs.rs`: `RamFs` with `Limits`, `Usage`, and `check`;
-  - `tests.rs`: 16 tests (plus 6 in `path.rs`).
-- `crates/abi/src/lib.rs` — `ObjectKind::{File, Directory}`; 8 error codes (7–14); syscalls `OPEN` … `RENAME` (8–16); the `fs` module (open flags, seek origins, path limits, `NodeKind`, `Stat`, `DirEntry`); `read`/`write` documented for files; 3 new tests
-- `Cargo.toml`, `Cargo.lock`, `crates/kernel/Cargo.toml` — the `vfs` crate; `test-fs` and `test-fs-negative` features
-- `crates/kernel/src/fs.rs`, `crates/kernel/src/fs/syscalls.rs` — new: the global `RamFs` (`LIMITS`), `init`/`open_root`/`close`/`usage`/`check`, and the file syscalls
-- `crates/kernel/src/usermode.rs` — dispatch for syscalls 8–16; `read`/`write` route `File` handles to the file system; handle and user-range helpers shared with `fs`; `UserContext::delegate`
-- `crates/kernel/src/objects.rs` — `Object::File` (an open-file description) and `Object::Directory`; destruction unpins; the root directory boot handle
-- `crates/kernel/src/main.rs` — the `fs` module; `fs::init` before `objects::init`
-- `crates/kernel/src/memory/heap.rs` — `HEAP_SIZE` 256 KiB → 2 MiB
-- `crates/kernel/src/shell.rs` — `objects` reports file and directory handles
-- `crates/kernel/src/arch/x86_64/ring3.rs` — the `proxy` test program
-- `crates/kernel/src/arch/x86_64/paging.rs`, `crates/kernel/src/memory.rs` — test-only `with_user_page`
-- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/proxy.rs`, `qemu_tests/fs.rs`, `qemu_tests/fs_negative.rs` — the syscall proxy driver and the two cases; `Counts` gains file-system usage and File/Directory objects
-- `crates/kernel/src/qemu_tests/memory.rs` — churn scaled to the heap size
-- `crates/kernel/src/scheduler.rs`, `crates/kernel/src/shell.rs` — M10 fix: a console reader owns the input until it is reaped or killed (`console_input_claimed` replaces `input_reader_waiting`)
-- `crates/kernel/src/console.rs` — `push_input` factored out of the receive handler; test-only `inject_input`
-- `crates/kernel/src/qemu_tests/sched.rs`, `qemu_tests/input.rs` — the input-claim check; renamed call
-- `docs/adr/0012-preemptive-scheduling-and-blocking.md` — input sharing amended
-- `tools/test-serial.sh` — `fs` and `fs-negative` cases; the new `objects` line; the new `sched` line
-- `docs/adr/0013-vfs-and-ram-filesystem.md` — new
-- `docs/invariants.md` — V1–V6 new; P4, A1, A6, H7, U6, O3, and C1 updated
-- `README.md` — the new cases and the `vfs` crate
+- `crates/initramfs/` — new: canonical archive format, parser, builder, and 8 host tests
+- `crates/mkinitramfs/` — new host tool: `elf-check`-validated packing, with 3 host tests
+- `crates/user-runtime/` — new: `_start`, `Start` (grants and arguments), `main!`, typed wrappers for every syscall, `Out`, and the panic handler
+- `crates/user-sh/`, `user-ls/`, `user-cat/`, `user-write/`, `user-mkdir/`, `user-stat/`, `user-crash/` — new user programs, each with its own `build.rs` and `link.ld`
+- `crates/user-hello/` — ported to the runtime; the same M8 behavior (prints, exits 42)
+- `crates/user-*/build.rs`, `link.ld` — `-z norelro`, and `.data.rel.ro` in `.rodata` (lld's RELRO segment shared a page with `.bss`); `--strip-all` for a host-independent archive
+- `crates/abi/src/lib.rs` — `SPAWN` (17), `WAIT` (18), `InvalidImage` (15), and the `process` module (stack layout, program limits, `Grant`, `ExitStatus`, entry convention, `vector_name`); 3 new tests
+- `crates/shell-core/` — `Invocation::quit`, `Dispatch::Quit`, `Fallback`/`dispatch_or`, `Shell::with_fallback`/`has_quit`; a poll handles at most one line; 5 new tests
+- `Cargo.toml`, `Cargo.lock`, `crates/kernel/Cargo.toml` — 11 new workspace crates; the kernel depends on `initramfs`; `test-spawn` and `test-userland` features
+- `crates/kernel/src/process.rs`, `process/syscalls.rs` — `create` with a grant source (kernel or caller) and argument bytes; `spawn_with_args`; `poll`; the `spawn` and `wait` syscalls; the test-only `child_grants`
+- `crates/kernel/src/loader.rs` — the ramdisk is the archive; `install`/`install_boot_programs` (to `/bin`); `read_program`; `start_program` (spawn by name); test helpers `boot_program`, `run_boot_hello`
+- `crates/kernel/src/scheduler.rs` — `Block::Child`, woken when the child's slot has finished (or is free)
+- `crates/kernel/src/arch/x86_64/ring3.rs` — six entry registers (`r8`, `r9` for arguments); `FaultKind::vector`; `UserReturn::status`
+- `crates/kernel/src/usermode.rs` — stack layout from `abi::process`; `map_stack` copies arguments; dispatch for `spawn` and `wait`; `UserContext::handle`
+- `crates/kernel/src/objects.rs` — `Thread.args` has six registers; `delegate` works from any table
+- `crates/kernel/src/fs/syscalls.rs` — an empty path reads no memory (its pointer is not checked)
+- `crates/kernel/src/shell.rs` — `usermode <program> [arguments]`; the foreground child owns console input until reaped
+- `crates/kernel/src/main.rs` — `loader::install_boot_programs` at boot
+- `crates/kernel/src/console.rs` — `inject_input` also for `test-spawn`
+- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/spawn.rs`, `qemu_tests/proxy.rs` — the `spawn` case; proxy `spawn`/`wait`/`child_grants`; `Counts` is `Clone`; `userland` runs the shell
+- `crates/kernel/src/qemu_tests/{elf,elf_malformed,process,sched,fs}.rs` — `hello` from the archive; archive install checks; relative data usage and `bin` in `/`
+- `tools/build-image.sh` — builds the 8 programs (release), packs `target/initramfs.img`, and ships it as the ramdisk
+- `tools/test-serial.sh` — `spawn` and `userland` cases (`wait_for_count`, `expect_next`); `shell` steps for `usermode` usage and names; `elf-malformed` expectations
+- `docs/adr/0014-initramfs-archive.md`, `docs/adr/0015-user-spawn-and-process-abi.md` — new
+- `docs/adr/0012-preemptive-scheduling-and-blocking.md` — pointer to the M12 input rules
+- `docs/invariants.md` — R1–R5 new; U4, U10, U11, O4, O5, S6, and C1 updated
+- `README.md` — the user shell, programs, `usermode` syntax, new cases, and crates
 - `docs/status.md` — this ledger
 
 ## Decisions
-- **Layers:** a protocol-shaped `FileSystem` node interface, namespace functions that walk paths with `lookup`, and open-file descriptions, all in a host-tested `no_std` crate. `RamFs` is the only backend — [ADR 0013](adr/0013-vfs-and-ram-filesystem.md).
-- **Capability-style paths:** every path is relative to a `Directory` handle, which acts as its root; `..` cannot escape it. There is no ambient root: the kernel's root handle is delegated — V1.
-- **Rights:** no new rights. A directory's `READ` allows traversal and `WRITE` allows modification, and handles opened beneath it never gain rights — V2.
-- **Open-file descriptions:** they own the offset and append mode, shared by duplicates and delegation; each `open` is independent. Pins keep unlinked nodes alive until the last close — V3.
-- **Bounded, fallible, all-or-nothing:** fixed limits, a 2 MiB heap grown deliberately, and every allocation made before any change — V4.
-- **ABI:** `read`/`write` extended to files; syscalls 8–16, object kinds 8–9, and error codes 7–14 frozen (rule 9).
-- **Testing from ring 3:** an embedded syscall proxy, driven through a mailbox page, runs every file operation as a real syscall.
-- **Console input ownership (M10 amendment):** once a thread blocks in a console `read`, it keeps the input for its lifetime, like a foreground job — ADR 0012.
-- **Dependencies:** no external dependencies added (one in-workspace crate, `vfs`).
+- **Archive:** a flat, canonical format with one valid encoding, strictly parsed; built by a host tool that runs `elf-check` under the kernel's policy — [ADR 0014](adr/0014-initramfs-archive.md), R1, R2, R5.
+- **Programs live in `/bin`:** they are copied into the RAM file system at boot, and spawned from a `File` handle holding `READ`, so running a program needs a capability (preferred option in the spec). The rejected alternative, a separate archive namespace, is recorded in ADR 0014.
+- **User `spawn`/`wait`:** grants pass through a bounded array in user memory and are delegated from the caller's own table. The returned handle holds `READ` only. `wait` blocks on `Block::Child` and returns a 16-byte status record — [ADR 0015](adr/0015-user-spawn-and-process-abi.md), R3.
+- **Child lifetime:** a child is killed when its last handle closes, or when its parent is destroyed; there are no orphans or re-parenting — R4.
+- **Entry convention:** granted handles in `rdi`..`rcx`, argument bytes' address and length in `r8`/`r9`, copied to the top of the stack.
+- **Console hand-off:** the kernel shell's `usermode` child is its foreground job and owns input until reaped. `sh` exiting or crashing returns control. A shell handles one line per poll — C1.
+- **Programs are release builds** in every image, to fit the RAM file-system budget (ADR 0014).
+- **Dependencies:** no external dependencies added (11 in-workspace crates).
 
 ## Known limitations
-- Files live in memory only and are lost at reboot (persistence arrives with M14–M15).
-- **Fixed limits:** 128 nodes, 1 MiB of data, 512 KiB per file, 64 entries per directory, 256-byte paths, 64-byte names, and depth 16.
-- `readdir` is by index; concurrent changes shift entries.
-- Path resolution and the file system run in the kernel (ADR 0013 records this as scaffolding pending IPC). There are no mounts, symbolic links, per-user permissions, `mmap`, or timestamps.
-- No user program uses files yet; the kernel shell has no file commands (user tools arrive in M12).
-- While a program that has read the console is alive, the kernel shell ignores all input, even after the program stops reading. There is no way to take the input back short of the program exiting or being killed.
-- **GitHub CI:** hasn't run M10 or M11 yet (not pushed).
+- A hung `sh` cannot be interrupted; only a reboot escapes it (no key sequence reaches the kernel shell).
+- No pipelines, redirection, environment variables, current directory (beyond the passed base directory handle), or job control. `sh` runs one program at a time, in the foreground.
+- **Fixed limits:** 8 user threads (`sh` plus at most 7 programs at once), 64 objects, 16 handles per process, 4 grants, 256 bytes of arguments, and programs of at most 48 pages. User programs have no heap.
+- `/bin` is writable through any root handle with `WRITE`; spawn re-validates every image, but nothing protects the files.
+- The eight installed programs use about 156 KiB of the RAM file system's 1 MiB budget.
+- Files live in memory only and are lost at reboot.
+- **GitHub CI:** hasn't run M10, M11, or M12 yet (not pushed).
 
 ## Next milestone
-M12 — initramfs userland and user-space shell, as specified in `docs/BUILD_SPEC.md`; not started.
+M13 — PCI, DMA, and VirtIO block device, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -120,3 +121,4 @@ M12 — initramfs userland and user-space shell, as specified in `docs/BUILD_SPE
 - M9 — process and address-space objects: complete (commit `fce992f`); `BUILD_SPEC.md` then revised (M10 rewritten around M9's single-running-thread model; M12 adds user `spawn`/`wait` syscalls)
 - M10 — preemptive user scheduling and blocking waits: complete (commit `c8c4b76`); no post-M10 plan revision; its console-input ownership defect fixed during M11
 - M11 — VFS and writable RAM filesystem: complete (commit `0527fad`); `BUILD_SPEC.md` then revised for M10–M11 lessons (M12 gains user `spawn`/`wait` details, program location choice, recovery-console handoff, and resource limits; M14 gains file-system identity, an I/O error code, and name limits; M13, M16, and M22 account for non-preemptible syscalls, console ownership, and the missing user heap)
+- M12 — initramfs userland and user-space shell: complete (not yet committed)

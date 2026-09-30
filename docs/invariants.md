@@ -184,8 +184,12 @@ changing memory, paging, allocation, or interrupt code.
   concurrently (neither is preempted), so the ring needs no lock. Once a
   user thread has blocked in a console `read`, it owns the input until it is
   reaped or killed, and the shell reads nothing meanwhile (ADR 0012, as
-  amended in M11). Checked by the `input` case, and deterministically by the
-  `sched` case (the claim outlives the `read`).
+  amended in M11). The kernel shell's `usermode` child is its foreground job
+  and owns the input from the moment it starts until it is reaped, and a
+  shell handles at most one line per poll, so a line typed after `usermode
+  sh` never reaches the kernel shell (M12). Checked by the `input` case, and
+  deterministically by the `sched` case (the claim outlives the `read`) and
+  the `spawn` case (typed-ahead lines reach `sh`).
 - **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
   bytes (a missing UART, which reads as always "ready", cannot trap the
   handler), the input ring holds 255 bytes and drops the rest, and each shell
@@ -260,7 +264,9 @@ the `abi`/`handle-table` host tests check these rules.
 - **U4 — Entering ring 3 grants no privilege.** The first `iretq` of a
   thread (from `prepare_user_stack` and `user_start`) uses RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
-  registers are cleared, except the documented entry arguments. The TSS has
+  registers are cleared, except the entry arguments: granted handles in
+  `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
+  (ADR 0015). The TSS has
   no I/O bitmap, so privileged instructions raise #GP (checked by the
   `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
@@ -295,9 +301,10 @@ the `abi`/`handle-table` host tests check these rules.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
-  once in `loader::init` and only ever reads it. Every byte of an image is
-  treated as hostile until `elf_check::validate` accepts it.
-- **U11 — Validation precedes mapping.** `process::spawn` allocates and maps
+  once in `loader::init` and only ever reads it. Every byte of an image, and
+  of every program file in `/bin` (which is writable), is treated as hostile
+  until `elf_check::validate` accepts it; each spawn validates again.
+- **U11 — Validation precedes mapping.** `process::create` allocates and maps
   nothing until the whole image passes validation: header, program header
   table, and every `PT_LOAD` segment against the window, the stack
   reservation, alignment, W^X, page-level overlap, the entry point, and the
@@ -337,12 +344,15 @@ and `handles` QEMU cases check these rules.
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
 - **O4 — A process is reachable only through handles.** Its kernel handle
-  (READ to start or wait, ADMIN to configure or delegate) and, while its
-  thread runs, the `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
+  (READ to start or wait, ADMIN to configure or delegate), a user parent's
+  handle (READ only: wait; ADR 0015), and, while its thread runs, the
+  `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
   running process's own table (rule 5).
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
-  the new process on success, or released on failure.
+  the new process on success, or released on failure. This holds for the
+  user `spawn` syscall too, including a failure to insert the parent's
+  handle after the child was started (it is destroyed before it runs).
 
 ## Scheduling
 
@@ -372,8 +382,10 @@ rules.
   a removed thread is never switched in, and CR3 never points at a destroyed
   address space. Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline).
-- **S6 — Blocked threads are not scheduled.** A thread blocked on input or a
-  deadline is skipped until its condition holds. The scheduler re-checks the
+- **S6 — Blocked threads are not scheduled.** A thread blocked on input, a
+  deadline, or a child (`wait`) is skipped until its condition holds (for a
+  child: its thread has finished, or its slot was freed, which the waiter
+  rechecks). The scheduler re-checks the
   condition whenever it looks for the next thread, so a wake cannot be lost.
   Checked by the `sched` case (a sleeper beside a spinner) and the `input`
   case (0 switch-ins over 20 quiet ticks).
@@ -411,3 +423,37 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
+
+## Programs and user spawn
+
+Established in M12 (ADR 0014, ADR 0015). The `initramfs`, `mkinitramfs`,
+and `abi` host tests and the `spawn`, `userland`, and `elf-malformed` QEMU
+cases check these rules.
+
+- **R1 — The boot archive has one valid encoding.** `initramfs::Archive::parse`
+  checks the magic, version, reserved fields, entry count (at most 32), every
+  name (`[a-z0-9._-]`, 1–32 bytes, strictly ascending), every file's size (at
+  most 512 KiB), canonical 16-byte-aligned offsets, zero padding, and the
+  exact end. Every bound is checked before use, so no input can make it
+  read out of bounds or panic. The same inputs always build the same bytes.
+- **R2 — A bad archive changes nothing; a bad program is skipped.** The boot
+  installer parses the whole archive before creating anything, so a
+  malformed archive leaves the file system as it was. Inside a valid
+  archive, a program that fails `elf-check` is reported and skipped. The host
+  packer refuses both, so neither reaches a built image.
+- **R3 — Spawn takes only what it is given.** A user `spawn` loads the
+  program from a `File` handle holding `READ`, validates handles first (U6),
+  and delegates each grant from the caller's own table: the source needs
+  `DUPLICATE` and every granted right (H4). The child's table holds exactly
+  the grants, in argument-register order, and nothing else; it has no
+  ambient root (V1).
+- **R4 — A child lives only as long as a handle to it.** The `Process` handle
+  `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
+  on, and no process can hold a handle to itself or its ancestors. Closing
+  it, or destroying the parent (which closes the parent's table), destroys
+  the child and removes its thread from the scheduler (S5), releasing any
+  console claim.
+- **R5 — Program limits are shared, not duplicated.** The stack layout,
+  program page budget, grant count, and argument length live in
+  `abi::process`. The kernel's loading policy and the host packer both use
+  them, so a program that packs is a program that loads.
