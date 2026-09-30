@@ -283,20 +283,6 @@ pub fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
     Ok(reclaimed)
 }
 
-/// Switches to `root`, which must be the kernel's own table or a live
-/// address space (so the kernel half stays mapped across the switch).
-pub fn activate(root: u64) -> Result<(), MemoryError> {
-    let memory = MEMORY.lock();
-    let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
-    if root != memory.page_table.kernel_root() && !memory.is_space(root) {
-        return Err(MemoryError::Map(MapError::InvalidAddress));
-    }
-    // SAFETY: `root` is the kernel's table or a live address space created by
-    // `create_address_space`, whose kernel half matches the kernel's (P6).
-    unsafe { memory.page_table.activate(root) }?;
-    Ok(())
-}
-
 /// Physical address of the kernel's own level-4 table.
 pub fn kernel_root() -> Result<u64, MemoryError> {
     let memory = MEMORY.lock();

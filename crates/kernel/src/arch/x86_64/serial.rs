@@ -22,10 +22,13 @@ const LINE_CONTROL_DLAB: u8 = 0x80;
 const LINE_CONTROL_8N1: u8 = 0x03;
 /// Divisor for 38400 baud from the 115200 Hz base clock.
 const BAUD_DIVISOR: u16 = 3;
-/// Enable and clear both FIFOs, 14-byte threshold.
-const FIFO_ENABLE_CLEAR: u8 = 0xC7;
-/// Assert DTR and RTS; leave OUT2 (the IRQ gate) off.
-const MODEM_DTR_RTS: u8 = 0x03;
+/// Enable and clear both FIFOs, 1-byte receive trigger (every byte raises
+/// the receive interrupt promptly).
+const FIFO_ENABLE_CLEAR: u8 = 0x07;
+/// Assert DTR and RTS, and OUT2, which gates the UART's IRQ line.
+const MODEM_DTR_RTS_OUT2: u8 = 0x0B;
+/// Interrupt on received data only.
+const INTERRUPT_RECEIVED_DATA: u8 = 0x01;
 const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TX_EMPTY: u8 = 1 << 5;
 
@@ -35,7 +38,9 @@ pub struct SerialPort {
 }
 
 impl SerialPort {
-    /// Initializes COM1 for 38400 baud, 8N1, FIFOs on, interrupts off.
+    /// Initializes COM1 for 38400 baud, 8N1, FIFOs on (1-byte receive
+    /// trigger), and the receive-data interrupt enabled. The interrupt reaches
+    /// the CPU only once the PIC unmasks IRQ 4.
     ///
     /// # Safety
     ///
@@ -54,7 +59,8 @@ impl SerialPort {
             port.write_reg(REG_INTERRUPT_ENABLE, divisor_high);
             port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_8N1);
             port.write_reg(REG_FIFO_CONTROL, FIFO_ENABLE_CLEAR);
-            port.write_reg(REG_MODEM_CONTROL, MODEM_DTR_RTS);
+            port.write_reg(REG_MODEM_CONTROL, MODEM_DTR_RTS_OUT2);
+            port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
         }
         port
     }

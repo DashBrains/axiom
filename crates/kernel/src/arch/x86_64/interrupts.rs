@@ -15,10 +15,11 @@ use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::gdt::DOUBLE_FAULT_IST_INDEX;
 use super::pic;
-use super::ring3::{self, FaultKind};
+use super::ring3::{self, FaultKind, SyscallFrame};
 use crate::{clock, console, task};
 
 const TIMER_IRQ: u8 = 0;
+const COM1_IRQ: u8 = 4;
 const MASTER_SPURIOUS_IRQ: u8 = 7;
 const SLAVE_SPURIOUS_IRQ: u8 = 15;
 const CASCADE_IRQ: u8 = 2;
@@ -67,7 +68,16 @@ pub fn init() {
                 .set_handler_fn(double_fault_handler)
                 .set_stack_index(DOUBLE_FAULT_IST_INDEX);
         }
-        idt[pic::MASTER_OFFSET + TIMER_IRQ].set_handler_fn(timer_handler);
+        // SAFETY: `timer_entry` is a naked stub written to be entered only
+        // through an interrupt gate: it saves every register, calls the
+        // handler, restores them, and `iretq`s. The gate keeps interrupts
+        // disabled while it runs.
+        unsafe {
+            idt[pic::MASTER_OFFSET + TIMER_IRQ].set_handler_addr(VirtAddr::new(
+                timer_entry as unsafe extern "sysv64" fn() as usize as u64,
+            ));
+        }
+        idt[pic::MASTER_OFFSET + COM1_IRQ].set_handler_fn(com1_handler);
         idt[pic::MASTER_OFFSET + MASTER_SPURIOUS_IRQ].set_handler_fn(master_spurious_handler);
         idt[pic::SLAVE_OFFSET + (SLAVE_SPURIOUS_IRQ - 8)].set_handler_fn(slave_spurious_handler);
         idt
@@ -170,11 +180,73 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _erro
     );
 }
 
-extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+/// Timer interrupt entry: saves every general register (the same layout as
+/// a syscall frame), calls `timer_interrupt`, restores, and returns. Entered
+/// on a 16-byte-aligned stack: the CPU pushes 5 qwords and the stub 15, so
+/// the `call` is aligned.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn timer_entry() {
+    core::arch::naked_asm!(
+        "cld",
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "call {handler}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "iretq",
+        handler = sym timer_interrupt,
+    )
+}
+
+/// The timer's work (I1): count the tick, request an executor round,
+/// acknowledge the PIC, and, only if the tick interrupted ring 3, let the
+/// scheduler preempt the running thread (S1). Interrupts are disabled here.
+extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     clock::tick();
     task::wake();
-    // SAFETY: this is the handler of IRQ 0, a genuine PIT interrupt.
+    // SAFETY: this is the handler of IRQ 0, a genuine PIT interrupt; the EOI
+    // is sent before any thread switch, so the PIC keeps delivering ticks.
     unsafe { pic::end_of_interrupt(TIMER_IRQ) };
+    if frame.is_from_user() {
+        crate::scheduler::charge_tick();
+        crate::scheduler::preempt();
+    }
+}
+
+/// COM1 receive interrupt (I1, C1): moves received bytes into the console's
+/// lock-free input ring and requests an executor round.
+extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
+    console::receive_interrupt();
+    task::wake();
+    // SAFETY: this is the handler of IRQ 4, a genuine COM1 interrupt.
+    unsafe { pic::end_of_interrupt(COM1_IRQ) };
 }
 
 /// IRQ 7 is masked, so it is almost always spurious: acknowledge it only if

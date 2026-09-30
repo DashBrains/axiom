@@ -24,9 +24,9 @@ const ICW4_8086_MODE: u8 = 0x01;
 const CASCADE_IRQ: u8 = 2;
 const OCW2_END_OF_INTERRUPT: u8 = 0x20;
 const OCW3_READ_IN_SERVICE: u8 = 0x0B;
-/// Only IRQ 0 is unmasked. The cascade line (IRQ 2) and every slave line stay
-/// masked.
-const MASTER_MASK: u8 = !0x01;
+/// Only IRQ 0 (timer) and IRQ 4 (COM1 receive) are unmasked. The cascade line
+/// (IRQ 2) and every slave line stay masked.
+const MASTER_MASK: u8 = !((1 << 0) | (1 << 4));
 const SLAVE_MASK: u8 = 0xFF;
 
 /// Remaps both PICs and applies the masks.

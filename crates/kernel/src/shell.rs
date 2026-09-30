@@ -1,23 +1,31 @@
 //! The kernel shell task: connects `shell-core` to the serial console and to
 //! kernel data sources. Command logic lives here and in `shell-core`, never in
 //! the entry point.
+//!
+//! `usermode` starts its child and returns at once; the task polls the child
+//! with `process::try_wait` and reports its exit, so the shell stays
+//! responsive while the child runs (ADR 0012). Console input goes to a user
+//! thread while one is waiting in `read`, and to the shell otherwise.
 
 use shell_core::{Command, Console, Invocation, Shell};
 
 use crate::task::{Executor, Task, TaskContext};
-use abi::ObjectKind;
+use abi::{Handle, ObjectKind};
 
 use crate::arch::ring3::UserReturn;
-use crate::{arch, clock, console, loader, memory, objects};
+use crate::{arch, clock, console, loader, memory, objects, process, scheduler};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
-/// Input bytes handled per poll, so one poll stays short (and so a missing
-/// UART, which always reads as "ready", cannot monopolize the executor).
+/// Input bytes handled per poll, so one poll stays short even under a flood
+/// of input.
 const MAX_BYTES_PER_POLL: usize = 64;
 
-/// Handler context. Kernel services are global, so it carries no state.
-pub struct Kernel;
+/// Handler context: kernel services are global; this holds the kernel's
+/// handle to the child started by `usermode`, until it is reaped.
+pub struct Kernel {
+    child: Option<Handle>,
+}
 
 static COMMANDS: [Command<Kernel>; 8] = [
     Command {
@@ -52,7 +60,7 @@ static COMMANDS: [Command<Kernel>; 8] = [
     },
     Command {
         name: "usermode",
-        summary: "run the user-mode program from the boot ramdisk",
+        summary: "start the user-mode program from the boot ramdisk",
         run: usermode_command,
     },
     Command {
@@ -102,13 +110,47 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
 }
 
 fn usermode_command(inv: &mut Invocation<'_, Kernel>) {
-    let _ = match loader::run_ramdisk_program() {
-        Ok(UserReturn::Exited(code)) => writeln!(inv.out, "usermode: exited with {code}"),
-        Ok(UserReturn::Faulted { kind, rip, .. }) => {
-            writeln!(inv.out, "usermode: terminated by {kind:?} at {rip:#x}")
+    if inv.ctx.child.is_some() {
+        let _ = writeln!(inv.out, "usermode: a program is already running");
+        return;
+    }
+    let _ = match loader::start_ramdisk_program() {
+        Ok(child) => {
+            inv.ctx.child = Some(child);
+            writeln!(inv.out, "usermode: started")
         }
         Err(error) => writeln!(inv.out, "usermode: {error:?}"),
     };
+}
+
+/// Reports and destroys the `usermode` child once it has finished.
+fn reap_child(kernel: &mut Kernel) {
+    let Some(child) = kernel.child else {
+        return;
+    };
+    let outcome = match process::try_wait(child) {
+        Ok(None) => return,
+        Ok(Some(result)) => Ok(result),
+        Err(error) => Err(error),
+    };
+    kernel.child = None;
+    if let Err(error) = process::close(child) {
+        console::write_fmt(format_args!("usermode: close failed: {error:?}\n"));
+    }
+    // The prompt was already printed when the command returned; report on a
+    // fresh line and prompt again.
+    match outcome {
+        Ok(UserReturn::Exited(code)) => {
+            console::write_fmt(format_args!("\nusermode: exited with {code}\n"));
+        }
+        Ok(UserReturn::Faulted { kind, rip, .. }) => {
+            console::write_fmt(format_args!(
+                "\nusermode: terminated by {kind:?} at {rip:#x}\n"
+            ));
+        }
+        Err(error) => console::write_fmt(format_args!("\nusermode: {error:?}\n")),
+    }
+    console::write_str(PROMPT);
 }
 
 fn reboot(inv: &mut Invocation<'_, Kernel>) {
@@ -129,23 +171,34 @@ impl Console for SerialConsole {
     }
 }
 
+const PROMPT: &str = "axiom> ";
+
 /// Polls serial input and runs commands.
 pub struct ShellTask {
     shell: Shell<Kernel, LINE_CAPACITY>,
+    kernel: Kernel,
 }
 
 impl ShellTask {
     pub const fn new() -> Self {
         Self {
-            shell: Shell::new("Axiom 0.1", "axiom> ", &COMMANDS),
+            shell: Shell::new("Axiom 0.1", PROMPT, &COMMANDS),
+            kernel: Kernel { child: None },
         }
     }
 }
 
 impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
+        reap_child(&mut self.kernel);
+        // A user thread waiting in `read` owns the input (ADR 0012).
+        let budget = if scheduler::input_reader_waiting() {
+            0
+        } else {
+            MAX_BYTES_PER_POLL
+        };
         self.shell
-            .poll(&mut SerialConsole, &mut Kernel, MAX_BYTES_PER_POLL);
+            .poll(&mut SerialConsole, &mut self.kernel, budget);
         false
     }
 }

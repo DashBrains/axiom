@@ -22,19 +22,28 @@
 #   process       50 spawn/wait/destroy cycles leak nothing; address-space,
 #                 stale-handle, and spawn-rights checks (33)
 #   handles       duplicate/close/yield syscalls from ring 3 (33)
+#   sched         preemption: spinners never freeze the kernel, two spinners
+#                 share the CPU, sleepers are not polled, kills leak nothing
+#   input         interactive: a thread blocked in `read` stays off the CPU
+#                 until the script sends a line, then receives it while the
+#                 shell leaves it alone; the shell then takes input and
+#                 ends with `reboot`; QEMU status 0
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
-# transcript for `shell`) are kept at target/test-serial-CASE.log.
+# transcript for `shell` and `input`) are kept at target/test-serial-CASE.log.
 #
-# The shell case talks to the guest through QEMU's `pipe` chardev: input goes
-# through a FIFO (target/test-serial-shell.in) and output is written to a
-# regular file that the script polls. Each line is sent only after the
-# previous prompt appears, and every step has its own timeout.
+# The shell and input cases talk to the guest through QEMU's `pipe` chardev:
+# input goes through a FIFO (target/test-serial-CASE.in) and output is
+# written to a regular file that the script polls. Each shell line is sent
+# only after the previous prompt appears (or, for `@text` steps, the script
+# waits for the text and the prompt printed after it), and every step has
+# its own timeout.
 #
 # Environment:
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
-#   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt (default: 30)
+#   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
+#                       (default: 30)
 #   QEMU, OVMF_CODE     see tools/qemu-env.sh
 set -euo pipefail
 
@@ -47,14 +56,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -95,13 +104,13 @@ stop_background() {
 }
 trap stop_background EXIT
 
-# Boots $image with serial captured to $log; the shell case is driven
-# interactively. Sets `status` and `timed_out`.
+# Boots $image with serial captured to $log; the shell and input cases are
+# driven interactively. Sets `status` and `timed_out`.
 run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
-    if [[ "$case" == shell ]]; then
+    if [[ "$case" == shell || "$case" == input ]]; then
         rm -f "$pipe_base.in" "$pipe_base.out"
         mkfifo "$pipe_base.in"
         : >"$pipe_base.out"
@@ -125,16 +134,20 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
-    if [[ "$case" == shell ]]; then
+    if [[ "$case" == shell || "$case" == input ]]; then
         shell_transcript="$pipe_base.out"
-        drive_shell
+        if [[ "$case" == shell ]]; then
+            drive_shell
+        else
+            drive_input
+        fi
     fi
 
     status=0
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
-    if [[ "$case" == shell ]]; then
+    if [[ "$case" == shell || "$case" == input ]]; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
@@ -165,8 +178,28 @@ wait_for_prompts() {
     return 1
 }
 
+# Waits until the transcript contains the fixed string $1.
+wait_for_text() {
+    local tries=$((step_timeout_secs * 10))
+    while ((tries-- > 0)); do
+        if grep -a -q -F -- "$1" "$shell_transcript"; then
+            return 0
+        fi
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then
+            fail_case "QEMU exited while waiting for '$1'"
+            return 1
+        fi
+        sleep 0.1
+    done
+    fail_case "'$1' did not appear within ${step_timeout_secs}s"
+    kill "$qemu_pid" 2>/dev/null || true
+    return 1
+}
+
 # The scripted session. Each step is a printf %b string sent after the
-# previous prompt; `check_case` verifies the transcript afterwards.
+# previous prompt, or `@text`: wait for text that the shell prints on its
+# own, followed by a new prompt (the `usermode` child's exit report).
+# `check_case` verifies the transcript afterwards.
 readonly shell_steps=(
     'help\r'
     'echo hello\r'
@@ -181,20 +214,37 @@ readonly shell_steps=(
     'uptime\r'
     'objects\r'
     'usermode\r'
+    '@usermode: exited with'
     'clear\r'
 )
-# The boot prompt plus one per step; `reboot` does not prompt.
+# The boot prompt plus one per step (including `@` steps); `reboot` does not
+# prompt.
 readonly shell_expected_prompts=$((1 + ${#shell_steps[@]}))
 
 drive_shell() {
     local step prompts=1
     wait_for_prompts "$prompts" "boot" || return 0
     for step in "${shell_steps[@]}"; do
-        printf '%b' "$step" >&4
+        if [[ "$step" == @* ]]; then
+            wait_for_text "${step#@}" || return 0
+        else
+            printf '%b' "$step" >&4
+        fi
         prompts=$((prompts + 1))
         wait_for_prompts "$prompts" "$step" || return 0
     done
     printf '%b' 'reboot\r' >&4
+}
+
+# The input case: send the reader its line once it reports itself blocked,
+# then drive the shell that ran beside it.
+drive_input() {
+    wait_for_text "input: reader blocked" || return 0
+    printf 'xyz\n' >&4
+    wait_for_text "test input: reader received" || return 0
+    printf 'echo shell\r' >&4
+    wait_for_prompts 2 "echo shell" || return 0
+    printf 'reboot\r' >&4
 }
 
 case_failed=0
@@ -284,7 +334,8 @@ check_case() {
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
             expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0\); 3 objects live$' 1
-            expect_lines '^hello from user mode$' 1
+            expect_lines '^usermode: started$' 1
+            expect_lines '^(axiom> )?hello from user mode$' 1
             expect_lines '^usermode: exited with 42$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
             expect_lines '^rebooting$' 1
@@ -313,6 +364,28 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^handles: .* ok$' 7
             expect_lines '^test handles: 7 checks passed$' 1
+            ;;
+        sched)
+            expect_status "$status_success"
+            expect_lines '^hello from ring 3$' 1
+            expect_lines '^hello from user mode$' 1
+            expect_lines '^sched: kernel task polled [1-9][0-9]* times in 10 ticks while a spinner was charged [1-9][0-9]*$' 1
+            expect_lines '^sched: a spinner does not freeze the kernel; killing it releases everything$' 1
+            expect_lines '^sched: two spinners charged [1-9][0-9]* and [1-9][0-9]* ticks, each progressed while the other was runnable, both finished$' 1
+            expect_lines '^sched: sleeper switched in [1-3] times over [0-9]+ ticks beside a spinner$' 1
+            expect_lines '^sched: killing a blocked thread releases everything$' 1
+            expect_lines '^sched: read rejects bad handles, rights, and buffers before blocking$' 1
+            expect_lines '^sched: SSE raises #UD and x87 raises #NM in ring 3, both contained$' 1
+            expect_lines '^test sched: ok, counts at baseline after every step$' 1
+            ;;
+        input)
+            expect_status 0
+            expect_lines '^input: reader blocked, 0 switch-ins over [0-9]+ ticks$' 1
+            expect_lines '^(axiom> )?got: xyz$' 1
+            expect_lines '^test input: reader received 4 bytes after [1-4] wake-ups; the shell left the input alone$' 1
+            expect_lines 'unknown command' 0
+            expect_lines '^shell$' 1
+            expect_lines '^rebooting$' 1
             ;;
         elf)
             expect_status "$status_success"

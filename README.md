@@ -50,7 +50,7 @@ axiom>
 | `mem` | Physical memory statistics (frames in use, free list, user pages, address spaces) and heap usage |
 | `uptime` | Timer ticks and seconds since the timer started |
 | `objects` | Kernel handle-table statistics (slots in use, count per kind) and live objects |
-| `usermode` | Spawn the ramdisk program (`user-hello`, a static ELF) as a process in its own address space, wait for it, and destroy it: it prints `hello from user mode` through the `int 0x80` syscall and exits with 42 |
+| `usermode` | Spawn the ramdisk program (`user-hello`, a static ELF) as a process in its own address space and start it (`usermode: started`); the shell stays responsive while it runs under the preemptive scheduler. It prints `hello from user mode` through the `int 0x80` syscall and exits with 42; the shell then reports `usermode: exited with 42` and destroys it. One child at a time |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
@@ -92,11 +92,16 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
+| `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; SSE → #UD and x87 → #NM contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
+| `input` | Interactive: a thread blocked in `read` has 0 switch-ins over 20 quiet ticks, then receives `xyz\n` (`got: xyz`, exit 4) while the shell runs beside it and leaves the input alone; the shell then runs `echo shell` and `reboot` | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
-The `shell` case drives the guest over a FIFO. It sends each line only after
-the previous `axiom> ` prompt appears (`AXIOM_STEP_TIMEOUT`, default 30 s per
-step) and checks the full transcript.
+The `shell` and `input` cases drive the guest over a FIFO. The shell case
+sends each line only after the previous `axiom> ` prompt appears, and waits
+for the asynchronous `usermode: exited` report and the prompt after it; the
+input case sends its line once the guest reports its reader blocked
+(`AXIOM_STEP_TIMEOUT`, default 30 s per step). Both check the full
+transcript.
 
 Every case also requires exactly one boot banner. A case fails on timeout
 (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or

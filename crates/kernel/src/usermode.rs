@@ -1,11 +1,10 @@
-//! Running user code: the user-window layout, the ring-0 stack pool, entering
-//! a process's thread, and syscall dispatch (ADR 0009, ADR 0011; invariants
-//! U1–U12).
+//! Running user code: the user-window layout, the ring-0 stack pool, and
+//! syscall dispatch (ADR 0009, ADR 0011, ADR 0012; invariants U1–U12).
 //!
-//! Processes are created by `process::spawn`. `run_thread` switches to the
-//! process's address space, points `RSP0` at the thread's own ring-0 stack,
-//! and enters ring 3 until the program exits or faults. One thread runs at a
-//! time (U5); no lock is held while it runs.
+//! Processes are created by `process::spawn` and their threads run under the
+//! scheduler, which records the running process and address space here on
+//! every switch. Syscalls run on the thread's own ring-0 stack; `read` and
+//! `sleep` block, and `yield` gives up the CPU, holding no lock (S2).
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -16,15 +15,20 @@ use object_arena::ObjectId;
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::UserPage;
 #[cfg(feature = "qemu-test")]
+use crate::arch::ring3::UserReturn;
+#[cfg(feature = "qemu-test")]
 use crate::arch::ring3::programs::{self, Program};
-use crate::arch::ring3::{self, SyscallFrame, UserEntry, UserReturn};
+use crate::arch::ring3::{self, SyscallFrame};
+use crate::clock;
 #[cfg(feature = "qemu-test")]
 use crate::loader::LoadError;
 use crate::objects::{self, Object, arena_error};
+#[cfg(feature = "qemu-test")]
 use crate::process;
 #[cfg(feature = "qemu-test")]
 use crate::process::ProgramImage;
-use crate::{arch, console, memory};
+use crate::scheduler::{self, Block};
+use crate::{console, memory};
 
 /// Where the embedded test-program image is mapped (read + execute).
 #[cfg(feature = "qemu-test")]
@@ -71,7 +75,8 @@ pub fn init() -> Result<(), AxiomError> {
     Ok(())
 }
 
-fn kernel_stack_top(slot: usize) -> u64 {
+/// Top of the ring-0 stack in `slot`.
+pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
     KERNEL_STACK_BASE
         + slot as u64 * KERNEL_STACK_STRIDE
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
@@ -140,46 +145,21 @@ pub fn map_embedded(root: u64) -> Result<u64, AxiomError> {
     Ok(CODE_BASE + programs::offset(Program::Hello))
 }
 
-/// Runs a thread until its program exits or faults: switches to its address
-/// space, points `RSP0` at its ring-0 stack, enters ring 3, and switches back
-/// to the kernel's table afterwards. The caller holds no lock (U5).
-pub fn run_thread(
-    process: ObjectId,
-    root: u64,
-    entry: u64,
-    stack_top: u64,
-    args: [u64; 4],
-    kernel_stack: usize,
-) -> Result<UserReturn, AxiomError> {
-    if kernel_stack >= KERNEL_STACK_SLOTS {
-        return Err(AxiomError::InvalidArgument);
-    }
-    let kernel_root = memory::kernel_root()?;
-    // SAFETY: the slot's pages were mapped by `init` and belong to this
-    // thread (its `Thread` object owns the slot); no user code is running.
-    unsafe { arch::set_kernel_entry_stack(kernel_stack_top(kernel_stack)) };
-    memory::activate(root)?;
-    CURRENT_PROCESS.store(process.to_raw(), Ordering::Release);
+/// Records the running process (raw `ObjectId`; 0 = none) and its address
+/// space. Called by the scheduler on every switch, with interrupts disabled.
+pub(crate) fn set_running(process: u32, root: u64) {
+    CURRENT_PROCESS.store(process, Ordering::Release);
     CURRENT_ROOT.store(root, Ordering::Release);
-    let result = ring3::enter(&UserEntry {
-        rip: entry,
-        rsp: stack_top,
-        args,
-    });
-    CURRENT_PROCESS.store(0, Ordering::Release);
-    CURRENT_ROOT.store(0, Ordering::Release);
-    if memory::activate(kernel_root).is_err() {
-        panic!("cannot switch back to the kernel's page table");
-    }
-    result
 }
 
-/// A spawned process driven directly by kernel code (the shell, tests): a
+/// A spawned process driven directly by kernel code (test kernels): a
 /// kernel handle that is closed, destroying the process, on drop.
+#[cfg(feature = "qemu-test")]
 pub struct UserContext {
     process: Handle,
 }
 
+#[cfg(feature = "qemu-test")]
 impl UserContext {
     pub(crate) fn from_process(process: Handle) -> Self {
         Self { process }
@@ -235,6 +215,28 @@ impl UserContext {
         process::wait(self.process)
     }
 
+    /// Starts an embedded test program without waiting for it; dropping
+    /// the context before it finishes kills it.
+    pub fn start(&mut self, program: Program, args: [u64; 4]) -> Result<(), AxiomError> {
+        process::configure(self.process, CODE_BASE + programs::offset(program), args)?;
+        process::start(self.process)
+    }
+
+    /// The exit status, if the program has finished.
+    pub fn try_wait(&self) -> Result<Option<UserReturn>, AxiomError> {
+        process::try_wait(self.process)
+    }
+
+    /// Lets user threads run until the program finishes.
+    pub fn wait(&self) -> Result<UserReturn, AxiomError> {
+        process::wait(self.process)
+    }
+
+    /// The thread's scheduler slot.
+    pub fn slot(&self) -> Result<usize, AxiomError> {
+        process::thread_slot(self.process)
+    }
+
     /// Effective user access to `virt` in this process's address space.
     #[cfg(feature = "qemu-test")]
     pub fn user_access(&self, virt: u64) -> Option<UserAccess> {
@@ -249,6 +251,7 @@ impl UserContext {
     }
 }
 
+#[cfg(feature = "qemu-test")]
 impl Drop for UserContext {
     fn drop(&mut self) {
         if let Err(error) = process::close(self.process) {
@@ -269,7 +272,8 @@ pub fn run_hello() -> Result<UserReturn, AxiomError> {
 }
 
 /// `int 0x80` dispatcher, called by the entry stub on the thread's ring-0
-/// stack with interrupts enabled. Writes the status to `rax` and the value to
+/// stack with interrupts enabled. The timer never preempts it (S1); it may
+/// give up the CPU only where it holds no lock (S2). Writes the status to `rax` and the value to
 /// `rdx`.
 pub(crate) fn syscall(frame: &mut SyscallFrame) {
     let (status, value) = match dispatch(frame) {
@@ -293,7 +297,12 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         syscall::EXIT => ring3::exit_to_kernel(frame.rdi),
         syscall::CLOSE => close(process, frame.rdi).map(|()| 0),
         syscall::DUPLICATE => duplicate(process, frame.rdi, frame.rsi),
-        syscall::YIELD => Ok(0),
+        syscall::YIELD => {
+            scheduler::yield_now();
+            Ok(0)
+        }
+        syscall::READ => read(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::SLEEP => sleep(frame.rdi),
         _ => Err(AxiomError::InvalidArgument),
     }
 }
@@ -325,17 +334,22 @@ fn with_own_handles<R>(
     })
 }
 
-/// `write(handle, pointer, length)`: everything is validated before any byte
-/// is copied (U6).
-fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+/// Checks that the caller's `handle` names the console with `right`.
+fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
     with_own_handles(process, |arena, handles| {
-        let object = handles.get(handle, ObjectKind::Console, Rights::WRITE)?;
+        let object = handles.get(handle, ObjectKind::Console, right)?;
         match arena.get(object).map_err(arena_error)? {
             Object::Console => Ok(()),
             _ => Err(AxiomError::WrongKind),
         }
-    })?;
+    })
+}
+
+/// Checks that `[pointer, pointer + length)` lies in the user window and is
+/// mapped for user access (and writable, if `write`) in the running
+/// process's address space. Returns its root.
+fn check_user_range(pointer: u64, length: u64, write: bool) -> Result<u64, AxiomError> {
     if length > syscall::MAX_WRITE_LEN {
         return Err(AxiomError::InvalidArgument);
     }
@@ -343,9 +357,20 @@ fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u6
     let root = CURRENT_ROOT.load(Ordering::Acquire);
     let mut page = pointer & !(user::PAGE_SIZE - 1);
     while page < end {
-        memory::user_access(root, page).ok_or(AxiomError::InvalidArgument)?;
+        let access = memory::user_access(root, page).ok_or(AxiomError::InvalidArgument)?;
+        if write && !access.writable {
+            return Err(AxiomError::InvalidArgument);
+        }
         page += user::PAGE_SIZE;
     }
+    Ok(root)
+}
+
+/// `write(handle, pointer, length)`: everything is validated before any byte
+/// is copied (U6).
+fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+    console_handle(process, handle, Rights::WRITE)?;
+    check_user_range(pointer, length, false)?;
 
     let mut buffer = [0u8; COPY_CHUNK];
     let mut offset = 0;
@@ -360,6 +385,52 @@ fn write(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u6
         offset += count as u64;
     }
     Ok(length)
+}
+
+/// `read(handle, pointer, length)`: validated like `write` (the handle needs
+/// READ, the buffer must be user-writable), then blocks until console input
+/// is available and copies up to `length` bytes. Returns the count.
+fn read(process: ObjectId, handle: u64, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+    console_handle(process, handle, Rights::READ)?;
+    check_user_range(pointer, length, true)?;
+    if length == 0 {
+        return Ok(0);
+    }
+    // A byte that arrives between the check and the block is not lost: the
+    // scheduler wakes an input waiter whenever input is available (S6).
+    while !console::input_available() {
+        scheduler::block_current(Block::Input);
+    }
+
+    let mut buffer = [0u8; COPY_CHUNK];
+    let mut count = 0;
+    let limit = (length as usize).min(COPY_CHUNK);
+    while count < limit {
+        let Some(byte) = console::try_read_byte() else {
+            break;
+        };
+        if let Some(slot) = buffer.get_mut(count) {
+            *slot = byte;
+        }
+        count += 1;
+    }
+    let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
+    // SAFETY: `[pointer, pointer + length)` was checked above to lie in the
+    // user window and be mapped user-writable in this thread's address space,
+    // which stays active and mapped while the thread runs (U6, U7), and
+    // `count <= length`.
+    unsafe { ring3::copy_to_user(pointer, bytes) };
+    Ok(count as u64)
+}
+
+/// `sleep(ticks)`: blocks for at least `ticks` timer ticks; 0 yields.
+fn sleep(ticks: u64) -> Result<u64, AxiomError> {
+    if ticks == 0 {
+        scheduler::yield_now();
+    } else {
+        scheduler::block_current(Block::Until(clock::ticks().saturating_add(ticks)));
+    }
+    Ok(0)
 }
 
 /// `close(handle)`: closes a handle in the caller's table and drops its

@@ -74,18 +74,19 @@ changing memory, paging, allocation, or interrupt code.
   - Address spaces do not receive entry 0 (the bootloader's identity
     mappings) or any other user-half kernel entry.
   - Checked by the `process` case (`kernel_half_matches`).
-- **P7 — Only known roots are activated.** `memory::activate` switches CR3
-  only to the kernel's own table or a live address space, and teardown
-  refuses the active root. Leaving a program always switches back to the
-  kernel's table.
+- **P7 — Only known roots are activated.** The scheduler loads CR3 only with
+  the kernel's own table (for the kernel thread) or the live address space
+  of a scheduled thread's process. A process leaves the scheduler before its
+  address space is destroyed (S5), and teardown refuses the active root.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
   (interrupts off, then GDT, TSS, and IDT), then `memory::init`,
-  `objects::init`, and `usermode::init` (ring-0 entry stack and `RSP0`). It
-  then prints the banner and memory summary, and finally calls
+  `objects::init`, `usermode::init` (the ring-0 stack pool), and
+  `scheduler::init` (the boot context becomes the kernel thread). It then
+  prints the banner and memory summary, and finally calls
   `arch::start_timer`, which enables interrupts. Nothing allocates before
-  `memory::init` returns.
+  `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -112,29 +113,39 @@ changing memory, paging, allocation, or interrupt code.
   runs after `OBJECTS` is released (O3).
 ## Interrupt context
 
-- **I1 — IRQ handlers only touch atomics and the PIC.**
-  - The timer handler (vector 32) does three things: `clock::tick` (one atomic
-    add), `task::wake` (one atomic store), and EOI.
+- **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**
+  - The timer handler (vector 32) does `clock::tick` (one atomic add),
+    `task::wake` (one atomic store), and EOI. Only if it interrupted ring 3,
+    it then charges the tick (one atomic add) and lets the scheduler switch
+    threads (S1). The EOI is sent before any switch.
+  - The COM1 handler (vector 36) moves at most 32 received bytes into the
+    console's lock-free input ring (dropping bytes when it is full), sets the
+    wake flag, and sends EOI (C1).
   - The spurious IRQ 7/15 handlers (vectors 39 and 47) read the PIC's
     in-service register and send an EOI only when 8259 rules require it.
-  - IRQ handlers never allocate, print, take any lock (console, `MEMORY`, or
-    heap), or run task code. Tasks run only from the executor, never in
-    interrupt context.
+  - IRQ handlers never allocate, print, take a console, `MEMORY`, heap, or
+    `OBJECTS` lock, or run task code. The only lock any of them takes is the
+    scheduler's, and only when the timer preempts ring 3, where no kernel
+    code holds it (S2). Tasks run only from the executor, never in interrupt
+    context.
 - **I2 — Interrupts are enabled exactly once, and only when fully set up.**
   - `arch::init` disables interrupts on entry.
   - `arch::start_timer` enables them only after the IDT (with IRQ vectors) is
     loaded, the PICs are remapped to vectors 32–47 with every line masked
-    except IRQ 0, and the PIT is programmed.
+    except IRQ 0 (timer) and IRQ 4 (COM1 receive), and the PIT is
+    programmed.
   - A second call does nothing.
   - PIC and PIT programming happens only there, with interrupts disabled.
-- **I3 — No lock is shared with an interrupt handler.** Because of I1,
-  interrupts may arrive while task code holds any lock without risking a
-  deadlock. A future lock that an IRQ handler must take has to be held with
-  interrupts disabled for its whole critical section, and needs an update
-  here first.
+- **I3 — No lock is shared with an interrupt handler that can interrupt its
+  holder.** Because of I1, interrupts may arrive while kernel code holds any
+  lock without risking a deadlock. The scheduler lock is taken by the timer
+  only from ring 3, and by kernel code otherwise. A future lock that an IRQ
+  handler must take from ring 0 has to be held with interrupts disabled for
+  its whole critical section, and needs an update here first.
 - **I4 — The idle path cannot lose a wake.**
-  - The executor checks the wake flag with interrupts disabled, then halts
-    with `sti; hlt`. `sti` takes effect only once `hlt` has begun, so an
+  - The executor checks the wake flag with interrupts disabled, runs user
+    threads if any is ready (returning when the kernel thread's turn comes
+    round), and otherwise halts with `sti; hlt`. `sti` takes effect only once `hlt` has begun, so an
     interrupt that is already pending still ends the halt.
   - The `timer` test checks both halves: tasks keep making progress (the CPU
     wakes), and there are at most `2 × ticks + 2` rounds (the CPU sleeps).
@@ -143,30 +154,39 @@ changing memory, paging, allocation, or interrupt code.
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
 - **I6 — Unexpected vectors fail loudly.**
   - The IDT has handlers for exceptions 0, 1, 3–8, 10–14, 16, 17, and 19,
-    the IRQ vectors 32, 39, and 47, and the syscall gate 0x80.
+    the IRQ vectors 32, 36, 39, and 47, and the syscall gate 0x80.
   - Every other IRQ line is masked.
   - A vector without an IDT entry faults. From CPL 0, that ends in the panic
     path. From CPL 3, it is contained (U8); gates other than 0x80 have DPL 0,
     so `int n` from ring 3 raises a contained #GP.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
-  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`
-  (the guarded ring-0 entry stack). The timer handler behaves the same from
-  either ring and returns to ring 3 with `iretq`. Syscalls run with
-  interrupts enabled; they may take normal locks, because no kernel code
-  holding one is suspended while user code runs (U5).
-- **I7 — Handlers keep no FPU/SSE state.** The kernel target
-  (`x86_64-unknown-none`) uses soft-float and no red zone, so
-  `x86-interrupt` handlers need not save SIMD registers, and they cannot
-  corrupt data below the interrupted stack pointer.
+  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
+  the running thread's own guarded ring-0 stack, set on every switch.
+  Syscalls run with interrupts enabled; they may take normal locks, because
+  the timer never preempts ring 0 (S1) and no thread gives up the CPU while
+  holding one (S2).
+- **I7 — Nothing keeps FPU/SSE state.** The kernel target
+  (`x86_64-unknown-none`) uses soft-float and no red zone, so handlers and
+  context switches need not save SIMD registers, and they cannot corrupt data
+  below the interrupted stack pointer. x87/SSE/AVX are disabled (`CR0.EM`
+  set; `CR4.OSFXSR`, `OSXMMEXCPT`, `OSXSAVE` clear), so ring 3 cannot create
+  such state either: its x87 use raises #NM and SSE use #UD, both contained
+  (U8). Checked by the `sched` case.
 
 ## Console and shell
 
-- **C1 — Serial input is read only in task context.** The shell task polls
-  COM1's data-ready bit through `console::try_read_byte`, under the console
-  lock. No interrupt handler reads the UART, and COM1's IRQ stays masked.
-- **C2 — Input handling is bounded.** Each shell poll takes at most 64 bytes,
-  so a missing UART (which reads as 0xFF, always "ready") or a flood of input
-  cannot monopolize the executor. The line editor stores at most 128
+- **C1 — Serial input arrives only through the receive interrupt.** The
+  COM1 handler is the ring's single producer. The shell task and the `read`
+  syscall consume through `console::try_read_byte`; they never run
+  concurrently (neither is preempted), so the ring needs no lock. While a
+  user thread is waiting in `read` (blocked, or woken and not yet run), the
+  shell reads nothing, so the input is the reader's (ADR 0012). Checked by
+  the `input` case.
+- **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
+  bytes (a missing UART, which reads as always "ready", cannot trap the
+  handler), the input ring holds 255 bytes and drops the rest, and each shell
+  poll takes at most 64 bytes, so a flood of input cannot monopolize the
+  executor. The line editor stores at most 128
   characters, drops excess input without touching its buffer, and never
   allocates.
 - **C3 — Command logic is outside the entry point.** `kernel_main` only
@@ -233,34 +253,39 @@ the `abi`/`handle-table` host tests check these rules.
   code is copied into it, through the physical alias while the kernel still
   owns its `Frame` token exclusively. Only then is it mapped into the window.
   User code never sees stale memory contents.
-- **U4 — Entering ring 3 grants no privilege.** The `iretq` frame uses RPL-3
-  selectors and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear).
-  General registers are cleared, except the documented entry arguments. The
-  TSS has no I/O bitmap, so privileged instructions raise #GP (checked by
-  the `user-negative` case). `TSS.RSP0` points at a dedicated 16 KiB ring-0
-  entry stack with an unmapped guard page below it.
-- **U5 — No kernel locks are held in ring 3.** The caller of `run_thread`
-  (via `process::wait`) holds no lock while user code runs. One thread runs
-  at a time.
+- **U4 — Entering ring 3 grants no privilege.** The first `iretq` of a
+  thread (from `prepare_user_stack` and `user_start`) uses RPL-3 selectors
+  and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
+  registers are cleared, except the documented entry arguments. The TSS has
+  no I/O bitmap, so privileged instructions raise #GP (checked by the
+  `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
+  ring-0 stack, which has an unmapped guard page below it.
+- **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
+  ring 3 only by returning from an interrupt or syscall frame, or through
+  its first `iretq`, and no kernel path suspends holding a lock (S2).
 - **U6 — Syscalls validate everything before acting.** For `write`, that
   means the handle (through the caller's own table), the length bound, the
   window range, and user-present mappings at all four levels. Only then is
   anything copied. Unknown syscall numbers return `InvalidArgument`.
 - **U7 — Validated user pages cannot fault mid-copy.** Syscalls validate
-  against the running process's address space (the active CR3). On one CPU,
-  with one running thread, nothing unmaps its pages while its syscall runs,
-  so a page validated at the start of a syscall stays mapped until it
-  returns. This is why copies need no exception fix-ups.
+  against the running process's address space (the active CR3). User pages
+  are removed only when the address space is destroyed, which requires its
+  process to be destroyed, and a process is destroyed only by the kernel
+  thread after its thread has left the scheduler (S5). So a page validated
+  in a syscall stays mapped until the syscall returns, even if it blocks in
+  between (`read`). This is why copies need no exception fix-ups.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
-  saved frame records its reason in atomics (no locks, no allocation) and
-  unwinds to `enter_user`'s caller. The same exceptions from CPL 0 stay
-  fatal, and a double fault is always fatal.
+  saved frame ends the running thread through `scheduler::finish_current`
+  with the fault as its result (no allocation; no lock is held, S2), and
+  switches away. The same exceptions from CPL 0 stay fatal, and a double
+  fault is always fatal.
 - **U9 — Teardown runs in task context.** When a process is destroyed (its
   last reference released), its handle table is closed entry by entry
   (releasing each reference), and its address space and thread lose their
   references. The address space's pages and tables are freed after CR3 has
   left it, and the thread's ring-0 stack slot returns to the pool. All of it
-  runs after the unwind, never inside an exception handler.
+  runs on the kernel thread, after the dying thread has switched away for
+  good (S4), never inside an exception handler.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
@@ -305,9 +330,45 @@ and `handles` QEMU cases check these rules.
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
 - **O4 — A process is reachable only through handles.** Its kernel handle
-  (READ to wait, ADMIN to configure or delegate) and, while it runs, the
-  `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
+  (READ to start or wait, ADMIN to configure or delegate) and, while its
+  thread runs, the `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
   running process's own table (rule 5).
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
   the new process on success, or released on failure.
+
+## Scheduling
+
+Established in M10 (ADR 0012). The `sched` and `input` QEMU cases check these
+rules.
+
+- **S1 — Only ring 3 is preempted.** The timer switches threads only when the
+  frame it interrupted is at CPL 3. Kernel code, including every syscall and
+  the kernel thread's tasks, runs until it gives up the CPU itself.
+- **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
+  `yield`, `read` and `sleep` (while blocking), `exit`, a contained fault,
+  timer preemption of ring 3, and the kernel thread's idle step or kernel
+  waits. None of these holds a spin lock; the scheduler's own lock is
+  released before the stack switch, and switches run with interrupts
+  disabled. On one CPU, every lock is therefore deadlock-free.
+- **S3 — The kernel thread always gets a turn.** It is ready whenever it is
+  not running, so every round-robin cycle reaches it: it waits at most one
+  tick per ready user thread. It runs user
+  threads only from its idle step and kernel waits.
+- **S4 — A finished thread never runs again, and never frees its own
+  stack.** `exit` and contained faults mark the thread `Finished` and switch
+  away from its ring-0 stack. The kernel thread reaps the result
+  (`try_wait`), and the stack slot returns to the pool when the process is
+  destroyed.
+- **S5 — Kill removes before release.** Destroying a process takes its thread
+  out of the scheduler before its address space and stack are released, so
+  a removed thread is never switched in, and CR3 never points at a destroyed
+  address space. Checked by the `sched` case (kills of a runnable spinner and
+  of a blocked sleeper return every count to baseline).
+- **S6 — Blocked threads are not scheduled.** A thread blocked on input or a
+  deadline is skipped until its condition holds. The scheduler re-checks the
+  condition whenever it looks for the next thread, so a wake cannot be lost.
+  Checked by the `sched` case (a sleeper beside a spinner) and the `input`
+  case (0 switch-ins over 20 quiet ticks).
+- **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
+  kernel thread, in fixed arrays; no scheduler path allocates.

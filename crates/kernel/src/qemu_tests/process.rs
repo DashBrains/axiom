@@ -10,46 +10,18 @@
 //! - Rights cannot escalate across spawn.
 //! - The kernel, as parent, waits for and retrieves exit statuses.
 
-use abi::{AxiomError, ObjectKind, Rights};
+use abi::{AxiomError, Rights};
 
 use crate::arch::ring3::programs::Program;
 use crate::arch::ring3::{FaultKind, UserReturn};
 use crate::console::println;
 use crate::loader::{self, LoadError};
 use crate::process::{self, ProgramImage};
-use crate::usermode::{self, UserContext};
+use crate::qemu_tests::counts;
+use crate::usermode::UserContext;
 use crate::{memory, objects};
 
 const CYCLES: u32 = 50;
-
-#[derive(Debug, PartialEq, Eq)]
-struct Counts {
-    frames_in_use: u64,
-    user_pages: u64,
-    address_spaces: usize,
-    live_objects: usize,
-    processes: usize,
-    threads: usize,
-    spaces: usize,
-    kernel_handles: usize,
-    kernel_stacks: u32,
-}
-
-fn counts() -> Counts {
-    let memory = memory::stats().expect("memory stats");
-    let objects = objects::stats();
-    Counts {
-        frames_in_use: memory.frames_in_use,
-        user_pages: memory.user_pages,
-        address_spaces: memory.address_spaces,
-        live_objects: objects.live_objects,
-        processes: objects.live(ObjectKind::Process),
-        threads: objects.live(ObjectKind::Thread),
-        spaces: objects.live(ObjectKind::AddressSpace),
-        kernel_handles: objects.handles.in_use,
-        kernel_stacks: usermode::kernel_stacks_in_use(),
-    }
-}
 
 pub fn run() {
     let image = loader::ramdisk().expect("boot ramdisk");

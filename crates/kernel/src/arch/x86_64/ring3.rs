@@ -1,14 +1,15 @@
-//! Ring-3 entry and exit, the `int 0x80` entry stub, and contained user
-//! faults (ADR 0009; invariants U4, U5, U8).
+//! Ring-3 support: user entry frames, thread context switches, the
+//! `int 0x80` entry stub, user copies, and contained user faults (ADR 0009,
+//! ADR 0012; invariants U4, U8, S1–S6).
 //!
-//! `enter` saves the kernel's callee-saved registers, `RFLAGS`, and stack
-//! pointer, then `iretq`s to user code. Leaving ring 3 for good (`exit`, or a
-//! fault) runs `resume_kernel` from the ring-0 entry stack, which restores
-//! that saved state and returns from `enter`. Syscalls that do not end the
-//! program return to user code through the entry stub's `iretq`.
+//! Every thread has its own ring-0 stack. `switch_context` saves the current
+//! kernel context (callee-saved registers and `RFLAGS`) on the current stack,
+//! and resumes the context saved on the next one. A new user thread's stack is
+//! prepared by `prepare_user_stack`, so the first switch to it `iretq`s into
+//! ring 3. Leaving ring 3 for good (`exit`, or a fault) hands the thread's
+//! result to the scheduler, which switches away and never returns to it.
 
 use core::arch::naked_asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::AxiomError;
 use abi::user;
@@ -45,25 +46,6 @@ pub enum FaultKind {
     X87FloatingPoint,
     AlignmentCheck,
     SimdFloatingPoint,
-}
-
-impl FaultKind {
-    const ALL: [Self; 14] = [
-        Self::DivideError,
-        Self::Debug,
-        Self::Overflow,
-        Self::BoundRange,
-        Self::InvalidOpcode,
-        Self::DeviceNotAvailable,
-        Self::InvalidTss,
-        Self::SegmentNotPresent,
-        Self::StackSegment,
-        Self::GeneralProtection,
-        Self::PageFault,
-        Self::X87FloatingPoint,
-        Self::AlignmentCheck,
-        Self::SimdFloatingPoint,
-    ];
 }
 
 /// How a user program left ring 3.
@@ -114,113 +96,92 @@ impl SyscallFrame {
     }
 }
 
-/// Layout read by `enter_user_asm`; field offsets are fixed below.
-#[repr(C)]
-struct EntryFrame {
-    rip: u64,    // 0
-    rsp: u64,    // 8
-    cs: u64,     // 16
-    ss: u64,     // 24
-    rflags: u64, // 32
-    rdi: u64,    // 40
-    rsi: u64,    // 48
-    rdx: u64,    // 56
-    rcx: u64,    // 64
-}
+/// Words `prepare_user_stack` writes: the kernel context `switch_context`
+/// pops, the return into `user_start`, four argument registers, and an
+/// `iretq` frame.
+const INITIAL_FRAME_WORDS: usize = 17;
 
-/// Kernel stack pointer saved by `enter_user_asm`, restored by
-/// `resume_kernel`. Accessed only from assembly.
-static mut RESUME_RSP: u64 = 0;
-
-/// Set while a user program runs (one at a time; invariant U5).
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// 0 = exited; otherwise 1 + index into `FaultKind::ALL`.
-static RESULT_KIND: AtomicU64 = AtomicU64::new(0);
-static RESULT_VALUE: AtomicU64 = AtomicU64::new(0);
-static RESULT_RIP: AtomicU64 = AtomicU64::new(0);
-static RESULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
-
-/// Runs user code until it exits or faults.
+/// Prepares a fresh ring-0 stack so that switching to it enters user code at
+/// `entry`. Returns the saved stack pointer to hand to `switch_context`.
 ///
-/// The caller must hold no lock (invariant U5): user code, and the syscalls
-/// and faults it causes, run while the caller is suspended.
-pub fn enter(entry: &UserEntry) -> Result<UserReturn, AxiomError> {
+/// # Safety
+///
+/// `stack_top` must be the 16-byte-aligned top of a mapped ring-0 stack that
+/// belongs to the new thread and is not in use.
+pub unsafe fn prepare_user_stack(stack_top: u64, entry: &UserEntry) -> Result<u64, AxiomError> {
     let (code_selector, data_selector) = gdt::user_selectors().ok_or(AxiomError::Busy)?;
     user::range(entry.rip, 1)?;
     user::range(entry.rsp.wrapping_sub(8), 8)?;
-    if ACTIVE.swap(true, Ordering::AcqRel) {
-        return Err(AxiomError::Busy);
+    let frame: [u64; INITIAL_FRAME_WORDS] = [
+        // Kernel context popped by `switch_context` (lowest address first):
+        // RFLAGS with IF clear until the `iretq`, then r15, r14, r13, r12,
+        // rbx, rbp, and the return address.
+        0x2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        user_start as unsafe extern "sysv64" fn() as usize as u64,
+        // Popped by `user_start` into rdi, rsi, rdx, rcx.
+        entry.args[0],
+        entry.args[1],
+        entry.args[2],
+        entry.args[3],
+        // The `iretq` frame: rip, cs, rflags, rsp, ss (U4).
+        entry.rip,
+        u64::from(code_selector),
+        USER_RFLAGS,
+        entry.rsp,
+        u64::from(data_selector),
+    ];
+    let base = stack_top - (INITIAL_FRAME_WORDS * 8) as u64;
+    // SAFETY: the caller guarantees `[base, stack_top)` is mapped, writable
+    // kernel memory owned by the new thread and not otherwise in use.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            frame.as_ptr(),
+            core::ptr::with_exposed_provenance_mut::<u64>(base as usize),
+            INITIAL_FRAME_WORDS,
+        );
     }
-    RESULT_KIND.store(0, Ordering::Relaxed);
-    RESULT_VALUE.store(0, Ordering::Relaxed);
-    RESULT_RIP.store(0, Ordering::Relaxed);
-    RESULT_ADDRESS.store(0, Ordering::Relaxed);
+    Ok(base)
+}
 
-    let frame = EntryFrame {
-        rip: entry.rip,
-        rsp: entry.rsp,
-        cs: u64::from(code_selector),
-        ss: u64::from(data_selector),
-        rflags: USER_RFLAGS,
-        rdi: entry.args[0],
-        rsi: entry.args[1],
-        rdx: entry.args[2],
-        rcx: entry.args[3],
-    };
-    // SAFETY: the selectors are the GDT's ring-3 segments and `rip`/`rsp`
-    // lie in the user window, so the `iretq` enters ring 3 without granting
-    // privilege (U4). `RSP0` was set by `usermode::init` before any entry.
-    // The stub saves this stack and callee-saved registers, and control
-    // comes back here only through `resume_kernel`, which restores them.
-    unsafe { enter_user_asm(&frame) };
-    ACTIVE.store(false, Ordering::Release);
+/// Ends the running user thread with `code`. Called by the `exit` syscall.
+pub fn exit_to_kernel(code: u64) -> ! {
+    crate::scheduler::finish_current(UserReturn::Exited(code))
+}
 
-    let kind = RESULT_KIND.load(Ordering::Acquire);
-    let value = RESULT_VALUE.load(Ordering::Relaxed);
-    Ok(match kind.checked_sub(1) {
-        None => UserReturn::Exited(value),
-        Some(index) => UserReturn::Faulted {
-            kind: FaultKind::ALL
-                .get(index as usize)
-                .copied()
-                .unwrap_or(FaultKind::GeneralProtection),
-            rip: RESULT_RIP.load(Ordering::Relaxed),
-            address: RESULT_ADDRESS.load(Ordering::Relaxed),
-            error: value,
-        },
+/// Terminates the running user thread after a CPU exception taken at CPL 3.
+/// No kernel code can hold a lock while ring 3 runs, so the scheduler lock is
+/// free here (invariant S2); nothing is allocated (U8).
+pub fn contain_fault(kind: FaultKind, rip: u64, address: u64, error: u64) -> ! {
+    crate::scheduler::finish_current(UserReturn::Faulted {
+        kind,
+        rip,
+        address,
+        error,
     })
 }
 
-/// Ends the running user program with `code` and returns from `enter`.
-/// Called by the `exit` syscall.
-pub fn exit_to_kernel(code: u64) -> ! {
-    RESULT_VALUE.store(code, Ordering::Relaxed);
-    RESULT_KIND.store(0, Ordering::Release);
-    resume()
-}
-
-/// Terminates the running user program after a CPU exception taken at
-/// CPL 3. Lock-free and allocation-free (invariant U8).
-pub fn contain_fault(kind: FaultKind, rip: u64, address: u64, error: u64) -> ! {
-    let index = FaultKind::ALL
-        .iter()
-        .position(|candidate| *candidate == kind)
-        .unwrap_or(0);
-    RESULT_RIP.store(rip, Ordering::Relaxed);
-    RESULT_ADDRESS.store(address, Ordering::Relaxed);
-    RESULT_VALUE.store(error, Ordering::Relaxed);
-    RESULT_KIND.store(index as u64 + 1, Ordering::Release);
-    resume()
-}
-
-fn resume() -> ! {
-    if !ACTIVE.load(Ordering::Acquire) {
-        panic!("ring-3 exit with no user program running");
+fn user_access_window(smap: bool, copy: impl FnOnce()) {
+    // SAFETY: `stac`/`clac` only toggle RFLAGS.AC, and exist when SMAP is
+    // enabled; `copy` touches only validated user memory (callers' contract).
+    unsafe {
+        if smap {
+            core::arch::asm!("stac", options(nomem, nostack));
+        }
+        copy();
+        if smap {
+            core::arch::asm!("clac", options(nomem, nostack));
+        }
     }
-    // SAFETY: a user program is running, so `enter` saved `RESUME_RSP` and
-    // its frame is still live on the suspended kernel stack; nothing on the
-    // ring-0 entry stack we abandon is referenced afterwards.
-    unsafe { resume_kernel() }
+}
+
+fn smap_enabled() -> bool {
+    Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION)
 }
 
 /// Copies validated user memory into `destination`.
@@ -228,25 +189,41 @@ fn resume() -> ! {
 /// # Safety
 ///
 /// `[source, source + destination.len())` must lie in the user window and be
-/// mapped user-readable, and stay mapped for the duration (U6, U7).
+/// mapped user-readable in the active address space, and stay mapped for the
+/// duration (U6, U7).
 pub unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
-    let smap = Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
-    // SAFETY: `stac`/`clac` only toggle RFLAGS.AC, and exist when SMAP is
-    // enabled; the copy reads the validated user range (caller contract) into
-    // a disjoint kernel buffer.
-    unsafe {
-        if smap {
-            core::arch::asm!("stac", options(nomem, nostack));
+    user_access_window(smap_enabled(), || {
+        // SAFETY: the caller validated the source range; the destination is
+        // a disjoint kernel buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::with_exposed_provenance::<u8>(source as usize),
+                destination.as_mut_ptr(),
+                destination.len(),
+            );
         }
-        core::ptr::copy_nonoverlapping(
-            core::ptr::with_exposed_provenance::<u8>(source as usize),
-            destination.as_mut_ptr(),
-            destination.len(),
-        );
-        if smap {
-            core::arch::asm!("clac", options(nomem, nostack));
+    });
+}
+
+/// Copies `source` into validated user memory.
+///
+/// # Safety
+///
+/// `[destination, destination + source.len())` must lie in the user window
+/// and be mapped user-writable in the active address space, and stay mapped
+/// for the duration (U6, U7).
+pub unsafe fn copy_to_user(destination: u64, source: &[u8]) {
+    user_access_window(smap_enabled(), || {
+        // SAFETY: the caller validated the destination range; the source is
+        // a disjoint kernel buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                source.as_ptr(),
+                core::ptr::with_exposed_provenance_mut::<u8>(destination as usize),
+                source.len(),
+            );
         }
-    }
+    });
 }
 
 /// Selector of the not-present ring-3 data segment (see `gdt`).
@@ -264,9 +241,17 @@ extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
     crate::usermode::syscall(frame);
 }
 
-/// Saves the kernel context and `iretq`s into ring 3 using `EntryFrame`.
+/// Saves the current kernel context on the current stack and its stack
+/// pointer to `*save`, then resumes the context saved at `load`.
+///
+/// # Safety
+///
+/// Interrupts must be disabled. `save` must point at the current thread's
+/// saved-stack-pointer cell, and `load` must be a stack pointer saved by
+/// `switch_context` or produced by `prepare_user_stack` for a thread that is
+/// not running. `RSP0` and CR3 must already be set for the next thread.
 #[unsafe(naked)]
-unsafe extern "sysv64" fn enter_user_asm(frame: *const EntryFrame) {
+pub unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
     naked_asm!(
         "push rbp",
         "push rbx",
@@ -275,16 +260,28 @@ unsafe extern "sysv64" fn enter_user_asm(frame: *const EntryFrame) {
         "push r14",
         "push r15",
         "pushfq",
-        "mov [rip + {resume}], rsp",
-        "push qword ptr [rdi + 24]",
-        "push qword ptr [rdi + 8]",
-        "push qword ptr [rdi + 32]",
-        "push qword ptr [rdi + 16]",
-        "push qword ptr [rdi + 0]",
-        "mov rsi, [rdi + 48]",
-        "mov rdx, [rdi + 56]",
-        "mov rcx, [rdi + 64]",
-        "mov rdi, [rdi + 40]",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
+}
+
+/// First code of a new user thread, reached by `switch_context`'s `ret`:
+/// loads the argument registers, clears the rest, and `iretq`s to ring 3.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn user_start() {
+    naked_asm!(
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
         "xor eax, eax",
         "xor ebx, ebx",
         "xor ebp, ebp",
@@ -297,24 +294,6 @@ unsafe extern "sysv64" fn enter_user_asm(frame: *const EntryFrame) {
         "xor r14d, r14d",
         "xor r15d, r15d",
         "iretq",
-        resume = sym RESUME_RSP,
-    )
-}
-
-/// Restores the context saved by `enter_user_asm` and returns from it.
-#[unsafe(naked)]
-unsafe extern "sysv64" fn resume_kernel() -> ! {
-    naked_asm!(
-        "mov rsp, [rip + {resume}]",
-        "popfq",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
-        "ret",
-        resume = sym RESUME_RSP,
     )
 }
 
@@ -368,7 +347,7 @@ unsafe extern "sysv64" fn syscall_entry() {
 /// Position-independent; each entry is a symbol.
 #[cfg(feature = "qemu-test")]
 pub mod programs {
-    use abi::syscall::{CLOSE, DUPLICATE, EXIT, WRITE};
+    use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE};
 
     core::arch::global_asm!(
         ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -378,6 +357,8 @@ pub mod programs {
         "axiom_user_hello_msg:",
         ".ascii \"hello from ring 3\\n\"",
         "axiom_user_hello_msg_end:",
+        "axiom_user_got:",
+        ".ascii \"got: \"",
         ".balign 16",
         // hello(console): write the message, exit(7), or exit(100 + status).
         ".global axiom_user_hello",
@@ -510,6 +491,64 @@ pub mod programs {
         "mov eax, {exit}",
         "int 0x80",
         "ud2",
+        // reader(console): read until a newline (or 64 bytes), then write
+        // "got: " and the bytes back; exit(byte count), or exit(100 + status).
+        ".global axiom_user_reader",
+        "axiom_user_reader:",
+        "mov rbx, rdi",
+        "sub rsp, 64",
+        "xor r12d, r12d",
+        "8:",
+        "mov rdi, rbx",
+        "lea rsi, [rsp + r12]",
+        "mov edx, 64",
+        "sub rdx, r12",
+        "mov eax, {read}",
+        "int 0x80",
+        "test rax, rax",
+        "jnz 9f",
+        "add r12, rdx",
+        "cmp r12, 64",
+        "jae 10f",
+        "cmp byte ptr [rsp + r12 - 1], 10",
+        "jne 8b",
+        "10:",
+        "mov rdi, rbx",
+        "lea rsi, [rip + axiom_user_got]",
+        "mov edx, 5",
+        "mov eax, {write}",
+        "int 0x80",
+        "mov rdi, rbx",
+        "mov rsi, rsp",
+        "mov rdx, r12",
+        "mov eax, {write}",
+        "int 0x80",
+        "mov rdi, r12",
+        "jmp 11f",
+        "9:",
+        "lea rdi, [rax + 100]",
+        "11:",
+        "mov eax, {exit}",
+        "int 0x80",
+        "ud2",
+        // sleeper(ticks): sleep, then exit(sleep status).
+        ".global axiom_user_sleeper",
+        "axiom_user_sleeper:",
+        "mov eax, {sleep}",
+        "int 0x80",
+        "mov rdi, rax",
+        "mov eax, {exit}",
+        "int 0x80",
+        "ud2",
+        // SIMD and x87 use: #UD and #NM while disabled for ring 3 (ADR 0012).
+        ".global axiom_user_simd",
+        "axiom_user_simd:",
+        "xorps xmm0, xmm0",
+        "ud2",
+        ".global axiom_user_x87",
+        "axiom_user_x87:",
+        "fninit",
+        "ud2",
         ".global axiom_user_end",
         "axiom_user_end:",
         ".popsection",
@@ -517,6 +556,8 @@ pub mod programs {
         exit = const EXIT,
         close = const CLOSE,
         duplicate = const DUPLICATE,
+        read = const READ,
+        sleep = const SLEEP,
     );
 
     unsafe extern "C" {
@@ -532,6 +573,10 @@ pub mod programs {
         static axiom_user_load_ss: u8;
         static axiom_user_dup_write: u8;
         static axiom_user_close_twice: u8;
+        static axiom_user_reader: u8;
+        static axiom_user_sleeper: u8;
+        static axiom_user_simd: u8;
+        static axiom_user_x87: u8;
         static axiom_user_load: u8;
         static axiom_user_store: u8;
         static axiom_user_jump: u8;
@@ -559,6 +604,14 @@ pub mod programs {
         DupWrite,
         /// `close_twice(handle)`: close twice, then write; packed statuses.
         CloseTwice,
+        /// `reader(console)`: read a line, echo it as "got: …", exit(count).
+        Reader,
+        /// `sleeper(ticks)`: sleep, then exit(status).
+        Sleeper,
+        /// Executes an SSE instruction (#UD while SIMD is disabled).
+        Simd,
+        /// Executes an x87 instruction (#NM while SIMD is disabled).
+        X87,
         /// Reads 8 bytes at the address in `rdi`.
         Load,
         /// Writes 8 bytes at the address in `rdi`.
@@ -589,6 +642,10 @@ pub mod programs {
             Program::LoadSs => &raw const axiom_user_load_ss,
             Program::DupWrite => &raw const axiom_user_dup_write,
             Program::CloseTwice => &raw const axiom_user_close_twice,
+            Program::Reader => &raw const axiom_user_reader,
+            Program::Sleeper => &raw const axiom_user_sleeper,
+            Program::Simd => &raw const axiom_user_simd,
+            Program::X87 => &raw const axiom_user_x87,
             Program::Load => &raw const axiom_user_load,
             Program::Store => &raw const axiom_user_store,
             Program::Jump => &raw const axiom_user_jump,

@@ -372,24 +372,25 @@ impl KernelPageTable {
         free_frame(root, frames, &mut reclaimed, false);
         Ok(reclaimed)
     }
+}
 
-    /// Makes `root` the active hierarchy.
-    ///
-    /// # Safety
-    ///
-    /// `root` must be the kernel's own table or a live address space whose
-    /// kernel half matches the kernel's, so the running code, stack, and data
-    /// stay mapped across the switch.
-    pub unsafe fn activate(&self, root: u64) -> Result<(), MapError> {
-        let frame = PhysFrame::from_start_address(
-            PhysAddr::try_new(root).map_err(|_| MapError::InvalidAddress)?,
-        )
-        .map_err(|_| MapError::InvalidAddress)?;
-        let (_, flags) = Cr3::read();
-        // SAFETY: forwarded from this function's contract; writing CR3 also
-        // flushes every non-global TLB entry, including all user pages.
+/// Loads `root` into CR3 without the page-table lock (used by the scheduler
+/// on every switch).
+///
+/// # Safety
+///
+/// `root` must be the kernel's own table or a live address space whose
+/// kernel half matches the kernel's, so the running code, stack, and data
+/// stay mapped across the switch.
+pub unsafe fn switch_root(root: u64) {
+    let Ok(frame) = PhysFrame::from_start_address(PhysAddr::new_truncate(root)) else {
+        return;
+    };
+    let (current, flags) = Cr3::read();
+    if current != frame {
+        // SAFETY: forwarded from this function's contract; writing CR3
+        // flushes every non-global TLB entry.
         unsafe { Cr3::write(frame, flags) };
-        Ok(())
     }
 }
 

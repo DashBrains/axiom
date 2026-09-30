@@ -4,19 +4,22 @@
 //! `process::spawn` validates the whole image with `elf-check` before
 //! allocating anything. It then maps each segment page by page (R+X, R, or
 //! R+W+NX) into the new address space, copies the file bytes and leaves the
-//! rest zeroed (BSS), and maps the guarded user stack. The program runs, when
-//! waited for, with a WRITE-only console handle in `rdi`.
+//! rest zeroed (BSS), and maps the guarded user stack. The program runs, once
+//! started, with a WRITE-only console handle in `rdi`.
 
-use abi::{AxiomError, Rights, user};
+use abi::{AxiomError, Handle, Rights, user};
 use bootloader_api::BootInfo;
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use spin::Once;
 
 use crate::arch::paging::UserPage;
+#[cfg(feature = "qemu-test")]
 use crate::arch::ring3::UserReturn;
 use crate::memory;
 use crate::process::{self, ProgramImage};
-use crate::usermode::{self, UserContext};
+use crate::usermode;
+#[cfg(feature = "qemu-test")]
+use crate::usermode::UserContext;
 
 /// Largest number of pages a program's segments may use.
 pub const MAX_PROGRAM_PAGES: u64 = 48;
@@ -126,21 +129,40 @@ fn map_segment(root: u64, image: &[u8], segment: &Segment) -> Result<(), LoadErr
     Ok(())
 }
 
-/// Loads the ramdisk program and runs it with a WRITE-only console handle.
+/// Spawns the ramdisk program with a WRITE-only console handle and starts
+/// it. Returns the kernel's process handle; the caller reaps and closes it.
+pub fn start_ramdisk_program() -> Result<Handle, LoadError> {
+    let image = ramdisk().ok_or(LoadError::NoProgram)?;
+    let process = spawn_with_console(image)?;
+    if let Err(error) = process::start(process) {
+        let _ = process::close(process);
+        return Err(LoadError::Map(error));
+    }
+    Ok(process)
+}
+
+/// Loads the ramdisk program and runs it with a WRITE-only console handle
+/// (test kernels).
+#[cfg(feature = "qemu-test")]
 pub fn run_ramdisk_program() -> Result<UserReturn, LoadError> {
     let image = ramdisk().ok_or(LoadError::NoProgram)?;
     run_image(image)
 }
 
 /// Spawns `image` with a WRITE-only console handle, waits for it, and
-/// destroys it.
+/// destroys it (test kernels).
+#[cfg(feature = "qemu-test")]
 pub fn run_image(image: &[u8]) -> Result<UserReturn, LoadError> {
-    let console = crate::objects::boot_handles()
-        .ok_or(LoadError::Map(AxiomError::Busy))?
-        .console;
-    let process = process::spawn(ProgramImage::Elf(image), &[(console, Rights::WRITE)])?;
+    let process = spawn_with_console(image)?;
     let context = UserContext::from_process(process);
     let result = process::wait(process);
     drop(context);
     Ok(result?)
+}
+
+fn spawn_with_console(image: &[u8]) -> Result<Handle, LoadError> {
+    let console = crate::objects::boot_handles()
+        .ok_or(LoadError::Map(AxiomError::Busy))?
+        .console;
+    process::spawn(ProgramImage::Elf(image), &[(console, Rights::WRITE)])
 }

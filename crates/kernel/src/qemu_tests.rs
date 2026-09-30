@@ -8,10 +8,14 @@ mod elf;
 mod elf_malformed;
 #[cfg(feature = "test-handles")]
 mod handles;
+#[cfg(feature = "test-input")]
+mod input;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-process")]
 mod process;
+#[cfg(feature = "test-sched")]
+mod sched;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-user")]
@@ -22,6 +26,40 @@ mod user_negative;
 use crate::arch;
 #[cfg(feature = "test-breakpoint")]
 use crate::console::println;
+
+/// Everything a process can hold, for leak checks (M9, M10).
+#[cfg(any(feature = "test-process", feature = "test-sched"))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Counts {
+    frames_in_use: u64,
+    user_pages: u64,
+    address_spaces: usize,
+    live_objects: usize,
+    processes: usize,
+    threads: usize,
+    spaces: usize,
+    kernel_handles: usize,
+    kernel_stacks: u32,
+}
+
+#[cfg(any(feature = "test-process", feature = "test-sched"))]
+pub fn counts() -> Counts {
+    use abi::ObjectKind;
+
+    let memory = crate::memory::stats().expect("memory stats");
+    let objects = crate::objects::stats();
+    Counts {
+        frames_in_use: memory.frames_in_use,
+        user_pages: memory.user_pages,
+        address_spaces: memory.address_spaces,
+        live_objects: objects.live_objects,
+        processes: objects.live(ObjectKind::Process),
+        threads: objects.live(ObjectKind::Thread),
+        spaces: objects.live(ObjectKind::AddressSpace),
+        kernel_handles: objects.handles.in_use,
+        kernel_stacks: crate::usermode::kernel_stacks_in_use(),
+    }
+}
 
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-panic") as usize
@@ -36,7 +74,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-elf") as usize
     + cfg!(feature = "test-elf-malformed") as usize
     + cfg!(feature = "test-process") as usize
-    + cfg!(feature = "test-handles") as usize;
+    + cfg!(feature = "test-handles") as usize
+    + cfg!(feature = "test-sched") as usize
+    + cfg!(feature = "test-input") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -72,6 +112,11 @@ pub fn run() -> ! {
     process::run();
     #[cfg(feature = "test-handles")]
     handles::run_all();
+    #[cfg(feature = "test-sched")]
+    sched::run();
+    // Driven over serial; ends when `reboot` resets.
+    #[cfg(feature = "test-input")]
+    input::run();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(feature = "test-shell")]
     crate::shell::run();

@@ -1,13 +1,15 @@
 //! Cooperative executor: a fixed-capacity, round-robin set of kernel tasks.
 //!
 //! Each round polls every live task once, in slot order. Between rounds the
-//! CPU sleeps until an interrupt requests another round, so an idle system
-//! runs about one round per timer tick. Tasks never run in interrupt context;
-//! the timer interrupt only sets the wake flag (docs/invariants.md, I1).
+//! executor, which runs on the kernel thread, lets runnable user threads run;
+//! if there are none, the CPU sleeps until an interrupt requests another
+//! round, so an idle system runs about one round per timer tick. Tasks never
+//! run in interrupt context; interrupts only set the wake flag
+//! (docs/invariants.md, I1; S3).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{arch, clock};
+use crate::{arch, clock, scheduler};
 
 /// A unit of cooperative kernel work.
 pub trait Task {
@@ -120,12 +122,18 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 }
 
-/// Sleeps until an interrupt requests another round. The wake flag is
-/// checked with interrupts disabled, and `sti; hlt` re-enables them together
-/// with the halt, so a wake that races the check is never lost.
+/// Waits for a reason to run another round: runs user threads if any can
+/// run (returning when the kernel thread's turn comes round again),
+/// otherwise sleeps until an interrupt. The wake flag is checked with
+/// interrupts disabled, and `sti; hlt` re-enables them together with the
+/// halt, so a wake that races the check is never lost.
 fn idle() {
     arch::disable_interrupts();
     if WAKE.swap(false, Ordering::Acquire) {
+        arch::enable_interrupts();
+        return;
+    }
+    if scheduler::run_user_threads() {
         arch::enable_interrupts();
         return;
     }

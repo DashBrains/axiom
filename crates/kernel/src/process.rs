@@ -2,19 +2,21 @@
 //! kernel as parent.
 //!
 //! A process owns one address space, one thread, and a private handle table
-//! that holds only what `spawn` delegated into it. `wait` runs the child's
-//! thread to completion on the caller's CPU and returns its exit status; the
-//! status stays available until the process handle is closed. Blocking waits
-//! and concurrency arrive with M10.
+//! that holds only what `spawn` delegated into it. `start` hands its thread
+//! to the scheduler (M10; ADR 0012). `try_wait` reaps a finished thread
+//! without blocking, for kernel tasks that must stay responsive; `wait`
+//! lets user threads run until the child finishes. The exit status stays
+//! available until the process handle is closed, which also removes a
+//! still-running thread from the scheduler (kill).
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::HandleTable;
 use object_arena::ObjectId;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::ring3::{UserEntry, UserReturn};
 use crate::loader::{self, LoadError};
 use crate::objects::{self, AddressSpace, Object, Process, ProcessState, Thread, arena_error};
-use crate::{memory, usermode};
+use crate::{memory, scheduler, usermode};
 
 /// Rights on the kernel's handle to a spawned process: READ to wait for it,
 /// ADMIN to configure it and delegate into it.
@@ -56,7 +58,7 @@ impl Drop for Partial {
 /// grant into its handle table, and returns the kernel's handle to it.
 /// The i-th granted handle is passed to the program in the i-th argument
 /// register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run until
-/// `wait`.
+/// `start` (or `wait`).
 pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Handle, LoadError> {
     if grants.len() > MAX_GRANTS {
         return Err(LoadError::Map(AxiomError::InvalidArgument));
@@ -122,6 +124,7 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
                 handles,
                 address_space: space,
                 thread,
+                kernel_stack,
                 state: ProcessState::Ready,
             }))
             .map_err(arena_error)?;
@@ -164,71 +167,94 @@ impl Undo<'_> {
     }
 }
 
-enum WaitStep {
-    Done(UserReturn),
-    Run {
-        root: u64,
-        entry: u64,
-        stack_top: u64,
-        args: [u64; 4],
-        kernel_stack: usize,
-    },
+/// Makes a process that has not run yet runnable. Needs READ on the process
+/// handle. Starting a process that already started is `Busy`.
+pub fn start(process: Handle) -> Result<(), AxiomError> {
+    objects::with_objects(|arena, kernel| {
+        let id = kernel.get(process, ObjectKind::Process, Rights::READ)?;
+        start_locked(arena, id)
+    })
 }
 
-/// Runs the process to completion if it has not run yet, and returns its
-/// exit status. Needs READ on the process handle.
-pub fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
-    let (id, step) = objects::with_objects(|arena, kernel| {
+/// `start` under the `OBJECTS` lock; the scheduler lock is taken inside it
+/// and never switches (S2).
+fn start_locked(
+    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
+    id: ObjectId,
+) -> Result<(), AxiomError> {
+    let (space, thread, state) = match arena.get(id).map_err(arena_error)? {
+        Object::Process(process) => (process.address_space, process.thread, process.state),
+        _ => return Err(AxiomError::WrongKind),
+    };
+    if state != ProcessState::Ready {
+        return Err(AxiomError::Busy);
+    }
+    let root = match arena.get(space).map_err(arena_error)? {
+        Object::AddressSpace(space) => space.root,
+        _ => return Err(AxiomError::WrongKind),
+    };
+    let (entry, kernel_stack) = match arena.get(thread).map_err(arena_error)? {
+        Object::Thread(thread) => (
+            UserEntry {
+                rip: thread.entry,
+                rsp: thread.stack_top,
+                args: thread.args,
+            },
+            thread.kernel_stack,
+        ),
+        _ => return Err(AxiomError::WrongKind),
+    };
+    scheduler::start(kernel_stack, id, root, &entry)?;
+    set_state(arena, id, ProcessState::Running)
+}
+
+/// The exit status if the process has finished, without blocking; starts
+/// it first if it has not run yet. Needs READ on the process handle.
+pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
+    objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, ObjectKind::Process, Rights::READ)?;
-        let (space, thread, state) = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => (process.address_space, process.thread, process.state),
+        let (state, kernel_stack) = match arena.get(id).map_err(arena_error)? {
+            Object::Process(process) => (process.state, process.kernel_stack),
             _ => return Err(AxiomError::WrongKind),
         };
         match state {
-            ProcessState::Finished(result) => return Ok((id, WaitStep::Done(result))),
-            ProcessState::Running => return Err(AxiomError::Busy),
-            ProcessState::Ready => {}
-        }
-        let root = match arena.get(space).map_err(arena_error)? {
-            Object::AddressSpace(space) => space.root,
-            _ => return Err(AxiomError::WrongKind),
-        };
-        let step = match arena.get(thread).map_err(arena_error)? {
-            Object::Thread(thread) => WaitStep::Run {
-                root,
-                entry: thread.entry,
-                stack_top: thread.stack_top,
-                args: thread.args,
-                kernel_stack: thread.kernel_stack,
+            ProcessState::Finished(result) => Ok(Some(result)),
+            ProcessState::Ready => start_locked(arena, id).map(|()| None),
+            ProcessState::Running => match scheduler::reap(kernel_stack) {
+                Some(result) => {
+                    set_state(arena, id, ProcessState::Finished(result))?;
+                    Ok(Some(result))
+                }
+                None => Ok(None),
             },
-            _ => return Err(AxiomError::WrongKind),
-        };
-        set_state(arena, id, ProcessState::Running)?;
-        Ok((id, step))
-    })?;
-    let WaitStep::Run {
-        root,
-        entry,
-        stack_top,
-        args,
-        kernel_stack,
-    } = step
-    else {
-        let WaitStep::Done(result) = step else {
-            return Err(AxiomError::Busy);
-        };
-        return Ok(result);
-    };
-    // No lock is held while the child runs (U5).
-    let outcome = usermode::run_thread(id, root, entry, stack_top, args, kernel_stack);
-    objects::with_objects(|arena, _| {
-        let state = match outcome {
-            Ok(result) => ProcessState::Finished(result),
-            Err(_) => ProcessState::Ready,
-        };
-        set_state(arena, id, state)
-    })?;
-    outcome
+        }
+    })
+}
+
+/// Runs user threads until the process finishes (starting it first if it
+/// has not run yet), and returns its exit status. For the kernel thread
+/// only; no lock is held while other threads run (S2). Test kernels only:
+/// the shell polls `try_wait`, and user-space `wait` arrives with M12.
+#[cfg(feature = "qemu-test")]
+pub fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
+    loop {
+        if let Some(result) = try_wait(process)? {
+            return Ok(result);
+        }
+        scheduler::kernel_yield();
+    }
+}
+
+/// The ring-0 stack slot (and scheduler slot) of the process's thread (test
+/// kernels).
+#[cfg(feature = "qemu-test")]
+pub fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| {
+        match arena.get(id).map_err(arena_error)? {
+            Object::Process(process) => Ok(process.kernel_stack),
+            _ => Err(AxiomError::WrongKind),
+        }
+    })
 }
 
 fn set_state(

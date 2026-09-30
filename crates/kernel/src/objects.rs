@@ -18,7 +18,7 @@ use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
 use crate::arch::ring3::UserReturn;
-use crate::{console, memory, usermode};
+use crate::{console, memory, scheduler, usermode};
 
 /// Handle slots in the kernel's own table.
 pub const CAPACITY: usize = 64;
@@ -61,6 +61,8 @@ pub struct Process {
     pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
     pub address_space: ObjectId,
     pub thread: ObjectId,
+    /// Its thread's ring-0 stack slot, which is also its scheduler slot.
+    pub kernel_stack: usize,
     pub state: ProcessState,
 }
 
@@ -68,14 +70,14 @@ pub struct Process {
 pub enum ProcessState {
     /// Created, not yet run.
     Ready,
-    /// Its thread is running in ring 3.
+    /// Its thread was handed to the scheduler and has not been reaped.
     Running,
     /// Its thread exited or was terminated by a fault.
     Finished(UserReturn),
 }
 
-/// A thread's saved entry state and kernel stack (M9 threads run to
-/// completion; preemption and full register save arrive in M10).
+/// A thread's entry state and ring-0 stack slot. Once started, its saved
+/// kernel context lives on that stack and in the scheduler (ADR 0012).
 pub struct Thread {
     pub entry: u64,
     pub stack_top: u64,
@@ -286,6 +288,9 @@ fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 
     let mut count = 0;
     match object {
         Object::Process(mut process) => {
+            // Kill: a thread that is still scheduled never runs again (S5).
+            // It runs neither now (the destroyer is running) nor later.
+            scheduler::remove(process.kernel_stack);
             process.handles.close_all(|id| {
                 if let Some(slot) = children.get_mut(count) {
                     *slot = Some(id);

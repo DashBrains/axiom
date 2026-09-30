@@ -30,11 +30,42 @@ use x86_64::structures::DescriptorTablePointer;
 pub use pit::TICK_HZ;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
-/// interrupts disabled. Call once, early in boot.
+/// interrupts disabled, and disables x87/SIMD. Call once, early in boot.
 pub fn init() {
     cpu_interrupts::disable();
     gdt::init();
     interrupts::init();
+    disable_simd();
+}
+
+/// Makes any x87 instruction raise #NM and any SSE/AVX instruction raise
+/// #UD, so no thread can keep SIMD state the scheduler does not save (ADR
+/// 0012). Faults from ring 3 are contained (U8).
+fn disable_simd() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    // SAFETY: the kernel is built for x86_64-unknown-none (soft-float, no
+    // SSE), so ring 0 never uses x87 or SIMD state; only ring-3 programs that
+    // try to use it are affected, and their faults are contained.
+    unsafe {
+        Cr0::update(|flags| {
+            flags.insert(Cr0Flags::EMULATE_COPROCESSOR);
+            flags.remove(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|flags| {
+            flags.remove(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
+        });
+    }
+}
+
+/// Loads `root` into CR3.
+///
+/// # Safety
+///
+/// `root` must be the kernel's own table or a live address space whose
+/// kernel half matches the kernel's.
+pub unsafe fn switch_address_space(root: u64) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { paging::switch_root(root) };
 }
 
 static TIMER_STARTED: AtomicBool = AtomicBool::new(false);

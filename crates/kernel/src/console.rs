@@ -1,9 +1,14 @@
-//! Kernel console: the COM1 serial writer behind a spin lock.
+//! Kernel console: the COM1 serial writer behind a spin lock, and a
+//! lock-free input ring filled by the COM1 receive interrupt (ADR 0012).
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
-//! paths use [`force_write_fmt`], which never waits for it.
+//! paths use [`force_write_fmt`], which never waits for it. Input has a
+//! single producer (the interrupt handler) and consumers that never run
+//! concurrently (the shell task and `read` syscalls, which are never
+//! preempted), so atomics suffice (C1).
 
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -35,9 +40,54 @@ pub fn write_bytes(bytes: &[u8]) {
     }
 }
 
-/// Reads one pending input byte, if any. Task context only.
+const INPUT_CAPACITY: usize = 256;
+static INPUT: [AtomicU8; INPUT_CAPACITY] = [const { AtomicU8::new(0) }; INPUT_CAPACITY];
+/// Next slot the interrupt handler writes (only it advances `INPUT_HEAD`).
+static INPUT_HEAD: AtomicUsize = AtomicUsize::new(0);
+/// Next slot a consumer reads (only consumers advance `INPUT_TAIL`).
+static INPUT_TAIL: AtomicUsize = AtomicUsize::new(0);
+/// Bytes dropped because the ring was full.
+static INPUT_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Bytes taken per receive interrupt, bounding the handler's work.
+const BYTES_PER_INTERRUPT: usize = 32;
+
+/// Called only by the COM1 receive interrupt handler: moves received bytes
+/// into the input ring. Lock-free and allocation-free (I1).
+pub fn receive_interrupt() {
+    // SAFETY: reading the receive and line-status registers touches no
+    // memory and does not disturb a writer holding the console lock.
+    let mut port = unsafe { SerialPort::com1_emergency() };
+    for _ in 0..BYTES_PER_INTERRUPT {
+        let Some(byte) = port.try_read_byte() else {
+            break;
+        };
+        let head = INPUT_HEAD.load(Ordering::Relaxed);
+        let next = (head + 1) % INPUT_CAPACITY;
+        if next == INPUT_TAIL.load(Ordering::Acquire) {
+            INPUT_DROPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(cell) = INPUT.get(head) {
+            cell.store(byte, Ordering::Relaxed);
+        }
+        INPUT_HEAD.store(next, Ordering::Release);
+    }
+}
+
+/// Whether input is waiting in the ring.
+pub fn input_available() -> bool {
+    INPUT_HEAD.load(Ordering::Acquire) != INPUT_TAIL.load(Ordering::Acquire)
+}
+
+/// Takes one input byte, if any. Task or syscall context only.
 pub fn try_read_byte() -> Option<u8> {
-    CONSOLE.lock().as_mut()?.try_read_byte()
+    let tail = INPUT_TAIL.load(Ordering::Relaxed);
+    if tail == INPUT_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    let byte = INPUT.get(tail)?.load(Ordering::Relaxed);
+    INPUT_TAIL.store((tail + 1) % INPUT_CAPACITY, Ordering::Release);
+    Some(byte)
 }
 
 /// Writes formatted output to the console. Output is dropped before [`init`].

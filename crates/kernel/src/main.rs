@@ -18,6 +18,7 @@ mod objects;
 mod process;
 #[cfg(feature = "qemu-test")]
 mod qemu_tests;
+mod scheduler;
 mod shell;
 mod task;
 mod usermode;
@@ -57,6 +58,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     if let Err(error) = usermode::init() {
         panic!("user-mode initialization failed: {error:?}");
+    }
+    match memory::kernel_root() {
+        Ok(root) => scheduler::init(root),
+        Err(error) => panic!("scheduler initialization failed: {error:?}"),
     }
     loader::init(boot_info);
     println!("Axiom: booted");

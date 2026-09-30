@@ -1,81 +1,100 @@
 # Axiom status
 
 ## Current milestone
-M9 — process and address-space objects: complete
+M10 — preemptive user scheduling and blocking waits: complete
 
 ## Verified
-- **Prerequisites** (on `41cdb2f`, before any M9 change): `docs/status.md` recorded M8 complete; `tools/ci.sh all` exit 0 (80 host tests, 13/13 QEMU cases, including every M7 and M8 case).
-- `cargo test --workspace --exclude kernel` — pass, 90 host tests: `abi` 10, `elf-check` 24, `handle-table` 21 (2 new), `object-arena` 8 (new), `shell-core` 27.
-  - **`object-arena`:** insert/get/mutate; the last release returns the object and stales the id (and there is no double release); a reused slot does not revive old ids; invalid ids; a full arena; reference-count overflow; generation wraparound retires the slot; iteration.
-  - **`handle-table`:** `resolve` returns kind, rights, and object; `close_all` returns every object and stales every handle. `close` now returns the object.
-- `tools/test-serial.sh process` — pass (33):
-  - **50 cycles:** each spawns `user-hello` (exit 42), runs an embedded faulting program (#UD contained), and rejects a corrupted ELF. After every step, frames in use, user pages, address spaces, live objects (processes, threads, address spaces), kernel handles, and ring-0 stacks all equal the baseline (101 frames in use, 3 live objects).
-  - **Address spaces:** two live processes have different roots and identical kernel halves (`kernel_half_matches`); the same user virtual page maps to different frames; the kernel's own table has no user pages.
-  - **Waiting:** `wait` returns `Exited(42)`, and again on a second call. After `close`, `wait` returns `InvalidHandle`.
-  - **Staleness and liveness:** once the process's last handle closes, its id is stale. Its thread stays live while a kernel thread handle remains, and goes stale once that is closed. A second close fails.
-  - **Spawn rights:** grants of console WRITE+ADMIN, console ALL, or the heap (no `DUPLICATE`) are refused with `AccessDenied`, leaking nothing.
-- `tools/test-serial.sh handles` — pass (33), 7 checks from ring 3: `duplicate` with a subset (then a write through the copy succeeds); escalation → `AccessDenied`; no `DUPLICATE` right → `AccessDenied`; unknown rights bits → `InvalidArgument`; `close`, then a second close and a write → `InvalidHandle` both; `yield` → OK; console references back to baseline afterwards.
-- **Existing cases migrated to the process model, all passing:**
-  - `user` and `user-negative` (embedded programs now run in processes);
-  - `elf` (permissions read from the process's address space; teardown returns user pages, frames in use, and address spaces to baseline; the kernel table holds no user pages);
-  - `elf-malformed` (a rejected image leaves frames, user pages, and address spaces unchanged);
-  - `shell` (the new `objects` line: `…process 0, thread 0, address space 0); 3 objects live`).
+- **Prerequisites** (on `bd1b31a`, before any M10 change): `docs/status.md` recorded M9 complete; `tools/ci.sh all` exit 0 (90 host tests, 15/15 QEMU cases, including `process`, with 50 leak-free spawn/destroy cycles, and `handles`).
+- `cargo test --workspace --exclude kernel` — pass, 91 host tests: `abi` 11 (1 new, `syscall_numbers_are_frozen`), `elf-check` 24, `handle-table` 21, `object-arena` 8, `shell-core` 27.
+- `tools/test-serial.sh sched` — pass (33):
+  - **A spinner does not freeze the kernel:** with an endless `Spin` running, a kernel executor task was polled 19 times in 10 ticks while the spinner was charged 9 ticks (debug; 20 and 10 in release). The `user-hello` ELF then ran to exit 42 beside it, and the spinner was still running. Closing its process (kill) freed its scheduler slot and returned every M9 count to baseline.
+  - **Two spinners:** a spin count is calibrated to take about 8 ticks alone. Two spinners started together were charged 12 and 11 ticks; the second had progressed before the first finished; both exited 0.
+  - **Sleeper:** `sleep(20)` beside an endless spinner took at least 20 ticks and was switched in 2 times (start and wake); a polling sleeper would have run every round.
+  - **Kill while blocked:** a sleeper blocked with an unreachable deadline was killed; its slot is `Free` and counts are at baseline.
+  - **`read` validation (before any blocking):** no `READ` right → `AccessDenied`; too long, unmapped, read-only (the code page), and kernel-half buffers → `InvalidArgument`; an empty read → 0 at once; `sleep(0)` → 0.
+  - **SIMD policy:** `xorps` → #UD and `fninit` → #NM, both contained.
+  - The M9 `Counts` baseline (frames in use, user pages, address spaces, live objects per kind, kernel handles, ring-0 stacks) holds after every step.
+- `tools/test-serial.sh input` (interactive; QEMU status 0 after `reboot`) — pass:
+  - A `Reader` thread blocked in `read` had 0 switch-ins over 20 quiet ticks.
+  - The harness then sent `xyz\n` while the real shell task ran beside the reader. The shell left the input alone; the reader was woken once, printed `got: xyz`, and exited 4.
+  - Afterwards the shell took input again (`echo shell` → `shell`), then `reboot`.
+- `tools/test-serial.sh shell` — pass. `usermode` now prints `usermode: started` and returns to the prompt at once. The child's output follows, and the shell reports `usermode: exited with 42` with a new prompt; the harness waits for that report (`@text` step).
+- **Existing cases, all passing unchanged:** `user` (ticks taken in ring 3), `user-negative` (24 checks), `elf`, `elf-malformed`, `process` (50 cycles at baseline), `handles`, `timer`, and the M1–M4 cases.
 - **Mutation checks** (each reverted; the cases pass again):
-  - teardown skipping user-page frees → `process` fails at cycle 0 (`frames_in_use: 115` vs `108`, `user_pages: 14` vs `7`);
-  - the `close` syscall keeping its reference → `handles` fails (6/7, console references not back at baseline);
-  - a destroyed process forgetting its thread → `process` fails (`threads: 2` vs `1`, `kernel_stacks: 2` vs `1`).
-- `cargo clean` then `tools/ci.sh all` — exit 0: fmt, metadata, 16 clippy runs with `-D warnings` (the workspace plus all 15 kernel test features), 90 host tests, the release image, and 15/15 QEMU cases. `tools/test-serial.sh --release` — 15/15.
-- `tools/run-qemu.sh` driven through stdin (normal image) — `mem` before (101 frames in use); `usermode` ×2 (each `hello from user mode`, exit 42); `objects` (3 handles, 3 objects live); `mem` after (still 101 frames in use; 125 allocated, 12 free-listed; 0 user pages in 0 address spaces); `echo`; `reboot`. No panic or exception.
-- **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF), `tools/ci.sh all`: `ci.sh exit=0` — all checks, 90 host tests, 15/15 QEMU cases (`test process: ok, 50 spawn/wait/destroy cycles with no leaks`, `test handles: 7 checks passed`).
-- **Reviewed against `docs/ARCHITECTURE.md`:**
-  - §3: the kernel owns address spaces, page tables, and frame ownership;
-  - §4: handles resolve through the holder's own table, and rights reduce on duplicate and transfer;
-  - §7: a process is a composition of an address space, a handle space, and a thread;
-  - §8: frames → address-space mappings; the kernel enforces page-table ownership.
+  - timer not preempting ring 3 → `sched` times out (the spinner freezes the kernel);
+  - input-blocked threads always ready (polling) → `input` panics: `blocked reader switched in without input`;
+  - deadlines ignored → `sched` fails at the sleeper;
+  - kill not removing the thread from the scheduler → `sched` fails at the first kill;
+  - SIMD left enabled → `sched` fails the #UD/#NM check;
+  - `read` not requiring a writable buffer → `sched` times out (the read-only-buffer probe blocks instead of failing);
+  - the shell ignoring a waiting reader → `input` fails: the shell consumes `xyz` (`unknown command`), and the reader never finishes.
+- `cargo clean` then `tools/ci.sh all` — exit 0: fmt, metadata, 18 clippy runs with `-D warnings` (the workspace plus all 17 kernel test features), 91 host tests, the release image, and 17/17 QEMU cases. `tools/test-serial.sh --release` — 17/17.
+- `tools/run-qemu.sh` driven through stdin (normal image):
+  - `mem` (101 frames in use);
+  - `usermode` twice (each `usermode: started`, `hello from user mode`, `usermode: exited with 42`), with `uptime` between;
+  - `objects` (3 handles, 3 objects live);
+  - `mem` after (still 101 frames in use; 0 user pages in 0 address spaces);
+  - `echo still here`, then `reboot`.
 
-  No conflicts. Liveness is implemented; revocation (§4 step 5) is not.
+  No panic or exception.
+- **Ubuntu 24.04 container matching the CI runner: not verified.** The run installed QEMU 8.2.2, then died during `tools/ci.sh all` (Docker: `error waiting for container: unexpected EOF`) when the host disk ran out of space. It must be rerun before pushing.
+- **Reviewed against `docs/ARCHITECTURE.md`:**
+  - §7: a thread is now a schedulable execution context, and the kernel enforces CPU use by preempting ring 3;
+  - §3: the kernel owns waits and timers;
+  - §4: `read` goes through a handle with the `READ` right.
+
+  No conflicts. The scheduler is a fixed round-robin policy; the scheduling classes in §7 remain future work.
 
 ## Changed
-- `crates/object-arena/` — new crate: `Arena<T, N>` and `ObjectId`, with 8 host tests
-- `crates/handle-table/src/lib.rs` — `resolve`, `close_all`; `close` returns the object; 2 new tests
-- `crates/abi/src/lib.rs` — `ObjectKind::{Process, Thread, AddressSpace}` (5–7); syscalls `CLOSE = 3`, `DUPLICATE = 4`, `YIELD = 5`
-- `Cargo.toml`, `Cargo.lock`, `crates/kernel/Cargo.toml` — `object-arena`; `test-process` and `test-handles` features
-- `crates/kernel/src/memory/frame.rs` — free list (1,024), `free` with checks, `Frame::reclaim`, frames in use
-- `crates/kernel/src/arch/x86_64/paging.rs` — per-address-space level-4 tables sharing the kernel half; the kernel-half freeze; `map_user_page`/`user_access` per root; `destroy_address_space` freeing pages and tables; `activate`; test-only `kernel_half_matches` and `user_frame`
-- `crates/kernel/src/memory.rs` — live address-space registry, create/destroy/activate/`kernel_root`, per-root user mapping and access, and new statistics
-- `crates/kernel/src/objects.rs` — rewritten: `Object` (console, kernel task, heap, process, thread, address space) in an arena; the kernel handle table of `ObjectId`s; delegation with references; the release worklist and out-of-lock finalization; statistics
-- `crates/kernel/src/process.rs` — new: `spawn` (validate first, grants as entry arguments, rollback), `wait`, `close`, `configure`, `delegate_into`, `thread_handle`, `address_space_root`, and test helpers
-- `crates/kernel/src/usermode.rs` — rewritten: ring-0 stack pool (8 slots), `run_thread` (CR3 switch and per-thread `RSP0`), syscall dispatch through the running process's table, the `close`/`duplicate`/`yield` syscalls, and `UserContext` as a process-handle wrapper
-- `crates/kernel/src/loader.rs` — `map_segments` into an address space; `load`/`run_image` via `spawn`/`wait`
-- `crates/kernel/src/arch/x86_64/ring3.rs` — test programs `dup_write` and `close_twice`
-- `crates/kernel/src/shell.rs` — `objects` reports all kinds and live objects; `mem` shows the new statistics
-- `crates/kernel/src/main.rs` — `process` module
-- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/process.rs`, `qemu_tests/handles.rs` — new cases; `user_negative.rs`, `elf.rs`, `elf_malformed.rs` — migrated to per-process checks
-- `tools/test-serial.sh` — `process` and `handles` cases; new `objects` line
-- `docs/adr/0011-processes-and-reclamation.md` — new
-- `docs/invariants.md` — F2 and F4 rewritten; F6, P6, P7, and O1–O5 new; P3, P4, A6, H4, H7, U1, U5, U7, U9, and U11 updated
-- `README.md` — commands, test cases, and layout
+- `crates/kernel/src/scheduler.rs` — new: 9 thread slots (8 user plus the kernel thread), states, round-robin `switch_to_next` (sets `RSP0`, CR3, and the running process), `start`/`reap`/`remove`, `preempt`/`yield_now`/`block_current`/`finish_current`, `run_user_threads`/`kernel_yield`, input ownership, and per-thread tick and switch-in counters
+- `crates/kernel/src/arch/x86_64/ring3.rs` — rewritten entry and exit: `prepare_user_stack`, the `user_start` trampoline, and naked `switch_context`. Exit and faults finish the thread through the scheduler. `copy_to_user` is new. `enter`, `RESUME_RSP`, `ACTIVE`, and the result statics are gone. New test programs: `reader`, `sleeper`, `simd`, `x87`
+- `crates/kernel/src/arch/x86_64/interrupts.rs` — naked timer entry saving all registers, with ring-3-only preemption; the COM1 receive handler (vector 36)
+- `crates/kernel/src/arch/x86_64/mod.rs` — `disable_simd` at init; `switch_address_space`
+- `crates/kernel/src/arch/x86_64/paging.rs` — lock-free `switch_root` for the scheduler; the unused `activate` removed
+- `crates/kernel/src/arch/x86_64/pic.rs`, `serial.rs` — IRQ 4 unmasked; UART receive interrupt, OUT2, and 1-byte FIFO trigger
+- `crates/kernel/src/arch/mod.rs` — exports `switch_address_space`
+- `crates/kernel/src/console.rs` — lock-free 256-byte input ring filled by `receive_interrupt`; `input_available`; `try_read_byte` pops from the ring
+- `crates/kernel/src/usermode.rs` — `run_thread` removed; `set_running`; the `read` and `sleep` syscalls; `yield` really yields; `write`/`read` share handle and buffer validation; `UserContext` is test-only and gains `start`/`try_wait`/`wait`/`slot`
+- `crates/kernel/src/process.rs` — `start`, non-blocking `try_wait`, and `wait` built on them (test kernels); `thread_slot`
+- `crates/kernel/src/objects.rs` — `Process.kernel_stack`; process destruction removes the thread from the scheduler first
+- `crates/kernel/src/memory.rs` — the unused `activate` removed
+- `crates/kernel/src/task.rs` — the idle step runs user threads before halting
+- `crates/kernel/src/shell.rs` — asynchronous `usermode` (one child, polled with `try_wait`, exit reported with a new prompt); the shell leaves input to a waiting reader
+- `crates/kernel/src/loader.rs` — `start_ramdisk_program`; `run_ramdisk_program`/`run_image` test-only
+- `crates/kernel/src/main.rs` — the `scheduler` module and `scheduler::init` at boot
+- `crates/abi/src/lib.rs` — `READ = 6`, `SLEEP = 7`, and the new `YIELD` semantics; ABI freeze test
+- `crates/kernel/Cargo.toml` — `test-sched`, `test-input` features
+- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/sched.rs`, `qemu_tests/input.rs` — new cases; `Counts` shared with `qemu_tests/process.rs`
+- `tools/test-serial.sh` — `sched` and `input` cases; `input` uses the pipe chardev; `@text` shell steps; new `usermode` expectations
+- `docs/adr/0012-preemptive-scheduling-and-blocking.md` — new
+- `docs/invariants.md` — S1–S7 new; P7, A1, I1, I2, I3, I4, I6, I7, I8, C1, C2, U4, U5, U7, U8, U9, and O4 updated
+- `README.md` — `usermode` behavior, the `sched` and `input` cases, and interactive harness notes
 - `docs/status.md` — this ledger
 
 ## Decisions
-- **Frame reclamation:** a bounded free list with checked frees and a reclaim-only unsafe token constructor; frames in use drive leak checks — [ADR 0011](adr/0011-processes-and-reclamation.md), F2/F4/F6.
-- **Per-process level-4 tables:** each shares the kernel half by copying entries 256–511. The kernel half freezes at the first address space, so all kernel-managed mappings (including the ring-0 stack pool) exist before then. Address spaces get no identity-mapped entry 0 — P6, P7.
-- **Reference-counted object arena:** handle tables store `ObjectId`s; the last reference destroys, and destruction runs outside the lock — O1–O5.
-- **Kernel as parent:** `spawn` validates first and passes granted handles as entry arguments (`rdi`…). `wait` runs the child to completion until M10 brings blocking waits. `spawn` and `wait` are kernel APIs, not syscalls, until M12.
-- **Syscalls:** `close`, `duplicate`, and `yield` (a no-op until M10), frozen in `abi` — ADR 0011.
-- **Per-thread ring-0 stacks:** from a pool of 8, replacing M7's single entry stack. The raw context pointer is replaced by a running-process `ObjectId`.
-- **Dependencies:** no external dependencies added (one in-workspace crate).
+- **Scheduler:** fixed-slot round-robin over the 8 ring-0 stack slots plus the kernel thread. A thread's context is a saved stack pointer; its ring-3 state is the frame on its own ring-0 stack — [ADR 0012](adr/0012-preemptive-scheduling-and-blocking.md).
+- **Preemption only from ring 3;** kernel code and syscalls give up the CPU only at explicit, lock-free points — S1, S2. The timer uses a naked entry, because an `x86-interrupt` handler cannot switch stacks.
+- **The boot context is the kernel thread:** always ready, it runs the executor and runs user threads from its idle step — S3.
+- **Deferred reclamation:** finished threads switch away for good; the kernel thread reaps them, and destruction removes a thread from the scheduler before releasing anything — S4, S5.
+- **Input:** the COM1 receive interrupt fills a lock-free ring. A user thread waiting in `read` owns the input; otherwise the shell does — C1.
+- **SIMD/FPU disabled** (#UD/#NM contained) instead of saved per thread — I7.
+- **ABI:** `read = 6`, `sleep = 7`, and `yield` now yields, all frozen (rule 9).
+- **Blocking waits:** user threads block on input and deadlines. The kernel waits for children by polling `try_wait` (shell) or a `try_wait`/`kernel_yield` loop (tests). User-space `wait` arrives with M12.
+- **Dependencies:** none added.
 
 ## Known limitations
-- **No concurrency:** one running thread and no preemption; a program that never makes a syscall stalls the kernel (M10).
-- **`wait` runs the child synchronously;** there is no blocking or user-space `spawn`/`wait` yet.
-- **Fixed limits:** 16 address spaces, 8 threads, 64 live objects, 16 handles per process, and 1,024 free-list entries (beyond which frees leak, counted).
-- **Frozen kernel half:** a future kernel mapping outside the existing level-4 entries is refused.
-- **No revocation;** boot objects live forever.
+- **Round-robin only:** no priorities, time slices longer than a tick, or accounting beyond ticks charged. A busy kernel executor lengthens every user thread's wait.
+- **The shell needs the COM1 receive interrupt;** there is no polling fallback.
+- **Input limits:** the ring holds 255 bytes and drops the rest. `read` returns at most 256 bytes per call. Input typed before a reader blocks goes to the shell.
+- **Shell children:** `usermode` runs one child at a time, and its exit report follows any partly typed line.
+- **`sleep`:** with a huge tick count, the thread sleeps until killed.
+- **No SIMD for user programs;** no per-thread FPU state.
+- **Fixed limits:** 8 user threads, 16 address spaces, 64 live objects, 16 handles per process, and 1,024 free-list entries.
+- **Not yet:** user-space `spawn`/`wait` (M12), SMP, signals, and revocation.
 - **GitHub CI:** hasn't run this work yet (not pushed).
 
 ## Next milestone
-M10 — preemptive user scheduling and blocking waits, as revised in `docs/BUILD_SPEC.md` after M9 (per-thread kernel contexts, kernel as a thread, deferred stack reclamation, non-blocking `try_wait` for the shell, `read` syscall); not started.
+M11 — VFS and writable RAM filesystem, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
@@ -91,3 +110,4 @@ M10 — preemptive user scheduling and blocking waits, as revised in `docs/BUILD
 - M7 — ring 3 and validated syscall boundary: complete (commit `4122abf`); no post-M7 plan revision
 - M8 — validated static ELF program: complete (commit `e92a6ef`); `BUILD_SPEC.md` then revised for M7–M8 lessons (M9, M10, M12 tightened)
 - M9 — process and address-space objects: complete (commit `fce992f`); `BUILD_SPEC.md` then revised (M10 rewritten around M9's single-running-thread model; M12 adds user `spawn`/`wait` syscalls)
+- M10 — preemptive user scheduling and blocking waits: complete (Linux container check pending)

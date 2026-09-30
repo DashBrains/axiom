@@ -216,10 +216,18 @@ pub mod syscall {
     /// `rights`, a subset of the source's (which must hold `DUPLICATE`);
     /// returns the new handle in `rdx`.
     pub const DUPLICATE: u64 = 4;
-    /// `yield()`: gives up the CPU. With no other runnable thread (M9), it
-    /// returns immediately.
+    /// `yield()`: gives up the CPU to the next runnable thread; returns when
+    /// the caller is scheduled again.
     pub const YIELD: u64 = 5;
-    /// Largest `length` accepted by `write`.
+    /// `read(handle, pointer, length)`: reads console input into user memory
+    /// (the handle needs `READ`; the buffer must be user-writable). Blocks
+    /// until at least one byte is available, then returns the bytes already
+    /// available, up to `length` (possibly fewer), with the count in `rdx`.
+    pub const READ: u64 = 6;
+    /// `sleep(ticks)`: blocks for at least `ticks` timer ticks; `sleep(0)`
+    /// yields.
+    pub const SLEEP: u64 = 7;
+    /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
     pub const STATUS_OK: u64 = 0;
@@ -258,6 +266,22 @@ pub mod user {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syscall_numbers_are_frozen() {
+        let numbers = [
+            syscall::WRITE,
+            syscall::EXIT,
+            syscall::CLOSE,
+            syscall::DUPLICATE,
+            syscall::YIELD,
+            syscall::READ,
+            syscall::SLEEP,
+        ];
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(syscall::VECTOR, 0x80);
+        assert_eq!(syscall::STATUS_OK, 0);
+    }
 
     #[test]
     fn handle_packs_index_and_generation() {
