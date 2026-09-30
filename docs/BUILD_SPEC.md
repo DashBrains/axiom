@@ -12,12 +12,13 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M11 are complete, which
-closes the 0.2 horizon and starts 0.3. The current system provides:
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M12 are complete: the 0.2
+horizon is closed, and 0.3 has a user-space shell and tools over an
+in-memory file system. The current system provides:
 
 - x86_64 UEFI boot under QEMU q35, with every kernel mapping in the upper
   half and a 1 GiB user window in the lower half;
-- serial diagnostics and an interactive kernel shell;
+- serial diagnostics and a kernel shell, which is also the recovery console;
 - exception and panic reporting; every exception taken in ring 3 is contained;
 - physical-frame allocation with checked reclamation, kernel paging that only
   adds mappings (with the kernel half frozen once processes exist),
@@ -27,20 +28,25 @@ closes the 0.2 horizon and starts 0.3. The current system provides:
   threads are preempted only in ring 3 (never in kernel code or syscalls);
 - typed handles with generation, kind, and rights checks, plus cross-table
   delegation, over a reference-counted object arena;
-- processes, threads, and address spaces as kernel objects, with the kernel
-  as the only parent (`spawn`, non-blocking `try_wait`, kill);
+- processes, threads, and address spaces as kernel objects. The kernel and
+  user processes can both be parents: user `spawn` loads a program from a
+  `File` handle and passes only listed grants, and `wait` blocks on the
+  child;
 - ring 3 behind an `int 0x80` syscall gate: `write`, `exit`, `close`,
-  `duplicate`, `yield`, `read`, `sleep`, and nine file syscalls, all with
-  validated handles and pointers; x87/SSE disabled in ring 3;
+  `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`, and
+  `wait`, all with validated handles and pointers; x87/SSE disabled in ring 3;
 - interrupt-driven serial input, with blocking console `read`;
 - an in-kernel VFS (the host-tested `vfs` crate) with one bounded, writable
   RAM file system, reached only through `File` and `Directory` handles;
-- a workspace-built static ELF (`user-hello`) delivered as the ramdisk,
-  validated by the host-tested `elf-check`, and loaded W^X;
-- 116 host tests and 19 deterministic QEMU cases, which also pass in an
+- a canonical, reproducible boot archive (`initramfs`, packed by
+  `mkinitramfs`) whose programs are installed in `/bin` at boot;
+- a `no_std` user runtime and the programs `sh`, `ls`, `cat`, `write`,
+  `mkdir`, `stat`, `hello`, and `crash`. `usermode sh` in the kernel shell
+  starts the user shell, and its `exit` returns;
+- 135 host tests and 21 deterministic QEMU cases, which also pass in an
   Ubuntu 24.04 container matching the CI runner.
 
-M12 is the next milestone. It is **not implemented**.
+M13 is the next milestone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -148,7 +154,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M11. The earlier full list is under "Lessons
+These are hard-won facts from M0–M12. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -157,9 +163,18 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   2. Success ends in `ExitCode::Success` (status 33). Expected fatal behavior
      ends in the panic path (35). `reboot` exits with 0 under `-no-reboot`.
   3. Add the case to `tools/test-serial.sh` with exact line patterns, and to
-     the README table. Interactive steps go in `shell_steps`.
+     the README table. Interactive steps go in `shell_steps`, or in a step
+     list like `userland_steps` that waits for the `axiom> ` or `axiom$ `
+     prompt as appropriate (`wait_for_count`).
   4. Assert on counts and exact lines, never on wall-clock time. QEMU's TCG
      clock is emulated, and every image runs with the timer on.
+  5. A case that uses the syscall proxy or `counts()` must be added to their
+     `cfg(any(...))` lists in `qemu_tests.rs`.
+  6. Shell prompts end without a newline, so a line printed after one
+     starts with the prompt: match `^(axiom[$>] )*…`.
+  7. Under `set -euo pipefail`, a pipeline cut short by `head` fails with
+     SIGPIPE and silently ends the script: add `|| true` to such command
+     substitutions.
 - **Serial input:** send input only after the first prompt. COM1
   initialization clears the UART FIFOs.
 - **Host scripts:** must run under macOS bash 3.2:
@@ -203,10 +218,23 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   space (`qemu_tests/proxy.rs`). Use it for new syscalls instead of adding
   one assembly program per check: it exercises the real handle table and
   real user pointers.
-- **User program builds:** a user binary is a workspace crate with
-  `forced-target = "x86_64-unknown-none"`. Its own `build.rs` passes
-  `-T link.ld --no-pie --strip-debug` with `rustc-link-arg-bins`, so only that
-  binary becomes an `ET_EXEC` and the kernel stays a static PIE (ADR 0010).
+- **User program builds (ADR 0010, ADR 0014):**
+  - A user program is a workspace crate `user-<name>` with `forced-target =
+    "x86_64-unknown-none"`, depending on `user-runtime` and defining its
+    entry with `user_runtime::main!`.
+  - Its own `build.rs` passes `-T link.ld --no-pie -znorelro --strip-all`
+    with `rustc-link-arg-bins`, so only that binary becomes an `ET_EXEC`
+    and the kernel stays a static PIE. Without `-znorelro`, lld puts a
+    RELRO segment on a page shared with `.bss`, which `elf-check` refuses.
+    Without `--strip-all`, symbol names hash the checkout path, and the
+    archive differs between machines.
+  - To ship it, add it to `programs` in `tools/build-image.sh` (archive
+    name = crate name without `user-`) and to the README's program table.
+  - Programs are always built with the release profile. Debug builds would
+    use most of the RAM file system's budget.
+  - A crate that only targets bare metal (such as `user-runtime`) needs
+    `forced-target` and `test = false`: the host is arm64, and
+    `cargo test --workspace` would otherwise build it for the host.
 - **Lint the whole workspace:** per-crate clippy runs missed a lint in
   `user-hello` that `tools/ci.sh` caught. Always finish with `tools/ci.sh
   all`.
@@ -246,12 +274,31 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     Call it at the end of every file-system test.
 - **User programs have no heap.** There is no memory-mapping syscall.
   `shell-core` is allocation-free, and programs use static buffers and a
-  16 KiB stack.
+  16 KiB stack. A program's segments, BSS included, must fit in 48 pages
+  (192 KiB; `abi::process::MAX_PROGRAM_PAGES`). Changing that limit changes
+  a shared ABI constant (R5, rule 9).
+- **User processes (ADR 0015):**
+  - Entry: granted handles in `rdi`..`rcx` (by convention slot 0 the
+    console, slot 1 the base directory), argument bytes in `r8`/`r9`.
+  - A child gets only what its parent lists, and its `Process` handle
+    (READ only) cannot be passed on. The child dies with that handle or
+    with its parent.
+  - The kernel shell's `usermode` child owns console input until reaped,
+    and a shell handles one line per poll (C1). Test input ordering
+    deterministically, from kernel code with `console::inject_input`,
+    not only through the interactive harness: the harness waits for
+    prompts, which hides races.
+  - Zero-length user buffers are never checked: an empty Rust slice has a
+    dangling, non-null pointer.
+- **The RAM file system is not empty at boot.** `/bin` holds the programs
+  (about 156 KiB of blocks), so tests measure file-system usage relative
+  to boot, and listings of `/` include `bin`.
 - **Run the Linux container check before calling a milestone done.** QEMU
   8.2 (CI) and 11.1 (macOS) schedule differently. The M10 console-input bug
   only showed in the container. The container copies the source without
   `target/` and needs several GB of free disk; M10's first attempt filled
-  the Mac's disk.
+  the Mac's disk. Compare `sha256sum target/initramfs.img` with the macOS
+  build: the archive must be identical across hosts.
 
 ## Current roadmap
 
@@ -262,7 +309,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M9 | First-class process/address-space objects and per-process resources | Complete (`fce992f`) |
 | M10 | Preemptive user scheduling and blocking waits | Complete (`c8c4b76`) |
 | M11 | VFS and writable RAM filesystem with file-handle syscalls | Complete (`0527fad`) |
-| M12 | Initramfs userland, program lookup, and user-space shell/tools | Not started |
+| M12 | Initramfs userland, program lookup, and user-space shell/tools | Complete (`65df41a`) |
 | M13 | PCI discovery, DMA primitives, and VirtIO block device | Not started |
 | M14 | Read-only FAT32 on a separate data disk | Not started |
 | M15 | Writable FAT32 with persistence and recovery rules | Not started |
@@ -282,7 +329,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 The original instructions are in Git history: M7 and M8 in
 `git show 05bd6e2:docs/BUILD_SPEC.md`, M9 in
 `git show 41cdb2f:docs/BUILD_SPEC.md`, M10 and M11 in
-`git show bd1b31a:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show bd1b31a:docs/BUILD_SPEC.md`, M12 in
+`git show 4518a7c:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -292,126 +340,35 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M12 inherits, which its plan below accounts for:
-- **The kernel is the only parent.** `process::spawn` takes a program image
-  (a byte slice) and at most 4 grants, passed as entry arguments in `rdi`,
-  `rsi`, `rdx`, and `rcx`. `start`, `try_wait`, and kill are kernel
-  functions, with no syscalls, and there is no way to block on a child's
-  exit (`Block` has only `Input` and `Until`).
-- **One program on the ramdisk.** `loader` treats the whole ramdisk as the
-  `user-hello` ELF, and the shell's `usermode` command spawns it with a
-  console grant. Only one `usermode` child runs at a time.
-- **Programs reach files only by delegation.** No process gets the root
-  directory handle unless its parent passes it. The kernel's root handle
-  holds `READ`, `WRITE`, and `DUPLICATE`.
-- **Console input goes to whichever program has read it.** A user shell
-  blocked in `read` owns the input for its whole lifetime, so the kernel
-  shell is silent until it exits or is killed.
-- **Fixed limits:**
-  - 8 ring-0 stacks (at most 8 user threads);
-  - 16 address spaces;
-  - 64 objects in total, shared by every process and file (each process
-    costs 3: process, thread, and address space);
-  - 16 handles per process;
-  - 1,024 bytes per `read` or `write`.
-- **User programs have no heap**, and their stack is 16 KiB. `user-hello` is
-  about 9 KiB stripped. Its `_start`, syscall wrapper, and panic handler
-  are the code a shared runtime would replace.
-
----
-
-## M12 — initramfs userland and user-space shell
-
-### Prerequisite
-
-M11 file syscalls and RAM filesystem tests pass (`fs`, `fs-negative`, and the
-`vfs` host tests).
-
-### Scope
-
-- **Initramfs.**
-  - Package multiple validated ELF programs in a deterministic archive. It
-    replaces M8's single-ELF ramdisk, and keeps the same
-    `boot-image --ramdisk` delivery.
-  - Document the archive format in an ADR. Every contained program still
-    passes `elf-check`, and the archive parser is host-tested like
-    `elf-check`, including hostile headers, lengths, and names.
-- **Where programs live.** Choose in the ADR, and record the rejected
-  option:
-  - *Preferred:* copy the archive into the RAM file system (for example
-    `/bin`) at boot, and have `spawn` load from a `File` handle holding
-    `READ`. Running a program then needs a capability like any other file
-    (V1), and M14 programs could come from disk the same way. The cost is
-    RAM-file-system budget (about 9 KiB per program today), and the loader
-    must read through the VFS instead of from one slice.
-  - *Alternative:* keep the archive as a separate read-only namespace,
-    looked up by name. That is simpler, but gives execution its own
-    ambient namespace.
-  - Either way, the kernel shell's `usermode` command becomes spawn by name,
-    and unknown names are an error.
-- **User `spawn` and `wait` syscalls.**
-  - A child receives only the handles its parent explicitly passes, with
-    equal or fewer rights (H4). Pass them through user memory (a bounded
-    array), since `int 0x80` has only five argument registers.
-  - The parent gets a `Process` handle.
-  - `wait` blocks until the child exits or faults: add a child-exit `Block`
-    kind, woken from the reaping path.
-  - Decide what happens to a child when its parent exits or closes the
-    handle (kill it, or let it run to completion), and test it for leaks.
-  - Freeze the numbers (17 onward) in an ABI ADR.
-- **User runtime.**
-  - Each program is a workspace crate built like `user-hello`, with its own
-    `build.rs` link arguments and linker script.
-  - Factor the shared runtime (`_start`, syscall wrappers, panic handler,
-    and entry arguments) into a `no_std` user-runtime crate instead of
-    copying it.
-  - Add wrappers for the process, console, and file syscalls, returning
-    `AxiomError`.
-  - Programs stay allocation-free (no user heap).
-- **User programs.**
-  - Port `shell-core` (already allocation-free) into a user-space `sh`. It
-    receives the console and a root directory handle, and passes the
-    directory to the programs it starts.
-  - Add `hello`, `ls`, `cat`, `write`, `mkdir`, and `stat`. Paths are
-    resolved beneath the directory handle the program was given.
-- **The recovery console.** The kernel shell stays available until the
-  user shell is proven reliable. Because `sh` owns the console input while
-  it lives (ADR 0012), define and test how control returns to the kernel
-  shell: at least when `sh` exits (an `exit` builtin) or crashes. If a key
-  sequence or a boot option is added to reach the kernel shell while `sh`
-  runs, it must not run shell logic in the interrupt handler (I1).
-- **Resource limits.** Check that `sh` plus a child plus their open files
-  fits the 64-object, 16-handle, and 8-thread limits. Report exhaustion as
-  an error, and raise a limit only deliberately.
-
-### Acceptance
-
-```text
-axiom$ mkdir /notes
-axiom$ write /notes/hello.txt hello
-axiom$ cat /notes/hello.txt
-hello
-axiom$ ls /notes
-hello.txt
-```
-
-- The shell launches distinct ELF programs, and unknown programs return an
-  error.
-- One crashed application does not terminate the shell or the kernel.
-- A child cannot use a handle its parent did not pass, or gain rights.
-- Repeated spawn, wait, and crash cycles from `sh` return every count to its
-  baseline, including file-system usage.
-- Control returns to the kernel shell when `sh` exits.
-- A malformed archive, or a malformed ELF inside it, is rejected at boot or
-  at spawn without a panic.
-
-### Stop before
-
-Pipelines, redirection syntax, environment variables, a current-directory
-concept beyond a passed directory handle, dynamic linking, a user heap or
-memory-mapping syscall, persistent files, job control, or replacing the
-recovery shell.
+What M13 inherits, which its plan below accounts for:
+- **Frames come one at a time.** `FrameAllocator::allocate` returns single
+  4 KiB frames, from a bump pointer or a free list, and has no contiguous
+  allocation. A legacy VirtIO queue must be physically contiguous across
+  pages (descriptor table, available ring, then the page-aligned used ring;
+  3 pages for 256 entries). Modern VirtIO takes each part's address
+  separately.
+- **Kernel mappings take owned RAM frames only.** `map_data_page` takes a
+  `Frame` token (F4, P3). There is no uncached or MMIO mapping.
+- **The kernel half is frozen once a process exists (P6).** New kernel
+  mappings made after that (such as BAR mappings) must go under level-4
+  entry 510. The heap uses its first 2 MiB, and the ring-0 stack pool
+  starts 1 GiB in. Alternatively, map them at boot before the first
+  address space.
+- **The physical-memory alias maps all RAM.** Kernel code can reach any DMA
+  buffer through it, but it must never be exposed to drivers or user code.
+- **Syscalls and kernel code are never preempted (S1).** A polled request
+  made from a syscall stalls every thread, so M13 drives the device from
+  kernel code with a bounded, tick-based timeout. M13 has no user-facing
+  interface (that is M14).
+- **Only the PIC:** there are no MSI or IOAPIC interrupts (ADR 0005).
+- **QEMU runs one disk.** `tools/run-qemu.sh` and `tools/test-serial.sh`
+  attach the boot image as `-drive format=raw,file=…`. The data disk needs
+  its own `-drive if=none,…` and `-device virtio-blk-pci,…`, and a
+  deterministic, repository-owned way to create it (like `mkinitramfs`).
+- **Budgets:** a 2 MiB heap (1 MiB of it the RAM file system's budget), 64
+  objects, and 8 user threads.
 
 ---
 
@@ -419,7 +376,8 @@ recovery shell.
 
 ### Prerequisite
 
-M12 boots to a reliable user-space shell and existing tests remain green.
+M12's `spawn` and `userland` cases pass, and every existing case stays green,
+both on macOS and in the Linux container.
 
 ### Scope
 
@@ -431,6 +389,10 @@ M12 boots to a reliable user-space shell and existing tests remain green.
   alias to drivers or user code.
 - Add DMA-buffer ownership primitives returning both kernel virtual and device
   physical addresses. Buffers are pinned for the request lifetime.
+- **Contiguous frames:** if the chosen transport needs physically contiguous
+  pages (legacy VirtIO queues do), add a bounded contiguous allocation.
+  For example, reserve a small region at boot, before the free list
+  fragments. Account for it in `frames_in_use` and the leak checks.
 - **Transport:** implement one VirtIO block transport/device variant that both
   pinned QEMU versions support (11.1 on macOS, 8.2 in CI), and record the
   choice in an ADR.
@@ -444,7 +406,9 @@ M12 boots to a reliable user-space shell and existing tests remain green.
   step, which must be planned explicitly if a later milestone needs it.
 - Implement descriptor/available/used queues, read, write, flush, timeout,
   and device-error paths.
-- Add a separate disposable data-disk image to runners and CI.
+- Add a separate disposable data-disk image to runners and CI. Create it
+  with a repository-owned host tool, so it is reproducible like the boot
+  archive. Attach it as a VirtIO device, and never reuse the boot image.
 
 ### Acceptance
 
@@ -473,11 +437,18 @@ M13 reliably reads the separate data disk.
 - Validate FAT32 boot sector, geometry, FAT chains, directory entries, sizes,
   cluster arithmetic, loops, and all disk bounds.
 - **Reaching the volume through the VFS.** M11 has exactly one file system:
-  `File` and `Directory` objects hold a `NodeId` into the global `RamFs`.
-  M14 has to add file-system identity to those objects, plus a minimal way
-  to reach a second volume. Examples are a root `Directory` handle for the
-  volume, delegated like the RAM root, or a single fixed mount point.
-  Record the choice in an ADR; general mounts stay out of scope.
+  `File` and `Directory` objects hold a `NodeId` into the global `RamFs`,
+  and `loader::read_program` reads a `RamFs` node. M14 has to add
+  file-system identity to those objects and to program loading, plus a
+  minimal way to reach a second volume. Record the choice in an ADR;
+  general mounts stay out of scope.
+  - *A single fixed mount point* (for example `/disk`, resolved by the
+    namespace walk) works with M12's tools unchanged: `sh` passes one base
+    directory, and every tool resolves paths beneath it.
+  - *A separate root `Directory` handle* for the volume keeps each file
+    system a separate capability, but `sh` and the kernel shell would need
+    a way to pass it (a third grant, or a base-directory switch). That
+    touches the ABI conventions of ADR 0015.
 - Implement FAT32 as a read-only `vfs::FileSystem` backend. The mutating
   operations keep returning `Unsupported`.
 - **Device errors:** `FileSystem` operations can't yet report an I/O
@@ -500,7 +471,8 @@ M13 reliably reads the separate data disk.
 
 ### Acceptance
 
-- `ls` and `cat` operate on known files from the data image.
+- M12's `ls`, `cat`, and `stat` operate on known files from the data image,
+  through `sh`.
 - Reads spanning clusters return exact bytes.
 - Corrupt FAT chains, invalid clusters, loops, truncation, and oversized
   metadata are rejected without panic or out-of-bounds I/O.
@@ -532,7 +504,17 @@ Implement writes incrementally:
 **Harness.** `tools/test-serial.sh` boots each case once, so it cannot test
 persistence yet. Extend it with multi-boot cases that run two or more QEMU
 boots in sequence against the same data-disk image, checking each boot's
-transcript. M16 reuses this.
+transcript. Build on the `userland` driver (step lists that wait for
+`axiom> ` or `axiom$ ` prompts). M16 reuses this.
+
+**Flushing.** Decide when data reaches the disk, and record it in an ADR:
+- on close, on an explicit flush, or both;
+- whether the kernel shell's `reboot` flushes first;
+- what a user program can rely on after `write` returns.
+
+An explicit flush is a new syscall (rule 9). Tools for deleting files
+(`rm`, `rmdir`) are small `user-runtime` programs if the scenario needs
+them.
 
 Define partial-write, disk-full, flush-failure, and unclean-shutdown behavior.
 FAT32 is a bootstrap format and is not claimed to provide crash-atomic updates.
@@ -566,8 +548,13 @@ M15 persistence is reliable and available through user file handles.
   into testable modules. Console `read` returns raw bytes with no echo. The
   editor owns the input while it runs (ADR 0012), and must hand it back to
   `sh` cleanly on exit.
-- User programs have no heap, so the text buffer is a fixed static region,
-  unless M12 or a later milestone adds a reviewed user memory syscall.
+- User programs have no heap, so the text buffer is a fixed static region.
+  It counts against the 48-page program limit (R5), which leaves at most
+  about 150 KiB for the buffer, unless a reviewed user memory syscall or
+  an ABI change to the limit comes first.
+- Console input arrives as raw bytes (arrow keys as escape sequences)
+  through a 255-byte ring that drops overflow. Parse escape sequences
+  robustly. Pasted text beyond the ring is lost; document or bound it.
 - Support opening or creating one file, insertion, backspace/delete, newline,
   cursor movement, save, save-as, quit, and a dirty-buffer warning.
 - Enforce an explicit maximum file/buffer size and report allocation or disk
@@ -636,7 +623,10 @@ M17 reliably exchanges raw frames.
 - ARP cache with bounded entries, expiry, request coalescing, and validation.
 - IPv4 parsing/serialization with checksum validation, length checks, TTL, and
   a deliberately limited fragmentation policy (initially reject fragments).
-- ICMP echo request/reply and a user-space `ping` tool.
+- ICMP echo request/reply and a user-space `ping` tool. It needs a network
+  capability as a handle. `sh` passes only the console and its base
+  directory today (ADR 0015), so decide how a network handle reaches it:
+  a third grant from `usermode`/`sh`, or a service handle.
 - Static address configuration for deterministic tests.
 
 ### Acceptance
@@ -755,7 +745,8 @@ M21 HTTP is stable and filesystem-backed configuration is available.
   real-time clock through port I/O, or a network time source. Document its
   trust and accuracy limits.
 - **Memory:** a TLS stack and certificate parsing run in user space, which
-  has no heap today. Plan a reviewed user memory mechanism (or a static
+  has no heap today, and a program is limited to 48 pages (192 KiB)
+  including BSS (R5). Plan a reviewed user memory mechanism (or a static
   arena of explicit size) before this milestone. The kernel heap is 2 MiB,
   and half of it is the RAM file system's budget. Enforce per-connection
   limits either way.
