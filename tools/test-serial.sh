@@ -19,6 +19,9 @@
 #                 contained; success (33)
 #   elf           ramdisk ELF validated, mapped W^X, prints, exits 42 (33)
 #   elf-malformed corrupted ELF images rejected before mapping (33)
+#   process       50 spawn/wait/destroy cycles leak nothing; address-space,
+#                 stale-handle, and spawn-rights checks (33)
+#   handles       duplicate/close/yield syscalls from ring 3 (33)
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
@@ -44,14 +47,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -280,7 +283,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0\)$' 1
+            expect_lines '^objects: 3/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0\); 3 objects live$' 1
             expect_lines '^hello from user mode$' 1
             expect_lines '^usermode: exited with 42$' 1
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
@@ -297,6 +300,19 @@ check_case() {
             expect_lines '^user-negative: .* ok$' 24
             expect_lines '^user-negative: delegated console value equals the kernel.s console value: true$' 1
             expect_lines '^test user-negative: 24 checks passed$' 1
+            ;;
+        process)
+            expect_status "$status_success"
+            expect_lines '^process: 50 cycles \(clean exit, fault, rejected image\) left counts at baseline: ' 1
+            expect_lines '^process: kernel half identical in both address spaces; user frames separate; kernel table has no user pages$' 1
+            expect_lines '^process: wait returns the exit status; stale process and thread handles and ids fail$' 1
+            expect_lines '^process: spawn refuses rights the parent.s handle does not hold$' 1
+            expect_lines '^test process: ok, 50 spawn/wait/destroy cycles with no leaks$' 1
+            ;;
+        handles)
+            expect_status "$status_success"
+            expect_lines '^handles: .* ok$' 7
+            expect_lines '^test handles: 7 checks passed$' 1
             ;;
         elf)
             expect_status "$status_success"

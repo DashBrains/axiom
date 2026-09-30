@@ -6,8 +6,12 @@
 mod elf;
 #[cfg(feature = "test-elf-malformed")]
 mod elf_malformed;
+#[cfg(feature = "test-handles")]
+mod handles;
 #[cfg(feature = "test-memory")]
 mod memory;
+#[cfg(feature = "test-process")]
+mod process;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-user")]
@@ -30,7 +34,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-user") as usize
     + cfg!(feature = "test-user-negative") as usize
     + cfg!(feature = "test-elf") as usize
-    + cfg!(feature = "test-elf-malformed") as usize;
+    + cfg!(feature = "test-elf-malformed") as usize
+    + cfg!(feature = "test-process") as usize
+    + cfg!(feature = "test-handles") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -62,6 +68,10 @@ pub fn run() -> ! {
     elf::run();
     #[cfg(feature = "test-elf-malformed")]
     elf_malformed::run();
+    #[cfg(feature = "test-process")]
+    process::run();
+    #[cfg(feature = "test-handles")]
+    handles::run_all();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(feature = "test-shell")]
     crate::shell::run();

@@ -121,9 +121,17 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         Ok(entry.object)
     }
 
-    /// Invalidates `handle` and frees its slot.
-    pub fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
-        self.live_entry(handle)?;
+    /// Resolves `handle` without a kind or rights requirement, returning its
+    /// kind, rights, and object.
+    pub fn resolve(&self, handle: Handle) -> Result<(ObjectKind, Rights, T), AxiomError> {
+        let entry = self.live_entry(handle)?;
+        Ok((entry.kind, entry.rights, entry.object))
+    }
+
+    /// Invalidates `handle`, frees its slot, and returns the object it
+    /// referred to (so the caller can drop its reference).
+    pub fn close(&mut self, handle: Handle) -> Result<T, AxiomError> {
+        let object = self.live_entry(handle)?.object;
         let next = match handle.generation().checked_add(1) {
             Some(generation) => Slot::Free { generation },
             None => Slot::Retired,
@@ -133,7 +141,20 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
             .get_mut(usize::from(handle.index()))
             .ok_or(AxiomError::InvalidHandle)?;
         *slot = next;
-        Ok(())
+        Ok(object)
+    }
+
+    /// Closes every live handle, passing each object to `each`.
+    pub fn close_all(&mut self, mut each: impl FnMut(T)) {
+        for slot in &mut self.slots {
+            if let Slot::Occupied(entry) = *slot {
+                *slot = match entry.generation.checked_add(1) {
+                    Some(generation) => Slot::Free { generation },
+                    None => Slot::Retired,
+                };
+                each(entry.object);
+            }
+        }
     }
 
     /// Creates a second handle to the same object with `rights`, which must
@@ -293,7 +314,7 @@ mod tests {
     fn close_invalidates_and_double_close_fails() {
         let mut table = Table::<4>::new();
         let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
-        assert_eq!(table.close(handle), Ok(()));
+        assert_eq!(table.close(handle), Ok(7), "close returns the object");
         assert_eq!(
             table.get(handle, ObjectKind::Console, Rights::NONE),
             Err(AxiomError::InvalidHandle)
@@ -505,5 +526,29 @@ mod tests {
             kernel.delegate_to(Handle::new(0, FIRST_GENERATION), Rights::NONE, &mut user),
             Err(AxiomError::InvalidHandle)
         );
+    }
+
+    #[test]
+    fn resolve_returns_kind_rights_and_object() {
+        let mut table = Table::<4>::new();
+        let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
+        assert_eq!(table.resolve(handle), Ok((ObjectKind::Console, RW, 7)));
+        table.close(handle).unwrap();
+        assert_eq!(table.resolve(handle), Err(AxiomError::InvalidHandle));
+    }
+
+    #[test]
+    fn close_all_returns_every_object_and_stales_every_handle() {
+        let mut table = Table::<4>::new();
+        let a = table.insert(ObjectKind::Console, RW, 1).unwrap();
+        let b = table.insert(ObjectKind::Task, Rights::READ, 2).unwrap();
+        let mut closed = Vec::new();
+        table.close_all(|object| closed.push(object));
+        assert_eq!(closed, [1, 2]);
+        assert_eq!(table.stats().in_use, 0);
+        assert_eq!(table.resolve(a), Err(AxiomError::InvalidHandle));
+        assert_eq!(table.resolve(b), Err(AxiomError::InvalidHandle));
+        let c = table.insert(ObjectKind::Console, RW, 3).unwrap();
+        assert_ne!(c, a, "a reused slot has a new generation");
     }
 }

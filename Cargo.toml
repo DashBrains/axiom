@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kernel", "crates/boot-image", "crates/shell-core", "crates/abi", "crates/handle-table", "crates/user-hello", "crates/elf-check"]
+members = ["crates/kernel", "crates/boot-image", "crates/shell-core", "crates/abi", "crates/handle-table", "crates/user-hello", "crates/elf-check", "crates/object-arena"]
 
 [workspace.package]
 version = "0.1.0"

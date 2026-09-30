@@ -368,7 +368,7 @@ unsafe extern "sysv64" fn syscall_entry() {
 /// Position-independent; each entry is a symbol.
 #[cfg(feature = "qemu-test")]
 pub mod programs {
-    use abi::syscall::{EXIT, WRITE};
+    use abi::syscall::{CLOSE, DUPLICATE, EXIT, WRITE};
 
     core::arch::global_asm!(
         ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -461,11 +461,62 @@ pub mod programs {
         "mov eax, {exit}",
         "int 0x80",
         "ud2",
+        // dup_write(console, rights): duplicate(console, rights), then write
+        // the hello message through the copy; exit(write status), or
+        // exit(100 + duplicate status) if duplicate failed.
+        ".global axiom_user_dup_write",
+        "axiom_user_dup_write:",
+        "mov eax, {duplicate}",
+        "int 0x80",
+        "test rax, rax",
+        "jnz 6f",
+        "mov rdi, rdx",
+        "lea rsi, [rip + axiom_user_hello_msg]",
+        "lea rdx, [rip + axiom_user_hello_msg_end]",
+        "sub rdx, rsi",
+        "mov eax, {write}",
+        "int 0x80",
+        "mov rdi, rax",
+        "jmp 7f",
+        "6:",
+        "lea rdi, [rax + 100]",
+        "7:",
+        "mov eax, {exit}",
+        "int 0x80",
+        "ud2",
+        // close_twice(handle): close it twice, then write through it; exit
+        // with the three statuses packed as first | second << 8 | write << 16.
+        ".global axiom_user_close_twice",
+        "axiom_user_close_twice:",
+        "mov rbx, rdi",
+        "mov eax, {close}",
+        "int 0x80",
+        "mov r12, rax",
+        "mov rdi, rbx",
+        "mov eax, {close}",
+        "int 0x80",
+        "mov r13, rax",
+        "mov rdi, rbx",
+        "lea rsi, [rip + axiom_user_hello_msg]",
+        "mov edx, 5",
+        "mov eax, {write}",
+        "int 0x80",
+        "mov r14, rax",
+        "mov rdi, r12",
+        "shl r13, 8",
+        "or rdi, r13",
+        "shl r14, 16",
+        "or rdi, r14",
+        "mov eax, {exit}",
+        "int 0x80",
+        "ud2",
         ".global axiom_user_end",
         "axiom_user_end:",
         ".popsection",
         write = const WRITE,
         exit = const EXIT,
+        close = const CLOSE,
+        duplicate = const DUPLICATE,
     );
 
     unsafe extern "C" {
@@ -479,6 +530,8 @@ pub mod programs {
         static axiom_user_divide_by_zero: u8;
         static axiom_user_bad_stack: u8;
         static axiom_user_load_ss: u8;
+        static axiom_user_dup_write: u8;
+        static axiom_user_close_twice: u8;
         static axiom_user_load: u8;
         static axiom_user_store: u8;
         static axiom_user_jump: u8;
@@ -502,6 +555,10 @@ pub mod programs {
         BadStack,
         /// Loads SS with the selector in `rdi`.
         LoadSs,
+        /// `dup_write(console, rights)`: duplicate, then write through the copy.
+        DupWrite,
+        /// `close_twice(handle)`: close twice, then write; packed statuses.
+        CloseTwice,
         /// Reads 8 bytes at the address in `rdi`.
         Load,
         /// Writes 8 bytes at the address in `rdi`.
@@ -530,6 +587,8 @@ pub mod programs {
             Program::DivideByZero => &raw const axiom_user_divide_by_zero,
             Program::BadStack => &raw const axiom_user_bad_stack,
             Program::LoadSs => &raw const axiom_user_load_ss,
+            Program::DupWrite => &raw const axiom_user_dup_write,
+            Program::CloseTwice => &raw const axiom_user_close_twice,
             Program::Load => &raw const axiom_user_load,
             Program::Store => &raw const axiom_user_store,
             Program::Jump => &raw const axiom_user_jump,

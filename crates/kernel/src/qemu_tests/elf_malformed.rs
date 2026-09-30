@@ -18,21 +18,27 @@ const PT_LOAD: u32 = 1;
 pub fn run() {
     let image = loader::ramdisk().expect("boot ramdisk");
     let first_load = first_load_header(image);
-    let first_vaddr = read_u64(image, first_load + 16);
     let rodata_vaddr = nth_load_vaddr(image, 1);
 
     let mut rejected = 0;
     let mut check = |name: &str, corrupt: &dyn Fn(&mut Vec<u8>), expected: ElfError| {
         let mut copy = image.to_vec();
         corrupt(&mut copy);
+        let before = memory::stats().expect("memory stats");
         assert_eq!(
             loader::run_image(&copy),
             Err(LoadError::Invalid(expected)),
             "{name}"
         );
-        assert!(
-            memory::user_access(first_vaddr).is_none(),
-            "{name}: something was mapped"
+        let after = memory::stats().expect("memory stats");
+        assert_eq!(
+            (after.frames_in_use, after.user_pages, after.address_spaces),
+            (
+                before.frames_in_use,
+                before.user_pages,
+                before.address_spaces
+            ),
+            "{name}: something was allocated or mapped"
         );
         rejected += 1;
         println!("elf-malformed: {name} rejected as {expected:?} ok");

@@ -1,27 +1,103 @@
-//! Kernel object registry: the handle table plus the bootstrap handles for
-//! the objects that exist at boot.
+//! Kernel objects (ADR 0007, ADR 0011): a reference-counted arena of objects,
+//! the kernel's own handle table, and the bootstrap handles for the objects
+//! that exist at boot.
 //!
-//! The table is used only from task context under its lock, never from
-//! interrupt, exception, or panic paths (docs/invariants.md, H6). Handles are
-//! opaque tokens validated by `handle-table`; the `KernelObject` references
-//! they resolve to never leave the kernel.
+//! - **Identity:** handle tables (the kernel's, and each process's) store
+//!   `ObjectId`s. Every stored id owns one arena reference, as does a
+//!   process's reference to its address space and thread.
+//! - **Destruction:** releasing the last reference destroys the object. That
+//!   work (freeing an address space's frames, a thread's kernel stack, a
+//!   process's handles) runs after the `OBJECTS` lock is dropped (O3).
+//! - **Context:** everything here runs in task or syscall context, never from
+//!   interrupt, exception, or panic paths (H6). Lock order is `OBJECTS`, then
+//!   `MEMORY`, then the console (A6).
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::{HandleTable, TableStats};
+use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
-/// Handle slots available to the kernel.
-pub const CAPACITY: usize = 64;
+use crate::arch::ring3::UserReturn;
+use crate::{console, memory, usermode};
 
-/// Kernel-internal references stored in the handle table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelObject {
+/// Handle slots in the kernel's own table.
+pub const CAPACITY: usize = 64;
+/// Live objects at once.
+pub const OBJECT_CAPACITY: usize = 64;
+/// Handle slots in each process's table.
+pub const PROCESS_HANDLES: usize = 16;
+/// Objects that one release chain can destroy (a process, its handles, its
+/// address space and thread).
+const RELEASE_BATCH: usize = 2 * PROCESS_HANDLES + 8;
+
+/// A kernel object.
+pub enum Object {
     Console,
-    ShellTask,
+    /// The kernel shell task.
+    KernelTask,
+    /// The kernel heap, as a memory region.
     Heap,
+    Process(Process),
+    Thread(Thread),
+    AddressSpace(AddressSpace),
 }
 
-static TABLE: Mutex<HandleTable<KernelObject, CAPACITY>> = Mutex::new(HandleTable::new());
+impl Object {
+    pub fn kind(&self) -> ObjectKind {
+        match self {
+            Self::Console => ObjectKind::Console,
+            Self::KernelTask => ObjectKind::Task,
+            Self::Heap => ObjectKind::MemoryRegion,
+            Self::Process(_) => ObjectKind::Process,
+            Self::Thread(_) => ObjectKind::Thread,
+            Self::AddressSpace(_) => ObjectKind::AddressSpace,
+        }
+    }
+}
+
+/// A user process: its own handle table, and one reference each to its
+/// address space and thread.
+pub struct Process {
+    pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
+    pub address_space: ObjectId,
+    pub thread: ObjectId,
+    pub state: ProcessState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    /// Created, not yet run.
+    Ready,
+    /// Its thread is running in ring 3.
+    Running,
+    /// Its thread exited or was terminated by a fault.
+    Finished(UserReturn),
+}
+
+/// A thread's saved entry state and kernel stack (M9 threads run to
+/// completion; preemption and full register save arrive in M10).
+pub struct Thread {
+    pub entry: u64,
+    pub stack_top: u64,
+    pub args: [u64; 4],
+    /// Slot in the ring-0 stack pool (`usermode::kernel_stack_top`).
+    pub kernel_stack: usize,
+}
+
+/// A user address space: its level-4 table.
+pub struct AddressSpace {
+    pub root: u64,
+}
+
+struct Objects {
+    arena: Arena<Object, OBJECT_CAPACITY>,
+    kernel: HandleTable<ObjectId, CAPACITY>,
+}
+
+static OBJECTS: Mutex<Objects> = Mutex::new(Objects {
+    arena: Arena::new(),
+    kernel: HandleTable::new(),
+});
 
 /// Handles the kernel holds for its own objects, to delegate later.
 #[allow(
@@ -36,30 +112,30 @@ pub struct BootHandles {
 
 static BOOT_HANDLES: Once<BootHandles> = Once::new();
 
+pub fn arena_error(error: ArenaError) -> AxiomError {
+    match error {
+        ArenaError::Stale => AxiomError::InvalidHandle,
+        ArenaError::Full | ArenaError::TooManyReferences => AxiomError::OutOfMemory,
+    }
+}
+
 /// Registers the boot objects. Runs once, after memory and before the shell.
 pub fn init() -> Result<(), AxiomError> {
-    let mut table = TABLE.lock();
+    let mut objects = OBJECTS.lock();
     if BOOT_HANDLES.get().is_some() {
         return Err(AxiomError::Busy);
     }
     let console = register(
-        &mut table,
-        ObjectKind::Console,
+        &mut objects,
+        Object::Console,
         Rights::READ | Rights::WRITE | Rights::DUPLICATE,
-        KernelObject::Console,
     )?;
     let shell = register(
-        &mut table,
-        ObjectKind::Task,
+        &mut objects,
+        Object::KernelTask,
         Rights::READ | Rights::ADMIN,
-        KernelObject::ShellTask,
     )?;
-    let heap = register(
-        &mut table,
-        ObjectKind::MemoryRegion,
-        Rights::READ | Rights::WRITE,
-        KernelObject::Heap,
-    )?;
+    let heap = register(&mut objects, Object::Heap, Rights::READ | Rights::WRITE)?;
     BOOT_HANDLES.call_once(|| BootHandles {
         console,
         shell,
@@ -68,30 +144,16 @@ pub fn init() -> Result<(), AxiomError> {
     Ok(())
 }
 
-/// Inserts an object and checks that its new handle resolves to it with
-/// every granted right.
-fn register(
-    table: &mut HandleTable<KernelObject, CAPACITY>,
-    kind: ObjectKind,
-    rights: Rights,
-    object: KernelObject,
-) -> Result<Handle, AxiomError> {
-    let handle = table.insert(kind, rights, object)?;
-    if table.get(handle, kind, rights)? != object {
+/// Inserts a boot object into the arena and the kernel table, and checks
+/// that its new handle resolves to it with every granted right.
+fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Handle, AxiomError> {
+    let kind = object.kind();
+    let id = objects.arena.insert(object).map_err(arena_error)?;
+    let handle = objects.kernel.insert(kind, rights, id)?;
+    if objects.kernel.get(handle, kind, rights)? != id {
         return Err(AxiomError::InvalidHandle);
     }
     Ok(handle)
-}
-
-/// Delegates the kernel console into `destination` with `rights`, which must
-/// be a subset of the console's rights (invariant H4).
-pub fn delegate_console<const M: usize>(
-    rights: Rights,
-    destination: &mut HandleTable<KernelObject, M>,
-) -> Result<Handle, AxiomError> {
-    let table = TABLE.lock();
-    let console = BOOT_HANDLES.get().ok_or(AxiomError::Busy)?.console;
-    table.delegate_to(console, rights, destination)
 }
 
 /// The kernel's bootstrap handles, once `init` has run.
@@ -100,7 +162,152 @@ pub fn boot_handles() -> Option<&'static BootHandles> {
     BOOT_HANDLES.get()
 }
 
-/// Table statistics (no indices, generations, or addresses).
-pub fn stats() -> TableStats {
-    TABLE.lock().stats()
+/// Kernel handle-table statistics and live objects per kind.
+pub struct Stats {
+    pub handles: TableStats,
+    pub live_objects: usize,
+    #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+    live_by_kind: [usize; ObjectKind::ALL.len()],
+}
+
+impl Stats {
+    #[cfg(feature = "qemu-test")]
+    pub fn live(&self, kind: ObjectKind) -> usize {
+        self.live_by_kind[kind.index()]
+    }
+}
+
+/// References held on the object behind a kernel handle (test kernels).
+#[cfg(feature = "qemu-test")]
+pub fn references(handle: Handle) -> Result<u32, AxiomError> {
+    let objects = OBJECTS.lock();
+    let (_, _, id) = objects.kernel.resolve(handle)?;
+    objects.arena.references(id).map_err(arena_error)
+}
+
+/// Statistics (no indices, generations, or addresses).
+pub fn stats() -> Stats {
+    let objects = OBJECTS.lock();
+    let mut live_by_kind = [0; ObjectKind::ALL.len()];
+    for (_, object) in objects.arena.iter() {
+        live_by_kind[object.kind().index()] += 1;
+    }
+    Stats {
+        handles: objects.kernel.stats(),
+        live_objects: objects.arena.live(),
+        live_by_kind,
+    }
+}
+
+/// Runs `f` with the arena and the kernel table, under the `OBJECTS` lock.
+/// Returns ids whose references `f` gave up, for `release` after the lock.
+pub(crate) fn with_objects<R>(
+    f: impl FnOnce(&mut Arena<Object, OBJECT_CAPACITY>, &mut HandleTable<ObjectId, CAPACITY>) -> R,
+) -> R {
+    let mut objects = OBJECTS.lock();
+    let Objects { arena, kernel } = &mut *objects;
+    f(arena, kernel)
+}
+
+/// Delegates the kernel handle `source` into `destination` with `rights`
+/// (a subset of the source's; the source must hold `DUPLICATE`), taking a
+/// new reference to the object (H4).
+pub(crate) fn delegate<const M: usize>(
+    arena: &mut Arena<Object, OBJECT_CAPACITY>,
+    kernel: &HandleTable<ObjectId, CAPACITY>,
+    source: Handle,
+    rights: Rights,
+    destination: &mut HandleTable<ObjectId, M>,
+) -> Result<Handle, AxiomError> {
+    let handle = kernel.delegate_to(source, rights, destination)?;
+    let (_, _, id) = destination.resolve(handle)?;
+    if let Err(error) = arena.retain(id) {
+        // Undo the insert; the reference was never taken.
+        let _ = destination.close(handle);
+        return Err(arena_error(error));
+    }
+    Ok(handle)
+}
+
+/// Closes a handle in the kernel's table and releases its reference.
+pub fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
+    let id = OBJECTS.lock().kernel.close(handle)?;
+    release(&[id]);
+    Ok(())
+}
+
+/// Drops one reference to each id, destroying objects whose last reference
+/// goes, and following their references in turn (a process releases its
+/// handles, address space, and thread). Runs without holding `OBJECTS`
+/// across destruction work (O3).
+pub fn release(ids: &[ObjectId]) {
+    let mut pending = [None; RELEASE_BATCH];
+    let mut count = 0;
+    let push =
+        |pending: &mut [Option<ObjectId>; RELEASE_BATCH], count: &mut usize, id| match pending
+            .get_mut(*count)
+        {
+            Some(slot) => {
+                *slot = Some(id);
+                *count += 1;
+            }
+            None => console::write_fmt(format_args!(
+                "objects: release batch full; leaking {id:?}\n"
+            )),
+        };
+    for &id in ids {
+        push(&mut pending, &mut count, id);
+    }
+    while let Some(index) = count.checked_sub(1) {
+        count = index;
+        let Some(id) = pending.get_mut(index).and_then(Option::take) else {
+            continue;
+        };
+        let doomed = OBJECTS.lock().arena.release(id);
+        match doomed {
+            Ok(Some(object)) => {
+                let mut children = [None; PROCESS_HANDLES + 2];
+                let released = finalize(object, &mut children);
+                for child in children.iter().take(released).flatten() {
+                    push(&mut pending, &mut count, *child);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => console::write_fmt(format_args!(
+                "objects: release of {id:?} failed: {error:?}\n"
+            )),
+        }
+    }
+}
+
+/// Destroys an object that just lost its last reference, outside the lock.
+/// Writes the ids it held into `children` and returns how many.
+fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 2]) -> usize {
+    let mut count = 0;
+    match object {
+        Object::Process(mut process) => {
+            process.handles.close_all(|id| {
+                if let Some(slot) = children.get_mut(count) {
+                    *slot = Some(id);
+                    count += 1;
+                }
+            });
+            for id in [process.address_space, process.thread] {
+                if let Some(slot) = children.get_mut(count) {
+                    *slot = Some(id);
+                    count += 1;
+                }
+            }
+        }
+        Object::AddressSpace(space) => {
+            if let Err(error) = memory::destroy_address_space(space.root) {
+                console::write_fmt(format_args!(
+                    "objects: address space teardown failed: {error:?}\n"
+                ));
+            }
+        }
+        Object::Thread(thread) => usermode::free_kernel_stack(thread.kernel_stack),
+        Object::Console | Object::KernelTask | Object::Heap => {}
+    }
+    count
 }

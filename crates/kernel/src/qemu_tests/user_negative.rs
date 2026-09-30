@@ -8,7 +8,7 @@ use crate::arch::ring3::programs::Program;
 use crate::arch::ring3::{self, FaultKind, UserReturn};
 use crate::console::println;
 use crate::memory::heap::HEAP_START;
-use crate::objects::{self, KernelObject};
+use crate::objects;
 use crate::usermode::{self, CODE_BASE, STACK_PAGES, STACK_TOP, UserContext};
 use crate::{clock, memory};
 
@@ -69,7 +69,7 @@ pub fn run() {
         .grant(
             ObjectKind::Task,
             Rights::READ | Rights::WRITE,
-            KernelObject::ShellTask,
+            objects::boot_handles().expect("boot handles").shell,
         )
         .expect("grant");
     assert_eq!(
@@ -202,20 +202,34 @@ pub fn run() {
     pass("#PF on the stack guard page contained");
 
     // Permissions as the hardware sees them.
+    let before = memory::stats().expect("memory stats").user_pages;
     let context = UserContext::new().expect("context");
-    let code = memory::user_access(CODE_BASE).expect("code mapped for user");
-    let stack = memory::user_access(stack_page).expect("stack mapped for user");
+    let code = context
+        .user_access(CODE_BASE)
+        .expect("code mapped for user");
+    let stack = context
+        .user_access(stack_page)
+        .expect("stack mapped for user");
     assert!(code.executable && !code.writable, "code must be R+X");
     assert!(stack.writable && !stack.executable, "stack must be R+W+NX");
-    drop(context);
-    assert!(memory::user_access(CODE_BASE).is_none(), "teardown unmaps");
     let kernel_code = run as fn() as usize as u64;
     for kernel_address in [kernel_code, HEAP_START, &raw const KERNEL_DATA as u64] {
         assert!(
-            memory::user_access(kernel_address).is_none(),
+            context.user_access(kernel_address).is_none(),
             "kernel address {kernel_address:#x} is user-accessible"
         );
     }
+    let kernel_root = memory::kernel_root().expect("kernel root");
+    assert!(
+        memory::user_access(kernel_root, CODE_BASE).is_none(),
+        "user pages must not appear in the kernel's own table"
+    );
+    drop(context);
+    assert_eq!(
+        memory::stats().expect("memory stats").user_pages,
+        before,
+        "teardown unmaps"
+    );
     pass("user pages W^X and kernel pages supervisor-only");
 
     // The kernel is still responsive.

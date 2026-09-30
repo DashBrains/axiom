@@ -11,12 +11,14 @@ use crate::{clock, loader, memory};
 pub fn run() {
     let image = loader::ramdisk().expect("boot ramdisk");
     let plan = elf_check::validate(image, &loader::policy()).expect("valid user-hello");
+    let kernel_root = memory::kernel_root().expect("kernel root");
+    let before = memory::stats().expect("memory stats");
     let mut executable = 0;
     for segment in plan.segments() {
         let (first, _) = segment.pages();
         assert!(
-            memory::user_access(first).is_none(),
-            "nothing mapped before load"
+            memory::user_access(kernel_root, first).is_none(),
+            "nothing mapped in the kernel's table"
         );
         if segment.permissions == Permissions::ReadExecute {
             executable += 1;
@@ -31,7 +33,9 @@ pub fn run() {
         let (first, end) = segment.pages();
         let mut page = first;
         while page < end {
-            let access = memory::user_access(page).expect("segment page mapped for user");
+            let access = context
+                .user_access(page)
+                .expect("segment page mapped for user");
             let expected = match segment.permissions {
                 Permissions::ReadExecute => (false, true),
                 Permissions::Read => (false, false),
@@ -45,13 +49,17 @@ pub fn run() {
             page += 4096;
         }
     }
-    drop(context);
     for segment in plan.segments() {
         assert!(
-            memory::user_access(segment.pages().0).is_none(),
-            "teardown unmaps"
+            memory::user_access(kernel_root, segment.pages().0).is_none(),
+            "user pages must not appear in the kernel's own table"
         );
     }
+    drop(context);
+    let after = memory::stats().expect("memory stats");
+    assert_eq!(after.user_pages, before.user_pages, "teardown unmaps");
+    assert_eq!(after.frames_in_use, before.frames_in_use, "teardown frees");
+    assert_eq!(after.address_spaces, before.address_spaces);
 
     assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));
     assert_eq!(loader::run_ramdisk_program(), Ok(UserReturn::Exited(42)));

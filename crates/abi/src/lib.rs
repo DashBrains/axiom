@@ -124,10 +124,22 @@ pub enum ObjectKind {
     Channel = 2,
     MemoryRegion = 3,
     Console = 4,
+    /// A user process: address space, thread, and its own handle table.
+    Process = 5,
+    Thread = 6,
+    AddressSpace = 7,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 4] = [Self::Task, Self::Channel, Self::MemoryRegion, Self::Console];
+    pub const ALL: [Self; 7] = [
+        Self::Task,
+        Self::Channel,
+        Self::MemoryRegion,
+        Self::Console,
+        Self::Process,
+        Self::Thread,
+        Self::AddressSpace,
+    ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -135,6 +147,9 @@ impl ObjectKind {
             2 => Some(Self::Channel),
             3 => Some(Self::MemoryRegion),
             4 => Some(Self::Console),
+            5 => Some(Self::Process),
+            6 => Some(Self::Thread),
+            7 => Some(Self::AddressSpace),
             _ => None,
         }
     }
@@ -195,6 +210,15 @@ pub mod syscall {
     pub const WRITE: u64 = 1;
     /// `exit(code)`: ends the calling user context; never returns.
     pub const EXIT: u64 = 2;
+    /// `close(handle)`: closes a handle in the caller's table.
+    pub const CLOSE: u64 = 3;
+    /// `duplicate(handle, rights)`: a new handle to the same object with
+    /// `rights`, a subset of the source's (which must hold `DUPLICATE`);
+    /// returns the new handle in `rdx`.
+    pub const DUPLICATE: u64 = 4;
+    /// `yield()`: gives up the CPU. With no other runnable thread (M9), it
+    /// returns immediately.
+    pub const YIELD: u64 = 5;
     /// Largest `length` accepted by `write`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -275,7 +299,7 @@ mod tests {
             assert_eq!(kind.index(), position);
         }
         assert_eq!(ObjectKind::from_u8(0), None);
-        assert_eq!(ObjectKind::from_u8(5), None);
+        assert_eq!(ObjectKind::from_u8(8), None);
     }
 
     #[test]

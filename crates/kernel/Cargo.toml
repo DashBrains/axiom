@@ -20,6 +20,7 @@ abi = { path = "../abi" }
 elf-check = { path = "../elf-check" }
 bootloader_api = "=0.11.17"
 handle-table = { path = "../handle-table" }
+object-arena = { path = "../object-arena" }
 linked_list_allocator = { version = "=0.10.6", default-features = false }
 shell-core = { path = "../shell-core" }
 spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
@@ -41,3 +42,5 @@ test-user = ["qemu-test"]
 test-user-negative = ["qemu-test"]
 test-elf = ["qemu-test"]
 test-elf-malformed = ["qemu-test"]
+test-process = ["qemu-test"]
+test-handles = ["qemu-test"]

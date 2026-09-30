@@ -1,0 +1,8 @@
+[package]
+name = "object-arena"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bounded, reference-counted object arena with generation-checked ids"
+
+[dependencies]

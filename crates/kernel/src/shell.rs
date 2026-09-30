@@ -84,15 +84,20 @@ fn uptime(inv: &mut Invocation<'_, Kernel>) {
 
 fn objects(inv: &mut Invocation<'_, Kernel>) {
     let stats = objects::stats();
+    let handles = stats.handles;
     let _ = writeln!(
         inv.out,
-        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {})",
-        stats.in_use,
-        stats.capacity,
-        stats.count(ObjectKind::Console),
-        stats.count(ObjectKind::Task),
-        stats.count(ObjectKind::MemoryRegion),
-        stats.count(ObjectKind::Channel)
+        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}); {} objects live",
+        handles.in_use,
+        handles.capacity,
+        handles.count(ObjectKind::Console),
+        handles.count(ObjectKind::Task),
+        handles.count(ObjectKind::MemoryRegion),
+        handles.count(ObjectKind::Channel),
+        handles.count(ObjectKind::Process),
+        handles.count(ObjectKind::Thread),
+        handles.count(ObjectKind::AddressSpace),
+        stats.live_objects
     );
 }
 

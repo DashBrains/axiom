@@ -1,12 +1,20 @@
-//! Kernel paging on top of the bootloader's page tables.
+//! Kernel paging on top of the bootloader's page tables, plus per-process
+//! address spaces (ADR 0011).
 //!
 //! The bootloader maps all physical memory at a fixed offset, and page tables
-//! are reached through that mapping. Kernel mappings are add-only (the heap,
-//! the ring-0 entry stack), and the bootloader's are never changed. The only
-//! mappings ever removed are user pages, inside the user window (ADR 0009).
+//! are reached through that mapping. The kernel's own hierarchy (the boot
+//! CR3) holds only kernel mappings. Those are add-only (the heap, the ring-0
+//! stack pool), and the bootloader's are never changed.
+//!
+//! Each address space has its own level-4 table. Its kernel half (entries
+//! 256–511) is a copy of the kernel's entries, which point at the same
+//! lower-level tables. Its user half holds only the user window. Once the
+//! first address space exists, the kernel half is frozen: new kernel
+//! mappings may only go under level-4 entries that already exist, so every
+//! address space keeps seeing every kernel mapping (invariant P6).
 
 use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::mapper::{MapToError, UnmapError};
+use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{
     FrameAllocator as TableFrameSource, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
     PhysFrame, Size4KiB, Translate,
@@ -18,6 +26,9 @@ use abi::user;
 use crate::memory::{Frame, FrameAllocator};
 
 const PAGE_SIZE: usize = 4096;
+/// First level-4 index of the kernel (upper canonical) half.
+const KERNEL_HALF: usize = 256;
+const ENTRIES: usize = 512;
 
 /// Permissions of a page mapped into the user window (invariant U2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +49,17 @@ pub struct UserAccess {
     pub executable: bool,
 }
 
+/// What destroying an address space gave back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// User pages unmapped and freed.
+    pub pages: u64,
+    /// Page-table frames freed, including the level-4 table.
+    pub tables: u64,
+    /// Frames the allocator refused (leaked, never reused).
+    pub refused: u64,
+}
+
 /// Reasons a page-table update is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapError {
@@ -53,11 +75,28 @@ pub enum MapError {
     OutOfFrames,
     /// The page to unmap is not mapped.
     NotMapped,
+    /// A new kernel-half level-4 entry was requested after address spaces
+    /// started sharing the kernel half (P6).
+    KernelHalfFrozen,
+    /// The address space is the active one, or the kernel's own.
+    InUse,
 }
 
-/// The active page-table hierarchy. At most one exists.
+fn map_to_error(error: MapToError<Size4KiB>) -> MapError {
+    match error {
+        MapToError::FrameAllocationFailed => MapError::OutOfFrames,
+        MapToError::ParentEntryHugePage => MapError::HugePage,
+        MapToError::PageAlreadyMapped(_) => MapError::AlreadyMapped,
+    }
+}
+
+/// The kernel's page-table hierarchy and access to address spaces. At most
+/// one exists.
 pub struct KernelPageTable {
     mapper: OffsetPageTable<'static>,
+    /// Physical address of the kernel's own level-4 table (the boot CR3).
+    kernel_root: u64,
+    kernel_half_frozen: bool,
 }
 
 impl KernelPageTable {
@@ -78,10 +117,19 @@ impl KernelPageTable {
         // SAFETY: every page-table frame is reachable at `offset + phys`
         // through the same complete physical-memory mapping.
         let mapper = unsafe { OffsetPageTable::new(root_table, offset) };
-        Ok(Self { mapper })
+        Ok(Self {
+            mapper,
+            kernel_root: root.start_address().as_u64(),
+            kernel_half_frozen: false,
+        })
     }
 
-    /// Physical address backing `virt`, if mapped.
+    /// Physical address of the kernel's own level-4 table.
+    pub fn kernel_root(&self) -> u64 {
+        self.kernel_root
+    }
+
+    /// Physical address backing `virt` in the kernel's own tables, if mapped.
     pub fn translate(&self, virt: u64) -> Option<u64> {
         let virt = VirtAddr::try_new(virt).ok()?;
         self.mapper.translate_addr(virt).map(PhysAddr::as_u64)
@@ -89,7 +137,8 @@ impl KernelPageTable {
 
     /// Maps the 4 KiB page at `virt` to `frame` as kernel-only, writable,
     /// no-execute data. Intermediate tables come from `frames`. Refuses to
-    /// replace an existing mapping.
+    /// replace an existing mapping, and, once the kernel half is frozen, to
+    /// create a new kernel-half level-4 entry (P6).
     pub fn map_data_page(
         &mut self,
         virt: u64,
@@ -97,11 +146,15 @@ impl KernelPageTable {
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
         let virt = VirtAddr::try_new(virt).map_err(|_| MapError::InvalidAddress)?;
+        if self.kernel_half_frozen
+            && usize::from(virt.p4_index()) >= KERNEL_HALF
+            && !self.level_4_entry_present(u16::from(virt.p4_index()))
+        {
+            return Err(MapError::KernelHalfFrozen);
+        }
         let page =
             Page::<Size4KiB>::from_start_address(virt).map_err(|_| MapError::InvalidAddress)?;
-        let phys =
-            PhysAddr::try_new(frame.start_address()).map_err(|_| MapError::InvalidAddress)?;
-        let phys = PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)?;
+        let phys = physical_frame(&frame)?;
         let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
         // SAFETY: `frame` is exclusively owned (see `Frame`) and passes to
         // this mapping for the kernel's lifetime; `map_to` refuses to replace
@@ -111,22 +164,18 @@ impl KernelPageTable {
             self.mapper
                 .map_to(page, phys, flags, &mut TableFrames(frames))
         }
-        .map_err(|error| match error {
-            MapToError::FrameAllocationFailed => MapError::OutOfFrames,
-            MapToError::ParentEntryHugePage => MapError::HugePage,
-            MapToError::PageAlreadyMapped(_) => MapError::AlreadyMapped,
-        })?;
+        .map_err(map_to_error)?;
         flush.flush();
         Ok(())
     }
-}
 
-impl KernelPageTable {
-    /// Whether level-4 entry `index` is present.
+    /// Whether level-4 entry `index` of the kernel's own table is present.
     pub fn level_4_entry_present(&self, index: u16) -> bool {
-        self.mapper.level_4_table()[usize::from(index)]
-            .flags()
-            .contains(PageTableFlags::PRESENT)
+        self.mapper
+            .level_4_table()
+            .iter()
+            .nth(usize::from(index))
+            .is_some_and(|entry| entry.flags().contains(PageTableFlags::PRESENT))
     }
 
     /// Runs `fill` on the contents of `frame` through the physical-memory
@@ -141,25 +190,49 @@ impl KernelPageTable {
         fill(bytes);
     }
 
-    /// Maps `frame` at `virt` in the user window with `kind` permissions
-    /// (invariants U1, U2). Parent tables get `USER_ACCESSIBLE`, so the leaf's
-    /// flags alone decide access. Refuses addresses outside the window and
-    /// pages that are already mapped.
+    /// Creates an address space: a fresh level-4 table whose kernel half
+    /// copies the kernel's entries and whose user half is empty. Freezes the
+    /// kernel half (P6). Returns the table's physical address.
+    pub fn create_address_space(&mut self, frames: &mut FrameAllocator) -> Result<u64, MapError> {
+        let frame = frames.allocate().ok_or(MapError::OutOfFrames)?;
+        let root = frame.start_address();
+        let offset = self.mapper.phys_offset();
+        // SAFETY: the frame was just handed out, so its token is the only
+        // reference to it; the physical alias maps it at `offset + root`, and
+        // it is distinct from the kernel's level-4 table read below.
+        let table = unsafe { &mut *(offset + root).as_mut_ptr::<PageTable>() };
+        table.zero();
+        let kernel = self.mapper.level_4_table();
+        for (target, source) in table.iter_mut().zip(kernel.iter()).skip(KERNEL_HALF) {
+            *target = source.clone();
+        }
+        self.kernel_half_frozen = true;
+        // The frame now belongs to the address space (its token goes out of
+        // scope here); `destroy_address_space` reclaims it.
+        Ok(root)
+    }
+
+    /// Maps `frame` at `virt` in the user window of the address space `root`
+    /// with `kind` permissions (U1, U2). Parent tables get
+    /// `USER_ACCESSIBLE`. Refuses addresses outside the window and pages
+    /// that are already mapped.
     pub fn map_user_page(
         &mut self,
+        root: u64,
         virt: u64,
         frame: Frame,
         kind: UserPage,
         frames: &mut FrameAllocator,
     ) -> Result<(), MapError> {
+        if root == self.kernel_root {
+            return Err(MapError::InUse);
+        }
         if !user::is_page(virt) {
             return Err(MapError::InvalidAddress);
         }
         let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(virt))
             .map_err(|_| MapError::InvalidAddress)?;
-        let phys =
-            PhysAddr::try_new(frame.start_address()).map_err(|_| MapError::InvalidAddress)?;
-        let phys = PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)?;
+        let phys = physical_frame(&frame)?;
         let base = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let flags = match kind {
             UserPage::Code => base,
@@ -167,12 +240,21 @@ impl KernelPageTable {
             UserPage::ReadOnly => base | PageTableFlags::NO_EXECUTE,
         };
         let parent_flags = base | PageTableFlags::WRITABLE;
-        // SAFETY: `virt` is in the user window, which no kernel mapping uses
-        // (U1), and `map_to_with_table_flags` refuses to replace an existing
-        // mapping. `frame` is exclusively owned and has been initialized by the
-        // caller (U3); intermediate tables come from unused frames.
+        let offset = self.mapper.phys_offset();
+        // SAFETY: `root` is an address-space level-4 table (the caller only
+        // passes roots from `create_address_space`), reached through the
+        // physical alias. `&mut self` excludes any other page-table access,
+        // and a user-window address only walks that table's entry 1 subtree,
+        // never the shared kernel half.
+        let table = unsafe { &mut *(offset + root).as_mut_ptr::<PageTable>() };
+        // SAFETY: as above; the alias maps every table at `offset + phys`.
+        let mut mapper = unsafe { OffsetPageTable::new(table, offset) };
+        // SAFETY: the window is only ever mapped in address spaces (U1), and
+        // `map_to_with_table_flags` refuses to replace an existing mapping.
+        // `frame` is exclusively owned and initialized (U3); intermediate
+        // tables come from unused frames.
         let flush = unsafe {
-            self.mapper.map_to_with_table_flags(
+            mapper.map_to_with_table_flags(
                 page,
                 phys,
                 flags,
@@ -180,36 +262,17 @@ impl KernelPageTable {
                 &mut TableFrames(frames),
             )
         }
-        .map_err(|error| match error {
-            MapToError::FrameAllocationFailed => MapError::OutOfFrames,
-            MapToError::ParentEntryHugePage => MapError::HugePage,
-            MapToError::PageAlreadyMapped(_) => MapError::AlreadyMapped,
-        })?;
+        .map_err(map_to_error)?;
+        // If `root` is not active, this invalidation is harmless; its TLB
+        // entries were dropped when CR3 last switched away from it.
         flush.flush();
         Ok(())
     }
 
-    /// Unmaps a user page. Its frame is not returned to the allocator (frames
-    /// are never reused before M9), so it cannot become aliased.
-    pub fn unmap_user_page(&mut self, virt: u64) -> Result<(), MapError> {
-        if !user::is_page(virt) {
-            return Err(MapError::InvalidAddress);
-        }
-        let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(virt))
-            .map_err(|_| MapError::InvalidAddress)?;
-        let (_frame, flush) = self.mapper.unmap(page).map_err(|error| match error {
-            UnmapError::PageNotMapped => MapError::NotMapped,
-            UnmapError::ParentEntryHugePage => MapError::HugePage,
-            UnmapError::InvalidFrameAddress(_) => MapError::InvalidAddress,
-        })?;
-        flush.flush();
-        Ok(())
-    }
-
-    /// Effective user access to the page containing `virt`: `None` unless
-    /// every level of the walk is present and user-accessible and the leaf is
-    /// a 4 KiB page (invariant U6).
-    pub fn user_access(&self, virt: u64) -> Option<UserAccess> {
+    /// Effective user access to the page containing `virt` in the address
+    /// space `root`. `None` unless every level of the walk is present and
+    /// user-accessible and the leaf is a 4 KiB page (U6).
+    pub fn user_access(&self, root: u64, virt: u64) -> Option<UserAccess> {
         let virt = VirtAddr::try_new(virt).ok()?;
         let offset = self.mapper.phys_offset();
         let indices = [
@@ -223,8 +286,12 @@ impl KernelPageTable {
             writable: true,
             executable: true,
         };
-        let mut table: &PageTable = self.mapper.level_4_table();
+        let mut table_phys = root;
         for (level, index) in indices.into_iter().enumerate() {
+            // SAFETY: `table_phys` is `root` or a present, non-huge entry's
+            // next-level table, which the physical alias maps; the shared
+            // borrow of `self` keeps the tables from changing meanwhile.
+            let table = unsafe { &*(offset + table_phys).as_ptr::<PageTable>() };
             let entry = &table[index];
             let flags = entry.flags();
             if !flags.contains(required) || flags.contains(PageTableFlags::HUGE_PAGE) {
@@ -235,21 +302,151 @@ impl KernelPageTable {
             if level == indices.len() - 1 {
                 return Some(access);
             }
-            let next = offset + entry.addr().as_u64();
-            // SAFETY: a present, non-huge entry above level 1 points at a page
-            // table, which the physical alias maps at `offset + phys`; the
-            // shared borrow of `self` keeps the tables from changing meanwhile.
-            table = unsafe { &*next.as_ptr::<PageTable>() };
+            table_phys = entry.addr().as_u64();
         }
         None
     }
+
+    /// Physical frame backing the user page at `virt` in `root`, if mapped
+    /// user-accessible (test kernels: shows address spaces don't share
+    /// user frames).
+    #[cfg(feature = "qemu-test")]
+    pub fn user_frame(&self, root: u64, virt: u64) -> Option<u64> {
+        self.user_access(root, virt)?;
+        let offset = self.mapper.phys_offset();
+        let virt = VirtAddr::try_new(virt).ok()?;
+        let mut table_phys = root;
+        for index in [
+            virt.p4_index(),
+            virt.p3_index(),
+            virt.p2_index(),
+            virt.p1_index(),
+        ] {
+            // SAFETY: `user_access` just proved every level present and
+            // non-huge; the tables are reached through the physical alias.
+            let table = unsafe { &*(offset + table_phys).as_ptr::<PageTable>() };
+            table_phys = table[index].addr().as_u64();
+        }
+        Some(table_phys)
+    }
+
+    /// Whether `root`'s kernel half is identical to the kernel's (P6).
+    #[cfg(feature = "qemu-test")]
+    pub fn kernel_half_matches(&self, root: u64) -> bool {
+        let offset = self.mapper.phys_offset();
+        // SAFETY: `root` is an address-space level-4 table reached through
+        // the physical alias; the shared borrow of `self` keeps it unchanged.
+        let table = unsafe { &*(offset + root).as_ptr::<PageTable>() };
+        let kernel = self.mapper.level_4_table();
+        table
+            .iter()
+            .zip(kernel.iter())
+            .skip(KERNEL_HALF)
+            .all(|(a, b)| a.addr() == b.addr() && a.flags() == b.flags())
+    }
+
+    /// Destroys the inactive address space `root`: frees every user page,
+    /// every user-half page table, and the level-4 table (ADR 0011, F2).
+    /// The shared kernel half is never touched.
+    pub fn destroy_address_space(
+        &mut self,
+        root: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<Reclaimed, MapError> {
+        let (active, _) = Cr3::read();
+        if root == self.kernel_root || root == active.start_address().as_u64() {
+            return Err(MapError::InUse);
+        }
+        let offset = self.mapper.phys_offset();
+        let mut reclaimed = Reclaimed::default();
+        // SAFETY: `root` is an inactive address-space table (checked above;
+        // switching CR3 away from it already dropped its TLB entries), reached
+        // through the physical alias; `&mut self` excludes other access.
+        let level_4 = unsafe { &mut *(offset + root).as_mut_ptr::<PageTable>() };
+        for entry in level_4.iter_mut().take(KERNEL_HALF) {
+            if entry.flags().contains(PageTableFlags::PRESENT) {
+                free_subtree(offset, entry.addr().as_u64(), 3, frames, &mut reclaimed);
+                entry.set_unused();
+            }
+        }
+        free_frame(root, frames, &mut reclaimed, false);
+        Ok(reclaimed)
+    }
+
+    /// Makes `root` the active hierarchy.
+    ///
+    /// # Safety
+    ///
+    /// `root` must be the kernel's own table or a live address space whose
+    /// kernel half matches the kernel's, so the running code, stack, and data
+    /// stay mapped across the switch.
+    pub unsafe fn activate(&self, root: u64) -> Result<(), MapError> {
+        let frame = PhysFrame::from_start_address(
+            PhysAddr::try_new(root).map_err(|_| MapError::InvalidAddress)?,
+        )
+        .map_err(|_| MapError::InvalidAddress)?;
+        let (_, flags) = Cr3::read();
+        // SAFETY: forwarded from this function's contract; writing CR3 also
+        // flushes every non-global TLB entry, including all user pages.
+        unsafe { Cr3::write(frame, flags) };
+        Ok(())
+    }
+}
+
+/// Frees the page table at `table_phys` (level 3, 2, or 1) and everything
+/// below it: leaf frames at level 1, then the table itself.
+fn free_subtree(
+    offset: VirtAddr,
+    table_phys: u64,
+    level: u8,
+    frames: &mut FrameAllocator,
+    reclaimed: &mut Reclaimed,
+) {
+    // SAFETY: `table_phys` came from a present entry of an inactive,
+    // exclusively accessed address space (see `destroy_address_space`).
+    let table = unsafe { &mut *(offset + table_phys).as_mut_ptr::<PageTable>() };
+    for entry in table.iter_mut().take(ENTRIES) {
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        let next = entry.addr().as_u64();
+        if flags.contains(PageTableFlags::HUGE_PAGE) {
+            // Never created in the user window; leave it rather than guess.
+            reclaimed.refused += 1;
+        } else if level == 1 {
+            free_frame(next, frames, reclaimed, true);
+        } else {
+            free_subtree(offset, next, level - 1, frames, reclaimed);
+        }
+        entry.set_unused();
+    }
+    free_frame(table_phys, frames, reclaimed, false);
+}
+
+fn free_frame(start: u64, frames: &mut FrameAllocator, reclaimed: &mut Reclaimed, page: bool) {
+    // SAFETY: the frame was handed out by the allocator for this address
+    // space (a user page or one of its tables), its only mapping or parent
+    // entry is being cleared, the space is inactive so no TLB entry refers to
+    // it, and no other token exists for it (F4).
+    let frame = unsafe { Frame::reclaim(start) };
+    match frames.free(frame) {
+        Ok(()) if page => reclaimed.pages += 1,
+        Ok(()) => reclaimed.tables += 1,
+        Err(_) => reclaimed.refused += 1,
+    }
+}
+
+fn physical_frame(frame: &Frame) -> Result<PhysFrame, MapError> {
+    let phys = PhysAddr::try_new(frame.start_address()).map_err(|_| MapError::InvalidAddress)?;
+    PhysFrame::from_start_address(phys).map_err(|_| MapError::InvalidAddress)
 }
 
 /// Supplies intermediate page-table frames from the kernel frame allocator.
 struct TableFrames<'a>(&'a mut FrameAllocator);
 
-// SAFETY: `FrameAllocator` hands out each usable frame at most once, so every
-// frame returned here is unused; it becomes a page table permanently.
+// SAFETY: `FrameAllocator` hands out each frame to one owner at a time (F2),
+// so every frame returned here is unused; it becomes a page table.
 unsafe impl TableFrameSource<Size4KiB> for TableFrames<'_> {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
         let frame = self.0.allocate()?;

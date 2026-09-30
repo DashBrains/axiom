@@ -1,19 +1,21 @@
 //! Static ELF loading from the boot ramdisk (M8; ADR 0010; invariants
 //! U10–U12).
 //!
-//! `load` validates the whole image with `elf-check` before mapping
-//! anything. It then maps each segment page by page (R+X, R, or R+W+NX),
-//! copies the file bytes and leaves the rest zeroed (BSS), and maps the
-//! guarded user stack. The program is entered through M7's `run_at`, with a
-//! WRITE-only console handle in `rdi`.
+//! `process::spawn` validates the whole image with `elf-check` before
+//! allocating anything. It then maps each segment page by page (R+X, R, or
+//! R+W+NX) into the new address space, copies the file bytes and leaves the
+//! rest zeroed (BSS), and maps the guarded user stack. The program runs, when
+//! waited for, with a WRITE-only console handle in `rdi`.
 
 use abi::{AxiomError, Rights, user};
 use bootloader_api::BootInfo;
-use elf_check::{ElfError, Permissions, Policy, Segment};
+use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use spin::Once;
 
 use crate::arch::paging::UserPage;
 use crate::arch::ring3::UserReturn;
+use crate::memory;
+use crate::process::{self, ProgramImage};
 use crate::usermode::{self, UserContext};
 
 /// Largest number of pages a program's segments may use.
@@ -76,23 +78,24 @@ pub fn policy() -> Policy<'static> {
     }
 }
 
-/// Validates `image`, then maps it and a user stack into a new context.
-/// Returns the context and the entry point.
+/// Validates `image` and spawns it as a process (not yet run). Returns the
+/// process and its entry point (test kernels).
+#[cfg(feature = "qemu-test")]
 pub fn load(image: &[u8]) -> Result<(UserContext, u64), LoadError> {
     let plan = elf_check::validate(image, &policy()).map_err(LoadError::Invalid)?;
-    let mut context = UserContext::empty();
-    for segment in plan.segments() {
-        map_segment(&mut context, image, segment)?;
-    }
-    context.map_stack()?;
-    Ok((context, plan.entry))
+    let process = process::spawn(ProgramImage::Elf(image), &[])?;
+    Ok((UserContext::from_process(process), plan.entry))
 }
 
-fn map_segment(
-    context: &mut UserContext,
-    image: &[u8],
-    segment: &Segment,
-) -> Result<(), LoadError> {
+/// Maps every segment of a validated `plan` into the address space `root`.
+pub fn map_segments(root: u64, image: &[u8], plan: &LoadPlan) -> Result<(), LoadError> {
+    for segment in plan.segments() {
+        map_segment(root, image, segment)?;
+    }
+    Ok(())
+}
+
+fn map_segment(root: u64, image: &[u8], segment: &Segment) -> Result<(), LoadError> {
     let kind = match segment.permissions {
         Permissions::ReadExecute => UserPage::Code,
         Permissions::Read => UserPage::ReadOnly,
@@ -106,7 +109,7 @@ fn map_segment(
         // The part of this page backed by file bytes; the rest stays zero.
         let start = segment.vaddr.max(page);
         let stop = file_end.min(page_end);
-        context.map_page(page, kind, |bytes| {
+        memory::map_user_page(root, page, kind, |bytes| {
             if start < stop {
                 let source = segment.file_offset + (start - segment.vaddr);
                 let length = stop - start;
@@ -116,7 +119,8 @@ fn map_segment(
                     to.copy_from_slice(from);
                 }
             }
-        })?;
+        })
+        .map_err(|error| LoadError::Map(error.into()))?;
         page = page_end;
     }
     Ok(())
@@ -128,9 +132,15 @@ pub fn run_ramdisk_program() -> Result<UserReturn, LoadError> {
     run_image(image)
 }
 
-/// Loads `image` and runs it with a WRITE-only console handle.
+/// Spawns `image` with a WRITE-only console handle, waits for it, and
+/// destroys it.
 pub fn run_image(image: &[u8]) -> Result<UserReturn, LoadError> {
-    let (mut context, entry) = load(image)?;
-    let console = context.delegate_console(Rights::WRITE)?;
-    Ok(context.run_at(entry, [u64::from(console.to_raw()), 0, 0, 0])?)
+    let console = crate::objects::boot_handles()
+        .ok_or(LoadError::Map(AxiomError::Busy))?
+        .console;
+    let process = process::spawn(ProgramImage::Elf(image), &[(console, Rights::WRITE)])?;
+    let context = UserContext::from_process(process);
+    let result = process::wait(process);
+    drop(context);
+    Ok(result?)
 }

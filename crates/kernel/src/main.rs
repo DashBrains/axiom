@@ -15,6 +15,7 @@ mod console;
 mod loader;
 mod memory;
 mod objects;
+mod process;
 #[cfg(feature = "qemu-test")]
 mod qemu_tests;
 mod shell;

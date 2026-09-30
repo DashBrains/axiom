@@ -12,24 +12,32 @@ changing memory, paging, allocation, or interrupt code.
   frame that overlaps a non-usable region, even if the firmware map has
   overlapping entries. Enforced in `memory/frame.rs`; checked by the
   `memory` test case, which exhausts the allocator.
-- **F2 — Each frame is handed out at most once.** The allocator walks the map
-  monotonically and never revisits a frame. There is no frame deallocation
-  yet: once handed out, a frame belongs to its owner for the kernel's
-  lifetime. Checked by the `memory` test with a bitmap over every frame
-  handed out, including the heap's frames.
+- **F2 — Each frame has at most one owner at a time.** A frame is handed
+  out either fresh (the cursor walks the map monotonically) or from the free
+  list. It returns to the free list only through `FrameAllocator::free`,
+  called by its owner once no mapping refers to it and no TLB entry can (ADR
+  0011). Checked by the `memory` case (no duplicates while exhausting the
+  allocator) and the `process` case (frames in use return to baseline after
+  every cycle).
 - **F3 — Reserved memory is never allocatable.** The kernel image, kernel
   stack, boot info, bootloader page tables, framebuffer, and all firmware
   regions are non-usable in the memory map, so F1 excludes them. The `memory`
   test translates probes in kernel code, kernel data, the kernel stack, and
   boot info, and requires each frame to lie outside every usable region.
-- **F4 — Ownership is a token.** A `memory::Frame` can only be created by the
-  allocator and is neither `Copy` nor `Clone`. Code that maps or stores a
-  frame consumes the token, and dropping a token leaks the frame instead of
-  freeing it.
+- **F4 — Ownership is a token.** A `memory::Frame` is created only by the
+  allocator, or rebuilt by `Frame::reclaim` (unsafe) in page-table teardown
+  for a frame just unmapped from its only mapping. It is neither `Copy` nor
+  `Clone`, and at most one token exists per frame. Mapping or storing a frame
+  consumes the token. `free` takes it back; dropping it leaks the frame, which
+  is safe.
 - **F5 — One allocator per memory map.** `FrameAllocator::new` is `unsafe`
   and is called only from `memory::init`, under the `MEMORY` lock, when no
   allocator exists.
 
+- **F6 — Frees are checked.** `free` refuses frame 0, a frame outside every
+  usable region or overlapping a reserved one, a frame already on the free
+  list (a double free), and any frame once the list's 1,024 entries are full.
+  A refused frame is leaked, never reused, and counted.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
@@ -45,18 +53,31 @@ changing memory, paging, allocation, or interrupt code.
   `map_data_page` and `map_user_page` fail with `MapError::AlreadyMapped`
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
-  The only removals are user pages inside the user window
-  (`unmap_user_page`, which refuses any other address) at user-context
-  teardown (U9).
+  User mappings live only in address spaces and are removed only when their
+  address space is destroyed (U9).
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 256 KiB) is mapped once in `memory::init` to 64 fresh
-  frames and never unmapped. Entry 510 also holds the ring-0 entry stack
-  (U4), which is likewise permanent and has an unmapped guard page below it.
+  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
+  stacks of 4 pages, each with an unmapped guard page. The pool is mapped once
+  by `usermode::init` and never unmapped; slots are reused.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
   called only from `memory::init` when no other `KernelPageTable` exists. All
   later page-table changes go through the instance stored in `MEMORY`.
 
+- **P6 — Every address space shares one kernel half.**
+  - `create_address_space` copies the kernel's level-4 entries 256–511 into
+    each new table. Those point at the same lower-level tables, so kernel
+    mappings added under existing entries appear everywhere.
+  - Once the first address space exists, `map_data_page` refuses to create a
+    new kernel-half level-4 entry (`KernelHalfFrozen`).
+  - Address spaces do not receive entry 0 (the bootloader's identity
+    mappings) or any other user-half kernel entry.
+  - Checked by the `process` case (`kernel_half_matches`).
+- **P7 — Only known roots are activated.** `memory::activate` switches CR3
+  only to the kernel's own table or a live address space, and teardown
+  refuses the active root. Leaving a program always switches back to the
+  kernel's table.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
@@ -84,10 +105,11 @@ changing memory, paging, allocation, or interrupt code.
   None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
   deadlock on memory state held by the code they interrupted. IRQ handlers are
   stricter still (I1).
-- **A6 — Lock order.** Code that holds `MEMORY` may take the heap lock
-  (`memory::stats`), but never the reverse. The global allocator takes only
-  the heap lock.
-
+- **A6 — Lock order.** `OBJECTS` (the object arena and kernel handle table),
+  then `MEMORY`, then the heap lock or the console lock. Code holding `MEMORY`
+  may take the heap lock (`memory::stats`), but never the reverse. The global
+  allocator takes only the heap lock. Object destruction that needs `MEMORY`
+  runs after `OBJECTS` is released (O3).
 ## Interrupt context
 
 - **I1 — IRQ handlers only touch atomics and the PIC.**
@@ -170,23 +192,25 @@ changing memory, paging, allocation, or interrupt code.
   so the raw value 0 is never valid. Close bumps the slot's generation. A slot
   whose generation would wrap past 65535 is retired permanently rather than
   reused. Checked by the stale-reuse and wraparound host tests.
-- **H4 — Rights never increase.** Duplicate within a table, and delegation
-  into another table (`delegate_to`), both require `DUPLICATE` on the source
-  and grant a subset of the source's rights. Anything else is `AccessDenied`
-  and allocates nothing. A delegated handle is valid only in its destination
-  table. Checked by the `handle-table` host tests and the `user-negative`
-  case.
+- **H4 — Rights never increase.** Duplicate within a table (the kernel API and
+  the `duplicate` syscall), delegation into another table (`delegate_to`), and
+  every `spawn` grant all require `DUPLICATE` on the source and grant a subset
+  of its rights. Anything else is `AccessDenied` and allocates nothing.
+  Unknown rights bits in a syscall are `InvalidArgument`. A delegated handle
+  is valid only in its destination table. Checked by the `handle-table` host
+  tests and the `user-negative`, `process`, and `handles` cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
   (boot, `objects::stats`), never from interrupt, exception, or panic paths.
   No other lock is held while it is taken, and `objects` copies the statistics
   out before printing.
-- **H7 — No liveness or revocation yet.** The boot objects (console, shell
-  task, heap) live forever. Closing a handle affects only that handle: it does
-  not destroy the object or revoke duplicates. ARCHITECTURE.md §4 step 5 is
-  not implemented.
-
+- **H7 — Liveness, but no revocation.** Objects are reference-counted (the
+  O-series): closing a handle drops one reference, and the last one destroys
+  the object. Closing a handle never revokes other handles to the same object.
+  The boot objects (console, shell task, heap) are held by the kernel table
+  and never destroyed. ARCHITECTURE.md §4 step 5 (revocation) is not
+  implemented.
 ## User mode
 
 Established in M7 (ADR 0009). The `user` and `user-negative` QEMU cases and
@@ -194,9 +218,11 @@ the `abi`/`handle-table` host tests check these rules.
 
 - **U1 — The user window is the only user-accessible memory.**
   - The window is `[0x0000_0080_0000_0000, 0x0000_0080_4000_0000)`, all in
-    level-4 entry 1, which the kernel and bootloader leave unused.
-  - Only pages inside it are ever mapped with `USER_ACCESSIBLE`. Every kernel
-    mapping, the heap, and the physical alias stay supervisor-only.
+    level-4 entry 1.
+  - User pages exist only in address spaces, never in the kernel's own table,
+    whose entry 1 stays empty.
+  - Only pages inside the window are ever mapped `USER_ACCESSIBLE`. Every
+    kernel mapping, the heap, and the physical alias stay supervisor-only.
   - `abi::user::range` is the single overflow-safe window check.
 - **U2 — W^X for user pages.** User code pages are present, user, and
   executable, but not writable. Read-only pages (ELF rodata) are neither
@@ -213,36 +239,40 @@ the `abi`/`handle-table` host tests check these rules.
   TSS has no I/O bitmap, so privileged instructions raise #GP (checked by
   the `user-negative` case). `TSS.RSP0` points at a dedicated 16 KiB ring-0
   entry stack with an unmapped guard page below it.
-- **U5 — No kernel locks are held in ring 3.** The caller of `enter_user`
-  holds no lock while user code runs. One user context runs at a time.
+- **U5 — No kernel locks are held in ring 3.** The caller of `run_thread`
+  (via `process::wait`) holds no lock while user code runs. One thread runs
+  at a time.
 - **U6 — Syscalls validate everything before acting.** For `write`, that
   means the handle (through the caller's own table), the length bound, the
   window range, and user-present mappings at all four levels. Only then is
   anything copied. Unknown syscall numbers return `InvalidArgument`.
-- **U7 — Validated user pages cannot fault mid-copy.** On one CPU, with one
-  context and no unmapping while its syscall runs, a page validated at the
-  start of a syscall stays mapped until it returns. This is why copies need
-  no exception fix-ups.
+- **U7 — Validated user pages cannot fault mid-copy.** Syscalls validate
+  against the running process's address space (the active CR3). On one CPU,
+  with one running thread, nothing unmaps its pages while its syscall runs,
+  so a page validated at the start of a syscall stays mapped until it
+  returns. This is why copies need no exception fix-ups.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
   saved frame records its reason in atomics (no locks, no allocation) and
   unwinds to `enter_user`'s caller. The same exceptions from CPL 0 stay
   fatal, and a double fault is always fatal.
-- **U9 — Teardown runs in task context.** When a context ends, its handle
-  table is dropped and its user pages are unmapped by the owning code after
-  the unwind, never inside an exception handler. Unmapped user frames are not
-  reused before M9 (F2), so they cannot be aliased.
+- **U9 — Teardown runs in task context.** When a process is destroyed (its
+  last reference released), its handle table is closed entry by entry
+  (releasing each reference), and its address space and thread lose their
+  references. The address space's pages and tables are freed after CR3 has
+  left it, and the thread's ring-0 stack slot returns to the pool. All of it
+  runs after the unwind, never inside an exception handler.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
   once in `loader::init` and only ever reads it. Every byte of an image is
   treated as hostile until `elf_check::validate` accepts it.
-- **U11 — Validation precedes mapping.** `loader::load` maps nothing until the
-  whole image passes validation: header, program header table, and every
-  `PT_LOAD` segment against the window, the stack reservation, alignment,
-  W^X, page-level overlap, the entry point, and the page budget. A rejected
-  image leaves nothing mapped, and a mapping failure after validation tears
-  down the partial context (U9). Checked by the `elf-check` host tests and
-  the `elf-malformed` case.
+- **U11 — Validation precedes mapping.** `process::spawn` allocates and maps
+  nothing until the whole image passes validation: header, program header
+  table, and every `PT_LOAD` segment against the window, the stack
+  reservation, alignment, W^X, page-level overlap, the entry point, and the
+  page budget. A rejected image leaves every count unchanged, and a failure
+  after validation releases what was created. Checked by the `elf-check` host
+  tests and the `elf-malformed` and `process` cases.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each page's kind comes from the validated segment permissions: R+X →
     code, R → read-only, R+W → data.
@@ -252,3 +282,32 @@ the `abi`/`handle-table` host tests check these rules.
     guard page.
   - Checked by the `elf` case, which compares the hardware-level access of
     every mapped page with the segment's permissions.
+
+## Objects and processes
+
+Established in M9 (ADR 0011). The `object-arena` host tests and the `process`
+and `handles` QEMU cases check these rules.
+
+- **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
+  process), and each process's reference to its address space and thread,
+  owns exactly one arena reference. Creating or duplicating a holder takes a
+  reference, and closing or destroying it drops the reference.
+- **O2 — The last reference destroys; ids then go stale.** `Arena::release`
+  returns the object when its count reaches zero and bumps the slot's
+  generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
+  generation would wrap is retired.
+- **O3 — Destruction happens outside the lock.** Destroyed objects leave the
+  arena under `OBJECTS`, and are finalized after it is released:
+  - a process closes its handles and drops its address space and thread;
+  - an address space frees its frames;
+  - a thread returns its stack slot.
+
+  A bounded worklist follows the chain; overflow leaks (reported), and it
+  never recurses.
+- **O4 — A process is reachable only through handles.** Its kernel handle
+  (READ to wait, ADMIN to configure or delegate) and, while it runs, the
+  `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
+  running process's own table (rule 5).
+- **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
+  stack slot, address space, objects, and delegated references) is owned by
+  the new process on success, or released on failure.

@@ -1,76 +1,81 @@
 # Axiom status
 
 ## Current milestone
-M8 — validated static ELF program: complete
+M9 — process and address-space objects: complete
 
 ## Verified
-- **Prerequisites** (on `4122abf`, before any M8 change): `docs/status.md` recorded M7 complete; `tools/ci.sh all` exit 0 (56 host tests, 11/11 QEMU cases, including every M7 user/fault case).
-- **Process note:** `BUILD_SPEC.md` asks for a plan revision after each accepted milestone. The post-M7 revision was not done; M8 was implemented as currently specified, as requested.
-- **`user-hello` build:** `cargo build -p user-hello`; `llvm-readobj` shows:
-  - `Type: Executable`, `EM_X86_64`, entry `0x8010000090`;
-  - three `PT_LOAD`s on separate pages: R+X at `0x8010000000`, R at `…1000`, R+W at `…2000`;
-  - otherwise only `PT_GNU_RELRO` and `PT_GNU_STACK`; no `PT_INTERP` or `PT_DYNAMIC`;
-  - 14,832 bytes.
-- `cargo test --workspace --exclude kernel` — pass, 80 host tests: `abi` 10, `elf-check` 24 (new), `handle-table` 19, `shell-core` 27. The `elf-check` tests cover:
-  - **Accepted:** a valid 3-segment image (permissions and BSS pages); ignored non-load headers; a segment ending exactly at the window end.
-  - **Header:** truncated header; bad magic, class, endianness, and version (both version fields); `ET_DYN`; `EM_386`; bad `e_phentsize`; program header count 0 and 17.
-  - **Program header table:** partly past the end, starting at the end, and an overflowing offset.
-  - **Segment types:** `PT_DYNAMIC`, `PT_INTERP`, `PT_SHLIB`, and `PT_TLS` rejected; more than 8 loadable segments; no loadable segments.
-  - **Sizes and ranges:** empty segment; `filesz > memsz`; file range past the end; file-offset overflow; address overflow.
-  - **Placement:** below the window, above it, in the kernel half, in low memory, and straddling its end; touching the reserved stack/guard range; misaligned `p_offset`/`p_vaddr`.
-  - **Permissions and overlap:** W+X; byte overlap; page sharing without byte overlap; BSS running into the next segment's page.
-  - **Entry point:** outside every segment, in a R or R+W segment, and one byte past the R+X segment (plus the last valid byte).
-  - **Page budget:** exceeded, and exactly met.
-- `tools/test-serial.sh elf` — pass (33): `test elf: ok, 14832 byte image, 3 segments mapped W^X, entry 0x8010000090, exited 42 twice, kernel responsive`. Nothing is mapped before loading; after loading, every page's hardware-level access matches its segment (R+X, R, R+W+NX); teardown unmaps.
-- `tools/test-serial.sh elf-malformed` — pass (33): six corrupted copies of the real image are rejected with the exact validator error, and nothing is mapped: `BadMagic`, `ProgramHeadersOutOfBounds` (truncated), `WritableAndExecutable`, `OutsideWindow`, `EntryNotExecutable`, `NotExecutable` (`ET_DYN`). The valid image still runs afterwards.
-- `tools/test-serial.sh shell` — pass (0): `usermode` now loads the ramdisk ELF, prints `hello from user mode`, then `usermode: exited with 42`. `user` and `user-negative` (M7) still pass with the embedded test programs, which are now compiled into test kernels only.
-- **Mutation checks** (each reverted; everything passes again):
-  - validator accepting W+X → 1 `elf-check` test fails, and `elf-malformed` fails (status 35);
-  - loader mapping read-only segments writable → the `elf` case fails.
-- `cargo clean` then `tools/ci.sh all` — exit 0: fmt, metadata, 14 clippy runs with `-D warnings` (the workspace plus all 13 kernel test features), 80 host tests, the release image, and 13/13 QEMU cases. `tools/test-serial.sh --release` — 13/13.
-- `tools/run-qemu.sh` driven through stdin (normal image) — `help`; `usermode` ×2 (each `hello from user mode`, exit 42); `objects` (3/64); `mem` (73 → 84 frames after one run); `echo`; `reboot`. No panic or exception.
-- **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF), `tools/ci.sh all`: `ci.sh exit=0`. All checks, 80 host tests, and 13/13 QEMU cases pass; the Linux-built image is also 14,832 bytes and loads the same way, and `24 checks passed` / `6 malformed images rejected`.
-- **Reviewed against `docs/ARCHITECTURE.md`:** §8 (W^X by default; untrusted input validated before use), §9 (native programs use the native ABI only; `user-hello` depends only on `abi`), §15 (least authority: the program receives only a WRITE console handle). There are no conflicts.
+- **Prerequisites** (on `41cdb2f`, before any M9 change): `docs/status.md` recorded M8 complete; `tools/ci.sh all` exit 0 (80 host tests, 13/13 QEMU cases, including every M7 and M8 case).
+- `cargo test --workspace --exclude kernel` — pass, 90 host tests: `abi` 10, `elf-check` 24, `handle-table` 21 (2 new), `object-arena` 8 (new), `shell-core` 27.
+  - **`object-arena`:** insert/get/mutate; the last release returns the object and stales the id (and there is no double release); a reused slot does not revive old ids; invalid ids; a full arena; reference-count overflow; generation wraparound retires the slot; iteration.
+  - **`handle-table`:** `resolve` returns kind, rights, and object; `close_all` returns every object and stales every handle. `close` now returns the object.
+- `tools/test-serial.sh process` — pass (33):
+  - **50 cycles:** each spawns `user-hello` (exit 42), runs an embedded faulting program (#UD contained), and rejects a corrupted ELF. After every step, frames in use, user pages, address spaces, live objects (processes, threads, address spaces), kernel handles, and ring-0 stacks all equal the baseline (101 frames in use, 3 live objects).
+  - **Address spaces:** two live processes have different roots and identical kernel halves (`kernel_half_matches`); the same user virtual page maps to different frames; the kernel's own table has no user pages.
+  - **Waiting:** `wait` returns `Exited(42)`, and again on a second call. After `close`, `wait` returns `InvalidHandle`.
+  - **Staleness and liveness:** once the process's last handle closes, its id is stale. Its thread stays live while a kernel thread handle remains, and goes stale once that is closed. A second close fails.
+  - **Spawn rights:** grants of console WRITE+ADMIN, console ALL, or the heap (no `DUPLICATE`) are refused with `AccessDenied`, leaking nothing.
+- `tools/test-serial.sh handles` — pass (33), 7 checks from ring 3: `duplicate` with a subset (then a write through the copy succeeds); escalation → `AccessDenied`; no `DUPLICATE` right → `AccessDenied`; unknown rights bits → `InvalidArgument`; `close`, then a second close and a write → `InvalidHandle` both; `yield` → OK; console references back to baseline afterwards.
+- **Existing cases migrated to the process model, all passing:**
+  - `user` and `user-negative` (embedded programs now run in processes);
+  - `elf` (permissions read from the process's address space; teardown returns user pages, frames in use, and address spaces to baseline; the kernel table holds no user pages);
+  - `elf-malformed` (a rejected image leaves frames, user pages, and address spaces unchanged);
+  - `shell` (the new `objects` line: `…process 0, thread 0, address space 0); 3 objects live`).
+- **Mutation checks** (each reverted; the cases pass again):
+  - teardown skipping user-page frees → `process` fails at cycle 0 (`frames_in_use: 115` vs `108`, `user_pages: 14` vs `7`);
+  - the `close` syscall keeping its reference → `handles` fails (6/7, console references not back at baseline);
+  - a destroyed process forgetting its thread → `process` fails (`threads: 2` vs `1`, `kernel_stacks: 2` vs `1`).
+- `cargo clean` then `tools/ci.sh all` — exit 0: fmt, metadata, 16 clippy runs with `-D warnings` (the workspace plus all 15 kernel test features), 90 host tests, the release image, and 15/15 QEMU cases. `tools/test-serial.sh --release` — 15/15.
+- `tools/run-qemu.sh` driven through stdin (normal image) — `mem` before (101 frames in use); `usermode` ×2 (each `hello from user mode`, exit 42); `objects` (3 handles, 3 objects live); `mem` after (still 101 frames in use; 125 allocated, 12 free-listed; 0 user pages in 0 address spaces); `echo`; `reboot`. No panic or exception.
+- **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF), `tools/ci.sh all`: `ci.sh exit=0` — all checks, 90 host tests, 15/15 QEMU cases (`test process: ok, 50 spawn/wait/destroy cycles with no leaks`, `test handles: 7 checks passed`).
+- **Reviewed against `docs/ARCHITECTURE.md`:**
+  - §3: the kernel owns address spaces, page tables, and frame ownership;
+  - §4: handles resolve through the holder's own table, and rights reduce on duplicate and transfer;
+  - §7: a process is a composition of an address space, a handle space, and a thread;
+  - §8: frames → address-space mappings; the kernel enforces page-table ownership.
+
+  No conflicts. Liveness is implemented; revocation (§4 step 5) is not.
 
 ## Changed
-- `crates/user-hello/` — new crate (`Cargo.toml`, `build.rs`, `link.ld`, `src/main.rs`): a static `ET_EXEC` at `0x80_1000_0000` that writes through `int 0x80` and exits 42
-- `crates/elf-check/` — new crate (`Cargo.toml`, `src/lib.rs`, `src/tests.rs`): policy-driven validation returning a `LoadPlan`, plus 24 host tests
-- `Cargo.toml`, `Cargo.lock` — add both crates to the workspace
-- `crates/boot-image/src/main.rs` — optional `--ramdisk <file>`
-- `tools/build-image.sh` — builds `user-hello` (same profile) before the kernel and ships it as the ramdisk
-- `crates/kernel/Cargo.toml` — depends on `elf-check`; `test-elf` and `test-elf-malformed` features
-- `crates/kernel/src/loader.rs` — new; ramdisk recording, the load policy, validate-then-map loading (BSS zero-fill), and `run_ramdisk_program`/`run_image`
-- `crates/kernel/src/usermode.rs` — `UserContext::empty`, `map_page`, `map_stack`, `run_at`, and `STACK_REGION`; up to 64 pages per context; the embedded-program paths are test-only
-- `crates/kernel/src/arch/x86_64/paging.rs` — `UserPage::ReadOnly` (R, no-execute)
-- `crates/kernel/src/arch/x86_64/ring3.rs` — the embedded test programs are compiled into test kernels only
-- `crates/kernel/src/main.rs` — `loader::init` at boot
-- `crates/kernel/src/shell.rs` — `usermode` runs the ramdisk ELF
-- `crates/kernel/src/qemu_tests.rs`, `crates/kernel/src/qemu_tests/elf.rs`, `crates/kernel/src/qemu_tests/elf_malformed.rs` — new cases
-- `tools/test-serial.sh` — `elf` and `elf-malformed` cases; the shell session expects the ELF output
-- `docs/adr/0010-static-elf-loading.md` — new
-- `docs/invariants.md` — U2 updated (read-only pages); U10–U12 new
-- `README.md` — `usermode`, new test cases, and layout
+- `crates/object-arena/` — new crate: `Arena<T, N>` and `ObjectId`, with 8 host tests
+- `crates/handle-table/src/lib.rs` — `resolve`, `close_all`; `close` returns the object; 2 new tests
+- `crates/abi/src/lib.rs` — `ObjectKind::{Process, Thread, AddressSpace}` (5–7); syscalls `CLOSE = 3`, `DUPLICATE = 4`, `YIELD = 5`
+- `Cargo.toml`, `Cargo.lock`, `crates/kernel/Cargo.toml` — `object-arena`; `test-process` and `test-handles` features
+- `crates/kernel/src/memory/frame.rs` — free list (1,024), `free` with checks, `Frame::reclaim`, frames in use
+- `crates/kernel/src/arch/x86_64/paging.rs` — per-address-space level-4 tables sharing the kernel half; the kernel-half freeze; `map_user_page`/`user_access` per root; `destroy_address_space` freeing pages and tables; `activate`; test-only `kernel_half_matches` and `user_frame`
+- `crates/kernel/src/memory.rs` — live address-space registry, create/destroy/activate/`kernel_root`, per-root user mapping and access, and new statistics
+- `crates/kernel/src/objects.rs` — rewritten: `Object` (console, kernel task, heap, process, thread, address space) in an arena; the kernel handle table of `ObjectId`s; delegation with references; the release worklist and out-of-lock finalization; statistics
+- `crates/kernel/src/process.rs` — new: `spawn` (validate first, grants as entry arguments, rollback), `wait`, `close`, `configure`, `delegate_into`, `thread_handle`, `address_space_root`, and test helpers
+- `crates/kernel/src/usermode.rs` — rewritten: ring-0 stack pool (8 slots), `run_thread` (CR3 switch and per-thread `RSP0`), syscall dispatch through the running process's table, the `close`/`duplicate`/`yield` syscalls, and `UserContext` as a process-handle wrapper
+- `crates/kernel/src/loader.rs` — `map_segments` into an address space; `load`/`run_image` via `spawn`/`wait`
+- `crates/kernel/src/arch/x86_64/ring3.rs` — test programs `dup_write` and `close_twice`
+- `crates/kernel/src/shell.rs` — `objects` reports all kinds and live objects; `mem` shows the new statistics
+- `crates/kernel/src/main.rs` — `process` module
+- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/process.rs`, `qemu_tests/handles.rs` — new cases; `user_negative.rs`, `elf.rs`, `elf_malformed.rs` — migrated to per-process checks
+- `tools/test-serial.sh` — `process` and `handles` cases; new `objects` line
+- `docs/adr/0011-processes-and-reclamation.md` — new
+- `docs/invariants.md` — F2 and F4 rewritten; F6, P6, P7, and O1–O5 new; P3, P4, A6, H4, H7, U1, U5, U7, U9, and U11 updated
+- `README.md` — commands, test cases, and layout
 - `docs/status.md` — this ledger
 
 ## Decisions
-- **`user-hello` build:** PIC codegen plus `--no-pie` and a linker script, set by its own `build.rs` for this binary only, producing a static `ET_EXEC` in the user window; the kernel stays a static PIE — [ADR 0010](adr/0010-static-elf-loading.md).
-- **Entry convention:** a WRITE-only console handle in `rdi`; the program exits 42 on success — ADR 0010.
-- **Delivery:** the bootloader ramdisk, built by `tools/build-image.sh` before the kernel; no nested cargo and no `-Z bindeps` — ADR 0010, invariant U10.
-- **Validation:** the policy-driven, host-tested `elf-check` crate (window, reserved stack and guard, 48-page budget, 8 segments, 16 headers). `PT_INTERP`, `PT_DYNAMIC`, `PT_SHLIB`, and `PT_TLS` are rejected; other non-load headers are ignored — ADR 0010.
-- **Loading:** validate first, then map. Segment permissions become page kinds, with a new read-only kind. BSS is the zero-filled remainder — invariants U11 and U12.
-- **Embedded programs:** the M7 test programs are compiled into test kernels only; the normal image's `usermode` runs the ELF.
-- **Dependencies:** none external (two in-workspace crates).
+- **Frame reclamation:** a bounded free list with checked frees and a reclaim-only unsafe token constructor; frames in use drive leak checks — [ADR 0011](adr/0011-processes-and-reclamation.md), F2/F4/F6.
+- **Per-process level-4 tables:** each shares the kernel half by copying entries 256–511. The kernel half freezes at the first address space, so all kernel-managed mappings (including the ring-0 stack pool) exist before then. Address spaces get no identity-mapped entry 0 — P6, P7.
+- **Reference-counted object arena:** handle tables store `ObjectId`s; the last reference destroys, and destruction runs outside the lock — O1–O5.
+- **Kernel as parent:** `spawn` validates first and passes granted handles as entry arguments (`rdi`…). `wait` runs the child to completion until M10 brings blocking waits. `spawn` and `wait` are kernel APIs, not syscalls, until M12.
+- **Syscalls:** `close`, `duplicate`, and `yield` (a no-op until M10), frozen in `abi` — ADR 0011.
+- **Per-thread ring-0 stacks:** from a pool of 8, replacing M7's single entry stack. The raw context pointer is replaced by a running-process `ObjectId`.
+- **Dependencies:** no external dependencies added (one in-workspace crate).
 
 ## Known limitations
-- **One program per image:** there is one ELF, as the ramdisk; multiple programs arrive with M12's initramfs.
-- **No relocations:** only fully linked `ET_EXEC` images load; PIE is rejected.
-- **RELRO:** `PT_GNU_RELRO` is ignored, so relocated-read-only data stays writable (harmless with no dynamic relocations).
-- **Leaked frames:** each run uses 7 frames that are never reclaimed (plus page tables the first time) until M9.
-- **Carried over from M7:** a shared address space, one context at a time, and no preemption.
+- **No concurrency:** one running thread and no preemption; a program that never makes a syscall stalls the kernel (M10).
+- **`wait` runs the child synchronously;** there is no blocking or user-space `spawn`/`wait` yet.
+- **Fixed limits:** 16 address spaces, 8 threads, 64 live objects, 16 handles per process, and 1,024 free-list entries (beyond which frees leak, counted).
+- **Frozen kernel half:** a future kernel mapping outside the existing level-4 entries is refused.
+- **No revocation;** boot objects live forever.
 - **GitHub CI:** hasn't run this work yet (not pushed).
 
 ## Next milestone
-M9 — process and address-space objects, as revised in `docs/BUILD_SPEC.md` after M8 (per-process page tables, frames-in-use accounting, frame return on unmap); not started.
+M10 — preemptive user scheduling and blocking waits; not started. Per the spec, revise `docs/BUILD_SPEC.md` after M9 is accepted, before starting M10.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
