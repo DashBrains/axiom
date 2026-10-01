@@ -12,9 +12,10 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M12 are complete: the 0.2
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M13 are complete: the 0.2
 horizon is closed, and 0.3 has a user-space shell and tools over an
-in-memory file system. The current system provides:
+in-memory file system, plus a VirtIO block device that kernel code can
+read and write. The current system provides:
 
 - x86_64 UEFI boot under QEMU q35, with every kernel mapping in the upper
   half and a 1 GiB user window in the lower half;
@@ -43,10 +44,13 @@ in-memory file system. The current system provides:
 - a `no_std` user runtime and the programs `sh`, `ls`, `cat`, `write`,
   `mkdir`, `stat`, `hello`, and `crash`. `usermode sh` in the kernel shell
   starts the user shell, and its `exit` returns;
-- 135 host tests and 21 deterministic QEMU cases, which also pass in an
+- bounded PCI discovery, uncached MMIO and permanent DMA windows, and a
+  polled VirtIO 1.x block driver bound to a disposable data disk (writes
+  only to the disk whose ID is `axiom-data`);
+- 156 host tests and 22 deterministic QEMU cases, which also pass in an
   Ubuntu 24.04 container matching the CI runner.
 
-M13 is the next milestone. It is **not implemented**.
+M14 is the next milestone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -156,7 +160,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M12. The earlier full list is under "Lessons
+These are hard-won facts from M0–M13. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -295,6 +299,27 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **The RAM file system is not empty at boot.** `/bin` holds the programs
   (about 156 KiB of blocks), so tests measure file-system usage relative
   to boot, and listings of `/` include `bin`.
+- **Devices (ADR 0016):**
+  - Before writing a driver, look at the device as QEMU presents it:
+    `(sleep 8; echo "info pci"; sleep 1; echo quit) | qemu-system-x86_64 …
+    -monitor stdio` shows each function's address, IDs, and BARs, after
+    OVMF has assigned them.
+  - Put the driver's logic in a host-tested crate, and test it against a
+    simulated device that reads and writes the driver's DMA pages by
+    physical address. Test both the success path and the error path of
+    each check: a length bound tested only on success missed a real gap in
+    M13.
+  - Fault injection for QEMU cases lives behind the driver crate's
+    `testing` feature, which a kernel test feature enables
+    (`test-block = ["qemu-test", "virtio-blk/testing", …]`).
+  - Device requests are polled against timer ticks, so they need the timer
+    (`devices::init` runs after `arch::start_timer`). A block request can
+    stall its caller for up to 1 s.
+  - Every QEMU case gets a fresh data disk (`prepare_data_disk` in
+    `tools/qemu-env.sh`), so no case depends on another's writes.
+  - Frames in use after boot include the block driver's 10 DMA pages and
+    the windows' page tables (549 → 563). Leak baselines are taken after
+    boot, as before.
 - **Run the Linux container check before calling a milestone done.** QEMU
   8.2 (CI) and 11.1 (macOS) schedule differently. The M10 console-input bug
   only showed in the container. The container copies the source without
@@ -312,7 +337,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M10 | Preemptive user scheduling and blocking waits | Complete (`c8c4b76`) |
 | M11 | VFS and writable RAM filesystem with file-handle syscalls | Complete (`0527fad`) |
 | M12 | Initramfs userland, program lookup, and user-space shell/tools | Complete (`65df41a`) |
-| M13 | PCI discovery, DMA primitives, and VirtIO block device | Not started |
+| M13 | PCI discovery, DMA primitives, and VirtIO block device | Complete (`42d3b24`) |
 | M14 | Read-only FAT32 on a separate data disk | Not started |
 | M15 | Writable FAT32 with persistence and recovery rules | Not started |
 | M16 | User-space text editor | Not started |
@@ -332,7 +357,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show 05bd6e2:docs/BUILD_SPEC.md`, M9 in
 `git show 41cdb2f:docs/BUILD_SPEC.md`, M10 and M11 in
 `git show bd1b31a:docs/BUILD_SPEC.md`, M12 in
-`git show 4518a7c:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 4518a7c:docs/BUILD_SPEC.md`, M13 in
+`git show 68bdf96:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -342,87 +368,40 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M13 inherits, which its plan below accounts for:
-- **Frames come one at a time.** `FrameAllocator::allocate` returns single
-  4 KiB frames, from a bump pointer or a free list, and has no contiguous
-  allocation. A legacy VirtIO queue must be physically contiguous across
-  pages (descriptor table, available ring, then the page-aligned used ring;
-  3 pages for 256 entries). Modern VirtIO takes each part's address
-  separately.
-- **Kernel mappings take owned RAM frames only.** `map_data_page` takes a
-  `Frame` token (F4, P3). There is no uncached or MMIO mapping.
-- **The kernel half is frozen once a process exists (P6).** New kernel
-  mappings made after that (such as BAR mappings) must go under level-4
-  entry 510. The heap uses its first 2 MiB, and the ring-0 stack pool
-  starts 1 GiB in. Alternatively, map them at boot before the first
-  address space.
-- **The physical-memory alias maps all RAM.** Kernel code can reach any DMA
-  buffer through it, but it must never be exposed to drivers or user code.
-- **Syscalls and kernel code are never preempted (S1).** A polled request
-  made from a syscall stalls every thread, so M13 drives the device from
-  kernel code with a bounded, tick-based timeout. M13 has no user-facing
-  interface (that is M14).
-- **Only the PIC:** there are no MSI or IOAPIC interrupts (ADR 0005).
-- **QEMU runs one disk.** `tools/run-qemu.sh` and `tools/test-serial.sh`
-  attach the boot image as `-drive format=raw,file=…`. The data disk needs
-  its own `-drive if=none,…` and `-device virtio-blk-pci,…`, and a
-  deterministic, repository-owned way to create it (like `mkinitramfs`).
-- **Budgets:** a 2 MiB heap (1 MiB of it the RAM file system's budget), 64
-  objects, and 8 user threads.
-
----
-
-## M13 — PCI, DMA, and VirtIO block device
-
-### Prerequisite
-
-M12's `spawn` and `userland` cases pass, and every existing case stays green,
-both on macOS and in the Linux container.
-
-### Scope
-
-- Add bounded PCI discovery for the QEMU q35 configuration.
-- **MMIO mappings:** today's paging layer maps only owned RAM `Frame`s
-  (invariants F4 and P3). Add a separate, uncached MMIO mapping API for BARs,
-  with its own invariants: device memory never comes from the frame
-  allocator, and is never handed to it. Do not expose the physical-memory
-  alias to drivers or user code.
-- Add DMA-buffer ownership primitives returning both kernel virtual and device
-  physical addresses. Buffers are pinned for the request lifetime.
-- **Contiguous frames:** if the chosen transport needs physically contiguous
-  pages (legacy VirtIO queues do), add a bounded contiguous allocation.
-  For example, reserve a small region at boot, before the free list
-  fragments. Account for it in `frames_in_use` and the leak checks.
-- **Transport:** implement one VirtIO block transport/device variant that both
-  pinned QEMU versions support (11.1 on macOS, 8.2 in CI), and record the
-  choice in an ADR.
-  - Legacy/transitional VirtIO with an I/O-port BAR needs no MMIO mapping.
-  - Modern VirtIO needs MMIO, so weigh the two.
-- **Completion:** use bounded polling. Syscalls are never preempted (S1),
-  so a polled request stalls every thread until it completes; bound it, and
-  don't hold the `FS` lock while polling. The PIC-only interrupt design
-  (ADR 0005) cannot deliver MSI, and PCI INTx routing through the legacy PIC
-  is not worth building. Device interrupts wait for a dedicated APIC/IOAPIC
-  step, which must be planned explicitly if a later milestone needs it.
-- Implement descriptor/available/used queues, read, write, flush, timeout,
-  and device-error paths.
-- Add a separate disposable data-disk image to runners and CI. Create it
-  with a repository-owned host tool, so it is reproducible like the boot
-  archive. Attach it as a VirtIO device, and never reuse the boot image.
-
-### Acceptance
-
-- Read known sectors, write a noncritical sector, flush, reread, and compare.
-- Reject out-of-range sectors and malformed device responses.
-- A timeout or device error does not deadlock the kernel.
-- The UEFI boot disk is never selected as the writable test disk.
-
-### Stop before
-
-Partitions, filesystems, general driver framework, hotplug, multiple devices,
-IOMMU isolation, or real hardware support.
+What M14 inherits, which its plan below accounts for:
+- **The block API is kernel-only and polled.**
+  - `devices::block::{read, write, flush}` take whole 512-byte sectors, at
+    most 64 per call, under the `BLOCK` lock.
+  - A request polls for up to 100 ticks (1 s) and stalls its caller
+    meanwhile. Nothing else runs, since kernel code and syscalls are never
+    preempted (S1).
+  - A timeout or malformed completion resets the device; requests then fail
+    with `Failed` until `reinitialize`.
+- **Locks.** A file-system backend would call the block layer while holding
+  `FS`. That order (`FS`, then `BLOCK`) is safe as long as `BLOCK` never
+  takes `FS`. The cost is latency: a syscall that misses a cache waits for
+  the disk. Bound the block requests per syscall (cache the FAT and
+  directory sectors it needs), and document the worst case.
+- **The data disk is a 1 MiB fixture.**
+  - `tools/mkdatadisk` writes a header, a per-sector pattern, and a scratch
+    area, and its library is the `block` case's expected data. That case
+    should keep its fixture: give it its own image, rather than reshaping it
+    into a file system.
+  - Writes are gated on the device ID `axiom-data`, which the runners set.
+- **Every QEMU case gets a fresh disk.** `prepare_data_disk` regenerates
+  the image for each case. A FAT32 image of at least 65,525 clusters (about
+  33 MiB with 512-byte clusters) for each of 22+ cases is slow and
+  wasteful. Build it once per run and attach it read-only (or with QEMU's
+  `snapshot=on`) to the cases that only read.
+- **No file-system identity.** `File` and `Directory` objects hold a
+  `NodeId` into the one global `RamFs`, and `loader::read_program` reads a
+  `RamFs` node. The `FileSystem` trait has no I/O error.
+- **User programs reach files through one base directory.** `sh` passes its
+  base directory (slot 1) to every program, and they resolve paths beneath
+  it (ADR 0015).
 
 ---
 
@@ -430,7 +409,8 @@ IOMMU isolation, or real hardware support.
 
 ### Prerequisite
 
-M13 reliably reads the separate data disk.
+M13's `block` case passes on macOS and in the Linux container, and the
+kernel reads the separate data disk.
 
 ### Scope
 
@@ -465,11 +445,19 @@ M13 reliably reads the separate data disk.
   A lowercase name such as `hello.txt` survives only through long-file-name
   entries or the NT lowercase flags in the directory entry. Otherwise the host
   sees `HELLO.TXT`.
-- Create the test image deterministically with a repository-owned host tool or
-  committed fixture-generation logic, not an undocumented host dependency.
-  The `fatfs` crate is already in the lockfile (through `bootloader`) and can
-  build it. Note that FAT32 needs at least 65,525 clusters, which sets the
-  minimum image size.
+- **Test image.** Create it deterministically with a repository-owned host
+  tool (extend `tools/mkdatadisk`, or add a sibling), not an undocumented
+  host dependency.
+  - The `fatfs` crate is already in the lockfile (through `bootloader`) and
+    can build it. It stamps times and a volume ID, so use a fixed time
+    provider and volume ID, and check that two builds are byte-identical
+    (as for the boot archive).
+  - FAT32 needs at least 65,525 clusters, which sets the minimum image
+    size; attach it as described in "What M14 inherits".
+  - Keep the `block` case on its own fixture image.
+- **Block access.** Read through `devices::block` with a small, bounded
+  sector cache (FAT and directory sectors). State the worst-case number of
+  block requests per syscall. Never hold `BLOCK` while taking `FS`.
 
 ### Acceptance
 
@@ -503,10 +491,11 @@ Implement writes incrementally:
 5. create a directory;
 6. flush all metadata and data in a documented order.
 
-**Harness.** `tools/test-serial.sh` boots each case once, so it cannot test
-persistence yet. Extend it with multi-boot cases that run two or more QEMU
-boots in sequence against the same data-disk image, checking each boot's
-transcript. Build on the `userland` driver (step lists that wait for
+**Harness.** `tools/test-serial.sh` boots each case once, and gives each a
+fresh data disk, so it cannot test persistence yet. Extend it with
+multi-boot cases that run two or more QEMU boots in sequence against the
+same data-disk image (created once for the case, never regenerated between
+its boots), checking each boot's transcript. Build on the `userland` driver (step lists that wait for
 `axiom> ` or `axiom$ ` prompts). M16 reuses this.
 
 **Flushing.** Decide when data reaches the disk, and record it in an ADR:
@@ -514,7 +503,9 @@ transcript. Build on the `userland` driver (step lists that wait for
 - whether the kernel shell's `reboot` flushes first;
 - what a user program can rely on after `write` returns.
 
-An explicit flush is a new syscall (rule 9). Tools for deleting files
+`devices::block::flush` already sends VirtIO flushes (the data disk offers
+`VIRTIO_BLK_F_FLUSH`). An explicit flush is a new syscall (rule 9). Writes
+reach only the disk with the `axiom-data` ID (D5). Tools for deleting files
 (`rm`, `rmdir`) are small `user-runtime` programs if the scenario needs
 them.
 
@@ -588,7 +579,16 @@ roadmap before starting.
 
 ### Scope
 
-- Reuse M13 PCI/DMA primitives.
+- Reuse M13's PCI discovery, MMIO, and DMA primitives. Factor the VirtIO
+  transport and split virtqueue out of `virtio-blk` into a shared crate
+  rather than copying them.
+- The block driver keeps one request in flight. A network device needs many
+  receive buffers posted at once and transmit completions out of order, so
+  the shared virtqueue must track several chains.
+- With no device interrupts, decide who polls the receive queue and how
+  often (a kernel task on timer ticks, for example), and bound the work per
+  poll. The DMA window holds 256 pages; size the buffer pools against it,
+  or grow it deliberately.
 - Implement one VirtIO network device supported by the CI QEMU version.
 - Add bounded RX/TX buffer pools with explicit device/kernel ownership.
 - Validate descriptor lengths and device-written metadata before use.
