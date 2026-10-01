@@ -287,23 +287,77 @@ operations fail when a service restarts.
 
 ## 13. Source and ownership boundaries
 
-The coordinated base system lives in one workspace but preserves interface
-boundaries:
+The coordinated base system lives in one Cargo workspace but preserves
+interface boundaries. Every crate and source file lives in exactly one of
+these areas:
 
 ```text
-kernel/       privileged mechanisms
-system/       supervised user-space services
-drivers/      device-class implementations
-runtime/      native, C, compatibility, and managed support
-sdk/          public language bindings and tools
-protocols/    versioned wire schemas and generated bindings
-tools/        image, package, debug, and test tooling
-tests/        host, kernel, service, and integration tests
-docs/         architecture, build plan, ADRs, invariants, status
+kernel/                privileged mechanisms: the kernel crate and its libraries
+  Cargo.toml, src/     the kernel crate
+    main.rs            crate root only: module list, entry point, panic handler
+    arch/              x86_64/ (aarch64/, riscv64/ later); all assembly and
+                       architecture crates live here (rule 8)
+    boot/              bootloader configuration and initialization order
+    memory/            frames, paging policy, heap
+    scheduler/         threads, scheduling, timer ticks, kernel tasks
+    objects/           the object arena, kernel handles, object lifetimes
+    capabilities/      rights and delegation policy beyond handle tables
+    ipc/               channels, events, shared-memory grants
+    interrupts/        architecture-neutral interrupt routing
+    synchronization/   kernel locks and wait primitives
+    syscall/           the syscall gate's dispatch and user-memory validation
+    process/           processes, address-space setup, program loading
+    console/           kernel console and the recovery shell
+    filesystem/        host for the kernel-resident file system (ADR 0013)
+    tests/             QEMU test cases (feature-gated, test images only)
+  <library>/           host-tested `no_std` kernel libraries (handle-table,
+                       object-arena)
+system/                user-space system components
+  supervisor/  process/  filesystem/  networking/  identity/
+  device-manager/  logging/  shell/  utilities/
+drivers/               device-class implementations
+  storage/  network/  usb/  display/
+runtime/               language and compatibility runtimes
+  native/  libc/  posix/  linux-compat/
+sdk/                   public language bindings and tools
+  c/  rust/  cpp/
+protocols/             contracts: the kernel ABI and service protocols
+  kernel-abi/  filesystem/  device/  process/  network/
+tools/                 host tools (one crate per directory) and *.sh scripts
+  boot-image/  mkinitramfs/  package-manager/  debugger/
+tests/                 host-driven tests that span components
+  kernel/  services/  compatibility/  integration/
+docs/                  architecture, build plan, ADRs, invariants, status
 ```
 
+**Rules.**
+- **Directories appear with their code.** A directory listed above but not
+  in the repository has no code yet. Adding a new directory at any listed
+  level, or a new kernel subsystem, is an architecture change: update this
+  section and `tools/check-layout.sh` together.
+- **Kernel subsystems are directories:** `kernel/src/<subsystem>/mod.rs`.
+  Only `main.rs` sits directly in `kernel/src/`.
+- **Architecture-specific code** (inline assembly, the `x86_64` crate) stays
+  under `kernel/src/arch/` (BUILD_SPEC rule 8).
+- **Placement follows the component's destination.** Code that is
+  scaffolding inside the kernel today lives where its eventual owner will:
+  - the VFS and RAM file system (`system/filesystem/vfs`);
+  - program formats (`system/process/elf-check`, `system/process/initramfs`).
+
+  These are libraries the kernel links until IPC exists (ADR 0013). Their
+  kernel glue stays in `kernel/src/`.
+- **Package names stay stable when directories move.** The user programs in
+  `system/shell/` and `system/utilities/` keep their `user-<name>` package
+  names; the directory is the program name.
+- **Enforcement:** `tools/check-layout.sh`, the first step of
+  `tools/ci.sh`. It checks:
+  - every tracked or new file sits in a documented place;
+  - every Cargo package is a workspace member, and every member exists;
+  - rule 8 holds.
+
 Services communicate through documented protocols rather than private linking
-to kernel or peer internals. Public ABI types do not contain implementation
+to kernel or peer internals. The kernel-resident libraries above are the
+recorded exception until IPC exists. Public ABI types do not contain implementation
 pointers or architecture-specific layout unless the contract requires it.
 
 Rust is preferred for new kernel and base-system code, with narrowly scoped

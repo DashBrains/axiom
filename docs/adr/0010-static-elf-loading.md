@@ -13,7 +13,7 @@ only `ET_EXEC`.
 
 ## Decision
 
-- **`crates/user-hello`:** a `no_std`, `no_main` binary. It uses
+- **`system/utilities/hello`:** a `no_std`, `no_main` binary. It uses
   `forced-target = "x86_64-unknown-none"` like the kernel, and `abi` is its
   only dependency.
   - Codegen stays position-independent (RIP-relative, so it works at any
@@ -35,7 +35,7 @@ only `ET_EXEC`.
   - The kernel reads `BootInfo.ramdisk_addr`/`ramdisk_len` once (in
     `loader::init`) and never writes the ramdisk.
   - Every image, normal and test, carries it.
-- **Validation (`crates/elf-check`):** `no_std`, no dependencies, no `unsafe`,
+- **Validation (`system/process/elf-check`):** `no_std`, no dependencies, no `unsafe`,
   and host-tested with 24 tests. It is policy-driven (window, reserved
   ranges, page budget) and knows nothing about the kernel.
   - **Header:** ELF64, little-endian, version 1, `ET_EXEC`, `EM_X86_64`,

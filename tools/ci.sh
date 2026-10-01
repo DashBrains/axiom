@@ -3,7 +3,7 @@
 # complete. CI runs this script; it runs the same way locally.
 #
 # Usage: tools/ci.sh [checks|qemu|all]   (default: all)
-#   checks  formatting, clippy (normal image and every kernel test feature),
+#   checks  source layout, formatting, clippy (normal image and every kernel test feature),
 #           host unit tests, workspace metadata, release image build
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
@@ -17,10 +17,13 @@ step() {
 
 # Kernel test features, read from the manifest so new cases are covered.
 kernel_test_features() {
-    grep -E '^(qemu-test|test-[a-z0-9-]+) = ' crates/kernel/Cargo.toml | cut -d' ' -f1
+    grep -E '^(qemu-test|test-[a-z0-9-]+) = ' kernel/Cargo.toml | cut -d' ' -f1
 }
 
 run_checks() {
+    step "tools/check-layout.sh"
+    tools/check-layout.sh
+
     step "cargo fmt --all --check"
     cargo fmt --all --check
 

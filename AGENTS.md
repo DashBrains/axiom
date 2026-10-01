@@ -31,9 +31,23 @@ repository state and milestone handoff are recorded in `docs/status.md`.
 - Respect every “Stop before” boundary in `docs/BUILD_SPEC.md`.
 - Distinguish implemented and verified behavior from proposed future design.
 
+## Source layout
+
+- Put every crate and source file where `docs/ARCHITECTURE.md` §13 says it
+  belongs: `kernel/`, `system/`, `drivers/`, `runtime/`, `sdk/`,
+  `protocols/`, `tools/`, `tests/`, or `docs/`. Never recreate `crates/`.
+- Kernel code goes in a subsystem directory (`kernel/src/<subsystem>/`);
+  only `main.rs` sits directly in `kernel/src/`.
+- Do not create empty placeholder directories. Create a documented
+  directory when its first code lands.
+- If new code fits no documented place, stop and propose a layout change.
+  Update §13 and `tools/check-layout.sh` together, in the same change.
+- `tools/check-layout.sh` (the first step of `tools/ci.sh`) must pass.
+
 ## Architecture boundaries
 
-- Keep architecture-specific code under `arch/x86_64` behind narrow interfaces.
+- Keep architecture-specific code under `kernel/src/arch/<arch>/` behind
+  narrow interfaces.
 - Keep the kernel entry point focused on initialization and orchestration.
 - Keep interrupt and panic paths bounded, non-blocking, and allocation-free.
 - Interrupt handlers may acknowledge hardware and update minimal shared state;

@@ -48,7 +48,7 @@ only parent (a single ramdisk program until M12) and adds no preemption
   already been switched away from it, which flushed its (non-global) TLB
   entries.
 
-**Objects (`crates/object-arena`, host-tested).**
+**Objects (`kernel/object-arena`, host-tested).**
 - A bounded, reference-counted arena with generation-checked `ObjectId`s
   (16-bit index plus 16-bit generation; slots retire at wraparound).
 - Every id held anywhere owns one reference: a handle-table entry, and a

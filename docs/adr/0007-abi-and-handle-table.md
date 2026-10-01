@@ -14,7 +14,7 @@ wraparound. It also asked for host-testable logic and a record of whether
 
 ## Decision
 
-- **`crates/abi`:** `no_std`, no dependencies, no kernel imports.
+- **`protocols/kernel-abi`:** `no_std`, no dependencies, no kernel imports.
   - `Handle(u32)`: bits 0–15 are the slot index, bits 16–31 the generation.
   - `Rights`: a hand-written `u16` newtype rather than `bitflags`, to keep
     `abi` dependency-free. It has READ, WRITE, ADMIN, and DUPLICATE, and
@@ -34,7 +34,7 @@ wraparound. It also asked for host-testable logic and a record of whether
 - **Duplicate:** requires the new `DUPLICATE` right, beyond the spec's example
   set of READ, WRITE, and ADMIN, so that "restricted duplicate" is enforced
   rather than nominal. The copy's rights must be a subset of the source's.
-- **`crates/handle-table`:** a generic `HandleTable<T, N>` over a
+- **`kernel/handle-table`:** a generic `HandleTable<T, N>` over a
   kernel-internal reference `T`. It is a const-constructible fixed array with
   lowest-free-slot allocation, and it is host-tested like `shell-core`.
 - **Kernel wiring:** `objects.rs` holds a 64-slot table behind `spin::Mutex`

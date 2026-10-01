@@ -1,6 +1,26 @@
 [workspace]
 resolver = "3"
-members = ["crates/kernel", "crates/boot-image", "crates/shell-core", "crates/abi", "crates/handle-table", "crates/user-hello", "crates/elf-check", "crates/object-arena", "crates/vfs", "crates/initramfs", "crates/mkinitramfs", "crates/user-runtime", "crates/user-sh", "crates/user-ls", "crates/user-cat", "crates/user-write", "crates/user-mkdir", "crates/user-stat", "crates/user-crash"]
+members = [
+    "kernel",
+    "kernel/handle-table",
+    "kernel/object-arena",
+    "protocols/kernel-abi",
+    "runtime/native",
+    "system/filesystem/vfs",
+    "system/process/elf-check",
+    "system/process/initramfs",
+    "system/shell/core",
+    "system/shell/sh",
+    "system/utilities/cat",
+    "system/utilities/crash",
+    "system/utilities/hello",
+    "system/utilities/ls",
+    "system/utilities/mkdir",
+    "system/utilities/stat",
+    "system/utilities/write",
+    "tools/boot-image",
+    "tools/mkinitramfs",
+]
 
 [workspace.package]
 version = "0.1.0"

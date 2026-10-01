@@ -41,7 +41,7 @@ changing memory, paging, allocation, or interrupt code.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
-  (in `main.rs`) asks the bootloader to map all physical memory at a dynamic
+  (in `boot/mod.rs`) asks the bootloader to map all physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
   the kernel uses it (inside `arch::paging`) only to reach page-table frames
@@ -80,12 +80,13 @@ changing memory, paging, allocation, or interrupt code.
   address space is destroyed (S5), and teardown refuses the active root.
 ## Allocator initialization and failure
 
-- **A1 — Boot order.** `kernel_main` runs `console::init`, then `arch::init`
-  (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `fs::init`
+- **A1 — Boot order.** `boot::kernel_main` runs `console::init`, then `arch::init`
+  (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `filesystem::init`
   (the empty RAM file system), `objects::init` (which pins the root for its
   boot handle), `usermode::init` (the ring-0 stack pool), and
   `scheduler::init` (the boot context becomes the kernel thread). It then
-  prints the banner and memory summary, and finally calls
+  records the boot ramdisk and installs its programs in `/bin`
+  (`process::loader`, R2), prints the banner and memory summary, and finally calls
   `arch::start_timer`, which enables interrupts. Nothing allocates before
   `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
 - **A2 — Initialization runs once.** A second `memory::init` returns
@@ -198,7 +199,7 @@ changing memory, paging, allocation, or interrupt code.
   characters, drops excess input without touching its buffer, and never
   allocates.
 - **C3 — Command logic is outside the entry point.** `kernel_main` only
-  starts `shell::run`. Commands live in the static table in `shell.rs`, and
+  starts `shell::run`. Commands live in the static table in `console/shell.rs`, and
   the generic parts are in `shell-core`.
 - **C4 — Only `arch::reboot` drives the 8042 controller.** It pulses the reset
   line and falls back to a triple fault through an empty IDT. It never

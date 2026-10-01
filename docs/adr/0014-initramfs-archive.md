@@ -13,7 +13,7 @@ at boot, so the format has to be simple to validate completely.
 
 ## Decision
 
-**Format.** A flat, canonical archive (`crates/initramfs`, `no_std`,
+**Format.** A flat, canonical archive (`system/process/initramfs`, `no_std`,
 host-tested), little-endian:
 
 | Part | Size | Contents |

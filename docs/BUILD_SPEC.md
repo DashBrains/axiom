@@ -127,13 +127,15 @@ tools/ci.sh all
 ```
 
 It runs:
+- `tools/check-layout.sh`: the source layout of `docs/ARCHITECTURE.md` §13,
+  and rule 8;
 - `cargo fmt --all --check` and `cargo metadata`;
 - `cargo clippy --workspace --all-targets -- -D warnings`, repeated for every
   `qemu-test`/`test-*` kernel feature (discovered from
-  `crates/kernel/Cargo.toml`);
+  `kernel/Cargo.toml`);
 - `cargo test --workspace --exclude kernel`;
-- `tools/build-image.sh --release`, which builds `user-hello` first and ships it
-  as the ramdisk;
+- `tools/build-image.sh --release`, which builds the user programs (always
+  release), packs them into the boot archive, and ships it as the ramdisk;
 - `tools/test-serial.sh`.
 
 Also run `tools/test-serial.sh --release`, and repeat `tools/ci.sh all` in an
@@ -159,7 +161,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
   1. Add a `test-<name> = ["qemu-test"]` kernel feature and count it in the
-     at-most-one check in `qemu_tests.rs`.
+     at-most-one check in `kernel/src/tests/mod.rs`.
   2. Success ends in `ExitCode::Success` (status 33). Expected fatal behavior
      ends in the panic path (35). `reboot` exits with 0 under `-no-reboot`.
   3. Add the case to `tools/test-serial.sh` with exact line patterns, and to
@@ -169,7 +171,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   4. Assert on counts and exact lines, never on wall-clock time. QEMU's TCG
      clock is emulated, and every image runs with the timer on.
   5. A case that uses the syscall proxy or `counts()` must be added to their
-     `cfg(any(...))` lists in `qemu_tests.rs`.
+     `cfg(any(...))` lists in `kernel/src/tests/mod.rs`.
   6. Shell prompts end without a newline, so a line printed after one
      starts with the prompt: match `^(axiom[$>] )*…`.
   7. Under `set -euo pipefail`, a pipeline cut short by `head` fails with
@@ -215,7 +217,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   threads are scheduled preemptively (M10).
 - **Testing syscalls from ring 3:** the embedded `proxy` program makes
   whatever syscall a kernel test posts to a mailbox page in its address
-  space (`qemu_tests/proxy.rs`). Use it for new syscalls instead of adding
+  space (`kernel/src/tests/proxy.rs`). Use it for new syscalls instead of adding
   one assembly program per check: it exercises the real handle table and
   real user pointers.
 - **User program builds (ADR 0010, ADR 0014):**
@@ -249,7 +251,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Leak checks:** compare frames in use (not the ever-allocated count), user
   pages, address spaces, live objects by kind, kernel handles, ring-0 stack
   slots, and file-system usage (nodes, data, pins) against a baseline after
-  every cycle. `qemu_tests::counts` gathers all of them.
+  every cycle. `tests::counts` gathers all of them.
 - **Scheduling (ADR 0012):**
   - Kernel code, including every syscall, is never preempted (S1). A
     syscall is therefore atomic with respect to other threads, and nothing

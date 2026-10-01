@@ -71,7 +71,7 @@ with no lock held (S2). The scheduler wakes it once the child's thread has
 finished, or its slot was freed; the waiter then checks again (S6). The
 process object keeps its exit status until its last handle closes.
 
-**User runtime (`crates/user-runtime`, `no_std`, forced to
+**User runtime (`runtime/native`, `no_std`, forced to
 `x86_64-unknown-none`).**
 - **Entry:** `_start` realigns the stack and calls into Rust, which builds a
   `Start` (the granted handles by slot, and the argument bytes) and calls

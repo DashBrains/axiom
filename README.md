@@ -155,10 +155,11 @@ tools/ci.sh checks    # without QEMU
 tools/ci.sh qemu      # QEMU cases only
 ```
 
-`tools/ci.sh checks` runs `cargo fmt --all --check`, `cargo metadata`, and
+`tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
+`cargo metadata`, and
 `cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
 every `qemu-test`/`test-*` kernel feature (read from
-`crates/kernel/Cargo.toml`), then runs `cargo test --workspace --exclude
+`kernel/Cargo.toml`), then runs `cargo test --workspace --exclude
 kernel` and `tools/build-image.sh --release`. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
 
@@ -181,27 +182,43 @@ tag with `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and `git push origin vX.Y.Z`.
 
 ## Layout
 
+The layout follows `docs/ARCHITECTURE.md` §13, and `tools/check-layout.sh`
+enforces it in CI. Directories appear when their first code lands.
+
 ```text
-Cargo.toml              workspace manifest
-rust-toolchain.toml     pinned nightly toolchain
-.cargo/config.toml      per-package feature resolution (see ADR 0001)
-crates/kernel/          no_std kernel binary (always built for x86_64-unknown-none)
-crates/boot-image/      host tool: kernel ELF -> UEFI disk image
-crates/shell-core/      no_std line editor, command dispatch, shell session (host-tested)
-crates/abi/             no_std shared types: Handle, Rights, ObjectKind, AxiomError (host-tested)
-crates/handle-table/    no_std bounded handle table with generation/kind/rights checks (host-tested)
-crates/elf-check/       no_std validation of static ELF64 x86_64 executables (host-tested)
-crates/object-arena/    no_std reference-counted object arena with generation-checked ids (host-tested)
-crates/vfs/             no_std VFS protocol, path normalization, and bounded RAM file system (host-tested)
-crates/initramfs/       no_std canonical boot-archive format: parser and builder (host-tested)
-crates/mkinitramfs/     host tool: packs elf-check-validated programs into the boot archive
-crates/user-runtime/    no_std user runtime: entry, syscall wrappers, panic handler
-crates/user-*/          user programs (sh, ls, cat, write, mkdir, stat, hello, crash), static ET_EXEC each
-tools/build-image.sh    build the programs (release), the archive, the kernel, and the image
-tools/run-qemu.sh       build and boot in QEMU
-tools/test-serial.sh    automated QEMU test cases
-tools/qemu-env.sh       shared QEMU/firmware discovery (sourced)
-tools/ci.sh             every required check, as run by CI
-.github/workflows/      CI and tag-driven release workflows
-docs/                   spec, status ledger, invariants, ADRs, release notes
+Cargo.toml                  workspace manifest
+rust-toolchain.toml         pinned nightly toolchain
+.cargo/config.toml          per-package feature resolution (see ADR 0001)
+kernel/                     the kernel crate (always built for x86_64-unknown-none)
+  src/main.rs               crate root: modules, entry point, panic handler
+  src/arch/x86_64/          GDT/TSS/IDT, paging, PIC/PIT, serial, ring 3, context switch
+  src/boot/                 bootloader configuration and initialization order
+  src/memory/               frames, kernel paging, heap
+  src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
+  src/objects/              object arena, kernel handles, object lifetimes
+  src/syscall/              int 0x80 dispatch and user-memory validation
+  src/process/              processes, user layout, ring-0 stacks, program loading
+  src/console/              serial console, input ring, recovery shell
+  src/filesystem/           host for the kernel-resident RAM file system
+  src/tests/                QEMU test cases (test images only)
+  handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
+  object-arena/             no_std reference-counted object arena (host-tested)
+protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
+system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
+system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
+system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
+system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
+system/shell/sh/            the user shell (package user-sh)
+system/utilities/           ls, cat, write, mkdir, stat, hello, crash (packages user-<name>)
+runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
+tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
+tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
+tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
+tools/run-qemu.sh           build and boot in QEMU
+tools/test-serial.sh        automated QEMU test cases
+tools/qemu-env.sh           shared QEMU/firmware discovery (sourced)
+tools/check-layout.sh       source-layout and rule-8 check (first CI step)
+tools/ci.sh                 every required check, as run by CI
+.github/workflows/          CI and tag-driven release workflows
+docs/                       architecture, spec, status ledger, invariants, ADRs, release notes
 ```

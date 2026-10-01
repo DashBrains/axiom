@@ -16,7 +16,7 @@ later.
 
 ## Decision
 
-**Layers (`crates/vfs`, `no_std` + `alloc`, host-tested).**
+**Layers (`system/filesystem/vfs`, `no_std` + `alloc`, host-tested).**
 - **`FileSystem` is the node protocol.** Operations take node ids and single
   names, never paths:
   - lookup, open (pin), close (unpin), stat, read, readdir;

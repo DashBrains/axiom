@@ -1,0 +1,35 @@
+//! `close` and `duplicate` on the caller's own handle table (ADR 0011).
+
+use abi::{AxiomError, Rights};
+use object_arena::ObjectId;
+
+use super::{user_handle, with_own_handles};
+use crate::objects::{self, arena_error};
+
+/// `close(handle)`: closes a handle in the caller's table and drops its
+/// reference.
+pub(super) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
+    let handle = user_handle(handle)?;
+    let object = with_own_handles(process, |_, handles| handles.close(handle))?;
+    objects::release(&[object]);
+    Ok(())
+}
+
+/// `duplicate(handle, rights)`: a new handle with a subset of the rights
+/// (the source must hold `DUPLICATE`; H4). Returns the new handle.
+pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(handle)?;
+    let rights = u16::try_from(rights)
+        .ok()
+        .and_then(Rights::from_bits)
+        .ok_or(AxiomError::InvalidArgument)?;
+    with_own_handles(process, |arena, handles| {
+        let copy = handles.duplicate(handle, rights)?;
+        let (_, _, object) = handles.resolve(copy)?;
+        if let Err(error) = arena.retain(object) {
+            let _ = handles.close(copy);
+            return Err(arena_error(error));
+        }
+        Ok(u64::from(copy.to_raw()))
+    })
+}

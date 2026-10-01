@@ -1,0 +1,54 @@
+//! Axiom kernel: the crate root. Boot starts in `boot::kernel_main`.
+
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+// Each test image runs one case and leaves most services unused; dead code is
+// checked on the normal image, where everything must be reachable.
+#![cfg_attr(feature = "qemu-test", allow(dead_code))]
+
+extern crate alloc;
+
+// Subsystems; docs/ARCHITECTURE.md §13 says what belongs in each.
+mod arch;
+mod boot;
+mod console;
+mod filesystem;
+mod memory;
+mod objects;
+mod process;
+mod scheduler;
+mod syscall;
+#[cfg(feature = "qemu-test")]
+mod tests;
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use bootloader_api::entry_point;
+
+entry_point!(boot::kernel_main, config = &boot::BOOTLOADER_CONFIG);
+
+static PANICKING: AtomicBool = AtomicBool::new(false);
+
+/// Disables interrupts, prints the panic message and location without
+/// allocating, then exits QEMU with failure (test images) or halts (normal
+/// images). A panic raised while reporting skips straight to the stop.
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    arch::disable_interrupts();
+    if !PANICKING.swap(true, Ordering::SeqCst) {
+        match info.location() {
+            Some(location) => console::force_write_fmt(format_args!(
+                "\nKERNEL PANIC at {location}: {}\n",
+                info.message()
+            )),
+            None => console::force_write_fmt(format_args!("\nKERNEL PANIC: {}\n", info.message())),
+        }
+    }
+
+    #[cfg(feature = "qemu-test")]
+    arch::qemu::exit(arch::qemu::ExitCode::Failure);
+    #[cfg(not(feature = "qemu-test"))]
+    arch::halt_forever();
+}

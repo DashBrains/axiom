@@ -1,9 +1,0 @@
-[package]
-name = "vfs"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
-description = "no_std VFS protocol, path normalization, and bounded RAM file system for Axiom"
-
-[dependencies]
-abi = { path = "../abi" }

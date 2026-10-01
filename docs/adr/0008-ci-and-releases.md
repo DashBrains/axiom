@@ -15,7 +15,7 @@ GitHub (`DashBrains/axiom`).
 - **Single source of truth:** `tools/ci.sh` (`checks`, `qemu`, `all`) runs the
   required checks from `BUILD_SPEC.md`. Workflows call it instead of
   duplicating commands, so local and CI runs match. It discovers the kernel's
-  test features from `crates/kernel/Cargo.toml`, so new QEMU cases get their
+  test features from `kernel/Cargo.toml`, so new QEMU cases get their
   clippy pass automatically.
 - **Runner:** GitHub-hosted `ubuntu-24.04`. The pinned toolchain comes from
   `rust-toolchain.toml` through `rustup toolchain install`, and QEMU and OVMF

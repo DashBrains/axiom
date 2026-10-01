@@ -19,11 +19,11 @@ inside a build script.
 
 - Use `bootloader` / `bootloader_api` 0.11.17, pinned exactly, UEFI only
   (`default-features = false, features = ["uefi"]`); no BIOS image.
-- The kernel crate (`crates/kernel`) sets `forced-target =
+- The kernel crate (`kernel`) sets `forced-target =
   "x86_64-unknown-none"` (nightly `per-package-target` feature), so
   workspace-wide commands build it for bare metal and host crates for the
   host. Its binary target has `test = false` and `bench = false`.
-- A small host binary (`crates/boot-image`) turns the kernel ELF into a UEFI
+- A small host binary (`tools/boot-image`) turns the kernel ELF into a UEFI
   disk image with `bootloader::UefiBoot::create_disk_image`.
 - `tools/build-image.sh` runs both steps; `tools/run-qemu.sh` builds and boots
   the image headless (`-nographic`, serial on stdio) with OVMF as read-only

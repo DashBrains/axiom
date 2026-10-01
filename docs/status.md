@@ -54,27 +54,27 @@ M12 — initramfs userland and user-space shell: complete
   Path resolution and the file system remain in the kernel (ADR 0013), unchanged.
 
 ## Changed
-- `crates/initramfs/` — new: canonical archive format, parser, builder, and 8 host tests
-- `crates/mkinitramfs/` — new host tool: `elf-check`-validated packing, with 3 host tests
-- `crates/user-runtime/` — new: `_start`, `Start` (grants and arguments), `main!`, typed wrappers for every syscall, `Out`, and the panic handler
-- `crates/user-sh/`, `user-ls/`, `user-cat/`, `user-write/`, `user-mkdir/`, `user-stat/`, `user-crash/` — new user programs, each with its own `build.rs` and `link.ld`
-- `crates/user-hello/` — ported to the runtime; the same M8 behavior (prints, exits 42)
-- `crates/user-*/build.rs`, `link.ld` — `-z norelro`, and `.data.rel.ro` in `.rodata` (lld's RELRO segment shared a page with `.bss`); `--strip-all` for a host-independent archive
-- `crates/abi/src/lib.rs` — `SPAWN` (17), `WAIT` (18), `InvalidImage` (15), and the `process` module (stack layout, program limits, `Grant`, `ExitStatus`, entry convention, `vector_name`); 3 new tests
-- `crates/shell-core/` — `Invocation::quit`, `Dispatch::Quit`, `Fallback`/`dispatch_or`, `Shell::with_fallback`/`has_quit`; a poll handles at most one line; 5 new tests
-- `Cargo.toml`, `Cargo.lock`, `crates/kernel/Cargo.toml` — 11 new workspace crates; the kernel depends on `initramfs`; `test-spawn` and `test-userland` features
-- `crates/kernel/src/process.rs`, `process/syscalls.rs` — `create` with a grant source (kernel or caller) and argument bytes; `spawn_with_args`; `poll`; the `spawn` and `wait` syscalls; the test-only `child_grants`
-- `crates/kernel/src/loader.rs` — the ramdisk is the archive; `install`/`install_boot_programs` (to `/bin`); `read_program`; `start_program` (spawn by name); test helpers `boot_program`, `run_boot_hello`
-- `crates/kernel/src/scheduler.rs` — `Block::Child`, woken when the child's slot has finished (or is free)
-- `crates/kernel/src/arch/x86_64/ring3.rs` — six entry registers (`r8`, `r9` for arguments); `FaultKind::vector`; `UserReturn::status`
-- `crates/kernel/src/usermode.rs` — stack layout from `abi::process`; `map_stack` copies arguments; dispatch for `spawn` and `wait`; `UserContext::handle`
-- `crates/kernel/src/objects.rs` — `Thread.args` has six registers; `delegate` works from any table
-- `crates/kernel/src/fs/syscalls.rs` — an empty path reads no memory (its pointer is not checked)
-- `crates/kernel/src/shell.rs` — `usermode <program> [arguments]`; the foreground child owns console input until reaped
-- `crates/kernel/src/main.rs` — `loader::install_boot_programs` at boot
-- `crates/kernel/src/console.rs` — `inject_input` also for `test-spawn`
-- `crates/kernel/src/qemu_tests.rs`, `qemu_tests/spawn.rs`, `qemu_tests/proxy.rs` — the `spawn` case; proxy `spawn`/`wait`/`child_grants`; `Counts` is `Clone`; `userland` runs the shell
-- `crates/kernel/src/qemu_tests/{elf,elf_malformed,process,sched,fs}.rs` — `hello` from the archive; archive install checks; relative data usage and `bin` in `/`
+- `system/process/initramfs/` — new: canonical archive format, parser, builder, and 8 host tests
+- `tools/mkinitramfs/` — new host tool: `elf-check`-validated packing, with 3 host tests
+- `runtime/native/` — new: `_start`, `Start` (grants and arguments), `main!`, typed wrappers for every syscall, `Out`, and the panic handler
+- `system/shell/sh/`, `user-ls/`, `user-cat/`, `user-write/`, `user-mkdir/`, `user-stat/`, `user-crash/` — new user programs, each with its own `build.rs` and `link.ld`
+- `system/utilities/hello/` — ported to the runtime; the same M8 behavior (prints, exits 42)
+- `system/shell/sh/, system/utilities/*/build.rs`, `link.ld` — `-z norelro`, and `.data.rel.ro` in `.rodata` (lld's RELRO segment shared a page with `.bss`); `--strip-all` for a host-independent archive
+- `protocols/kernel-abi/src/lib.rs` — `SPAWN` (17), `WAIT` (18), `InvalidImage` (15), and the `process` module (stack layout, program limits, `Grant`, `ExitStatus`, entry convention, `vector_name`); 3 new tests
+- `system/shell/core/` — `Invocation::quit`, `Dispatch::Quit`, `Fallback`/`dispatch_or`, `Shell::with_fallback`/`has_quit`; a poll handles at most one line; 5 new tests
+- `Cargo.toml`, `Cargo.lock`, `kernel/Cargo.toml` — 11 new workspace crates; the kernel depends on `initramfs`; `test-spawn` and `test-userland` features
+- `kernel/src/process/mod.rs`, `process/syscalls.rs` — `create` with a grant source (kernel or caller) and argument bytes; `spawn_with_args`; `poll`; the `spawn` and `wait` syscalls; the test-only `child_grants`
+- `kernel/src/process/loader.rs` — the ramdisk is the archive; `install`/`install_boot_programs` (to `/bin`); `read_program`; `start_program` (spawn by name); test helpers `boot_program`, `run_boot_hello`
+- `kernel/src/scheduler/mod.rs` — `Block::Child`, woken when the child's slot has finished (or is free)
+- `kernel/src/arch/x86_64/ring3.rs` — six entry registers (`r8`, `r9` for arguments); `FaultKind::vector`; `UserReturn::status`
+- `kernel/src/process/usermode.rs` — stack layout from `abi::process`; `map_stack` copies arguments; dispatch for `spawn` and `wait`; `UserContext::handle`
+- `kernel/src/objects/mod.rs` — `Thread.args` has six registers; `delegate` works from any table
+- `kernel/src/syscall/fs.rs` — an empty path reads no memory (its pointer is not checked)
+- `kernel/src/console/shell.rs` — `usermode <program> [arguments]`; the foreground child owns console input until reaped
+- `kernel/src/main.rs` — `loader::install_boot_programs` at boot
+- `kernel/src/console/mod.rs` — `inject_input` also for `test-spawn`
+- `kernel/src/tests/mod.rs`, `kernel/src/tests/spawn.rs`, `kernel/src/tests/proxy.rs` — the `spawn` case; proxy `spawn`/`wait`/`child_grants`; `Counts` is `Clone`; `userland` runs the shell
+- `kernel/src/tests/{elf,elf_malformed,process,sched,fs}.rs` — `hello` from the archive; archive install checks; relative data usage and `bin` in `/`
 - `tools/build-image.sh` — builds the 8 programs (release), packs `target/initramfs.img`, and ships it as the ramdisk
 - `tools/test-serial.sh` — `spawn` and `userland` cases (`wait_for_count`, `expect_next`); `shell` steps for `usermode` usage and names; `elf-malformed` expectations
 - `docs/adr/0014-initramfs-archive.md`, `docs/adr/0015-user-spawn-and-process-abi.md` — new
@@ -104,6 +104,39 @@ M12 — initramfs userland and user-space shell: complete
 
 ## Next milestone
 M13 — PCI, DMA, and VirtIO block device, as specified in `docs/BUILD_SPEC.md`; not started.
+
+## Since M12: source layout (not a milestone)
+- **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.
+  - **Crates moved out of `crates/`** with `git mv`; package names unchanged:
+    - into `kernel/`: the kernel crate, plus `kernel/handle-table` and `kernel/object-arena`;
+    - `protocols/kernel-abi` (`abi`);
+    - into `system/`: `filesystem/vfs`, `process/elf-check`, `process/initramfs`, `shell/core` (`shell-core`), `shell/sh` (`user-sh`), and `utilities/<name>` (`user-<name>`);
+    - `runtime/native` (`user-runtime`);
+    - into `tools/`: `boot-image` and `mkinitramfs`.
+  - **Kernel modules are subsystem directories** under `kernel/src/`:
+    - `boot/` (the bootloader configuration and `kernel_main`, out of `main.rs`);
+    - `memory/`;
+    - `scheduler/` (with `clock` and `task`);
+    - `objects/`;
+    - `syscall/`: dispatch and validation helpers, split out of `usermode.rs`, plus `console`, `handles`, `fs`, and `process` syscalls;
+    - `process/` (with `loader` and `usermode`);
+    - `console/` (with the recovery `shell`);
+    - `filesystem/`;
+    - `tests/` (the QEMU cases, formerly `qemu_tests`).
+  - **Enforcement:** `tools/check-layout.sh` is the first step of `tools/ci.sh`. It checks:
+    - the documented top-level and second-level directories;
+    - subsystem-only `kernel/src`, and the known architectures;
+    - that workspace members and packages agree;
+    - BUILD_SPEC rule 8 (no assembly or `x86_64` crate outside `kernel/src/arch/`).
+  - **Documentation:**
+    - `AGENTS.md` gains a "Source layout" section;
+    - `ARCHITECTURE.md` §13 lists every area and the rules;
+    - the README, `BUILD_SPEC.md`, invariants, ADRs, and this ledger use the new paths. `docs/archive/` is left as a historical record.
+- **Verified:**
+  - **Layout check:** passes, and fails as intended on an undocumented kernel subsystem, a stray `kernel/src/*.rs`, an undocumented `system/` area, and assembly outside `arch/` (each tried and reverted, also under `/bin/bash` 3.2).
+  - **Clean build:** `tools/ci.sh all` exits 0 (layout ok, 22 clippy runs, 135 host tests, 21/21 QEMU cases), and `tools/test-serial.sh --release` passes 21/21.
+  - **Boot archive:** the hash changed to `71911203…61dc`, because panic locations embed the new relative source paths (for example `system/shell/core/src/editor.rs`).
+  - **Ubuntu 24.04 container:** `tools/ci.sh all` exit 0 (layout ok, 22 clippy runs, 135 host tests, 21/21 QEMU cases), with the same archive hash as macOS.
 
 ## History
 - M0 — reproducible project scaffold: complete (commit `3f655f5`)
