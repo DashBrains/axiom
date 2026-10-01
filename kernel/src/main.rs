@@ -13,6 +13,7 @@ extern crate alloc;
 mod arch;
 mod boot;
 mod console;
+mod devices;
 mod filesystem;
 mod memory;
 mod objects;

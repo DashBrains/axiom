@@ -54,3 +54,21 @@ resolve_qemu_env() {
         -no-reboot
     )
 }
+
+# Creates a fresh, deterministic data disk at $1 (tools/mkdatadisk, ADR 0016)
+# and sets `data_disk_args` to attach it as a modern-only VirtIO block device
+# with the serial the kernel requires before it writes (`axiom-data`).
+# $2 is the boot image, which must never be the data disk.
+prepare_data_disk() {
+    local disk=$1 boot_image=$2
+    if [[ "$disk" -ef "$boot_image" || "$disk" == "$boot_image" ]]; then
+        echo "error: the data disk must not be the boot image ($disk)" >&2
+        exit 1
+    fi
+    cargo run -q -p mkdatadisk -- "$disk"
+    data_disk_args=(
+        -drive "if=none,id=data,format=raw,file=$disk"
+        -device "virtio-blk-pci,drive=data,serial=axiom-data,disable-legacy=on"
+    )
+}
+

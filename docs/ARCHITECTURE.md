@@ -309,6 +309,8 @@ kernel/                privileged mechanisms: the kernel crate and its libraries
     process/           processes, address-space setup, program loading
     console/           kernel console and the recovery shell
     filesystem/        host for the kernel-resident file system (ADR 0013)
+    devices/           PCI discovery and kernel-resident drivers' glue
+                       (config access, MMIO/DMA memory, clocks; ADR 0016)
     tests/             QEMU test cases (feature-gated, test images only)
   <library>/           host-tested `no_std` kernel libraries (handle-table,
                        object-arena)
@@ -324,7 +326,7 @@ sdk/                   public language bindings and tools
 protocols/             contracts: the kernel ABI and service protocols
   kernel-abi/  filesystem/  device/  process/  network/
 tools/                 host tools (one crate per directory) and *.sh scripts
-  boot-image/  mkinitramfs/  package-manager/  debugger/
+  boot-image/  mkinitramfs/  mkdatadisk/  package-manager/  debugger/
 tests/                 host-driven tests that span components
   kernel/  services/  compatibility/  integration/
 docs/                  architecture, build plan, ADRs, invariants, status
@@ -342,7 +344,9 @@ docs/                  architecture, build plan, ADRs, invariants, status
 - **Placement follows the component's destination.** Code that is
   scaffolding inside the kernel today lives where its eventual owner will:
   - the VFS and RAM file system (`system/filesystem/vfs`);
-  - program formats (`system/process/elf-check`, `system/process/initramfs`).
+  - program formats (`system/process/elf-check`, `system/process/initramfs`);
+  - PCI discovery (`system/device-manager/pci`) and the VirtIO block driver
+    (`drivers/storage/virtio-blk`).
 
   These are libraries the kernel links until IPC exists (ADR 0013). Their
   kernel glue stays in `kernel/src/`.

@@ -1,0 +1,741 @@
+//! Host tests against a simulated VirtIO block device. The device reads and
+//! writes the driver's DMA pages through their "physical" addresses, like
+//! hardware would, and can be told to misbehave.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::*;
+
+#[repr(C, align(4096))]
+struct Page([u8; PAGE_SIZE]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Misbehave {
+    None,
+    NoCompletion,
+    WrongId,
+    LengthOff(i64),
+    DoubleIndex,
+    Status(u8),
+    NoStatusWrite,
+    IoError,
+    /// An I/O error that claims more bytes than the device could write.
+    IoErrorOverlong,
+}
+
+struct Device {
+    status: u8,
+    feature_select: u32,
+    driver_feature_select: u32,
+    offered: u64,
+    accepted: u64,
+    queue_max: u16,
+    queue_size: u16,
+    queue_enable: u16,
+    desc: u64,
+    driver: u64,
+    device_area: u64,
+    generation: u8,
+    capacity: u64,
+    disk: Vec<u8>,
+    id: [u8; ID_BYTES],
+    last_avail: u16,
+    used_idx: u16,
+    memory: HashMap<u64, *mut u8>,
+    misbehave: Misbehave,
+    reject_features: bool,
+    stuck_in_reset: bool,
+    torn_config: bool,
+    resets: usize,
+    handled: usize,
+}
+
+const NOTIFY_OFF: u16 = 3;
+const MULTIPLIER: u32 = 4;
+
+impl Device {
+    fn new(capacity: u64) -> Self {
+        let disk = (0..capacity as usize * SECTOR_SIZE)
+            .map(|i| (i / SECTOR_SIZE) as u8 ^ (i as u8).wrapping_mul(7))
+            .collect();
+        let mut id = [0u8; ID_BYTES];
+        id[..10].copy_from_slice(b"axiom-data");
+        Self {
+            status: 0,
+            feature_select: 0,
+            driver_feature_select: 0,
+            offered: F_VERSION_1 | F_FLUSH | (1 << 2) | (1 << 28),
+            accepted: 0,
+            queue_max: 256,
+            queue_size: 0,
+            queue_enable: 0,
+            desc: 0,
+            driver: 0,
+            device_area: 0,
+            generation: 0,
+            capacity,
+            disk,
+            id,
+            last_avail: 0,
+            used_idx: 0,
+            memory: HashMap::new(),
+            misbehave: Misbehave::None,
+            reject_features: false,
+            stuck_in_reset: false,
+            torn_config: false,
+            resets: 0,
+            handled: 0,
+        }
+    }
+
+    fn ptr(&self, phys: u64) -> *mut u8 {
+        let base = self.memory[&(phys & !0xfff)];
+        base.wrapping_add((phys & 0xfff) as usize)
+    }
+
+    fn read<T: Copy>(&self, phys: u64) -> T {
+        // SAFETY: tests map only live, page-aligned test pages.
+        unsafe { core::ptr::read_volatile(self.ptr(phys).cast::<T>()) }
+    }
+
+    fn write<T>(&self, phys: u64, value: T) {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(self.ptr(phys).cast::<T>(), value) }
+    }
+
+    fn reset(&mut self) {
+        self.resets += 1;
+        self.status = 0;
+        self.accepted = 0;
+        self.queue_enable = 0;
+        self.last_avail = 0;
+        self.used_idx = 0;
+    }
+
+    fn process(&mut self) {
+        let size = self.queue_size;
+        loop {
+            let avail_idx: u16 = self.read(self.driver + 2);
+            if self.last_avail == avail_idx {
+                return;
+            }
+            let head: u16 = self.read(self.driver + 4 + 2 * u64::from(self.last_avail % size));
+            self.last_avail = self.last_avail.wrapping_add(1);
+            if self.misbehave == Misbehave::NoCompletion {
+                continue;
+            }
+            // Walk the chain (bounded by the queue size).
+            let mut chain = Vec::new();
+            let mut index = head;
+            for _ in 0..size {
+                let at = self.desc + 16 * u64::from(index);
+                let addr: u64 = self.read(at);
+                let len: u32 = self.read(at + 8);
+                let flags: u16 = self.read(at + 12);
+                let next: u16 = self.read(at + 14);
+                chain.push((addr, len, flags));
+                if flags & DESC_NEXT == 0 {
+                    break;
+                }
+                index = next;
+            }
+            let (header, _, _) = chain[0];
+            let kind: u32 = self.read(header);
+            let sector: u64 = self.read(header + 8);
+            let (status_addr, _, _) = *chain.last().unwrap();
+            let data = &chain[1..chain.len() - 1];
+            let data_len: usize = data.iter().map(|&(_, len, _)| len as usize).sum();
+            let mut written = 0usize;
+            let in_range = sector
+                .checked_mul(SECTOR_SIZE as u64)
+                .and_then(|start| start.checked_add(data_len as u64))
+                .is_some_and(|end| end <= self.capacity * SECTOR_SIZE as u64);
+            let status = match kind {
+                _ if matches!(
+                    self.misbehave,
+                    Misbehave::IoError | Misbehave::IoErrorOverlong
+                ) =>
+                {
+                    S_IOERR
+                }
+                T_IN | T_OUT if !in_range => S_IOERR,
+                T_IN => {
+                    let mut position = sector as usize * SECTOR_SIZE;
+                    for &(addr, len, flags) in data {
+                        assert!(flags & DESC_WRITE != 0, "read data must be device-writable");
+                        for offset in 0..len as u64 {
+                            self.write(addr + offset, self.disk[position]);
+                            position += 1;
+                        }
+                        written += len as usize;
+                    }
+                    S_OK
+                }
+                T_OUT => {
+                    let mut position = sector as usize * SECTOR_SIZE;
+                    for &(addr, len, flags) in data {
+                        assert!(
+                            flags & DESC_WRITE == 0,
+                            "write data must be device-readable"
+                        );
+                        for offset in 0..len as u64 {
+                            self.disk[position] = self.read(addr + offset);
+                            position += 1;
+                        }
+                    }
+                    S_OK
+                }
+                T_FLUSH => S_OK,
+                T_GET_ID => {
+                    for (offset, &byte) in self.id.iter().enumerate() {
+                        self.write(data[0].0 + offset as u64, byte);
+                    }
+                    written += ID_BYTES;
+                    S_OK
+                }
+                _ => S_UNSUPP,
+            };
+            match self.misbehave {
+                Misbehave::Status(value) => self.write(status_addr, value),
+                Misbehave::NoStatusWrite => {}
+                _ => self.write(status_addr, status),
+            }
+            written += 1;
+            let id = if self.misbehave == Misbehave::WrongId {
+                u32::from(head) + 5
+            } else {
+                u32::from(head)
+            };
+            let len = match self.misbehave {
+                Misbehave::LengthOff(delta) => (written as i64 + delta) as u32,
+                Misbehave::IoErrorOverlong => (data_len + 2) as u32,
+                _ => written as u32,
+            };
+            let element = self.device_area + 4 + 8 * u64::from(self.used_idx % size);
+            self.write(element, id);
+            self.write(element + 4, len);
+            let step = if self.misbehave == Misbehave::DoubleIndex {
+                2
+            } else {
+                1
+            };
+            self.used_idx = self.used_idx.wrapping_add(step);
+            self.write(self.device_area + 2, self.used_idx);
+            self.handled += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Common,
+    Notify,
+    DeviceConfig,
+}
+
+struct Region {
+    device: Rc<RefCell<Device>>,
+    kind: Kind,
+    len: usize,
+}
+
+impl Registers for Region {
+    fn read8(&self, offset: usize) -> u8 {
+        let mut d = self.device.borrow_mut();
+        match offset {
+            common::DEVICE_STATUS => {
+                if d.stuck_in_reset {
+                    1
+                } else {
+                    d.status
+                }
+            }
+            common::CONFIG_GENERATION => {
+                if d.torn_config {
+                    d.generation = d.generation.wrapping_add(1);
+                }
+                d.generation
+            }
+            _ => panic!("read8 {offset}"),
+        }
+    }
+
+    fn read16(&self, offset: usize) -> u16 {
+        let d = self.device.borrow();
+        match offset {
+            common::NUM_QUEUES => 1,
+            common::QUEUE_SIZE => d.queue_max,
+            common::QUEUE_NOTIFY_OFF => NOTIFY_OFF,
+            _ => panic!("read16 {offset}"),
+        }
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        let d = self.device.borrow();
+        match (self.kind, offset) {
+            (Kind::Common, common::DEVICE_FEATURE) => (d.offered >> (32 * d.feature_select)) as u32,
+            (Kind::DeviceConfig, 0) => d.capacity as u32,
+            (Kind::DeviceConfig, 4) => (d.capacity >> 32) as u32,
+            _ => panic!("read32 {offset}"),
+        }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        let mut d = self.device.borrow_mut();
+        assert_eq!(offset, common::DEVICE_STATUS);
+        if value == 0 {
+            d.reset();
+            return;
+        }
+        let mut value = value;
+        if value & STATUS_FEATURES_OK != 0 {
+            let acceptable = d.accepted & !d.offered == 0 && d.accepted & F_VERSION_1 != 0;
+            if d.reject_features || !acceptable {
+                value &= !STATUS_FEATURES_OK;
+            }
+        }
+        d.status = value;
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        let mut d = self.device.borrow_mut();
+        if self.kind == Kind::Notify {
+            assert_eq!(offset, usize::from(NOTIFY_OFF) * MULTIPLIER as usize);
+            assert_eq!(value, 0, "queue 0");
+            assert!(d.status & STATUS_DRIVER_OK != 0 && d.queue_enable == 1);
+            d.process();
+            return;
+        }
+        match offset {
+            common::QUEUE_SELECT => assert_eq!(value, 0),
+            common::QUEUE_SIZE => {
+                assert!(value <= d.queue_max && value.is_power_of_two());
+                d.queue_size = value;
+            }
+            common::QUEUE_ENABLE => d.queue_enable = value,
+            _ => panic!("write16 {offset}"),
+        }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        let mut d = self.device.borrow_mut();
+        let value = u64::from(value);
+        match offset {
+            common::DEVICE_FEATURE_SELECT => d.feature_select = value as u32,
+            common::DRIVER_FEATURE_SELECT => d.driver_feature_select = value as u32,
+            common::DRIVER_FEATURE => {
+                let shift = 32 * d.driver_feature_select;
+                d.accepted = (d.accepted & !(0xffff_ffff << shift)) | (value << shift);
+            }
+            32 => d.desc = (d.desc & !0xffff_ffff) | value,
+            36 => d.desc = (d.desc & 0xffff_ffff) | (value << 32),
+            40 => d.driver = (d.driver & !0xffff_ffff) | value,
+            44 => d.driver = (d.driver & 0xffff_ffff) | (value << 32),
+            48 => d.device_area = (d.device_area & !0xffff_ffff) | value,
+            52 => d.device_area = (d.device_area & 0xffff_ffff) | (value << 32),
+            _ => panic!("write32 {offset}"),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.len
+    }
+}
+
+struct Rig {
+    device: Rc<RefCell<Device>>,
+    _pages: Vec<Box<Page>>,
+    pages: Option<Pages>,
+}
+
+impl Rig {
+    fn new(capacity: u64) -> Self {
+        let device = Rc::new(RefCell::new(Device::new(capacity)));
+        let mut owned: Vec<Box<Page>> = (0..2 + DATA_PAGES)
+            .map(|_| Box::new(Page([0xcc; PAGE_SIZE])))
+            .collect();
+        let mut dma = Vec::new();
+        for (index, page) in owned.iter_mut().enumerate() {
+            let phys = 0x10_0000 + 0x1000 * index as u64 * 3; // sparse, not contiguous
+            let virt = page.0.as_mut_ptr();
+            device.borrow_mut().memory.insert(phys, virt);
+            dma.push(DmaPage { virt, phys });
+        }
+        let pages = Pages {
+            queue: dma[0],
+            header: dma[1],
+            data: core::array::from_fn(|i| dma[2 + i]),
+        };
+        Self {
+            device,
+            _pages: owned,
+            pages: Some(pages),
+        }
+    }
+
+    fn regions(&self, common_len: usize, notify_len: usize) -> Regions<Region> {
+        let region = |kind, len| Region {
+            device: Rc::clone(&self.device),
+            kind,
+            len,
+        };
+        Regions {
+            common: region(Kind::Common, common_len),
+            notify: region(Kind::Notify, notify_len),
+            notify_multiplier: MULTIPLIER,
+            device: region(Kind::DeviceConfig, 64),
+        }
+    }
+
+    fn driver(&mut self) -> Result<VirtioBlk<Region>, Error> {
+        let regions = self.regions(64, 4096);
+        // SAFETY: the pages are boxed and owned by the rig, which outlives
+        // the driver in every test; the device maps the same memory.
+        unsafe { VirtioBlk::new(regions, self.pages.take().unwrap()) }
+    }
+
+    fn misbehave(&self, how: Misbehave) {
+        self.device.borrow_mut().misbehave = how;
+    }
+
+    fn disk(&self, sector: u64, len: usize) -> Vec<u8> {
+        let start = sector as usize * SECTOR_SIZE;
+        self.device.borrow().disk[start..start + len].to_vec()
+    }
+}
+
+/// Expires after a number of polls.
+struct Budget(u32);
+
+impl Deadline for Budget {
+    fn expired(&mut self) -> bool {
+        self.0 = self.0.saturating_sub(1);
+        self.0 == 0
+    }
+}
+
+fn budget() -> Budget {
+    Budget(1000)
+}
+
+#[test]
+fn initialization_negotiates_and_sizes_the_queue() {
+    let mut rig = Rig::new(2048);
+    let driver = rig.driver().unwrap();
+    assert_eq!(driver.capacity(), 2048);
+    assert_eq!(driver.queue_size(), QUEUE_SIZE);
+    assert!(driver.supports_flush() && !driver.read_only());
+    let device = rig.device.borrow();
+    assert_eq!(
+        device.accepted,
+        F_VERSION_1 | F_FLUSH,
+        "only supported features accepted"
+    );
+    assert_eq!(
+        device.status,
+        STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK
+    );
+    assert_eq!(device.queue_enable, 1);
+    assert!(device.resets >= 1, "reset first");
+}
+
+#[test]
+fn reads_writes_and_flushes_round_trip() {
+    let mut rig = Rig::new(2048);
+    let mut driver = rig.driver().unwrap();
+    let mut buffer = vec![0u8; 3 * SECTOR_SIZE];
+    driver.read(10, &mut buffer, &mut budget()).unwrap();
+    assert_eq!(buffer, rig.disk(10, buffer.len()));
+
+    // The largest transfer, spanning every bounce page.
+    let pattern: Vec<u8> = (0..MAX_SECTORS as usize * SECTOR_SIZE)
+        .map(|i| (i * 13 % 251) as u8)
+        .collect();
+    driver.write(100, &pattern, &mut budget()).unwrap();
+    assert_eq!(rig.disk(100, pattern.len()), pattern);
+    driver.flush(&mut budget()).unwrap();
+    let mut back = vec![0u8; pattern.len()];
+    driver.read(100, &mut back, &mut budget()).unwrap();
+    assert_eq!(back, pattern);
+    // The last sector.
+    driver
+        .write(2047, &pattern[..SECTOR_SIZE], &mut budget())
+        .unwrap();
+    assert_eq!(rig.disk(2047, SECTOR_SIZE), pattern[..SECTOR_SIZE]);
+    assert_eq!(
+        &driver.device_id(&mut budget()).unwrap()[..11],
+        b"axiom-data\0"
+    );
+}
+
+#[test]
+fn ranges_and_lengths_are_checked_before_the_device_sees_anything() {
+    let mut rig = Rig::new(2048);
+    let mut driver = rig.driver().unwrap();
+    let mut sector = [0u8; SECTOR_SIZE];
+    let before = driver.requests();
+    assert_eq!(
+        driver.read(2048, &mut sector, &mut budget()),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        driver.read(2047, &mut [0u8; 2 * SECTOR_SIZE], &mut budget()),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        driver.read(u64::MAX, &mut sector, &mut budget()),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        driver.write(u64::MAX - 1, &[0u8; 4 * SECTOR_SIZE], &mut budget()),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        driver.read(0, &mut [], &mut budget()),
+        Err(Error::BadLength)
+    );
+    assert_eq!(
+        driver.read(0, &mut [0u8; 513], &mut budget()),
+        Err(Error::BadLength)
+    );
+    let too_long = vec![0u8; (MAX_SECTORS as usize + 1) * SECTOR_SIZE];
+    assert_eq!(
+        driver.write(0, &too_long, &mut budget()),
+        Err(Error::BadLength)
+    );
+    assert_eq!(driver.requests(), before, "nothing reached the device");
+    assert_eq!(rig.device.borrow().handled, 0);
+}
+
+#[test]
+fn read_only_and_flushless_devices_refuse_writes_and_flushes() {
+    let mut rig = Rig::new(64);
+    rig.device.borrow_mut().offered = F_VERSION_1 | F_RO;
+    let mut driver = rig.driver().unwrap();
+    assert!(driver.read_only());
+    assert_eq!(
+        driver.write(0, &[0u8; SECTOR_SIZE], &mut budget()),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(driver.flush(&mut budget()), Err(Error::Unsupported));
+    let mut sector = [0u8; SECTOR_SIZE];
+    driver.read(1, &mut sector, &mut budget()).unwrap();
+}
+
+#[test]
+fn device_errors_fail_the_request_but_not_the_driver() {
+    let mut rig = Rig::new(64);
+    let mut driver = rig.driver().unwrap();
+    let mut sector = [0u8; SECTOR_SIZE];
+    rig.misbehave(Misbehave::IoError);
+    assert_eq!(
+        driver.read(1, &mut sector, &mut budget()),
+        Err(Error::IoError)
+    );
+    rig.misbehave(Misbehave::None);
+    assert!(!driver.failed());
+    driver.read(1, &mut sector, &mut budget()).unwrap();
+    // The device's own range check and unknown types, past the driver's.
+    assert_eq!(
+        driver.raw_read(T_IN, 64, 1, &mut budget()),
+        Err(Error::IoError)
+    );
+    assert_eq!(
+        driver.raw_read(99, 0, 1, &mut budget()),
+        Err(Error::DeviceUnsupported)
+    );
+    driver.read(2, &mut sector, &mut budget()).unwrap();
+    assert_eq!(sector.to_vec(), rig.disk(2, SECTOR_SIZE));
+}
+
+#[test]
+fn malformed_completions_reset_the_device_until_reinitialized() {
+    for (how, expected) in [
+        (Misbehave::WrongId, Malformed::UsedId),
+        (Misbehave::LengthOff(1), Malformed::UsedLength),
+        (Misbehave::LengthOff(-1), Malformed::UsedLength),
+        (Misbehave::LengthOff(-1000), Malformed::UsedLength),
+        (Misbehave::DoubleIndex, Malformed::UsedIndex),
+        (Misbehave::IoErrorOverlong, Malformed::UsedLength),
+        (Misbehave::Status(7), Malformed::Status),
+        (Misbehave::NoStatusWrite, Malformed::Status),
+    ] {
+        let mut rig = Rig::new(64);
+        let mut driver = rig.driver().unwrap();
+        let resets = rig.device.borrow().resets;
+        rig.misbehave(how);
+        let mut sector = [0u8; SECTOR_SIZE];
+        assert_eq!(
+            driver.read(3, &mut sector, &mut budget()),
+            Err(Error::Malformed(expected)),
+            "{how:?}"
+        );
+        assert!(driver.failed());
+        assert_eq!(
+            rig.device.borrow().resets,
+            resets + 1,
+            "{how:?}: the device was reset"
+        );
+        assert_eq!(
+            driver.read(3, &mut sector, &mut budget()),
+            Err(Error::Failed)
+        );
+        rig.misbehave(Misbehave::None);
+        driver.reinitialize().unwrap();
+        driver.read(3, &mut sector, &mut budget()).unwrap();
+        assert_eq!(sector.to_vec(), rig.disk(3, SECTOR_SIZE), "{how:?}");
+    }
+}
+
+#[test]
+fn a_silent_device_times_out_and_is_reset() {
+    let mut rig = Rig::new(64);
+    let mut driver = rig.driver().unwrap();
+    rig.misbehave(Misbehave::NoCompletion);
+    let mut deadline = Budget(50);
+    let mut sector = [0u8; SECTOR_SIZE];
+    assert_eq!(
+        driver.read(0, &mut sector, &mut deadline),
+        Err(Error::Timeout)
+    );
+    assert_eq!(deadline.0, 0, "polled until the deadline");
+    assert!(driver.failed());
+    assert_eq!(rig.device.borrow().status, 0, "reset");
+    rig.misbehave(Misbehave::None);
+    driver.reinitialize().unwrap();
+    driver.read(0, &mut sector, &mut budget()).unwrap();
+}
+
+#[test]
+fn injected_faults_take_the_same_paths() {
+    let mut rig = Rig::new(64);
+    let mut driver = rig.driver().unwrap();
+    assert_eq!(
+        driver.faulty_read(1, Fault::NoNotify, &mut Budget(20)),
+        Err(Error::Timeout)
+    );
+    driver.reinitialize().unwrap();
+    assert_eq!(
+        driver.faulty_read(1, Fault::BogusCompletion, &mut budget()),
+        Err(Error::Malformed(Malformed::UsedId))
+    );
+    driver.reinitialize().unwrap();
+    assert_eq!(
+        driver.faulty_read(64, Fault::NoNotify, &mut budget()),
+        Err(Error::OutOfRange)
+    );
+}
+
+#[test]
+fn ring_indices_wrap_around() {
+    let mut rig = Rig::new(64);
+    let mut driver = rig.driver().unwrap();
+    for _ in 0..(u32::from(u16::MAX) + 300) {
+        driver.flush(&mut budget()).unwrap();
+    }
+    let mut sector = [0u8; SECTOR_SIZE];
+    driver.read(5, &mut sector, &mut budget()).unwrap();
+    assert_eq!(sector.to_vec(), rig.disk(5, SECTOR_SIZE));
+}
+
+#[test]
+fn setup_failures_are_reported_and_marked_failed() {
+    type Setup = fn(&mut Device);
+    let cases: [(&str, Setup, Error); 6] = [
+        ("legacy-only", |d| d.offered = F_FLUSH, Error::NotModern),
+        (
+            "features refused",
+            |d| d.reject_features = true,
+            Error::FeaturesRejected,
+        ),
+        ("no queue", |d| d.queue_max = 0, Error::BadQueue),
+        (
+            "queue too small for a chain",
+            |d| d.queue_max = 8,
+            Error::BadQueue,
+        ),
+        (
+            "never finishes a reset",
+            |d| d.stuck_in_reset = true,
+            Error::ResetTimeout,
+        ),
+        (
+            "torn configuration",
+            |d| d.torn_config = true,
+            Error::UnstableConfig,
+        ),
+    ];
+    for (name, setup, expected) in cases {
+        let mut rig = Rig::new(64);
+        setup(&mut rig.device.borrow_mut());
+        assert_eq!(rig.driver().err(), Some(expected), "{name}");
+        if expected != Error::ResetTimeout {
+            assert!(
+                rig.device.borrow().status & STATUS_FAILED != 0,
+                "{name}: FAILED set"
+            );
+        }
+    }
+    // Small queues are rounded down to a power of two.
+    let mut rig = Rig::new(64);
+    rig.device.borrow_mut().queue_max = 48;
+    assert_eq!(rig.driver().unwrap().queue_size(), 32);
+}
+
+#[test]
+fn bad_regions_are_refused() {
+    let mut rig = Rig::new(64);
+    let regions = rig.regions(32, 4096);
+    // SAFETY: as in `Rig::driver`.
+    let short_common = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap()) };
+    assert_eq!(short_common.err(), Some(Error::BadRegion));
+    let mut rig = Rig::new(64);
+    let regions = rig.regions(64, 12); // the notify slot is at 12..14
+    // SAFETY: as above.
+    let short_notify = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap()) };
+    assert_eq!(short_notify.err(), Some(Error::BadRegion));
+}
+
+#[test]
+fn capabilities_parse_and_regions_are_bounded() {
+    // vendor 9, next 0x84, len 16, type common; bar 4; offset 0; length 0x1000.
+    let common = Capability::parse([0x0110_8409, 4, 0, 0x1000, 0]).unwrap();
+    assert_eq!(
+        (common.cfg_type, common.bar, common.length),
+        (CAP_COMMON, 4, 0x1000)
+    );
+    assert_eq!(common.notify_multiplier, 0);
+    let notify = Capability::parse([0x0214_7009, 4, 0x3000, 0x1000, 4]).unwrap();
+    assert_eq!((notify.cfg_type, notify.notify_multiplier), (CAP_NOTIFY, 4));
+    assert_eq!(
+        Capability::parse([0x0110_8411, 4, 0, 0x1000, 0]),
+        None,
+        "not a vendor capability"
+    );
+    assert_eq!(
+        Capability::parse([0x0210_7009, 4, 0, 0x1000, 4]),
+        None,
+        "notify too short"
+    );
+    assert_eq!(
+        Capability::parse([0x0110_8409, 6, 0, 0x1000, 0]),
+        None,
+        "BAR index"
+    );
+    assert_eq!(common.region_in(0x4000, common::LENGTH), Some((0, 0x1000)));
+    assert_eq!(notify.region_in(0x3fff, 2), None, "past the BAR");
+    let huge = Capability::parse([0x0110_8409, 4, u32::MAX, u32::MAX, 0]).unwrap();
+    assert_eq!(
+        huge.region_in(u64::MAX, 1),
+        Some((u64::from(u32::MAX), u32::MAX as usize))
+    );
+    assert_eq!(huge.region_in(0x4000, 1), None);
+    let tiny = Capability::parse([0x0110_8409, 4, 0, 8, 0]).unwrap();
+    assert_eq!(
+        tiny.region_in(0x4000, common::LENGTH),
+        None,
+        "shorter than required"
+    );
+}

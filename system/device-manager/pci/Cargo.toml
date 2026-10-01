@@ -1,0 +1,8 @@
+[package]
+name = "pci"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "no_std bounded PCI enumeration, BAR decoding, and capability walking over a config-space trait"
+
+[dependencies]

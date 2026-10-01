@@ -33,7 +33,7 @@ allowed_in() {
         runtime) echo "native libc posix linux-compat" ;;
         sdk) echo "c rust cpp" ;;
         protocols) echo "kernel-abi filesystem device process network" ;;
-        tools) echo "boot-image mkinitramfs package-manager debugger" ;;
+        tools) echo "boot-image mkinitramfs mkdatadisk package-manager debugger" ;;
         tests) echo "kernel services compatibility integration" ;;
         *) echo "" ;;
     esac
@@ -51,7 +51,7 @@ contains() {
 
 readonly top_files="AGENTS.md CLAUDE.md README.md Cargo.toml Cargo.lock rust-toolchain.toml .gitignore"
 readonly top_dirs=".cargo .github docs kernel system drivers runtime sdk protocols tools tests"
-readonly kernel_subsystems="arch boot memory scheduler objects capabilities ipc interrupts synchronization syscall process console filesystem tests"
+readonly kernel_subsystems="arch boot memory scheduler objects capabilities ipc interrupts synchronization syscall process console filesystem devices tests"
 readonly architectures="x86_64 aarch64 riscv64"
 
 files="$(git ls-files --cached --others --exclude-standard)"

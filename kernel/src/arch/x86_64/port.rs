@@ -20,7 +20,6 @@ pub unsafe fn outb(port: u16, value: u8) {
 /// # Safety
 ///
 /// Same contract as [`outb`].
-#[cfg(feature = "qemu-test")]
 pub unsafe fn outl(port: u16, value: u32) {
     // SAFETY: the caller upholds the contract above; `out` touches no memory.
     unsafe {
@@ -39,6 +38,20 @@ pub unsafe fn inb(port: u16) -> u8 {
     // SAFETY: the caller upholds the contract above; `in` touches no memory.
     unsafe {
         asm!("in al, dx", out("al") value, in("dx") port, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Reads a 32-bit value from an I/O port.
+///
+/// # Safety
+///
+/// Same contract as [`inb`].
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: the caller upholds the contract above; `in` touches no memory.
+    unsafe {
+        asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags));
     }
     value
 }

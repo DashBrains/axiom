@@ -5,6 +5,7 @@
 mod gdt;
 mod interrupts;
 pub mod paging;
+pub mod pci_config;
 mod pic;
 mod pit;
 mod port;

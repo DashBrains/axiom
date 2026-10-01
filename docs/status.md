@@ -1,109 +1,124 @@
 # Axiom status
 
 ## Current milestone
-M12 — initramfs userland and user-space shell: complete
+M13 — PCI, DMA, and VirtIO block device: complete
 
 ## Verified
-- **Prerequisites** (on `4518a7c`): `docs/status.md` recorded M11 complete (commit `0527fad`). Its `fs` and `fs-negative` cases and the `vfs` host tests passed on that tree, both on macOS and in the Ubuntu 24.04 container. The only commit since is the docs-only spec revision.
-- `cargo test --workspace --exclude kernel` — pass, 135 host tests: `abi` 17 (3 new), `elf-check` 24, `handle-table` 21, `initramfs` 8 (new), `mkinitramfs` 3 (new), `object-arena` 8, `shell-core` 32 (5 new), `vfs` 22.
-  - **`initramfs`:** round trip in name order; deterministic builds regardless of input order; builder refuses bad names, duplicates, oversized files, and too many entries; parser rejects every corrupted header and entry field, non-canonical offsets, out-of-bounds data, non-zero padding, truncation, and trailing bytes; every single-byte corruption of an archive (3 flip patterns) is either rejected or still in bounds.
-  - **`mkinitramfs`:** refuses non-ELF files; packs an empty set; its policy matches the kernel layout.
-  - **`abi`:** `SPAWN`/`WAIT` numbers (17, 18) and `InvalidImage` (15) frozen; `Grant` and `ExitStatus` records round-trip and reject unknown bits, bad kinds, and reserved bits.
-  - **`shell-core`:** a command can quit (no further prompt or input); unknown names go to a fallback before "unknown command"; a poll stops after each line.
-- `tools/test-serial.sh spawn` — pass (33), 45 checks, from a ring-3 syscall proxy acting as a user parent:
-  - **programs:** `hello` exits 42; `crash` faults with vector 14; `mkdir` and `write` use their arguments (the file holds `spawned text\n`); `cat` of a missing file exits 1, and without a directory handle is a usage error (2); a 256-byte argument string is accepted;
-  - **grants:** `wait` reports the exit, twice; the child holds exactly the granted handles and rights, in register order; the process handle cannot be duplicated, and is invalid once closed; granting more rights than held, a handle without `DUPLICATE`, or an invalid handle is refused; `write` given a read-only directory exits 1 and creates nothing;
-  - **cycles:** 30 spawn/wait/close cycles (`hello`, `crash`, `ls /bin`), then `sh` running a 10 × `hello` + `crash` script from the input ring, each leave counts (including file-system usage) at baseline;
-  - **refusals:** 5 grants, 257 bytes of arguments, unmapped and kernel-half pointers, unknown rights bits, a directory or console as the program, a file without `READ`, and `wait` on a console are refused; text, bad-magic, truncated, and oversized files are `InvalidImage`; counts unchanged;
-  - **lifetimes:** closing the handle of an `sh` blocked in `read` kills it and releases its console claim; the proxy plus 7 `sh` children use all 8 ring-0 stacks, and the next spawn is `OutOfMemory`; dropping the proxy kills all 7, back to baseline;
-  - **foreground input:** the kernel shell task given `usermode sh`, `hello`, and `exit` all at once leaves the last two lines to `sh`, which runs `hello` and exits; the kernel shell reaps it, and never reports an unknown command.
-- `tools/test-serial.sh userland` — pass (0; interactive). The M12 acceptance transcript through the real user shell, started by `usermode sh`:
-  - `mkdir /notes`, `write /notes/hello.txt hello`, `cat /notes/hello.txt` → `hello`, `ls /notes` → `hello.txt`, `stat` → `file, 6 bytes`, `ls` → `bin/`, `notes/`;
-  - `hello` (`sh: hello exited with 42`), `crash` (`sh: crash terminated by page fault (vector 14)`), `frobnicate` (`unknown command`), `cat /notes/missing.txt` (`NotFound`, exit 1), `mkdir /notes` again (`AlreadyExists`, exit 1);
-  - `exit` → `usermode: exited with 0`, then `objects` and `mem` in the kernel shell match their pre-`sh` output (4 handles, 4 objects; the same frames in use; 0 user pages);
-  - a second `usermode sh` still reads `hello` from `/notes/hello.txt`, then `exit` and `reboot`.
-- `tools/test-serial.sh elf-malformed` — now also: archives with bad magic, truncation, and trailing bytes are rejected by the boot installer with file-system usage unchanged; a valid archive with one malformed program installs the good one and reports `initramfs: bad rejected: BadMagic`; installing over an existing directory is refused.
-- **Existing cases:** all still pass. `elf`, `elf-malformed`, `process`, and `sched` take `hello` from the boot archive. `fs` measures data usage relative to boot and lists `bin` in `/`. `shell` runs `usermode` (usage), `usermode nosuch`, and `usermode hello`.
+- **Prerequisites** (on `68bdf96`): `docs/status.md` recorded M12 complete. That exact tree passed `tools/ci.sh all` on macOS and in the Ubuntu 24.04 container (verified for the source-layout change): 21/21 QEMU cases, including M12's `spawn` and `userland`.
+- **QEMU device layout, observed first:** under QEMU 11.1 with `-device virtio-blk-pci,…,disable-legacy=on`, the QEMU monitor's `info pci` showed the disk as `1af4:1042` at `00:03.0`, with a 64-bit prefetchable BAR4 of 16 KiB at `0xc0_0000_0000`. The boot disk is on the AHCI controller `00:1f.2` (class 01.06).
+- `cargo test --workspace --exclude kernel` — pass, 156 host tests: the previous 135, plus `pci` 7, `virtio-blk` 12, and `mkdatadisk` 2 (all new).
+  - **`pci`:**
+    - enumeration in order, honoring the multi-function bit and stopping at the buffer, with exactly 256 × 32 reads on an empty bus;
+    - I/O, 32-bit, and 64-bit prefetchable BARs decoded, with every BAR and the command register restored and decoding off during each probe;
+    - reserved types, a 64-bit BAR in slot 5, and overflowing ranges rejected;
+    - capability walks cut at 48 on a cycle, ending at a pointer below 0x40, and skipped when the status bit is clear;
+    - narrow reads.
+  - **`virtio-blk`**, against a simulated device that reads and writes the driver's pages by "physical" address:
+    - negotiation accepts only VERSION_1, FLUSH, and RO;
+    - the queue is sized to 64, or the largest power of two below the device maximum;
+    - read, write, flush, and device ID round trips, including the 64-sector maximum across all 8 bounce pages and the last sector;
+    - range and length refusals reach no device;
+    - a read-only device refuses writes, and a flushless one refuses flushes;
+    - device `IOERR`/`UNSUPP`, including the device's own range check and an unknown type, leave the driver usable;
+    - malformed completions (wrong ID, length too long, too short, or zero, a doubled index, a bad or missing status, an over-long length on an error) each reset the device and fail until re-initialized;
+    - a silent device times out at the deadline and is reset;
+    - both injected faults work;
+    - ring indices wrap past 65,535;
+    - setup failures (legacy-only, features refused, no queue, a queue too small for a chain, a stuck reset, torn configuration) set `FAILED`;
+    - short common or notify regions are refused;
+    - capability parsing and region bounds are checked.
+  - **`mkdatadisk`:** every data sector is distinct and numbered; the header and scratch area are checked.
+- `tools/test-serial.sh block` — pass (33), 46 checks against the real device:
+  - **binding:**
+    - the bound function is `1af4:1042`, the AHCI controller is not, and there is exactly one virtio-blk function;
+    - the device is writable (ID `axiom-data`), and its capacity is 2048;
+    - other IDs are not the data disk;
+    - with the gate forced off, a write is `NotWritable` and never reaches the device;
+    - mapping a usable RAM page, a misaligned range, or an overflowing range as MMIO is refused, and maps nothing;
+    - sector 0 is the fixture header, not a boot sector.
+  - **reads:** sectors 1, 2, 1000, and 2031, plus a 64-sector read across every bounce page and an 11-sector read, all match the fixture.
+  - **writes:** the zeroed scratch sector is written, flushed, and reread identically; a 4-sector write rereads identically, and its neighbours and the fixture data are untouched.
+  - **refusals:** reading at the capacity, past the end, or at an overflowing sector number; writing past the end; an empty, partial, or 65-sector buffer. None reach the device (the request count is unchanged).
+  - **faults:**
+    - the device reports IOERR (a read past its end) and UNSUPP (type `0x7777`), and the driver stays usable;
+    - a request the device never sees times out within 100–120 ticks, the timer keeps running, the reset device refuses requests and `info` reports it, and after `reinitialize` reads are correct;
+    - a bogus completion is `Malformed(UsedId)`, and recovery works the same way;
+    - the earlier write survived the resets.
+  - **memory:** frames in use and heap usage are unchanged across every request.
+
+  The boot line reports `virtio-blk at 00:03.0, 2048 sectors, id "axiom-data", writable, flush, queue 64, 1 requests`.
+- **Existing cases:** all still pass, each with its own fresh data disk attached.
+  - `shell` runs `devices`: 7 PCI functions, the virtio-blk one as `1af4:1042 class 01.00`, the block line, and 4 MMIO plus 10 DMA pages.
+  - It also runs `sector 1`, which shows the fixture's first 16 bytes, `sector 99999` (`Driver(OutOfRange)`), and `sector x` (usage).
+  - The help line lists the two new commands.
 - **Mutation checks** (each reverted; the tests pass again):
-  - grants resolved in the kernel's table instead of the caller's → `spawn` fails at `mkdir with arguments creates a directory`;
-  - the returned process handle given `DUPLICATE` → `spawn` fails at `the process handle cannot be duplicated`;
-  - arguments not copied to the child's stack → `spawn` fails at `mkdir with arguments creates a directory`;
-  - `wait` reporting a still-running child as exited → the proxy dies (`the syscall proxy stopped: Exited(0)`);
-  - the boot installer skipping `elf-check` → `elf-malformed` fails;
-  - the kernel shell's foreground-child claim removed → `spawn` fails at `sh ran them and exited; the kernel shell reaped it` (the kernel shell ate `hello` and `exit`);
-  - archive trailing-bytes check removed → `padding_truncation_and_trailing_bytes_are_rejected` fails;
-  - canonical-offset check weakened → `offsets_and_lengths_must_be_canonical_and_in_bounds` and the single-byte-corruption test fail;
-  - duplicate names allowed → `entry_corruption_is_rejected` fails;
-  - a shell poll not stopping after a line → `a_poll_stops_after_each_line` fails;
-  - grant rights truncated to 16 bits → `grant_records_round_trip` fails.
-- `cargo clean`, then `tools/ci.sh all` — exit 0: fmt, metadata, 22 clippy runs with `-D warnings` (the workspace plus all 21 kernel test features), 135 host tests, the release image, and 21/21 QEMU cases. `tools/test-serial.sh --release` — 21/21.
-- **Reproducible archive:** `target/initramfs.img` is 131,680 bytes, SHA-256 `f320db2b…c9cf`, both on macOS and in the Ubuntu 24.04 container.
-  - The first container run produced a different archive. Only the programs' symbol tables differed: symbol names hash the package ID, which includes the checkout path.
-  - Programs now link with `--strip-all`, and the two builds are byte-identical. The full checks below were rerun after that change.
-- **Interactive smoke test:** `tools/run-qemu.sh` on the normal image, driven through stdin:
-  - `mem`, then `usermode` (prints the usage), then `usermode sh`;
-  - in `sh`: `help`, `ls /bin` (all 8 programs), `mkdir /a`, `write /a/b.txt one two`, `cat` (`one two`), `stat /a` (`directory, 1 entries`), `echo hi`, `hello`, `crash` (contained), `exit`;
-  - back in the kernel shell: `objects` (4 handles), `mem` (still 549 frames in use, 0 user pages), `usermode ls /a` (`b.txt`), `uptime`, `reboot`.
+  - the kernel's write gate removed → `block` fails at `a device that is not the data disk refuses writes`;
+  - MMIO's RAM-overlap check removed → `block` fails at `mapping RAM as device memory is refused`;
+  - the tick deadline removed (only the poll backstop left) → `block` runs past its 60 s limit (`QEMU did not exit within 60s`), stuck in the lost-notification test;
+  - no reset on timeout → `block` fails at `a reset device refuses requests`;
+  - the 48-entry capability bound replaced by the buffer size → `capability_walks_are_bounded_and_aligned` fails;
+  - the command register not restored after BAR sizing → `bars_decode_and_restore_state` fails;
+  - the used-length upper bound removed → not caught at first. That exposed a gap: an error completion with an over-long length. Added to the simulator and test, it now fails `malformed_completions_reset_the_device_until_reinitialized`;
+  - the used-index check weakened → the same test fails;
+  - no reset on a malformed completion → the same test fails;
+  - the minimum queue size for a full chain lowered → `setup_failures_are_reported_and_marked_failed` fails.
+- **Layout:** `tools/check-layout.sh` rejected `kernel/src/devices/` and `tools/mkdatadisk/` until §13 and the script were updated together, then passed.
+- `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 23 clippy runs with `-D warnings` (the workspace plus all 22 kernel test features), 156 host tests, the release image, and 22/22 QEMU cases. `tools/test-serial.sh --release` — 22/22. (Both runs are on the final tree, after the mutation-driven test additions.)
+- **Interactive smoke test** (`tools/run-qemu.sh`, normal image, driven through stdin):
+  - `devices` lists the 7 functions and the block device;
+  - `sector 0` shows `41 58 49 4f 4d 2d 44 41 54 41 2d 44 49 53 4b 00` (`AXIOM-DATA-DISK`), `sector 2047` shows zeros, and `sector 5000` gives `Driver(OutOfRange)`;
+  - `mem` shows 563 frames in use, against 549 before `devices::init`: the 10 permanent DMA pages plus 4 page-table frames for the two new windows;
+  - `usermode sh`, `ls /bin`, `exit`, and `reboot` work.
 
   No panic.
-- **Ubuntu 24.04 container matching the CI runner** (`ubuntu:24.04`, QEMU 8.2.2, source copied without `target/`), final tree: `tools/ci.sh all` exit 0 — 22 clippy runs, 135 host tests, 21/21 QEMU cases, including `spawn` and `userland`, and the same archive hash as macOS. An earlier container run, before `--strip-all`, also passed 21/21.
+- **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 23 clippy runs, 156 host tests, 22/22 QEMU cases, including `block` (46 checks). QEMU 8.2 places the device the same way (`00:03.0`, `1af4:1042`), and `devices` lists the same 7 functions.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - §4: a child receives only handles its parent explicitly delegates, with equal or fewer rights, and the process handle cannot be passed on;
-  - §14: programs are opened like files, beneath a directory handle, and spawned from the resulting `File` handle; no ambient program namespace.
-
-  Path resolution and the file system remain in the kernel (ADR 0013), unchanged.
+  - §11: drivers are meant to be services. PCI discovery and the driver are host-tested libraries in `system/device-manager` and `drivers/storage`, linked into the kernel as scaffolding (recorded in §13 and ADR 0016), with the kernel's part limited to configuration access, memory, and a clock.
+  - §15: the device reaches only driver-owned DMA pages, and its responses are validated.
 
 ## Changed
-- `system/process/initramfs/` — new: canonical archive format, parser, builder, and 8 host tests
-- `tools/mkinitramfs/` — new host tool: `elf-check`-validated packing, with 3 host tests
-- `runtime/native/` — new: `_start`, `Start` (grants and arguments), `main!`, typed wrappers for every syscall, `Out`, and the panic handler
-- `system/shell/sh/`, `user-ls/`, `user-cat/`, `user-write/`, `user-mkdir/`, `user-stat/`, `user-crash/` — new user programs, each with its own `build.rs` and `link.ld`
-- `system/utilities/hello/` — ported to the runtime; the same M8 behavior (prints, exits 42)
-- `system/shell/sh/, system/utilities/*/build.rs`, `link.ld` — `-z norelro`, and `.data.rel.ro` in `.rodata` (lld's RELRO segment shared a page with `.bss`); `--strip-all` for a host-independent archive
-- `protocols/kernel-abi/src/lib.rs` — `SPAWN` (17), `WAIT` (18), `InvalidImage` (15), and the `process` module (stack layout, program limits, `Grant`, `ExitStatus`, entry convention, `vector_name`); 3 new tests
-- `system/shell/core/` — `Invocation::quit`, `Dispatch::Quit`, `Fallback`/`dispatch_or`, `Shell::with_fallback`/`has_quit`; a poll handles at most one line; 5 new tests
-- `Cargo.toml`, `Cargo.lock`, `kernel/Cargo.toml` — 11 new workspace crates; the kernel depends on `initramfs`; `test-spawn` and `test-userland` features
-- `kernel/src/process/mod.rs`, `process/syscalls.rs` — `create` with a grant source (kernel or caller) and argument bytes; `spawn_with_args`; `poll`; the `spawn` and `wait` syscalls; the test-only `child_grants`
-- `kernel/src/process/loader.rs` — the ramdisk is the archive; `install`/`install_boot_programs` (to `/bin`); `read_program`; `start_program` (spawn by name); test helpers `boot_program`, `run_boot_hello`
-- `kernel/src/scheduler/mod.rs` — `Block::Child`, woken when the child's slot has finished (or is free)
-- `kernel/src/arch/x86_64/ring3.rs` — six entry registers (`r8`, `r9` for arguments); `FaultKind::vector`; `UserReturn::status`
-- `kernel/src/process/usermode.rs` — stack layout from `abi::process`; `map_stack` copies arguments; dispatch for `spawn` and `wait`; `UserContext::handle`
-- `kernel/src/objects/mod.rs` — `Thread.args` has six registers; `delegate` works from any table
-- `kernel/src/syscall/fs.rs` — an empty path reads no memory (its pointer is not checked)
-- `kernel/src/console/shell.rs` — `usermode <program> [arguments]`; the foreground child owns console input until reaped
-- `kernel/src/main.rs` — `loader::install_boot_programs` at boot
-- `kernel/src/console/mod.rs` — `inject_input` also for `test-spawn`
-- `kernel/src/tests/mod.rs`, `kernel/src/tests/spawn.rs`, `kernel/src/tests/proxy.rs` — the `spawn` case; proxy `spawn`/`wait`/`child_grants`; `Counts` is `Clone`; `userland` runs the shell
-- `kernel/src/tests/{elf,elf_malformed,process,sched,fs}.rs` — `hello` from the archive; archive install checks; relative data usage and `bin` in `/`
-- `tools/build-image.sh` — builds the 8 programs (release), packs `target/initramfs.img`, and ships it as the ramdisk
-- `tools/test-serial.sh` — `spawn` and `userland` cases (`wait_for_count`, `expect_next`); `shell` steps for `usermode` usage and names; `elf-malformed` expectations
-- `docs/adr/0014-initramfs-archive.md`, `docs/adr/0015-user-spawn-and-process-abi.md` — new
-- `docs/adr/0012-preemptive-scheduling-and-blocking.md` — pointer to the M12 input rules
-- `docs/invariants.md` — R1–R5 new; U4, U10, U11, O4, O5, S6, and C1 updated
-- `README.md` — the user shell, programs, `usermode` syntax, new cases, and crates
+- `system/device-manager/pci/` — new `no_std` crate: `ConfigSpace`, `enumerate`, `bar`, `capabilities`, and command helpers; 7 host tests
+- `drivers/storage/virtio-blk/` — new `no_std` crate: modern transport over `Registers`, capability parsing, a split virtqueue, `read`/`write`/`flush`/`device_id`, validated completions, reset on timeout or malformed completion, and `testing`-feature fault injection; 12 host tests with a simulated device
+- `tools/mkdatadisk/` — new host tool plus a `no_std` fixture library (header, per-sector pattern, scratch area, serial); 2 host tests
+- `kernel/src/arch/x86_64/pci_config.rs` — new: configuration mechanism #1
+- `kernel/src/arch/x86_64/port.rs` — `outl` for every build; new `inl`
+- `kernel/src/arch/x86_64/paging.rs` — `map_mmio_page` (uncached, no `Frame` token)
+- `kernel/src/arch/mod.rs`, `arch/x86_64/mod.rs` — export `PciConfig`
+- `kernel/src/memory/mmio.rs`, `memory/dma.rs` — new: the MMIO and DMA windows
+- `kernel/src/memory/mod.rs` — `NotDeviceMemory` and `WindowFull` errors; `mmio_pages` and `dma_pages` stats
+- `kernel/src/devices/mod.rs`, `devices/block.rs` — new subsystem: the PCI scan, block binding (capability regions, BAR mapping, DMA pages, ID-based write gate), and the polled `read`/`write`/`flush`/`reinitialize` API; test-only `raw_read`, `faulty_read`, and `set_writable`
+- `kernel/src/boot/mod.rs`, `kernel/src/main.rs` — `devices::init` after the timer starts
+- `kernel/src/console/shell.rs` — `devices` and `sector` commands
+- `kernel/src/tests/block.rs`, `tests/mod.rs` — the `block` case
+- `kernel/Cargo.toml` — `pci`, `virtio-blk`, optional `mkdatadisk`; the `test-block` feature
+- `Cargo.toml`, `Cargo.lock` — the three new crates
+- `tools/qemu-env.sh` — `prepare_data_disk` (fresh disk, boot-image refusal, VirtIO arguments)
+- `tools/run-qemu.sh`, `tools/test-serial.sh` — attach the data disk; the `block` case; `shell` steps and expectations
+- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13 — the `devices` kernel subsystem, the `mkdatadisk` tool, and the scaffolding note
+- `docs/adr/0016-pci-dma-and-virtio-block.md` — new
+- `docs/invariants.md` — D1–D5 new; P4, A1, and A6 updated
+- `README.md` — the data disk, new commands, the `block` case, and the layout
 - `docs/status.md` — this ledger
 
 ## Decisions
-- **Archive:** a flat, canonical format with one valid encoding, strictly parsed; built by a host tool that runs `elf-check` under the kernel's policy — [ADR 0014](adr/0014-initramfs-archive.md), R1, R2, R5.
-- **Programs live in `/bin`:** they are copied into the RAM file system at boot, and spawned from a `File` handle holding `READ`, so running a program needs a capability (preferred option in the spec). The rejected alternative, a separate archive namespace, is recorded in ADR 0014.
-- **User `spawn`/`wait`:** grants pass through a bounded array in user memory and are delegated from the caller's own table. The returned handle holds `READ` only. `wait` blocks on `Block::Child` and returns a 16-byte status record — [ADR 0015](adr/0015-user-spawn-and-process-abi.md), R3.
-- **Child lifetime:** a child is killed when its last handle closes, or when its parent is destroyed; there are no orphans or re-parenting — R4.
-- **Entry convention:** granted handles in `rdi`..`rcx`, argument bytes' address and length in `r8`/`r9`, copied to the top of the stack.
-- **Console hand-off:** the kernel shell's `usermode` child is its foreground job and owns input until reaped. `sh` exiting or crashing returns control. A shell handles one line per poll — C1.
-- **Programs are release builds** in every image, to fit the RAM file-system budget (ADR 0014).
-- **Dependencies:** no external dependencies added (11 in-workspace crates).
+- **Transport:** modern VirtIO 1.x over PCI (MMIO capability regions), with all queue parts in one page; no contiguous allocator needed. Legacy I/O-port VirtIO was rejected — [ADR 0016](adr/0016-pci-dma-and-virtio-block.md).
+- **Device memory:** uncached, permanent mappings in an entry-510 window; RAM is refused, and every access is bounds-checked — D1.
+- **DMA:** permanent, driver-owned pages in their own window, used as bounce buffers; the physical alias is never handed out — D2.
+- **Untrusted devices:** bounded PCI walks, validated completions, and a reset on any violation or timeout — D3.
+- **Polling, no interrupts:** 100-tick timeouts, with a backstop — D4.
+- **Never the boot disk:** bind only modern virtio-blk; writes only with the `axiom-data` ID; fresh per-run disks — D5.
+- **Placement:** PCI logic in `system/device-manager/pci` and the driver in `drivers/storage/virtio-blk`, as scaffolding linked into the kernel; kernel glue in a new `kernel/src/devices/` subsystem (§13 updated).
+- **Dependencies:** no external dependencies added (3 in-workspace crates).
 
 ## Known limitations
-- A hung `sh` cannot be interrupted; only a reboot escapes it (no key sequence reaches the kernel shell).
-- No pipelines, redirection, environment variables, current directory (beyond the passed base directory handle), or job control. `sh` runs one program at a time, in the foreground.
-- **Fixed limits:** 8 user threads (`sh` plus at most 7 programs at once), 64 objects, 16 handles per process, 4 grants, 256 bytes of arguments, and programs of at most 48 pages. User programs have no heap.
-- `/bin` is writable through any root handle with `WRITE`; spawn re-validates every image, but nothing protects the files.
-- The eight installed programs use about 156 KiB of the RAM file system's 1 MiB budget.
-- Files live in memory only and are lost at reboot.
-- **GitHub CI:** hasn't run M10, M11, or M12 yet (not pushed).
+- One block device, one request in flight, transfers of at most 64 sectors, and no interrupts. A request can stall the calling kernel context for up to 1 s.
+- No user-space access to the disk yet (M14); the kernel shell can only read sectors.
+- The data disk is a 1 MiB fixture; M14 needs a FAT32 image (at least 65,525 clusters).
+- The MMIO and DMA windows are permanent and bounded (16,384 and 256 pages).
+- **GitHub CI:** hasn't run M10–M13 yet (not pushed).
 
 ## Next milestone
-M13 — PCI, DMA, and VirtIO block device, as specified in `docs/BUILD_SPEC.md`; not started.
+M14 — read-only FAT32 data filesystem, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.
@@ -155,3 +170,4 @@ M13 — PCI, DMA, and VirtIO block device, as specified in `docs/BUILD_SPEC.md`;
 - M10 — preemptive user scheduling and blocking waits: complete (commit `c8c4b76`); no post-M10 plan revision; its console-input ownership defect fixed during M11
 - M11 — VFS and writable RAM filesystem: complete (commit `0527fad`); `BUILD_SPEC.md` then revised for M10–M11 lessons (M12 gains user `spawn`/`wait` details, program location choice, recovery-console handoff, and resource limits; M14 gains file-system identity, an I/O error code, and name limits; M13, M16, and M22 account for non-preemptible syscalls, console ownership, and the missing user heap)
 - M12 — initramfs userland and user-space shell: complete (commit `65df41a`); `BUILD_SPEC.md` then revised for M12 lessons (M13 inherits the single-frame allocator, the frozen kernel half, and the one-disk runners; M14 weighs a mount point against a separate root handle for M12's tools; M15 decides flushing and builds on the `userland` harness; M16, M18, and M22 account for the program-size limit, raw console input, and handle passing)
+- M13 — PCI, DMA, and VirtIO block device: complete (not yet committed)

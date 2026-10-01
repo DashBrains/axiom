@@ -169,6 +169,47 @@ impl KernelPageTable {
         Ok(())
     }
 
+    /// Maps the 4 KiB page at `virt` to device memory at `phys`:
+    /// kernel-only, writable, no-execute, and uncached (PCD and PWT select
+    /// UC with the default PAT). `phys` is not RAM: the caller checks it
+    /// against the memory map, and no `Frame` token exists for it (D1).
+    /// Same refusals as `map_data_page`.
+    pub fn map_mmio_page(
+        &mut self,
+        virt: u64,
+        phys: u64,
+        frames: &mut FrameAllocator,
+    ) -> Result<(), MapError> {
+        let virt = VirtAddr::try_new(virt).map_err(|_| MapError::InvalidAddress)?;
+        if self.kernel_half_frozen
+            && usize::from(virt.p4_index()) >= KERNEL_HALF
+            && !self.level_4_entry_present(u16::from(virt.p4_index()))
+        {
+            return Err(MapError::KernelHalfFrozen);
+        }
+        let page =
+            Page::<Size4KiB>::from_start_address(virt).map_err(|_| MapError::InvalidAddress)?;
+        let phys = PhysAddr::try_new(phys).map_err(|_| MapError::InvalidAddress)?;
+        let frame = PhysFrame::<Size4KiB>::from_start_address(phys)
+            .map_err(|_| MapError::InvalidAddress)?;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::WRITE_THROUGH;
+        // SAFETY: `phys` is device memory outside every RAM region, so the
+        // mapping aliases no memory Rust code owns; `map_to` refuses to
+        // replace an existing mapping; new intermediate tables come from
+        // unused frames (see `TableFrames`).
+        let flush = unsafe {
+            self.mapper
+                .map_to(page, frame, flags, &mut TableFrames(frames))
+        }
+        .map_err(map_to_error)?;
+        flush.flush();
+        Ok(())
+    }
+
     /// Whether level-4 entry `index` of the kernel's own table is present.
     pub fn level_4_entry_present(&self, index: u16) -> bool {
         self.mapper

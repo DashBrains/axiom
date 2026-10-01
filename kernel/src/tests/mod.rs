@@ -2,6 +2,8 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(feature = "test-block")]
+mod block;
 #[cfg(feature = "test-elf")]
 mod elf;
 #[cfg(feature = "test-elf-malformed")]
@@ -110,7 +112,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-fs") as usize
     + cfg!(feature = "test-fs-negative") as usize
     + cfg!(feature = "test-spawn") as usize
-    + cfg!(feature = "test-userland") as usize;
+    + cfg!(feature = "test-userland") as usize
+    + cfg!(feature = "test-block") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -154,6 +157,8 @@ pub fn run() -> ! {
     fs_negative::run();
     #[cfg(feature = "test-spawn")]
     spawn::run();
+    #[cfg(feature = "test-block")]
+    block::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

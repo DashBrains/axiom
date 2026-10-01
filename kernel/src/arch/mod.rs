@@ -5,6 +5,7 @@ mod x86_64;
 
 #[cfg(not(feature = "qemu-test"))]
 pub use self::x86_64::halt_forever;
+pub use self::x86_64::pci_config::PciConfig;
 #[cfg(feature = "qemu-test")]
 pub use self::x86_64::qemu;
 #[cfg(any(

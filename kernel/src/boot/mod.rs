@@ -8,7 +8,7 @@ use bootloader_api::config::{BootloaderConfig, Mapping};
 
 use crate::console::println;
 use crate::process::{loader, usermode};
-use crate::{arch, console, filesystem, memory, objects, scheduler};
+use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
 
 /// Asks the bootloader to map all physical memory, which the paging code uses
 /// to reach page tables (docs/invariants.md P1), and to place every mapping it
@@ -49,6 +49,8 @@ pub fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("Axiom: booted");
     report_memory();
     arch::start_timer();
+    // Device requests are bounded by timer ticks, so this follows the timer.
+    devices::init();
 
     #[cfg(feature = "qemu-test")]
     crate::tests::run();

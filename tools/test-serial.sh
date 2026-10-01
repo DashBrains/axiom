@@ -38,6 +38,10 @@
 #                 crash contained, children hold exactly their grants,
 #                 malformed requests and non-programs are refused, cycles
 #                 (including a scripted sh) and kills leak nothing (33)
+#   block         VirtIO block device on the fixture data disk: binding,
+#                 known-sector reads, write/flush/reread, refused requests,
+#                 device errors, timeout and malformed-completion recovery
+#                 (33)
 #   userland      interactive: `usermode sh`, then the M12 acceptance
 #                 transcript in the user shell, `exit` back to the kernel
 #                 shell with counts unchanged, and a second sh session;
@@ -70,14 +74,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -132,9 +136,12 @@ run_qemu() {
         exec 4<>"$pipe_base.in"
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
+    # Every case gets its own fresh data disk; only `block` writes to it.
+    prepare_data_disk "target/test-disk-$case.img" "$image"
     "$qemu" \
         "${qemu_machine_args[@]}" \
         -drive "format=raw,file=$image" \
+        "${data_disk_args[@]}" \
         -display none \
         -monitor none \
         "${serial_args[@]}" \
@@ -227,6 +234,10 @@ readonly shell_steps=(
     'mem\r'
     'uptime\r'
     'objects\r'
+    'devices\r'
+    'sector 1\r'
+    'sector 99999\r'
+    'sector x\r'
     'usermode\r'
     'usermode nosuch\r'
     'usermode hello\r'
@@ -433,7 +444,7 @@ check_case() {
             if ((prompts != shell_expected_prompts)); then
                 fail_case "expected $shell_expected_prompts prompts, found $prompts"
             fi
-            expect_lines '^help  echo  clear  mem  uptime  objects  usermode  reboot$' 1
+            expect_lines '^help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot$' 1
             expect_lines '^hello$' 1
             expect_lines '^fixed$' 1
             expect_lines '^deleted$' 1
@@ -446,6 +457,13 @@ check_case() {
             expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 1
             expect_lines '^usage: usermode <program> \[arguments\]$' 1
             expect_lines '^usermode: no program named nosuch in /bin$' 1
+            expect_lines '^pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2}\.[0-9a-f]{2}$' 7
+            expect_lines '^pci [0-9a-f:.]+ 1af4:1042 class 01\.00$' 1
+            expect_lines '^block: virtio-blk at .*, 2048 sectors, id "axiom-data", writable, flush, queue 64, [0-9]+ requests$' 1
+            expect_lines '^device memory: [1-9][0-9]* MMIO pages mapped, 10 DMA pages$' 1
+            expect_lines '^sector 1: 01 00 00 00 00 00 00 00 49 eb 14 b6 d0 71 93 3d \.\.\.$' 1
+            expect_lines '^sector: Driver\(OutOfRange\)$' 1
+            expect_lines '^usage: sector <number>$' 1
             expect_lines '^usermode: started$' 1
             expect_lines '^(axiom> )?hello from user mode$' 1
             expect_lines '^usermode: exited with 42$' 1
@@ -543,6 +561,12 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^fs-negative: .* ok$' 67
             expect_lines '^test fs-negative: 67 checks passed$' 1
+            ;;
+        block)
+            expect_status "$status_success"
+            expect_lines '^block: .* ok$' 46
+            expect_lines '^test block: 46 checks passed, [0-9]+ requests, device healthy$' 1
+            expect_lines '^Axiom: block: virtio-blk at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], 2048 sectors, id "axiom-data", writable, flush, queue 64, 1 requests$' 1
             ;;
         spawn)
             expect_status "$status_success"

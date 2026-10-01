@@ -20,7 +20,7 @@ use crate::arch::ring3::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
 use crate::scheduler::clock;
-use crate::{arch, console, memory, objects, process, scheduler};
+use crate::{arch, console, devices, memory, objects, process, scheduler};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
@@ -34,7 +34,7 @@ pub struct Kernel {
     child: Option<Handle>,
 }
 
-static COMMANDS: [Command<Kernel>; 8] = [
+static COMMANDS: [Command<Kernel>; 10] = [
     Command {
         name: "help",
         summary: "list commands, or describe one: help <command>",
@@ -69,6 +69,16 @@ static COMMANDS: [Command<Kernel>; 8] = [
         name: "usermode",
         summary: "run a program from /bin: usermode <program> [arguments]",
         run: usermode_command,
+    },
+    Command {
+        name: "devices",
+        summary: "list PCI functions and the block device",
+        run: devices_command,
+    },
+    Command {
+        name: "sector",
+        summary: "show the start of a block-device sector: sector <number>",
+        run: sector_command,
     },
     Command {
         name: "reboot",
@@ -168,6 +178,53 @@ fn reap_child(kernel: &mut Kernel) {
         Err(error) => console::write_fmt(format_args!("\nusermode: {error:?}\n")),
     }
     console::write_str(PROMPT);
+}
+
+fn devices_command(inv: &mut Invocation<'_, Kernel>) {
+    let (functions, count) = devices::functions();
+    for function in functions.iter().take(count).flatten() {
+        let pci::Address {
+            bus,
+            device,
+            function: number,
+        } = function.address;
+        let _ = writeln!(
+            inv.out,
+            "pci {bus:02x}:{device:02x}.{number} {:04x}:{:04x} class {:02x}.{:02x}",
+            function.vendor_id, function.device_id, function.class, function.subclass
+        );
+    }
+    let _ = match devices::block::info() {
+        Some(info) => writeln!(inv.out, "block: {info}"),
+        None => writeln!(inv.out, "block: none"),
+    };
+    if let Ok(stats) = memory::stats() {
+        let _ = writeln!(
+            inv.out,
+            "device memory: {} MMIO pages mapped, {} DMA pages",
+            stats.mmio_pages, stats.dma_pages
+        );
+    }
+}
+
+fn sector_command(inv: &mut Invocation<'_, Kernel>) {
+    let Ok(number) = inv.args.trim().parse::<u64>() else {
+        let _ = writeln!(inv.out, "usage: sector <number>");
+        return;
+    };
+    let mut bytes = [0u8; virtio_blk::SECTOR_SIZE];
+    match devices::block::read(number, &mut bytes) {
+        Ok(()) => {
+            let _ = write!(inv.out, "sector {number}:");
+            for byte in bytes.iter().take(16) {
+                let _ = write!(inv.out, " {byte:02x}");
+            }
+            let _ = writeln!(inv.out, " ...");
+        }
+        Err(error) => {
+            let _ = writeln!(inv.out, "sector: {error:?}");
+        }
+    }
 }
 
 fn reboot(inv: &mut Invocation<'_, Kernel>) {

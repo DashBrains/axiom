@@ -1,0 +1,12 @@
+[package]
+name = "virtio-blk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "no_std VirtIO 1.x block driver core: PCI transport, split virtqueue, validated completions"
+
+[features]
+# Fault-injection entry points for the kernel's QEMU tests.
+testing = []
+
+[dependencies]

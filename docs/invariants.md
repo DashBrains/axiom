@@ -60,7 +60,9 @@ changing memory, paging, allocation, or interrupt code.
   level-4 entry 510, 2 MiB since M11) is mapped once in `memory::init` to 512
   fresh frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
   stacks of 4 pages, each with an unmapped guard page. The pool is mapped once
-  by `usermode::init` and never unmapped; slots are reused.
+  by `usermode::init` and never unmapped; slots are reused. Since M13, entry
+  510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window
+  (3 GiB in, 1 MiB; D2). Both only grow, and are never unmapped.
 - **P5 — One page-table owner.** `KernelPageTable::active` is `unsafe` and is
   called only from `memory::init` when no other `KernelPageTable` exists. All
   later page-table changes go through the instance stored in `MEMORY`.
@@ -86,8 +88,10 @@ changing memory, paging, allocation, or interrupt code.
   boot handle), `usermode::init` (the ring-0 stack pool), and
   `scheduler::init` (the boot context becomes the kernel thread). It then
   records the boot ramdisk and installs its programs in `/bin`
-  (`process::loader`, R2), prints the banner and memory summary, and finally calls
-  `arch::start_timer`, which enables interrupts. Nothing allocates before
+  (`process::loader`, R2), prints the banner and memory summary, and calls
+  `arch::start_timer`, which enables interrupts. Last comes `devices::init`
+  (the PCI scan and the block device, D4), which needs ticks to bound its
+  requests. Nothing allocates before
   `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
@@ -114,7 +118,11 @@ changing memory, paging, allocation, or interrupt code.
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
   after `OBJECTS` and before the heap: file syscalls may take it while holding
-  `OBJECTS`, and code holding `FS` takes no other kernel lock (V5).
+  `OBJECTS`, and code holding `FS` takes no other kernel lock (V5). The
+  device locks come first in their own chain: `PCI` (configuration space),
+  then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
+  driver) is taken alone, after the probe releases `PCI`, and requests take
+  no other lock while it is held (D4).
 ## Interrupt context
 
 - **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**
@@ -458,3 +466,50 @@ cases check these rules.
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use
   them, so a program that packs is a program that loads.
+
+## Devices
+
+Established in M13 (ADR 0016). The `pci` and `virtio-blk` host tests and
+the `block` and `shell` QEMU cases check these rules.
+
+- **D1 — Device memory is never RAM.** `memory::mmio::map` refuses ranges
+  that are misaligned, overflow, or overlap any `Usable` or `Bootloader`
+  region, so device memory never comes from, or goes to, the frame
+  allocator.
+  - Mappings are uncached, writable, no-execute, kernel-only, and
+    permanent, in the MMIO window.
+  - Access goes through `MmioRegion`, which bounds-checks and aligns every
+    access: out of range reads all-ones and writes nothing.
+  - Only BARs named by a VirtIO capability are mapped, and each region must
+    lie inside its BAR.
+- **D2 — DMA memory is driver-owned RAM, never the alias.**
+  - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
+    that address and the physical one, never the physical-memory alias.
+  - The block driver's 10 pages are permanent, owned by that driver alone,
+    and pinned by it for every request. Callers' buffers are copied through
+    them, so the device touches nothing else.
+  - The pages count in `frames_in_use`; requests allocate no frames or
+    heap.
+- **D3 — Device responses are untrusted.**
+  - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
+    validated (`pci`).
+  - **Setup:** the driver requires `VIRTIO_F_VERSION_1`, a power-of-two
+    queue that holds a full chain, and a stable configuration read.
+  - **Completions:** the used index must advance by exactly 1, the element
+    must name the chain, its length must be between 1 and what the device
+    may write (exactly that on success), and the status must be known.
+  - **On violation:** the device is reset (stopping its DMA) and the driver
+    refuses requests until re-initialized. Range and length checks happen
+    before the device sees a request.
+- **D4 — Device waits are bounded and never in interrupt context.**
+  - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
+    poll-count backstop), and a timeout resets the device.
+  - No interrupt handler touches PCI, MMIO, DMA, or the `BLOCK` lock.
+  - Device configuration needs the `PCI` lock, which serializes the
+    address/data port pair.
+- **D5 — The boot disk is never written.**
+  - Only `1af4:1042` (modern virtio-blk) is bound, and only the first one;
+    the boot image is on the AHCI controller.
+  - Writes require the device ID to be exactly `axiom-data`.
+  - The runners create a fresh data disk per run and refuse to attach the
+    boot image as one.

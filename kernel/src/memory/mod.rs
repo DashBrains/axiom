@@ -3,8 +3,10 @@
 //! The frame-ownership, mapping-lifetime, and initialization invariants that
 //! this module maintains are documented in `docs/invariants.md`.
 
+pub mod dma;
 pub mod frame;
 pub mod heap;
+pub mod mmio;
 
 use bootloader_api::BootInfo;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
@@ -31,6 +33,10 @@ pub enum MemoryError {
     OutOfFrames,
     /// A page-table update was refused.
     Map(MapError),
+    /// A device-memory range is misaligned, overflows, or overlaps RAM.
+    NotDeviceMemory,
+    /// The MMIO or DMA window is full.
+    WindowFull,
 }
 
 /// Maps memory errors onto the shared ABI error set.
@@ -39,7 +45,8 @@ impl From<MemoryError> for abi::AxiomError {
         match error {
             MemoryError::AlreadyInitialized | MemoryError::NotInitialized => Self::Busy,
             MemoryError::MissingPhysicalMemoryMapping => Self::InvalidArgument,
-            MemoryError::OutOfFrames => Self::OutOfMemory,
+            MemoryError::OutOfFrames | MemoryError::WindowFull => Self::OutOfMemory,
+            MemoryError::NotDeviceMemory => Self::InvalidArgument,
             MemoryError::Map(error) => error.into(),
         }
     }
@@ -94,6 +101,10 @@ pub struct MemoryStats {
     pub heap_size: usize,
     /// Heap bytes currently allocated.
     pub heap_used: usize,
+    /// Pages mapped in the MMIO window (device memory, not frames).
+    pub mmio_pages: u64,
+    /// DMA pages allocated (frames, counted in `frames_in_use`).
+    pub dma_pages: u64,
 }
 
 impl core::fmt::Display for MemoryStats {
@@ -127,6 +138,8 @@ struct Memory {
     spaces: [u64; MAX_ADDRESS_SPACES],
     space_count: usize,
     user_pages: u64,
+    mmio_pages: u64,
+    dma_pages: u64,
 }
 
 impl Memory {
@@ -169,6 +182,8 @@ pub fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
         spaces: [0; MAX_ADDRESS_SPACES],
         space_count: 0,
         user_pages: 0,
+        mmio_pages: 0,
+        dma_pages: 0,
     });
     Ok(())
 }
@@ -195,6 +210,8 @@ pub fn stats() -> Result<MemoryStats, MemoryError> {
         address_spaces: memory.space_count,
         heap_size,
         heap_used,
+        mmio_pages: memory.mmio_pages,
+        dma_pages: memory.dma_pages,
     })
 }
 

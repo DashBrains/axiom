@@ -1,0 +1,79 @@
+//! Devices (M13; ADR 0016): PCI discovery at boot, and the one block
+//! device the kernel drives.
+//!
+//! The kernel-resident pieces are scaffolding until drivers can run as
+//! services (ARCHITECTURE §11): the PCI logic lives in the host-tested
+//! `pci` crate (`system/device-manager`) and the driver in `virtio-blk`
+//! (`drivers/storage`); this module supplies configuration-space access,
+//! MMIO and DMA memory, and a clock.
+
+use spin::Mutex;
+
+use crate::arch::PciConfig;
+use crate::console::println;
+
+pub mod block;
+
+/// Most PCI functions recorded.
+pub const MAX_FUNCTIONS: usize = 32;
+
+struct Discovered {
+    functions: [Option<pci::Function>; MAX_FUNCTIONS],
+    count: usize,
+}
+
+/// Configuration space, and what the boot scan found. Holding the lock
+/// serializes configuration-mechanism accesses (`PciConfig`).
+static PCI: Mutex<Option<(PciConfig, Discovered)>> = Mutex::new(None);
+
+/// Scans PCI and binds the block device, if any. Runs once, at boot, after
+/// the timer starts (requests are polled against ticks).
+pub fn init() {
+    let mut config = PciConfig;
+    let mut found = [pci::Function {
+        address: pci::Address {
+            bus: 0,
+            device: 0,
+            function: 0,
+        },
+        vendor_id: 0,
+        device_id: 0,
+        class: 0,
+        subclass: 0,
+        prog_if: 0,
+        header_type: 0,
+    }; MAX_FUNCTIONS];
+    let count = pci::enumerate(&mut config, &mut found);
+    let mut discovered = Discovered {
+        functions: [None; MAX_FUNCTIONS],
+        count: 0,
+    };
+    for (slot, function) in discovered
+        .functions
+        .iter_mut()
+        .zip(found.iter().take(count))
+    {
+        *slot = Some(*function);
+    }
+    discovered.count = count;
+    println!("Axiom: PCI: {count} functions");
+    *PCI.lock() = Some((config, discovered));
+    match block::probe() {
+        Ok(info) => println!("Axiom: block: {info}"),
+        Err(error) => println!("Axiom: block: none ({error:?})"),
+    }
+}
+
+/// Runs `f` with configuration space (under the `PCI` lock).
+fn with_config<R>(f: impl FnOnce(&mut PciConfig) -> R) -> Option<R> {
+    PCI.lock().as_mut().map(|(config, _)| f(config))
+}
+
+/// The functions found at boot.
+pub fn functions() -> ([Option<pci::Function>; MAX_FUNCTIONS], usize) {
+    PCI.lock()
+        .as_ref()
+        .map_or(([None; MAX_FUNCTIONS], 0), |(_, found)| {
+            (found.functions, found.count)
+        })
+}
