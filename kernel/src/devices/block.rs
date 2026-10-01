@@ -150,10 +150,10 @@ impl fmt::Display for Info {
             "virtio-blk at {bus:02x}:{device:02x}.{function}, {} sectors, id \"{}\", {}{}, queue {}, {} requests{}",
             self.capacity,
             self.id_text(),
-            if self.writable {
-                "writable"
-            } else {
-                "read-only to the kernel"
+            match (self.writable, self.read_only) {
+                (_, true) => "read-only device",
+                (true, false) => "writable",
+                (false, false) => "read-only to the kernel",
             },
             if self.flush { ", flush" } else { "" },
             self.queue_size,
@@ -391,7 +391,7 @@ pub fn raw_read(kind: u32, sector: u64, sectors: usize) -> Result<(), BlockError
 }
 
 /// A one-sector read with a fault injected (test kernels).
-#[cfg(feature = "test-block")]
+#[cfg(any(feature = "test-block", feature = "test-fat"))]
 pub fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), BlockError> {
     with_block(|block| {
         block

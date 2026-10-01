@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the UEFI image and boot it headless in QEMU with serial on this terminal,
-# with a fresh data disk (target/data-disk.img) as a VirtIO block device.
+# with the FAT32 data volume (target/fat-disk.img) as a read-only VirtIO
+# block device, mounted at /disk.
 #
 # Usage: tools/run-qemu.sh [--release] [-- extra QEMU args...]
 # Quit QEMU with Ctrl-A then X.
@@ -34,8 +35,9 @@ done
 resolve_qemu_env
 
 image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} | tail -n 1)"
-# A fresh, disposable data disk for every run (never the boot image).
-prepare_data_disk target/data-disk.img "$image"
+# The FAT32 data volume, rebuilt for every run and attached read-only.
+rm -f target/fat-disk.img
+prepare_data_disk fat target/fat-disk.img "$image"
 
 echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
 exec "$qemu" \

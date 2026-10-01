@@ -51,6 +51,14 @@ pub fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     arch::start_timer();
     // Device requests are bounded by timer ticks, so this follows the timer.
     devices::init();
+    match filesystem::mount_disk() {
+        Ok(volume) => println!(
+            "Axiom: /disk: FAT32, {} clusters of {} bytes, read-only",
+            volume.clusters,
+            volume.cluster_bytes()
+        ),
+        Err(error) => println!("Axiom: /disk: not mounted ({error:?})"),
+    }
 
     #[cfg(feature = "qemu-test")]
     crate::tests::run();

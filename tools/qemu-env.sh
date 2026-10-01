@@ -55,20 +55,35 @@ resolve_qemu_env() {
     )
 }
 
-# Creates a fresh, deterministic data disk at $1 (tools/mkdatadisk, ADR 0016)
-# and sets `data_disk_args` to attach it as a modern-only VirtIO block device
-# with the serial the kernel requires before it writes (`axiom-data`).
-# $2 is the boot image, which must never be the data disk.
+# Attaches a data disk: sets `data_disk_args` (ADR 0016, ADR 0017).
+#   $1 kind: `fixture` (a fresh, writable copy of the tools/mkdatadisk block
+#      fixture at $2) or `fat` (the FAT32 volume from tools/mkfatdisk, built
+#      once at $2 with the release `hello` at bin/hello, attached read-only)
+#   $3 the boot image, which must never be the data disk.
+# Both are deterministic, and both carry the serial the kernel requires
+# before it writes (`axiom-data`).
 prepare_data_disk() {
-    local disk=$1 boot_image=$2
+    local kind=$1 disk=$2 boot_image=$3 readonly=""
     if [[ "$disk" -ef "$boot_image" || "$disk" == "$boot_image" ]]; then
         echo "error: the data disk must not be the boot image ($disk)" >&2
         exit 1
     fi
-    cargo run -q -p mkdatadisk -- "$disk"
+    case "$kind" in
+        fixture) cargo run -q -p mkdatadisk -- "$disk" ;;
+        fat)
+            if [[ ! -f "$disk" ]]; then
+                cargo run -q -p mkfatdisk -- "$disk" \
+                    "bin/hello=target/x86_64-unknown-none/release/user-hello"
+            fi
+            readonly=",readonly=on"
+            ;;
+        *)
+            echo "error: unknown data disk kind $kind" >&2
+            exit 1
+            ;;
+    esac
     data_disk_args=(
-        -drive "if=none,id=data,format=raw,file=$disk"
+        -drive "if=none,id=data,format=raw,file=$disk$readonly"
         -device "virtio-blk-pci,drive=data,serial=axiom-data,disable-legacy=on"
     )
 }
-

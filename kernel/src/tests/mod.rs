@@ -8,6 +8,8 @@ mod block;
 mod elf;
 #[cfg(feature = "test-elf-malformed")]
 mod elf_malformed;
+#[cfg(feature = "test-fat")]
+mod fat;
 #[cfg(feature = "test-fs")]
 mod fs;
 #[cfg(feature = "test-fs-negative")]
@@ -23,7 +25,8 @@ mod process;
 #[cfg(any(
     feature = "test-fs",
     feature = "test-fs-negative",
-    feature = "test-spawn"
+    feature = "test-spawn",
+    feature = "test-fat"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -41,13 +44,14 @@ use crate::arch;
 #[cfg(feature = "test-breakpoint")]
 use crate::console::println;
 
-/// Everything a process can hold, for leak checks (M9–M11).
+/// Everything a process can hold, for leak checks (M9–M14).
 #[cfg(any(
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
     feature = "test-fs-negative",
-    feature = "test-spawn"
+    feature = "test-spawn",
+    feature = "test-fat"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -63,6 +67,7 @@ pub struct Counts {
     files: usize,
     directories: usize,
     fs: Option<vfs::Usage>,
+    disk_pins: Option<usize>,
 }
 
 #[cfg(any(
@@ -70,7 +75,8 @@ pub struct Counts {
     feature = "test-sched",
     feature = "test-fs",
     feature = "test-fs-negative",
-    feature = "test-spawn"
+    feature = "test-spawn",
+    feature = "test-fat"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -90,6 +96,7 @@ pub fn counts() -> Counts {
         files: objects.live(ObjectKind::File),
         directories: objects.live(ObjectKind::Directory),
         fs: crate::filesystem::usage(),
+        disk_pins: crate::filesystem::disk_usage().map(|usage| usage.pins),
     }
 }
 
@@ -113,7 +120,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-fs-negative") as usize
     + cfg!(feature = "test-spawn") as usize
     + cfg!(feature = "test-userland") as usize
-    + cfg!(feature = "test-block") as usize;
+    + cfg!(feature = "test-block") as usize
+    + cfg!(feature = "test-fat") as usize
+    + cfg!(feature = "test-disk") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -159,11 +168,17 @@ pub fn run() -> ! {
     spawn::run();
     #[cfg(feature = "test-block")]
     block::run();
+    #[cfg(feature = "test-fat")]
+    fat::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
-    #[cfg(any(feature = "test-shell", feature = "test-userland"))]
+    #[cfg(any(
+        feature = "test-shell",
+        feature = "test-userland",
+        feature = "test-disk"
+    ))]
     crate::console::shell::run();
     #[cfg(feature = "test-heap-oom")]
     {

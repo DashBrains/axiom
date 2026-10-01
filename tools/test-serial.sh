@@ -42,6 +42,13 @@
 #                 known-sector reads, write/flush/reread, refused requests,
 #                 device errors, timeout and malformed-completion recovery
 #                 (33)
+#   fat           the read-only FAT32 volume at /disk from ring 3: listing,
+#                 exact reads across clusters and fragments, names, a /disk
+#                 base handle, refused mutations, a program spawned from the
+#                 disk, device errors as Io; counts at baseline (33)
+#   disk          interactive: M12's ls, cat, and stat on the FAT32 volume
+#                 through `sh`, refused writes, and the same image listed on
+#                 the host by an independent reader; QEMU status 0
 #   userland      interactive: `usermode sh`, then the M12 acceptance
 #                 transcript in the user shell, `exit` back to the kernel
 #                 shell with counts unchanged, and a second sh session;
@@ -74,14 +81,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -105,6 +112,8 @@ fi
 readonly shell_prompt="axiom> "
 
 resolve_qemu_env
+# The shared FAT32 volume is rebuilt once per run (prepare_data_disk).
+rm -f target/test-fat-disk.img
 
 qemu_pid=""
 watchdog_pid=""
@@ -128,7 +137,7 @@ run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
-    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
         rm -f "$pipe_base.in" "$pipe_base.out"
         mkfifo "$pipe_base.in"
         : >"$pipe_base.out"
@@ -136,8 +145,13 @@ run_qemu() {
         exec 4<>"$pipe_base.in"
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
-    # Every case gets its own fresh data disk; only `block` writes to it.
-    prepare_data_disk "target/test-disk-$case.img" "$image"
+    # `block` and `shell` test the block layer on a fresh, writable copy of
+    # the fixture disk; every other case shares the read-only FAT32 volume,
+    # built once per run.
+    case "$case" in
+        block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
+        *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
+    esac
     "$qemu" \
         "${qemu_machine_args[@]}" \
         -drive "format=raw,file=$image" \
@@ -155,12 +169,13 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
-    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
         shell_transcript="$pipe_base.out"
         case "$case" in
             shell) drive_shell ;;
             input) drive_input ;;
-            userland) drive_userland ;;
+            userland) drive_session "${userland_steps[@]}" ;;
+            disk) drive_session "${disk_steps[@]}" ;;
         esac
     fi
 
@@ -168,7 +183,7 @@ run_qemu() {
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
-    if [[ "$case" == shell || "$case" == input || "$case" == userland ]]; then
+    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
@@ -322,10 +337,28 @@ readonly userland_steps=(
     'x:exit'
 )
 
-drive_userland() {
+# The M14 acceptance: M12's tools on the FAT32 volume, through `sh`.
+readonly disk_steps=(
+    's:usermode sh'
+    'u:ls /disk'
+    'u:cat /disk/hello.txt'
+    'u:stat /disk/big.bin'
+    'u:ls /disk/notes'
+    'u:cat /disk/notes/todo.txt'
+    'u:cat /disk/DOCS/Deep/PATH.TXT'
+    'u:stat /disk'
+    'u:cat /disk/missing.txt'
+    'u:write /disk/new.txt hi'
+    'u:mkdir /disk/new'
+    'u:ls'
+    'x:exit'
+)
+
+# Drives a session: each argument is a step as described above.
+drive_session() {
     local step kind line kernel=1 user=0 exits=0
     wait_for_count "$shell_prompt" "$kernel" "boot" || return 0
-    for step in "${userland_steps[@]}"; do
+    for step in "$@"; do
         kind="${step%%:*}"
         line="${step#*:}"
         printf '%s\r' "$line" >&4
@@ -470,6 +503,36 @@ check_case() {
             expect_lines "$(printf '\033')\\[2J$(printf '\033')\\[H" 1
             expect_lines '^rebooting$' 1
             ;;
+        disk)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only$' 1
+            # M12's ls, cat, and stat on known files from the data image.
+            expect_next '^axiom\$ ls /disk$' 'hello.txt' 'README.TXT' 'empty.txt' 'big.bin' \
+                'fragmented.bin' 'between.bin' 'A-NAME~1.TXT' 'notes/' 'docs/' 'bin/'
+            expect_next '^axiom\$ cat /disk/hello.txt$' 'hello from the data disk'
+            expect_next '^axiom\$ stat /disk/big.bin$' '/disk/big.bin: file, 100000 bytes'
+            expect_next '^axiom\$ ls /disk/notes$' 'todo.txt'
+            expect_next '^axiom\$ cat /disk/notes/todo.txt$' 'read the FAT'
+            expect_next '^axiom\$ cat /disk/DOCS/Deep/PATH.TXT$' 'deep'
+            expect_next '^axiom\$ stat /disk$' '/disk: directory, 10 entries'
+            expect_next '^axiom\$ cat /disk/missing.txt$' 'cat: /disk/missing.txt: NotFound' 'sh: cat exited with 1'
+            expect_next '^axiom\$ write /disk/new.txt hi$' 'write: /disk/new.txt: Unsupported' 'sh: write exited with 1'
+            expect_next '^axiom\$ mkdir /disk/new$' 'mkdir: /disk/new: Unsupported' 'sh: mkdir exited with 1'
+            expect_next '^axiom\$ ls$' 'bin/' 'disk/'
+            expect_lines '^usermode: exited with 0$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The host sees the same content, through an independent reader.
+            local host
+            host="$(cargo run -q -p mkfatdisk -- --list target/test-fat-disk.img 2>&1 || true)"
+            local expected_line
+            for expected_line in \
+                '/hello.txt 25 ' '/big.bin 100000 ' '/notes/todo.txt 13 ' '/docs/deep/path.txt 5 ' \
+                '/a-name-that-is-longer-than-sixty-four-bytes-and-so-cannot-be-shown.txt 5 ' '/bin/hello '; do
+                if ! grep -q -F -- "$expected_line" <<<"$host"; then
+                    fail_case "the host listing lacks '$expected_line'"
+                fi
+            done
+            ;;
         userland)
             expect_status 0
             # The M12 acceptance transcript.
@@ -478,7 +541,7 @@ check_case() {
             expect_next '^axiom\$ cat /notes/hello.txt$' 'hello'
             expect_lines '^hello$' 2
             expect_next '^axiom\$ ls /notes$' 'hello.txt'
-            expect_next '^axiom\$ ls$' 'bin/' 'notes/'
+            expect_next '^axiom\$ ls$' 'bin/' 'disk/' 'notes/'
             expect_lines '^/notes/hello.txt: file, 6 bytes$' 1
             # Distinct programs, an unknown one, a crash, and failures.
             expect_lines '^hello from user mode$' 1
@@ -561,6 +624,13 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^fs-negative: .* ok$' 67
             expect_lines '^test fs-negative: 67 checks passed$' 1
+            ;;
+        fat)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*fat: .* ok$' 44
+            expect_lines '^fat: sequential reads made at most [0-9] block requests per syscall$' 1
+            expect_lines '^test fat: 44 checks passed$' 1
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only$' 1
             ;;
         block)
             expect_status "$status_success"

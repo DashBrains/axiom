@@ -308,7 +308,8 @@ kernel/                privileged mechanisms: the kernel crate and its libraries
     syscall/           the syscall gate's dispatch and user-memory validation
     process/           processes, address-space setup, program loading
     console/           kernel console and the recovery shell
-    filesystem/        host for the kernel-resident file system (ADR 0013)
+    filesystem/        host for the kernel-resident file systems: the RAM
+                       root with the data disk at /disk (ADR 0013, 0017)
     devices/           PCI discovery and kernel-resident drivers' glue
                        (config access, MMIO/DMA memory, clocks; ADR 0016)
     tests/             QEMU test cases (feature-gated, test images only)
@@ -326,7 +327,8 @@ sdk/                   public language bindings and tools
 protocols/             contracts: the kernel ABI and service protocols
   kernel-abi/  filesystem/  device/  process/  network/
 tools/                 host tools (one crate per directory) and *.sh scripts
-  boot-image/  mkinitramfs/  mkdatadisk/  package-manager/  debugger/
+  boot-image/  mkinitramfs/  mkdatadisk/  mkfatdisk/  package-manager/
+  debugger/
 tests/                 host-driven tests that span components
   kernel/  services/  compatibility/  integration/
 docs/                  architecture, build plan, ADRs, invariants, status
@@ -343,7 +345,8 @@ docs/                  architecture, build plan, ADRs, invariants, status
   under `kernel/src/arch/` (BUILD_SPEC rule 8).
 - **Placement follows the component's destination.** Code that is
   scaffolding inside the kernel today lives where its eventual owner will:
-  - the VFS and RAM file system (`system/filesystem/vfs`);
+  - the VFS, the RAM file system, and the read-only FAT32 backend
+    (`system/filesystem/vfs`, `system/filesystem/fat32`);
   - program formats (`system/process/elf-check`, `system/process/initramfs`);
   - PCI discovery (`system/device-manager/pci`) and the VirtIO block driver
     (`drivers/storage/virtio-blk`).

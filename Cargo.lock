@@ -127,6 +127,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fat32"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "fatfs",
+ "vfs",
+]
+
+[[package]]
 name = "fatfs"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -219,6 +228,7 @@ dependencies = [
  "abi",
  "bootloader_api",
  "elf-check",
+ "fat32",
  "handle-table",
  "initramfs",
  "linked_list_allocator",
@@ -271,6 +281,17 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mkdatadisk"
 version = "0.1.0"
+
+[[package]]
+name = "mkfatdisk"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "fat32",
+ "fatfs",
+ "mkdatadisk",
+ "vfs",
+]
 
 [[package]]
 name = "mkinitramfs"

@@ -22,25 +22,29 @@
 
 extern crate alloc;
 
+mod mount;
 pub mod path;
 mod ramfs;
 
 use abi::AxiomError;
 pub use abi::fs::{NodeKind, SEEK_CURRENT, SEEK_END, SEEK_SET, Stat};
 
+pub use mount::Mounted;
 pub use ramfs::{BLOCK_SIZE, Limits, RamFs, Usage};
 
-/// A node's identity within one file system: a slot index and a generation,
-/// so ids of destroyed nodes go stale. Opaque outside the backend.
+/// A node's identity within one file system, opaque outside the backend
+/// (`RamFs`: a slot index and a generation, so ids of destroyed nodes go
+/// stale). Backends keep the top byte zero: [`Mounted`] tags it with the
+/// volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(u32);
+pub struct NodeId(u64);
 
 impl NodeId {
-    pub const fn from_raw(raw: u32) -> Self {
+    pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
-    pub const fn to_raw(self) -> u32 {
+    pub const fn to_raw(self) -> u64 {
         self.0
     }
 }

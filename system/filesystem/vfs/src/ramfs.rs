@@ -124,11 +124,15 @@ pub struct RamFs {
 }
 
 fn id(index: usize, generation: u16) -> NodeId {
-    NodeId::from_raw(((generation as u32) << 16) | index as u32)
+    NodeId::from_raw((u64::from(generation) << 16) | index as u64)
 }
 
 fn split(id: NodeId) -> (usize, u16) {
     let raw = id.to_raw();
+    if raw >> 32 != 0 {
+        // Not an id this file system made: no slot matches generation 0.
+        return (usize::MAX, 0);
+    }
     ((raw & 0xffff) as usize, (raw >> 16) as u16)
 }
 

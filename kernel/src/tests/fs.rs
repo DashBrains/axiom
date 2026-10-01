@@ -130,7 +130,11 @@ pub fn run() {
     // Listing, in name order.
     assert_eq!(
         entries(&p.list(dir).expect("list root")),
-        [("bin", NodeKind::Directory), ("docs", NodeKind::Directory)]
+        [
+            ("bin", NodeKind::Directory),
+            ("disk", NodeKind::Directory),
+            ("docs", NodeKind::Directory)
+        ]
     );
     let docs = p.open(dir, "docs", READ | DIRECTORY).expect("open docs");
     assert_eq!(

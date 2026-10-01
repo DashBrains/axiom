@@ -87,3 +87,63 @@ mod tests {
         assert_ne!(ones, [0u8; SECTOR_SIZE].to_vec());
     }
 }
+
+/// The FAT32 data volume (M14; ADR 0017): what `tools/mkfatdisk` builds,
+/// and what the kernel's file-system cases expect to read.
+pub mod fat {
+    /// 34 MiB: a whole-disk FAT32 volume just above the 65,525-cluster
+    /// minimum with 512-byte clusters.
+    pub const SECTORS: u32 = 69_632;
+    pub const CLUSTER_BYTES: u32 = 512;
+    pub const VOLUME_ID: u32 = 0x4158_494f;
+    pub const LABEL: [u8; 11] = *b"AXIOM DATA ";
+
+    pub const HELLO: &[u8] = b"hello from the data disk\n";
+    pub const README: &[u8] = b"This volume is the Axiom FAT32 test fixture.\n";
+    pub const TODO: &[u8] = b"read the FAT\n";
+    pub const DEEP: &[u8] = b"deep\n";
+    pub const LONG: &[u8] = b"long\n";
+    /// Longer than the VFS's 64-byte name limit: shown by its 8.3 alias.
+    pub const LONG_NAME: &str =
+        "a-name-that-is-longer-than-sixty-four-bytes-and-so-cannot-be-shown.txt";
+    /// Its 8.3 alias, as `fatfs` generates it.
+    pub const LONG_ALIAS: &str = "A-NAME~1.TXT";
+    /// 100,000 bytes: 196 clusters.
+    pub const BIG_LEN: usize = 100_000;
+    /// `fragmented.bin` is written in two halves around `between.bin`, so
+    /// its cluster chain is not contiguous.
+    pub const FRAGMENT_HALF: usize = 3_000;
+    pub const BETWEEN_LEN: usize = 2_000;
+
+    /// A byte of a seeded pattern; every file's pattern differs.
+    pub const fn pattern(seed: u8, index: usize) -> u8 {
+        (index as u8).wrapping_mul(31).wrapping_add(seed) ^ (index >> 9) as u8
+    }
+
+    pub const BIG_SEED: u8 = 1;
+    pub const FRAGMENT_SEEDS: (u8, u8) = (2, 4);
+    pub const BETWEEN_SEED: u8 = 3;
+
+    /// Byte `index` of `fragmented.bin`.
+    pub const fn fragmented(index: usize) -> u8 {
+        if index < FRAGMENT_HALF {
+            pattern(FRAGMENT_SEEDS.0, index)
+        } else {
+            pattern(FRAGMENT_SEEDS.1, index - FRAGMENT_HALF)
+        }
+    }
+
+    /// The root directory, in creation (and so disk) order.
+    pub const ROOT: [&str; 10] = [
+        "hello.txt",
+        "README.TXT",
+        "empty.txt",
+        "big.bin",
+        "fragmented.bin",
+        "between.bin",
+        LONG_ALIAS,
+        "notes",
+        "docs",
+        "bin",
+    ];
+}

@@ -30,10 +30,10 @@ tools/run-qemu.sh
 
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
-the serial port on your terminal. A fresh 1 MiB data disk
-(`target/data-disk.img`, from `tools/mkdatadisk`) is attached as a VirtIO
-block device with the serial `axiom-data`; the kernel writes only to a disk
-with that serial. The kernel installs the user programs from
+the serial port on your terminal. A 34 MiB FAT32 data volume
+(`target/fat-disk.img`, rebuilt by `tools/mkfatdisk` on every run) is
+attached read-only as a VirtIO block device and mounted at `/disk`; the
+kernel writes only to a disk whose serial is `axiom-data`. The kernel installs the user programs from
 the boot archive in `/bin`, prints `Axiom: booted` and a memory summary,
 starts the 100 Hz timer, and runs the kernel shell, which also serves as the
 recovery console:
@@ -94,7 +94,11 @@ axiom>
 | `hello` | Print `hello from user mode` and exit with 42 |
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
-Files live in memory and are lost at reboot.
+Files outside `/disk` live in memory and are lost at reboot. `/disk` is the
+read-only FAT32 volume: `ls /disk`, `cat /disk/hello.txt`, and `stat
+/disk/big.bin` work through `sh`; lookups there ignore case; writes are
+`Unsupported` until M15. `cargo run -p mkfatdisk -- --list
+target/fat-disk.img` lists the same image on the host.
 
 Options:
 
@@ -137,6 +141,8 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `fs` | Through a ring-3 syscall proxy holding a delegated root directory: `mkdir`, create, 9,000 bytes written in 1,000-byte writes across page and block boundaries, seek and identical read-back, truncate down and up, a zero-filled hole, `readdir` in name order, append, shared offsets between duplicates, rename, unlink while open, and close; each open-file description is reclaimed with its last handle, and counts return to baseline | 33 |
 | `fs-negative` | 67 checks: rights (read-only directory and file handles, reduced duplicates, no `ADMIN`), kind misuse (`WrongKind`, `NotDirectory`, `IsDirectory`, `NotEmpty`, `AlreadyExists`), invalid paths (NUL, bad UTF-8, control characters, `..` escape, too long or deep) and pointers, and exhaustion of directory entries, nodes, file size, the data budget, and the handle table, each leaving the tree unchanged | 33 |
 | `spawn` | 45 checks, through a ring-3 syscall proxy acting as a user parent: `/bin` programs run with arguments and report their status; `crash` is contained; a child holds exactly its grants, and rights never grow; malformed requests and non-program files are refused with nothing built; 30 spawn/wait cycles and a scripted `sh` running 20 programs leak nothing; closing a child's handle, or destroying its parent, kills it; running out of threads is `OutOfMemory`; lines typed ahead of `usermode sh` reach `sh`, not the kernel shell | 33 |
+| `fat` | 44 checks on the read-only FAT32 volume at `/disk`, from ring 3: the root lists the fixture in disk order; `big.bin` (196 clusters) and a fragmented file read back exactly in 1,000-byte syscalls (at most 3 block requests each); windows across cluster boundaries; case-insensitive lookup, the 8.3 alias of an over-long name, and a `/disk` base handle that cannot climb out; every mutation `Unsupported`; the mount point cannot be removed or renamed; `/disk/bin/hello` spawns; a failed device gives `Io` and recovers; counts and disk pins at baseline | 33 |
+| `disk` | Interactive: M12's `ls`, `cat`, and `stat` on the volume through `sh` (including case-insensitive paths and refused writes), then the host lists the same image with `fatfs` and sees the same files and sizes | 0 (reset) |
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
@@ -205,7 +211,7 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/process/              processes, user layout, ring-0 stacks, program loading
   src/console/              serial console, input ring, recovery shell
-  src/filesystem/           host for the kernel-resident RAM file system
+  src/filesystem/           the RAM root with the FAT32 volume mounted at /disk
   src/devices/              PCI scan, block-device binding (MMIO, DMA, polling)
   src/tests/                QEMU test cases (test images only)
   handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
@@ -213,6 +219,7 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
 protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
 system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capability walks (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
+system/filesystem/fat32/    no_std read-only FAT32 backend, validating every on-disk structure (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
@@ -222,6 +229,7 @@ system/utilities/           ls, cat, write, mkdir, stat, hello, crash (packages 
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
+tools/mkfatdisk/            host tool: builds (and lists) the deterministic FAT32 data volume
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh           build and boot in QEMU

@@ -207,6 +207,11 @@ pub enum AxiomError {
     /// The file is not a program this kernel can load (it fails ELF
     /// validation or is too large).
     InvalidImage = 15,
+    /// The storage device failed or timed out (ADR 0017).
+    Io = 16,
+    /// On-disk metadata failed validation: the file system refuses to
+    /// interpret it (ADR 0017).
+    Corrupted = 17,
 }
 
 impl AxiomError {
@@ -231,6 +236,8 @@ impl AxiomError {
             13 => Some(Self::InvalidPath),
             14 => Some(Self::Unsupported),
             15 => Some(Self::InvalidImage),
+            16 => Some(Self::Io),
+            17 => Some(Self::Corrupted),
             _ => None,
         }
     }
@@ -682,14 +689,14 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=15 {
+        for code in 1..=17 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(16), None);
+        assert_eq!(AxiomError::from_code(18), None);
     }
 
     #[test]

@@ -91,7 +91,8 @@ changing memory, paging, allocation, or interrupt code.
   (`process::loader`, R2), prints the banner and memory summary, and calls
   `arch::start_timer`, which enables interrupts. Last comes `devices::init`
   (the PCI scan and the block device, D4), which needs ticks to bound its
-  requests. Nothing allocates before
+  requests, and then `filesystem::mount_disk` (the FAT32 volume at
+  `/disk`, V7). Nothing allocates before
   `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
@@ -118,7 +119,8 @@ changing memory, paging, allocation, or interrupt code.
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
   after `OBJECTS` and before the heap: file syscalls may take it while holding
-  `OBJECTS`, and code holding `FS` takes no other kernel lock (V5). The
+  `OBJECTS`, and code holding `FS` takes no other kernel lock except
+  `BLOCK`, to read the disk (V5). The
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
@@ -428,10 +430,50 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, and boot, never from interrupt, exception,
-  or panic paths. While it is held, only the heap lock may be taken.
+  or panic paths. While it is held, only the heap lock and (for reads from
+  the disk, M14) the `BLOCK` lock may be taken; the block layer never takes
+  `FS`.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
+
+## The disk volume
+
+Established in M14 (ADR 0017). The `vfs` and `fat32` host tests, the
+`mkfatdisk` cross-checks, and the `fat` and `disk` QEMU cases check these
+rules.
+
+- **V7 — One namespace, two volumes, tagged ids.**
+  - The data disk's FAT32 volume is reachable only at `/disk`, through
+    `vfs::Mounted`.
+  - Every node id carries its volume in the top byte, so a handle cannot
+    reach a node of the other volume by id. Backends keep that byte zero.
+  - The mount point stays pinned, and cannot be removed, renamed, or
+    replaced. Nothing moves between volumes.
+  - V1 still holds: paths are resolved beneath a directory handle, and a
+    `/disk` handle cannot climb out of the volume.
+- **V8 — On-disk metadata is untrusted.**
+  - The boot sector is fully validated at mount, and every FAT entry is
+    classified before use (free, reserved, bad, and out-of-range values are
+    `Corrupted`).
+  - A file's whole chain must have exactly the clusters its size needs and
+    then end, checked before any of its data is returned.
+  - Directories are bounded at 4,096 slots, and chains by the cluster count.
+  - Sectors outside the volume, and clusters outside the data area, are
+    never read.
+- **V9 — The volume is read-only.** Every mutating operation is
+  `Unsupported`, and the device is attached read-only by the runners. So
+  node ids (entry locations) never go stale, and the metadata cache, chain
+  cursor, and validated-chain memo never need invalidating (M15 must add
+  that).
+- **V10 — Failures are typed and contained.** Device failures are `Io`
+  (16), and invalid metadata is `Corrupted` (17). Either fails only the
+  operation; the namespace, other files, and the kernel continue.
+- **V11 — Names are presented once, consistently.**
+  - A valid long name of at most 64 bytes is shown. Otherwise the 8.3 name
+    is, with the NT case flags applied; otherwise the entry is hidden.
+  - Lookup on the volume ignores ASCII case. The RAM file system, including
+    the mount point's own name, stays case-sensitive.
 
 ## Programs and user spawn
 

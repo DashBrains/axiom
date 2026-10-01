@@ -156,7 +156,7 @@ pub fn install(archive: &[u8], directory: &[u8]) -> Result<Installed, InstallErr
 }
 
 fn create_file(
-    fs: &mut vfs::RamFs,
+    fs: &mut crate::filesystem::Namespace,
     dir: NodeId,
     name: &str,
     data: &[u8],

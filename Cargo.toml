@@ -8,6 +8,7 @@ members = [
     "protocols/kernel-abi",
     "runtime/native",
     "system/device-manager/pci",
+    "system/filesystem/fat32",
     "system/filesystem/vfs",
     "system/process/elf-check",
     "system/process/initramfs",
@@ -22,6 +23,7 @@ members = [
     "system/utilities/write",
     "tools/boot-image",
     "tools/mkdatadisk",
+    "tools/mkfatdisk",
     "tools/mkinitramfs",
 ]
 

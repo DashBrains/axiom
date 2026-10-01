@@ -23,7 +23,7 @@ fn with_file<R>(
     process: ObjectId,
     handle: Handle,
     rights: Rights,
-    f: impl FnOnce(&mut OpenFile, &mut vfs::RamFs) -> Result<R, AxiomError>,
+    f: impl FnOnce(&mut OpenFile, &mut crate::filesystem::Namespace) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     with_own_handles(process, |arena, handles| {
         let id = handles.get(handle, ObjectKind::File, rights)?;
