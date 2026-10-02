@@ -49,6 +49,21 @@
 #   disk          interactive: M12's ls, cat, and stat on the FAT32 volume
 #                 through `sh`, refused writes, and the same image listed on
 #                 the host by an independent reader; QEMU status 0
+#   fat-write     two boots of one nearly-full, writable FAT32 volume. Boot
+#                 1, from ring 3: overwrite, extend, create with exact case,
+#                 truncate, mkdir/rmdir, unlink, rename, Busy open files,
+#                 disk full, sync, a remount that reads it all back, and a
+#                 device failure that degrades the volume; counts at
+#                 baseline (33). It ends without a sync; the host check
+#                 finds the volume consistent but unclean. Boot 2,
+#                 interactive: the volume mounts read-only (not cleanly
+#                 unmounted), reads work, writes are refused; status 0
+#   persist       two interactive boots of one writable FAT32 volume. Boot
+#                 1: `sh` creates /disk/notes/hello.txt and a mixed-case
+#                 name, removes a file and a directory, syncs, and the
+#                 shell reboots; the host lists the exact names and its
+#                 check passes, clean. Boot 2: the same content reads back
+#                 read-write; status 0
 #   userland      interactive: `usermode sh`, then the M12 acceptance
 #                 transcript in the user shell, `exit` back to the kernel
 #                 shell with counts unchanged, and a second sh session;
@@ -69,7 +84,8 @@
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
-#   QEMU, OVMF_CODE     see tools/qemu-env.sh
+#   QEMU, OVMF_CODE, OVMF_VARS
+#                       see tools/qemu-env.sh
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -81,14 +97,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -131,13 +147,30 @@ stop_background() {
 }
 trap stop_background EXIT
 
-# Boots $image with serial captured to $log; the shell and input cases are
-# driven interactively. Sets `status` and `timed_out`.
+# How many boots a case takes; each boot after the first is the session
+# `CASE-N`, on the same data disk.
+case_boots() {
+    case "$1" in
+        fat-write | persist) echo 2 ;;
+        *) echo 1 ;;
+    esac
+}
+
+# Whether $session is driven over serial.
+interactive() {
+    case "$session" in
+        shell | input | userland | disk | persist | persist-2 | fat-write-2) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Boots $image with serial captured to $log; interactive sessions are
+# driven over serial. Sets `status` and `timed_out`.
 run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
-    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
+    if interactive; then
         rm -f "$pipe_base.in" "$pipe_base.out"
         mkfifo "$pipe_base.in"
         : >"$pipe_base.out"
@@ -146,14 +179,20 @@ run_qemu() {
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
     # `block` and `shell` test the block layer on a fresh, writable copy of
-    # the fixture disk; every other case shares the read-only FAT32 volume,
-    # built once per run.
-    case "$case" in
+    # the fixture disk; `fat-write` and `persist` get a fresh, writable FAT32
+    # volume that their later boots keep; every other case shares the
+    # read-only FAT32 volume, built once per run.
+    case "$session" in
         block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
+        fat-write) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
+        persist) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
+        *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
+    prepare_firmware_vars "target/test-ovmf-vars-$session.fd"
     "$qemu" \
         "${qemu_machine_args[@]}" \
+        "${firmware_vars_args[@]}" \
         -drive "format=raw,file=$image" \
         "${data_disk_args[@]}" \
         -display none \
@@ -169,13 +208,16 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
-    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
+    if interactive; then
         shell_transcript="$pipe_base.out"
-        case "$case" in
+        case "$session" in
             shell) drive_shell ;;
             input) drive_input ;;
             userland) drive_session "${userland_steps[@]}" ;;
             disk) drive_session "${disk_steps[@]}" ;;
+            persist) drive_session "${persist_steps[@]}" ;;
+            persist-2) drive_session "${persist_reboot_steps[@]}" ;;
+            fat-write-2) drive_session "${unclean_steps[@]}" ;;
         esac
     fi
 
@@ -183,7 +225,7 @@ run_qemu() {
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
-    if [[ "$case" == shell || "$case" == input || "$case" == userland || "$case" == disk ]]; then
+    if interactive; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
@@ -354,6 +396,43 @@ readonly disk_steps=(
     'x:exit'
 )
 
+# The M15 acceptance, boot 1: create, write, and remove on the volume
+# through `sh`, then `sync`; the kernel shell's `reboot` ends the boot.
+readonly persist_steps=(
+    's:usermode sh'
+    'u:write /disk/notes/hello.txt hello'
+    'u:write /disk/notes/MixedCase.md mixed case'
+    'u:cat /disk/notes/hello.txt'
+    'u:ls /disk/notes'
+    'u:rm /disk/README.TXT'
+    'u:mkdir /disk/made'
+    'u:rmdir /disk/made'
+    'u:rmdir /disk/notes'
+    'u:rm /disk/missing.txt'
+    'u:sync'
+    'x:exit'
+)
+
+# Boot 2: the same disk, remounted after the reboot.
+readonly persist_reboot_steps=(
+    's:usermode sh'
+    'u:cat /disk/notes/hello.txt'
+    'u:ls /disk/notes'
+    'u:stat /disk/notes/MixedCase.md'
+    'u:ls /disk'
+    'x:exit'
+)
+
+# The volume `fat-write` left unclean: readable, and refusing writes.
+readonly unclean_steps=(
+    's:usermode sh'
+    'u:cat /disk/notes/hello.txt'
+    'u:ls /disk/notes'
+    'u:write /disk/notes/new.txt hi'
+    'u:sync'
+    'x:exit'
+)
+
 # Drives a session: each argument is a step as described above.
 drive_session() {
     local step kind line kernel=1 user=0 exits=0
@@ -433,9 +512,33 @@ first_line() {
     echo "${line:-0}"
 }
 
+# host_check WORD: the host runs the kernel's structural check on the
+# session's data disk, which must pass with the volume WORD (clean or
+# unclean).
+host_check() {
+    local report
+    if ! report="$(cargo run -q -p mkfatdisk -- --check "target/test-disk-$case.img" 2>&1)"; then
+        fail_case "the host check failed: $report"
+    elif ! grep -q -E -- "^ok: .*, 0 lost, $1$" <<<"$report"; then
+        fail_case "the host check found the volume not $1: $report"
+    fi
+}
+
+# host_lists LINE...: the host's listing of the session's data disk
+# (fatfs, independent of the kernel) has each line prefix, exact case.
+host_lists() {
+    local host line
+    host="$(cargo run -q -p mkfatdisk -- --list "target/test-disk-$case.img" 2>&1 || true)"
+    for line in "$@"; do
+        if ! grep -q -F -x -- "$line" <<<"$(cut -d' ' -f1-2 <<<"$host")"; then
+            fail_case "the host listing lacks '$line'"
+        fi
+    done
+}
+
 check_case() {
     expect_lines '^Axiom: booted$' 1
-    case "$case" in
+    case "$session" in
         boot)
             expect_status "$status_success"
             ;;
@@ -505,7 +608,7 @@ check_case() {
             ;;
         disk)
             expect_status 0
-            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only$' 1
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only \(device\)$' 1
             # M12's ls, cat, and stat on known files from the data image.
             expect_next '^axiom\$ ls /disk$' 'hello.txt' 'README.TXT' 'empty.txt' 'big.bin' \
                 'fragmented.bin' 'between.bin' 'A-NAME~1.TXT' 'notes/' 'docs/' 'bin/'
@@ -630,7 +733,63 @@ check_case() {
             expect_lines '^(axiom[$>] )*fat: .* ok$' 44
             expect_lines '^fat: sequential reads made at most [0-9] block requests per syscall$' 1
             expect_lines '^test fat: 44 checks passed$' 1
-            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only$' 1
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only \(device\)$' 1
+            ;;
+        fat-write)
+            expect_status "$status_success"
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 63
+            expect_lines '^test fat-write: 63 checks passed$' 1
+            # The one close whose sync met the degraded volume.
+            expect_lines '^objects: sync on close failed: Io$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # Ended without a sync: consistent, but not cleanly unmounted.
+            host_check unclean
+            host_lists '/hello.txt 25' '/notes/todo.txt 3013' '/notes/hello.txt 6' \
+                '/notes/MixedCase.md 8' '/notes/UPPER.TXT 5' '/big.bin 3000'
+            ;;
+        fat-write-2)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only \(not cleanly unmounted\)$' 1
+            expect_next '^axiom\$ cat /disk/notes/hello.txt$' 'Jello'
+            expect_next '^axiom\$ ls /disk/notes$' 'todo.txt' 'hello.txt' 'MixedCase.md' 'UPPER.TXT'
+            expect_next '^axiom\$ write /disk/notes/new.txt hi$' \
+                'write: /disk/notes/new.txt: Unsupported' 'sh: write exited with 1'
+            # Nothing to sync on a read-only volume.
+            expect_next '^axiom\$ sync$' 'axiom$ exit'
+            expect_lines 'KERNEL PANIC' 0
+            host_check unclean
+            ;;
+        persist)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
+            expect_next '^axiom\$ cat /disk/notes/hello.txt$' 'hello'
+            expect_next '^axiom\$ ls /disk/notes$' 'todo.txt' 'hello.txt' 'MixedCase.md'
+            expect_next '^axiom\$ rm /disk/README.TXT$' 'axiom$ mkdir /disk/made'
+            expect_next '^axiom\$ rmdir /disk/made$' 'axiom$ rmdir /disk/notes'
+            expect_next '^axiom\$ rmdir /disk/notes$' 'rmdir: /disk/notes: NotEmpty' 'sh: rmdir exited with 1'
+            expect_next '^axiom\$ rm /disk/missing.txt$' 'rm: /disk/missing.txt: NotFound' 'sh: rm exited with 1'
+            expect_next '^axiom\$ sync$' 'axiom$ exit'
+            expect_lines '^rebooting$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The host sees the exact names and case, and a clean volume.
+            host_lists '/notes/hello.txt 6' '/notes/MixedCase.md 11' '/hello.txt 25' '/notes/todo.txt 13'
+            if cargo run -q -p mkfatdisk -- --list "target/test-disk-$case.img" | grep -q -i '^/readme\.txt '; then
+                fail_case "the host still lists the removed README.TXT"
+            fi
+            host_check clean
+            ;;
+        persist-2)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
+            expect_next '^axiom\$ cat /disk/notes/hello.txt$' 'hello'
+            expect_next '^axiom\$ ls /disk/notes$' 'todo.txt' 'hello.txt' 'MixedCase.md'
+            expect_next '^axiom\$ stat /disk/notes/MixedCase.md$' '/disk/notes/MixedCase.md: file, 11 bytes'
+            expect_next '^axiom\$ ls /disk$' 'hello.txt' 'empty.txt' 'big.bin' \
+                'fragmented.bin' 'between.bin' 'A-NAME~1.TXT' 'notes/' 'docs/' 'bin/'
+            expect_lines '^rebooting$' 1
+            expect_lines 'KERNEL PANIC' 0
+            host_check clean
             ;;
         block)
             expect_status "$status_success"
@@ -674,28 +833,40 @@ check_case() {
 failed_cases=()
 for case in "${cases[@]}"; do
     case_failed=0
-    log="target/test-serial-$case.log"
-    if [[ "$case" == boot ]]; then
-        image_args=(--test)
-    else
-        image_args=(--test-case "$case")
-    fi
-
-    if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then
-        fail_case "image build failed"
-    else
-        echo "[$case] booting $image (timeout ${timeout_secs}s)" >&2
-        run_qemu "$image"
-        if ((timed_out)); then
-            fail_case "QEMU did not exit within ${timeout_secs}s"
-        else
-            check_case
+    boots="$(case_boots "$case")"
+    for ((boot = 1; boot <= boots; boot++)); do
+        session="$case"
+        if ((boot > 1)); then
+            session="$case-$boot"
         fi
-    fi
+        log="target/test-serial-$session.log"
+        # Interactive boots of a multi-boot case run the `disk` image: the
+        # kernel shell, with nothing else.
+        case "$session" in
+            boot) image_args=(--test) ;;
+            persist | persist-* | fat-write-*) image_args=(--test-case disk) ;;
+            *) image_args=(--test-case "$case") ;;
+        esac
+
+        if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then
+            fail_case "image build failed"
+        else
+            echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
+            run_qemu "$image"
+            if ((timed_out)); then
+                fail_case "QEMU did not exit within ${timeout_secs}s"
+            else
+                check_case
+            fi
+        fi
+        if ((case_failed)); then
+            echo "--- serial log ($log) ---" >&2
+            cat "$log" >&2 2>/dev/null || echo "(no serial log)" >&2
+            break
+        fi
+    done
 
     if ((case_failed)); then
-        echo "--- serial log ($log) ---" >&2
-        cat "$log" >&2 2>/dev/null || echo "(no serial log)" >&2
         failed_cases+=("$case")
     else
         echo "PASS [$case]: QEMU exited with status $status"

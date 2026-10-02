@@ -345,7 +345,7 @@ docs/                  architecture, build plan, ADRs, invariants, status
   under `kernel/src/arch/` (BUILD_SPEC rule 8).
 - **Placement follows the component's destination.** Code that is
   scaffolding inside the kernel today lives where its eventual owner will:
-  - the VFS, the RAM file system, and the read-only FAT32 backend
+  - the VFS, the RAM file system, and the FAT32 backend
     (`system/filesystem/vfs`, `system/filesystem/fat32`);
   - program formats (`system/process/elf-check`, `system/process/initramfs`);
   - PCI discovery (`system/device-manager/pci`) and the VirtIO block driver

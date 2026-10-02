@@ -14,7 +14,7 @@ use vfs::{FileSystem, NodeId, OpenFile, OpenOptions};
 
 use super::{check_user_range, user_handle, with_own_handles};
 use crate::arch::ring3;
-use crate::filesystem::{close, with_fs};
+use crate::filesystem::{self, close, with_fs};
 use crate::objects::{Object, arena_error};
 
 /// Runs `f` on the open-file description behind a `File` handle holding
@@ -181,10 +181,15 @@ pub(crate) fn open(
         let (node, kind) = with_fs(|fs| vfs::open(fs, base, path, options))?;
         // The node is pinned; every failure below must unpin it.
         let (object, kind) = match kind {
-            vfs::NodeKind::File => (
-                Object::File(OpenFile::new(node, options.append)),
-                ObjectKind::File,
-            ),
+            vfs::NodeKind::File => {
+                let mut file = OpenFile::new(node, options.append);
+                // Creating or truncating changed the volume: the last close
+                // syncs it.
+                if options.create || options.truncate {
+                    file.mark_written();
+                }
+                (Object::File(file), ObjectKind::File)
+            }
             vfs::NodeKind::Directory => (Object::Directory(node), ObjectKind::Directory),
         };
         let id = match arena.insert(object) {
@@ -244,9 +249,22 @@ pub(crate) fn seek(
 pub(crate) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
     with_file(process, handle, Rights::WRITE, |file, fs| {
+        file.mark_written();
         fs.truncate(file.node(), length)
     })
     .map(|()| 0)
+}
+
+/// `sync(handle)`: any file or directory handle with `WRITE`.
+pub(crate) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
+    any_node(process, user_handle(handle)?, Rights::WRITE)?;
+    filesystem::sync().map(|()| 0)
+}
+
+/// A namespace change is synced before its syscall returns (ADR 0018); a
+/// failed one changed nothing, or left the volume degraded.
+fn synced(result: Result<(), AxiomError>) -> Result<u64, AxiomError> {
+    result.and_then(|()| filesystem::sync()).map(|()| 0)
 }
 
 /// `stat(handle, pointer)`.
@@ -306,7 +324,7 @@ pub(crate) fn mkdir(
     let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
     let path = copy_path(pointer, length, &mut buffer)?;
-    with_fs(|fs| vfs::mkdir(fs, base, path)).map(|()| 0)
+    synced(with_fs(|fs| vfs::mkdir(fs, base, path)))
 }
 
 /// `unlink(directory, path, path_length)`.
@@ -319,7 +337,7 @@ pub(crate) fn unlink(
     let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
     let path = copy_path(pointer, length, &mut buffer)?;
-    with_fs(|fs| vfs::unlink(fs, base, path)).map(|()| 0)
+    synced(with_fs(|fs| vfs::unlink(fs, base, path)))
 }
 
 /// `rmdir(directory, path, path_length)`.
@@ -332,7 +350,7 @@ pub(crate) fn rmdir(
     let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
     let path = copy_path(pointer, length, &mut buffer)?;
-    with_fs(|fs| vfs::rmdir(fs, base, path)).map(|()| 0)
+    synced(with_fs(|fs| vfs::rmdir(fs, base, path)))
 }
 
 /// `rename(directory, from, from_length, to, to_length)`.
@@ -349,5 +367,5 @@ pub(crate) fn rename(
     let from = copy_path(from, from_length, &mut from_buffer)?;
     let mut to_buffer = [0u8; MAX_PATH];
     let to = copy_path(to, to_length, &mut to_buffer)?;
-    with_fs(|fs| vfs::rename(fs, base, from, to)).map(|()| 0)
+    synced(with_fs(|fs| vfs::rename(fs, base, from, to)))
 }

@@ -301,7 +301,8 @@ pub mod syscall {
     /// `READ` and `WRITE` on the base).
     pub const MKDIR: u64 = 13;
     /// `unlink(directory, path, path_length)`: removes a file's name (needs
-    /// `READ` and `WRITE`); the file lives on while it is open.
+    /// `READ` and `WRITE`); on the RAM file system the file lives on while
+    /// it is open, and on `/disk` an open file is `Busy` (ADR 0018).
     pub const UNLINK: u64 = 14;
     /// `rmdir(directory, path, path_length)`: removes an empty directory
     /// (needs `READ` and `WRITE`).
@@ -325,6 +326,12 @@ pub mod syscall {
     /// [`crate::process::ExitStatus`] record to user memory. Waiting again
     /// returns the same status.
     pub const WAIT: u64 = 18;
+    /// `sync(handle)`: makes every completed change on every mounted
+    /// volume durable and marks it cleanly unmounted until its next change
+    /// (ADR 0018). The handle, a file or directory handle with `WRITE`, is
+    /// the caller's authority. `Io` if the device failed, now or since the
+    /// last sync.
+    pub const SYNC: u64 = 19;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -640,6 +647,7 @@ mod tests {
         ];
         assert_eq!(file_numbers, [8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!([syscall::SPAWN, syscall::WAIT], [17, 18]);
+        assert_eq!(syscall::SYNC, 19);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }

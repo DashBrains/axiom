@@ -1,6 +1,7 @@
 # ADR 0017: A read-only FAT32 volume mounted at `/disk`
 
-- Status: accepted (M14)
+- Status: accepted (M14); M15 made the volume writable
+  ([ADR 0018](0018-fat32-writes-and-durability.md))
 - Date: 2026-10-01
 
 ## Context

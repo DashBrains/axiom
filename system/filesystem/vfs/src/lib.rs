@@ -111,6 +111,12 @@ pub trait FileSystem {
         Err(AxiomError::Unsupported)
     }
 
+    /// Makes every completed change to the volume holding `node` durable.
+    /// Backends without a device have nothing to do.
+    fn sync(&mut self, _node: NodeId) -> Result<(), AxiomError> {
+        Ok(())
+    }
+
     /// Moves `from_dir/from_name` to `to_dir/to_name` atomically. A file
     /// replaces an existing file; a directory cannot move beneath itself.
     fn rename(
@@ -248,6 +254,9 @@ pub struct OpenFile {
     node: NodeId,
     offset: u64,
     append: bool,
+    /// Something was written (or truncated) through this description; its
+    /// last close syncs the volume (ADR 0018).
+    written: bool,
 }
 
 impl OpenFile {
@@ -257,7 +266,18 @@ impl OpenFile {
             node,
             offset: 0,
             append,
+            written: false,
         }
+    }
+
+    pub const fn written(&self) -> bool {
+        self.written
+    }
+
+    /// Records a change made through this description by other means
+    /// (`truncate`).
+    pub fn mark_written(&mut self) {
+        self.written = true;
     }
 
     pub const fn node(&self) -> NodeId {
@@ -288,6 +308,7 @@ impl OpenFile {
             .ok_or(AxiomError::NoSpace)?;
         let count = fs.write(self.node, offset, data)?;
         self.offset = end;
+        self.written = true;
         Ok(count)
     }
 

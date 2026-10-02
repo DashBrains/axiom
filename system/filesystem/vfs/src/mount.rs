@@ -94,6 +94,18 @@ impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
         }
     }
 
+    /// Takes the second file system out again. Refused (`Busy`) while
+    /// anything still has a node of it pinned (`pins` says how many).
+    pub fn unmount(&mut self, pins: impl FnOnce(&B) -> usize) -> Result<B, AxiomError> {
+        let (second, point) = self.second.take().ok_or(AxiomError::NotFound)?;
+        if pins(&second) != 0 {
+            self.second = Some((second, point));
+            return Err(AxiomError::Busy);
+        }
+        self.first.close(point);
+        Ok(second)
+    }
+
     fn second_mut(&mut self) -> Result<&mut B, AxiomError> {
         self.second
             .as_mut()
@@ -220,6 +232,13 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
             Volume::First(dir) if self.is_mount_point(dir, name) => Err(AxiomError::Busy),
             Volume::First(dir) => self.first.rmdir(dir, name),
             Volume::Second(dir) => self.second_mut()?.rmdir(dir, name),
+        }
+    }
+
+    fn sync(&mut self, node: NodeId) -> Result<(), AxiomError> {
+        match self.volume(node)? {
+            Volume::First(node) => self.first.sync(node),
+            Volume::Second(node) => self.second_mut()?.sync(node),
         }
     }
 
@@ -408,6 +427,26 @@ mod tests {
         ns.mount(second(), "empty").unwrap();
         assert_eq!(ns.mount(second(), "empty"), Err(AxiomError::Busy));
         assert_eq!(ns.first().usage().pins, 1, "the mount point is pinned");
+    }
+
+    #[test]
+    fn unmount_refuses_while_pinned_and_releases_the_point() {
+        let mut ns = mounted();
+        let root = ns.root();
+        let (remote, _) = open(&mut ns, root, b"mnt/remote.txt", OpenOptions::default()).unwrap();
+        assert_eq!(ns.unmount(|b| b.usage().pins).err(), Some(AxiomError::Busy));
+        assert!(ns.second().is_some(), "still mounted");
+        ns.close(remote);
+        let second = ns.unmount(|b| b.usage().pins).unwrap();
+        assert_eq!(second.usage().pins, 0);
+        assert_eq!(ns.first().usage().pins, 0, "the mount point is released");
+        assert_eq!(
+            read_path(&mut ns, "mnt/remote.txt"),
+            Err(AxiomError::NotFound)
+        );
+        ns.mount(second, "mnt").unwrap();
+        assert_eq!(read_path(&mut ns, "mnt/remote.txt").unwrap(), b"second");
+        assert_eq!(ns.sync(remote), Ok(()), "RamFs has nothing to sync");
     }
 
     #[test]

@@ -52,10 +52,11 @@ pub fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Device requests are bounded by timer ticks, so this follows the timer.
     devices::init();
     match filesystem::mount_disk() {
-        Ok(volume) => println!(
-            "Axiom: /disk: FAT32, {} clusters of {} bytes, read-only",
+        Ok((volume, mode)) => println!(
+            "Axiom: /disk: FAT32, {} clusters of {} bytes, {}",
             volume.clusters,
-            volume.cluster_bytes()
+            volume.cluster_bytes(),
+            filesystem::mode_name(mode)
         ),
         Err(error) => println!("Axiom: /disk: not mounted ({error:?})"),
     }

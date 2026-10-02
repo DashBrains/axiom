@@ -20,7 +20,7 @@ use crate::arch::ring3::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
 use crate::scheduler::clock;
-use crate::{arch, console, devices, memory, objects, process, scheduler};
+use crate::{arch, console, devices, filesystem, memory, objects, process, scheduler};
 
 /// Maximum characters per input line.
 pub const LINE_CAPACITY: usize = 128;
@@ -228,6 +228,11 @@ fn sector_command(inv: &mut Invocation<'_, Kernel>) {
 }
 
 fn reboot(inv: &mut Invocation<'_, Kernel>) {
+    // Leave the disk clean (ADR 0018); a failed sync leaves it marked
+    // unclean, so the next boot mounts it read-only.
+    if let Err(error) = filesystem::sync() {
+        let _ = writeln!(inv.out, "reboot: /disk sync failed ({error:?})");
+    }
     let _ = writeln!(inv.out, "rebooting");
     arch::reboot();
 }

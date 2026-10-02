@@ -289,6 +289,11 @@ impl Proxy {
         self.path_call(syscall::RMDIR, dir, path.as_bytes())
     }
 
+    pub fn sync(&mut self, handle: Handle) -> Result<(), AxiomError> {
+        self.call(syscall::SYNC, [raw(handle), 0, 0, 0, 0])
+            .map(|_| ())
+    }
+
     pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
         let (from_pointer, from_length) = self.path(PATH_A, from.as_bytes());
         let (to_pointer, to_length) = self.path(PATH_B, to.as_bytes());

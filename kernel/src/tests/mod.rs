@@ -10,6 +10,8 @@ mod elf;
 mod elf_malformed;
 #[cfg(feature = "test-fat")]
 mod fat;
+#[cfg(feature = "test-fat-write")]
+mod fat_write;
 #[cfg(feature = "test-fs")]
 mod fs;
 #[cfg(feature = "test-fs-negative")]
@@ -26,7 +28,8 @@ mod process;
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
-    feature = "test-fat"
+    feature = "test-fat",
+    feature = "test-fat-write"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -51,7 +54,8 @@ use crate::console::println;
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
-    feature = "test-fat"
+    feature = "test-fat",
+    feature = "test-fat-write"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -76,7 +80,8 @@ pub struct Counts {
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
-    feature = "test-fat"
+    feature = "test-fat",
+    feature = "test-fat-write"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -122,7 +127,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-userland") as usize
     + cfg!(feature = "test-block") as usize
     + cfg!(feature = "test-fat") as usize
-    + cfg!(feature = "test-disk") as usize;
+    + cfg!(feature = "test-disk") as usize
+    + cfg!(feature = "test-fat-write") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -170,6 +176,8 @@ pub fn run() -> ! {
     block::run();
     #[cfg(feature = "test-fat")]
     fat::run();
+    #[cfg(feature = "test-fat-write")]
+    fat_write::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

@@ -649,3 +649,5 @@ fn single_byte_corruption_never_panics_or_reads_out_of_bounds() {
         }
     }
 }
+
+mod writes;

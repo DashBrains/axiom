@@ -3,14 +3,15 @@ name = "mkfatdisk"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Host tool: builds and lists the deterministic FAT32 data volume"
+description = "Host tool: builds, lists, and checks the deterministic FAT32 data volume"
 
 [dependencies]
 mkdatadisk = { path = "../mkdatadisk" }
 # No `chrono`: every timestamp is the fixed time below.
 fatfs = { version = "=0.3.6", default-features = false, features = ["std", "alloc"] }
-
-[dev-dependencies]
+# `--check` runs the kernel's own structural check on the host.
 abi = { path = "../../protocols/kernel-abi" }
 fat32 = { path = "../../system/filesystem/fat32" }
+
+[dev-dependencies]
 vfs = { path = "../../system/filesystem/vfs" }

@@ -120,7 +120,7 @@ changing memory, paging, allocation, or interrupt code.
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
   after `OBJECTS` and before the heap: file syscalls may take it while holding
   `OBJECTS`, and code holding `FS` takes no other kernel lock except
-  `BLOCK`, to read the disk (V5). The
+  `BLOCK`, to read, write, and flush the disk (V5). The
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
@@ -421,7 +421,8 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   its node. A node is freed only when it has neither a name nor a pin. So
   an unlinked or replaced file stays readable through open handles, and no
   object ever refers to a freed node. Closing the last handle to a
-  description destroys it and releases its pin.
+  description destroys it and releases its pin. On `/disk`, where a file
+  is its entry, removing or renaming a pinned node is `Busy` instead (V13).
 - **V4 — Limits hold, and failures change nothing.** `RamFs` enforces node,
   data, file-size, and per-directory limits, and every allocation is
   fallible and made before any change. Writes are all or nothing. A failed
@@ -429,10 +430,10 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   exactly as they were, including pins. `RamFs::check` verifies the whole
   structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
-  syscalls, object destruction, and boot, never from interrupt, exception,
-  or panic paths. While it is held, only the heap lock and (for reads from
-  the disk, M14) the `BLOCK` lock may be taken; the block layer never takes
-  `FS`.
+  syscalls, object destruction, the kernel shell, and boot, never from
+  interrupt, exception, or panic paths. While it is held, only the heap
+  lock and (for disk reads, writes, and flushes; M14, M15) the `BLOCK`
+  lock may be taken; the block layer never takes `FS`.
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -461,11 +462,13 @@ rules.
   - Directories are bounded at 4,096 slots, and chains by the cluster count.
   - Sectors outside the volume, and clusters outside the data area, are
     never read.
-- **V9 — The volume is read-only.** Every mutating operation is
-  `Unsupported`, and the device is attached read-only by the runners. So
-  node ids (entry locations) never go stale, and the metadata cache, chain
-  cursor, and validated-chain memo never need invalidating (M15 must add
-  that).
+- **V9 — Cached state stays exact under writes (M15).** Metadata writes go
+  through the sector cache and to the device in the same call; data writes
+  drop any cached copy. Every change to a chain resets the chain cursor
+  and the validated-chain memo, and the free-cluster count is kept exact
+  by each allocation and free. A node id is its entry's location: it stays
+  valid while the node is pinned, because pinned nodes cannot be removed
+  or moved (V13).
 - **V10 — Failures are typed and contained.** Device failures are `Io`
   (16), and invalid metadata is `Corrupted` (17). Either fails only the
   operation; the namespace, other files, and the kernel continue.
@@ -474,6 +477,39 @@ rules.
     is, with the NT case flags applied; otherwise the entry is hidden.
   - Lookup on the volume ignores ASCII case. The RAM file system, including
     the mount point's own name, stays case-sensitive.
+
+## Writing the disk volume
+
+Established in M15 (ADR 0018). The `fat32` host tests (including a
+randomized model check), `mkfatdisk --check`, and the `fat-write` and
+`persist` QEMU cases check these rules.
+
+- **V12 — Writes are admitted, ordered, and leave no shared cluster.**
+  - A mutation runs only on a volume mounted read-write and not degraded.
+    Otherwise it is refused (`Unsupported` or `Io`) before anything is
+    read.
+  - The first change after a mount or sync clears the clean flag in every
+    FAT copy and flushes before anything else is written.
+  - Each operation writes in ADR 0018's order, so an interruption can leave
+    a lost cluster, a too-long chain, or an orphaned long name. Only a
+    rename's middle step leaves a cluster named twice.
+  - Every FAT copy is updated, and FSInfo's counts are marked unknown.
+- **V13 — Open nodes on the disk are not removed or moved.** `unlink`,
+  `rmdir`, and `rename` (as source or target) of a pinned node on `/disk`
+  are `Busy`. Directories stay a tree (V6): a directory is never moved
+  beneath itself, and `..` follows a move.
+- **V14 — Failures are refusals, never guesses.**
+  - Space is checked before the first change, so `NoSpace` changes
+    nothing.
+  - A failed device write or flush, and any `Io` or `Corrupted` after an
+    operation's first change, degrade the volume: later changes and `sync`
+    return `Io`, and it is never marked clean.
+  - A volume found unclean at mount is mounted read-only. Nothing is
+    repaired in the kernel.
+- **V15 — Durable means synced, and syncs are explicit.** `sync`, the last
+  close of a written description, every namespace change on the disk, and
+  the kernel shell's `reboot` flush the device and set the clean flag.
+  Nothing else is promised durable after `write` returns.
 
 ## Programs and user spawn
 
@@ -552,6 +588,10 @@ the `block` and `shell` QEMU cases check these rules.
 - **D5 — The boot disk is never written.**
   - Only `1af4:1042` (modern virtio-blk) is bound, and only the first one;
     the boot image is on the AHCI controller.
-  - Writes require the device ID to be exactly `axiom-data`.
-  - The runners create a fresh data disk per run and refuse to attach the
-    boot image as one.
+  - Writes require the device ID to be exactly `axiom-data`, and the
+    device not to be read-only.
+  - The runners create a fresh data disk per case (kept only across one
+    case's boots, or by `run-qemu.sh --keep-disk`) and refuse to attach
+    the boot image as one.
+  - Each boot gets its own UEFI variable store, so the firmware writes no
+    disk either (ADR 0018).

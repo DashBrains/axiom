@@ -178,6 +178,11 @@ unsafe impl Send for Block {}
 
 static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
 
+/// Test kernels: every write fails as if the device reported `S_IOERR`,
+/// while reads keep working.
+#[cfg(feature = "test-fat-write")]
+static FAIL_WRITES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Whether `id` (NUL-padded) is exactly the data disk's.
 pub fn is_data_disk(id: &[u8; virtio_blk::ID_BYTES]) -> bool {
     id.starts_with(DATA_DISK_ID)
@@ -334,14 +339,14 @@ pub fn read(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
 }
 
 /// Writes whole sectors; only to the data disk (D5).
-#[cfg_attr(
-    not(feature = "qemu-test"),
-    allow(dead_code, reason = "M14's file system writes through it")
-)]
 pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
     with_block(|block| {
         if !block.writable {
             return Err(BlockError::NotWritable);
+        }
+        #[cfg(feature = "test-fat-write")]
+        if FAIL_WRITES.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(BlockError::Driver(virtio_blk::Error::IoError));
         }
         block
             .driver
@@ -351,10 +356,6 @@ pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
 }
 
 /// Makes completed writes durable.
-#[cfg_attr(
-    not(feature = "qemu-test"),
-    allow(dead_code, reason = "M14's file system writes through it")
-)]
 pub fn flush() -> Result<(), BlockError> {
     with_block(|block| {
         block
@@ -377,6 +378,12 @@ pub fn set_writable(writable: bool) {
     if let Some(block) = BLOCK.lock().as_mut() {
         block.writable = writable;
     }
+}
+
+/// Makes every write fail, or work again (test kernels).
+#[cfg(feature = "test-fat-write")]
+pub fn fail_writes(fail: bool) {
+    FAIL_WRITES.store(fail, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// A request of any type without the range check (test kernels).

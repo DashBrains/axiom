@@ -490,6 +490,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-rm"
+version = "0.1.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-rmdir"
+version = "0.1.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
 name = "user-runtime"
 version = "0.1.0"
 dependencies = [
@@ -506,6 +520,13 @@ dependencies = [
 
 [[package]]
 name = "user-stat"
+version = "0.1.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-sync"
 version = "0.1.0"
 dependencies = [
  "user-runtime",

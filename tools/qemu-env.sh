@@ -3,6 +3,8 @@
 #
 # Environment:
 #   OVMF_CODE  Path to an x86_64 UEFI firmware code image (auto-detected if unset).
+#   OVMF_VARS  Path to its variable-store template (default: the matching
+#              vars image beside OVMF_CODE).
 #   QEMU       QEMU binary to use (default: qemu-system-x86_64).
 
 find_ovmf() {
@@ -27,7 +29,24 @@ find_ovmf() {
     return 1
 }
 
-# Sets `qemu`, `ovmf_code`, and `qemu_machine_args`, or exits with an error.
+# The variable-store template beside $ovmf_code: edk2's
+# edk2-i386-vars.fd pairs with edk2-x86_64-code.fd, and OVMF's
+# OVMF_VARS*.fd with OVMF_CODE*.fd.
+find_ovmf_vars() {
+    local dir name candidate
+    dir="$(dirname "$ovmf_code")"
+    name="$(basename "$ovmf_code")"
+    for candidate in "${name/x86_64-code/i386-vars}" "${name/CODE/VARS}" "${name/code/vars}"; do
+        if [[ "$candidate" != "$name" && -f "$dir/$candidate" ]]; then
+            echo "$dir/$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Sets `qemu`, `ovmf_code`, `ovmf_vars`, and `qemu_machine_args`, or exits
+# with an error.
 resolve_qemu_env() {
     qemu="${QEMU:-qemu-system-x86_64}"
     if ! command -v "$qemu" >/dev/null 2>&1; then
@@ -46,6 +65,17 @@ resolve_qemu_env() {
         echo "error: OVMF_CODE=$ovmf_code does not exist" >&2
         exit 1
     fi
+    ovmf_vars="${OVMF_VARS:-}"
+    if [[ -z "$ovmf_vars" ]]; then
+        if ! ovmf_vars="$(find_ovmf_vars)"; then
+            echo "error: no UEFI variable store beside $ovmf_code; set OVMF_VARS (see README.md)" >&2
+            exit 1
+        fi
+    fi
+    if [[ ! -f "$ovmf_vars" ]]; then
+        echo "error: OVMF_VARS=$ovmf_vars does not exist" >&2
+        exit 1
+    fi
 
     qemu_machine_args=(
         -machine q35
@@ -55,13 +85,39 @@ resolve_qemu_env() {
     )
 }
 
-# Attaches a data disk: sets `data_disk_args` (ADR 0016, ADR 0017).
-#   $1 kind: `fixture` (a fresh, writable copy of the tools/mkdatadisk block
-#      fixture at $2) or `fat` (the FAT32 volume from tools/mkfatdisk, built
-#      once at $2 with the release `hello` at bin/hello, attached read-only)
+# Gives one boot a fresh copy of the firmware's variable store at $1: sets
+# `firmware_vars_args`. Without a variable store, OVMF keeps its variables
+# in an `NvVars` file on the first writable FAT volume it finds, which
+# would be the data disk (ADR 0018).
+prepare_firmware_vars() {
+    cp "$ovmf_vars" "$1"
+    chmod u+w "$1"
+    firmware_vars_args=(-drive "if=pflash,format=raw,file=$1")
+}
+
+# Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
+# further arguments go to mkfatdisk first (`--nearly-full N`).
+build_fat_disk() {
+    local disk=$1
+    shift
+    cargo run -q -p mkfatdisk -- "$@" "$disk" \
+        "bin/hello=target/x86_64-unknown-none/release/user-hello"
+}
+
+# Attaches a data disk: sets `data_disk_args` (ADR 0016, ADR 0017, ADR 0018).
+#   $1 kind:
+#      fixture   a fresh, writable copy of the tools/mkdatadisk block
+#                fixture at $2
+#      fat       the FAT32 volume from tools/mkfatdisk, built once at $2,
+#                attached read-only
+#      fat-rw    the same volume, built fresh at $2, writable
+#      fat-full  the same, nearly full (`mkfatdisk --nearly-full 64`),
+#                built fresh at $2, writable
+#      keep      the image already at $2, writable: a later boot of the
+#                same disk
 #   $3 the boot image, which must never be the data disk.
-# Both are deterministic, and both carry the serial the kernel requires
-# before it writes (`axiom-data`).
+# Every built disk is deterministic, and every attachment carries the
+# serial the kernel requires before it writes (`axiom-data`).
 prepare_data_disk() {
     local kind=$1 disk=$2 boot_image=$3 readonly=""
     if [[ "$disk" -ef "$boot_image" || "$disk" == "$boot_image" ]]; then
@@ -72,10 +128,17 @@ prepare_data_disk() {
         fixture) cargo run -q -p mkdatadisk -- "$disk" ;;
         fat)
             if [[ ! -f "$disk" ]]; then
-                cargo run -q -p mkfatdisk -- "$disk" \
-                    "bin/hello=target/x86_64-unknown-none/release/user-hello"
+                build_fat_disk "$disk"
             fi
             readonly=",readonly=on"
+            ;;
+        fat-rw) build_fat_disk "$disk" ;;
+        fat-full) build_fat_disk "$disk" --nearly-full 64 ;;
+        keep)
+            if [[ ! -f "$disk" ]]; then
+                echo "error: no data disk to keep at $disk" >&2
+                exit 1
+            fi
             ;;
         *)
             echo "error: unknown data disk kind $kind" >&2

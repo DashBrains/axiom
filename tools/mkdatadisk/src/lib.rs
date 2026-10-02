@@ -133,6 +133,10 @@ pub mod fat {
         }
     }
 
+    /// Free clusters on the nearly-full variant (`mkfatdisk --nearly-full`)
+    /// that the `fat-write` case writes to.
+    pub const NEARLY_FULL_FREE: u32 = 64;
+
     /// The root directory, in creation (and so disk) order.
     pub const ROOT: [&str; 10] = [
         "hello.txt",

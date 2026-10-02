@@ -347,6 +347,11 @@ pub fn rename(directory: Handle, from: &str, to: &str) -> Result<(), AxiomError>
     .map(|_| ())
 }
 
+/// Makes completed changes on the volume holding `handle`'s node durable.
+pub fn sync(handle: Handle) -> Result<(), AxiomError> {
+    syscall(syscall::SYNC, [raw(handle), 0, 0, 0, 0]).map(|_| ())
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

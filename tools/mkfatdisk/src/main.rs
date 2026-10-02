@@ -1,17 +1,27 @@
-//! Builds, or lists, the FAT32 data volume (M14; ADR 0017).
+//! Builds, lists, or checks the FAT32 data volume (M14, M15; ADR 0017,
+//! ADR 0018).
 //!
 //! Usage:
 //!   mkfatdisk <output> [path=file ...]   build the volume, adding each
 //!                                        `file` at `path` (programs)
+//!   mkfatdisk --nearly-full <free> <output> [path=file ...]
+//!                                        the same, then `filler.bin`
+//!                                        until exactly `free` clusters
+//!                                        are left (disk-full tests)
 //!   mkfatdisk --list <image>             list it as the host sees it
+//!   mkfatdisk --check <image>            verify its structure
 //!
 //! The contents come from `mkdatadisk::fat`, which the kernel's tests also
 //! read. Every timestamp is a fixed date and the volume ID is fixed, so the
 //! same inputs always give the same bytes. `--list` reads the image with
-//! `fatfs`, an implementation independent of the kernel's.
+//! `fatfs`, an implementation independent of the kernel's. `--check` runs
+//! the kernel's own `fat32::Fat32::check` (cross-links, chain lengths,
+//! `.`/`..`, lost clusters, FAT copies) and reports the clean flag.
 
 use std::io::{self, Cursor, Read, Write};
 use std::process::ExitCode;
+
+use abi::AxiomError;
 
 use fatfs::{Date, DateTime, FatType, FormatVolumeOptions, FsOptions, Time, TimeProvider};
 use mkdatadisk::fat;
@@ -94,6 +104,84 @@ fn build(extra: &[(String, Vec<u8>)]) -> io::Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// The name of the file that fills a nearly-full volume.
+const FILLER: &str = "filler.bin";
+
+/// Adds `FILLER` to a built volume, leaving exactly `free` clusters. Free
+/// space is counted by `fat32` over the whole FAT: `fatfs` trusts the
+/// FSInfo hint, which it does not keep exact.
+fn fill(image: Vec<u8>, free: u32) -> io::Result<Vec<u8>> {
+    let mut cursor = Cursor::new(image);
+    // Create the entry first: it may grow the root directory.
+    fatfs::FileSystem::new(&mut cursor, options())?
+        .root_dir()
+        .create_file(FILLER)?;
+    let available = free_clusters(cursor.get_ref())?;
+    let clusters = available
+        .checked_sub(free)
+        .ok_or_else(|| io::Error::other(format!("only {available} clusters are free")))?;
+    cursor.set_position(0);
+    {
+        let fs = fatfs::FileSystem::new(&mut cursor, options())?;
+        let mut filler = fs.root_dir().open_file(FILLER)?;
+        let chunk = vec![0x5a; fat::CLUSTER_BYTES as usize];
+        for _ in 0..clusters {
+            filler.write_all(&chunk)?;
+        }
+    }
+    let left = free_clusters(cursor.get_ref())?;
+    if left != free {
+        return Err(io::Error::other(format!(
+            "{left} clusters left, not {free}"
+        )));
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Free clusters, counted by `fat32`.
+fn free_clusters(image: &[u8]) -> io::Result<u32> {
+    let fs = fat32::Fat32::mount(Image(image.to_vec()))
+        .map_err(|error| io::Error::other(format!("mount: {error:?}")))?;
+    fs.free_clusters()
+        .map_err(|error| io::Error::other(format!("free clusters: {error:?}")))
+}
+
+/// A disk image in memory, for `fat32`.
+struct Image(Vec<u8>);
+
+impl fat32::Disk for Image {
+    fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), AxiomError> {
+        let start = first as usize * 512;
+        let bytes = self
+            .0
+            .get(start..start + buffer.len())
+            .ok_or(AxiomError::Io)?;
+        buffer.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn sectors(&self) -> u64 {
+        (self.0.len() / 512) as u64
+    }
+}
+
+/// The kernel's structural check, as one line; an error if it fails.
+fn check(image: Vec<u8>) -> Result<String, String> {
+    let fs = fat32::Fat32::mount(Image(image)).map_err(|error| format!("mount: {error:?}"))?;
+    let report = fs.check().map_err(|error| format!("check: {error:?}"))?;
+    if report.lost_clusters != 0 {
+        return Err(format!("{} lost clusters", report.lost_clusters));
+    }
+    Ok(format!(
+        "ok: {} files, {} directories, {} clusters used, {} free, 0 lost, {}",
+        report.files,
+        report.directories,
+        report.used_clusters,
+        report.free_clusters,
+        if report.clean { "clean" } else { "unclean" }
+    ))
+}
+
 /// FNV-1a, to show file contents compactly in listings.
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -139,20 +227,45 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        [output, extras @ ..] => {
-            let mut files = Vec::new();
-            for spec in extras {
-                let (path, file) = spec
-                    .split_once('=')
-                    .ok_or_else(|| format!("expected path=file, got {spec}"))?;
-                let contents = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-                files.push((path.to_owned(), contents));
-            }
-            let image = build(&files).map_err(|error| format!("build: {error}"))?;
+        [flag, image] if flag == "--check" => {
+            let bytes = std::fs::read(image).map_err(|error| format!("{image}: {error}"))?;
+            println!(
+                "{}",
+                check(bytes).map_err(|error| format!("{image}: {error}"))?
+            );
+            Ok(())
+        }
+        [flag, free, output, extras @ ..] if flag == "--nearly-full" => {
+            let free = free
+                .parse()
+                .map_err(|_| format!("expected a cluster count, got {free}"))?;
+            let image = build(&extra_files(extras)?).map_err(|error| format!("build: {error}"))?;
+            let image = fill(image, free).map_err(|error| format!("fill: {error}"))?;
             std::fs::write(output, image).map_err(|error| format!("{output}: {error}"))
         }
-        [] => Err("usage: mkfatdisk <output> [path=file ...] | --list <image>".into()),
+        [output, extras @ ..] if !output.starts_with("--") => {
+            let image = build(&extra_files(extras)?).map_err(|error| format!("build: {error}"))?;
+            std::fs::write(output, image).map_err(|error| format!("{output}: {error}"))
+        }
+        _ => Err(
+            "usage: mkfatdisk [--nearly-full <free>] <output> [path=file ...] \
+             | --list <image> | --check <image>"
+                .into(),
+        ),
     }
+}
+
+/// Reads each `path=file` argument.
+fn extra_files(specs: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files = Vec::new();
+    for spec in specs {
+        let (path, file) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("expected path=file, got {spec}"))?;
+        let contents = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+        files.push((path.to_owned(), contents));
+    }
+    Ok(files)
 }
 
 fn main() -> ExitCode {
@@ -168,28 +281,9 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use abi::AxiomError;
     use vfs::FileSystem;
 
     use super::*;
-
-    struct Image(Vec<u8>);
-
-    impl fat32::Disk for Image {
-        fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), AxiomError> {
-            let start = first as usize * 512;
-            let bytes = self
-                .0
-                .get(start..start + buffer.len())
-                .ok_or(AxiomError::Io)?;
-            buffer.copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn sectors(&self) -> u64 {
-            (self.0.len() / 512) as u64
-        }
-    }
 
     fn sample() -> Vec<u8> {
         build(&[("bin/hello".into(), b"\x7fELF not really".to_vec())]).unwrap()
@@ -266,5 +360,36 @@ mod tests {
         assert_eq!(read("notes/todo.txt"), fat::TODO);
         assert_eq!(read("docs/deep/path.txt"), fat::DEEP);
         assert_eq!(read("bin/hello"), b"\x7fELF not really");
+    }
+
+    #[test]
+    fn a_nearly_full_volume_has_exactly_the_free_clusters_asked_for() {
+        let image = fill(sample(), 8).unwrap();
+        let fs = fat32::Fat32::mount(Image(image.clone())).unwrap();
+        assert_eq!(fs.free_clusters().unwrap(), 8);
+        assert!(check(image).unwrap().contains(", 8 free, 0 lost, clean"));
+        assert!(fill(sample(), u32::MAX).is_err());
+    }
+
+    #[test]
+    fn the_check_passes_on_a_fresh_volume_and_fails_on_a_cross_link() {
+        let image = sample();
+        let line = check(image.clone()).unwrap();
+        assert!(
+            line.starts_with("ok: ") && line.ends_with(", clean"),
+            "{line}"
+        );
+        // Point README.TXT's entry at hello.txt's first cluster.
+        let fs = fat32::Fat32::mount(Image(image.clone())).unwrap();
+        let entry = |name: &str| {
+            let raw = fs.lookup(fs.root(), name).unwrap().to_raw();
+            (raw >> 4) as usize * 512 + (raw & 0xf) as usize * 32
+        };
+        let (hello, readme) = (entry("hello.txt"), entry("README.TXT"));
+        let mut corrupt = image;
+        let cluster: Vec<u8> = corrupt[hello + 26..hello + 28].to_vec();
+        corrupt[readme + 26..readme + 28].copy_from_slice(&cluster);
+        let error = check(corrupt).unwrap_err();
+        assert!(error.contains("Corrupted"), "{error}");
     }
 }

@@ -79,6 +79,7 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
             process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
         ),
         syscall::WAIT => process::wait(process, frame.rdi, frame.rsi),
+        syscall::SYNC => fs::sync(process, frame.rdi),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

@@ -333,8 +333,14 @@ fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 
         }
         Object::Thread(thread) => usermode::free_kernel_stack(thread.kernel_stack),
         // The last handle to an open description or directory is gone:
-        // unpin the node, which frees it if it has no name left.
-        Object::File(file) => filesystem::close(file.node()),
+        // unpin the node, which frees it if it has no name left. A
+        // description that wrote syncs its volume (bounded block I/O; this
+        // runs in thread context, never in an interrupt or exception).
+        Object::File(file) => {
+            if let Err(error) = filesystem::close_file(file.node(), file.written()) {
+                console::write_fmt(format_args!("objects: sync on close failed: {error:?}\n"));
+            }
+        }
         Object::Directory(node) => filesystem::close(node),
         Object::Console | Object::KernelTask | Object::Heap => {}
     }

@@ -1,7 +1,12 @@
-//! The kernel's file systems (M11, M14; ADR 0013, ADR 0017): the
-//! in-kernel `vfs::RamFs`, with the data disk's read-only FAT32 volume
+//! The kernel's file systems (M11, M14, M15; ADR 0013, ADR 0017, ADR
+//! 0018): the in-kernel `vfs::RamFs`, with the data disk's FAT32 volume
 //! mounted at `/disk`, behind one lock and reached only through `File` and
 //! `Directory` handles.
+//!
+//! **Durability (ADR 0018):** writes reach the device before the syscall
+//! returns; `sync` (a syscall, the last close of a written description,
+//! every namespace change on the disk, and the shell's `reboot`) flushes
+//! the device and marks the volume cleanly unmounted.
 //!
 //! Both are prototype scaffolding. Everything above them speaks the
 //! `vfs::FileSystem` node protocol, so they can move behind IPC later.
@@ -11,7 +16,7 @@
 //!   never touch either.
 
 use abi::AxiomError;
-use fat32::{Fat32, Geometry, MountError};
+use fat32::{Fat32, Geometry, Mode, MountError};
 use spin::Mutex;
 use vfs::{FileSystem, Limits, Mounted, NodeId, RamFs, Usage};
 
@@ -38,6 +43,11 @@ static FS: Mutex<Option<Namespace>> = Mutex::new(None);
 /// The data disk, as FAT32 sees it: whole sectors through the block layer.
 pub struct BlockDisk {
     sectors: u64,
+    /// The bound device is the data disk (D5) and accepts writes.
+    writable: bool,
+    /// The device has a write cache to flush (`VIRTIO_BLK_F_FLUSH`);
+    /// without one, completed writes are already durable.
+    flush: bool,
 }
 
 impl fat32::Disk for BlockDisk {
@@ -49,6 +59,31 @@ impl fat32::Disk for BlockDisk {
     fn sectors(&self) -> u64 {
         self.sectors
     }
+
+    fn write(&mut self, first: u64, buffer: &[u8]) -> Result<(), AxiomError> {
+        block::write(first, buffer).map_err(|_: BlockError| AxiomError::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), AxiomError> {
+        if !self.flush {
+            return Ok(());
+        }
+        block::flush().map_err(|_: BlockError| AxiomError::Io)
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+}
+
+/// The bound data disk, ready for `Fat32::mount`.
+fn block_disk() -> Result<BlockDisk, DiskError> {
+    let info = block::info().ok_or(DiskError::NoDevice)?;
+    Ok(BlockDisk {
+        sectors: info.capacity,
+        writable: info.writable && !info.read_only,
+        flush: info.flush,
+    })
 }
 
 /// Creates the empty file system. Runs once, after the heap and before
@@ -73,20 +108,41 @@ pub enum DiskError {
     Namespace(AxiomError),
 }
 
-/// Mounts the data disk's FAT32 volume read-only at `/disk`. Runs once, at
-/// boot, after `devices::init`. The mount point is created only if the
-/// volume is valid.
-pub fn mount_disk() -> Result<Geometry, DiskError> {
-    let sectors = block::info().ok_or(DiskError::NoDevice)?.capacity;
-    let volume = Fat32::mount(BlockDisk { sectors }).map_err(DiskError::Volume)?;
-    let geometry = *volume.geometry();
+/// Mounts the data disk's FAT32 volume at `/disk`: read-write, or
+/// read-only if the device is not writable or the volume was not cleanly
+/// unmounted. Runs once, at boot, after `devices::init`. The mount point is
+/// created only if the volume is valid.
+pub fn mount_disk() -> Result<(Geometry, Mode), DiskError> {
+    let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
+    let mounted = (*volume.geometry(), volume.mode());
     with_fs(|fs| {
         let root = fs.root();
         vfs::mkdir(fs, root, DISK_MOUNT.as_bytes())?;
         fs.mount(volume, DISK_MOUNT)
     })
     .map_err(DiskError::Namespace)?;
-    Ok(geometry)
+    Ok(mounted)
+}
+
+/// How a mount mode reads in boot and shell messages.
+pub fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::ReadWrite => "read-write",
+        Mode::ReadOnlyDevice => "read-only (device)",
+        Mode::ReadOnlyUnclean => "read-only (not cleanly unmounted)",
+    }
+}
+
+/// Unmounts the disk and mounts it again (test kernels): what a reboot
+/// does to the volume, without one. `Busy` while anything on it is open.
+#[cfg(feature = "qemu-test")]
+pub fn remount_disk() -> Result<Mode, DiskError> {
+    with_fs(|fs| fs.unmount(|volume| volume.usage().pins).map(drop))
+        .map_err(DiskError::Namespace)?;
+    let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
+    let mode = volume.mode();
+    with_fs(|fs| fs.mount(volume, DISK_MOUNT)).map_err(DiskError::Namespace)?;
+    Ok(mode)
 }
 
 /// Runs `f` on the file system, under the `FS` lock.
@@ -111,6 +167,47 @@ pub fn close(node: NodeId) {
     if let Some(fs) = FS.lock().as_mut() {
         fs.close(node);
     }
+}
+
+/// Drops the pin of a destroyed open-file description. If anything was
+/// written through it, syncs the volume holding the file (ADR 0018).
+pub fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
+    let mut fs = FS.lock();
+    let Some(fs) = fs.as_mut() else {
+        return Ok(());
+    };
+    fs.close(node);
+    if written { fs.sync(node) } else { Ok(()) }
+}
+
+/// Makes every completed change on the disk durable and marks it clean
+/// (ADR 0018). `Io` if the device failed now or since the last sync: the
+/// volume then stays marked unclean.
+pub fn sync() -> Result<(), AxiomError> {
+    match FS.lock().as_ref().and_then(Namespace::second) {
+        Some(volume) => volume.sync(),
+        None => Ok(()),
+    }
+}
+
+/// The mounted disk's mode and whether a write failed, if mounted.
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn disk_mode() -> Option<(Mode, bool)> {
+    let fs = FS.lock();
+    let volume = fs.as_ref()?.second()?;
+    Some((volume.mode(), volume.degraded()))
+}
+
+/// The mounted disk's free clusters.
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn disk_free() -> Option<Result<u32, AxiomError>> {
+    FS.lock().as_ref()?.second().map(Fat32::free_clusters)
+}
+
+/// Verifies the mounted disk's whole structure (test kernels).
+#[cfg(feature = "qemu-test")]
+pub fn disk_check() -> Option<Result<fat32::Report, fat32::CheckError>> {
+    FS.lock().as_ref()?.second().map(Fat32::check)
 }
 
 /// The RAM file system's consumption.

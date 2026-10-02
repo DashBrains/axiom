@@ -46,7 +46,7 @@ while (($#)); do
 done
 
 # Archive name = crate name without the `user-` prefix.
-readonly programs=(user-hello user-sh user-ls user-cat user-write user-mkdir user-stat user-crash)
+readonly programs=(user-hello user-sh user-ls user-cat user-write user-mkdir user-rm user-rmdir user-stat user-sync user-crash)
 program_args=()
 pack_args=()
 for program in "${programs[@]}"; do

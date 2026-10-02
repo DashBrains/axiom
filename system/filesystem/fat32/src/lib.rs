@@ -1,4 +1,5 @@
-//! A read-only FAT32 backend for the VFS (M14; ADR 0017).
+//! A FAT32 backend for the VFS (M14, M15; ADR 0017, ADR 0018): read-only
+//! by default, and writable on a writable disk that was cleanly unmounted.
 //!
 //! The volume is a whole disk of 512-byte sectors (no partition table). The
 //! boot sector, every FAT entry, every directory entry, and every file size
@@ -7,8 +8,9 @@
 //! outside the volume.
 //!
 //! - **Node ids:** the root is 0. Any other node is the location of its
-//!   directory entry (`sector << 4 | slot`). The volume is read-only, so ids
-//!   never go stale, and no node table is needed.
+//!   directory entry (`sector << 4 | slot`). An open node cannot be removed
+//!   or moved (`Busy`), so the ids that handles hold never go stale, and no
+//!   node table is needed.
 //! - **Names:** a valid long name (VFAT) is presented if it fits the VFS's
 //!   64-byte limit. Otherwise the 8.3 name is, lowercased where the NT case
 //!   flags say so. Entries with neither a valid long name nor a printable
@@ -20,6 +22,10 @@
 //! - **Caching:** a fixed [`CACHE_SECTORS`]-sector cache holds FAT and
 //!   directory sectors. It is allocated once, at mount, on the heap (8 KiB
 //!   is too much for a kernel stack). File data is read directly.
+//! - **Writes** (`write.rs`): write-through in a crash-conscious order, with
+//!   the FAT's clean-shutdown flag tracking unsynced changes. Every
+//!   validation above also guards writes: a corrupt chain is refused, never
+//!   repaired.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -53,6 +59,19 @@ pub trait Disk {
     /// `MAX_READ_SECTORS` long. Fails with `Io`.
     fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), AxiomError>;
     fn sectors(&self) -> u64;
+    /// Writes whole sectors, under the same limits as `read`. Fails with
+    /// `Io`. A disk that is not `writable` never sees a write.
+    fn write(&mut self, _first: u64, _buffer: &[u8]) -> Result<(), AxiomError> {
+        Err(AxiomError::Unsupported)
+    }
+    /// Makes completed writes durable.
+    fn flush(&mut self) -> Result<(), AxiomError> {
+        Ok(())
+    }
+    /// Whether the volume may be modified at all.
+    fn writable(&self) -> bool {
+        false
+    }
 }
 
 /// Why a volume was not mounted.
@@ -106,6 +125,13 @@ pub struct Geometry {
     pub root_cluster: u32,
     pub volume_id: u32,
     pub label: [u8; 11],
+    /// First sector of FAT 0.
+    pub reserved: u32,
+    pub fats: u32,
+    /// Whether every FAT is kept identical (no active-FAT flag).
+    pub mirrored: bool,
+    /// The FSInfo sector, if the boot sector names a plausible one.
+    pub fsinfo: Option<u32>,
 }
 
 impl Geometry {
@@ -197,6 +223,13 @@ pub fn parse_boot_sector(
         root_cluster,
         volume_id: u32_at(sector, 67),
         label,
+        reserved,
+        fats,
+        mirrored: flags & 0x80 == 0,
+        fsinfo: match u32::from(u16_at(sector, 48)) {
+            fsinfo if fsinfo > 0 && fsinfo < reserved => Some(fsinfo),
+            _ => None,
+        },
     };
     if !geometry.is_cluster(root_cluster) {
         return Err(MountError::RootCluster);
@@ -216,6 +249,11 @@ enum Next {
 struct Entry {
     name: [u8; MAX_NAME],
     name_len: usize,
+    /// The attribute byte.
+    attr: u8,
+    /// Locations of the long-name entries in front of it, in disk order.
+    lfn: [u64; LFN_MAX_ENTRIES],
+    lfn_count: usize,
     kind: NodeKind,
     first_cluster: u32,
     size: u32,
@@ -381,23 +419,82 @@ struct Inner<D> {
     cursor: Option<(u32, u64, u32)>,
     validated: [u64; VALIDATED],
     next_validated: usize,
-    pins: usize,
+    /// Open nodes and their pin counts (at most `MAX_PINNED` nodes).
+    pins: Vec<(u64, u32)>,
     requests: u64,
+    mode: Mode,
+    /// A write failed: refuse further writes until remounted (V13).
+    degraded: bool,
+    /// The on-disk clean flag is clear: changes are not yet synced.
+    dirty: bool,
+    /// Where the next free-cluster search starts.
+    hint: u32,
+    /// The free cluster count once counted, kept exact by every
+    /// allocation and free.
+    free: Option<u32>,
+    /// Device writes that succeeded, and that count when the running
+    /// mutation started its own (after `begin`).
+    written: u64,
+    op_start: u64,
 }
 
-/// A mounted, read-only FAT32 volume.
+/// Most distinct open nodes.
+pub const MAX_PINNED: usize = 64;
+
+/// Whether the volume accepts writes, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    ReadWrite,
+    /// The disk refuses writes (attached read-only, or not the data disk).
+    ReadOnlyDevice,
+    /// The volume was not cleanly unmounted: its FAT clean flag is clear.
+    /// Writes stay refused until a host tool repairs it (ADR 0018).
+    ReadOnlyUnclean,
+}
+
+/// A mounted FAT32 volume.
 pub struct Fat32<D> {
     geometry: Geometry,
     inner: RefCell<Inner<D>>,
 }
 
 const ROOT: u64 = 0;
+/// FAT entry 1's clean-shutdown bit (clear while changes are unsynced).
+const CLEAN_SHUTDOWN: u32 = 1 << 27;
+
+/// The cache slot holding `sector`, reading it if needed.
+fn load<D: Disk>(inner: &mut Inner<D>, sector: u64) -> Result<usize, AxiomError> {
+    let Inner {
+        disk,
+        cache,
+        requests,
+        ..
+    } = inner;
+    cache.clock += 1;
+    let slot = match cache.sectors.iter().position(|&s| s == sector) {
+        Some(slot) => slot,
+        None => {
+            let slot = (0..CACHE_SECTORS)
+                .min_by_key(|&i| cache.stamps[i])
+                .unwrap_or(0);
+            // Forget the slot first, so a failed read leaves no stale data.
+            cache.sectors[slot] = u64::MAX;
+            *requests += 1;
+            let buffer = cache.data.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
+            disk.read(sector, buffer)?;
+            cache.sectors[slot] = sector;
+            slot
+        }
+    };
+    cache.stamps[slot] = cache.clock;
+    Ok(slot)
+}
 
 /// Usage counters, for statistics and leak checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub pins: usize,
-    /// Disk read requests since mount.
+    /// Disk requests (reads, writes, and flushes) since mount.
     pub requests: u64,
 }
 
@@ -411,7 +508,10 @@ impl<D: Disk> Fat32<D> {
         data.try_reserve_exact(CACHE_SECTORS)
             .map_err(|_| MountError::OutOfMemory)?;
         data.resize(CACHE_SECTORS, [0; SECTOR_SIZE]);
-        Ok(Self {
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(MAX_PINNED)
+            .map_err(|_| MountError::OutOfMemory)?;
+        let volume = Self {
             geometry,
             inner: RefCell::new(Inner {
                 disk,
@@ -424,10 +524,45 @@ impl<D: Disk> Fat32<D> {
                 cursor: None,
                 validated: [u64::MAX; VALIDATED],
                 next_validated: 0,
-                pins: 0,
+                pins,
                 requests: 1,
+                mode: Mode::ReadOnlyDevice,
+                degraded: false,
+                dirty: false,
+                hint: 2,
+                free: None,
+                written: 0,
+                op_start: 0,
             }),
-        })
+        };
+        if volume.inner.borrow().disk.writable() {
+            let flags = volume.raw_fat(1).map_err(|_| MountError::Io)?;
+            volume.inner.borrow_mut().mode = if flags & CLEAN_SHUTDOWN != 0 {
+                Mode::ReadWrite
+            } else {
+                Mode::ReadOnlyUnclean
+            };
+        }
+        Ok(volume)
+    }
+
+    /// Whether the volume accepts writes.
+    pub fn mode(&self) -> Mode {
+        self.inner.borrow().mode
+    }
+
+    /// Whether a write failed since mount (writes are then refused).
+    pub fn degraded(&self) -> bool {
+        self.inner.borrow().degraded
+    }
+
+    /// Whether `node` is open.
+    fn pinned(&self, node: u64) -> bool {
+        self.inner
+            .borrow()
+            .pins
+            .iter()
+            .any(|&(pinned, _)| pinned == node)
     }
 
     pub fn geometry(&self) -> &Geometry {
@@ -437,7 +572,7 @@ impl<D: Disk> Fat32<D> {
     pub fn usage(&self) -> Usage {
         let inner = self.inner.borrow();
         Usage {
-            pins: inner.pins,
+            pins: inner.pins.iter().map(|&(_, count)| count as usize).sum(),
             requests: inner.requests,
         }
     }
@@ -452,30 +587,13 @@ impl<D: Disk> Fat32<D> {
             return Err(AxiomError::Corrupted);
         }
         let mut inner = self.inner.borrow_mut();
-        let Inner {
-            disk,
-            cache,
-            requests,
-            ..
-        } = &mut *inner;
-        cache.clock += 1;
-        let slot = match cache.sectors.iter().position(|&s| s == sector) {
-            Some(slot) => slot,
-            None => {
-                let slot = (0..CACHE_SECTORS)
-                    .min_by_key(|&i| cache.stamps[i])
-                    .unwrap_or(0);
-                // Forget the slot first, so a failed read leaves no stale data.
-                cache.sectors[slot] = u64::MAX;
-                *requests += 1;
-                let buffer = cache.data.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
-                disk.read(sector, buffer)?;
-                cache.sectors[slot] = sector;
-                slot
-            }
-        };
-        cache.stamps[slot] = cache.clock;
-        cache.data.get(slot).map(f).ok_or(AxiomError::OutOfMemory)
+        let slot = load(&mut inner, sector)?;
+        inner
+            .cache
+            .data
+            .get(slot)
+            .map(f)
+            .ok_or(AxiomError::OutOfMemory)
     }
 
     fn fat_entry(&self, cluster: u32) -> Result<Next, AxiomError> {
@@ -557,6 +675,8 @@ impl<D: Disk> Fat32<D> {
         let per_cluster = u64::from(self.geometry.sectors_per_cluster);
         let max_clusters = (MAX_DIRECTORY_BYTES / self.geometry.cluster_bytes()).max(1);
         let mut long = LongName::new();
+        let mut lfn = [0u64; LFN_MAX_ENTRIES];
+        let mut lfn_count = 0;
         let mut cluster = start;
         for _ in 0..max_clusters {
             let first = self.geometry.cluster_sector(cluster);
@@ -569,22 +689,35 @@ impl<D: Disk> Fat32<D> {
                         0x00 => return Ok(()),
                         0xe5 => {
                             long.reset();
+                            lfn_count = 0;
                             continue;
                         }
                         _ => {}
                     }
                     let attr = raw[11];
+                    let location = (sector << 4) | slot;
                     if attr & 0x3f == ATTR_LONG_NAME {
                         long.feed(&raw);
+                        if raw[0] & 0x40 != 0 {
+                            lfn_count = 0;
+                        }
+                        if let Some(entry) = lfn.get_mut(lfn_count) {
+                            *entry = location;
+                            lfn_count += 1;
+                        }
                         continue;
                     }
                     if attr & ATTR_VOLUME_ID != 0 || raw[0] == b'.' {
                         long.reset();
+                        lfn_count = 0;
                         continue;
                     }
                     let mut entry = Entry {
                         name: [0; MAX_NAME],
                         name_len: 0,
+                        attr,
+                        lfn,
+                        lfn_count: 0,
                         kind: if attr & ATTR_DIRECTORY != 0 {
                             NodeKind::Directory
                         } else {
@@ -593,12 +726,16 @@ impl<D: Disk> Fat32<D> {
                         first_cluster: (u32::from(u16_at(&raw, 20)) << 16)
                             | u32::from(u16_at(&raw, 26)),
                         size: u32_at(&raw, 28),
-                        location: (sector << 4) | slot,
+                        location,
                     };
                     let name_len = match long.take(&raw[..11], &mut entry.name) {
-                        Some(len) => Some(len),
+                        Some(len) => {
+                            entry.lfn_count = lfn_count;
+                            Some(len)
+                        }
                         None => short_name(&raw, &mut entry.name),
                     };
+                    lfn_count = 0;
                     let Some(name_len) = name_len else {
                         continue; // No presentable name: hidden.
                     };
@@ -640,6 +777,9 @@ impl<D: Disk> Fat32<D> {
         Ok(Entry {
             name: [0; MAX_NAME],
             name_len: 0,
+            attr,
+            lfn: [0; LFN_MAX_ENTRIES],
+            lfn_count: 0,
             kind: if attr & ATTR_DIRECTORY != 0 {
                 NodeKind::Directory
             } else {
@@ -733,13 +873,28 @@ impl<D: Disk> FileSystem for Fat32<D> {
                 }
             }
         }
-        self.inner.borrow_mut().pins += 1;
+        let mut inner = self.inner.borrow_mut();
+        if let Some(pin) = inner.pins.iter_mut().find(|(pinned, _)| *pinned == raw) {
+            pin.1 = pin.1.checked_add(1).ok_or(AxiomError::Busy)?;
+        } else if inner.pins.len() < MAX_PINNED {
+            // Within the capacity reserved at mount: never reallocates.
+            inner.pins.push((raw, 1));
+        } else {
+            return Err(AxiomError::Busy);
+        }
         Ok(())
     }
 
-    fn close(&mut self, _node: NodeId) {
+    fn close(&mut self, node: NodeId) {
+        let raw = node.to_raw();
         let mut inner = self.inner.borrow_mut();
-        inner.pins = inner.pins.saturating_sub(1);
+        if let Some(index) = inner.pins.iter().position(|(pinned, _)| *pinned == raw) {
+            let pin = &mut inner.pins[index];
+            pin.1 -= 1;
+            if pin.1 == 0 {
+                inner.pins.swap_remove(index);
+            }
+        }
     }
 
     fn stat(&self, node: NodeId) -> Result<Stat, AxiomError> {
@@ -781,6 +936,46 @@ impl<D: Disk> FileSystem for Fat32<D> {
         self.read_file(node.to_raw(), offset, buffer)
     }
 
+    fn create(&mut self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
+        self.mutate(|fs| fs.create_file(dir.to_raw(), name))
+            .map(NodeId::from_raw)
+    }
+
+    fn mkdir(&mut self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
+        self.mutate(|fs| fs.make_directory(dir.to_raw(), name))
+            .map(NodeId::from_raw)
+    }
+
+    fn write(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, AxiomError> {
+        self.mutate(|fs| fs.write_file(node.to_raw(), offset, data))
+    }
+
+    fn truncate(&mut self, node: NodeId, size: u64) -> Result<(), AxiomError> {
+        self.mutate(|fs| fs.truncate_file(node.to_raw(), size))
+    }
+
+    fn unlink(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
+        self.mutate(|fs| fs.remove(dir.to_raw(), name, NodeKind::File))
+    }
+
+    fn rmdir(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
+        self.mutate(|fs| fs.remove(dir.to_raw(), name, NodeKind::Directory))
+    }
+
+    fn rename(
+        &mut self,
+        from_dir: NodeId,
+        from_name: &str,
+        to_dir: NodeId,
+        to_name: &str,
+    ) -> Result<(), AxiomError> {
+        self.mutate(|fs| fs.move_entry(from_dir.to_raw(), from_name, to_dir.to_raw(), to_name))
+    }
+
+    fn sync(&mut self, _node: NodeId) -> Result<(), AxiomError> {
+        Fat32::sync(self)
+    }
+
     fn readdir(
         &self,
         dir: NodeId,
@@ -807,6 +1002,10 @@ impl<D: Disk> FileSystem for Fat32<D> {
         Ok(Some((entry.kind, entry.name_len)))
     }
 }
+
+mod write;
+
+pub use write::{CheckError, Report};
 
 #[cfg(test)]
 mod tests;

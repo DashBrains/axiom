@@ -31,9 +31,11 @@ tools/run-qemu.sh
 This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
 the serial port on your terminal. A 34 MiB FAT32 data volume
-(`target/fat-disk.img`, rebuilt by `tools/mkfatdisk` on every run) is
-attached read-only as a VirtIO block device and mounted at `/disk`; the
-kernel writes only to a disk whose serial is `axiom-data`. The kernel installs the user programs from
+(`target/fat-disk.img`, rebuilt by `tools/mkfatdisk` on every run unless
+`--keep-disk` is given) is attached as a writable VirtIO block device and
+mounted at `/disk`; the kernel writes only to a disk whose serial is
+`axiom-data`. Each boot gets a fresh copy of the firmware's variable store
+(`OVMF_VARS`, found beside the code image), so the firmware writes no disk. The kernel installs the user programs from
 the boot archive in `/bin`, prints `Axiom: booted` and a memory summary,
 starts the 100 Hz timer, and runs the kernel shell, which also serves as the
 recovery console:
@@ -90,21 +92,40 @@ axiom>
 | `cat <path>` | Print a file |
 | `write <path> <text>` | Replace a file's contents with the text and a newline |
 | `mkdir <path>` | Create a directory |
+| `rm <path>` | Remove a file |
+| `rmdir <path>` | Remove an empty directory |
 | `stat <path>` | Print a node's kind and size |
+| `sync` | Make every change on `/disk` durable and mark it cleanly unmounted |
 | `hello` | Print `hello from user mode` and exit with 42 |
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
 Files outside `/disk` live in memory and are lost at reboot. `/disk` is the
-read-only FAT32 volume: `ls /disk`, `cat /disk/hello.txt`, and `stat
-/disk/big.bin` work through `sh`; lookups there ignore case; writes are
-`Unsupported` until M15. `cargo run -p mkfatdisk -- --list
-target/fat-disk.img` lists the same image on the host.
+FAT32 volume, and what `sh` writes there persists:
+
+```text
+axiom$ write /disk/notes/hello.txt hello
+axiom$ sync
+axiom$ exit
+axiom> reboot
+```
+
+Then `tools/run-qemu.sh --keep-disk` boots the same volume, and `cat
+/disk/notes/hello.txt` prints `hello`. Lookups on the volume ignore case,
+but names keep the case they were created with. Every `sh` command leaves
+the volume synced. The kernel shell's `reboot` syncs too. A volume left
+unsynced (QEMU killed while a file was open for writing) mounts read-only
+on the next boot (ADR 0018). On the host, `cargo run -p mkfatdisk --
+--list target/fat-disk.img` lists the image with an independent reader,
+and `--check` runs the kernel's structural check on it.
 
 Options:
 
 - `tools/run-qemu.sh --release` for an optimized kernel.
 - `tools/run-qemu.sh -- <qemu args>` to pass extra arguments to QEMU.
-- `OVMF_CODE=/path/to/OVMF_CODE.fd` to override firmware detection.
+- `tools/run-qemu.sh --keep-disk` to boot the data volume the previous run
+  left.
+- `OVMF_CODE=/path/to/OVMF_CODE.fd` to override firmware detection, and
+  `OVMF_VARS=/path/to/OVMF_VARS.fd` for its variable-store template.
 - `tools/build-image.sh [--release] [--test] [--test-case NAME]` builds the
   image without booting it; `--test` enables the kernel's `qemu-test`
   feature, and `--test-case NAME` enables `test-NAME`.
@@ -143,9 +164,16 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `spawn` | 45 checks, through a ring-3 syscall proxy acting as a user parent: `/bin` programs run with arguments and report their status; `crash` is contained; a child holds exactly its grants, and rights never grow; malformed requests and non-program files are refused with nothing built; 30 spawn/wait cycles and a scripted `sh` running 20 programs leak nothing; closing a child's handle, or destroying its parent, kills it; running out of threads is `OutOfMemory`; lines typed ahead of `usermode sh` reach `sh`, not the kernel shell | 33 |
 | `fat` | 44 checks on the read-only FAT32 volume at `/disk`, from ring 3: the root lists the fixture in disk order; `big.bin` (196 clusters) and a fragmented file read back exactly in 1,000-byte syscalls (at most 3 block requests each); windows across cluster boundaries; case-insensitive lookup, the 8.3 alias of an over-long name, and a `/disk` base handle that cannot climb out; every mutation `Unsupported`; the mount point cannot be removed or renamed; `/disk/bin/hello` spawns; a failed device gives `Io` and recovers; counts and disk pins at baseline | 33 |
 | `disk` | Interactive: M12's `ls`, `cat`, and `stat` on the volume through `sh` (including case-insensitive paths and refused writes), then the host lists the same image with `fatfs` and sees the same files and sizes | 0 (reset) |
+| `fat-write` | Two boots of one writable, nearly-full volume (64 free clusters). Boot 1, 63 checks from ring 3: overwrite, extend, and create with exact case (long names and a plain 8.3 name); `mkdir`, `rmdir`, rename across directories and onto a file, a directory move; open files cannot be unlinked or renamed (`Busy`); writes stop with `NoSpace`, all or nothing; truncate down and up; the last close, namespace changes, and `sync` leave the volume clean; a remount reads everything back; an injected device write failure degrades the volume, and the next mount is read-only; counts at baseline. The host check then finds the volume consistent but unclean. Boot 2, interactive: it mounts read-only (not cleanly unmounted), reads work, writes are refused | 33, then 0 |
+| `persist` | Two interactive boots of one writable volume. Boot 1: `sh` creates `/disk/notes/hello.txt` and `MixedCase.md`, removes a file and a directory, refuses a non-empty `rmdir`, runs `sync`, and the kernel shell reboots. The host lists the exact names and case, and its check passes, clean. Boot 2: the same content reads back, read-write | 0, then 0 |
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
+
+The `fat-write` and `persist` cases boot more than once against one data
+disk, which is never rebuilt between their boots (logs
+`target/test-serial-CASE-N.log` for boot N > 1). Their interactive boots
+use the `disk` image (the kernel shell).
 
 The `shell`, `input`, and `userland` cases drive the guest over a FIFO. The
 shell case sends each line only after the previous `axiom> ` prompt appears,
@@ -211,7 +239,7 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/process/              processes, user layout, ring-0 stacks, program loading
   src/console/              serial console, input ring, recovery shell
-  src/filesystem/           the RAM root with the FAT32 volume mounted at /disk
+  src/filesystem/           the RAM root with the FAT32 volume mounted at /disk, and its sync points
   src/devices/              PCI scan, block-device binding (MMIO, DMA, polling)
   src/tests/                QEMU test cases (test images only)
   handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
@@ -219,17 +247,17 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
 protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
 system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capability walks (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
-system/filesystem/fat32/    no_std read-only FAT32 backend, validating every on-disk structure (host-tested)
+system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
 system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
 system/shell/sh/            the user shell (package user-sh)
-system/utilities/           ls, cat, write, mkdir, stat, hello, crash (packages user-<name>)
+system/utilities/           ls, cat, write, mkdir, rm, rmdir, stat, sync, hello, crash (packages user-<name>)
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
-tools/mkfatdisk/            host tool: builds (and lists) the deterministic FAT32 data volume
+tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh           build and boot in QEMU
