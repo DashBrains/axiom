@@ -180,7 +180,7 @@ static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
 
 /// Test kernels: every write fails as if the device reported `S_IOERR`,
 /// while reads keep working.
-#[cfg(feature = "test-fat-write")]
+#[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
 static FAIL_WRITES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether `id` (NUL-padded) is exactly the data disk's.
@@ -344,7 +344,7 @@ pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
         if !block.writable {
             return Err(BlockError::NotWritable);
         }
-        #[cfg(feature = "test-fat-write")]
+        #[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
         if FAIL_WRITES.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(BlockError::Driver(virtio_blk::Error::IoError));
         }
@@ -381,7 +381,7 @@ pub fn set_writable(writable: bool) {
 }
 
 /// Makes every write fail, or work again (test kernels).
-#[cfg(feature = "test-fat-write")]
+#[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
 pub fn fail_writes(fail: bool) {
     FAIL_WRITES.store(fail, core::sync::atomic::Ordering::Relaxed);
 }

@@ -129,7 +129,7 @@ completes, the disk is clean.
 
 - **Partial writes.** There are none at the syscall level: every space
   check comes before the first change.
-- **Disk full.** `NoSpace` (11), with nothing changed. The volume stays
+- **Disk full.** `NoSpace` (12), with nothing changed. The volume stays
   writable, and deleting a file gives its space back.
 - **Device failures** (a write or flush fails or times out):
   - the operation returns `Io`;

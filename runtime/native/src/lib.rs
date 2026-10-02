@@ -12,14 +12,16 @@
 //! ```
 //!
 //! The returned value is the exit status. Programs are allocation-free:
-//! there is no user heap.
+//! there is no user heap; a program that needs more than its 16 KiB stack
+//! claims a static [`Region`] once.
 
 #![no_std]
 
 use core::arch::{asm, naked_asm};
+use core::cell::UnsafeCell;
 use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use abi;
 use abi::fs::{DirEntry, MAX_NAME, NodeKind, Stat};
@@ -383,6 +385,49 @@ pub fn wait(process: Handle) -> Result<ExitStatus, AxiomError> {
         [raw(process), record.as_mut_ptr() as u64, 0, 0, 0],
     )?;
     ExitStatus::decode(&record).ok_or(AxiomError::InvalidArgument)
+}
+
+/// A zeroed static byte region (in `.bss`, so it costs pages but no file
+/// bytes) that a program claims at most once. It stands in for a heap
+/// allocation: `take` hands out the only reference there will ever be.
+pub struct Region<const N: usize> {
+    taken: AtomicBool,
+    bytes: UnsafeCell<[u8; N]>,
+}
+
+// SAFETY: the bytes are reachable only through the one `&mut` that `take`
+// returns, guarded by the atomic flag, so sharing the `Region` itself
+// across threads gives no shared access to them.
+unsafe impl<const N: usize> Sync for Region<N> {}
+
+impl<const N: usize> Region<N> {
+    pub const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            bytes: UnsafeCell::new([0; N]),
+        }
+    }
+
+    /// The region's bytes, the first time; `None` afterwards.
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "the atomic flag makes this the only reference ever handed out"
+    )]
+    pub fn take(&'static self) -> Option<&'static mut [u8; N]> {
+        if self.taken.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: the flag was clear, so no reference to the bytes exists,
+        // and it is now set, so none will be created again: this `&mut` is
+        // unique for the rest of the program.
+        Some(unsafe { &mut *self.bytes.get() })
+    }
+}
+
+impl<const N: usize> Default for Region<N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A console (or file) as a `fmt::Write` target. Write errors are dropped:

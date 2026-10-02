@@ -16,6 +16,8 @@ members = [
     "system/shell/sh",
     "system/utilities/cat",
     "system/utilities/crash",
+    "system/utilities/edit",
+    "system/utilities/edit/core",
     "system/utilities/hello",
     "system/utilities/ls",
     "system/utilities/mkdir",

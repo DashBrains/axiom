@@ -107,6 +107,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "edit-core"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "elf-check"
 version = "0.1.0"
 
@@ -465,6 +472,14 @@ dependencies = [
 name = "user-crash"
 version = "0.1.0"
 dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-edit"
+version = "0.1.0"
+dependencies = [
+ "edit-core",
  "user-runtime",
 ]
 

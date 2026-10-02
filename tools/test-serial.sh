@@ -58,6 +58,16 @@
 #                 finds the volume consistent but unclean. Boot 2,
 #                 interactive: the volume mounts read-only (not cleanly
 #                 unmounted), reads work, writes are refused; status 0
+#   edit          the editor from kernel-injected keys, on a nearly-full
+#                 writable volume: create, edit, reopen, save as, quit
+#                 warnings, temporary names, size limits, and saves that
+#                 fail on a full disk, a failing device, and a read-only
+#                 volume, each leaving the file unchanged; counts at
+#                 baseline (33); the host check finds the volume consistent
+#   editor        two interactive boots: `edit` through `sh` with raw keys
+#                 (edit, save, then a change discarded with a second
+#                 Ctrl-Q), `cat` shows the saved text; after the reboot it
+#                 is still there, and the host check passes, clean
 #   persist       two interactive boots of one writable FAT32 volume. Boot
 #                 1: `sh` creates /disk/notes/hello.txt and a mixed-case
 #                 name, removes a file and a directory, syncs, and the
@@ -97,14 +107,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -151,7 +161,7 @@ trap stop_background EXIT
 # `CASE-N`, on the same data disk.
 case_boots() {
     case "$1" in
-        fat-write | persist) echo 2 ;;
+        fat-write | persist | editor) echo 2 ;;
         *) echo 1 ;;
     esac
 }
@@ -159,7 +169,7 @@ case_boots() {
 # Whether $session is driven over serial.
 interactive() {
     case "$session" in
-        shell | input | userland | disk | persist | persist-2 | fat-write-2) return 0 ;;
+        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -184,8 +194,8 @@ run_qemu() {
     # read-only FAT32 volume, built once per run.
     case "$session" in
         block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
-        fat-write) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
-        persist) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
+        fat-write | edit) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
+        persist | editor) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
         *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
@@ -218,6 +228,8 @@ run_qemu() {
             persist) drive_session "${persist_steps[@]}" ;;
             persist-2) drive_session "${persist_reboot_steps[@]}" ;;
             fat-write-2) drive_session "${unclean_steps[@]}" ;;
+            editor) drive_session "${editor_steps[@]}" ;;
+            editor-2) drive_session "${editor_reboot_steps[@]}" ;;
         esac
     fi
 
@@ -433,15 +445,58 @@ readonly unclean_steps=(
     'x:exit'
 )
 
-# Drives a session: each argument is a step as described above.
+# The M16 acceptance, boot 1: edit a file on the disk with raw keys
+# (End, typing, Ctrl-S), then add a change and quit without saving it,
+# which takes a second Ctrl-Q.
+readonly editor_steps=(
+    's:usermode sh'
+    'r:Ctrl-Q quit>>edit /disk/notes/todo.txt\r'
+    'r:line 1, column 23>>\x1b[F persisted'
+    'r:saved 23 bytes to /disk/notes/todo.txt>>\x13'
+    'r:line 1, column 24>>!'
+    'r:unsaved changes>>\x11'
+    'q:\x11'
+    'u:cat /disk/notes/todo.txt'
+    'u:ls /disk/notes'
+    'x:exit'
+)
+
+# Boot 2: the edit survived the reboot.
+readonly editor_reboot_steps=(
+    's:usermode sh'
+    'u:cat /disk/notes/todo.txt'
+    'x:exit'
+)
+
+# Drives a session: each argument is a step as described above. Besides
+# `k:`, `s:`, `u:`, and `x:`, `r:TEXT>>KEYS` sends raw keys and waits for
+# TEXT, and `q:KEYS` sends raw keys that end a program run from `sh`.
 drive_session() {
     local step kind line kernel=1 user=0 exits=0
     wait_for_count "$shell_prompt" "$kernel" "boot" || return 0
     for step in "$@"; do
         kind="${step%%:*}"
         line="${step#*:}"
-        printf '%s\r' "$line" >&4
         case "$kind" in
+            r | q) ;;
+            *) printf '%s\r' "$line" >&4 ;;
+        esac
+        case "$kind" in
+            r)
+                # Raw keys (printf %b), then wait for TEXT to appear once
+                # more than it already has: `r:TEXT>>KEYS`.
+                local text="${line%%>>*}" keys="${line#*>>}" have
+                have="$(grep -a -o -F -- "$text" "$shell_transcript" | wc -l | tr -d ' ' || true)"
+                printf '%b' "$keys" >&4
+                wait_for_count "$text" $((have + 1)) "$keys" || return 0
+                ;;
+            q)
+                # Raw keys that end a program run from `sh`: wait for its
+                # next prompt.
+                printf '%b' "$line" >&4
+                user=$((user + 1))
+                wait_for_count "axiom$ " "$user" "$line" || return 0
+                ;;
             k)
                 kernel=$((kernel + 1))
                 wait_for_count "$shell_prompt" "$kernel" "$line" || return 0
@@ -494,6 +549,17 @@ expect_status() {
     if ((status != $1)); then
         fail_case "QEMU exit status $status (expected $1)"
     fi
+}
+
+# expect_seen TEXT...: each fixed TEXT appears somewhere in the log (full-
+# screen programs repeat their status line, so counts vary).
+expect_seen() {
+    local text
+    for text in "$@"; do
+        if ! clean_log | grep -a -q -F -- "$text"; then
+            fail_case "the log lacks '$text'"
+        fi
+    done
 }
 
 # expect_lines ERE COUNT: exactly COUNT serial lines match the ERE.
@@ -779,6 +845,44 @@ check_case() {
             fi
             host_check clean
             ;;
+        edit)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*edit: .* ok$' 29
+            expect_lines '^test edit: 29 checks passed$' 1
+            expect_lines '^objects: sync on close failed: Io$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # What the editor told the user, each failure in its own words.
+            expect_seen 'saved 11 bytes to disk/notes/new.txt' \
+                'unsaved changes: Ctrl-Q again discards them' \
+                'edit: disk/big.bin: too large (100000 bytes; the limit is 65536)' \
+                'edit: disk/notes: is a directory' \
+                'buffer full (65536 bytes): nothing inserted' \
+                'save failed: no space left on the disk; disk/notes/todo.txt is unchanged' \
+                'save failed: I/O error, disk now read-only; disk/notes/new.txt is unchanged' \
+                'save failed: the disk is read-only; disk/notes/new.txt is unchanged'
+            # The host's reader agrees, and the volume is consistent (left
+            # unclean by the injected failure).
+            host_lists '/notes/todo.txt 24' '/notes/new.txt 14' '/notes/copy.md 13' \
+                '/hello.txt 25' '/big.bin 100000'
+            host_check unclean
+            ;;
+        editor)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
+            expect_seen 'saved 23 bytes to /disk/notes/todo.txt' 'unsaved changes'
+            expect_next 'axiom\$ cat /disk/notes/todo.txt$' 'read the FAT persisted'
+            expect_next 'axiom\$ ls /disk/notes$' 'todo.txt'
+            expect_lines 'KERNEL PANIC' 0
+            host_lists '/notes/todo.txt 23'
+            host_check clean
+            ;;
+        editor-2)
+            expect_status 0
+            expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
+            expect_next 'axiom\$ cat /disk/notes/todo.txt$' 'read the FAT persisted'
+            expect_lines 'KERNEL PANIC' 0
+            host_check clean
+            ;;
         persist-2)
             expect_status 0
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
@@ -844,7 +948,7 @@ for case in "${cases[@]}"; do
         # kernel shell, with nothing else.
         case "$session" in
             boot) image_args=(--test) ;;
-            persist | persist-* | fat-write-*) image_args=(--test-case disk) ;;
+            persist | persist-* | fat-write-* | editor | editor-*) image_args=(--test-case disk) ;;
             *) image_args=(--test-case "$case") ;;
         esac
 

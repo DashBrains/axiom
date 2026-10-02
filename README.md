@@ -91,6 +91,7 @@ axiom>
 | `ls [path]` | List a directory (directories end in `/`) |
 | `cat <path>` | Print a file |
 | `write <path> <text>` | Replace a file's contents with the text and a newline |
+| `edit [path]` | Edit a file full-screen (see below) |
 | `mkdir <path>` | Create a directory |
 | `rm <path>` | Remove a file |
 | `rmdir <path>` | Remove an empty directory |
@@ -110,7 +111,16 @@ axiom> reboot
 ```
 
 Then `tools/run-qemu.sh --keep-disk` boots the same volume, and `cat
-/disk/notes/hello.txt` prints `hello`. Lookups on the volume ignore case,
+/disk/notes/hello.txt` prints `hello`.
+
+`edit /disk/notes/hello.txt` opens the file full-screen (ADR 0019): type to
+insert, Enter, Backspace, Delete, arrows, Home/End, and PageUp/PageDown
+edit and move; **Ctrl-S** saves, **Ctrl-W** saves under another name,
+**Ctrl-Q** quits (twice, if there are unsaved changes), and Ctrl-C cancels
+a prompt. It edits ASCII text up to 64 KiB on an 80x24 VT100 terminal. A
+save writes a temporary file, renames it over the original, and syncs; if
+anything fails (a full disk, an I/O error, a read-only disk), the status
+line says which, the file is unchanged, and the buffer is kept. Lookups on the volume ignore case,
 but names keep the case they were created with. Every `sh` command leaves
 the volume synced. The kernel shell's `reboot` syncs too. A volume left
 unsynced (QEMU killed while a file was open for writing) mounts read-only
@@ -165,13 +175,15 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `fat` | 44 checks on the read-only FAT32 volume at `/disk`, from ring 3: the root lists the fixture in disk order; `big.bin` (196 clusters) and a fragmented file read back exactly in 1,000-byte syscalls (at most 3 block requests each); windows across cluster boundaries; case-insensitive lookup, the 8.3 alias of an over-long name, and a `/disk` base handle that cannot climb out; every mutation `Unsupported`; the mount point cannot be removed or renamed; `/disk/bin/hello` spawns; a failed device gives `Io` and recovers; counts and disk pins at baseline | 33 |
 | `disk` | Interactive: M12's `ls`, `cat`, and `stat` on the volume through `sh` (including case-insensitive paths and refused writes), then the host lists the same image with `fatfs` and sees the same files and sizes | 0 (reset) |
 | `fat-write` | Two boots of one writable, nearly-full volume (64 free clusters). Boot 1, 63 checks from ring 3: overwrite, extend, and create with exact case (long names and a plain 8.3 name); `mkdir`, `rmdir`, rename across directories and onto a file, a directory move; open files cannot be unlinked or renamed (`Busy`); writes stop with `NoSpace`, all or nothing; truncate down and up; the last close, namespace changes, and `sync` leave the volume clean; a remount reads everything back; an injected device write failure degrades the volume, and the next mount is read-only; counts at baseline. The host check then finds the volume consistent but unclean. Boot 2, interactive: it mounts read-only (not cleanly unmounted), reads work, writes are refused | 33, then 0 |
+| `edit` | The editor from keys injected into the console ring, on a writable, nearly-full volume (29 checks): create, edit with arrows, Home/End, and Delete, reopen, save as, edits on the RAM file system, quit warnings (a second Ctrl-Q discards, any other key keeps editing), an existing `.EDIT-0.TMP` never touched, files over 64 KiB and directories not opened, a full buffer taking only what fits, and saves that fail on a full disk (`NoSpace`), a failing device (`Io`), and the remounted read-only volume (`Unsupported`), each leaving the file unchanged with no temporary file; the status-line messages appear; counts at baseline; the host check finds the volume consistent | 33 |
+| `editor` | Two interactive boots of one writable volume. Boot 1: `edit` through `sh` with raw keystrokes (End, typing, Ctrl-S), then a change discarded with a second Ctrl-Q; `cat` shows the saved text, and the host check passes, clean. Boot 2: the edit is still there | 0, then 0 |
 | `persist` | Two interactive boots of one writable volume. Boot 1: `sh` creates `/disk/notes/hello.txt` and `MixedCase.md`, removes a file and a directory, refuses a non-empty `rmdir`, runs `sync`, and the kernel shell reboots. The host lists the exact names and case, and its check passes, clean. Boot 2: the same content reads back, read-write | 0, then 0 |
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
-The `fat-write` and `persist` cases boot more than once against one data
-disk, which is never rebuilt between their boots (logs
+The `fat-write`, `persist`, and `editor` cases boot more than once against
+one data disk, which is never rebuilt between their boots (logs
 `target/test-serial-CASE-N.log` for boot N > 1). Their interactive boots
 use the `disk` image (the kernel shell).
 
@@ -253,7 +265,8 @@ system/process/elf-check/   no_std validation of static ELF64 x86_64 executables
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
 system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
 system/shell/sh/            the user shell (package user-sh)
-system/utilities/           ls, cat, write, mkdir, rm, rmdir, stat, sync, hello, crash (packages user-<name>)
+system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, hello, crash (packages user-<name>)
+system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive

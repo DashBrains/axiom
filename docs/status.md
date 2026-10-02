@@ -1,208 +1,167 @@
 # Axiom status
 
 ## Current milestone
-M15 — writable FAT32 and persistence: complete
+M16 — user-space text editor: complete
 
 ## Verified
-- **Prerequisites** (on `8902fbc`): `docs/status.md` recorded M14 complete (commit `9102f07`), with the `fat` and `disk` cases and the `fat32` corruption tests passing on macOS and in the Ubuntu 24.04 container.
-- **Acceptance — `tools/test-serial.sh persist`:** pass (two interactive boots on one image, each status 0).
-  - **Boot 1** (`/disk` mounted `read-write`), through `sh`:
-    - `write /disk/notes/hello.txt hello` and `write /disk/notes/MixedCase.md mixed case`;
-    - `cat` gives `hello`, and `ls /disk/notes` gives `todo.txt hello.txt MixedCase.md`;
-    - `rm /disk/README.TXT`, `mkdir /disk/made`, and `rmdir /disk/made` succeed silently;
-    - `rmdir /disk/notes` is `NotEmpty`, and `rm` of a missing file is `NotFound` (both exit 1);
-    - `sync`, `exit`, and the kernel shell's `reboot`.
-  - **The host, between boots** (`mkfatdisk --list` through `fatfs`, an independent reader):
-    - `/notes/hello.txt 6` and `/notes/MixedCase.md 11`, with the exact name and case;
-    - no `README.TXT`;
-    - the fixture's other files are unchanged.
-
-    `mkfatdisk --check` (the kernel's structural check on the host) prints `ok: … 0 lost, clean`.
-  - **Boot 2** (the same image, remounted `read-write`):
-    - `cat /disk/notes/hello.txt` gives `hello`, and `ls /disk/notes` gives the same three names;
-    - `stat` gives `MixedCase.md` 11 bytes;
-    - `ls /disk` lacks `README.TXT`.
-
-    The host check is still clean afterwards.
-- **Acceptance — `tools/test-serial.sh fat-write`:** pass (two boots of one nearly-full writable volume).
-  - **Boot 1** (status 33): 63 checks from ring 3, through the syscall proxy holding the root handle.
-    - **Mount:** read-write, with exactly 64 free clusters, consistent and clean.
-    - **Writes:**
-      - an overwrite in place marks the volume unclean, and its last close makes it clean again;
-      - an append across 5 new clusters takes exactly 5;
-      - created names keep their case (`hello.txt`, `MixedCase.md`, `UPPER.TXT`);
-      - `HELLO.TXT` beside `hello.txt` is `AlreadyExists`, and `a:b` is `InvalidPath`.
-    - **Namespace:**
-      - `mkdir` is synced at once;
-      - `rmdir` of a non-empty directory is `NotEmpty`;
-      - renames work across directories and onto a file (which replaces it);
-      - a directory moves, but never beneath itself (`InvalidArgument`);
-      - every cluster comes back.
-    - **Open files:** an open file cannot be unlinked, renamed, or replaced (`Busy`), and the refusals changed nothing.
-    - **Disk full:**
-      - 1,000-byte writes stop with `NoSpace`, leaving the size unchanged;
-      - 512-byte writes then fill the volume to exactly 0 free clusters;
-      - `mkdir` is `NoSpace`;
-      - the full volume is consistent, every byte before the refusal reads back, and unlinking returns every cluster.
-    - **Truncation:** `big.bin` truncated to 1,000 bytes frees exactly 194 of its 196 clusters. Growing it to 3,000 bytes zero-fills.
-    - **Durability:** `sync` succeeds and leaves the volume clean with no pins. A remount (unmount and mount from the device) is read-write and reads every change back.
-    - **Injected write failure** (the block layer fails every write as `S_IOERR`):
-      - a write is `Io`, and the volume is degraded;
-      - `mkdir` and `sync` are then `Io`, even with the device working;
-      - the last close reports `objects: sync on close failed: Io`;
-      - a remount is read-only (not cleanly unmounted), reads `Jello` without the failed write, refuses writes (`Unsupported`), and is structurally sound.
-    - **Leaks:** every count is back at baseline.
-  - **The host check, between boots:** the volume is consistent and unclean (`0 lost, unclean`). The listing has every expected size: `/hello.txt 25`, `/notes/todo.txt 3013`, `/notes/hello.txt 6`, `/notes/MixedCase.md 8`, `/notes/UPPER.TXT 5`, `/big.bin 3000`.
-  - **Boot 2** (interactive, status 0): `Axiom: /disk: … read-only (not cleanly unmounted)`.
-    - `cat` gives `Jello`, and `ls` gives the four names;
-    - `write` is `Unsupported` (exit 1), and `sync` succeeds (nothing to sync on a read-only volume);
-    - the host check is still `unclean`.
-- `cargo test --workspace --exclude kernel` — pass, 195 host tests: the previous 177, plus `fat32` 15, `vfs` 1, and `mkfatdisk` 2 (`abi`'s frozen-number test now covers `SYNC` = 19).
-  - **`fat32` writes**, on `fatfs`-built images. Every test reads results back with `fat32`, cross-checks with `fatfs`, and runs the structural check, which must find 0 lost clusters and an exact kept free count:
-    - **mount modes:** a read-only device; clean; unclean (read-only, refusing before any lookup);
-    - **writes:** overwrite and multi-cluster extend, then sync, with the clean-flag protocol and a second sync that writes nothing;
-    - **gaps:** gaps read as zero even over stale bytes; truncation to zero and growth;
-    - **names:** created names keep their case, upper-case 8.3 stays short, aliases are unique, and invalid names are refused;
-    - **directories:** growth past one cluster, then unlink and `rmdir` returning every cluster, with every long-name slot deleted;
-    - **removal rules:** `NotEmpty`, `IsDirectory`, `NotDirectory`, and `Busy` for open nodes;
-    - **renames:** replace, move, case change, and directory moves updating `..`, including `fatfs` directories whose `.`/`..` carry long-name entries; cycles refused;
-    - **disk full:** refused with nothing changed;
-    - **failures:** a failed write degrades the volume; a failed flush degrades it; a read failure degrades it only after the operation changed something;
-    - **corrupt chains:** refused, with nothing freed;
-    - **a randomized model test:** 300 operations compared with an in-memory model, then read by `fatfs`;
-    - **names:** short-name and alias generation, and long-name entry padding.
-  - **`vfs`:** `unmount` refuses while pinned, and releases the mount point.
-  - **`mkfatdisk`:**
-    - `--nearly-full` leaves exactly the free clusters asked for;
-    - `--check` passes on a fresh volume and reports a cross-link as `Corrupted`.
+- **Prerequisites** (on `b060cc3`): `docs/status.md` recorded M15 complete (commit `3e09cae`), with `persist`, `fat-write`, and the `fat32` write tests passing on macOS and in the Ubuntu 24.04 container.
+- **Acceptance — scripted editing, `tools/test-serial.sh edit`:** pass (33), 29 checks.
+  - **How it runs:** the kernel starts `/bin/edit` exactly as `sh` would (console and root directory). It injects each session's keystrokes into the console ring, 128 bytes at a time and only while the ring is empty, so none are dropped. Every session must consume exactly its keys. Results are read back through file syscalls (the syscall proxy). The disk is the nearly-full writable volume.
+  - **Editing:**
+    - `hello\rworld`, Ctrl-S, Ctrl-Q creates `disk/notes/new.txt` holding `hello\nworld` (exit 0);
+    - End, ` twice`, Down, `done` edits `todo.txt` to `read the FAT twice\ndone`;
+    - reopening `new.txt` and using Down, Home, Delete, `W`, Up (to the goal column), End, and `!` gives `hello!\nWorld`;
+    - save as (Ctrl-W, seven Backspaces, `copy.md`, Enter), then `C` and Ctrl-S, writes `copy.md` (`Chello!\nWorld`) and leaves `new.txt` unchanged;
+    - a file on the RAM file system is created and saved too;
+    - no temporary file is left.
+  - **Quitting:**
+    - `X`, Ctrl-Q, Ctrl-Q quits and discards the change;
+    - `X`, Ctrl-Q, `Y`, Ctrl-S, Ctrl-Q keeps both keys (`XYhello!\nWorld`): the key after the warning keeps editing.
+  - **Temporary names:** with `.EDIT-0.TMP` already present, a save succeeds without touching it (it reads back as `.edit-0.tmp`, since the disk ignores case), and leaves no other temporary file.
+  - **Limits:**
+    - `big.bin` (100,000 bytes) and a directory are not opened (exit 1);
+    - in a 65,533-byte file, typing `0123456789` inserts only `012`, and the save gives exactly 65,536 bytes;
+    - that file opens; one byte more and it does not.
+  - **Storage failures** (each save fails, the file is unchanged, and no temporary file is left):
+    - **a full disk:** the disk is left with exactly one free cluster, and a 624-byte save fails (`NoSpace`);
+    - **a failing device:** with device writes failing (`block::fail_writes`) while the volume was unclean, the save fails (`Io`), and the disk is then degraded;
+    - **a read-only disk:** after a remount (read-only, not cleanly unmounted), the save fails (`Unsupported`).
+  - **Afterwards:** every count is back at baseline, the RAM tree is consistent, and the disk has 0 lost clusters.
+  - **What the user saw:** the serial log shows each message: `saved 11 bytes to …`, `unsaved changes: Ctrl-Q again discards them`, `too large (100000 bytes; the limit is 65536)`, `is a directory`, `buffer full (65536 bytes): nothing inserted`, and the three distinct failures (`no space left on the disk`, `I/O error, disk now read-only`, `the disk is read-only`, each `… is unchanged`).
+  - **The host** (`mkfatdisk --list`) reads `/notes/todo.txt 24`, `/notes/new.txt 14`, `/notes/copy.md 13`, `/hello.txt 25`, and `/big.bin 100000`. `mkfatdisk --check` passes (`0 lost, unclean`, as the injected failure leaves it).
+- **Acceptance — reboot preserves the edit, `tools/test-serial.sh editor`:** pass (two interactive boots on one image, each status 0).
+  - **Boot 1, through `sh`, with raw keystrokes** (the harness's new `r:` and `q:` steps):
+    - `edit /disk/notes/todo.txt` (the status line says `13 bytes; Ctrl-S save, …`);
+    - End and ` persisted` (`line 1, column 23`), then Ctrl-S (`saved 23 bytes to /disk/notes/todo.txt`);
+    - `!`, then Ctrl-Q (`unsaved changes: …`), then Ctrl-Q again: back at the `sh` prompt;
+    - `cat` gives `read the FAT persisted`, without the discarded `!`, and `ls /disk/notes` gives only `todo.txt`.
+  - **The host:** `/notes/todo.txt 23`, and the check passes, clean.
+  - **Boot 2:** `cat /disk/notes/todo.txt` gives `read the FAT persisted`, and the host check is still clean.
+- `cargo test --workspace --exclude kernel` — pass, 224 host tests: the previous 195, plus `edit-core` 29 (new).
+  - **`text`:** in-place inserts and removals within the capacity, a refused insert changing nothing, and line arithmetic.
+  - **`keys`:**
+    - plain bytes, control keys, and ignored bytes;
+    - both escape-sequence forms;
+    - every split of a sequence across reads;
+    - unknown, malformed, abandoned, and over-long sequences;
+    - a lone Escape;
+    - 200,000 biased random bytes, never panicking, with the parameter buffer bounded.
+  - **`screen`:** rows, tildes, the status line, and the cursor on a VT100 model; horizontal scrolling and clipping; the alternate screen.
+  - **`editor`:**
+    - typing, moving, and deleting;
+    - the goal column;
+    - a full buffer (Enter included);
+    - the two-step quit;
+    - save and save as with success, failure, and sync failure;
+    - an unnamed buffer;
+    - a left-behind temporary file named;
+    - the view following the cursor;
+    - the status line.
+  - **`file`** (a fake storage with failure injection, case-insensitive like `/disk`):
+    - loading existing, new, oversized, and directory paths, a file exactly the buffer's size, short reads, and a file that grows while it is read;
+    - saving through a temporary file and a rename;
+    - temporary names never reusing an existing name in any case;
+    - every failing step (create, write `NoSpace`/`Io`, rename) leaving the file as it was and removing the temporary file;
+    - a temporary file that cannot be removed being reported;
+    - a failed sync reported after the contents are in place;
+    - bad targets refused before anything is created;
+    - distinct messages for `NoSpace`, `Io`, and `Unsupported`.
+  - **`Line`:** truncation on character boundaries.
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - **`fat32`** (host tests):
-    - no degrade after a half-done operation → `a_read_failure_degrades_only_after_the_operation_changed_something`;
-    - the clean flag never cleared → three tests;
-    - the clean flag never set by `sync` → `overwrite_extend_and_sync…`;
-    - only one FAT copy written → the structural check (`the FAT copies differ`);
-    - no space check → `a_full_disk_refuses…`;
-    - gaps not zeroed → `gaps_read_as_zero…` and the model test;
-    - the free count not kept on free → three tests;
-    - an unclean volume mounted read-write → `modes_follow…`;
-    - pins ignored by remove, or by rename → `nested_directories_and_removal_rules`;
-    - a directory moved beneath itself, or `..` not updated → `renames_move_replace_and_refuse_cycles`;
-    - lowercase 8.3 names stored without a long name → `created_names_keep_their_case…`;
-    - a shrink not freeing its tail → two tests;
-    - the read-only refusal moved after the lookups → `modes_follow…`;
-    - the cross-link check removed → `mkfatdisk`'s `the_check_passes…_fails_on_a_cross_link`.
-  - **Gaps found and closed:**
-    - long-name entries left behind on delete, and truncation to zero leaking its chain, were not caught at first;
-    - the tests now check the deleted slots and truncate to zero, and both mutations fail them.
-  - **Kernel and harness** (QEMU):
-    - a written file's close not syncing → `fat-write` fails at `the last close syncs it`;
-    - namespace changes not synced → `fat-write` fails at `a namespace change is synced at once`;
-    - the `sync` syscall doing nothing → `fat-write` fails at `and refuses to be marked clean`;
-    - the data disk never writable → `persist` fails (`read-only`, `Unsupported`);
-    - no firmware variable store → `fat-write` fails with 60 free clusters instead of 64 (OVMF's `NvVars` file).
-  - **Not caught:** removing the `reboot` sync. `sh`'s commands always leave the volume synced, so no scripted path reaches `reboot` with a dirty volume; the sync is defense in depth.
+  - **`edit-core`** (host):
+    - the temporary name fixed at attempt 0 → `temporary_names_never_reuse…`;
+    - the temporary file not removed after a failure → three tests;
+    - renaming before writing → three tests;
+    - a dirty quit quitting at once, or the key after the warning dropped → `quitting_with_unsaved_changes…`;
+    - a failed save clearing the dirty flag → `save_and_save_as_report_back`;
+    - no capacity check on insert → two tests;
+    - over-long sequences still decoded → `unknown_malformed_and_overlong…`;
+    - CR LF as two Enters → `plain_bytes_and_control_keys`;
+    - a file that grows while it is read, loaded short → `a_file_that_grows…`.
+  - **The program** (QEMU):
+    - messages drawn only at the end of a read → `edit` fails (no status messages in the log);
+    - the original file left open after loading → `edit` fails at its first save.
+  - **Not caught:**
+    - Removing the editor's own `sync`. The rename is a namespace change on `/disk`, which the kernel already syncs before returning (ADR 0018), so the editor's sync only adds the error report.
+    - Removing the size check before reading. Reading stops at the buffer's end and reports `TooLarge` anyway, so the check is defense in depth.
 - **Found during development:**
-  - **The firmware wrote the data disk.** With no UEFI variable store attached, OVMF saves its variables as an `NvVars` file on the first writable FAT volume it finds. That was the data disk once it became writable (1,539 bytes, 4 clusters), before the kernel booted. Every boot now gets a fresh copy of the variable-store template (D5, ADR 0018).
-  - **`fatfs` reports free space from FSInfo**, which was 4 clusters off on the built image, so `--nearly-full` counts with `fat32`.
-  - **`fatfs` puts long-name entries before `.` and `..`**, so `..` is found by name, not at slot 1. Its `..` for children of the root names the root cluster, not 0; the check accepts both.
-  - **A short name with an embedded space** (`sp ace.txt`) was accepted as 8.3. It now gets a long name.
-- **`tools/check-layout.sh`** passes. The new programs sit in the documented `system/utilities/`, and no new directory areas were needed.
-- **Final runs** (on the final tree):
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 26 clippy runs (the workspace plus all 25 kernel test features), 195 host tests, the release image, and 26/26 QEMU cases (`fat-write` and `persist` counted once each, two boots apiece).
-  - `tools/test-serial.sh --release` — 26/26.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF with `OVMF_VARS_4M.fd` found beside `OVMF_CODE_4M.fd`; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 26 clippy runs, 195 host tests, 26/26 QEMU cases. The boot lines match macOS: `read-only (device)` on the shared image, `read-write` on the `persist` and `fat-write` disks, and `read-only (not cleanly unmounted)` on `fat-write`'s second boot. The copy predates three wording-only edits (a doc comment in `fat32`, ARCHITECTURE §13, ADR 0017's status), which the macOS runs include.
-- **Interactive smoke test** (`tools/run-qemu.sh`, normal image, driven through stdin):
-  - **boot 1** (`read-write`): in `usermode sh`, `write /disk/notes/smoke.txt persisted across boots`, `mkdir /disk/smoke`, `ls /disk`, `rm /disk/hello.txt`, `sync`, and `exit`; then `mem` (563 frames in use, as in M14) and `reboot`;
-  - **boot 2** (`tools/run-qemu.sh --keep-disk`, `read-write`): `cat /disk/notes/smoke.txt` gives `persisted across boots`, `ls /disk` lacks `hello.txt`, and `rmdir /disk/smoke`;
-  - **the host:** `mkfatdisk --check target/fat-disk.img` gives `ok: 10 files, 4 directories, 248 clusters used, 68304 free, 0 lost, clean`, and there is no `NvVars`.
+  - **Messages could be skipped.** The editor drew once per console read. Keys arriving in one read (typed ahead, or injected) could overwrite a save's result, or the quit warning, before it was ever drawn. It now draws right after any key that leaves a message.
+  - **The nearly-full image already has a `filler.bin`.** The test's own filler first truncated it and freed the volume. The test now checks that exactly one cluster is free before the full-disk save.
+  - **The harness:** a raw step's match count from `grep` failed under `pipefail` when there was no match yet, and `set -e` silently ended the run. It needs `|| true`, like the other counts.
+  - **ADR 0018 gave `NoSpace` as 11;** it is 12. Corrected.
+- **The program:** `user-edit` is 37 KB on disk and 25 pages in memory (two load segments: 7 pages of code and read-only data, and 18 of data with the 64 KiB buffer), within the 48-page limit. The boot archive has 12 programs (216 KiB).
+- **Final runs:**
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 27 clippy runs (the workspace plus all 26 kernel test features), 224 host tests, the release image, and 28/28 QEMU cases (`edit` new, and `editor` counted once for its two boots).
+  - `tools/test-serial.sh --release` — 28/28.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 27 clippy runs, 224 host tests, 28/28 QEMU cases. The boot archive (12 programs) is byte-identical on both hosts: SHA-256 `5aa594a6…638c0d`.
+- **Interactive smoke test:** four boots of `tools/run-qemu.sh` (normal image) on one data volume (`--keep-disk` after the first), driven through stdin:
+  - **boot 1:**
+    - `edit /disk/notes/smoke.md` starts a new file;
+    - `# Smoke`, two Enters, and `typed in QEMU`, then Up, Up, End, and `!`; Ctrl-S gives `saved 23 bytes`;
+    - a mistyped save as (`/disk/notes//disk/smoke-copy.md`) is refused with `save failed: no such directory; … is unchanged`;
+    - one Ctrl-Q quits, since the buffer was saved;
+    - `cat` shows the file, `mem` shows 563 frames in use (as in M15), and `reboot`.
+  - **boot 2:** `cat /disk/smoke-copy.md` is `NotFound` (the failed save created nothing).
+  - **boot 3:** a correct save as writes `/disk/smoke-copy.md`.
+  - **boot 4:** both files read back.
+  - **the host:** the check gives `ok: 12 files, 4 directories, 250 clusters used, 68302 free, 0 lost, clean`, and both files list with the same size and hash.
 
   No panic.
-- **Reviewed against `docs/ARCHITECTURE.md`:** the backend still speaks the `vfs::FileSystem` node protocol, and sync points are orchestrated in `kernel/src/filesystem`. `fat32` stays kernel-resident scaffolding (§10, ADR 0013, ADR 0017). The block-layer test hook is gated on a test feature.
+- **Reviewed against `docs/ARCHITECTURE.md`:** the editor is a user program reached only through its granted console and directory handles. Its logic is a host-tested library inside the program's directory (§13, noted there), and it uses no kernel internals.
 
 ## Changed
-- `system/filesystem/fat32/src/write.rs` — new: the write path in ADR 0018's order:
-  - the clean flag, FSInfo, mirrored FAT copies, and an exact free count;
-  - allocation, extend, truncate, create with long names and aliases, delete, `mkdir`/`rmdir`, and rename (including replace and directory moves);
-  - `mutate` (degrade on a half-done operation) and `sync`;
-  - the structural `check`.
-- `system/filesystem/fat32/src/lib.rs`:
-  - the `Disk` trait gains `write`, `flush`, and `writable`;
-  - the geometry gains reserved sectors, FAT count, mirroring, and FSInfo;
-  - entries record their long-name slots;
-  - a pin table, mount modes (`Mode`), the degraded state, and the mutating `FileSystem` methods.
-- `system/filesystem/fat32/src/tests/writes.rs`, `tests.rs` — the write tests (a writable test disk with write, flush, and read failure injection).
-- `system/filesystem/vfs/src/lib.rs`, `mount.rs`:
-  - `FileSystem::sync`;
-  - `OpenFile` records whether it wrote;
-  - `Mounted::unmount` and sync dispatch.
-- `protocols/kernel-abi/src/lib.rs` — `SYNC` = 19; `UNLINK`'s note on `/disk`.
-- `runtime/native/src/lib.rs` — `sync`.
-- `system/utilities/rm`, `rmdir`, `sync` — new programs (`user-rm`, `user-rmdir`, `user-sync`).
-- `kernel/src/filesystem/mod.rs`:
-  - `BlockDisk` writes and flushes (writable only on the `axiom-data` device when it is not read-only);
-  - mount modes and `mode_name`;
-  - `sync`, `close_file`, `disk_mode`, and `disk_free`;
-  - test hooks `remount_disk` and `disk_check`.
-- `kernel/src/syscall/fs.rs`, `syscall/mod.rs`:
-  - the `sync` syscall;
-  - namespace changes synced;
-  - descriptions marked written by create, truncate, and `truncate`.
-- `kernel/src/objects/mod.rs` — the last close of a written description syncs, and reports failure on the console.
-- `kernel/src/console/shell.rs` — `reboot` syncs first.
-- `kernel/src/boot/mod.rs` — the boot line names the mount mode.
-- `kernel/src/devices/block.rs` — `write` and `flush` used outside tests; `fail_writes` (test kernels).
-- `kernel/src/tests/fat_write.rs`, `tests/mod.rs`, `tests/proxy.rs` — the `fat-write` case, and the proxy's `sync`.
-- `kernel/Cargo.toml` — the `test-fat-write` feature.
-- `tools/mkfatdisk/` — `--nearly-full`, `--check`, and 2 tests; `fat32` and `abi` become normal dependencies.
-- `tools/mkdatadisk/src/lib.rs` — `NEARLY_FULL_FREE`.
-- `tools/qemu-env.sh`:
-  - the `fat-rw`, `fat-full`, and `keep` disk kinds;
-  - the firmware variable store (`OVMF_VARS`, `prepare_firmware_vars`).
+- `system/utilities/edit/` — new program `user-edit`: the console, the `Storage` over file syscalls, a buffered screen writer, and the main loop.
+- `system/utilities/edit/core/` — new `no_std` library `edit-core`:
+  - `text` (the bounded buffer), `keys` (the decoder), `screen` (ANSI frames), `editor` (the state machine), and `file` (load, save, messages);
+  - `Line`, a fixed-capacity string;
+  - 29 host tests.
+- `runtime/native/src/lib.rs` — `Region`, a static byte region claimed once.
+- `kernel/src/tests/edit.rs`, `tests/mod.rs` — the `edit` case.
+- `kernel/Cargo.toml` — the `test-edit` feature.
+- `kernel/src/console/mod.rs` — `inject_input` also for `test-edit`.
+- `kernel/src/devices/block.rs` — `fail_writes` also for `test-edit`.
 - `tools/test-serial.sh`:
-  - multi-boot cases (`case_boots`, sessions `CASE-N`), `fat-write`, and `persist`;
-  - host checks between boots;
-  - mode-aware boot lines for `fat` and `disk`.
-- `tools/run-qemu.sh` — a writable volume, `--keep-disk`, and the variable store.
-- `tools/build-image.sh` — the three new programs.
-- `Cargo.toml`, `Cargo.lock` — the new programs, and `mkfatdisk`'s dependencies.
-- `docs/adr/0018-fat32-writes-and-durability.md` — new.
-- `docs/invariants.md`:
-  - V12–V15 new;
-  - V9 rewritten;
-  - V3, V5, A6, and D5 updated.
-- `README.md` — persistence, the new programs and cases, the options, and the layout.
+  - raw-key steps `r:TEXT>>KEYS` and `q:KEYS`, and `expect_seen`;
+  - the `edit` case, and the two-boot `editor` case.
+- `tools/build-image.sh` — ships `edit`.
+- `Cargo.toml`, `Cargo.lock` — the two new packages.
+- `docs/adr/0019-user-space-text-editor.md` — new.
+- `docs/adr/0018-fat32-writes-and-durability.md` — `NoSpace` is 12.
+- `docs/invariants.md` — R6.
+- `docs/ARCHITECTURE.md` §13 — a program's own library may sit in its directory.
+- `README.md` — the editor, the program table, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0018](adr/0018-fat32-writes-and-durability.md):
-- **Writing:** write-through with a per-operation write order; no write-back cache.
-- **Durability:**
-  - the clean flag (FAT entry 1, bit 27), cleared before the first change and set by `sync`;
-  - an unclean volume mounts read-only, and the kernel never repairs.
-- **Sync points:** the `sync` syscall (19, any file or directory handle with `WRITE`), the last close of a written description, every namespace change on the disk, and the kernel shell's `reboot`. After `write` alone, data is on the device but not promised durable.
-- **Failures:**
-  - `NoSpace` changes nothing;
-  - a failed device write or flush, or `Io`/`Corrupted` after an operation's first change, degrades the volume (changes and `sync` are `Io` until remount);
-  - corrupt chains are refused.
-- **Open files on `/disk` cannot be unlinked or renamed** (`Busy`). The RAM file system keeps unlink-while-open.
-- **Names:** long names for anything but upper-case 8.3; `BASE~N` aliases; fixed 1980-01-01 dates (no clock).
-- **FSInfo:** marked unknown, not maintained.
-- **The harness:**
-  - multi-boot cases on one image, with host checks between boots;
-  - per-boot UEFI variable stores, so the firmware writes no disk.
-- **Dependencies:** no new external crates. `mkfatdisk` now depends on the workspace's `fat32` and `abi` for `--check` (previously test-only).
+All recorded in [ADR 0019](adr/0019-user-space-text-editor.md):
+- **Placement:** a user program (`edit`) and a host-tested library (`edit-core`) inside its directory.
+- **The buffer:** a static 64 KiB buffer through `user_runtime::Region`, instead of a user memory syscall.
+- **The terminal:**
+  - ASCII editing on a fixed 80x24 VT100 terminal, on the alternate screen;
+  - one byte per cell, with bytes preserved;
+  - full redraws, plus an immediate redraw for messages.
+- **Keys:**
+  - Ctrl-S save, Ctrl-W save as, Ctrl-Q quit (twice with unsaved changes; any other key keeps editing), Ctrl-C/Escape cancel;
+  - escape sequences decoded across reads, unknown ones dropped.
+- **Saving:**
+  - the original is closed after loading;
+  - each save writes a temporary file (exclusive create beside the target), renames it over the target, and syncs;
+  - the crash window between the rename's two steps is documented;
+  - a failure leaves the file as it was and keeps the buffer.
+- **Distinct messages** for `NoSpace`, `Io`, and `Unsupported`.
+- **Dependencies:** none new (`edit-core` depends only on the workspace's `abi`).
 
 ## Known limitations
-- **Not crash-atomic.** A crash mid-operation leaves a volume that is detected (unclean) and mounted read-only, never repaired. Repair needs a host `fsck.fat` or a rebuild.
-- **The `reboot` sync is not exercised** by any test (see mutation checks).
-- **The device's flush** cannot be observed in QEMU: durability is verified by remounting and by host reads, not by power loss.
-- **No timestamps; FSInfo not maintained.** One writer at a time (`FS` lock). The kernel holds `FS` while waiting for the disk, up to 1 s per request on a failing device.
-- **Cost:** the first change after a sync costs about 4 requests, and a sync about 4 more. Free space is counted once per mount (one FAT pass).
-- **Handle close cannot report a sync failure**; it is printed on the console. Programs call `sync` to know.
-- **GitHub CI:** hasn't run M15 yet (not pushed).
+- **ASCII only:** UTF-8 bytes are ignored as input, and shown as `?` (one per byte) when present in a file.
+- **A fixed terminal size:** 80x24 is assumed, with no resize handling.
+- **64 KiB per file, one buffer;** no undo, search, or clipboard. The terminal limit applies: pastes larger than the 255-byte console ring lose bytes in the kernel, before the editor sees them.
+- **Saving needs room for two copies** while the old one exists. A crash during the rename leaves the disk read-only until repaired (ADR 0018).
+- **Lost keys:** keys typed ahead on the `sh` command line stay with `sh`, and keys still unread at quit are dropped.
+- **Every frame is a full redraw** (about 2 KB over serial).
+- **GitHub CI:** hasn't run M16 yet (not pushed).
 
 ## Next milestone
-M16 — user-space text editor, as specified in `docs/BUILD_SPEC.md`; not started.
+M17 — VirtIO network device and packet buffers, as specified in `docs/BUILD_SPEC.md`; not started. BUILD_SPEC's planning notes ask the post-M16 revision to decide first whether a channel-IPC milestone should precede M17.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

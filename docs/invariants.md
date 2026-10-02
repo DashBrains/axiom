@@ -544,6 +544,16 @@ cases check these rules.
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use
   them, so a program that packs is a program that loads.
+- **R6 — A save never damages the file it replaces (M16, ADR 0019).**
+  - `edit` reads a file whole and closes it, then writes every save to a
+    temporary file created exclusively beside the target (never an
+    existing name, in any case).
+  - It replaces the target only by a rename, after the whole buffer is
+    written; any failure leaves the target as it was, and removes the
+    temporary file or names it.
+  - Its buffer is a fixed 64 KiB region: a larger file is not opened, and
+    inserts beyond it are refused. Checked by `edit-core`'s host tests and
+    the `edit` QEMU case.
 
 ## Devices
 

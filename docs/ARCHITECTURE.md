@@ -355,7 +355,8 @@ docs/                  architecture, build plan, ADRs, invariants, status
   kernel glue stays in `kernel/src/`.
 - **Package names stay stable when directories move.** The user programs in
   `system/shell/` and `system/utilities/` keep their `user-<name>` package
-  names; the directory is the program name.
+  names; the directory is the program name. A program's own host-tested
+  library may sit inside its directory (`system/utilities/edit/core`).
 - **Enforcement:** `tools/check-layout.sh`, the first step of
   `tools/ci.sh`. It checks:
   - every tracked or new file sits in a documented place;

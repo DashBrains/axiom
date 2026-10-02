@@ -1,0 +1,21 @@
+cargo-features = ["per-package-target"]
+
+[package]
+name = "user-edit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "edit: a full-screen text editor for one file"
+# Built for bare-metal x86_64 like the kernel, but linked as a non-PIE
+# ET_EXEC placed in the user window (see link.ld and build.rs).
+forced-target = "x86_64-unknown-none"
+
+[[bin]]
+name = "user-edit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+edit-core = { path = "core" }
+user-runtime = { path = "../../../runtime/native" }
