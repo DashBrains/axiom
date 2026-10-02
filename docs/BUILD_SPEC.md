@@ -12,10 +12,11 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M14 are complete: the 0.2
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M15 are complete: the 0.2
 horizon is closed, and 0.3 has a user-space shell and tools over an
-in-memory file system, with a read-only FAT32 volume from a VirtIO data
-disk mounted at `/disk`. The current system provides:
+in-memory file system, with a writable FAT32 volume from a VirtIO data
+disk mounted at `/disk` whose contents survive reboot. The current system
+provides:
 
 - x86_64 UEFI boot under QEMU q35, with every kernel mapping in the upper
   half and a 1 GiB user window in the lower half;
@@ -34,26 +35,30 @@ disk mounted at `/disk`. The current system provides:
   `File` handle and passes only listed grants, and `wait` blocks on the
   child;
 - ring 3 behind an `int 0x80` syscall gate: `write`, `exit`, `close`,
-  `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`, and
-  `wait`, all with validated handles and pointers; x87/SSE disabled in ring 3;
+  `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`,
+  `wait`, and `sync`, all with validated handles and pointers; x87/SSE
+  disabled in ring 3;
 - interrupt-driven serial input, with blocking console `read`;
 - an in-kernel VFS (the host-tested `vfs` crate) with one bounded, writable
   RAM file system, reached only through `File` and `Directory` handles;
 - a canonical, reproducible boot archive (`initramfs`, packed by
   `mkinitramfs`) whose programs are installed in `/bin` at boot;
 - a `no_std` user runtime and the programs `sh`, `ls`, `cat`, `write`,
-  `mkdir`, `stat`, `hello`, and `crash`. `usermode sh` in the kernel shell
+  `mkdir`, `rm`, `rmdir`, `stat`, `sync`, `hello`, and `crash`. `usermode sh` in the kernel shell
   starts the user shell, and its `exit` returns;
 - bounded PCI discovery, uncached MMIO and permanent DMA windows, and a
   polled VirtIO 1.x block driver bound to a disposable data disk (writes
   only to the disk whose ID is `axiom-data`);
-- a read-only FAT32 backend (`fat32`) mounted at `/disk` through a
-  composite namespace with volume-tagged node ids, and a deterministic
-  34 MiB test volume built by `mkfatdisk`;
-- 177 host tests and 24 deterministic QEMU cases, which also pass in an
-  Ubuntu 24.04 container matching the CI runner.
+- a FAT32 backend (`fat32`) mounted at `/disk` through a composite
+  namespace with volume-tagged node ids. It writes through in a documented
+  order, keeps the FAT's clean-shutdown flag, syncs at defined points, and
+  mounts an unclean volume read-only (ADR 0018). `mkfatdisk` builds a
+  deterministic 34 MiB test volume (or a nearly-full one), lists it with
+  an independent reader, and runs the kernel's structural check on it;
+- 195 host tests and 26 deterministic QEMU cases, two of them multi-boot,
+  which also pass in an Ubuntu 24.04 container matching the CI runner.
 
-M15 is the next milestone. It is **not implemented**.
+M16 is the next milestone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -163,7 +168,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M14. The earlier full list is under "Lessons
+These are hard-won facts from M0–M15. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -319,7 +324,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     (`devices::init` runs after `arch::start_timer`). A block request can
     stall its caller for up to 1 s.
   - Every QEMU case gets a fresh data disk (`prepare_data_disk` in
-    `tools/qemu-env.sh`), so no case depends on another's writes.
+    `tools/qemu-env.sh`), so no case depends on another's writes. Only the
+    boots of one multi-boot case share a disk (the `keep` kind).
   - Frames in use after boot include the block driver's 10 DMA pages and
     the windows' page tables (549 → 563). Leak baselines are taken after
     boot, as before.
@@ -340,9 +346,50 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     (`fatfs`), cross-check the two, and fuzz with a disk that panics on any
     out-of-range read. Corrupt boundary positions too: a free entry at the
     *end* of a chain went untested while the middle was covered.
-  - The `block` and `shell` cases keep the writable M13 fixture; every
-    other case shares the FAT volume, built once per run and attached
-    read-only. Its hash must match across hosts.
+  - The `block` and `shell` cases keep the writable M13 fixture;
+    `fat-write` (nearly full) and `persist` get their own writable FAT
+    volume; every other case shares the FAT volume, built once per run and
+    attached read-only. Its hash must match across hosts.
+- **Writing the disk (ADR 0018):**
+  - The sync points are the `sync` syscall, the last close of a written
+    description, every namespace change on `/disk`, and the kernel shell's
+    `reboot`. After any `sh` command the volume is clean; it is unclean
+    only while a written file is open, or after a failure.
+  - Handle close cannot report a sync failure (it prints one). A program
+    that must know whether its data is durable calls `sync` and checks it.
+  - Open files on `/disk` cannot be unlinked, renamed, or renamed over
+    (`Busy`); the RAM file system still allows it (V3, V13).
+  - A failed write or flush, or `Io`/`Corrupted` after an operation's
+    first change, degrades the volume until remount; the next mount is
+    read-only. Mutations on a read-only volume are refused before any
+    lookup, so they never report `NotEmpty` or `NotFound` instead.
+  - `fatfs` is an independent reader, not an oracle: it trusts the FSInfo
+    free count it wrote (4 clusters off on the fixture), puts long-name
+    entries before `.` and `..`, and names the root cluster (not 0) in
+    `..` of the root's children. Find entries by name, count free space
+    with `fat32`, and accept both `..` forms.
+  - Injected write failures come from `block::fail_writes` (test kernels
+    with `test-fat-write`); reads keep working, so the failure lands on a
+    write deterministically. A real device timeout also fails reads, and
+    whether an operation then changed anything depends on the cache.
+  - End-state checks miss rarely taken paths: the structural check after
+    random operations did not catch truncation to zero leaking its chain,
+    or long-name entries surviving a delete. Test each path directly.
+- **The firmware writes FAT volumes.** Without a UEFI variable store, OVMF
+  keeps its variables in an `NvVars` file on the first writable FAT volume
+  it finds: the data disk, once it was writable. Every boot gets a fresh
+  copy of the variable-store template (`prepare_firmware_vars`, found
+  beside the code image or set with `OVMF_VARS`). Read-only attachment had
+  hidden this since M14.
+- **Multi-boot cases (`tools/test-serial.sh`):**
+  - `case_boots` gives a case's boot count; boot N > 1 is the session
+    `CASE-N`, with its own log and `check_case` branch, on the same disk.
+  - Interactive boots run the `disk` image (the kernel shell); kernel-test
+    boots run the case's own image.
+  - Between boots, `host_check` (structure, clean or unclean) and
+    `host_lists` (exact names and sizes) inspect the disk on the host.
+  - `drive_session` sends whole lines ending in `\r`. Raw keystrokes
+    (escape sequences, no newline) need a new step kind.
 - **Editing files by script:** assert that every replacement matched.
   rustfmt reflows code, and a silent non-match once left a change
   unapplied while the build stayed green.
@@ -351,7 +398,11 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   only showed in the container. The container copies the source without
   `target/` and needs several GB of free disk; M10's first attempt filled
   the Mac's disk. Compare `sha256sum target/initramfs.img` with the macOS
-  build: the archive must be identical across hosts.
+  build: the archive must be identical across hosts. The container needs
+  `git` and the repository's `.git` (the layout check uses `git ls-files`).
+  Never copy a tree *with* `target/` for a side run: `cp` gives the copied
+  artifacts new timestamps, cargo trusts them over the sources, and the
+  build uses stale crates.
 
 ## Current roadmap
 
@@ -365,7 +416,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M12 | Initramfs userland, program lookup, and user-space shell/tools | Complete (`65df41a`) |
 | M13 | PCI discovery, DMA primitives, and VirtIO block device | Complete (`42d3b24`) |
 | M14 | Read-only FAT32 on a separate data disk | Complete (`9102f07`) |
-| M15 | Writable FAT32 with persistence and recovery rules | Not started |
+| M15 | Writable FAT32 with persistence and recovery rules | Complete (`3e09cae`) |
 | M16 | User-space text editor | Not started |
 | M17 | VirtIO network device and bounded packet buffers | Not started |
 | M18 | Ethernet, ARP, IPv4, and ICMP (`ping`) | Not started |
@@ -385,7 +436,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show bd1b31a:docs/BUILD_SPEC.md`, M12 in
 `git show 4518a7c:docs/BUILD_SPEC.md`, M13 in
 `git show 68bdf96:docs/BUILD_SPEC.md`, M14 in
-`git show 61a2c7b:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 61a2c7b:docs/BUILD_SPEC.md`, M15 in
+`git show 8902fbc:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -395,107 +447,44 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M15 — writable FAT32 and persistence | `fat32` writes in a documented order (overwrite, extend, create with long names and aliases, truncate, delete, `mkdir`/`rmdir`, rename with replace and directory moves), mirrored FATs, FSInfo marked unknown, an exact free count, and a structural `check`; the FAT clean flag, read-only mounts of unclean volumes, and degraded volumes after failures; `Busy` for open nodes; `sync` (19), with syncs on the last close of a written file, namespace changes, and `reboot`; programs `rm`, `rmdir`, `sync`; `mkfatdisk --nearly-full` and `--check`; multi-boot harness cases with host checks between boots, and a per-boot UEFI variable store; QEMU cases `fat-write` (63 checks plus an unclean read-only boot) and `persist` (the acceptance) | ADR 0018, invariants V12–V15 |
 | M14 — read-only FAT32 | `fat32` crate (validated boot sector, classified FAT entries, whole-chain checks, 4,096-slot directories, long names and NT case flags, a heap sector cache; 13 host tests on `fatfs` images, including 600 fuzz rounds); `vfs::Mounted` with volume-tagged 64-bit node ids; `/disk` mounted read-only at boot; errors `Io` (16) and `Corrupted` (17); `mkfatdisk` (deterministic volume, `--list` for host inspection); QEMU cases `fat` (44 checks) and `disk` (interactive acceptance) | ADR 0017, invariants V7–V11 |
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M15 inherits, which its plan below accounts for:
-- **The backend assumes nothing changes.**
-  - `fat32` caches FAT and directory sectors, remembers a chain cursor, and
-    memoizes files whose chains it validated.
-  - Node ids are directory-entry locations, valid because entries never
-    move.
-
-  Writes must keep all of these exact: update the cache with every write
-  (or invalidate it), reset the cursor and memo when a chain changes, and
-  decide what happens to ids when an entry is deleted or renamed (V9).
-- **Open files outlive names in the RAM file system (V3), but FAT has no
-  such notion.** Unlinking a file that is still open must either be
-  refused (`Busy`) or defer freeing its clusters until the last close.
-  Decide which, and test it.
-- **The volume is attached read-only.** The runners pass `readonly=on`, so
-  the device offers `VIRTIO_BLK_F_RO` and the driver refuses writes. Cases
-  that write need their own writable copy of the volume; persistence cases
-  need one copy kept across their boots.
-- **Writes are gated twice (D5):** by the `axiom-data` ID, and by the
-  device's read-only flag.
-- **Names (ADR 0017):** lookup on the volume ignores ASCII case; listings
-  are in disk order. A created name that is not an upper-case 8.3 name
-  needs a long-name entry, or the host sees it upper-cased.
-- **Ignored on read:** the second FAT, FSInfo, and cross-linked chains.
-  Writes must allocate only clusters the FAT marks free, and keep the
-  FATs (and FSInfo, or mark it unknown) consistent for host tools.
-- **Cost:** every block request can take up to 1 s on a failing device, and
-  `FS` is held meanwhile. A read syscall made at most 3 requests in the
-  `fat` case; state the bound for writes too.
-- **The volume is 34 MiB** (68,552 clusters, near the FAT32 minimum).
-  Filling it through 1,024-byte syscalls is slow; a disk-full test needs a
-  fixture variant that is already nearly full.
-
----
-
-## M15 — writable FAT32 and persistence
-
-### Prerequisite
-
-M14's `fat` and `disk` cases and the `fat32` corruption tests pass on macOS
-and in the Linux container.
-
-### Scope
-
-Implement writes incrementally:
-
-1. overwrite bytes without changing file size;
-2. extend an existing file and update its cluster chain;
-3. create a file;
-4. truncate and delete a file;
-5. create a directory;
-6. flush all metadata and data in a documented order.
-
-**Backend state.** Keep the cache, cursor, validated-chain memo, and node ids
-exact under writes, and decide open-file unlink semantics (see "What M15
-inherits"). Update every FAT copy, and either maintain FSInfo or mark its
-counts unknown. Write a long-name entry for any name that is not an
-upper-case 8.3 name.
-
-**Harness.** `tools/test-serial.sh` boots each case once, and gives each a
-fresh or shared read-only data disk, so it cannot test persistence yet. Extend it with
-multi-boot cases that run two or more QEMU boots in sequence against the
-same data-disk image (created once for the case, never regenerated between
-its boots), checking each boot's transcript. Build on the `userland` driver (step lists that wait for
-`axiom> ` or `axiom$ ` prompts). M16 reuses this.
-
-**Flushing.** Decide when data reaches the disk, and record it in an ADR:
-- on close, on an explicit flush, or both;
-- whether the kernel shell's `reboot` flushes first;
-- what a user program can rely on after `write` returns.
-
-`devices::block::flush` already sends VirtIO flushes (the data disk offers
-`VIRTIO_BLK_F_FLUSH`). An explicit flush is a new syscall (rule 9). Writes
-reach only the disk with the `axiom-data` ID (D5). Tools for deleting files
-(`rm`, `rmdir`) are small `user-runtime` programs if the scenario needs
-them.
-
-For disk-full tests, extend `mkfatdisk` with a variant that is nearly full,
-rather than filling 34 MiB through syscalls.
-
-Define partial-write, disk-full, flush-failure, and unclean-shutdown behavior.
-FAT32 is a bootstrap format and is not claimed to provide crash-atomic updates.
-On detected inconsistency, prefer refusing writes or mounting read-only over
-guessing repairs.
-
-### Acceptance
-
-The automated persistence scenario creates `/disk/notes/hello.txt`, writes
-content, flushes, reboots, remounts, and reads identical content. Host
-inspection (`mkfatdisk --list`) sees the same file, with its exact name and
-case. The kernel's corruption checks still pass on the written volume. Disk-full and injected I/O failures leave the volume mountable
-or produce a documented safe refusal.
-
-### Stop before
-
-Journaling, snapshots, permissions, mmap, concurrent writers to one file, or a
-new native on-disk format.
+What M16 inherits, which its plan below accounts for:
+- **Saving by rename works on `/disk`, with limits (ADR 0018).**
+  - A rename onto an existing file rewrites the target's entry in one
+    sector write, so the target name always names a complete file, old or
+    new; then the source name goes.
+  - A crash between the two steps leaves both names on one chain, so the
+    next mount is read-only until repaired. That is the save's weak point.
+  - Renaming onto an *open* file is `Busy`: close the original before the
+    rename, or the save fails.
+  - Lookup ignores case, so the temporary name must not match any
+    existing name in another case.
+- **Durability is explicit.** `write` returning means the device has the
+  bytes, not that they are durable. Close syncs but cannot report a
+  failure; the editor must call `sync` after saving and report its error.
+- **Failure modes to show the user:** `NoSpace` (nothing changed), `Io` (the
+  volume is degraded until reboot), and `Unsupported` (the volume is
+  read-only: the device, or not cleanly unmounted).
+- **Deterministic storage failures** for an interactive case: the
+  nearly-full disk (`fat-full`, 64 free clusters) gives `NoSpace`, and an
+  unclean volume (as `fat-write` leaves it) gives `Unsupported`. The block
+  layer's `fail_writes` hook is reachable only from kernel test code.
+- **The harness has multi-boot cases** on one disk, with host checks
+  between boots, but its session driver sends whole lines. Editor input
+  (escape sequences, control keys, no trailing newline) needs a raw step
+  kind, and waits on editor output rather than shell prompts.
+- **Names on `/disk`:** at most 64 bytes; no `"*:<>?\|`, control
+  characters, leading space, or trailing space or dot (`InvalidPath`).
+  Directories hold at most 4,096 slots. Entries carry no meaningful
+  timestamps (1980-01-01).
+- **`/bin` grows with every program** (11 programs, about 178 KiB of
+  archive). The RAM file system's 1 MiB budget still has room, but the
+  editor's static buffer counts against the 48-page program limit (R5),
+  not the file system.
 
 ---
 
@@ -503,7 +492,8 @@ new native on-disk format.
 
 ### Prerequisite
 
-M15 persistence is reliable and available through user file handles.
+M15's `persist` and `fat-write` cases and the `fat32` write tests pass on
+macOS and in the Linux container.
 
 ### Scope
 
@@ -523,18 +513,24 @@ M15 persistence is reliable and available through user file handles.
   cursor movement, save, save-as, quit, and a dirty-buffer warning.
 - Enforce an explicit maximum file/buffer size and report allocation or disk
   errors without losing the original file.
-- Save through a temporary file plus rename only if the filesystem implements
-  those semantics safely; otherwise document the weaker FAT32 save behavior.
-  Remember that lookup on `/disk` ignores case, so a temporary name must not
-  collide with an existing file's name in another case.
+- Save through a temporary file plus rename (see "What M16 inherits"):
+  write the temporary file, close the original, rename over it, then
+  `sync` and report the result. Document the crash window between the
+  rename's two steps. The temporary name must not collide with an existing
+  name in another case.
+- Report `NoSpace`, `Io`, and `Unsupported` as distinct messages, and keep
+  the buffer (and the dirty flag) when a save fails.
+- Extend the session driver with a raw-input step kind for keystrokes, and
+  build the reboot check as a multi-boot case.
 
 ### Acceptance
 
 - Scripted terminal input opens, edits, saves, reopens, and verifies content.
 - Reboot preserves the edit.
 - Quitting with unsaved changes requires an explicit second action.
-- Oversized input and storage failure do not corrupt memory or silently report
-  success.
+- Oversized input and storage failure (a nearly-full disk, and a read-only
+  volume) do not corrupt memory, silently report success, or damage the
+  original file; the host check passes afterwards.
 
 ### Stop before
 
@@ -772,6 +768,12 @@ Implement a deliberately limited clone path:
 Treat all repository names, paths, pack offsets, sizes, deltas, and compressed
 data as hostile input.
 
+The data disk's FAT32 volume ignores case in lookups, limits names to 64
+bytes, refuses some characters, caps directories at 4,096 slots, and has
+no timestamps or permissions (ADR 0017, ADR 0018). Reject repositories
+whose tree cannot be represented, such as paths that differ only in case,
+rather than checking out a lossy copy.
+
 ### Acceptance
 
 - Clone a small controlled repository over HTTPS onto the Axiom data disk.
@@ -828,7 +830,9 @@ honest before the largest kernel-resident subsystem (networking) lands.
 ### FAT32 is a bootstrap format
 
 FAT32 is chosen for host interoperability and inspectable test images, not as
-the final Axiom filesystem. Its weak crash behavior must be documented. A
+the final Axiom filesystem. Its weak crash behavior is documented in ADR
+0018: an interrupted update is detected through the clean flag and the
+volume is mounted read-only, never repaired. A
 future native filesystem decision requires a separate design and ADR.
 
 ### Scope guardrail
