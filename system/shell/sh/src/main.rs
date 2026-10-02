@@ -3,8 +3,9 @@
 //!
 //! - **Builtins:** `help`, `echo`, `clear`, and `exit`.
 //! - **Programs:** any other name runs `/bin/<name>` beneath the base
-//!   directory. The child gets the console and the base directory (READ and
-//!   WRITE, never DUPLICATE) and the rest of the line as its arguments. The
+//!   directory. The child gets the console and the base directory (READ,
+//!   WRITE, and DUPLICATE, so it can pass them on to helpers and services
+//!   it starts; ADR 0020) and the rest of the line as its arguments. The
 //!   shell waits for it and reports a non-zero exit or a fault.
 //! - **Input:** the shell blocks in `read` only between commands, so a
 //!   running child has the console to itself.
@@ -85,7 +86,7 @@ fn run_program(inv: &mut Invocation<'_, Sh>, name: &str) -> bool {
             return true;
         }
     };
-    let rights = Rights::READ | Rights::WRITE;
+    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
     let grants = [
         Grant {
             handle: inv.ctx.console,

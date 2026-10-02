@@ -1,167 +1,127 @@
 # Axiom status
 
 ## Current milestone
-M16 — user-space text editor: complete
+M17 — channel IPC and a first user-space service: complete
 
 ## Verified
-- **Prerequisites** (on `b060cc3`): `docs/status.md` recorded M15 complete (commit `3e09cae`), with `persist`, `fat-write`, and the `fat32` write tests passing on macOS and in the Ubuntu 24.04 container.
-- **Acceptance — scripted editing, `tools/test-serial.sh edit`:** pass (33), 29 checks.
-  - **How it runs:** the kernel starts `/bin/edit` exactly as `sh` would (console and root directory). It injects each session's keystrokes into the console ring, 128 bytes at a time and only while the ring is empty, so none are dropped. Every session must consume exactly its keys. Results are read back through file syscalls (the syscall proxy). The disk is the nearly-full writable volume.
-  - **Editing:**
-    - `hello\rworld`, Ctrl-S, Ctrl-Q creates `disk/notes/new.txt` holding `hello\nworld` (exit 0);
-    - End, ` twice`, Down, `done` edits `todo.txt` to `read the FAT twice\ndone`;
-    - reopening `new.txt` and using Down, Home, Delete, `W`, Up (to the goal column), End, and `!` gives `hello!\nWorld`;
-    - save as (Ctrl-W, seven Backspaces, `copy.md`, Enter), then `C` and Ctrl-S, writes `copy.md` (`Chello!\nWorld`) and leaves `new.txt` unchanged;
-    - a file on the RAM file system is created and saved too;
-    - no temporary file is left.
-  - **Quitting:**
-    - `X`, Ctrl-Q, Ctrl-Q quits and discards the change;
-    - `X`, Ctrl-Q, `Y`, Ctrl-S, Ctrl-Q keeps both keys (`XYhello!\nWorld`): the key after the warning keeps editing.
-  - **Temporary names:** with `.EDIT-0.TMP` already present, a save succeeds without touching it (it reads back as `.edit-0.tmp`, since the disk ignores case), and leaves no other temporary file.
-  - **Limits:**
-    - `big.bin` (100,000 bytes) and a directory are not opened (exit 1);
-    - in a 65,533-byte file, typing `0123456789` inserts only `012`, and the save gives exactly 65,536 bytes;
-    - that file opens; one byte more and it does not.
-  - **Storage failures** (each save fails, the file is unchanged, and no temporary file is left):
-    - **a full disk:** the disk is left with exactly one free cluster, and a 624-byte save fails (`NoSpace`);
-    - **a failing device:** with device writes failing (`block::fail_writes`) while the volume was unclean, the save fails (`Io`), and the disk is then degraded;
-    - **a read-only disk:** after a remount (read-only, not cleanly unmounted), the save fails (`Unsupported`).
-  - **Afterwards:** every count is back at baseline, the RAM tree is consistent, and the disk has 0 lost clusters.
-  - **What the user saw:** the serial log shows each message: `saved 11 bytes to …`, `unsaved changes: Ctrl-Q again discards them`, `too large (100000 bytes; the limit is 65536)`, `is a directory`, `buffer full (65536 bytes): nothing inserted`, and the three distinct failures (`no space left on the disk`, `I/O error, disk now read-only`, `the disk is read-only`, each `… is unchanged`).
-  - **The host** (`mkfatdisk --list`) reads `/notes/todo.txt 24`, `/notes/new.txt 14`, `/notes/copy.md 13`, `/hello.txt 25`, and `/big.bin 100000`. `mkfatdisk --check` passes (`0 lost, unclean`, as the injected failure leaves it).
-- **Acceptance — reboot preserves the edit, `tools/test-serial.sh editor`:** pass (two interactive boots on one image, each status 0).
-  - **Boot 1, through `sh`, with raw keystrokes** (the harness's new `r:` and `q:` steps):
-    - `edit /disk/notes/todo.txt` (the status line says `13 bytes; Ctrl-S save, …`);
-    - End and ` persisted` (`line 1, column 23`), then Ctrl-S (`saved 23 bytes to /disk/notes/todo.txt`);
-    - `!`, then Ctrl-Q (`unsaved changes: …`), then Ctrl-Q again: back at the `sh` prompt;
-    - `cat` gives `read the FAT persisted`, without the discarded `!`, and `ls /disk/notes` gives only `todo.txt`.
-  - **The host:** `/notes/todo.txt 23`, and the check passes, clean.
-  - **Boot 2:** `cat /disk/notes/todo.txt` gives `read the FAT persisted`, and the host check is still clean.
-- `cargo test --workspace --exclude kernel` — pass, 224 host tests: the previous 195, plus `edit-core` 29 (new).
-  - **`text`:** in-place inserts and removals within the capacity, a refused insert changing nothing, and line arithmetic.
-  - **`keys`:**
-    - plain bytes, control keys, and ignored bytes;
-    - both escape-sequence forms;
-    - every split of a sequence across reads;
-    - unknown, malformed, abandoned, and over-long sequences;
-    - a lone Escape;
-    - 200,000 biased random bytes, never panicking, with the parameter buffer bounded.
-  - **`screen`:** rows, tildes, the status line, and the cursor on a VT100 model; horizontal scrolling and clipping; the alternate screen.
-  - **`editor`:**
-    - typing, moving, and deleting;
-    - the goal column;
-    - a full buffer (Enter included);
-    - the two-step quit;
-    - save and save as with success, failure, and sync failure;
-    - an unnamed buffer;
-    - a left-behind temporary file named;
-    - the view following the cursor;
-    - the status line.
-  - **`file`** (a fake storage with failure injection, case-insensitive like `/disk`):
-    - loading existing, new, oversized, and directory paths, a file exactly the buffer's size, short reads, and a file that grows while it is read;
-    - saving through a temporary file and a rename;
-    - temporary names never reusing an existing name in any case;
-    - every failing step (create, write `NoSpace`/`Io`, rename) leaving the file as it was and removing the temporary file;
-    - a temporary file that cannot be removed being reported;
-    - a failed sync reported after the contents are in place;
-    - bad targets refused before anything is created;
-    - distinct messages for `NoSpace`, `Io`, and `Unsupported`.
-  - **`Line`:** truncation on character boundaries.
+- **Prerequisites** (on `6c99006`): `docs/status.md` recorded M16 complete (commit `875ac3a`), with `edit` and `editor` passing on macOS and in the Ubuntu 24.04 container. The post-M16 revision placed channel IPC before networking.
+- **Acceptance — `tools/test-serial.sh ipc`:** pass (33), 49 checks from ring 3 through the syscall proxy.
+  - **Basics:**
+    - `channel` creates two endpoints;
+    - a message reaches the other end, and one comes back;
+    - four messages fill a queue, and a fifth is `Busy`;
+    - messages come out in order, and an empty message is a message;
+    - closing both ends destroys the channel.
+  - **Refusals, none of which queue anything** (a sentinel sent afterwards is the first message received):
+    - a 257-byte payload, 5 handles, a payload outside the user window, or a receive buffer in the kernel half (`InvalidArgument`);
+    - `send` or `receive` on a directory handle (`WrongKind`);
+    - `send` without `WRITE`, or `receive` without `READ` (`AccessDenied`);
+    - a 100-byte message read into 10 bytes is refused and stays queued.
+  - **Transfers:**
+    - a file handle (held with `READ` and `DUPLICATE`) is sent with `READ` only;
+    - a receiver with no handle slots is refused, and the message stays queued;
+    - the received handle reads `hello from the data disk`, but cannot be duplicated (no `DUPLICATE`);
+    - rights the sender lacks (`WRITE`) and a handle without `DUPLICATE` are refused (`AccessDenied`), a channel endpoint is refused (`WrongKind`), and an invalid handle is refused (`InvalidHandle`);
+    - none of these queues anything;
+    - with the receiver's table full, `receive` is `OutOfMemory` and the message stays; once one slot frees, it arrives;
+    - no file object is left behind.
+  - **Exhaustion:** `channel` with one free handle slot, or with the arena full but one slot, fails (`OutOfMemory`) and creates no endpoint.
+  - **Two processes** (each holding one end of a pair the kernel created):
+    - a receiver blocked in `receive` gets 0 switch-ins over 10 quiet ticks, until a message from the other process wakes it;
+    - the peer's closing wakes a blocked receiver with `PeerClosed`, and a later send is `PeerClosed`;
+    - two messages sent before the peer process died are delivered, then `PeerClosed`;
+    - a file handle queued in an endpoint keeps the file alive after the sender closed its own handle, until the endpoint is destroyed undelivered (its process dropped).
+  - **The service (`/bin/wcd`, spawned by the proxy with one endpoint):**
+    - it counts a transferred `notes/todo.txt` (26-byte reply: version 1, status 0, `1 3 13`);
+    - a bad request gets status `InvalidArgument`;
+    - it exits 0 when its client closes, when the client closes before reading the reply, and when the only client endpoint belonged to a process that faulted (`crash`, exit `Faulted(14)`);
+    - killing it (from the kernel) while its client is blocked in `receive` wakes the client with `PeerClosed`.
+  - **Afterwards:** every count (channels included) is back at its baseline.
+- **Acceptance — `tools/test-serial.sh service`:** pass (0; interactive). Through `sh`:
+  - `wc /disk/notes/todo.txt` gives `1 3 13 /disk/notes/todo.txt`, and `wc /disk/big.bin` gives `391 1955 100000 /disk/big.bin`;
+  - `wc /disk` gives `IsDirectory`, `wc /disk/nope.txt` gives `NotFound` (exit 1), and `wc` with no argument prints its usage (exit 2);
+  - the kernel shell's `objects` line is identical before and after the session (`channel 0, process 0, file 0`).
+- `cargo test --workspace --exclude kernel` — pass, 230 host tests: the previous 224, plus `message-queue` 5 (new) and `abi` 1 (channel limits; the frozen-number and error-code tests now cover 20–22 and 18).
+  - **`message-queue`:**
+    - FIFO order with handles, `front` leaving the message queued, and ring wrap-around;
+    - refusals (too large, too many handles, full) changing nothing;
+    - `drain` handing back each queued handle once (popped ones are the reader's);
+    - a zero-capacity queue;
+    - 10,000 random operations against a model.
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - **`edit-core`** (host):
-    - the temporary name fixed at attempt 0 → `temporary_names_never_reuse…`;
-    - the temporary file not removed after a failure → three tests;
-    - renaming before writing → three tests;
-    - a dirty quit quitting at once, or the key after the warning dropped → `quitting_with_unsaved_changes…`;
-    - a failed save clearing the dirty flag → `save_and_save_as_report_back`;
-    - no capacity check on insert → two tests;
-    - over-long sequences still decoded → `unknown_malformed_and_overlong…`;
-    - CR LF as two Enters → `plain_bytes_and_control_keys`;
-    - a file that grows while it is read, loaded short → `a_file_that_grows…`.
-  - **The program** (QEMU):
-    - messages drawn only at the end of a read → `edit` fails (no status messages in the log);
-    - the original file left open after loading → `edit` fails at its first save.
-  - **Not caught:**
-    - Removing the editor's own `sync`. The rename is a namespace change on `/disk`, which the kernel already syncs before returning (ADR 0018), so the editor's sync only adds the error report.
-    - Removing the size check before reading. Reading stops at the buffer's end and reports `TooLarge` anyway, so the check is defense in depth.
-- **Found during development:**
-  - **Messages could be skipped.** The editor drew once per console read. Keys arriving in one read (typed ahead, or injected) could overwrite a save's result, or the quit warning, before it was ever drawn. It now draws right after any key that leaves a message.
-  - **The nearly-full image already has a `filler.bin`.** The test's own filler first truncated it and freed the volume. The test now checks that exactly one cluster is free before the full-disk save.
-  - **The harness:** a raw step's match count from `grep` failed under `pipefail` when there was no match yet, and `set -e` silently ended the run. It needs `|| true`, like the other counts.
-  - **ADR 0018 gave `NoSpace` as 11;** it is 12. Corrected.
-- **The program:** `user-edit` is 37 KB on disk and 25 pages in memory (two load segments: 7 pages of code and read-only data, and 18 of data with the 64 KiB buffer), within the 48-page limit. The boot archive has 12 programs (216 KiB).
+  - transfers without `DUPLICATE` → `ipc` fails at `a handle without DUPLICATE cannot be sent`;
+  - endpoints sendable → `a channel endpoint cannot be sent`;
+  - a refused receive (full table) still taking the message → `ipc` hangs and times out (the test then waits for a message that is gone);
+  - `channel` not undoing the pair when the second handle does not fit → `and creates nothing`;
+  - a destroyed endpoint keeping its queued handles → `until its endpoint is destroyed undelivered`;
+  - a destroyed endpoint not waking its peer, or the scheduler ignoring channel wakes → `ipc` times out;
+  - a blocked receiver woken on every scheduling pass → `a blocked receiver stays off the CPU`;
+  - `sh` without `DUPLICATE` → `service` fails (`wc: …: AccessDenied`).
+  - **Not caught alone:** `receive` checks `READ` twice (before validating memory, and again under the lock), so dropping either check alone changes nothing. Dropping both makes `ipc` time out (a receive on a write-only handle blocks).
+- **The programs:** `user-wc` and `user-wcd` are small (the boot archive now has 14 programs).
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 27 clippy runs (the workspace plus all 26 kernel test features), 224 host tests, the release image, and 28/28 QEMU cases (`edit` new, and `editor` counted once for its two boots).
-  - `tools/test-serial.sh --release` — 28/28.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 27 clippy runs, 224 host tests, 28/28 QEMU cases. The boot archive (12 programs) is byte-identical on both hosts: SHA-256 `5aa594a6…638c0d`.
-- **Interactive smoke test:** four boots of `tools/run-qemu.sh` (normal image) on one data volume (`--keep-disk` after the first), driven through stdin:
-  - **boot 1:**
-    - `edit /disk/notes/smoke.md` starts a new file;
-    - `# Smoke`, two Enters, and `typed in QEMU`, then Up, Up, End, and `!`; Ctrl-S gives `saved 23 bytes`;
-    - a mistyped save as (`/disk/notes//disk/smoke-copy.md`) is refused with `save failed: no such directory; … is unchanged`;
-    - one Ctrl-Q quits, since the buffer was saved;
-    - `cat` shows the file, `mem` shows 563 frames in use (as in M15), and `reboot`.
-  - **boot 2:** `cat /disk/smoke-copy.md` is `NotFound` (the failed save created nothing).
-  - **boot 3:** a correct save as writes `/disk/smoke-copy.md`.
-  - **boot 4:** both files read back.
-  - **the host:** the check gives `ok: 12 files, 4 directories, 250 clusters used, 68302 free, 0 lost, clean`, and both files list with the same size and hash.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 28 clippy runs (the workspace plus all 27 kernel test features), 230 host tests, the release image, and 30/30 QEMU cases (`ipc` and `service` new).
+  - `tools/test-serial.sh --release` — 30/30.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 28 clippy runs, 230 host tests, 30/30 QEMU cases. The boot archive (14 programs) is byte-identical on both hosts: SHA-256 `8d59bbf0…57dbea`.
+- **Interactive smoke test:** `tools/run-qemu.sh` (normal image), driven through stdin:
+  - `objects` shows `channel 0, process 0`;
+  - in `usermode sh`, `wc /disk/README.TXT` gives `1 8 45`, then `write /notes.txt one two three` and `wc /notes.txt` gives `1 3 14` (the service counts a RAM file too), then `exit`;
+  - `objects` is identical to before, `mem` shows 563 frames in use (as in M16), and `reboot`.
 
   No panic.
-- **Reviewed against `docs/ARCHITECTURE.md`:** the editor is a user program reached only through its granted console and directory handles. Its logic is a host-tested library inside the program's directory (§13, noted there), and it uses no kernel internals.
+- **Reviewed against `docs/ARCHITECTURE.md`:**
+  - **§6:** channels carry bytes and handles with delegation rights only, with backpressure (`Busy`), peer-death reporting (`PeerClosed`), and an ownership rule for queued handles.
+  - **§13:** the mechanism is in `kernel/src/ipc/` (already listed), and its queue in a new host-tested kernel library (`kernel/message-queue`, added to §13 and `tools/check-layout.sh` together).
+  - The VFS, FAT32, and the drivers remain kernel-resident, so Axiom is still not described as a microkernel.
 
 ## Changed
-- `system/utilities/edit/` — new program `user-edit`: the console, the `Storage` over file syscalls, a buffered screen writer, and the main loop.
-- `system/utilities/edit/core/` — new `no_std` library `edit-core`:
-  - `text` (the bounded buffer), `keys` (the decoder), `screen` (ANSI frames), `editor` (the state machine), and `file` (load, save, messages);
-  - `Line`, a fixed-capacity string;
-  - 29 host tests.
-- `runtime/native/src/lib.rs` — `Region`, a static byte region claimed once.
-- `kernel/src/tests/edit.rs`, `tests/mod.rs` — the `edit` case.
-- `kernel/Cargo.toml` — the `test-edit` feature.
-- `kernel/src/console/mod.rs` — `inject_input` also for `test-edit`.
-- `kernel/src/devices/block.rs` — `fail_writes` also for `test-edit`.
-- `tools/test-serial.sh`:
-  - raw-key steps `r:TEXT>>KEYS` and `q:KEYS`, and `expect_seen`;
-  - the `edit` case, and the two-boot `editor` case.
-- `tools/build-image.sh` — ships `edit`.
-- `Cargo.toml`, `Cargo.lock` — the two new packages.
-- `docs/adr/0019-user-space-text-editor.md` — new.
-- `docs/adr/0018-fat32-writes-and-durability.md` — `NoSpace` is 12.
-- `docs/invariants.md` — R6.
-- `docs/ARCHITECTURE.md` §13 — a program's own library may sit in its directory.
-- `README.md` — the editor, the program table, the cases, and the layout.
+- `protocols/kernel-abi/src/lib.rs` — syscalls `CHANNEL` (20), `SEND` (21), and `RECEIVE` (22); the error `PeerClosed` (18); the `channel` module (limits, endpoint rights, `split`); tests.
+- `kernel/message-queue/` — new library: the bounded message queue, with 5 host tests.
+- `kernel/src/ipc/mod.rs` — new: endpoints, pair creation, and finalization (queued handles released, peer woken); a kernel-table pair for tests.
+- `kernel/src/syscall/ipc.rs`, `syscall/mod.rs` — the three syscalls and their dispatch.
+- `kernel/src/scheduler/mod.rs` — `Block::Message`, per-slot wake flags, and `current_slot`.
+- `kernel/src/objects/mod.rs` — `Object::Channel` and its finalization.
+- `kernel/src/main.rs`, `kernel/Cargo.toml` — the `ipc` module, the `message-queue` dependency, and `test-ipc`.
+- `runtime/native/src/lib.rs` — `channel`, `send`, and `receive`.
+- `system/utilities/wcd/` — new program: the counting service.
+- `system/utilities/wc/` — new program: its client.
+- `system/shell/sh/src/main.rs` — children get `DUPLICATE` too.
+- `system/utilities/edit/core/src/file.rs` — `PeerClosed` in the editor's error messages.
+- `kernel/src/tests/ipc.rs`, `tests/mod.rs`, `tests/proxy.rs` — the `ipc` case; proxy `post`/`finish` and channel helpers; `Counts` gains channels.
+- `kernel/src/process/usermode.rs` — `UserContext::handle` also for `test-ipc`.
+- `tools/test-serial.sh` — the `ipc` and `service` cases.
+- `tools/build-image.sh` — ships `wc` and `wcd`.
+- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13 — `kernel/message-queue`.
+- `Cargo.toml`, `Cargo.lock` — the new packages.
+- `docs/adr/0020-channels-and-first-service.md` — new.
+- `docs/adr/0015-user-spawn-and-process-abi.md` — marked amended (`sh` grants `DUPLICATE`).
+- `docs/invariants.md` — X1–X4 new; S6 and A6 updated.
+- `README.md` — programs, the delegation note, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0019](adr/0019-user-space-text-editor.md):
-- **Placement:** a user program (`edit`) and a host-tested library (`edit-core`) inside its directory.
-- **The buffer:** a static 64 KiB buffer through `user_runtime::Region`, instead of a user memory syscall.
-- **The terminal:**
-  - ASCII editing on a fixed 80x24 VT100 terminal, on the alternate screen;
-  - one byte per cell, with bytes preserved;
-  - full redraws, plus an immediate redraw for messages.
-- **Keys:**
-  - Ctrl-S save, Ctrl-W save as, Ctrl-Q quit (twice with unsaved changes; any other key keeps editing), Ctrl-C/Escape cancel;
-  - escape sequences decoded across reads, unknown ones dropped.
-- **Saving:**
-  - the original is closed after loading;
-  - each save writes a temporary file (exclusive create beside the target), renames it over the target, and syncs;
-  - the crash window between the rename's two steps is documented;
-  - a failure leaves the file as it was and keeps the buffer.
-- **Distinct messages** for `NoSpace`, `Io`, and `Unsupported`.
-- **Dependencies:** none new (`edit-core` depends only on the workspace's `abi`).
+All recorded in [ADR 0020](adr/0020-channels-and-first-service.md):
+- **Two endpoint objects per channel,** each queueing the messages sent to it. They are linked by generation-checked ids, not references.
+- **Limits:** 256 bytes and 4 handles per message, and 4 messages per endpoint. Queues are allocated when the pair is created; `send` and `receive` never allocate.
+- **Copy semantics for transfers,** as at `spawn` (`DUPLICATE` plus the rights passed on; send then close for a move).
+- **Channel endpoints cannot be sent,** which rules out reference cycles through queues.
+- **`send` never blocks** (`Busy`). **`receive` blocks,** delivers what is queued before reporting `PeerClosed`, and leaves a message that does not fit queued.
+- **Wakeups** are per-slot atomic flags set under `OBJECTS`, so the scheduler never takes `OBJECTS`.
+- **The first service** is `wcd`, reached only through its endpoint, with `wc` as its client.
+- **`sh` grants `DUPLICATE`** (amends ADR 0015).
+- **ABI:** syscalls 20–22 and error 18.
+- **Dependencies:** none new (`message-queue` is a workspace crate with no dependencies).
 
 ## Known limitations
-- **ASCII only:** UTF-8 bytes are ignored as input, and shown as `?` (one per byte) when present in a file.
-- **A fixed terminal size:** 80x24 is assumed, with no resize handling.
-- **64 KiB per file, one buffer;** no undo, search, or clipboard. The terminal limit applies: pastes larger than the 255-byte console ring lose bytes in the kernel, before the editor sees them.
-- **Saving needs room for two copies** while the old one exists. A crash during the rename leaves the disk read-only until repaired (ADR 0018).
-- **Lost keys:** keys typed ahead on the `sh` command line stay with `sh`, and keys still unread at quit are dropped.
-- **Every frame is a full redraw** (about 2 KB over serial).
-- **GitHub CI:** hasn't run M16 yet (not pushed).
+- No shared memory or submission/completion rings; messages are small and copied.
+- **Waiting:** no waiting on several sources at once. A service serves one channel, and `wcd` lives as long as its one client.
+- **No passing endpoints** in messages, so there are no reply channels and no naming or discovery.
+- **`send` cannot wait for room:** a full queue is `Busy`, and the sender must retry.
+- **Not yet a microkernel:** the VFS, FAT32, and the drivers are still in the kernel.
+- **GitHub CI:** hasn't run M17 yet (not pushed).
 
 ## Next milestone
-M17 — channel IPC and a first user-space service, as specified in `docs/BUILD_SPEC.md` (the post-M16 revision put IPC ahead of networking, which moved to M18–M24); not started.
+M18 — VirtIO network device and packet buffers, as specified in `docs/BUILD_SPEC.md`; not started. Its prerequisite asks the post-M17 revision to decide first which networking layers run as user-space services.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

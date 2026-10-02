@@ -182,7 +182,7 @@ impl UserContext {
     }
 
     /// The kernel's handle to the process (test kernels).
-    #[cfg(feature = "test-spawn")]
+    #[cfg(any(feature = "test-spawn", feature = "test-ipc"))]
     pub fn handle(&self) -> Handle {
         self.process
     }

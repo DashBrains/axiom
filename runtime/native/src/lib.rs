@@ -354,6 +354,67 @@ pub fn sync(handle: Handle) -> Result<(), AxiomError> {
     syscall(syscall::SYNC, [raw(handle), 0, 0, 0, 0]).map(|_| ())
 }
 
+/// Creates a connected pair of channel endpoints (ADR 0020).
+pub fn channel() -> Result<(Handle, Handle), AxiomError> {
+    let (first, second) = abi::channel::split(syscall(syscall::CHANNEL, [0; 5])?);
+    Ok((Handle::from_raw(first), Handle::from_raw(second)))
+}
+
+/// Queues `bytes` and the `grants` (handles with the rights the receiver
+/// gets) for the other endpoint. Never blocks: `Busy` if its queue is full.
+pub fn send(endpoint: Handle, bytes: &[u8], grants: &[Grant]) -> Result<(), AxiomError> {
+    let mut records = [0u8; abi::channel::MAX_HANDLES * Grant::SIZE];
+    if grants.len() > abi::channel::MAX_HANDLES {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let (chunks, _) = records.as_chunks_mut::<{ Grant::SIZE }>();
+    for (grant, record) in grants.iter().zip(chunks.iter_mut()) {
+        record.copy_from_slice(&grant.encode());
+    }
+    syscall(
+        syscall::SEND,
+        [
+            raw(endpoint),
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+            records.as_ptr() as u64,
+            grants.len() as u64,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Takes the oldest message, blocking until there is one; returns its byte
+/// count and fills `handles` with the handles it carried (returning their
+/// count). `PeerClosed` once nothing is left and the other end is gone.
+pub fn receive(
+    endpoint: Handle,
+    bytes: &mut [u8],
+    handles: &mut [Handle],
+) -> Result<(usize, usize), AxiomError> {
+    let mut raw_handles = [0u32; abi::channel::MAX_HANDLES];
+    let capacity = handles.len().min(abi::channel::MAX_HANDLES);
+    let value = syscall(
+        syscall::RECEIVE,
+        [
+            raw(endpoint),
+            bytes.as_mut_ptr() as u64,
+            bytes.len().min(syscall::MAX_WRITE_LEN as usize) as u64,
+            raw_handles.as_mut_ptr() as u64,
+            capacity as u64,
+        ],
+    )?;
+    let (length, count) = abi::channel::split(value);
+    for (slot, &raw_handle) in handles
+        .iter_mut()
+        .zip(raw_handles.iter())
+        .take(count as usize)
+    {
+        *slot = Handle::from_raw(raw_handle);
+    }
+    Ok((length as usize, count as usize))
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

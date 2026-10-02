@@ -15,6 +15,7 @@ mod boot;
 mod console;
 mod devices;
 mod filesystem;
+mod ipc;
 mod memory;
 mod objects;
 mod process;

@@ -68,6 +68,17 @@
 #                 (edit, save, then a change discarded with a second
 #                 Ctrl-Q), `cat` shows the saved text; after the reboot it
 #                 is still there, and the host check passes, clean
+#   ipc           channels from ring 3 (the syscall proxy): messages both
+#                 ways and in order, limits and refusals that queue nothing,
+#                 handle transfers with reduced rights, exhausted tables and
+#                 arenas, blocking receives woken by a message or by the
+#                 peer's death, queued handles released with their endpoint,
+#                 and the wcd service's answers, clean ends, and death;
+#                 counts at baseline (33)
+#   service       interactive: `wc` through `sh` asks the wcd service to
+#                 count files (and refuses a directory, a missing file, and
+#                 no argument); the object counts are the same before and
+#                 after; QEMU status 0
 #   persist       two interactive boots of one writable FAT32 volume. Boot
 #                 1: `sh` creates /disk/notes/hello.txt and a mixed-case
 #                 name, removes a file and a directory, syncs, and the
@@ -107,14 +118,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -169,7 +180,7 @@ case_boots() {
 # Whether $session is driven over serial.
 interactive() {
     case "$session" in
-        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2) return 0 ;;
+        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2 | service) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -230,6 +241,7 @@ run_qemu() {
             fat-write-2) drive_session "${unclean_steps[@]}" ;;
             editor) drive_session "${editor_steps[@]}" ;;
             editor-2) drive_session "${editor_reboot_steps[@]}" ;;
+            service) drive_session "${service_steps[@]}" ;;
         esac
     fi
 
@@ -459,6 +471,20 @@ readonly editor_steps=(
     'u:cat /disk/notes/todo.txt'
     'u:ls /disk/notes'
     'x:exit'
+)
+
+# The M17 service through `sh`: `wc` starts `wcd`, sends it a file over a
+# channel, and prints its answer; then the kernel shell's object counts.
+readonly service_steps=(
+    'k:objects'
+    's:usermode sh'
+    'u:wc /disk/notes/todo.txt'
+    'u:wc /disk/big.bin'
+    'u:wc /disk'
+    'u:wc /disk/nope.txt'
+    'u:wc'
+    'x:exit'
+    'k:objects'
 )
 
 # Boot 2: the edit survived the reboot.
@@ -866,6 +892,23 @@ check_case() {
                 '/hello.txt 25' '/big.bin 100000'
             host_check unclean
             ;;
+        ipc)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*ipc: .* ok$' 49
+            expect_lines '^test ipc: 49 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        service)
+            expect_status 0
+            expect_next '^axiom\$ wc /disk/notes/todo.txt$' '1 3 13 /disk/notes/todo.txt'
+            expect_next '^axiom\$ wc /disk/big.bin$' '391 1955 100000 /disk/big.bin'
+            expect_next '^axiom\$ wc /disk$' 'wc: /disk: IsDirectory' 'sh: wc exited with 1'
+            expect_next '^axiom\$ wc /disk/nope.txt$' 'wc: /disk/nope.txt: NotFound' 'sh: wc exited with 1'
+            expect_next '^axiom\$ wc$' 'usage: wc <path>' 'sh: wc exited with 2'
+            # Nothing outlives the session: no channel, process, or file.
+            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 2
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         editor)
             expect_status 0
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
@@ -948,7 +991,7 @@ for case in "${cases[@]}"; do
         # kernel shell, with nothing else.
         case "$session" in
             boot) image_args=(--test) ;;
-            persist | persist-* | fat-write-* | editor | editor-*) image_args=(--test-case disk) ;;
+            persist | persist-* | fat-write-* | editor | editor-* | service) image_args=(--test-case disk) ;;
             *) image_args=(--test-case "$case") ;;
         esac
 

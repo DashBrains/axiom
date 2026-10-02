@@ -3,8 +3,8 @@
 //!
 //! The scheduler records the running process and its address space here on
 //! every switch. Syscalls run on the thread's own ring-0 stack and are never
-//! preempted (S1); `read`, `sleep`, and `wait` block, and `yield` gives up
-//! the CPU, holding no lock (S2).
+//! preempted (S1); `read`, `sleep`, `wait`, and `receive` block, and
+//! `yield` gives up the CPU, holding no lock (S2).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -19,6 +19,7 @@ use crate::scheduler::{self, Block, clock};
 mod console;
 pub(crate) mod fs;
 mod handles;
+mod ipc;
 mod process;
 
 /// The running process (raw `ObjectId`; 0 = none) and its address space.
@@ -80,6 +81,13 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         ),
         syscall::WAIT => process::wait(process, frame.rdi, frame.rsi),
         syscall::SYNC => fs::sync(process, frame.rdi),
+        syscall::CHANNEL => ipc::channel(process),
+        syscall::SEND => ipc::send(
+            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
+        ),
+        syscall::RECEIVE => ipc::receive(
+            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
+        ),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

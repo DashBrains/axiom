@@ -22,6 +22,7 @@ initramfs = { path = "../system/process/initramfs" }
 bootloader_api = "=0.11.17"
 handle-table = { path = "handle-table" }
 object-arena = { path = "object-arena" }
+message-queue = { path = "message-queue" }
 pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
 # The test data disk fixture, for the `block` case only.
@@ -62,3 +63,4 @@ test-fat = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-disk = ["qemu-test"]
 test-fat-write = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-edit = ["qemu-test"]
+test-ipc = ["qemu-test"]

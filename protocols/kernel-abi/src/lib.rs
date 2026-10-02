@@ -212,6 +212,9 @@ pub enum AxiomError {
     /// On-disk metadata failed validation: the file system refuses to
     /// interpret it (ADR 0017).
     Corrupted = 17,
+    /// The other endpoint of the channel is gone, and nothing is left to
+    /// receive (ADR 0020).
+    PeerClosed = 18,
 }
 
 impl AxiomError {
@@ -238,6 +241,7 @@ impl AxiomError {
             15 => Some(Self::InvalidImage),
             16 => Some(Self::Io),
             17 => Some(Self::Corrupted),
+            18 => Some(Self::PeerClosed),
             _ => None,
         }
     }
@@ -332,10 +336,53 @@ pub mod syscall {
     /// the caller's authority. `Io` if the device failed, now or since the
     /// last sync.
     pub const SYNC: u64 = 19;
+    /// `channel()`: creates a connected pair of channel endpoints and
+    /// returns their handles in `rdx` (the first in the low 32 bits, the
+    /// second in the high 32), each with [`crate::channel::ENDPOINT_RIGHTS`]
+    /// (ADR 0020).
+    pub const CHANNEL: u64 = 20;
+    /// `send(endpoint, pointer, length, grants, grant_count)`: queues a
+    /// message for the other endpoint (the handle needs `WRITE`): `length`
+    /// bytes (at most [`crate::channel::MAX_BYTES`]) and up to
+    /// [`crate::channel::MAX_HANDLES`] handles, given as
+    /// [`crate::process::Grant`] records like `spawn`'s (each source needs
+    /// `DUPLICATE` and every right it passes on; channel endpoints cannot
+    /// be sent). Never blocks: a full queue is `Busy`, a closed peer
+    /// `PeerClosed`. Nothing is queued unless everything is valid.
+    pub const SEND: u64 = 21;
+    /// `receive(endpoint, pointer, length, handles, handle_count)`: takes the
+    /// oldest message (the handle needs `READ`), blocking until there is
+    /// one. Writes its bytes to `pointer` and its new handles (u32 each) to
+    /// `handles`, and returns the byte count in the low 32 bits of `rdx` and
+    /// the handle count in the high 32. A message larger than `length` or
+    /// with more than `handle_count` handles is `InvalidArgument` and stays
+    /// queued. `PeerClosed` once the queue is empty and the other endpoint
+    /// is gone.
+    pub const RECEIVE: u64 = 22;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
     pub const STATUS_OK: u64 = 0;
+}
+
+/// Channels (ADR 0020): message limits and endpoint rights.
+pub mod channel {
+    use crate::Rights;
+
+    /// Most payload bytes in one message.
+    pub const MAX_BYTES: usize = 256;
+    /// Most handles in one message.
+    pub const MAX_HANDLES: usize = 4;
+    /// Messages an endpoint holds before `send` to it is `Busy`.
+    pub const QUEUE_MESSAGES: usize = 4;
+    /// Rights on each endpoint `channel` returns: `READ` to receive,
+    /// `WRITE` to send, `DUPLICATE` to pass it to a process at `spawn`.
+    pub const ENDPOINT_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+
+    /// Splits a two-handle or two-count return value (low 32 bits first).
+    pub const fn split(value: u64) -> (u32, u32) {
+        (value as u32, (value >> 32) as u32)
+    }
 }
 
 /// The user address window (ADR 0009): the only virtual range that is ever
@@ -648,6 +695,10 @@ mod tests {
         assert_eq!(file_numbers, [8, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!([syscall::SPAWN, syscall::WAIT], [17, 18]);
         assert_eq!(syscall::SYNC, 19);
+        assert_eq!(
+            [syscall::CHANNEL, syscall::SEND, syscall::RECEIVE],
+            [20, 21, 22]
+        );
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -697,14 +748,24 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=17 {
+        for code in 1..=18 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(18), None);
+        assert_eq!(AxiomError::from_code(19), None);
+        assert_eq!(AxiomError::PeerClosed.code(), 18);
+    }
+
+    #[test]
+    fn channel_limits_are_consistent() {
+        assert_eq!(channel::split(0x0000_0007_0000_0003), (3, 7));
+        const { assert!(channel::MAX_HANDLES <= process::MAX_GRANTS) };
+        const { assert!(channel::MAX_BYTES as u64 <= syscall::MAX_WRITE_LEN) };
+        assert!(channel::ENDPOINT_RIGHTS.contains(Rights::DUPLICATE));
+        assert!(!channel::ENDPOINT_RIGHTS.contains(Rights::ADMIN));
     }
 
     #[test]

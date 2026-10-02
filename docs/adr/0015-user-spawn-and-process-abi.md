@@ -1,6 +1,8 @@
 # ADR 0015: User `spawn` and `wait`, the entry convention, and the user runtime
 
-- Status: accepted (M12)
+- Status: accepted (M12); amended by
+  [ADR 0020](0020-channels-and-first-service.md): `sh` now grants
+  `DUPLICATE` too
 - Date: 2026-09-30
 
 ## Context

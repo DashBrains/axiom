@@ -239,6 +239,7 @@ dependencies = [
  "handle-table",
  "initramfs",
  "linked_list_allocator",
+ "message-queue",
  "mkdatadisk",
  "object-arena",
  "pci",
@@ -284,6 +285,10 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "message-queue"
+version = "0.1.0"
 
 [[package]]
 name = "mkdatadisk"
@@ -542,6 +547,20 @@ dependencies = [
 
 [[package]]
 name = "user-sync"
+version = "0.1.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-wc"
+version = "0.1.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-wcd"
 version = "0.1.0"
 dependencies = [
  "user-runtime",

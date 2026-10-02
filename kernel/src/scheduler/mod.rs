@@ -13,10 +13,10 @@
 //!   reaches it. When it has nothing to do, it runs user threads before
 //!   halting (S3).
 //! - **Blocked threads:** they are never switched in until their condition
-//!   holds (input available, a deadline reached, or a child's thread
-//!   finished) (S6).
+//!   holds (input available, a deadline reached, a child's thread
+//!   finished, or a channel wake) (S6).
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
@@ -42,6 +42,9 @@ pub enum Block {
     Until(u64),
     /// Until the user thread in this slot has finished (`wait`; M12).
     Child(usize),
+    /// Until a channel endpoint it waits on gets a message or loses its
+    /// peer (`receive`; M17). The channel sets the slot's wake flag.
+    Message,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,12 @@ static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+/// Per thread: a channel woke it (M17). Set by senders and by a peer's
+/// destruction, under the `OBJECTS` lock; read and cleared here. The flag,
+/// not the scheduler lock, carries the wakeup, so the scheduler never needs
+/// `OBJECTS` (A6), and a wake that comes before the thread blocks is kept
+/// (S6).
+static MESSAGE_WAKE: [AtomicBool; THREADS] = [const { AtomicBool::new(false) }; THREADS];
 
 /// Registers the running boot context as the kernel thread.
 pub fn init(kernel_root: u64) {
@@ -131,6 +140,9 @@ pub fn start(
     store(&CONTEXTS, slot, rsp);
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
+    if let Some(flag) = MESSAGE_WAKE.get(slot) {
+        flag.store(false, Ordering::Release);
+    }
     *target = Slot {
         state: ThreadState::Runnable,
         process: process.to_raw(),
@@ -223,6 +235,30 @@ pub fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
 }
 
+/// The running thread's slot (a user thread's, in syscall context).
+pub fn current_slot() -> usize {
+    CURRENT.load(Ordering::Acquire)
+}
+
+/// Clears the running thread's channel wake flag before it registers as a
+/// waiter and blocks (`Block::Message`); a wake after this is kept.
+pub fn prepare_message_wait() {
+    if let Some(flag) = MESSAGE_WAKE.get(current_slot()) {
+        flag.store(false, Ordering::Release);
+    }
+}
+
+/// Wakes the threads whose slots are set in `waiters` from a channel wait.
+/// A slot that is not waiting just keeps the flag, which its next wait
+/// clears first.
+pub fn wake_message_waiters(waiters: u16) {
+    for (index, flag) in MESSAGE_WAKE.iter().enumerate().take(USER_THREADS) {
+        if waiters & (1 << index) != 0 {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Timer preemption of a user thread that was interrupted in ring 3 (S1).
 /// Called with interrupts disabled from the timer entry.
 pub fn preempt() {
@@ -303,6 +339,14 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
             true
         }
         ThreadState::Blocked(Block::Child(child)) if ended.get(child).copied().unwrap_or(true) => {
+            slot.state = ThreadState::Runnable;
+            true
+        }
+        ThreadState::Blocked(Block::Message)
+            if MESSAGE_WAKE
+                .get(index)
+                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel)) =>
+        {
             slot.state = ThreadState::Runnable;
             true
         }

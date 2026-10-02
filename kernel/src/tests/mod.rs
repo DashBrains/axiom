@@ -22,6 +22,8 @@ mod fs_negative;
 mod handles;
 #[cfg(feature = "test-input")]
 mod input;
+#[cfg(feature = "test-ipc")]
+mod ipc;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-process")]
@@ -32,7 +34,8 @@ mod process;
     feature = "test-spawn",
     feature = "test-fat",
     feature = "test-fat-write",
-    feature = "test-edit"
+    feature = "test-edit",
+    feature = "test-ipc"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -59,7 +62,8 @@ use crate::console::println;
     feature = "test-spawn",
     feature = "test-fat",
     feature = "test-fat-write",
-    feature = "test-edit"
+    feature = "test-edit",
+    feature = "test-ipc"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -74,6 +78,7 @@ pub struct Counts {
     kernel_stacks: u32,
     files: usize,
     directories: usize,
+    channels: usize,
     fs: Option<vfs::Usage>,
     disk_pins: Option<usize>,
 }
@@ -86,7 +91,8 @@ pub struct Counts {
     feature = "test-spawn",
     feature = "test-fat",
     feature = "test-fat-write",
-    feature = "test-edit"
+    feature = "test-edit",
+    feature = "test-ipc"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -105,6 +111,7 @@ pub fn counts() -> Counts {
         kernel_stacks: crate::process::usermode::kernel_stacks_in_use(),
         files: objects.live(ObjectKind::File),
         directories: objects.live(ObjectKind::Directory),
+        channels: objects.live(ObjectKind::Channel),
         fs: crate::filesystem::usage(),
         disk_pins: crate::filesystem::disk_usage().map(|usage| usage.pins),
     }
@@ -134,7 +141,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-fat") as usize
     + cfg!(feature = "test-disk") as usize
     + cfg!(feature = "test-fat-write") as usize
-    + cfg!(feature = "test-edit") as usize;
+    + cfg!(feature = "test-edit") as usize
+    + cfg!(feature = "test-ipc") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -186,6 +194,8 @@ pub fn run() -> ! {
     fat_write::run();
     #[cfg(feature = "test-edit")]
     edit::run();
+    #[cfg(feature = "test-ipc")]
+    ipc::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

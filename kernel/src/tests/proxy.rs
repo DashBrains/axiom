@@ -80,12 +80,41 @@ impl Proxy {
 
     /// Makes syscall `number` with up to five arguments from ring 3.
     pub fn call(&mut self, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+        self.post(number, args);
+        self.finish()
+    }
+
+    /// Posts syscall `number` without waiting for it (it may block); the
+    /// next `finish` waits for its result.
+    pub fn post(&mut self, number: u64, args: [u64; 5]) {
         self.sequence += 1;
         self.set_word(NUMBER, number);
         for (index, arg) in args.into_iter().enumerate() {
             self.set_word(ARGS + index, arg);
         }
         self.set_word(REQUEST, self.sequence);
+    }
+
+    /// Whether the posted syscall has returned.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn done(&self) -> bool {
+        self.word(DONE) == self.sequence
+    }
+
+    /// The proxy process's scheduler slot.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn slot(&self) -> usize {
+        self.context.slot().expect("proxy slot")
+    }
+
+    /// The kernel's handle to the proxy process.
+    #[cfg(feature = "test-ipc")]
+    pub fn process(&self) -> Handle {
+        self.context.handle()
+    }
+
+    /// Waits for the posted syscall's result.
+    pub fn finish(&mut self) -> Result<u64, AxiomError> {
         while self.word(DONE) != self.sequence {
             if let Ok(Some(result)) = self.context.try_wait() {
                 panic!("the syscall proxy stopped: {result:?}");
@@ -292,6 +321,78 @@ impl Proxy {
     pub fn sync(&mut self, handle: Handle) -> Result<(), AxiomError> {
         self.call(syscall::SYNC, [raw(handle), 0, 0, 0, 0])
             .map(|_| ())
+    }
+
+    /// Creates a channel; returns both endpoints.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn channel(&mut self) -> Result<(Handle, Handle), AxiomError> {
+        let (first, second) = abi::channel::split(self.call(syscall::CHANNEL, [0; 5])?);
+        Ok((Handle::from_raw(first), Handle::from_raw(second)))
+    }
+
+    /// Sends `bytes` (from `DATA`) and `grants` (records at `PATH_B`).
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn send(
+        &mut self,
+        endpoint: Handle,
+        bytes: &[u8],
+        grants: &[(Handle, Rights)],
+    ) -> Result<(), AxiomError> {
+        let mut records = alloc::vec::Vec::new();
+        for &(handle, rights) in grants {
+            records.extend_from_slice(&abi::process::Grant { handle, rights }.encode());
+        }
+        self.write(DATA, bytes);
+        self.write(PATH_B, &records);
+        self.call(
+            syscall::SEND,
+            [
+                raw(endpoint),
+                DATA,
+                bytes.len() as u64,
+                PATH_B,
+                grants.len() as u64,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
+    /// (handles), for `post`.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn receive_args(endpoint: Handle, length: usize, handles: usize) -> [u64; 5] {
+        [raw(endpoint), DATA, length as u64, PATH_B, handles as u64]
+    }
+
+    /// Decodes a `receive` result: the bytes and the new handles.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn received(&self, value: u64) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>) {
+        let (length, count) = abi::channel::split(value);
+        let mut bytes = alloc::vec![0u8; length as usize];
+        self.read(DATA, &mut bytes);
+        let mut raw_handles = alloc::vec![0u8; count as usize * 4];
+        self.read(PATH_B, &mut raw_handles);
+        let (words, _) = raw_handles.as_chunks::<4>();
+        let handles = words
+            .iter()
+            .map(|&word| Handle::from_raw(u32::from_le_bytes(word)))
+            .collect();
+        (bytes, handles)
+    }
+
+    /// Receives a message of at most `length` bytes and `handles` handles.
+    #[allow(dead_code, reason = "used by some test cases only")]
+    pub fn receive(
+        &mut self,
+        endpoint: Handle,
+        length: usize,
+        handles: usize,
+    ) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>), AxiomError> {
+        let value = self.call(
+            syscall::RECEIVE,
+            Self::receive_args(endpoint, length, handles),
+        )?;
+        Ok(self.received(value))
     }
 
     pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {

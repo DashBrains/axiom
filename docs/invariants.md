@@ -120,7 +120,9 @@ changing memory, paging, allocation, or interrupt code.
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
   after `OBJECTS` and before the heap: file syscalls may take it while holding
   `OBJECTS`, and code holding `FS` takes no other kernel lock except
-  `BLOCK`, to read, write, and flush the disk (V5). The
+  `BLOCK`, to read, write, and flush the disk (V5). Channel wakeups are
+  atomic flags set under `OBJECTS`, so the scheduler lock never needs
+  `OBJECTS` (X3). The
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
@@ -398,8 +400,11 @@ rules.
   child: its thread has finished, or its slot was freed, which the waiter
   rechecks). The scheduler re-checks the
   condition whenever it looks for the next thread, so a wake cannot be lost.
-  Checked by the `sched` case (a sleeper beside a spinner) and the `input`
-  case (0 switch-ins over 20 quiet ticks).
+  A channel receiver (`Block::Message`, M17) waits for its slot's wake
+  flag, which it clears before registering on its endpoint, so a wake
+  between its check and its block is kept (X3).
+  Checked by the `sched` case (a sleeper beside a spinner), the `input`
+  case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
   kernel thread, in fixed arrays; no scheduler path allocates.
 
@@ -510,6 +515,40 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   close of a written description, every namespace change on the disk, and
   the kernel shell's `reboot` flush the device and set the clean flag.
   Nothing else is promised durable after `write` returns.
+
+## Channels
+
+Established in M17 (ADR 0020). The `message-queue` and `abi` host tests and
+the `ipc` and `service` QEMU cases check these rules.
+
+- **X1 — Endpoints never keep each other alive, and nothing keeps itself
+  alive.**
+  - An endpoint's link to its peer is a generation-checked id, not a
+    reference; a stale id means `PeerClosed`.
+  - Channel endpoints cannot be sent in messages (`WrongKind`), and no
+    other transferable kind holds references, so queues form no cycles.
+  - Endpoints reach another process only at `spawn` (H4, R3).
+- **X2 — Queued handles are owned, bounded, and released.**
+  - A queued message owns one arena reference per handle it carries (O1).
+  - `receive` moves them into the receiver's table, all or nothing;
+    destroying the endpoint releases them (O3).
+  - At most `QUEUE_MESSAGES x MAX_HANDLES` (16) per endpoint, within the
+    release chain's bound (checked at compile time).
+- **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
+  scheduler.**
+  - A send to an endpoint, or its peer's destruction, sets its waiters'
+    wake flags under `OBJECTS`; the scheduler only reads and clears them
+    (A6).
+  - A receiver re-checks its queue after every wake.
+- **X4 — Refusals change nothing.**
+  - `send` checks the endpoint, lengths, user memory, and every granted
+    handle (`DUPLICATE` plus the rights passed on; rights never grow)
+    before it takes a reference or queues anything.
+  - `send` never blocks: a full queue is `Busy`.
+  - A message that does not fit the receiver's buffers or table stays
+    queued.
+  - Queues are allocated when the pair is created; `send` and `receive`
+    never allocate.
 
 ## Programs and user spawn
 

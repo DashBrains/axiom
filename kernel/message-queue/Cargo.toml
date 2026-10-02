@@ -1,0 +1,8 @@
+[package]
+name = "message-queue"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bounded FIFO of messages (bytes plus handles) for channel endpoints"
+
+[dependencies]

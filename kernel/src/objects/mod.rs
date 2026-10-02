@@ -7,8 +7,9 @@
 //!   process's reference to its address space and thread.
 //! - **Destruction:** releasing the last reference destroys the object. That
 //!   work (freeing an address space's frames, a thread's kernel stack, a
-//!   process's handles, a file or directory's node pin) runs after the
-//!   `OBJECTS` lock is dropped (O3).
+//!   process's handles, a file or directory's node pin, a channel
+//!   endpoint's queued handles) runs after the `OBJECTS` lock is dropped
+//!   (O3).
 //! - **Context:** everything here runs in task or syscall context, never from
 //!   interrupt, exception, or panic paths (H6). Lock order is `OBJECTS`, then
 //!   `MEMORY`, then the console (A6).
@@ -47,6 +48,8 @@ pub enum Object {
     File(vfs::OpenFile),
     /// An open directory; it pins its node.
     Directory(vfs::NodeId),
+    /// One end of a channel, with the messages sent to it (ADR 0020).
+    Channel(crate::ipc::Endpoint),
 }
 
 impl Object {
@@ -60,6 +63,7 @@ impl Object {
             Self::AddressSpace(_) => ObjectKind::AddressSpace,
             Self::File(_) => ObjectKind::File,
             Self::Directory(_) => ObjectKind::Directory,
+            Self::Channel(_) => ObjectKind::Channel,
         }
     }
 }
@@ -342,6 +346,14 @@ fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 
             }
         }
         Object::Directory(node) => filesystem::close(node),
+        // The handles in undelivered messages go with it; the peer learns
+        // it is gone.
+        Object::Channel(endpoint) => crate::ipc::finalize(endpoint, |id| {
+            if let Some(slot) = children.get_mut(count) {
+                *slot = Some(id);
+                count += 1;
+            }
+        }),
         Object::Console | Object::KernelTask | Object::Heap => {}
     }
     count
