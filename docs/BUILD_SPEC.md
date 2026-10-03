@@ -12,9 +12,10 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M18 are complete: the 0.2
-and 0.3 horizons are closed, and 0.4 has channel IPC and a long-lived,
-multi-client user-space service. A user-space shell, tools, and a full-screen
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M19 are complete: the 0.2
+and 0.3 horizons are closed, and 0.4 has channel IPC, a long-lived,
+multi-client user-space service, and a network device that hands raw
+Ethernet frames to user space. A user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -37,8 +38,9 @@ current system provides:
   child;
 - ring 3 behind an `int 0x80` syscall gate: `write`, `exit`, `close`,
   `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`,
-  `wait`, `sync`, `channel`, `send`, `receive`, and `wait_any`, all with
-  validated handles and pointers; x87/SSE disabled in ring 3;
+  `wait`, `sync`, `channel`, `send`, `receive`, `wait_any`, `net_send`,
+  `net_receive`, and `net_info`, all with validated handles and pointers;
+  x87/SSE disabled in ring 3;
 - interrupt-driven serial input, with blocking console `read`;
 - an in-kernel VFS (the host-tested `vfs` crate) with one bounded, writable
   RAM file system, reached only through `File` and `Directory` handles;
@@ -51,7 +53,9 @@ current system provides:
   can delegate; `usermode sh` in the kernel shell
   starts the user shell, and its `exit` returns;
 - bounded PCI discovery, uncached MMIO and permanent DMA windows, and a
-  polled VirtIO 1.x block driver bound to a disposable data disk (writes
+  shared VirtIO 1.x core (`virtio-core`: the PCI transport and a split
+  virtqueue with several chains in flight and validated completions);
+- a polled VirtIO block driver bound to a disposable data disk (writes
   only to the disk whose ID is `axiom-data`);
 - a FAT32 backend (`fat32`) mounted at `/disk` through a composite
   namespace with volume-tagged node ids. It writes through in a documented
@@ -70,11 +74,18 @@ current system provides:
 - a boot service: the kernel shell starts `wcd` and keeps its connect
   endpoint, which `usermode` and `sh` pass in grant slot 2; `wcd` serves up
   to 7 clients on their own channels, and `wc` is its client;
-- 230 host tests and 31 deterministic QEMU cases, three of them multi-boot,
-  which also pass in an Ubuntu 24.04 container matching the CI runner.
+- a polled VirtIO network driver (`virtio-net`; ADR 0022) with fixed pools
+  of 16 receive and 16 transmit buffers, serving raw frames through a
+  `NetDevice` handle that only the kernel holds and that `wait_any`
+  accepts beside channel endpoints;
+- a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
+  `tools/netpeer`, a host-side peer on loopback UDP;
+- 250 host tests and 32 deterministic QEMU cases, three of them
+  multi-boot, which also pass in an Ubuntu 24.04 container matching the CI
+  runner.
 
-M19 is the next milestone: the VirtIO network device, with frames handed to
-a user-space service. It is **not implemented**.
+M20 is the next milestone: the user-space network service, with Ethernet,
+ARP, IPv4, and ICMP. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -184,7 +195,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M18. The earlier full list is under "Lessons
+These are hard-won facts from M0–M19. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -289,7 +300,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   - A thread can't free the ring-0 stack it runs on: it finishes, switches
     away, and the kernel thread reaps it.
   - Syscall scratch buffers live on the 16 KiB ring-0 stack. Keep them
-    bounded (today: at most two 256-byte paths, or one 1,024-byte transfer).
+    bounded (today: at most two 256-byte paths, one 1,024-byte transfer,
+    or one 1,514-byte frame).
 - **Console input (ADR 0012, amended in M11):** a thread that has blocked in
   a console `read` owns the input until it is reaped or killed. The kernel
   shell reads nothing meanwhile.
@@ -344,8 +356,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     `tools/qemu-env.sh`), so no case depends on another's writes. Only the
     boots of one multi-boot case share a disk (the `keep` kind).
   - Frames in use after boot include the block driver's 10 DMA pages and
-    the windows' page tables (549 → 563). Leak baselines are taken after
-    boot, as before.
+    the windows' page tables (549 → 563), plus the network driver's 18 DMA
+    pages when a NIC is attached. Leak baselines are taken after boot, as
+    before.
 - **File systems on the disk (ADR 0017):**
   - `filesystem::Namespace` is `Mounted<RamFs, Fat32<BlockDisk>>`. Node ids
     carry their volume in the top byte; backends keep it zero.
@@ -437,8 +450,11 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   (`Object::Heap`) through `objects::with_objects` until one slot is left,
   run the operation, then release them.
 - **A new object kind** touches `Object`, `Object::kind`, `finalize` (what
-  it releases, within the release batch), `tests::counts`, and the shell's
-  `objects` line (which already lists every kind).
+  it releases, within the release batch), `tests::counts` (for kinds whose
+  instances come and go), `ObjectKind::ALL`
+  and the frozen-number test in `abi`, and the shell's `objects` line.
+  M19 forgot the last one at first: the per-kind counts no longer added up
+  to the total, and only the interactive smoke test showed it.
 - **Checks repeated for safety hide each other from mutation tests:**
   `receive` checks `READ` before validating memory and again under the
   lock, so only removing both is observable. Record such pairs.
@@ -457,6 +473,35 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   unless a test calls `services::start`.
 - **A user program cannot read the tick count**, so every timeout in the
   ABI is relative.
+- **Check a simulated device against the real one (M19).** The first
+  `virtio-net` accepted only `num_buffers == 1`, as the specification
+  suggests, and its simulated device agreed; QEMU leaves the field 0
+  without mergeable buffers, so every real frame was dropped. The boot
+  line's counters (`dropped`) showed it at once. Print a driver's
+  counters at boot and in `devices`, and run the QEMU path before
+  trusting host tests of device-written fields.
+- **A pool test must look at the whole pool at once (M19).** A test that
+  reads frames one at a time returns a buffer on each read, so a buffer
+  that was never re-posted is replaced before anyone notices; the mutation
+  that skipped the re-post passed. Fill the pool, then check its size,
+  then drain it.
+- **No sentinels in a virtqueue's free chain.** Once several chains are in
+  flight, descriptor 0 can sit in the middle of one, so a chain walk
+  cannot stop at `next == 0`. `virtio-core` keeps each chain's length in
+  driver memory and never reads the device-visible table back.
+- **The test network (ADR 0023):**
+  - `tools/test-serial.sh` attaches the NIC (`-netdev dgram` on UDP
+    47201, `virtio-net-pci,…,romfile=,mac=52:54:00:12:34:56`) only to the
+    `net` session today, builds `netpeer`, starts it before QEMU with the
+    case's time limit, and kills it afterwards. Its log
+    (`target/test-netpeer-<session>.log`) is checked like the serial log.
+  - `romfile=` removes the NIC's option ROM, so OVMF never tries network
+    boot and sends no frames.
+  - `tools/run-qemu.sh` attaches no NIC; pass the same `-netdev`/`-device`
+    after `--` and start `netpeer` by hand for an interactive session.
+  - `netpeer` acts only on EtherType 0x88B5 frames (echo, burst, quit)
+    and logs any other frame as `other`, which fails the `net` case. M20
+    must teach it ARP and IPv4 and keep a check for stray traffic.
 - **The nearly-full image already has a `filler.bin`** (the file that makes
   it nearly full). Creating that name with truncation frees the volume;
   tests use other names.
@@ -490,7 +535,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M16 | User-space text editor | Complete (`875ac3a`) |
 | M17 | Channel IPC with handle transfer, proven by a user-space service | Complete (`7add3af`) |
 | M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Complete (`fe1d04c`) |
-| M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Not started |
+| M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Complete (`aa71e47`) |
 | M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Not started |
 | M21 | Network service: UDP, DHCP, and DNS | Not started |
 | M22 | Network service: TCP client | Not started |
@@ -512,7 +557,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show 8902fbc:docs/BUILD_SPEC.md`, M16 in
 `git show b060cc3:docs/BUILD_SPEC.md`, M17 in
 `git show 6c99006:docs/BUILD_SPEC.md`, M18 in
-`git show b611249:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show b611249:docs/BUILD_SPEC.md`, M19 in
+`git show ef889ec:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -522,6 +568,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M19 — VirtIO network device and frames | `virtio-core` (shared modern transport, split virtqueue with several chains in flight and validated completions; 6 host tests), with `virtio-blk` moved onto it unchanged; `virtio-net` (VERSION_1 and MAC only, 16 + 16 buffers of 2 KiB in 18 DMA pages, frames of 14–1,514 bytes, bad metadata dropped and re-posted, reset on ring violations; 10 host tests against a simulated device); polling on use, with `wait_any` waiters re-polling every tick; the `NetDevice` kind (10), held by the kernel and delegated; `net_send` (24), `net_receive` (25), `net_info` (26); `tools/netpeer` on QEMU's `dgram` netdev; QEMU case `net` (28 checks) | ADR 0022, ADR 0023, invariant D6 |
 | M18 — multi-source waits, endpoint transfer, services | `wait_any` (23) over up to 8 endpoints with a relative timeout (`TimedOut`, error 19); endpoint transfer under three rules (not into its own queue, no endpoints in the sent endpoint's queue, destination not queued), with per-endpoint counts, provably acyclic and one level deep; release batch 72; boot services started by the kernel shell, reached through `SERVICES_SLOT` (2), reported and closed when they end; `wcd` serving 7 clients at once and disconnecting slow ones; `wc` connecting through slot 2; QEMU case `services` (42 checks) | ADR 0021, invariants X5–X7 |
 | M17 — channel IPC and a first service | Channel endpoints as arena objects linked by generation-checked ids; `channel` (20), `send` (21, never blocks, `Busy` when full), `receive` (22, blocks; `PeerClosed`, error 18); 256-byte, 4-handle messages, 4 per endpoint, queues allocated at creation (`kernel/message-queue`, host-tested); handle transfer with `spawn`'s rules, all-or-nothing receive, queued handles released with their endpoint; endpoints not sendable (no cycles); `Block::Message` with per-slot wake flags; `wcd` service and `wc` client; `sh` grants `DUPLICATE`; QEMU cases `ipc` (49 checks) and `service` | ADR 0020, invariants X1–X4 |
 | M16 — user-space text editor | `edit` (`user-edit`) with host-tested `edit-core` (text buffer, escape-sequence decoder, ANSI frames on a fixed 80x24 terminal, editing state machine, load/save through a `Storage` trait; 29 host tests); a static 64 KiB buffer through `user_runtime::Region`; saves via an exclusive temporary file, a rename, and a sync, leaving the file unchanged on failure, with distinct `NoSpace`/`Io`/`Unsupported` messages; a two-step quit for unsaved changes; raw-key harness steps; QEMU cases `edit` (29 checks, kernel-injected keys, full-disk, failing-device, and read-only saves) and `editor` (two interactive boots) | ADR 0019, invariant R6 |
@@ -530,88 +577,46 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M19 inherits, which its plan below accounts for:
-- **`wait_any` accepts only channel endpoints.** Readiness is "a message is
-  queued, or the peer is gone"; waiters register a slot bit on each object
-  and wake on that slot's flag, set under `OBJECTS` (X3, X6). A frame
-  handle can join the set by keeping the same contract: a waiter mask, a
-  readiness test, and wakes from wherever frames arrive, which for a
-  polled device is a kernel task on timer ticks, not an interrupt handler
-  (I1).
-- **Channels copy small messages.** 256 bytes and 4 handles per message, 4
-  per endpoint, no shared memory. An Ethernet frame (up to 1,514 bytes)
-  does not fit one message, so frames need their own path (a device
-  object with its own send and receive syscalls is the natural fit), and
-  the copy cost per frame is a design input.
-- **Boot services:** the kernel shell starts services and keeps their
-  handles; `usermode` and `sh` pass one connect endpoint in slot 2. The
-  network service can be started the same way, holding the frame handle
-  as its grant; reaching it from programs is M20's question (a second
-  slot, or a broker behind the connect endpoint).
-- **The block driver's lessons apply** (ADR 0016): validated completions,
-  reset on timeout or malformed completion, DMA pages owned by the driver,
-  bounded polling, and fault injection behind the driver crate's
-  `testing` feature.
-- **Capacities:** 8 user threads (the boot service holds one), 64 objects,
-  16 handles per process; the DMA window holds 256 pages.
-- **ABI numbering (rule 9):** the next syscall is 24 and the next error
-  code 20.
-
----
-
-## M19 — VirtIO network device and packet buffers
-
-### Prerequisite
-
-M18's multi-source waits and endpoint transfer are complete. Decided after
-M17: the network driver stays kernel-resident, like the block driver, and
-the protocol stack from Ethernet up runs as a user-space network service
-(see "Network driver in the kernel, stack as a service"). Reconfirm the
-networking roadmap before starting.
-
-### Scope
-
-- Reuse M13's PCI discovery, MMIO, and DMA primitives. Factor the VirtIO
-  transport and split virtqueue out of `virtio-blk` into a shared crate
-  rather than copying them.
-- The block driver keeps one request in flight. A network device needs many
-  receive buffers posted at once and transmit completions out of order, so
-  the shared virtqueue must track several chains.
-- With no device interrupts, decide who polls the receive queue and how
-  often (a kernel task on timer ticks, for example), and bound the work per
-  poll. The DMA window holds 256 pages; size the buffer pools against it,
-  or grow it deliberately.
-- Implement one VirtIO network device supported by the CI QEMU version.
-- **Hand frames to user space.** The driver serves raw frames to exactly
-  one privileged client, the network service, through a handle that
-  `wait_any` accepts beside channel endpoints (same readiness and wake
-  contract, X6). A channel cannot carry a frame (256-byte messages), so
-  expect a device object with its own send and receive. Decide in this
-  milestone's ADR the copy cost per frame (no shared memory yet), who may
-  hold the handle, and how its holder is started (as a boot service, like
-  `wcd`, or by `usermode`).
-- Add bounded RX/TX buffer pools with explicit device/kernel ownership.
-- Validate descriptor lengths and device-written metadata before use.
-- Add deterministic QEMU network configuration isolated from the public
-  Internet for tests. Record the topology for M19–M24 in an ADR, covering the
-  peer for raw frames, the ICMP target, the DHCP server, a controlled DNS
-  server, and the HTTP/TLS test servers. The candidates are QEMU user
-  networking with `guestfwd`/`hostfwd` to repository-owned host-side test
-  servers, or a socket netdev to a second QEMU peer. Every piece must run
-  identically on macOS and Linux CI without root.
-
-### Acceptance
-
-- A user-space program holding the frame handle transmits and receives
-  known Ethernet frames against a controlled test peer.
-- Buffer exhaustion drops or backpressures according to a documented policy.
-- Malformed completions and oversized frames are rejected without memory
-  corruption.
-
-### Stop before
-
-IP, sockets, DHCP, DNS, TCP, TLS, bridging, real NIC drivers, or a
-user-space driver (it needs MMIO, DMA, and interrupt grants first).
+What M20 inherits, which its plan below accounts for:
+- **The frame handle (ADR 0022).** The kernel creates the one `NetDevice`
+  handle at boot when a NIC is bound and holds it with `READ`, `WRITE`,
+  and `DUPLICATE`; nothing outside test kernels delegates it yet.
+  `services::start` starts only `wcd`, with the standard grants: starting
+  the network service needs a way to hand it the device handle as a grant.
+- **Syscalls 24–26 never block.** `net_receive` returns 0 when nothing is
+  waiting; `wait_any` with the device's handle (`READ`) is the way to
+  sleep until a frame arrives, or until the device fails. There is no way
+  to wait for transmit room: `net_send` is `Busy` with all 16 transmit
+  buffers in flight, so the service must retry after a `sleep` or a
+  `wait_any` timeout.
+- **Polling cost.** A thread waiting on the device is woken every tick
+  (`POLL_TICKS`) to poll, and frames are noticed within a tick. A
+  long-lived service waiting on the device costs one switch-in per tick
+  while idle.
+- **A failed device stays failed.** A ring violation resets the device and
+  every later call is `Io`; only test kernels call `net::reinitialize`.
+  Decide whether the kernel recovers on its own or the service asks.
+- **Backpressure.** Unread frames hold the 16 receive buffers. QEMU queues
+  further frames until buffers return (another device would drop them),
+  so a service that falls behind delays, rather than loses, frames under
+  QEMU; do not rely on that for correctness.
+- **Copies.** Each frame is copied twice (user buffer ↔ ring-0 stack ↔ DMA
+  buffer); there is no shared memory.
+- **The test network (ADR 0023):** the guest's MAC is `52:54:00:12:34:56`
+  and `netpeer`'s `02:00:00:00:00:01`; M20 uses static addresses
+  `10.0.2.15/24` (guest) and `10.0.2.2` (peer). `netpeer` speaks only the
+  M19 test EtherType today, and only the `net` session gets a NIC; an
+  interactive `ping` case needs the harness to attach one to its session.
+- **`wait_any` takes at most 8 handles.** A service waiting on the device
+  and a connect endpoint has room for 6 clients.
+- **Capacities:** 8 user threads (`wcd` holds one, and the network service
+  will hold another), 64 objects, 16 handles per process; user programs
+  have no heap and at most 48 pages (a static `Region` for buffers and
+  tables); the DMA window has 228 of 256 pages free.
+- **Boot services are reached through one slot.** Slot 2 carries `wcd`'s
+  connect endpoint; M20 decides between a second slot and a broker.
+- **ABI numbering (rule 9):** the next syscall is 27, the next error code
+  20, and the next object kind 11.
 
 ---
 
@@ -619,7 +624,8 @@ user-space driver (it needs MMIO, DMA, and interrupt grants first).
 
 ### Prerequisite
 
-M19 reliably exchanges raw frames.
+M19 is complete: a user program holding the `NetDevice` handle exchanges
+raw frames with `netpeer` (ADR 0022, ADR 0023).
 
 ### Scope
 
@@ -628,6 +634,12 @@ M19 reliably exchanges raw frames.
   libraries plus the service program. The service holds the frame handle
   (M19) and serves clients over channels, each client on its own channel
   (endpoint transfer, M18).
+- Start the service as a boot service holding the `NetDevice` handle,
+  extending `services::start` to pass a service its own grants. The
+  service waits on the device and its channels with `wait_any`, retries
+  `Busy` sends after a short wait, and reports `Io` (a failed device)
+  rather than spinning. Decide and record who re-initializes a failed
+  device.
 - Ethernet II framing and ethertype dispatch.
 - ARP cache with bounded entries, expiry, request coalescing, and validation.
 - IPv4 parsing/serialization with checksum validation, length checks, TTL, and
@@ -640,7 +652,12 @@ M19 reliably exchanges raw frames.
 - Define the service's protocol (versioned messages, limits, failure
   semantics: peer death, cancellation, backpressure) in an ADR; later
   milestones extend it.
-- Static address configuration for deterministic tests.
+- Static address configuration for deterministic tests (`10.0.2.15/24`,
+  peer `10.0.2.2`; ADR 0023).
+- Extend `netpeer` (host-tested) to answer ARP for its address and ICMP
+  echo requests, and to send, on the guest's command, the malformed frames
+  the acceptance needs. Attach the NIC and the peer to every session that
+  needs them, including an interactive one for `ping`.
 
 ### Acceptance
 
@@ -674,8 +691,8 @@ known test hostname, and rejects mismatched, truncated, cyclic, and oversized
 DNS responses without panic.
 
 QEMU user networking's built-in DNS forwards to the host's real resolver, so
-it is not hermetic. Test resolution goes to the controlled DNS server from the
-M19 topology ADR, which also has to produce the malformed responses.
+it is not hermetic. Test resolution goes to `netpeer`'s DHCP and DNS
+servers (ADR 0023), which also produce the malformed responses.
 
 ### Stop before
 
@@ -702,6 +719,11 @@ Implement a client-focused bounded TCP state machine:
 
 Start with one or a very small bounded number of connections. Do not promise
 full RFC coverage.
+
+The controlled server is `netpeer`'s TCP endpoint (ADR 0023), which can
+drop a chosen segment so retransmission is tested deterministically. At
+this milestone's revision, choose how M23 and M24 reach their HTTP and TLS
+servers (ADR 0023 names both options).
 
 ### Acceptance
 
@@ -862,7 +884,9 @@ programs over channels.
 M17 showed what that needs first, and M18 added it: a service waits on
 several sources at once (`wait_any`), each client gets its own channel
 (endpoint transfer, without reference cycles), and programs reach a boot
-service through a connect endpoint in grant slot 2.
+service through a connect endpoint in grant slot 2. M19 added the driver
+and the `NetDevice` handle the service will hold, which `wait_any`
+accepts beside its channels.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), TLS and certificate validation (M24), and the Git client
