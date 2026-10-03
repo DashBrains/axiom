@@ -75,10 +75,17 @@
 #                 peer's death, queued handles released with their endpoint,
 #                 and the wcd service's answers, clean ends, and death;
 #                 counts at baseline (33)
-#   service       interactive: `wc` through `sh` asks the wcd service to
-#                 count files (and refuses a directory, a missing file, and
-#                 no argument); the object counts are the same before and
-#                 after; QEMU status 0
+#   services      waiting on several channels (`wait_any`), endpoints in
+#                 messages and the rules that keep them from forming
+#                 cycles, and the boot service: concurrent clients, a
+#                 killed client, a client that stops reading, the
+#                 connection limit, `wc` reaching the running service with
+#                 no thread to start its own, and the service's stop;
+#                 counts at baseline (33)
+#   service       interactive: `wc` through `sh` connects to the running
+#                 boot service (slot 2) to count files (and refuses a
+#                 directory, a missing file, and no argument); the object
+#                 counts are the same before and after; QEMU status 0
 #   persist       two interactive boots of one writable FAT32 volume. Boot
 #                 1: `sh` creates /disk/notes/hello.txt and a mixed-case
 #                 name, removes a file and a directory, syncs, and the
@@ -118,14 +125,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -473,8 +480,9 @@ readonly editor_steps=(
     'x:exit'
 )
 
-# The M17 service through `sh`: `wc` starts `wcd`, sends it a file over a
-# channel, and prints its answer; then the kernel shell's object counts.
+# The service through `sh`: `wc` connects to the boot service (M18), sends
+# it a file over its own channel, and prints the answer; the kernel shell's
+# object counts before and after.
 readonly service_steps=(
     'k:objects'
     's:usermode sh'
@@ -672,6 +680,7 @@ check_case() {
             if ((prompts != shell_expected_prompts)); then
                 fail_case "expected $shell_expected_prompts prompts, found $prompts"
             fi
+            expect_lines '^Axiom: services: wcd started$' 1
             expect_lines '^help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot$' 1
             expect_lines '^hello$' 1
             expect_lines '^fixed$' 1
@@ -682,7 +691,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 1
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 1
             expect_lines '^usage: usermode <program> \[arguments\]$' 1
             expect_lines '^usermode: no program named nosuch in /bin$' 1
             expect_lines '^pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2}\.[0-9a-f]{2}$' 7
@@ -752,13 +761,14 @@ check_case() {
             # leaked: the same objects line, and the same frames in use.
             expect_lines '^(axiom> )?Axiom user shell$' 2
             expect_lines '^usermode: exited with 0$' 2
-            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 2
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 2
             local frames
             frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
             if ((frames != 1)); then
                 fail_case "frames in use differ between the two mem reports"
             fi
-            expect_lines '^memory: .* 0 user pages in 0 address spaces, ' 2
+            # Only the boot service's address space (ADR 0021).
+            expect_lines '^memory: .* [1-9][0-9]* user pages in 1 address spaces, ' 2
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^rebooting$' 1
             ;;
@@ -898,6 +908,13 @@ check_case() {
             expect_lines '^test ipc: 49 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
+        services)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*services: .* ok$' 42
+            expect_lines '^test services: 42 checks passed$' 1
+            expect_lines '^1 3 13 disk/notes/todo.txt$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         service)
             expect_status 0
             expect_next '^axiom\$ wc /disk/notes/todo.txt$' '1 3 13 /disk/notes/todo.txt'
@@ -905,8 +922,9 @@ check_case() {
             expect_next '^axiom\$ wc /disk$' 'wc: /disk: IsDirectory' 'sh: wc exited with 1'
             expect_next '^axiom\$ wc /disk/nope.txt$' 'wc: /disk/nope.txt: NotFound' 'sh: wc exited with 1'
             expect_next '^axiom\$ wc$' 'usage: wc <path>' 'sh: wc exited with 2'
-            # Nothing outlives the session: no channel, process, or file.
-            expect_lines '^objects: 4/64 handles in use \(console 1, task 1, memory 1, channel 0, process 0, thread 0, address space 0, file 0, directory 1\); 4 objects live$' 2
+            # Nothing outlives the session but the boot service (its
+            # process and the kernel's connect endpoint).
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             ;;
         editor)

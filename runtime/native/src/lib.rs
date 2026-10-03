@@ -415,6 +415,30 @@ pub fn receive(
     Ok((length as usize, count as usize))
 }
 
+/// Blocks until one of `endpoints` (at most `abi::channel::MAX_WAIT`) has
+/// a message or has lost its peer, and returns its index; `TimedOut` after
+/// `timeout` ticks (`abi::channel::FOREVER` for none, 0 to poll).
+pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
+    let mut raw_handles = [0u32; abi::channel::MAX_WAIT];
+    if endpoints.is_empty() || endpoints.len() > abi::channel::MAX_WAIT {
+        return Err(AxiomError::InvalidArgument);
+    }
+    for (slot, handle) in raw_handles.iter_mut().zip(endpoints) {
+        *slot = handle.to_raw();
+    }
+    let index = syscall(
+        syscall::WAIT_ANY,
+        [
+            raw_handles.as_ptr() as u64,
+            endpoints.len() as u64,
+            timeout,
+            0,
+            0,
+        ],
+    )?;
+    Ok(index as usize)
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

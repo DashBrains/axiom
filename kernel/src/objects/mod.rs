@@ -30,9 +30,12 @@ pub const CAPACITY: usize = 64;
 pub const OBJECT_CAPACITY: usize = 64;
 /// Handle slots in each process's table.
 pub const PROCESS_HANDLES: usize = 16;
-/// Objects that one release chain can destroy (a process, its handles, its
-/// address space and thread).
-const RELEASE_BATCH: usize = 2 * PROCESS_HANDLES + 8;
+/// References one release chain can be holding at once: a process's
+/// handles, address space, and thread, a child process's, and (M18) an
+/// endpoint's queued handles plus those of an endpoint queued in it
+/// (nesting is one level deep, ADR 0021).
+const RELEASE_BATCH: usize =
+    2 * PROCESS_HANDLES + 8 + 2 * abi::channel::QUEUE_MESSAGES * abi::channel::MAX_HANDLES;
 
 /// A kernel object.
 pub enum Object {

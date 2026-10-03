@@ -5,8 +5,9 @@
 //! - **Programs:** any other name runs `/bin/<name>` beneath the base
 //!   directory. The child gets the console and the base directory (READ,
 //!   WRITE, and DUPLICATE, so it can pass them on to helpers and services
-//!   it starts; ADR 0020) and the rest of the line as its arguments. The
-//!   shell waits for it and reports a non-zero exit or a fault.
+//!   it starts; ADR 0020) and the rest of the line as its arguments, plus
+//!   the boot services' connect endpoint in slot 2 if `sh` has one (ADR
+//!   0021). The shell waits for it and reports a non-zero exit or a fault.
 //! - **Input:** the shell blocks in `read` only between commands, so a
 //!   running child has the console to itself.
 
@@ -31,6 +32,8 @@ const PROMPT: &str = "axiom$ ";
 struct Sh {
     console: Handle,
     directory: Handle,
+    /// The boot services' connect endpoint, if `sh` was given one.
+    services: Option<Handle>,
 }
 
 static COMMANDS: [Command<Sh>; 4] = [
@@ -87,7 +90,7 @@ fn run_program(inv: &mut Invocation<'_, Sh>, name: &str) -> bool {
         }
     };
     let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
-    let grants = [
+    let mut grants = [
         Grant {
             handle: inv.ctx.console,
             rights,
@@ -96,8 +99,24 @@ fn run_program(inv: &mut Invocation<'_, Sh>, name: &str) -> bool {
             handle: inv.ctx.directory,
             rights,
         },
+        Grant {
+            handle: inv.ctx.directory,
+            rights,
+        },
     ];
-    let spawned = user_runtime::spawn(file, &grants, inv.args.as_bytes());
+    // The boot services' connect endpoint, passed on in the same slot.
+    let count = match inv.ctx.services {
+        Some(services) => {
+            grants[process::SERVICES_SLOT] = Grant {
+                handle: services,
+                rights: Rights::WRITE | Rights::DUPLICATE,
+            };
+            3
+        }
+        None => 2,
+    };
+    let grants = grants.get(..count).unwrap_or(&[]);
+    let spawned = user_runtime::spawn(file, grants, inv.args.as_bytes());
     let _ = user_runtime::close(file);
     let child = match spawned {
         Ok(child) => child,
@@ -157,7 +176,11 @@ fn run(start: &Start) -> u64 {
         let _ = writeln!(Out(console), "sh: no base directory handle");
         return 2;
     };
-    let mut context = Sh { console, directory };
+    let mut context = Sh {
+        console,
+        directory,
+        services: start.handle(process::SERVICES_SLOT),
+    };
     let mut terminal = Terminal {
         handle: console,
         buffer: [0; 64],

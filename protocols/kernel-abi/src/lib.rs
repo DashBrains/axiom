@@ -215,6 +215,9 @@ pub enum AxiomError {
     /// The other endpoint of the channel is gone, and nothing is left to
     /// receive (ADR 0020).
     PeerClosed = 18,
+    /// A wait's deadline passed before anything it waited for happened
+    /// (ADR 0021).
+    TimedOut = 19,
 }
 
 impl AxiomError {
@@ -242,6 +245,7 @@ impl AxiomError {
             16 => Some(Self::Io),
             17 => Some(Self::Corrupted),
             18 => Some(Self::PeerClosed),
+            19 => Some(Self::TimedOut),
             _ => None,
         }
     }
@@ -346,9 +350,12 @@ pub mod syscall {
     /// bytes (at most [`crate::channel::MAX_BYTES`]) and up to
     /// [`crate::channel::MAX_HANDLES`] handles, given as
     /// [`crate::process::Grant`] records like `spawn`'s (each source needs
-    /// `DUPLICATE` and every right it passes on; channel endpoints cannot
-    /// be sent). Never blocks: a full queue is `Busy`, a closed peer
-    /// `PeerClosed`. Nothing is queued unless everything is valid.
+    /// `DUPLICATE` and every right it passes on). A channel endpoint can be
+    /// sent (ADR 0021) unless it is the destination itself
+    /// (`InvalidArgument`), its own queue holds endpoints, or the
+    /// destination sits in a queue (`Busy`). Never blocks: a full queue is
+    /// `Busy`, a closed peer `PeerClosed`. Nothing is queued unless
+    /// everything is valid.
     pub const SEND: u64 = 21;
     /// `receive(endpoint, pointer, length, handles, handle_count)`: takes the
     /// oldest message (the handle needs `READ`), blocking until there is
@@ -359,6 +366,13 @@ pub mod syscall {
     /// queued. `PeerClosed` once the queue is empty and the other endpoint
     /// is gone.
     pub const RECEIVE: u64 = 22;
+    /// `wait_any(handles, count, timeout)`: blocks until one of `count`
+    /// (1 to [`crate::channel::MAX_WAIT`]) channel endpoints, given as u32
+    /// handles each holding `READ`, has a message or has lost its peer, and
+    /// returns the first such index in `rdx`. Takes nothing from any queue.
+    /// `timeout` is in timer ticks ([`crate::channel::FOREVER`] for none,
+    /// 0 to poll); once it passes, `TimedOut` (ADR 0021).
+    pub const WAIT_ANY: u64 = 23;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -378,6 +392,11 @@ pub mod channel {
     /// Rights on each endpoint `channel` returns: `READ` to receive,
     /// `WRITE` to send, `DUPLICATE` to pass it to a process at `spawn`.
     pub const ENDPOINT_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+
+    /// Most endpoints one `wait_any` watches.
+    pub const MAX_WAIT: usize = 8;
+    /// A `wait_any` timeout that never passes.
+    pub const FOREVER: u64 = u64::MAX;
 
     /// Splits a two-handle or two-count return value (low 32 bits first).
     pub const fn split(value: u64) -> (u32, u32) {
@@ -573,6 +592,10 @@ pub mod process {
     /// Conventional grant order for programs started by the shells.
     pub const CONSOLE_SLOT: usize = 0;
     pub const DIRECTORY_SLOT: usize = 1;
+    /// The connect endpoint of the services the kernel started at boot,
+    /// when there is one (ADR 0021): a client sends it a fresh endpoint of
+    /// its own, and is served on that channel.
+    pub const SERVICES_SLOT: usize = 2;
 
     /// One handle to delegate: the caller's handle and the rights the child
     /// receives.
@@ -696,8 +719,13 @@ mod tests {
         assert_eq!([syscall::SPAWN, syscall::WAIT], [17, 18]);
         assert_eq!(syscall::SYNC, 19);
         assert_eq!(
-            [syscall::CHANNEL, syscall::SEND, syscall::RECEIVE],
-            [20, 21, 22]
+            [
+                syscall::CHANNEL,
+                syscall::SEND,
+                syscall::RECEIVE,
+                syscall::WAIT_ANY
+            ],
+            [20, 21, 22, 23]
         );
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -748,15 +776,16 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=18 {
+        for code in 1..=19 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(19), None);
+        assert_eq!(AxiomError::from_code(20), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
+        assert_eq!(AxiomError::TimedOut.code(), 19);
     }
 
     #[test]
@@ -764,6 +793,8 @@ mod tests {
         assert_eq!(channel::split(0x0000_0007_0000_0003), (3, 7));
         const { assert!(channel::MAX_HANDLES <= process::MAX_GRANTS) };
         const { assert!(channel::MAX_BYTES as u64 <= syscall::MAX_WRITE_LEN) };
+        const { assert!(channel::MAX_WAIT * 4 <= channel::MAX_BYTES) };
+        const { assert!(process::SERVICES_SLOT < process::MAX_GRANTS) };
         assert!(channel::ENDPOINT_RIGHTS.contains(Rights::DUPLICATE));
         assert!(!channel::ENDPOINT_RIGHTS.contains(Rights::ADMIN));
     }

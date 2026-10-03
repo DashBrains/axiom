@@ -213,6 +213,11 @@ pub fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
 }
 
 /// Reads `/bin/<name>`.
+/// The image of `/bin/<name>`, read whole.
+pub fn program_image(name: &str) -> Result<Vec<u8>, LoadError> {
+    find_program(name)
+}
+
 fn find_program(name: &str) -> Result<Vec<u8>, LoadError> {
     if !vfs::path::is_valid_name(name) {
         return Err(LoadError::NotFound);
@@ -248,9 +253,24 @@ pub fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
     let image = find_program(name)?;
     let boot = objects::boot_handles().ok_or(LoadError::Map(AxiomError::Busy))?;
     let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+    // The boot services' connect endpoint, if they run, in SERVICES_SLOT
+    // (ADR 0021): enough to send it a channel, and to pass it on.
+    let services = super::services::connect();
+    let mut grants = [
+        (boot.console, rights),
+        (boot.root, rights),
+        (boot.root, rights),
+    ];
+    let count = match services {
+        Some(connect) => {
+            grants[abi::process::SERVICES_SLOT] = (connect, Rights::WRITE | Rights::DUPLICATE);
+            3
+        }
+        None => 2,
+    };
     let process = process::spawn_with_args(
         ProgramImage::Elf(&image),
-        &[(boot.console, rights), (boot.root, rights)],
+        grants.get(..count).unwrap_or(&[]),
         args,
     )?;
     if let Err(error) = process::start(process) {

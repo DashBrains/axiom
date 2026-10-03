@@ -43,8 +43,10 @@ pub enum Block {
     /// Until the user thread in this slot has finished (`wait`; M12).
     Child(usize),
     /// Until a channel endpoint it waits on gets a message or loses its
-    /// peer (`receive`; M17). The channel sets the slot's wake flag.
-    Message,
+    /// peer (`receive`, `wait_any`; M17, M18), or the tick count reaches
+    /// `deadline` (`u64::MAX`: never). The channel sets the slot's wake
+    /// flag.
+    Message { deadline: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,10 +344,11 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
             slot.state = ThreadState::Runnable;
             true
         }
-        ThreadState::Blocked(Block::Message)
+        ThreadState::Blocked(Block::Message { deadline })
             if MESSAGE_WAKE
                 .get(index)
-                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel)) =>
+                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+                || clock::ticks() >= deadline =>
         {
             slot.state = ThreadState::Runnable;
             true

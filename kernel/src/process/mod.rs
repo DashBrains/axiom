@@ -22,6 +22,7 @@ use crate::{memory, scheduler};
 use loader::LoadError;
 
 pub mod loader;
+pub mod services;
 pub mod usermode;
 
 /// Rights on the kernel's handle to a spawned process: READ to wait for it,

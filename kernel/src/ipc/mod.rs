@@ -7,9 +7,14 @@
 //!   other alive, and a stale id means the peer is gone.
 //! - **Handles in messages:** a queued message owns one arena reference per
 //!   handle it carries (O1). Receiving moves those references into the
-//!   receiver's table; destroying the endpoint releases them (O3). Channel
-//!   endpoints themselves cannot be sent, so no queue can hold the endpoint
-//!   that keeps it alive (no reference cycles); they travel only at `spawn`.
+//!   receiver's table; destroying the endpoint releases them (O3).
+//! - **Endpoints in messages (M18, ADR 0021):** an endpoint W may be sent
+//!   into destination D's queue only if W is not D, W's own queue holds no
+//!   endpoints (`holds == 0`), and D sits in no queue (`queued_in == 0`).
+//!   Every new "queue holds endpoint" edge therefore points at an endpoint
+//!   with no such edges of its own, so the edges never form a cycle (no
+//!   endpoint keeps itself alive), and an endpoint in a queue never holds
+//!   endpoints (nesting is one level deep, which bounds release chains).
 //! - **Waiting:** a receiver registers its scheduler slot on its endpoint
 //!   and blocks (`Block::Message`). A send, or the peer's destruction,
 //!   sets the waiters' wake flags (scheduler), all under `OBJECTS`.
@@ -62,6 +67,10 @@ pub struct Endpoint {
     queue: MessageQueue,
     /// Scheduler slots blocked receiving on this end.
     waiters: u16,
+    /// Endpoints carried by the messages in `queue`.
+    holds: u16,
+    /// Queued messages (anywhere) that carry this endpoint.
+    queued_in: u16,
 }
 
 impl Endpoint {
@@ -84,6 +93,46 @@ impl Endpoint {
         }
     }
 
+    /// Withdraws a waiter that stopped waiting here (`wait_any`).
+    pub fn remove_waiter(&mut self, slot: usize) {
+        if slot < KERNEL_STACK_SLOTS {
+            self.waiters &= !(1 << slot);
+        }
+    }
+
+    /// Whether a wait on this end would return now: a message is queued, or
+    /// the peer is gone (which the caller checks).
+    pub fn has_message(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    pub const fn holds(&self) -> u16 {
+        self.holds
+    }
+
+    pub const fn queued_in(&self) -> u16 {
+        self.queued_in
+    }
+
+    /// Records `count` endpoints added to (or, negative, taken from) this
+    /// end's queue.
+    pub fn adjust_holds(&mut self, added: bool, count: u16) {
+        self.holds = if added {
+            self.holds.saturating_add(count)
+        } else {
+            self.holds.saturating_sub(count)
+        };
+    }
+
+    /// Records this endpoint entering (or leaving) a queue.
+    pub fn adjust_queued_in(&mut self, entered: bool) {
+        self.queued_in = if entered {
+            self.queued_in.saturating_add(1)
+        } else {
+            self.queued_in.saturating_sub(1)
+        };
+    }
+
     /// Wakes every waiter (each re-checks and re-registers if needed).
     pub fn wake(&mut self) {
         scheduler::wake_message_waiters(self.waiters);
@@ -103,12 +152,16 @@ pub fn create_pair(
             peer: ObjectId::from_raw(0),
             queue: first_queue,
             waiters: 0,
+            holds: 0,
+            queued_in: 0,
         }))
         .map_err(arena_error)?;
     let second = match arena.insert(Object::Channel(Endpoint {
         peer: first,
         queue: second_queue,
         waiters: 0,
+        holds: 0,
+        queued_in: 0,
     })) {
         Ok(id) => id,
         Err(error) => {
@@ -129,11 +182,28 @@ pub fn is_live(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> bool {
 }
 
 /// Destroys an endpoint that lost its last reference (outside the
-/// `OBJECTS` lock): hands its queued handles to `release`, then wakes the
-/// peer's waiters, which now see `PeerClosed` once their queue is empty.
+/// `OBJECTS` lock): hands its queued handles to `release`, marks the
+/// endpoints among them as out of its queue, then wakes the peer's
+/// waiters, which now see `PeerClosed` once their queue is empty.
 pub fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
-    endpoint.queue.drain(|transfer| release(transfer.id));
+    let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
+    let mut count = 0;
+    endpoint.queue.drain(|transfer| {
+        if transfer.kind == ObjectKind::Channel
+            && let Some(slot) = endpoints.get_mut(count)
+        {
+            *slot = transfer.id;
+            count += 1;
+        }
+        release(transfer.id);
+    });
     crate::objects::with_objects(|arena, _| {
+        // Still alive: the references are released after this.
+        for &id in endpoints.iter().take(count) {
+            if let Ok(Object::Channel(carried)) = arena.get_mut(id) {
+                carried.adjust_queued_in(false);
+            }
+        }
         if let Ok(Object::Channel(peer)) = arena.get_mut(endpoint.peer) {
             peer.wake();
         }
@@ -141,8 +211,7 @@ pub fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
 }
 
 /// A pair in the kernel's own handle table, to hand to user contexts by
-/// delegation (test kernels).
-#[cfg(feature = "qemu-test")]
+/// delegation (boot services; test kernels).
 pub fn kernel_pair() -> Result<(abi::Handle, abi::Handle), AxiomError> {
     use abi::channel::ENDPOINT_RIGHTS;
     crate::objects::with_objects(|arena, kernel| {

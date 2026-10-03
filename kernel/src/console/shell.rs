@@ -270,6 +270,7 @@ impl ShellTask {
 impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
         reap_child(&mut self.kernel);
+        let _ = process::services::reap();
         // The foreground child, and any user thread that reads the console,
         // owns its input until it is reaped or killed (ADR 0012, C1).
         let budget = if self.kernel.child.is_some() || scheduler::console_input_claimed() {
@@ -285,6 +286,17 @@ impl Task for ShellTask {
 
 /// Runs the shell in a fresh executor, forever.
 pub fn run() -> ! {
+    // The shell's session begins with the boot services (ADR 0021).
+    match process::services::start() {
+        Ok(_) => console::write_fmt(format_args!(
+            "Axiom: services: {} started\n",
+            process::services::SERVICE
+        )),
+        Err(error) => console::write_fmt(format_args!(
+            "Axiom: services: {} not started ({error:?})\n",
+            process::services::SERVICE
+        )),
+    }
     let mut shell = ShellTask::new();
     let mut executor: Executor<'_, 4> = Executor::new();
     if let Err(error) = executor.spawn(&mut shell) {

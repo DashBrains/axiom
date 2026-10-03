@@ -1,127 +1,117 @@
 # Axiom status
 
 ## Current milestone
-M17 — channel IPC and a first user-space service: complete
+M18 — waiting on several channels, endpoint transfer, and a multi-client service: complete
 
 ## Verified
-- **Prerequisites** (on `6c99006`): `docs/status.md` recorded M16 complete (commit `875ac3a`), with `edit` and `editor` passing on macOS and in the Ubuntu 24.04 container. The post-M16 revision placed channel IPC before networking.
-- **Acceptance — `tools/test-serial.sh ipc`:** pass (33), 49 checks from ring 3 through the syscall proxy.
-  - **Basics:**
-    - `channel` creates two endpoints;
-    - a message reaches the other end, and one comes back;
-    - four messages fill a queue, and a fifth is `Busy`;
-    - messages come out in order, and an empty message is a message;
-    - closing both ends destroys the channel.
-  - **Refusals, none of which queue anything** (a sentinel sent afterwards is the first message received):
-    - a 257-byte payload, 5 handles, a payload outside the user window, or a receive buffer in the kernel half (`InvalidArgument`);
-    - `send` or `receive` on a directory handle (`WrongKind`);
-    - `send` without `WRITE`, or `receive` without `READ` (`AccessDenied`);
-    - a 100-byte message read into 10 bytes is refused and stays queued.
-  - **Transfers:**
-    - a file handle (held with `READ` and `DUPLICATE`) is sent with `READ` only;
-    - a receiver with no handle slots is refused, and the message stays queued;
-    - the received handle reads `hello from the data disk`, but cannot be duplicated (no `DUPLICATE`);
-    - rights the sender lacks (`WRITE`) and a handle without `DUPLICATE` are refused (`AccessDenied`), a channel endpoint is refused (`WrongKind`), and an invalid handle is refused (`InvalidHandle`);
-    - none of these queues anything;
-    - with the receiver's table full, `receive` is `OutOfMemory` and the message stays; once one slot frees, it arrives;
-    - no file object is left behind.
-  - **Exhaustion:** `channel` with one free handle slot, or with the arena full but one slot, fails (`OutOfMemory`) and creates no endpoint.
-  - **Two processes** (each holding one end of a pair the kernel created):
-    - a receiver blocked in `receive` gets 0 switch-ins over 10 quiet ticks, until a message from the other process wakes it;
-    - the peer's closing wakes a blocked receiver with `PeerClosed`, and a later send is `PeerClosed`;
-    - two messages sent before the peer process died are delivered, then `PeerClosed`;
-    - a file handle queued in an endpoint keeps the file alive after the sender closed its own handle, until the endpoint is destroyed undelivered (its process dropped).
-  - **The service (`/bin/wcd`, spawned by the proxy with one endpoint):**
-    - it counts a transferred `notes/todo.txt` (26-byte reply: version 1, status 0, `1 3 13`);
-    - a bad request gets status `InvalidArgument`;
-    - it exits 0 when its client closes, when the client closes before reading the reply, and when the only client endpoint belonged to a process that faulted (`crash`, exit `Faulted(14)`);
-    - killing it (from the kernel) while its client is blocked in `receive` wakes the client with `PeerClosed`.
-  - **Afterwards:** every count (channels included) is back at its baseline.
-- **Acceptance — `tools/test-serial.sh service`:** pass (0; interactive). Through `sh`:
-  - `wc /disk/notes/todo.txt` gives `1 3 13 /disk/notes/todo.txt`, and `wc /disk/big.bin` gives `391 1955 100000 /disk/big.bin`;
-  - `wc /disk` gives `IsDirectory`, `wc /disk/nope.txt` gives `NotFound` (exit 1), and `wc` with no argument prints its usage (exit 2);
-  - the kernel shell's `objects` line is identical before and after the session (`channel 0, process 0, file 0`).
-- `cargo test --workspace --exclude kernel` — pass, 230 host tests: the previous 224, plus `message-queue` 5 (new) and `abi` 1 (channel limits; the frozen-number and error-code tests now cover 20–22 and 18).
-  - **`message-queue`:**
-    - FIFO order with handles, `front` leaving the message queued, and ring wrap-around;
-    - refusals (too large, too many handles, full) changing nothing;
-    - `drain` handing back each queued handle once (popped ones are the reader's);
-    - a zero-capacity queue;
-    - 10,000 random operations against a model.
+- **Prerequisites** (on `b611249`): `docs/status.md` recorded M17 complete (commit `7add3af`), with `ipc` and `service` passing on macOS and in the Ubuntu 24.04 container. The post-M17 revision kept the network driver in the kernel and placed the stack in a user-space service, which this milestone prepares.
+- **Acceptance — `tools/test-serial.sh services`:** pass (33), 42 checks from ring 3 through syscall proxies.
+  - **`wait_any`:**
+    - it returns the index of the endpoint with a message (1 of 3);
+    - an endpoint whose peer is gone is ready too;
+    - waiting takes nothing (the message is then received);
+    - a zero timeout polls (`TimedOut`), and a 5-tick timeout returns `TimedOut` after at least 5 ticks;
+    - refused before waiting:
+      - an empty set, 9 endpoints, or a set outside the user window (`InvalidArgument`);
+      - a directory handle (`WrongKind`);
+      - an endpoint without `READ` (`AccessDenied`);
+      - a stale handle (`InvalidHandle`);
+    - between two processes: a blocked waiter gets 0 switch-ins over 10 quiet ticks, until another process sends on its third endpoint (index 2); the peer's death wakes it too.
+  - **Endpoint transfer:**
+    - a received endpoint works, with only the rights sent (resending it is `AccessDenied`);
+    - refusals:
+      - an endpoint sent into its own queue (`InvalidArgument`);
+      - an endpoint whose queue holds an endpoint cannot travel (`Busy`);
+      - nothing carrying endpoints enters the queue of an endpoint in transit (`Busy`), while plain messages do;
+      - the two-endpoint cycle is refused (`Busy`);
+    - an allowed structure (two endpoints, each queued in another channel) is destroyed once no handle reaches it;
+    - the counts the rules read come back down: after the queued endpoint is received, its holder travels again; one received out of a queue takes endpoints again; and so does one drained from a destroyed queue;
+    - a file queued in an endpoint queued in another stays alive until the process holding the outer endpoint is destroyed, and then every object is freed.
+  - **The boot service** (started by the test with `services::start`):
+    - two clients connect and are served while both are connected;
+    - a client destroyed with a request queued does not stall the other;
+    - a client that sends requests without reading is disconnected (its next send is `PeerClosed`), keeps the 4 replies it was sent, and the others are still served;
+    - with 6 more connections (7 in all), the next is refused by closing it (`PeerClosed`), and the held connections are served;
+    - `wc disk/notes/todo.txt`, started by `loader::start_program` (as `usermode` starts programs) with exactly one free ring-0 stack, prints `1 3 13 disk/notes/todo.txt` and exits 0. It could only do that through the running service;
+    - `services::stop` wakes a client blocked in `receive` with `PeerClosed`, and later connections are `PeerClosed`.
+  - **Afterwards:** every count is back at its baseline (taken before the service started).
+- **Acceptance — `tools/test-serial.sh service`:** pass (0; interactive). Through `sh`, which passes slot 2:
+  - `wc` connects to the boot service for `todo.txt` (`1 3 13`) and `big.bin` (`391 1955 100000`);
+  - a directory, a missing file, and no argument are refused as before;
+  - `objects` is identical before and after: `6/64 handles in use (… channel 1, process 1 …); 9 objects live` (the service and the kernel's connect endpoint).
+- **The existing cases under the boot service:**
+  - `shell` checks `Axiom: services: wcd started` and the new `objects` line;
+  - `userland` checks the `objects` line twice and `mem` with one address space twice (identical frames);
+  - `ipc` now expects `InvalidArgument` for an endpoint sent into its own queue (it was `WrongKind`);
+  - every kernel-test image still starts without a service, so the `spawn` case's "every ring-0 stack" check is unchanged.
+- `cargo test --workspace --exclude kernel` — pass, 230 host tests (`abi`'s frozen-number and error tests now cover syscall 23, error 19, and the new constants).
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - transfers without `DUPLICATE` → `ipc` fails at `a handle without DUPLICATE cannot be sent`;
-  - endpoints sendable → `a channel endpoint cannot be sent`;
-  - a refused receive (full table) still taking the message → `ipc` hangs and times out (the test then waits for a message that is gone);
-  - `channel` not undoing the pair when the second handle does not fit → `and creates nothing`;
-  - a destroyed endpoint keeping its queued handles → `until its endpoint is destroyed undelivered`;
-  - a destroyed endpoint not waking its peer, or the scheduler ignoring channel wakes → `ipc` times out;
-  - a blocked receiver woken on every scheduling pass → `a blocked receiver stays off the CPU`;
-  - `sh` without `DUPLICATE` → `service` fails (`wc: …: AccessDenied`).
-  - **Not caught alone:** `receive` checks `READ` twice (before validating memory, and again under the lock), so dropping either check alone changes nothing. Dropping both makes `ipc` time out (a receive on a write-only handle blocks).
-- **The programs:** `user-wc` and `user-wcd` are small (the boot archive now has 14 programs).
+  - each of the three transfer rules removed → `services` fails at its refusal check;
+  - `receive` not lowering `holds` → `once its endpoint is received, an endpoint travels again`;
+  - `receive` not lowering `queued_in` → `and one received out of a queue takes endpoints again`;
+  - a destroyed endpoint not lowering `queued_in` → `an endpoint drained from a destroyed queue takes endpoints again`.
+  - **Gaps found and closed:** the last three were not caught at first; the three count checks were added for them.
+  - `wait_any` not treating a lost peer as ready, or the scheduler ignoring deadlines → `services` times out;
+  - `wcd` keeping clients whose replies fail → `never disconnected`;
+  - `usermode` not passing the connect endpoint → `wc reaches the running service with no thread to start its own`.
+  - **Not caught, by design:** `wait_any` leaving its registrations on the endpoints that were not ready. Stale registrations only cause spurious wakes, which every wait absorbs by re-checking, so nothing observable changes; removal is hygiene.
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 28 clippy runs (the workspace plus all 27 kernel test features), 230 host tests, the release image, and 30/30 QEMU cases (`ipc` and `service` new).
-  - `tools/test-serial.sh --release` — 30/30.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 28 clippy runs, 230 host tests, 30/30 QEMU cases. The boot archive (14 programs) is byte-identical on both hosts: SHA-256 `8d59bbf0…57dbea`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 29 clippy runs (the workspace plus all 28 kernel test features), 230 host tests, the release image, and 31/31 QEMU cases (`services` new).
+  - `tools/test-serial.sh --release` — 31/31.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 29 clippy runs, 230 host tests, 31/31 QEMU cases. The boot archive (14 programs) is byte-identical on both hosts: SHA-256 `9b520f27…c86d06`.
 - **Interactive smoke test:** `tools/run-qemu.sh` (normal image), driven through stdin:
-  - `objects` shows `channel 0, process 0`;
-  - in `usermode sh`, `wc /disk/README.TXT` gives `1 8 45`, then `write /notes.txt one two three` and `wc /notes.txt` gives `1 3 14` (the service counts a RAM file too), then `exit`;
-  - `objects` is identical to before, `mem` shows 563 frames in use (as in M16), and `reboot`.
+  - boot prints `Axiom: services: wcd started`;
+  - `objects` shows the service (`6/64 handles … channel 1, process 1 …; 9 objects live`), and `mem` shows 576 frames in use (the service's 8 user pages in 1 address space);
+  - in `usermode sh`, `write /notes.txt alpha beta` and `wc /notes.txt` give `1 2 11`, and `wc /disk/README.TXT` gives `1 8 45`, both through the running service; then `exit`;
+  - `objects` and the 576 frames are unchanged, and `reboot`.
 
   No panic.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§6:** channels carry bytes and handles with delegation rights only, with backpressure (`Busy`), peer-death reporting (`PeerClosed`), and an ownership rule for queued handles.
-  - **§13:** the mechanism is in `kernel/src/ipc/` (already listed), and its queue in a new host-tested kernel library (`kernel/message-queue`, added to §13 and `tools/check-layout.sh` together).
-  - The VFS, FAT32, and the drivers remain kernel-resident, so Axiom is still not described as a microkernel.
+  - **§6:** channels now carry endpoints with delegation rights only and specified failure semantics, and §12's service lifecycle has a first, minimal form (started with the kernel shell, reported and closed when it ends, not restarted).
+  - The VFS, FAT32, and the drivers remain kernel-resident.
 
 ## Changed
-- `protocols/kernel-abi/src/lib.rs` — syscalls `CHANNEL` (20), `SEND` (21), and `RECEIVE` (22); the error `PeerClosed` (18); the `channel` module (limits, endpoint rights, `split`); tests.
-- `kernel/message-queue/` — new library: the bounded message queue, with 5 host tests.
-- `kernel/src/ipc/mod.rs` — new: endpoints, pair creation, and finalization (queued handles released, peer woken); a kernel-table pair for tests.
-- `kernel/src/syscall/ipc.rs`, `syscall/mod.rs` — the three syscalls and their dispatch.
-- `kernel/src/scheduler/mod.rs` — `Block::Message`, per-slot wake flags, and `current_slot`.
-- `kernel/src/objects/mod.rs` — `Object::Channel` and its finalization.
-- `kernel/src/main.rs`, `kernel/Cargo.toml` — the `ipc` module, the `message-queue` dependency, and `test-ipc`.
-- `runtime/native/src/lib.rs` — `channel`, `send`, and `receive`.
-- `system/utilities/wcd/` — new program: the counting service.
-- `system/utilities/wc/` — new program: its client.
-- `system/shell/sh/src/main.rs` — children get `DUPLICATE` too.
-- `system/utilities/edit/core/src/file.rs` — `PeerClosed` in the editor's error messages.
-- `kernel/src/tests/ipc.rs`, `tests/mod.rs`, `tests/proxy.rs` — the `ipc` case; proxy `post`/`finish` and channel helpers; `Counts` gains channels.
-- `kernel/src/process/usermode.rs` — `UserContext::handle` also for `test-ipc`.
-- `tools/test-serial.sh` — the `ipc` and `service` cases.
-- `tools/build-image.sh` — ships `wc` and `wcd`.
-- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13 — `kernel/message-queue`.
-- `Cargo.toml`, `Cargo.lock` — the new packages.
-- `docs/adr/0020-channels-and-first-service.md` — new.
-- `docs/adr/0015-user-spawn-and-process-abi.md` — marked amended (`sh` grants `DUPLICATE`).
-- `docs/invariants.md` — X1–X4 new; S6 and A6 updated.
-- `README.md` — programs, the delegation note, the cases, and the layout.
+- `protocols/kernel-abi/src/lib.rs` — `WAIT_ANY` (23), `TimedOut` (19), `channel::MAX_WAIT` and `FOREVER`, `process::SERVICES_SLOT` (2), `send`'s endpoint rules; tests.
+- `kernel/src/ipc/mod.rs` — `holds` and `queued_in` per endpoint, waiter removal, readiness, finalization lowering `queued_in`; `kernel_pair` for boot services.
+- `kernel/src/syscall/ipc.rs`, `syscall/mod.rs` — endpoint transfer under the three rules; counts kept on send and receive; `wait_any`.
+- `kernel/src/scheduler/mod.rs` — `Block::Message { deadline }`.
+- `kernel/src/objects/mod.rs` — the release batch covers one level of nested endpoints (72).
+- `kernel/src/process/services.rs` — new: start, connect endpoint, reap, and (test kernels) stop.
+- `kernel/src/process/loader.rs` — `program_image`; `start_program` grants the connect endpoint in slot 2.
+- `kernel/src/console/shell.rs` — starts the boot services; polls them.
+- `kernel/src/tests/services.rs`, `tests/mod.rs`, `tests/proxy.rs`, `tests/ipc.rs` — the `services` case; proxy `wait_any`; the updated `ipc` expectation.
+- `kernel/Cargo.toml` — `test-services`.
+- `kernel/src/process/usermode.rs` — `UserContext::handle` also for `test-services`.
+- `runtime/native/src/lib.rs` — `wait_any`.
+- `system/shell/sh/src/main.rs` — passes slot 2.
+- `system/utilities/wcd/src/main.rs` — the multi-client service (connect requests, `wait_any`, disconnecting slow clients).
+- `system/utilities/wc/src/main.rs` — connects through slot 2, falling back to its own `wcd`.
+- `system/utilities/edit/core/src/file.rs` — `TimedOut` in its messages.
+- `tools/test-serial.sh` — the `services` case; the boot service in the `shell`, `userland`, and `service` expectations.
+- `docs/adr/0021-multi-source-waits-endpoint-transfer-services.md` — new.
+- `docs/invariants.md` — X5–X7 new; X1, X2, X4, and A6 updated.
+- `README.md` — the boot service, `wc`, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0020](adr/0020-channels-and-first-service.md):
-- **Two endpoint objects per channel,** each queueing the messages sent to it. They are linked by generation-checked ids, not references.
-- **Limits:** 256 bytes and 4 handles per message, and 4 messages per endpoint. Queues are allocated when the pair is created; `send` and `receive` never allocate.
-- **Copy semantics for transfers,** as at `spawn` (`DUPLICATE` plus the rights passed on; send then close for a move).
-- **Channel endpoints cannot be sent,** which rules out reference cycles through queues.
-- **`send` never blocks** (`Busy`). **`receive` blocks,** delivers what is queued before reporting `PeerClosed`, and leaves a message that does not fit queued.
-- **Wakeups** are per-slot atomic flags set under `OBJECTS`, so the scheduler never takes `OBJECTS`.
-- **The first service** is `wcd`, reached only through its endpoint, with `wc` as its client.
-- **`sh` grants `DUPLICATE`** (amends ADR 0015).
-- **ABI:** syscalls 20–22 and error 18.
-- **Dependencies:** none new (`message-queue` is a workspace crate with no dependencies).
+All recorded in [ADR 0021](adr/0021-multi-source-waits-endpoint-transfer-services.md):
+- **`wait_any`** over at most 8 endpoints, with a relative timeout (`TimedOut`). It takes nothing; readiness is a message or a lost peer. Only channel endpoints may join today; M19's frame handle can join on the same terms.
+- **Endpoint transfer under three local rules** (not the destination itself; no endpoints in the endpoint's queue; destination not in a queue). This makes reference cycles impossible (proof in the ADR) and keeps nesting one level deep, which bounds release chains.
+- **Boot services:** the kernel shell starts `/bin/wcd` and keeps its connect endpoint. `usermode` grants it in slot 2, and `sh` passes it on. The kernel reports and closes a service that ends; nothing restarts it. Kernel-test images start none unless a test does.
+- **The multi-client service:** connect requests carry the client's endpoint. Up to 7 clients are served together, and clients that stop reading are disconnected.
+- **ABI:** syscall 23, error 19, `MAX_WAIT`, `FOREVER`, and `SERVICES_SLOT`.
+- **Dependencies:** none new.
 
 ## Known limitations
-- No shared memory or submission/completion rings; messages are small and copied.
-- **Waiting:** no waiting on several sources at once. A service serves one channel, and `wcd` lives as long as its one client.
-- **No passing endpoints** in messages, so there are no reply channels and no naming or discovery.
-- **`send` cannot wait for room:** a full queue is `Busy`, and the sender must retry.
+- **One boot service,** started with the kernel shell, not supervised or restarted, and reachable through one slot. M20 decides how the network service is reached (a second slot or a broker).
+- **At most 8 endpoints per wait,** so a service serves 7 clients at once.
+- **Conservative transfer rules:** some safe patterns are refused (`Busy`).
+- **No shared memory or rings,** and `send` cannot wait for room.
 - **Not yet a microkernel:** the VFS, FAT32, and the drivers are still in the kernel.
-- **GitHub CI:** hasn't run M17 yet (not pushed).
+- **GitHub CI:** hasn't run M18 yet (not pushed).
 
 ## Next milestone
-M18 — waiting on several channels, endpoint transfer, and a multi-client service, as specified in `docs/BUILD_SPEC.md`; not started. The post-M17 revision kept the network driver in the kernel and moved the protocol stack into a user-space service, which this milestone prepares (networking is now M19–M25).
+M19 — VirtIO network device, bounded packet buffers, and frames for a user-space service, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

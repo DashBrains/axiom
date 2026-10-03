@@ -1,4 +1,5 @@
-//! Channel syscalls (M17; ADR 0020): `channel`, `send`, and `receive`.
+//! Channel syscalls (M17, M18; ADR 0020, ADR 0021): `channel`, `send`,
+//! `receive`, and `wait_any`.
 //!
 //! Each validates in the usual order (U6): handles through the caller's own
 //! table (slot, generation, kind, rights), then counts and lengths, then
@@ -6,7 +7,7 @@
 //! nothing and takes no reference; a refused `receive` leaves the message
 //! queued and the caller's table as it was.
 
-use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES};
+use abi::channel::{ENDPOINT_RIGHTS, FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
 use abi::process::Grant;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use object_arena::ObjectId;
@@ -15,7 +16,7 @@ use super::{check_user_range, user_handle, with_own_handles};
 use crate::arch::ring3;
 use crate::ipc::{self, Message, Transfer};
 use crate::objects::{Object, arena_error};
-use crate::scheduler::{self, Block};
+use crate::scheduler::{self, Block, clock};
 
 /// `channel()`: both handles in one value, the first in the low half.
 pub(crate) fn channel(caller: ObjectId) -> Result<u64, AxiomError> {
@@ -103,10 +104,6 @@ pub(crate) fn send(
         let mut transfers = [Transfer::default(); MAX_HANDLES];
         for (grant, transfer) in grants.iter().flatten().zip(transfers.iter_mut()) {
             let (kind, held, object) = handles.resolve(grant.handle)?;
-            if kind == ObjectKind::Channel {
-                // An endpoint in a queue could keep its own channel alive.
-                return Err(AxiomError::WrongKind);
-            }
             if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
                 return Err(AxiomError::AccessDenied);
             }
@@ -117,10 +114,30 @@ pub(crate) fn send(
             };
         }
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
+        let carried = transfers
+            .iter()
+            .filter(|transfer| transfer.kind == ObjectKind::Channel)
+            .count();
         match arena.get(peer) {
             Ok(Object::Channel(peer)) if peer.queue().is_full() => return Err(AxiomError::Busy),
+            // An endpoint in a queue takes no endpoints (ADR 0021).
+            Ok(Object::Channel(peer)) if carried > 0 && peer.queued_in() > 0 => {
+                return Err(AxiomError::Busy);
+            }
             Ok(Object::Channel(_)) => {}
             _ => return Err(AxiomError::PeerClosed),
+        }
+        for transfer in transfers.iter().filter(|t| t.kind == ObjectKind::Channel) {
+            if transfer.id == peer {
+                // An endpoint cannot sit in its own queue.
+                return Err(AxiomError::InvalidArgument);
+            }
+            match arena.get(transfer.id).map_err(arena_error)? {
+                // Only an endpoint that holds no endpoints can travel.
+                Object::Channel(sent) if sent.holds() > 0 => return Err(AxiomError::Busy),
+                Object::Channel(_) => {}
+                _ => return Err(AxiomError::WrongKind),
+            }
         }
         for (taken, transfer) in transfers.iter().enumerate() {
             if let Err(error) = arena.retain(transfer.id) {
@@ -138,11 +155,17 @@ pub(crate) fn send(
                 if peer.queue_mut().push(bytes, transfers).is_err() {
                     return Err(AxiomError::Busy);
                 }
+                peer.adjust_holds(true, carried as u16);
                 peer.wake();
-                Ok(0)
             }
-            _ => Err(AxiomError::PeerClosed),
+            _ => return Err(AxiomError::PeerClosed),
         }
+        for transfer in transfers.iter().filter(|t| t.kind == ObjectKind::Channel) {
+            if let Ok(Object::Channel(sent)) = arena.get_mut(transfer.id) {
+                sent.adjust_queued_in(true);
+            }
+        }
+        Ok(0)
     })
 }
 
@@ -209,8 +232,21 @@ pub(crate) fn receive(
                     }
                 }
             }
+            let carried = message
+                .handles()
+                .iter()
+                .filter(|transfer| transfer.kind == ObjectKind::Channel)
+                .count();
             if let Ok(Object::Channel(endpoint)) = arena.get_mut(id) {
                 endpoint.queue_mut().pop();
+                endpoint.adjust_holds(false, carried as u16);
+            }
+            for transfer in message.handles() {
+                if transfer.kind == ObjectKind::Channel
+                    && let Ok(Object::Channel(moved)) = arena.get_mut(transfer.id)
+                {
+                    moved.adjust_queued_in(false);
+                }
             }
             Ok(Some((message, received)))
         })?;
@@ -218,7 +254,7 @@ pub(crate) fn receive(
             Some((message, received)) => {
                 return deliver(&message, &received, pointer, handles_pointer);
             }
-            None => scheduler::block_current(Block::Message),
+            None => scheduler::block_current(Block::Message { deadline: u64::MAX }),
         }
     }
 }
@@ -248,4 +284,87 @@ fn deliver(
         ring3::copy_to_user(handles_pointer, encoded);
     }
     Ok(bytes.len() as u64 | ((count as u64) << 32))
+}
+
+/// `wait_any(handles, count, timeout)`: the index of the first endpoint
+/// with a message or without a peer.
+pub(crate) fn wait_any(
+    caller: ObjectId,
+    pointer: u64,
+    count: u64,
+    timeout: u64,
+) -> Result<u64, AxiomError> {
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_WAIT).contains(count))
+        .ok_or(AxiomError::InvalidArgument)?;
+    check_user_range(pointer, (count * 4) as u64, false)?;
+    let mut raw = [0u8; MAX_WAIT * 4];
+    let raw = raw
+        .get_mut(..count * 4)
+        .ok_or(AxiomError::InvalidArgument)?;
+    // SAFETY: the range was checked above to lie in the user window and be
+    // mapped user-readable in the caller's address space (U6, U7).
+    unsafe { ring3::copy_from_user(pointer, raw) };
+    let mut set = [Handle::from_raw(0); MAX_WAIT];
+    let (words, _) = raw.as_chunks::<4>();
+    for (word, handle) in words.iter().zip(set.iter_mut()) {
+        *handle = Handle::from_raw(u32::from_le_bytes(*word));
+    }
+    let set = set.get(..count).ok_or(AxiomError::InvalidArgument)?;
+    let deadline = match timeout {
+        FOREVER => FOREVER,
+        ticks => clock::ticks().saturating_add(ticks),
+    };
+    let slot = scheduler::current_slot();
+    loop {
+        // Every handle is checked on every pass, before anything waits.
+        let ready = with_own_handles(caller, |arena, handles| {
+            let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
+            for (&handle, id) in set.iter().zip(ids.iter_mut()) {
+                *id = handles.get(handle, ObjectKind::Channel, Rights::READ)?;
+            }
+            let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
+            let mut ready = None;
+            for (index, &id) in ids.iter().enumerate() {
+                let (peer, message) = match arena.get(id).map_err(arena_error)? {
+                    Object::Channel(endpoint) => (endpoint.peer(), endpoint.has_message()),
+                    _ => return Err(AxiomError::WrongKind),
+                };
+                if message || !ipc::is_live(arena, peer) {
+                    ready = Some(index);
+                    break;
+                }
+            }
+            if ready.is_none() {
+                scheduler::prepare_message_wait();
+            }
+            for &id in ids {
+                if let Ok(Object::Channel(endpoint)) = arena.get_mut(id) {
+                    match ready {
+                        Some(_) => endpoint.remove_waiter(slot),
+                        None => endpoint.add_waiter(slot),
+                    }
+                }
+            }
+            Ok(ready)
+        })?;
+        if let Some(index) = ready {
+            return Ok(index as u64);
+        }
+        if deadline != FOREVER && clock::ticks() >= deadline {
+            with_own_handles(caller, |arena, handles| {
+                for &handle in set {
+                    if let Ok(id) = handles.get(handle, ObjectKind::Channel, Rights::READ)
+                        && let Ok(Object::Channel(endpoint)) = arena.get_mut(id)
+                    {
+                        endpoint.remove_waiter(slot);
+                    }
+                }
+                Ok(())
+            })?;
+            return Err(AxiomError::TimedOut);
+        }
+        scheduler::block_current(Block::Message { deadline });
+    }
 }

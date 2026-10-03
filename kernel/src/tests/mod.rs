@@ -35,11 +35,14 @@ mod process;
     feature = "test-fat",
     feature = "test-fat-write",
     feature = "test-edit",
-    feature = "test-ipc"
+    feature = "test-ipc",
+    feature = "test-services"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
 mod sched;
+#[cfg(feature = "test-services")]
+mod services;
 #[cfg(feature = "test-spawn")]
 mod spawn;
 #[cfg(feature = "test-timer")]
@@ -63,7 +66,8 @@ use crate::console::println;
     feature = "test-fat",
     feature = "test-fat-write",
     feature = "test-edit",
-    feature = "test-ipc"
+    feature = "test-ipc",
+    feature = "test-services"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -92,7 +96,8 @@ pub struct Counts {
     feature = "test-fat",
     feature = "test-fat-write",
     feature = "test-edit",
-    feature = "test-ipc"
+    feature = "test-ipc",
+    feature = "test-services"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -142,7 +147,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-disk") as usize
     + cfg!(feature = "test-fat-write") as usize
     + cfg!(feature = "test-edit") as usize
-    + cfg!(feature = "test-ipc") as usize;
+    + cfg!(feature = "test-ipc") as usize
+    + cfg!(feature = "test-services") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -196,6 +202,8 @@ pub fn run() -> ! {
     edit::run();
     #[cfg(feature = "test-ipc")]
     ipc::run();
+    #[cfg(feature = "test-services")]
+    services::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

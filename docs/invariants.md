@@ -126,7 +126,9 @@ changing memory, paging, allocation, or interrupt code.
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
-  no other lock while it is held (D4).
+  no other lock while it is held (D4). The boot services' `RUNNING` lock
+  comes before `OBJECTS` (`services::reap` polls the service under it).
+
 ## Interrupt context
 
 - **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**
@@ -518,22 +520,29 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
 
 ## Channels
 
-Established in M17 (ADR 0020). The `message-queue` and `abi` host tests and
-the `ipc` and `service` QEMU cases check these rules.
+Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
+`message-queue` and `abi` host tests and the `ipc`, `services`, and
+`service` QEMU cases check these rules.
 
 - **X1 — Endpoints never keep each other alive, and nothing keeps itself
   alive.**
   - An endpoint's link to its peer is a generation-checked id, not a
     reference; a stale id means `PeerClosed`.
-  - Channel endpoints cannot be sent in messages (`WrongKind`), and no
-    other transferable kind holds references, so queues form no cycles.
-  - Endpoints reach another process only at `spawn` (H4, R3).
+  - An endpoint enters a queue only under X5's rules, which keep the
+    "queue holds endpoint" references acyclic, and no other transferable
+    kind holds references, so reference counting reclaims everything no
+    handle reaches.
+  - Endpoints reach another process at `spawn` (H4, R3) or in a message
+    (X5), with the rights sent and never more.
 - **X2 — Queued handles are owned, bounded, and released.**
   - A queued message owns one arena reference per handle it carries (O1).
   - `receive` moves them into the receiver's table, all or nothing;
     destroying the endpoint releases them (O3).
   - At most `QUEUE_MESSAGES x MAX_HANDLES` (16) per endpoint, within the
-    release chain's bound (checked at compile time).
+    release chain's bound (checked at compile time). Endpoints are nested
+    at most one level deep (X5), so one destruction releases at most a
+    process's handles, a child process's, an endpoint's queue, and the
+    queue of an endpoint queued in it: the release batch (72) covers that.
 - **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
   scheduler.**
   - A send to an endpoint, or its peer's destruction, sets its waiters'
@@ -547,8 +556,24 @@ the `ipc` and `service` QEMU cases check these rules.
   - `send` never blocks: a full queue is `Busy`.
   - A message that does not fit the receiver's buffers or table stays
     queued.
-  - Queues are allocated when the pair is created; `send` and `receive`
-    never allocate.
+  - Queues are allocated when the pair is created; `send`, `receive`, and
+    `wait_any` never allocate.
+- **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
+  endpoint `W` enters destination `D`'s queue only if `W` is not `D`,
+  `W`'s queue holds no endpoints, and `D` sits in no queue. Each endpoint
+  counts the endpoints its queue holds and the queued messages carrying
+  it; send, receive, and destruction keep both exact.
+- **X6 — `wait_any` waits on a bounded set and loses no wake.** At most 8
+  endpoints, each checked (slot, generation, kind, `READ`) on every pass
+  before the thread blocks. The thread registers on every endpoint, wakes
+  on any one's flag or its deadline, and is removed from every endpoint
+  when it returns. It takes nothing from any queue.
+- **X7 — A boot service is reached only through its connect endpoint.**
+  The kernel shell starts it; `usermode` grants the connect endpoint in
+  slot 2 (`WRITE` and `DUPLICATE`), and `sh` passes it on. When the
+  service ends, the kernel closes its process and the connect endpoint,
+  so its clients see `PeerClosed`. Kernel-test images start none unless a
+  test does.
 
 ## Programs and user spawn
 

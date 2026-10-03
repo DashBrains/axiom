@@ -88,6 +88,7 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         syscall::RECEIVE => ipc::receive(
             process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
         ),
+        syscall::WAIT_ANY => ipc::wait_any(process, frame.rdi, frame.rsi, frame.rdx),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

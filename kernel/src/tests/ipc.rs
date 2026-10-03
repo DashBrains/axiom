@@ -7,8 +7,8 @@
 //!   wrong kinds, and missing rights are refused, and nothing is queued.
 //!   A message that does not fit the reader's buffers stays queued.
 //! - **Transfers:** a file handle crosses with reduced rights and works;
-//!   rights not held, handles without `DUPLICATE`, endpoints, and invalid
-//!   handles are refused; a receiver with a full handle table keeps the
+//!   rights not held, handles without `DUPLICATE`, an endpoint sent into
+//!   its own queue (M18), and invalid handles are refused; a receiver with a full handle table keeps the
 //!   message queued.
 //! - **Exhaustion:** `channel` with one free handle slot, or one free arena
 //!   slot, fails with nothing created.
@@ -225,9 +225,9 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
         Err(AxiomError::AccessDenied),
     );
     c.expect(
-        "a channel endpoint cannot be sent",
+        "an endpoint cannot be sent into its own queue",
         p.send(a, b"", &[(b, Rights::READ)]),
-        Err(AxiomError::WrongKind),
+        Err(AxiomError::InvalidArgument),
     );
     c.expect(
         "an invalid handle is refused",
@@ -411,7 +411,10 @@ fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
 /// Waits until the thread in `slot` blocks on a channel.
 fn wait_blocked(slot: usize) {
     let deadline = clock::ticks() + 500;
-    while scheduler::state(slot) != ThreadState::Blocked(Block::Message) {
+    while !matches!(
+        scheduler::state(slot),
+        ThreadState::Blocked(Block::Message { .. })
+    ) {
         assert!(clock::ticks() < deadline, "the receiver never blocked");
         scheduler::kernel_yield();
     }

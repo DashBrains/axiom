@@ -108,7 +108,7 @@ impl Proxy {
     }
 
     /// The kernel's handle to the proxy process.
-    #[cfg(feature = "test-ipc")]
+    #[cfg(any(feature = "test-ipc", feature = "test-services"))]
     pub fn process(&self) -> Handle {
         self.context.handle()
     }
@@ -393,6 +393,26 @@ impl Proxy {
             Self::receive_args(endpoint, length, handles),
         )?;
         Ok(self.received(value))
+    }
+
+    /// The arguments of a `wait_any` on `endpoints` (written to `PATH_A`),
+    /// for `post`.
+    #[cfg(feature = "test-services")]
+    pub fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
+        let mut words = alloc::vec::Vec::new();
+        for handle in endpoints {
+            words.extend_from_slice(&handle.to_raw().to_le_bytes());
+        }
+        self.write(PATH_A, &words);
+        [PATH_A, endpoints.len() as u64, timeout, 0, 0]
+    }
+
+    /// Waits on `endpoints`; returns the ready index.
+    #[cfg(feature = "test-services")]
+    pub fn wait_any(&mut self, endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
+        let args = self.wait_any_args(endpoints, timeout);
+        self.call(syscall::WAIT_ANY, args)
+            .map(|index| index as usize)
     }
 
     pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {

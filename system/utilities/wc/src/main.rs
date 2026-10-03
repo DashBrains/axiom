@@ -1,12 +1,17 @@
 //! `wc <path>`: prints a file's lines, words, and bytes, as counted by the
-//! `wcd` service (M17, ADR 0020). It is the service's client:
+//! `wcd` service (M17, M18; ADR 0020, ADR 0021). It is the service's client:
 //!
 //! 1. it opens the file (`READ` and `DUPLICATE`, so it can pass it on);
-//! 2. it creates a channel, and starts `/bin/wcd` with one endpoint
-//!    (`READ` and `WRITE`; the service cannot pass it on);
+//! 2. it creates a channel and gets the service to serve the other end:
+//!    - if it was given the boot services' connect endpoint (slot 2), it
+//!      sends that end there (a *connect* request), reaching the running
+//!      service without being its parent;
+//!    - otherwise (or if no service answers there), it starts `/bin/wcd`
+//!      itself with that end (`READ` and `WRITE`; the service cannot pass
+//!      it on);
 //! 3. it sends a count request carrying the file with `READ` only;
-//! 4. it prints the reply, closes its endpoint (which ends the service),
-//!    and waits for the service to exit.
+//! 4. it prints the reply and closes its end. A service it started then
+//!    ends, and it waits for that.
 
 #![no_std]
 #![no_main]
@@ -14,7 +19,7 @@
 use core::fmt::Write;
 
 use user_runtime::abi::fs::NodeKind;
-use user_runtime::abi::process::{ExitStatus, Grant};
+use user_runtime::abi::process::{self, ExitStatus, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
 use user_runtime::{Out, Start};
 
@@ -22,6 +27,7 @@ user_runtime::main!(run);
 
 const VERSION: u8 = 1;
 const COUNT: u8 = 1;
+const CONNECT: u8 = 2;
 const REPLY_BYTES: usize = 26;
 
 fn run(start: &Start) -> u64 {
@@ -43,7 +49,7 @@ fn run(start: &Start) -> u64 {
             return 1;
         }
     };
-    let result = ask(directory, file);
+    let result = ask(directory, start.handle(process::SERVICES_SLOT), file);
     let _ = user_runtime::close(file);
     match result {
         Ok([lines, words, bytes]) => {
@@ -74,11 +80,24 @@ enum Failure {
     Exit(ExitStatus),
 }
 
-/// Starts `wcd`, asks it to count `file`, and waits for it to end.
-fn ask(directory: Handle, file: Handle) -> Result<[u64; 3], Failure> {
+/// Asks the running service (through `services`), or a `wcd` of its own, to
+/// count `file`.
+fn ask(directory: Handle, services: Option<Handle>, file: Handle) -> Result<[u64; 3], Failure> {
     if user_runtime::stat(file).map_err(Failure::Channel)?.kind == NodeKind::Directory {
         // The service answers WrongKind for a directory too; say it plainly.
         return Err(Failure::Service(AxiomError::IsDirectory));
+    }
+    if let Some(services) = services {
+        match connected(services) {
+            Ok(client) => {
+                let answer = request(client, file);
+                let _ = user_runtime::close(client);
+                return answer;
+            }
+            // No service behind the endpoint: start one below.
+            Err(AxiomError::PeerClosed) => {}
+            Err(error) => return Err(Failure::Channel(error)),
+        }
     }
     let (client, service) = user_runtime::channel().map_err(Failure::Channel)?;
     let started = start_service(directory, service);
@@ -100,6 +119,24 @@ fn ask(directory: Handle, file: Handle) -> Result<[u64; 3], Failure> {
         Ok(ExitStatus::Exited(0)) => Ok(counts),
         Ok(status) => Err(Failure::Exit(status)),
         Err(error) => Err(Failure::Channel(error)),
+    }
+}
+
+/// A channel whose other end the running service now serves.
+fn connected(services: Handle) -> Result<Handle, AxiomError> {
+    let (client, service) = user_runtime::channel()?;
+    let grant = Grant {
+        handle: service,
+        rights: Rights::READ | Rights::WRITE,
+    };
+    let sent = user_runtime::send(services, &[VERSION, CONNECT], &[grant]);
+    let _ = user_runtime::close(service);
+    match sent {
+        Ok(()) => Ok(client),
+        Err(error) => {
+            let _ = user_runtime::close(client);
+            Err(error)
+        }
     }
 }
 

@@ -97,16 +97,20 @@ axiom>
 | `rmdir <path>` | Remove an empty directory |
 | `stat <path>` | Print a node's kind and size |
 | `sync` | Make every change on `/disk` durable and mark it cleanly unmounted |
-| `wc <path>` | Print a file's lines, words, and bytes, as counted by the `wcd` service |
+| `wc <path>` | Print a file's lines, words, and bytes, as counted by the running `wcd` service |
 | `hello` | Print `hello from user mode` and exit with 42 |
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
 Programs run from `sh` get the console and the base directory with `READ`,
 `WRITE`, and `DUPLICATE`, so they can pass them on to programs they start.
-`wc` is the client of the first user-space service (ADR 0020): it creates
-a channel, starts `/bin/wcd` with one endpoint, sends the file over the
-channel with `READ` only, and prints the answer. `wcd` holds nothing but
-its endpoint and what clients send it.
+When the kernel shell starts, it starts the boot service, `/bin/wcd`
+(`Axiom: services: wcd started`; ADR 0021). Programs started by `usermode`,
+and by `sh`, get its connect endpoint in grant slot 2. `wc` creates a
+channel, sends one end to the connect endpoint, sends the file over its own
+channel with `READ` only, and prints the answer; without slot 2 it starts a
+`wcd` of its own. `wcd` holds nothing but its endpoints and what clients
+send it, serves up to 7 clients at once (`wait_any`), and disconnects
+clients that stop reading.
 
 Files outside `/disk` live in memory and are lost at reboot. `/disk` is the
 FAT32 volume, and what `sh` writes there persists:
@@ -189,7 +193,8 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `ipc` | 49 checks on channels from ring 3 (the syscall proxy): messages both ways and in order, the 4-message queue limit (`Busy`), refusals (oversized payloads, too many handles, bad pointers, wrong kinds, missing rights) that queue nothing, messages that do not fit staying queued, file handles transferred with reduced rights, every transfer refusal (rights not held, no `DUPLICATE`, endpoints, invalid handles), a full receiver table, `channel` with one free handle or arena slot; between two processes, a blocked receiver off the CPU until a message arrives, `PeerClosed` on the peer's death, messages delivered before it, and queued handles released with their endpoint; the `wcd` service counting a transferred file, refusing a bad request, ending cleanly when its client closes, leaves early, or faults, and its death waking a blocked client; counts at baseline | 33 |
-| `service` | Interactive: `wc` through `sh` on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
+| `services` | 42 checks: `wait_any` (readiness by message or peer death, nothing taken, polling and timeouts, refused sets, a blocked waiter off the CPU until another process sends); endpoints sent in messages, every transfer rule's refusal (including the cycle), queued endpoints destroyed once no handle reaches them, and a two-level release chain; the boot service with concurrent clients, a killed client, a client that stops reading, the connection limit, `wc` reaching it with no thread to start its own, and its stop waking its clients; counts at baseline | 33 |
+| `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 
 The `fat-write`, `persist`, and `editor` cases boot more than once against
@@ -260,7 +265,7 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
   src/objects/              object arena, kernel handles, object lifetimes
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/ipc/                  channel endpoints: pairs, queued handles, waiter wakeups
-  src/process/              processes, user layout, ring-0 stacks, program loading
+  src/process/              processes, user layout, ring-0 stacks, program loading, boot services
   src/console/              serial console, input ring, recovery shell
   src/filesystem/           the RAM root with the FAT32 volume mounted at /disk, and its sync points
   src/devices/              PCI scan, block-device binding (MMIO, DMA, polling)
