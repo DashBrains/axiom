@@ -12,8 +12,9 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M17 are complete: the 0.2
-and 0.3 horizons are closed, and 0.4 has begun with channel IPC. A user-space shell, tools, and a full-screen
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M18 are complete: the 0.2
+and 0.3 horizons are closed, and 0.4 has channel IPC and a long-lived,
+multi-client user-space service. A user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -36,8 +37,8 @@ current system provides:
   child;
 - ring 3 behind an `int 0x80` syscall gate: `write`, `exit`, `close`,
   `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`,
-  `wait`, `sync`, and `channel`, `send`, and `receive`, all with validated
-  handles and pointers; x87/SSE disabled in ring 3;
+  `wait`, `sync`, `channel`, `send`, `receive`, and `wait_any`, all with
+  validated handles and pointers; x87/SSE disabled in ring 3;
 - interrupt-driven serial input, with blocking console `read`;
 - an in-kernel VFS (the host-tested `vfs` crate) with one bounded, writable
   RAM file system, reached only through `File` and `Directory` handles;
@@ -60,18 +61,20 @@ current system provides:
   an independent reader, and runs the kernel's structural check on it;
 - `edit`, a full-screen editor whose logic (`edit-core`) is host-tested;
   it saves through a temporary file, a rename, and a sync (ADR 0019);
-- channels (ADR 0020): connected pairs of endpoint objects carrying up to
-  256 bytes and 4 handles per message (copied like `spawn` grants), 4
-  messages per endpoint, with `PeerClosed` when the other end is gone;
-  a receiver blocks on one endpoint at a time, and endpoints themselves
-  travel only at `spawn`;
-- `wcd`, the first user-space service, reached only through its channel,
-  with `wc` as its client;
-- 230 host tests and 30 deterministic QEMU cases, three of them multi-boot,
+- channels (ADR 0020, ADR 0021): connected pairs of endpoint objects
+  carrying up to 256 bytes and 4 handles per message (copied like `spawn`
+  grants), 4 messages per endpoint, with `PeerClosed` when the other end is
+  gone; endpoints travel in messages under three rules that rule out
+  reference cycles; `wait_any` waits on up to 8 endpoints with a timeout
+  (`TimedOut`);
+- a boot service: the kernel shell starts `wcd` and keeps its connect
+  endpoint, which `usermode` and `sh` pass in grant slot 2; `wcd` serves up
+  to 7 clients on their own channels, and `wc` is its client;
+- 230 host tests and 31 deterministic QEMU cases, three of them multi-boot,
   which also pass in an Ubuntu 24.04 container matching the CI runner.
 
-M18 is the next milestone: what a long-lived, multi-client service needs,
-before the network stack is built as one. It is **not implemented**.
+M19 is the next milestone: the VirtIO network device, with frames handed to
+a user-space service. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -181,7 +184,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M17. The earlier full list is under "Lessons
+These are hard-won facts from M0–M18. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -439,6 +442,21 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Checks repeated for safety hide each other from mutation tests:**
   `receive` checks `READ` before validating memory and again under the
   lock, so only removing both is observable. Record such pairs.
+- **State in the kernel that rules depend on needs tests in both
+  directions (M18).** The endpoint-transfer counts (`holds`, `queued_in`)
+  were first tested only where they rise; mutations that never lowered
+  them passed. Test that each count comes back down on every path that
+  lowers it (receive, destruction).
+- **Proving which path a program took:** make the other path impossible.
+  `wc` was shown to use the running service by leaving it exactly one free
+  ring-0 stack, so starting its own `wcd` would have failed.
+- **Boot services change the interactive images only.** The kernel shell
+  starts them, so `objects` and `mem` in the `shell`, `userland`, and
+  `service` cases include the service; kernel-test images (which keep
+  exact baselines, such as `spawn`'s "every ring-0 stack") start none
+  unless a test calls `services::start`.
+- **A user program cannot read the tick count**, so every timeout in the
+  ABI is relative.
 - **The nearly-full image already has a `filler.bin`** (the file that makes
   it nearly full). Creating that name with truncation frees the volume;
   tests use other names.
@@ -471,7 +489,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M15 | Writable FAT32 with persistence and recovery rules | Complete (`3e09cae`) |
 | M16 | User-space text editor | Complete (`875ac3a`) |
 | M17 | Channel IPC with handle transfer, proven by a user-space service | Complete (`7add3af`) |
-| M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Not started |
+| M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Complete (`fe1d04c`) |
 | M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Not started |
 | M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Not started |
 | M21 | Network service: UDP, DHCP, and DNS | Not started |
@@ -493,7 +511,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show 61a2c7b:docs/BUILD_SPEC.md`, M15 in
 `git show 8902fbc:docs/BUILD_SPEC.md`, M16 in
 `git show b060cc3:docs/BUILD_SPEC.md`, M17 in
-`git show 6c99006:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 6c99006:docs/BUILD_SPEC.md`, M18 in
+`git show b611249:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -503,6 +522,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M18 — multi-source waits, endpoint transfer, services | `wait_any` (23) over up to 8 endpoints with a relative timeout (`TimedOut`, error 19); endpoint transfer under three rules (not into its own queue, no endpoints in the sent endpoint's queue, destination not queued), with per-endpoint counts, provably acyclic and one level deep; release batch 72; boot services started by the kernel shell, reached through `SERVICES_SLOT` (2), reported and closed when they end; `wcd` serving 7 clients at once and disconnecting slow ones; `wc` connecting through slot 2; QEMU case `services` (42 checks) | ADR 0021, invariants X5–X7 |
 | M17 — channel IPC and a first service | Channel endpoints as arena objects linked by generation-checked ids; `channel` (20), `send` (21, never blocks, `Busy` when full), `receive` (22, blocks; `PeerClosed`, error 18); 256-byte, 4-handle messages, 4 per endpoint, queues allocated at creation (`kernel/message-queue`, host-tested); handle transfer with `spawn`'s rules, all-or-nothing receive, queued handles released with their endpoint; endpoints not sendable (no cycles); `Block::Message` with per-slot wake flags; `wcd` service and `wc` client; `sh` grants `DUPLICATE`; QEMU cases `ipc` (49 checks) and `service` | ADR 0020, invariants X1–X4 |
 | M16 — user-space text editor | `edit` (`user-edit`) with host-tested `edit-core` (text buffer, escape-sequence decoder, ANSI frames on a fixed 80x24 terminal, editing state machine, load/save through a `Storage` trait; 29 host tests); a static 64 KiB buffer through `user_runtime::Region`; saves via an exclusive temporary file, a rename, and a sync, leaving the file unchanged on failure, with distinct `NoSpace`/`Io`/`Unsupported` messages; a two-step quit for unsaved changes; raw-key harness steps; QEMU cases `edit` (29 checks, kernel-injected keys, full-disk, failing-device, and read-only saves) and `editor` (two interactive boots) | ADR 0019, invariant R6 |
 | M15 — writable FAT32 and persistence | `fat32` writes in a documented order (overwrite, extend, create with long names and aliases, truncate, delete, `mkdir`/`rmdir`, rename with replace and directory moves), mirrored FATs, FSInfo marked unknown, an exact free count, and a structural `check`; the FAT clean flag, read-only mounts of unclean volumes, and degraded volumes after failures; `Busy` for open nodes; `sync` (19), with syncs on the last close of a written file, namespace changes, and `reboot`; programs `rm`, `rmdir`, `sync`; `mkfatdisk --nearly-full` and `--check`; multi-boot harness cases with host checks between boots, and a per-boot UEFI variable store; QEMU cases `fat-write` (63 checks plus an unclean read-only boot) and `persist` (the acceptance) | ADR 0018, invariants V12–V15 |
@@ -510,88 +530,32 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M18 inherits, which its plan below accounts for:
-- **A receiver waits on one endpoint.** `receive` registers the thread's
-  slot in that endpoint's waiter mask and blocks on `Block::Message`; any
-  send to it, or its peer's destruction, sets the slot's wake flag (X3).
-  Waiting on several endpoints can reuse the flag: register on each, wake
-  on any, and deregister (or tolerate stale bits, which only cause
-  spurious wakes that a re-check absorbs).
-- **Endpoints cannot be sent** (`WrongKind`): an endpoint queued in its own
-  peer, or in a longer cycle of queues, would keep itself alive. Allowing
-  transfer needs a rule that makes such cycles impossible or harmless,
-  with a proof and tests.
-- **Bounds:** a destroyed endpoint releases at most 16 queued handles into
-  a release batch of 18 (checked at compile time). Endpoints in queues add
-  to what a destruction can release, and an endpoint released from a queue
-  may itself hold queued handles: a release chain, not just a batch.
-  64 objects in the arena, 16 handles per process.
-- **Services today live as long as one client.** `wcd` serves the one
-  channel it was started with and exits on `PeerClosed`. There is no way
-  for an unrelated program to reach a running service: grants are the only
-  path, and `usermode` and `sh` pass exactly two (console and directory)
-  of the four `spawn` allows.
-- **`send` never blocks** (`Busy` when the peer's queue is full), so a
-  service answering many clients must handle a slow client without
-  stalling the others.
-- **ABI numbering (rule 9):** the next syscall is 23 and the next error
-  code 19.
-- **Tests:** the proxy's `post`/`finish`, `ipc::kernel_pair`, and
-  `process::close_in` (see the engineering notes); `wc`/`wcd` and the
-  `ipc` case are the models.
-
----
-
-## M18 — waiting on several channels, endpoint transfer, and a multi-client service
-
-### Prerequisite
-
-M17's `ipc` and `service` cases pass on macOS and in the Linux container.
-
-### Scope
-
-- **Waiting on several sources:** one call that blocks until any of a
-  bounded set of channel endpoints has a message or has lost its peer, and
-  says which. Design it so the frame handle of M19's network driver can
-  join the set later. Bound the set and the work per wake; keep the
-  no-lost-wakeup rule (X3) and the scheduler's independence from `OBJECTS`.
-- **Endpoint transfer:** allow channel endpoints in messages with a rule
-  that keeps reference cycles from leaking. For example: refuse sending an
-  endpoint through its own channel, and release an endpoint's queued
-  endpoints when it loses its last *handle*, not only its last reference;
-  or another rule recorded with its proof. Release chains (endpoints
-  inside endpoints) must stay bounded or iterative.
-- **Reaching a long-lived service:** choose how an unrelated program gets a
-  first channel to a running service without a general naming service: for
-  example, a well-known grant slot that `usermode` and `sh` pass on,
-  holding a "connect" endpoint to which a client sends a fresh endpoint of
-  its own. Record the convention (ADR 0015's slots, rule 9 if the ABI
-  changes).
-- **Prove it with a multi-client service:** turn `wcd` (or a new service)
-  into a long-lived one that serves several clients at once on their own
-  channels, keeps serving when one client dies or stalls (its replies
-  fail with `Busy` or `PeerClosed`), and releases everything a client
-  left.
-- Record the ABI and invariants (extend X1–X4) in an ADR.
-
-### Acceptance
-
-- Two or more clients use one running service concurrently through their
-  own channels; killing one, or one that stops reading, does not stall
-  the others.
-- A program started from `sh` reaches the service through the chosen
-  convention, without being its parent.
-- Endpoints sent in messages work, rights never grow, and the cycles the
-  rule addresses are tested: their objects are destroyed when no handle
-  can reach them (counts back at baseline).
-- The multi-wait call is refused with defined errors for bad handles,
-  wrong kinds, missing rights, and over-large sets, before it blocks.
-
-### Stop before
-
-Shared memory or submission/completion rings, a general naming or
-discovery service, device grants for user-space drivers, moving the VFS or
-drivers out of the kernel, or networking.
+What M19 inherits, which its plan below accounts for:
+- **`wait_any` accepts only channel endpoints.** Readiness is "a message is
+  queued, or the peer is gone"; waiters register a slot bit on each object
+  and wake on that slot's flag, set under `OBJECTS` (X3, X6). A frame
+  handle can join the set by keeping the same contract: a waiter mask, a
+  readiness test, and wakes from wherever frames arrive, which for a
+  polled device is a kernel task on timer ticks, not an interrupt handler
+  (I1).
+- **Channels copy small messages.** 256 bytes and 4 handles per message, 4
+  per endpoint, no shared memory. An Ethernet frame (up to 1,514 bytes)
+  does not fit one message, so frames need their own path (a device
+  object with its own send and receive syscalls is the natural fit), and
+  the copy cost per frame is a design input.
+- **Boot services:** the kernel shell starts services and keeps their
+  handles; `usermode` and `sh` pass one connect endpoint in slot 2. The
+  network service can be started the same way, holding the frame handle
+  as its grant; reaching it from programs is M20's question (a second
+  slot, or a broker behind the connect endpoint).
+- **The block driver's lessons apply** (ADR 0016): validated completions,
+  reset on timeout or malformed completion, DMA pages owned by the driver,
+  bounded polling, and fault injection behind the driver crate's
+  `testing` feature.
+- **Capacities:** 8 user threads (the boot service holds one), 64 objects,
+  16 handles per process; the DMA window holds 256 pages.
+- **ABI numbering (rule 9):** the next syscall is 24 and the next error
+  code 20.
 
 ---
 
@@ -619,12 +583,13 @@ networking roadmap before starting.
   or grow it deliberately.
 - Implement one VirtIO network device supported by the CI QEMU version.
 - **Hand frames to user space.** The driver serves raw frames to exactly
-  one privileged client, the network service, through a handle it can wait
-  on beside its client channels (M18): for example, a kernel-owned channel
-  endpoint carrying frames, or a device object with its own send and
-  receive. Decide in this milestone's ADR, with the copy cost per frame
-  (no shared memory yet), who may hold the handle, and how the service is
-  started (by the kernel at boot, or by `usermode`).
+  one privileged client, the network service, through a handle that
+  `wait_any` accepts beside channel endpoints (same readiness and wake
+  contract, X6). A channel cannot carry a frame (256-byte messages), so
+  expect a device object with its own send and receive. Decide in this
+  milestone's ADR the copy cost per frame (no shared memory yet), who may
+  hold the handle, and how its holder is started (as a boot service, like
+  `wcd`, or by `usermode`).
 - Add bounded RX/TX buffer pools with explicit device/kernel ownership.
 - Validate descriptor lengths and device-written metadata before use.
 - Add deterministic QEMU network configuration isolated from the public
@@ -668,8 +633,10 @@ M19 reliably exchanges raw frames.
 - IPv4 parsing/serialization with checksum validation, length checks, TTL, and
   a deliberately limited fragmentation policy (initially reject fragments).
 - ICMP echo request/reply and a user-space `ping` tool, a client of the
-  network service, which it reaches through the convention M18 chose for
-  long-lived services.
+  network service. Programs reach boot services through the connect
+  endpoint in slot 2 (ADR 0021), which has one service behind it today:
+  decide whether the network service gets a second slot or a broker
+  serves both behind one connect endpoint.
 - Define the service's protocol (versioned messages, limits, failure
   semantics: peer death, cancellation, backpressure) in an ADR; later
   milestones extend it.
@@ -892,9 +859,10 @@ frames. So, decided after M17, it runs from the start as a user-space
 network service (M20–M22) that holds the driver's frame handle and serves
 programs over channels.
 
-M17 showed what that needs first, which M18 adds: a service must wait on
-several sources at once (its clients and the device), and each client must
-get its own channel (endpoint transfer, without reference cycles).
+M17 showed what that needs first, and M18 added it: a service waits on
+several sources at once (`wait_any`), each client gets its own channel
+(endpoint transfer, without reference cycles), and programs reach a boot
+service through a connect endpoint in grant slot 2.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), TLS and certificate validation (M24), and the Git client
