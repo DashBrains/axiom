@@ -1,0 +1,12 @@
+[package]
+name = "virtio-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "VirtIO 1.x modern PCI transport and split virtqueue shared by Axiom's device drivers"
+
+[features]
+# Fault injection (forged completions) for drivers' kernel tests.
+testing = []
+
+[dependencies]

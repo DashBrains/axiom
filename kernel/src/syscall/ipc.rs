@@ -14,6 +14,7 @@ use object_arena::ObjectId;
 
 use super::{check_user_range, user_handle, with_own_handles};
 use crate::arch::ring3;
+use crate::devices;
 use crate::ipc::{self, Message, Transfer};
 use crate::objects::{Object, arena_error};
 use crate::scheduler::{self, Block, clock};
@@ -319,19 +320,31 @@ pub(crate) fn wait_any(
     let slot = scheduler::current_slot();
     loop {
         // Every handle is checked on every pass, before anything waits.
+        let mut polls_device = false;
         let ready = with_own_handles(caller, |arena, handles| {
             let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
             for (&handle, id) in set.iter().zip(ids.iter_mut()) {
-                *id = handles.get(handle, ObjectKind::Channel, Rights::READ)?;
+                let (kind, _, _) = handles.resolve(handle)?;
+                if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
+                    return Err(AxiomError::WrongKind);
+                }
+                *id = handles.get(handle, kind, Rights::READ)?;
             }
             let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
             let mut ready = None;
             for (index, &id) in ids.iter().enumerate() {
-                let (peer, message) = match arena.get(id).map_err(arena_error)? {
-                    Object::Channel(endpoint) => (endpoint.peer(), endpoint.has_message()),
+                let now = match arena.get(id).map_err(arena_error)? {
+                    Object::Channel(endpoint) => {
+                        endpoint.has_message() || !ipc::is_live(arena, endpoint.peer())
+                    }
+                    // A polled device (M19): `NET` comes after `OBJECTS`.
+                    Object::NetDevice => {
+                        polls_device = true;
+                        devices::net::ready()
+                    }
                     _ => return Err(AxiomError::WrongKind),
                 };
-                if message || !ipc::is_live(arena, peer) {
+                if now {
                     ready = Some(index);
                     break;
                 }
@@ -355,7 +368,7 @@ pub(crate) fn wait_any(
         if deadline != FOREVER && clock::ticks() >= deadline {
             with_own_handles(caller, |arena, handles| {
                 for &handle in set {
-                    if let Ok(id) = handles.get(handle, ObjectKind::Channel, Rights::READ)
+                    if let Ok((_, _, id)) = handles.resolve(handle)
                         && let Ok(Object::Channel(endpoint)) = arena.get_mut(id)
                     {
                         endpoint.remove_waiter(slot);
@@ -365,6 +378,12 @@ pub(crate) fn wait_any(
             })?;
             return Err(AxiomError::TimedOut);
         }
-        scheduler::block_current(Block::Message { deadline });
+        // The device has no interrupt to wake a waiter: poll it again
+        // after `POLL_TICKS` (ADR 0022).
+        let wake = match polls_device {
+            true => deadline.min(clock::ticks().saturating_add(devices::net::POLL_TICKS)),
+            false => deadline,
+        };
+        scheduler::block_current(Block::Message { deadline: wake });
     }
 }

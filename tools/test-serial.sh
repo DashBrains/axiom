@@ -75,6 +75,12 @@
 #                 peer's death, queued handles released with their endpoint,
 #                 and the wcd service's answers, clean ends, and death;
 #                 counts at baseline (33)
+#   net           the VirtIO network device from ring 3, against netpeer on
+#                 QEMU's dgram netdev: the MAC, exact echoes of short,
+#                 minimum, and full-size frames, refusals, `wait_any` on the
+#                 device, a 40-frame burst that fills the 16 receive buffers
+#                 and then arrives whole and in order, and an injected
+#                 malformed completion; counts at baseline (33)
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
 #                 cycles, and the boot service: concurrent clients, a
@@ -125,14 +131,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -154,6 +160,9 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 readonly shell_prompt="axiom> "
+# UDP ports for the `net` case: QEMU's end and netpeer's.
+readonly guest_port=47201
+readonly peer_port=47202
 
 resolve_qemu_env
 # The shared FAT32 volume is rebuilt once per run (prepare_data_disk).
@@ -218,11 +227,25 @@ run_qemu() {
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
     prepare_firmware_vars "target/test-ovmf-vars-$session.fd"
+    # The `net` case gets a VirtIO NIC whose only neighbor is netpeer, over
+    # QEMU's dgram netdev on 127.0.0.1 (ADR 0023).
+    local net_args=() peer_pid=""
+    if [[ "$session" == net ]]; then
+        cargo build -q -p netpeer
+        target/debug/netpeer --listen "127.0.0.1:$peer_port" --guest "127.0.0.1:$guest_port" \
+            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" &
+        peer_pid=$!
+        net_args=(
+            -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$guest_port,remote.type=inet,remote.host=127.0.0.1,remote.port=$peer_port"
+            -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
+        )
+    fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
         "${firmware_vars_args[@]}" \
         -drive "format=raw,file=$image" \
         "${data_disk_args[@]}" \
+        ${net_args[@]+"${net_args[@]}"} \
         -display none \
         -monitor none \
         "${serial_args[@]}" \
@@ -256,6 +279,11 @@ run_qemu() {
     wait "$qemu_pid" || status=$?
     qemu_pid=""
     stop_background
+    if [[ -n "$peer_pid" ]]; then
+        # It exits on the guest's quit frame; otherwise end it now.
+        kill "$peer_pid" 2>/dev/null || true
+        wait "$peer_pid" 2>/dev/null || true
+    fi
     if interactive; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
@@ -691,7 +719,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 1
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 1
             expect_lines '^usage: usermode <program> \[arguments\]$' 1
             expect_lines '^usermode: no program named nosuch in /bin$' 1
             expect_lines '^pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2}\.[0-9a-f]{2}$' 7
@@ -761,7 +789,7 @@ check_case() {
             # leaked: the same objects line, and the same frames in use.
             expect_lines '^(axiom> )?Axiom user shell$' 2
             expect_lines '^usermode: exited with 0$' 2
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 2
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 2
             local frames
             frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
             if ((frames != 1)); then
@@ -908,6 +936,24 @@ check_case() {
             expect_lines '^test ipc: 49 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
+        net)
+            expect_status "$status_success"
+            expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed$' 1
+            expect_lines '^(axiom[$>] )*net: .* ok$' 28
+            expect_lines '^test net: 28 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The peer's side: echoes, the 40-frame burst, and the quit.
+            local peer_log="target/test-netpeer-$session.log"
+            if ! grep -q -x 'burst 19 -> 40 frames' "$peer_log"; then
+                fail_case "netpeer never sent the burst"
+            fi
+            if ! grep -q -x 'quit' "$peer_log"; then
+                fail_case "netpeer never got the quit frame"
+            fi
+            if grep -q '^other ' "$peer_log"; then
+                fail_case "the guest sent frames that are not test frames"
+            fi
+            ;;
         services)
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*services: .* ok$' 42
@@ -924,7 +970,7 @@ check_case() {
             expect_next '^axiom\$ wc$' 'usage: wc <path>' 'sh: wc exited with 2'
             # Nothing outlives the session but the boot service (its
             # process and the kernel's connect endpoint).
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1\); 9 objects live$' 2
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             ;;
         editor)

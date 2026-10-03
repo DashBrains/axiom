@@ -247,6 +247,8 @@ dependencies = [
  "spin",
  "vfs",
  "virtio-blk",
+ "virtio-core",
+ "virtio-net",
  "x86_64",
 ]
 
@@ -313,6 +315,10 @@ dependencies = [
  "elf-check",
  "initramfs",
 ]
+
+[[package]]
+name = "netpeer"
+version = "0.1.0"
 
 [[package]]
 name = "object-arena"
@@ -594,6 +600,20 @@ dependencies = [
 [[package]]
 name = "virtio-blk"
 version = "0.1.0"
+dependencies = [
+ "virtio-core",
+]
+
+[[package]]
+name = "virtio-core"
+version = "0.1.0"
+
+[[package]]
+name = "virtio-net"
+version = "0.1.0"
+dependencies = [
+ "virtio-core",
+]
 
 [[package]]
 name = "volatile"

@@ -112,7 +112,7 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
     let handles = stats.handles;
     let _ = writeln!(
         inv.out,
-        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}, file {}, directory {}); {} objects live",
+        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}, file {}, directory {}, net device {}); {} objects live",
         handles.in_use,
         handles.capacity,
         handles.count(ObjectKind::Console),
@@ -124,6 +124,7 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
         handles.count(ObjectKind::AddressSpace),
         handles.count(ObjectKind::File),
         handles.count(ObjectKind::Directory),
+        handles.count(ObjectKind::NetDevice),
         stats.live_objects
     );
 }
@@ -198,6 +199,9 @@ fn devices_command(inv: &mut Invocation<'_, Kernel>) {
         Some(info) => writeln!(inv.out, "block: {info}"),
         None => writeln!(inv.out, "block: none"),
     };
+    if let Some(info) = devices::net::info() {
+        let _ = writeln!(inv.out, "net: {info}");
+    }
     if let Ok(stats) = memory::stats() {
         let _ = writeln!(
             inv.out,

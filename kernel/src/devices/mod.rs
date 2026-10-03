@@ -1,5 +1,5 @@
-//! Devices (M13; ADR 0016): PCI discovery at boot, and the one block
-//! device the kernel drives.
+//! Devices (M13, M19; ADR 0016, ADR 0022): PCI discovery at boot, and the
+//! block and network devices the kernel drives.
 //!
 //! The kernel-resident pieces are scaffolding until drivers can run as
 //! services (ARCHITECTURE §11): the PCI logic lives in the host-tested
@@ -13,6 +13,8 @@ use crate::arch::PciConfig;
 use crate::console::println;
 
 pub mod block;
+pub mod net;
+pub mod virtio;
 
 /// Most PCI functions recorded.
 pub const MAX_FUNCTIONS: usize = 32;
@@ -61,6 +63,12 @@ pub fn init() {
     match block::probe() {
         Ok(info) => println!("Axiom: block: {info}"),
         Err(error) => println!("Axiom: block: none ({error:?})"),
+    }
+    // Only images run with a network device mention one.
+    match net::probe() {
+        Ok(info) => println!("Axiom: net: {info}"),
+        Err(net::NetError::NoDevice) => {}
+        Err(error) => println!("Axiom: net: not bound ({error:?})"),
     }
 }
 

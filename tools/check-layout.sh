@@ -29,11 +29,11 @@ allowed_in() {
     case "$1" in
         kernel) echo "src handle-table object-arena message-queue" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities" ;;
-        drivers) echo "storage network usb display" ;;
+        drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native libc posix linux-compat" ;;
         sdk) echo "c rust cpp" ;;
         protocols) echo "kernel-abi filesystem device process network" ;;
-        tools) echo "boot-image mkinitramfs mkdatadisk mkfatdisk package-manager debugger" ;;
+        tools) echo "boot-image mkinitramfs mkdatadisk mkfatdisk netpeer package-manager debugger" ;;
         tests) echo "kernel services compatibility integration" ;;
         *) echo "" ;;
     esac

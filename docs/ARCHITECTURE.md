@@ -320,6 +320,7 @@ system/                user-space system components
   device-manager/  logging/  shell/  utilities/
 drivers/               device-class implementations
   storage/  network/  usb/  display/
+  virtio/              the VirtIO transport and virtqueue they share
 runtime/               language and compatibility runtimes
   native/  libc/  posix/  linux-compat/
 sdk/                   public language bindings and tools
@@ -327,7 +328,7 @@ sdk/                   public language bindings and tools
 protocols/             contracts: the kernel ABI and service protocols
   kernel-abi/  filesystem/  device/  process/  network/
 tools/                 host tools (one crate per directory) and *.sh scripts
-  boot-image/  mkinitramfs/  mkdatadisk/  mkfatdisk/  package-manager/
+  boot-image/  mkinitramfs/  mkdatadisk/  mkfatdisk/  netpeer/  package-manager/
   debugger/
 tests/                 host-driven tests that span components
   kernel/  services/  compatibility/  integration/

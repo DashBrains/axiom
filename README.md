@@ -58,7 +58,7 @@ axiom>
 | `uptime` | Timer ticks and seconds since the timer started |
 | `objects` | Kernel handle-table statistics (slots in use, count per kind) and live objects |
 | `usermode <program> [arguments]` | Start `/bin/<program>` in its own address space with the console and the root directory (`usermode: started`), and report its exit (`usermode: exited with N`). The program owns the console until it exits. One child at a time |
-| `devices` | PCI functions (address, vendor:device, class), the block device's state, and MMIO/DMA page counts |
+| `devices` | PCI functions (address, vendor:device, class), the block and network devices' state, and MMIO/DMA page counts |
 | `sector <n>` | Read one sector of the data disk and show its first 16 bytes (read-only) |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
 
@@ -193,6 +193,7 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `ipc` | 49 checks on channels from ring 3 (the syscall proxy): messages both ways and in order, the 4-message queue limit (`Busy`), refusals (oversized payloads, too many handles, bad pointers, wrong kinds, missing rights) that queue nothing, messages that do not fit staying queued, file handles transferred with reduced rights, every transfer refusal (rights not held, no `DUPLICATE`, endpoints, invalid handles), a full receiver table, `channel` with one free handle or arena slot; between two processes, a blocked receiver off the CPU until a message arrives, `PeerClosed` on the peer's death, messages delivered before it, and queued handles released with their endpoint; the `wcd` service counting a transferred file, refusing a bad request, ending cleanly when its client closes, leaves early, or faults, and its death waking a blocked client; counts at baseline | 33 |
+| `net` | 28 checks on the VirtIO network device from ring 3, against `netpeer` (a host process on QEMU's `dgram` netdev, ADR 0023): the MAC; exact echoes of short, minimum, and full-size frames; refused sizes, pointers, kinds, and rights; a frame that does not fit staying; `wait_any` on the device beside a channel, and a waiter blocked on it woken by a frame; a 40-frame burst left unread filling exactly the 16 receive buffers, then arriving whole and in order; an injected malformed completion failing the device (`Io`) until re-initialized; counts at baseline. The peer's log must show the burst, the quit, and no stray frames | 33 |
 | `services` | 42 checks: `wait_any` (readiness by message or peer death, nothing taken, polling and timeouts, refused sets, a blocked waiter off the CPU until another process sends); endpoints sent in messages, every transfer rule's refusal (including the cycle), queued endpoints destroyed once no handle reaches them, and a two-level release chain; the boot service with concurrent clients, a killed client, a client that stops reading, the connection limit, `wc` reaching it with no thread to start its own, and its stop waking its clients; counts at baseline | 33 |
 | `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
@@ -268,14 +269,16 @@ kernel/                     the kernel crate (always built for x86_64-unknown-no
   src/process/              processes, user layout, ring-0 stacks, program loading, boot services
   src/console/              serial console, input ring, recovery shell
   src/filesystem/           the RAM root with the FAT32 volume mounted at /disk, and its sync points
-  src/devices/              PCI scan, block-device binding (MMIO, DMA, polling)
+  src/devices/              PCI scan, block and network device binding (MMIO, DMA, polling)
   src/tests/                QEMU test cases (test images only)
   handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
   object-arena/             no_std reference-counted object arena (host-tested)
   message-queue/            no_std bounded message queue for channel endpoints (host-tested)
 protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
 system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capability walks (host-tested)
+drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
+drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
@@ -288,6 +291,7 @@ runtime/native/             no_std user runtime: entry, syscall wrappers, panic 
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
+tools/netpeer/              host tool: the controlled Ethernet peer for the network cases
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh           build and boot in QEMU

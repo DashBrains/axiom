@@ -53,6 +53,9 @@ pub enum Object {
     Directory(vfs::NodeId),
     /// One end of a channel, with the messages sent to it (ADR 0020).
     Channel(crate::ipc::Endpoint),
+    /// The network device (ADR 0022); the driver itself is
+    /// `devices::net`'s.
+    NetDevice,
 }
 
 impl Object {
@@ -67,6 +70,7 @@ impl Object {
             Self::File(_) => ObjectKind::File,
             Self::Directory(_) => ObjectKind::Directory,
             Self::Channel(_) => ObjectKind::Channel,
+            Self::NetDevice => ObjectKind::NetDevice,
         }
     }
 }
@@ -132,6 +136,30 @@ pub struct BootHandles {
 }
 
 static BOOT_HANDLES: Once<BootHandles> = Once::new();
+
+/// The kernel's handle to the network device object, once one is bound
+/// (ADR 0022). Only the kernel holds it; it hands it out by delegation.
+static NET_DEVICE: Once<Handle> = Once::new();
+
+/// Registers the network device object, once, after `devices::init` bound
+/// a device.
+pub fn register_net_device() -> Result<Handle, AxiomError> {
+    if let Some(handle) = NET_DEVICE.get() {
+        return Ok(*handle);
+    }
+    let handle = register(
+        &mut OBJECTS.lock(),
+        Object::NetDevice,
+        Rights::READ | Rights::WRITE | Rights::DUPLICATE,
+    )?;
+    Ok(*NET_DEVICE.call_once(|| handle))
+}
+
+/// The kernel's handle to the network device, if one is bound.
+#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+pub fn net_device() -> Option<Handle> {
+    NET_DEVICE.get().copied()
+}
 
 pub fn arena_error(error: ArenaError) -> AxiomError {
     match error {
@@ -357,7 +385,7 @@ fn finalize(object: Object, children: &mut [Option<ObjectId>; PROCESS_HANDLES + 
                 count += 1;
             }
         }),
-        Object::Console | Object::KernelTask | Object::Heap => {}
+        Object::Console | Object::KernelTask | Object::Heap | Object::NetDevice => {}
     }
     count
 }

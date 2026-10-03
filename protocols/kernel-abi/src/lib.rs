@@ -133,10 +133,12 @@ pub enum ObjectKind {
     File = 8,
     /// An open directory node, the base for path operations beneath it.
     Directory = 9,
+    /// The network device: raw Ethernet frames in and out (ADR 0022).
+    NetDevice = 10,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -146,6 +148,7 @@ impl ObjectKind {
         Self::AddressSpace,
         Self::File,
         Self::Directory,
+        Self::NetDevice,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -159,6 +162,7 @@ impl ObjectKind {
             7 => Some(Self::AddressSpace),
             8 => Some(Self::File),
             9 => Some(Self::Directory),
+            10 => Some(Self::NetDevice),
             _ => None,
         }
     }
@@ -367,12 +371,28 @@ pub mod syscall {
     /// is gone.
     pub const RECEIVE: u64 = 22;
     /// `wait_any(handles, count, timeout)`: blocks until one of `count`
-    /// (1 to [`crate::channel::MAX_WAIT`]) channel endpoints, given as u32
-    /// handles each holding `READ`, has a message or has lost its peer, and
-    /// returns the first such index in `rdx`. Takes nothing from any queue.
+    /// (1 to [`crate::channel::MAX_WAIT`]) handles, each holding `READ`, is
+    /// ready, and returns the first such index in `rdx`: a channel endpoint
+    /// with a message or without its peer, or the network device with a
+    /// received frame (M19). Takes nothing from any queue.
     /// `timeout` is in timer ticks ([`crate::channel::FOREVER`] for none,
     /// 0 to poll); once it passes, `TimedOut` (ADR 0021).
     pub const WAIT_ANY: u64 = 23;
+    /// `net_send(device, pointer, length)`: hands one Ethernet frame of
+    /// [`crate::net::MIN_FRAME`] to [`crate::net::MAX_FRAME`] bytes
+    /// (destination, source, type, payload; no FCS) to the network device
+    /// (the handle needs `WRITE`). Never blocks: `Busy` while every
+    /// transmit buffer is in flight (ADR 0022).
+    pub const NET_SEND: u64 = 24;
+    /// `net_receive(device, pointer, length)`: copies the oldest received
+    /// frame to user memory (the handle needs `READ`) and returns its length
+    /// in `rdx`, or 0 if none has arrived. Never blocks: wait with
+    /// `wait_any`. A frame longer than `length` is `InvalidArgument` and
+    /// stays.
+    pub const NET_RECEIVE: u64 = 25;
+    /// `net_info(device, pointer)`: writes a [`crate::net::Info`] record
+    /// (the handle needs `READ`).
+    pub const NET_INFO: u64 = 26;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -401,6 +421,39 @@ pub mod channel {
     /// Splits a two-handle or two-count return value (low 32 bits first).
     pub const fn split(value: u64) -> (u32, u32) {
         (value as u32, (value >> 32) as u32)
+    }
+}
+
+/// The network device (ADR 0022): frame limits and the `net_info` record.
+pub mod net {
+    /// An Ethernet II header: the shortest frame.
+    pub const MIN_FRAME: usize = 14;
+    /// A 1,500-byte payload and the header (no FCS, no VLAN tag).
+    pub const MAX_FRAME: usize = 1514;
+
+    /// What `net_info` writes.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Info {
+        pub mac: [u8; 6],
+    }
+
+    impl Info {
+        /// Encoded size: the MAC address, then 2 reserved (zero) bytes.
+        pub const SIZE: usize = 8;
+
+        pub fn encode(&self) -> [u8; Self::SIZE] {
+            let mut bytes = [0; Self::SIZE];
+            bytes[..6].copy_from_slice(&self.mac);
+            bytes
+        }
+
+        /// `None` if a reserved byte is set.
+        pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+            let [a, b, c, d, e, f, r0, r1] = *bytes;
+            (r0 == 0 && r1 == 0).then_some(Self {
+                mac: [a, b, c, d, e, f],
+            })
+        }
     }
 }
 
@@ -727,6 +780,10 @@ mod tests {
             ],
             [20, 21, 22, 23]
         );
+        assert_eq!(
+            [syscall::NET_SEND, syscall::NET_RECEIVE, syscall::NET_INFO],
+            [24, 25, 26]
+        );
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -771,7 +828,7 @@ mod tests {
             assert_eq!(kind.index(), position);
         }
         assert_eq!(ObjectKind::from_u8(0), None);
-        assert_eq!(ObjectKind::from_u8(10), None);
+        assert_eq!(ObjectKind::from_u8(11), None);
     }
 
     #[test]
@@ -786,6 +843,20 @@ mod tests {
         assert_eq!(AxiomError::from_code(20), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
+    }
+
+    #[test]
+    fn net_info_records_round_trip() {
+        let info = net::Info {
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+        };
+        let bytes = info.encode();
+        assert_eq!(bytes, [0x52, 0x54, 0, 0x12, 0x34, 0x56, 0, 0]);
+        assert_eq!(net::Info::decode(&bytes), Some(info));
+        let mut reserved = bytes;
+        reserved[7] = 1;
+        assert_eq!(net::Info::decode(&reserved), None);
+        const { assert!(net::MIN_FRAME < net::MAX_FRAME) };
     }
 
     #[test]

@@ -439,6 +439,37 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
     Ok(index as usize)
 }
 
+/// Hands one Ethernet frame to the network device (ADR 0022); `Busy` while
+/// every transmit buffer is in flight.
+pub fn net_send(device: Handle, frame: &[u8]) -> Result<(), AxiomError> {
+    syscall(
+        syscall::NET_SEND,
+        [raw(device), frame.as_ptr() as u64, frame.len() as u64, 0, 0],
+    )
+    .map(|_| ())
+}
+
+/// Copies the oldest received frame into `buffer`; returns its length, or
+/// `None` if none has arrived (wait with `wait_any`).
+pub fn net_receive(device: Handle, buffer: &mut [u8]) -> Result<Option<usize>, AxiomError> {
+    let length = buffer.len().min(abi::net::MAX_FRAME);
+    let count = syscall(
+        syscall::NET_RECEIVE,
+        [raw(device), buffer.as_mut_ptr() as u64, length as u64, 0, 0],
+    )?;
+    Ok((count != 0).then_some(count as usize))
+}
+
+/// The network device's MAC address.
+pub fn net_info(device: Handle) -> Result<abi::net::Info, AxiomError> {
+    let mut record = [0u8; abi::net::Info::SIZE];
+    syscall(
+        syscall::NET_INFO,
+        [raw(device), record.as_mut_ptr() as u64, 0, 0, 0],
+    )?;
+    abi::net::Info::decode(&record).ok_or(AxiomError::InvalidArgument)
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

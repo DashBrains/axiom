@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "drivers/network/virtio-net",
     "drivers/storage/virtio-blk",
+    "drivers/virtio/core",
     "kernel",
     "kernel/handle-table",
     "kernel/message-queue",
@@ -33,6 +35,7 @@ members = [
     "tools/mkdatadisk",
     "tools/mkfatdisk",
     "tools/mkinitramfs",
+    "tools/netpeer",
 ]
 
 [workspace.package]

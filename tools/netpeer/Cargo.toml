@@ -1,0 +1,8 @@
+[package]
+name = "netpeer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Host tool: the controlled Ethernet peer QEMU's dgram netdev talks to in network tests"
+
+[dependencies]

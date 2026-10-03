@@ -20,6 +20,7 @@ mod console;
 pub(crate) mod fs;
 mod handles;
 mod ipc;
+mod net;
 mod process;
 
 /// The running process (raw `ObjectId`; 0 = none) and its address space.
@@ -89,6 +90,9 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
             process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
         ),
         syscall::WAIT_ANY => ipc::wait_any(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::NET_SEND => net::send(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::NET_RECEIVE => net::receive(process, frame.rdi, frame.rsi, frame.rdx),
+        syscall::NET_INFO => net::info(process, frame.rdi, frame.rsi),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

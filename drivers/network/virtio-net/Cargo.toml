@@ -1,0 +1,16 @@
+[package]
+name = "virtio-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "no_std VirtIO 1.x network driver core: bounded RX/TX buffer pools, validated frames"
+
+[features]
+# Fault-injection entry points for the kernel's QEMU tests.
+testing = ["virtio-core/testing"]
+
+[dependencies]
+virtio-core = { path = "../../virtio/core" }
+
+[dev-dependencies]
+virtio-core = { path = "../../virtio/core", features = ["testing"] }

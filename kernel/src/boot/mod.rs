@@ -51,6 +51,11 @@ pub fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     arch::start_timer();
     // Device requests are bounded by timer ticks, so this follows the timer.
     devices::init();
+    if devices::net::present()
+        && let Err(error) = objects::register_net_device()
+    {
+        println!("Axiom: net: no device object ({error:?})");
+    }
     match filesystem::mount_disk() {
         Ok((volume, mode)) => println!(
             "Axiom: /disk: FAT32, {} clusters of {} bytes, {}",

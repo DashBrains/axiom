@@ -397,7 +397,7 @@ impl Proxy {
 
     /// The arguments of a `wait_any` on `endpoints` (written to `PATH_A`),
     /// for `post`.
-    #[cfg(feature = "test-services")]
+    #[cfg(any(feature = "test-services", feature = "test-net"))]
     pub fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
         let mut words = alloc::vec::Vec::new();
         for handle in endpoints {
@@ -408,11 +408,47 @@ impl Proxy {
     }
 
     /// Waits on `endpoints`; returns the ready index.
-    #[cfg(feature = "test-services")]
+    #[cfg(any(feature = "test-services", feature = "test-net"))]
     pub fn wait_any(&mut self, endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
         let args = self.wait_any_args(endpoints, timeout);
         self.call(syscall::WAIT_ANY, args)
             .map(|index| index as usize)
+    }
+
+    /// Sends `frame` (from `DATA`) to the network device.
+    #[cfg(feature = "test-net")]
+    pub fn net_send(&mut self, device: Handle, frame: &[u8]) -> Result<(), AxiomError> {
+        self.write(DATA, frame);
+        self.call(
+            syscall::NET_SEND,
+            [raw(device), DATA, frame.len() as u64, 0, 0],
+        )
+        .map(|_| ())
+    }
+
+    /// Receives a frame of at most `length` bytes into `DATA`.
+    #[cfg(feature = "test-net")]
+    pub fn net_receive(
+        &mut self,
+        device: Handle,
+        length: usize,
+    ) -> Result<alloc::vec::Vec<u8>, AxiomError> {
+        let count = self.call(
+            syscall::NET_RECEIVE,
+            [raw(device), DATA, length as u64, 0, 0],
+        )?;
+        let mut frame = alloc::vec![0u8; count as usize];
+        self.read(DATA, &mut frame);
+        Ok(frame)
+    }
+
+    /// The device's `net_info` record.
+    #[cfg(feature = "test-net")]
+    pub fn net_info(&mut self, device: Handle) -> Result<abi::net::Info, AxiomError> {
+        self.call(syscall::NET_INFO, [raw(device), DATA, 0, 0, 0])?;
+        let mut record = [0u8; abi::net::Info::SIZE];
+        self.read(DATA, &mut record);
+        Ok(abi::net::Info::decode(&record).expect("a valid record"))
     }
 
     pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {

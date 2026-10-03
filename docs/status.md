@@ -1,117 +1,116 @@
 # Axiom status
 
 ## Current milestone
-M18 — waiting on several channels, endpoint transfer, and a multi-client service: complete
+M19 — VirtIO network device, bounded packet buffers, and frames for a user-space service: complete
 
 ## Verified
-- **Prerequisites** (on `b611249`): `docs/status.md` recorded M17 complete (commit `7add3af`), with `ipc` and `service` passing on macOS and in the Ubuntu 24.04 container. The post-M17 revision kept the network driver in the kernel and placed the stack in a user-space service, which this milestone prepares.
-- **Acceptance — `tools/test-serial.sh services`:** pass (33), 42 checks from ring 3 through syscall proxies.
-  - **`wait_any`:**
-    - it returns the index of the endpoint with a message (1 of 3);
-    - an endpoint whose peer is gone is ready too;
-    - waiting takes nothing (the message is then received);
-    - a zero timeout polls (`TimedOut`), and a 5-tick timeout returns `TimedOut` after at least 5 ticks;
-    - refused before waiting:
-      - an empty set, 9 endpoints, or a set outside the user window (`InvalidArgument`);
-      - a directory handle (`WrongKind`);
-      - an endpoint without `READ` (`AccessDenied`);
-      - a stale handle (`InvalidHandle`);
-    - between two processes: a blocked waiter gets 0 switch-ins over 10 quiet ticks, until another process sends on its third endpoint (index 2); the peer's death wakes it too.
-  - **Endpoint transfer:**
-    - a received endpoint works, with only the rights sent (resending it is `AccessDenied`);
-    - refusals:
-      - an endpoint sent into its own queue (`InvalidArgument`);
-      - an endpoint whose queue holds an endpoint cannot travel (`Busy`);
-      - nothing carrying endpoints enters the queue of an endpoint in transit (`Busy`), while plain messages do;
-      - the two-endpoint cycle is refused (`Busy`);
-    - an allowed structure (two endpoints, each queued in another channel) is destroyed once no handle reaches it;
-    - the counts the rules read come back down: after the queued endpoint is received, its holder travels again; one received out of a queue takes endpoints again; and so does one drained from a destroyed queue;
-    - a file queued in an endpoint queued in another stays alive until the process holding the outer endpoint is destroyed, and then every object is freed.
-  - **The boot service** (started by the test with `services::start`):
-    - two clients connect and are served while both are connected;
-    - a client destroyed with a request queued does not stall the other;
-    - a client that sends requests without reading is disconnected (its next send is `PeerClosed`), keeps the 4 replies it was sent, and the others are still served;
-    - with 6 more connections (7 in all), the next is refused by closing it (`PeerClosed`), and the held connections are served;
-    - `wc disk/notes/todo.txt`, started by `loader::start_program` (as `usermode` starts programs) with exactly one free ring-0 stack, prints `1 3 13 disk/notes/todo.txt` and exits 0. It could only do that through the running service;
-    - `services::stop` wakes a client blocked in `receive` with `PeerClosed`, and later connections are `PeerClosed`.
-  - **Afterwards:** every count is back at its baseline (taken before the service started).
-- **Acceptance — `tools/test-serial.sh service`:** pass (0; interactive). Through `sh`, which passes slot 2:
-  - `wc` connects to the boot service for `todo.txt` (`1 3 13`) and `big.bin` (`391 1955 100000`);
-  - a directory, a missing file, and no argument are refused as before;
-  - `objects` is identical before and after: `6/64 handles in use (… channel 1, process 1 …); 9 objects live` (the service and the kernel's connect endpoint).
-- **The existing cases under the boot service:**
-  - `shell` checks `Axiom: services: wcd started` and the new `objects` line;
-  - `userland` checks the `objects` line twice and `mem` with one address space twice (identical frames);
-  - `ipc` now expects `InvalidArgument` for an endpoint sent into its own queue (it was `WrongKind`);
-  - every kernel-test image still starts without a service, so the `spawn` case's "every ring-0 stack" check is unchanged.
-- `cargo test --workspace --exclude kernel` — pass, 230 host tests (`abi`'s frozen-number and error tests now cover syscall 23, error 19, and the new constants).
+- **Prerequisites** (on `ef889ec`): `docs/status.md` recorded M18 complete (commit `fe1d04c`), with `services` and `service` passing on macOS and in the Ubuntu 24.04 container. The networking roadmap was reconfirmed as the post-M17 revision left it: the driver in the kernel, the stack from Ethernet up as a user-space service (M20–M22), and this milestone handing it frames.
+- **Acceptance — `tools/test-serial.sh net`:** pass (33), 28 checks from ring 3 through syscall proxies holding delegated `NetDevice` handles, against `netpeer` on QEMU's `dgram` netdev (ADR 0023).
+  - **Boot:** `Axiom: net: virtio-net at 00:03.0, mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed`.
+  - **Frames:**
+    - `net_info` reports the harness's MAC;
+    - a short (60-byte), a minimum (14-byte, header only), and a full-size (1,514-byte) frame each come back from the peer exactly (addresses swapped, `E` marked `e`).
+  - **Refusals:**
+    - nothing waiting reads as 0;
+    - frames of 13 and 1,515 bytes, and a frame outside the user window (`InvalidArgument`);
+    - a directory handle (`WrongKind`);
+    - the delegated handle has no `DUPLICATE` (`AccessDenied`);
+    - `net_send` without `WRITE`, and `net_receive`, `net_info`, and `wait_any` without `READ` (`AccessDenied`);
+    - a frame larger than the reader's 20-byte buffer is `InvalidArgument` and stays, then reads whole.
+  - **Waiting:**
+    - `wait_any` returns the device (index 1) beside a channel, and the channel (index 0) when it is the one ready;
+    - with nothing ready, a 3-tick wait is `TimedOut`;
+    - a thread blocked in `wait_any(FOREVER)` on the device wakes and reads the echo of a frame another process sent.
+  - **Backpressure:** a burst of 40 64-byte frames left unread fills exactly the 16 receive buffers and stays at 16 for 20 more ticks; then all 40 arrive, in order, and nothing was dropped (QEMU held the rest).
+  - **Faults:** an injected malformed completion fails the device: receive and send are `Io`, `info` shows `failed` and 1 malformed. After `reinitialize`, an echo flows again.
+  - **Afterwards:** every count is back at its baseline.
+  - **The peer's side** (its log, checked by the harness): `burst 19 -> 40 frames`, `quit`, and no `other` frames (no firmware or stray traffic): `netpeer: 9 frames in, 47 out, 0 other`.
+- **The block cases on the shared core:** `block`, `fat`, `disk`, `fat-write`, `persist`, and `editor` pass unchanged on the refactored `virtio-blk`.
+- `cargo test --workspace --exclude kernel` — pass, 250 host tests (230 before):
+  - `virtio-core` 6 new: out-of-order completion, a full queue, every malformed completion (index, id, length, a chain completed twice), forged completions, index wrap-around with descriptor reuse, size bounds;
+  - `virtio-net` 10 new, against a simulated device: negotiation and posting, exact round trips, size checks, transmit exhaustion, receive exhaustion with the device holding frames, every bad-metadata case, an unset buffer count, ring violations and recovery, injected faults, a device without a MAC;
+  - `virtio-blk` 12, unchanged;
+  - `netpeer` 3 new (echo, burst, quit and other traffic);
+  - `abi` 1 new (the `net::Info` record), with the frozen numbers covering syscalls 24–26 and kind 10.
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - each of the three transfer rules removed → `services` fails at its refusal check;
-  - `receive` not lowering `holds` → `once its endpoint is received, an endpoint travels again`;
-  - `receive` not lowering `queued_in` → `and one received out of a queue takes endpoints again`;
-  - a destroyed endpoint not lowering `queued_in` → `an endpoint drained from a destroyed queue takes endpoints again`.
-  - **Gaps found and closed:** the last three were not caught at first; the three count checks were added for them.
-  - `wait_any` not treating a lost peer as ready, or the scheduler ignoring deadlines → `services` times out;
-  - `wcd` keeping clients whose replies fail → `never disconnected`;
-  - `usermode` not passing the connect endpoint → `wc reaches the running service with no thread to start its own`.
-  - **Not caught, by design:** `wait_any` leaving its registrations on the endpoints that were not ready. Stale registrations only cause spurious wakes, which every wait absorbs by re-checking, so nothing observable changes; removal is hygiene.
+  - `virtio-core`: the used index allowed past the chains in flight, or the used length not checked → `malformed_completions_are_refused` (and `virtio-blk`'s and `virtio-net`'s ring-violation tests);
+  - `virtio-net`:
+    - the GSO field ignored → `bad_metadata_drops_the_frame_and_keeps_the_buffer`;
+    - a violation leaving the device ready → `ring_violations_reset_the_device_until_reinitialized`, and in QEMU `the device counts the violation`;
+    - a dropped frame's buffer not re-posted → `bad_metadata_drops_the_frame_and_keeps_the_buffer`;
+      - **Gap found and closed:** this was not caught at first. The test read the 16 frames one by one, and each read returned a buffer, so the device filled the lost buffer's place. It now polls first and requires all 16 buffers to hold frames at once.
+  - the kernel:
+    - `wait_any` not re-polling the device each tick → `net` times out (the waiter never wakes);
+    - `net_receive` not requiring `READ` → `net_receive needs READ`.
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 29 clippy runs (the workspace plus all 28 kernel test features), 230 host tests, the release image, and 31/31 QEMU cases (`services` new).
-  - `tools/test-serial.sh --release` — 31/31.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 29 clippy runs, 230 host tests, 31/31 QEMU cases. The boot archive (14 programs) is byte-identical on both hosts: SHA-256 `9b520f27…c86d06`.
-- **Interactive smoke test:** `tools/run-qemu.sh` (normal image), driven through stdin:
-  - boot prints `Axiom: services: wcd started`;
-  - `objects` shows the service (`6/64 handles … channel 1, process 1 …; 9 objects live`), and `mem` shows 576 frames in use (the service's 8 user pages in 1 address space);
-  - in `usermode sh`, `write /notes.txt alpha beta` and `wc /notes.txt` give `1 2 11`, and `wc /disk/README.TXT` gives `1 8 45`, both through the running service; then `exit`;
-  - `objects` and the 576 frames are unchanged, and `reboot`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 30 clippy runs (the workspace plus all 29 kernel test features), 250 host tests, the release image, and 32/32 QEMU cases (`net` new).
+  - `tools/test-serial.sh --release` — 32/32.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 30 clippy runs, 250 host tests, 32/32 QEMU cases, `net` included (`dgram` works there as on QEMU 11.1). The boot archive (14 programs) is byte-identical on both hosts and unchanged from M18 (no user program changed): SHA-256 `9b520f27…c86d06`.
+- **Interactive smoke test:**
+  `tools/run-qemu.sh` (normal image) with the test NIC (`-- -netdev dgram,… -device virtio-net-pci,…`) and `netpeer` started by hand, driven through stdin:
+  - boot prints `Axiom: net: virtio-net at 00:03.0, mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed`, then `Axiom: services: wcd started`;
+  - `devices` shows the NIC beside the block device;
+  - `objects` shows the kernel's handle: `7/64 handles in use (… directory 1, net device 1); 10 objects live`;
+  - `mem` shows 594 frames in use (M18's 576 plus the 18 DMA pages);
+  - in `usermode sh`, `write /notes.txt alpha beta` then `wc /notes.txt` gives `1 2 11`, and `wc /disk/README.TXT` gives `1 8 45`; then `exit`;
+  - `objects` and the 594 frames are unchanged, the NIC still shows 0 frames each way, and `reboot`.
 
-  No panic.
+  No panic. The peer received nothing during the boot (no firmware network traffic).
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§6:** channels now carry endpoints with delegation rights only and specified failure semantics, and §12's service lifecycle has a first, minimal form (started with the kernel shell, reported and closed when it ends, not restarted).
-  - The VFS, FAT32, and the drivers remain kernel-resident.
+  - **§9 and §11:** the network driver is kernel-resident like the block driver, behind a polled API, and reaches user space only through a typed, rights-checked handle; nothing in an interrupt handler touches it.
+  - **§13:** `drivers/virtio/` and `tools/netpeer/` are documented and enforced by the layout check.
+  - Nothing above raw frames exists: no IP, sockets, or service yet.
 
 ## Changed
-- `protocols/kernel-abi/src/lib.rs` — `WAIT_ANY` (23), `TimedOut` (19), `channel::MAX_WAIT` and `FOREVER`, `process::SERVICES_SLOT` (2), `send`'s endpoint rules; tests.
-- `kernel/src/ipc/mod.rs` — `holds` and `queued_in` per endpoint, waiter removal, readiness, finalization lowering `queued_in`; `kernel_pair` for boot services.
-- `kernel/src/syscall/ipc.rs`, `syscall/mod.rs` — endpoint transfer under the three rules; counts kept on send and receive; `wait_any`.
-- `kernel/src/scheduler/mod.rs` — `Block::Message { deadline }`.
-- `kernel/src/objects/mod.rs` — the release batch covers one level of nested endpoints (72).
-- `kernel/src/process/services.rs` — new: start, connect endpoint, reap, and (test kernels) stop.
-- `kernel/src/process/loader.rs` — `program_image`; `start_program` grants the connect endpoint in slot 2.
-- `kernel/src/console/shell.rs` — starts the boot services; polls them.
-- `kernel/src/tests/services.rs`, `tests/mod.rs`, `tests/proxy.rs`, `tests/ipc.rs` — the `services` case; proxy `wait_any`; the updated `ipc` expectation.
-- `kernel/Cargo.toml` — `test-services`.
-- `kernel/src/process/usermode.rs` — `UserContext::handle` also for `test-services`.
-- `runtime/native/src/lib.rs` — `wait_any`.
-- `system/shell/sh/src/main.rs` — passes slot 2.
-- `system/utilities/wcd/src/main.rs` — the multi-client service (connect requests, `wait_any`, disconnecting slow clients).
-- `system/utilities/wc/src/main.rs` — connects through slot 2, falling back to its own `wcd`.
-- `system/utilities/edit/core/src/file.rs` — `TimedOut` in its messages.
-- `tools/test-serial.sh` — the `services` case; the boot service in the `shell`, `userland`, and `service` expectations.
-- `docs/adr/0021-multi-source-waits-endpoint-transfer-services.md` — new.
-- `docs/invariants.md` — X5–X7 new; X1, X2, X4, and A6 updated.
-- `README.md` — the boot service, `wc`, the cases, and the layout.
+- `drivers/virtio/core/` — new (`virtio-core`): the modern PCI transport, a split virtqueue with several chains in flight and validated completions, DMA accessors; host tests.
+- `drivers/storage/virtio-blk/` — runs on `virtio-core`; behavior and tests unchanged.
+- `drivers/network/virtio-net/` — new: the network driver core (fixed buffer pools, frame validation, failure and re-initialization, fault injection for tests); host tests against a simulated device.
+- `kernel/src/devices/virtio.rs` — new: the VirtIO glue both drivers share (capability walk, MMIO regions, DMA pages), moved out of `block.rs`.
+- `kernel/src/devices/block.rs` — uses it.
+- `kernel/src/devices/net.rs` — new: binding, polling, `send`/`receive`/`ready`, and test hooks.
+- `kernel/src/devices/mod.rs` — probes the NIC.
+- `kernel/src/boot/mod.rs` — creates the `NetDevice` object when a NIC is bound.
+- `kernel/src/objects/mod.rs` — `Object::NetDevice` and the kernel's handle to it.
+- `kernel/src/syscall/net.rs` — new: `net_send`, `net_receive`, `net_info`.
+- `kernel/src/syscall/mod.rs` — their dispatch.
+- `kernel/src/syscall/ipc.rs` — `wait_any` accepts the device and polls it at least every tick.
+- `kernel/src/console/shell.rs` — `devices` shows the NIC; `objects` counts `net device` handles.
+- `kernel/src/tests/net.rs` — new: the `net` case.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs` — registration; proxy calls for the new syscalls.
+- `kernel/Cargo.toml` — the two driver crates; `test-net`.
+- `protocols/kernel-abi/src/lib.rs` — `ObjectKind::NetDevice` (10), syscalls 24–26, `abi::net`; tests.
+- `runtime/native/src/lib.rs` — `net_send`, `net_receive`, `net_info`.
+- `tools/netpeer/` — new: the host-side test peer.
+- `tools/test-serial.sh` — the `net` case, with the peer and the NIC; the `objects` line in `shell`, `userland`, and `service`.
+- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13 — `drivers/virtio` and `tools/netpeer`.
+- `Cargo.toml`, `Cargo.lock` — the three new members.
+- `docs/adr/0022-virtio-net-and-the-frame-handle.md`, `docs/adr/0023-test-network-topology.md` — new.
+- `docs/invariants.md` — D6 new; D2–D4, X6, and A6 updated.
+- `README.md` — the `net` case, `devices`, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0021](adr/0021-multi-source-waits-endpoint-transfer-services.md):
-- **`wait_any`** over at most 8 endpoints, with a relative timeout (`TimedOut`). It takes nothing; readiness is a message or a lost peer. Only channel endpoints may join today; M19's frame handle can join on the same terms.
-- **Endpoint transfer under three local rules** (not the destination itself; no endpoints in the endpoint's queue; destination not in a queue). This makes reference cycles impossible (proof in the ADR) and keeps nesting one level deep, which bounds release chains.
-- **Boot services:** the kernel shell starts `/bin/wcd` and keeps its connect endpoint. `usermode` grants it in slot 2, and `sh` passes it on. The kernel reports and closes a service that ends; nothing restarts it. Kernel-test images start none unless a test does.
-- **The multi-client service:** connect requests carry the client's endpoint. Up to 7 clients are served together, and clients that stop reading are disconnected.
-- **ABI:** syscall 23, error 19, `MAX_WAIT`, `FOREVER`, and `SERVICES_SLOT`.
-- **Dependencies:** none new.
+Recorded in [ADR 0022](adr/0022-virtio-net-and-the-frame-handle.md) and [ADR 0023](adr/0023-test-network-topology.md):
+- **A shared VirtIO core** (`drivers/virtio/core`, a new `drivers/` area) with a multi-chain split virtqueue that validates every completion against driver-held state; `virtio-blk` moved onto it.
+- **Fixed buffer pools:** 16 receive and 16 transmit buffers of 2 KiB, 18 DMA pages (28 of 256 with the block driver). One descriptor per frame, no offloads or mergeable buffers; `num_buffers` 0 or 1 is accepted (QEMU leaves it 0).
+- **Polling on use:** each send, receive, and readiness check polls; a thread waiting on the device wakes every tick (`POLL_TICKS`). No kernel poller task, nothing in interrupt context.
+- **Backpressure:** unread frames hold receive buffers and are never overwritten; the device holds or drops what does not fit; a full transmit pool is `Busy`.
+- **The frame handle:** a `NetDevice` object (kind 10) created at boot, held only by the kernel, handed out by delegation. Syscalls `net_send` (24), `net_receive` (25), `net_info` (26); `wait_any` accepts it with `READ`. Two copies per frame. M20 starts the network service as a boot service holding it.
+- **Test network:** QEMU's `dgram` netdev to `tools/netpeer` over loopback UDP (ports 47201/47202), no root, no host network; the plan for M20–M24's peers is in ADR 0023.
+- **Dependencies:** no external crates. New workspace crates: `virtio-core`, `virtio-net`, and `netpeer` (host tool, `std` only).
 
 ## Known limitations
-- **One boot service,** started with the kernel shell, not supervised or restarted, and reachable through one slot. M20 decides how the network service is reached (a second slot or a broker).
-- **At most 8 endpoints per wait,** so a service serves 7 clients at once.
-- **Conservative transfer rules:** some safe patterns are refused (`Busy`).
-- **No shared memory or rings,** and `send` cannot wait for room.
-- **Not yet a microkernel:** the VFS, FAT32, and the drivers are still in the kernel.
-- **GitHub CI:** hasn't run M18 yet (not pushed).
+- **One NIC, polled:** frames are noticed within a tick of a wait, and a waiter on the device is switched in every tick.
+- **Fixed pools** of 16 + 16 buffers; no offloads, VLANs, multiqueue, or mergeable buffers.
+- **Two copies per frame;** no shared memory.
+- **Oversized frames from the wire are not tested in QEMU:** without mergeable buffers QEMU queues a frame that fits no buffer rather than delivering it. The driver's checks are host-tested.
+- **No holder yet:** only test kernels delegate the handle; `usermode` and `sh` do not pass it, and no service exists until M20.
+- **Shared ports:** two `net` runs at once in one network namespace would contend for UDP 47201/47202.
+- **Not yet a microkernel:** the VFS, FAT32, and both drivers are in the kernel.
+- **GitHub CI:** hasn't run M19 yet (not pushed).
 
 ## Next milestone
-M19 — VirtIO network device, bounded packet buffers, and frames for a user-space service, as specified in `docs/BUILD_SPEC.md`; not started.
+M20 — Ethernet, ARP, IPv4, and ICMP, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

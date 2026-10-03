@@ -126,7 +126,8 @@ changing memory, paging, allocation, or interrupt code.
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
-  no other lock while it is held (D4). The boot services' `RUNNING` lock
+  no other lock while it is held (D4); `NET` (the network driver, M19) is
+  taken alone or after `OBJECTS` (D6). The boot services' `RUNNING` lock
   comes before `OBJECTS` (`services::reap` polls the service under it).
 
 ## Interrupt context
@@ -564,10 +565,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   counts the endpoints its queue holds and the queued messages carrying
   it; send, receive, and destruction keep both exact.
 - **X6 — `wait_any` waits on a bounded set and loses no wake.** At most 8
-  endpoints, each checked (slot, generation, kind, `READ`) on every pass
-  before the thread blocks. The thread registers on every endpoint, wakes
-  on any one's flag or its deadline, and is removed from every endpoint
-  when it returns. It takes nothing from any queue.
+  handles (channel endpoints, or the network device from M19), each
+  checked (slot, generation, kind, `READ`) on every pass before the
+  thread blocks. The thread registers on every endpoint, wakes on any
+  one's flag or its deadline (at most one tick away when the device is in
+  the set, which has no wake flag and is polled), and is removed from
+  every endpoint when it returns. It takes nothing from any queue.
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts it; `usermode` grants the connect endpoint in
   slot 2 (`WRITE` and `DUPLICATE`), and `sh` passes it on. When the
@@ -621,8 +624,9 @@ cases check these rules.
 
 ## Devices
 
-Established in M13 (ADR 0016). The `pci` and `virtio-blk` host tests and
-the `block` and `shell` QEMU cases check these rules.
+Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
+`virtio-core`, `virtio-blk`, and `virtio-net` host tests and the `block`,
+`shell`, and `net` QEMU cases check these rules.
 
 - **D1 — Device memory is never RAM.** `memory::mmio::map` refuses ranges
   that are misaligned, overflow, or overlap any `Usable` or `Bootloader`
@@ -637,26 +641,34 @@ the `block` and `shell` QEMU cases check these rules.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
-  - The block driver's 10 pages are permanent, owned by that driver alone,
-    and pinned by it for every request. Callers' buffers are copied through
-    them, so the device touches nothing else.
+  - The block driver's 10 pages and the network driver's 18 are permanent,
+    each set owned by its driver alone. Callers' buffers and frames are
+    copied through them, so the device touches nothing else.
   - The pages count in `frames_in_use`; requests allocate no frames or
     heap.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
     validated (`pci`).
-  - **Setup:** the driver requires `VIRTIO_F_VERSION_1`, a power-of-two
-    queue that holds a full chain, and a stable configuration read.
-  - **Completions:** the used index must advance by exactly 1, the element
-    must name the chain, its length must be between 1 and what the device
-    may write (exactly that on success), and the status must be known.
+  - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
+    queues large enough for their chains, and stable configuration reads
+    (the network driver also a MAC).
+  - **Completions** (the shared split virtqueue, M19): the used index may
+    advance by at most the chains in flight, each element must name a
+    chain in flight, and its length must not exceed what the device may
+    write. Chain links are kept in driver memory, never read back from the
+    device-visible table. The block driver adds: at least the status byte,
+    exactly the expected length on success, and a known status.
+  - **Received frames:** 14 to 1,514 bytes, no offloads, one buffer; a
+    frame that fails is dropped and counted, never handed on.
   - **On violation:** the device is reset (stopping its DMA) and the driver
     refuses requests until re-initialized. Range and length checks happen
     before the device sees a request.
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
     poll-count backstop), and a timeout resets the device.
-  - No interrupt handler touches PCI, MMIO, DMA, or the `BLOCK` lock.
+  - No interrupt handler touches PCI, MMIO, DMA, or the `BLOCK` or `NET`
+    lock. The network device is polled when it is used, and a thread
+    waiting on it re-polls every tick (`wait_any`).
   - Device configuration needs the `PCI` lock, which serializes the
     address/data port pair.
 - **D5 — The boot disk is never written.**
@@ -669,3 +681,16 @@ the `block` and `shell` QEMU cases check these rules.
     the boot image as one.
   - Each boot gets its own UEFI variable store, so the firmware writes no
     disk either (ADR 0018).
+- **D6 — Frames reach user space only through the kernel's `NetDevice`
+  object (M19, ADR 0022).**
+  - The kernel creates it when a NIC is bound and keeps the only handle;
+    it reaches a process by delegation only, never through `usermode` or
+    `sh`.
+  - `net_send` needs `WRITE` and a 14–1,514-byte frame; `net_receive` and
+    `net_info` need `READ`; neither blocks. A frame that does not fit the
+    reader's buffer stays.
+  - A receive buffer holding an unread frame is never re-posted, so no
+    frame is overwritten; while all 16 hold frames the device keeps or
+    drops new ones. A send with all 16 transmit buffers in flight is
+    `Busy`.
+  - `NET` comes after `OBJECTS` (readiness in `wait_any`), never before.
