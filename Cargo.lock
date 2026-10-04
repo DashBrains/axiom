@@ -241,6 +241,7 @@ dependencies = [
  "linked_list_allocator",
  "message-queue",
  "mkdatadisk",
+ "net-protocol",
  "object-arena",
  "pci",
  "shell-core",
@@ -314,6 +315,20 @@ dependencies = [
  "abi",
  "elf-check",
  "initramfs",
+]
+
+[[package]]
+name = "net-protocol"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "net-stack"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
 ]
 
 [[package]]
@@ -512,6 +527,23 @@ dependencies = [
 name = "user-mkdir"
 version = "0.1.0"
 dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-netd"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
+ "net-stack",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-ping"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
  "user-runtime",
 ]
 

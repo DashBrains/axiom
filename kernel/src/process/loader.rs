@@ -28,6 +28,7 @@ use crate::arch::paging::UserPage;
 use crate::arch::ring3::UserReturn;
 use crate::console::println;
 use crate::filesystem;
+use crate::process::services::Service;
 use crate::process::usermode;
 #[cfg(feature = "qemu-test")]
 use crate::process::usermode::UserContext;
@@ -253,21 +254,26 @@ pub fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
     let image = find_program(name)?;
     let boot = objects::boot_handles().ok_or(LoadError::Map(AxiomError::Busy))?;
     let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
-    // The boot services' connect endpoint, if they run, in SERVICES_SLOT
-    // (ADR 0021): enough to send it a channel, and to pass it on.
-    let services = super::services::connect();
+    // The boot services' connect endpoints, if they run, in SERVICES_SLOT
+    // and NETWORK_SLOT (ADR 0021, ADR 0024): enough to send each a channel,
+    // and to pass it on. Grants are positional, so the network service's
+    // follows the counting service's.
+    let reach = Rights::WRITE | Rights::DUPLICATE;
     let mut grants = [
         (boot.console, rights),
         (boot.root, rights),
         (boot.root, rights),
+        (boot.root, rights),
     ];
-    let count = match services {
-        Some(connect) => {
-            grants[abi::process::SERVICES_SLOT] = (connect, Rights::WRITE | Rights::DUPLICATE);
-            3
+    let mut count = 2;
+    if let Some(connect) = super::services::connect(Service::Counting) {
+        grants[abi::process::SERVICES_SLOT] = (connect, reach);
+        count = 3;
+        if let Some(connect) = super::services::connect(Service::Network) {
+            grants[abi::process::NETWORK_SLOT] = (connect, reach);
+            count = 4;
         }
-        None => 2,
-    };
+    }
     let process = process::spawn_with_args(
         ProgramImage::Elf(&image),
         grants.get(..count).unwrap_or(&[]),

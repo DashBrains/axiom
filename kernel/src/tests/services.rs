@@ -28,6 +28,7 @@ use crate::arch::ring3::UserReturn;
 use crate::console::{self, println};
 use crate::ipc;
 use crate::objects;
+use crate::process::services::Service;
 use crate::process::{self, loader, services, usermode};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::counts;
@@ -76,7 +77,7 @@ pub fn run() {
     transfers(&mut c, boot);
     c.expect(
         "the boot service starts",
-        services::start().map_err(|_| ()),
+        services::start(Service::Counting).map_err(|_| ()),
         Ok(true),
     );
     service(&mut c, boot);
@@ -355,7 +356,7 @@ fn count(p: &mut Proxy, root: Handle, channel: Handle, path: &str) -> Result<[u6
 }
 
 fn service(c: &mut Checks, boot: &objects::BootHandles) {
-    let connect = services::connect().expect("connect endpoint");
+    let connect = services::connect(Service::Counting).expect("connect endpoint");
     let todo = [1, 3, 13];
     let (mut c1, root1, connect1) = client(boot, connect);
     let (mut c2, root2, connect2) = client(boot, connect);
@@ -461,7 +462,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     // Stopping the service wakes its blocked client.
     c2.post(syscall::RECEIVE, Proxy::receive_args(x2, 64, 0));
     wait_blocked(c2.slot());
-    services::stop().expect("stop");
+    services::stop(Service::Counting).expect("stop");
     c.expect(
         "stopping the service wakes its blocked client with PeerClosed",
         c2.finish(),

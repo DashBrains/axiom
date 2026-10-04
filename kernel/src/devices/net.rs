@@ -176,7 +176,7 @@ pub fn ready() -> bool {
 }
 
 /// Received frames waiting to be read (test kernels).
-#[cfg(feature = "test-net")]
+#[cfg(any(feature = "test-net", feature = "test-netd"))]
 pub fn pending() -> usize {
     with_net(|net| {
         let _ = net.driver.poll();
@@ -186,7 +186,7 @@ pub fn pending() -> usize {
 }
 
 /// Injects a fault into the driver (test kernels).
-#[cfg(feature = "test-net")]
+#[cfg(any(feature = "test-net", feature = "test-netd"))]
 pub fn inject(fault: virtio_net::Fault) {
     let _ = with_net(|net| {
         net.driver.inject(fault);
@@ -195,7 +195,7 @@ pub fn inject(fault: virtio_net::Fault) {
 }
 
 /// Resets the device and sets it up again (test kernels).
-#[cfg(feature = "test-net")]
+#[cfg(any(feature = "test-net", feature = "test-netd"))]
 pub fn reinitialize() -> Result<(), NetError> {
     with_net(|net| net.driver.reinitialize().map_err(NetError::Driver))
 }

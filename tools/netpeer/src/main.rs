@@ -14,9 +14,16 @@
 //! - anything else (or an empty payload): echo the frame back with the
 //!   MAC addresses swapped and a leading `E` turned into `e`.
 //!
-//! Frames of any other EtherType are counted and ignored. Every action is
-//! logged, one line each, for the harness; the peer exits on `Q` or after
-//! `--seconds` (default 60), so it never outlives a run.
+//! ARP and IPv4 frames go to the peer's IPv4 side (M20, [`ip`]): it is
+//! `10.0.2.2`, answers ARP and ICMP echo, checks every guest frame, and
+//! runs the commands a guest test sends in echo data.
+//!
+//! Frames of any other EtherType are counted as `other` and ignored, except
+//! before the guest's first frame, where they are the firmware's and logged
+//! as `before the guest: …` (see [`Peer::handle`]). Every
+//! action is logged, one line each, for the harness; the peer exits on a
+//! quit command or after `--seconds` (default 60), so it never outlives a
+//! run.
 
 use std::fs::File;
 use std::io::Write;
@@ -24,32 +31,99 @@ use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use ip::Response;
+
+mod ip;
+
 /// The peer's own MAC address (locally administered).
 pub const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 pub const ETHERTYPE: u16 = 0x88b5;
 const MAX_FRAME: usize = 1514;
 
-/// What to do with one received frame.
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    Reply(Vec<Vec<u8>>),
-    Quit,
-    Ignore,
+/// The peer's state across frames.
+#[derive(Default)]
+struct Peer {
+    /// Whether the guest kernel has sent a frame the peer speaks.
+    guest_started: bool,
 }
 
-fn respond(frame: &[u8]) -> Action {
-    if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE {
-        return Action::Ignore;
+impl Peer {
+    /// Handles one frame. Frames of other EtherTypes that arrive before the
+    /// guest's first frame come from the firmware, which may run its own
+    /// network stack on the NIC (Ubuntu's OVMF sends IPv6 neighbor
+    /// solicitations); the kernel resets the device before it sends
+    /// anything, and the link keeps frames in order. They are logged as
+    /// `before the guest: …` and not counted as `other`.
+    fn handle(&mut self, frame: &[u8]) -> Response {
+        let mut response = respond(frame);
+        if !response.other {
+            self.guest_started = true;
+        } else if !self.guest_started {
+            response.other = false;
+            for line in &mut response.lines {
+                *line = format!("before the guest: {line}");
+            }
+        }
+        response
     }
+}
+
+/// What to do with one received frame.
+fn respond(frame: &[u8]) -> Response {
+    let ethertype = match frame.get(12..14) {
+        Some(&[high, low]) => u16::from_be_bytes([high, low]),
+        _ => return other(frame),
+    };
+    match ethertype {
+        ETHERTYPE => test_frame(frame),
+        ip::TYPE_ARP | ip::TYPE_IPV4 => ip::respond(frame),
+        _ => other(frame),
+    }
+}
+
+/// A frame the peer does not speak, logged with what identifies its
+/// sender: `other LEN type TTTT from MAC`.
+fn other(frame: &[u8]) -> Response {
+    let ethertype = match frame.get(12..14) {
+        Some(&[high, low]) => format!("{:04x}", u16::from_be_bytes([high, low])),
+        _ => "none".to_string(),
+    };
+    let source = frame
+        .get(6..12)
+        .map(|mac| {
+            mac.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .unwrap_or_else(|| "none".to_string());
+    Response {
+        lines: vec![format!(
+            "other {} type {ethertype} from {source}",
+            frame.len()
+        )],
+        other: true,
+        ..Response::default()
+    }
+}
+
+/// The M19 test frames (EtherType 0x88B5).
+fn test_frame(frame: &[u8]) -> Response {
     let guest: [u8; 6] = frame[6..12].try_into().unwrap_or([0; 6]);
     let payload = &frame[14..];
-    match payload.first() {
-        Some(b'Q') => Action::Quit,
+    let (kind, replies) = match payload.first() {
+        Some(b'Q') => {
+            return Response {
+                lines: vec!["quit".to_string()],
+                quit: true,
+                ..Response::default()
+            };
+        }
         Some(b'B') if payload.len() >= 5 => {
             let count = u16::from_le_bytes([payload[1], payload[2]]);
             let size =
                 usize::from(u16::from_le_bytes([payload[3], payload[4]])).clamp(17, MAX_FRAME);
-            let frames = (0..count)
+            let frames: Vec<Vec<u8>> = (0..count)
                 .map(|index| {
                     let mut out = header(guest);
                     out.push(b'b');
@@ -58,7 +132,7 @@ fn respond(frame: &[u8]) -> Action {
                     out
                 })
                 .collect();
-            Action::Reply(frames)
+            ("burst", frames)
         }
         _ => {
             let mut out = header(guest);
@@ -66,8 +140,17 @@ fn respond(frame: &[u8]) -> Action {
             if out.get(14) == Some(&b'E') {
                 out[14] = b'e';
             }
-            Action::Reply(vec![out])
+            ("echo", vec![out])
         }
+    };
+    Response {
+        lines: vec![format!(
+            "{kind} {} -> {} frames",
+            frame.len(),
+            replies.len()
+        )],
+        replies,
+        ..Response::default()
     }
 }
 
@@ -105,6 +188,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let end = Instant::now() + Duration::from_secs(seconds);
     let (mut frames_in, mut frames_out, mut other) = (0u64, 0u64, 0u64);
     let mut buffer = [0u8; 65536];
+    let mut peer = Peer::default();
     let _ = writeln!(log, "netpeer: listening");
     loop {
         let left = end.saturating_duration_since(Instant::now());
@@ -119,29 +203,19 @@ fn run(args: &[String]) -> Result<(), String> {
             continue;
         };
         frames_in += 1;
-        let frame = &buffer[..length];
-        match respond(frame) {
-            Action::Quit => {
-                let _ = writeln!(log, "quit");
-                break;
-            }
-            Action::Ignore => {
-                other += 1;
-                let _ = writeln!(log, "other {length}");
-            }
-            Action::Reply(replies) => {
-                let kind = match frame.get(14) {
-                    Some(b'B') => "burst",
-                    _ => "echo",
-                };
-                let _ = writeln!(log, "{kind} {length} -> {} frames", replies.len());
-                for reply in replies {
-                    socket
-                        .send_to(&reply, &guest)
-                        .map_err(|e| format!("send: {e}"))?;
-                    frames_out += 1;
-                }
-            }
+        let response = peer.handle(&buffer[..length]);
+        for line in &response.lines {
+            let _ = writeln!(log, "{line}");
+        }
+        other += u64::from(response.other);
+        for reply in &response.replies {
+            socket
+                .send_to(reply, &guest)
+                .map_err(|e| format!("send: {e}"))?;
+            frames_out += 1;
+        }
+        if response.quit {
+            break;
         }
     }
     let _ = writeln!(
@@ -178,17 +252,14 @@ mod tests {
 
     #[test]
     fn echoes_swap_addresses_and_mark_the_reply() {
-        let Action::Reply(replies) = respond(&frame(b"Ehello")) else {
-            panic!("an echo");
-        };
+        let response = respond(&frame(b"Ehello"));
+        assert_eq!(response.lines, ["echo 20 -> 1 frames"]);
+        let replies = response.replies;
         assert_eq!(replies.len(), 1);
         assert_eq!(&replies[0][..6], &GUEST);
         assert_eq!(&replies[0][6..12], &PEER_MAC);
         assert_eq!(&replies[0][14..], b"ehello");
-        let Action::Reply(empty) = respond(&frame(b"")) else {
-            panic!("an echo");
-        };
-        assert_eq!(empty[0].len(), 14);
+        assert_eq!(respond(&frame(b"")).replies[0].len(), 14);
     }
 
     #[test]
@@ -196,22 +267,168 @@ mod tests {
         let mut command = vec![b'B'];
         command.extend_from_slice(&3u16.to_le_bytes());
         command.extend_from_slice(&64u16.to_le_bytes());
-        let Action::Reply(frames) = respond(&frame(&command)) else {
-            panic!("a burst");
-        };
-        assert_eq!(frames.len(), 3);
-        for (index, frame) in frames.iter().enumerate() {
+        let response = respond(&frame(&command));
+        assert_eq!(response.lines, ["burst 19 -> 3 frames"]);
+        assert_eq!(response.replies.len(), 3);
+        for (index, frame) in response.replies.iter().enumerate() {
             assert_eq!(frame.len(), 64);
             assert_eq!(&frame[14..17], &[b'b', index as u8, 0]);
         }
     }
 
     #[test]
-    fn quits_and_ignores_other_traffic() {
-        assert_eq!(respond(&frame(b"Q")), Action::Quit);
-        let mut ipv4 = frame(b"E");
-        ipv4[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        assert_eq!(respond(&ipv4), Action::Ignore);
-        assert_eq!(respond(&[0; 10]), Action::Ignore);
+    fn quits_and_counts_other_traffic() {
+        let quit = respond(&frame(b"Q"));
+        assert!(quit.quit && quit.replies.is_empty());
+        let mut ipv6 = frame(b"E");
+        ipv6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        for other in [ipv6, vec![0; 10]] {
+            let response = respond(&other);
+            assert!(response.other && response.replies.is_empty());
+            assert!(response.lines[0].starts_with(&format!("other {} type ", other.len())));
+        }
+    }
+
+    #[test]
+    fn foreign_frames_before_the_guest_are_the_firmware() {
+        let mut peer = Peer::default();
+        let mut ipv6 = frame(b"E");
+        ipv6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let early = peer.handle(&ipv6);
+        assert!(!early.other);
+        assert!(early.lines[0].starts_with("before the guest: other "));
+        assert!(!peer.handle(&frame(b"E")).other);
+        let late = peer.handle(&ipv6);
+        assert!(late.other && late.lines[0].starts_with("other "));
+    }
+
+    fn from_guest(ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = PEER_MAC.to_vec();
+        out.extend_from_slice(&GUEST);
+        out.extend_from_slice(&ethertype.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn guest_ping(data: &[u8]) -> Vec<u8> {
+        let mut packet = ip::ipv4(ip::GUEST_IP, ip::PEER_IP, 1, &ip::echo(8, 0x4e00, 1, data));
+        // As the guest sends it: "don't fragment".
+        packet[6] = 0x40;
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let sum = ip::checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        from_guest(ip::TYPE_IPV4, &packet)
+    }
+
+    #[test]
+    fn arp_is_answered_for_the_peer_only() {
+        let request = |target| {
+            from_guest(
+                ip::TYPE_ARP,
+                &ip::arp(1, (GUEST, ip::GUEST_IP), ([0; 6], target)),
+            )
+        };
+        let response = respond(&request(ip::PEER_IP));
+        assert_eq!(
+            response.lines,
+            ["arp request for 10.0.2.2 from 10.0.2.15: replied"]
+        );
+        assert_eq!(
+            response.replies,
+            [ip::ethernet(
+                GUEST,
+                ip::TYPE_ARP,
+                &ip::arp(2, (PEER_MAC, ip::PEER_IP), (GUEST, ip::GUEST_IP))
+            )]
+        );
+        let silent = respond(&request([10, 0, 2, 3]));
+        assert_eq!(
+            silent.lines,
+            ["arp request for 10.0.2.3 from 10.0.2.15: no answer"]
+        );
+        assert!(silent.replies.is_empty());
+    }
+
+    #[test]
+    fn echo_requests_are_checked_and_answered() {
+        let response = respond(&guest_ping(b"abc"));
+        assert_eq!(response.lines, ["icmp echo request seq 1 len 3: replied"]);
+        let reply = &response.replies[0];
+        assert_eq!(&reply[..6], &GUEST);
+        assert_eq!(ip::checksum(&reply[14..34]), 0);
+        assert_eq!(&reply[34..], &ip::echo(0, 0x4e00, 1, b"abc")[..]);
+        // A bad checksum from the guest is reported, not answered.
+        let mut bad = guest_ping(b"abc");
+        bad[25] ^= 1;
+        let response = respond(&bad);
+        assert!(response.replies.is_empty());
+        assert!(
+            response.lines[0].starts_with("bad ipv4"),
+            "{:?}",
+            response.lines
+        );
+        assert!(respond(&guest_ping(b"axiom:silent")).replies.is_empty());
+        let quit = respond(&guest_ping(b"axiom:quit"));
+        assert!(quit.quit && quit.replies.len() == 1);
+    }
+
+    #[test]
+    fn commands_send_their_frames_before_the_reply() {
+        let malformed = respond(&guest_ping(b"axiom:malformed"));
+        assert_eq!(malformed.replies.len(), 15);
+        assert_eq!(malformed.lines[0], "malformed: 14 frames");
+        let ping_me = respond(&guest_ping(b"axiom:ping-me"));
+        assert_eq!(ping_me.replies.len(), 3);
+        assert_eq!(&ping_me.replies[0][..6], &[0xff; 6]);
+        assert_eq!(ping_me.replies[1].len(), 60);
+        // The guest's answer to the peer's request is recognized.
+        let mut answer = ip::ipv4(
+            ip::GUEST_IP,
+            ip::PEER_IP,
+            1,
+            &ip::echo(0, ip::PEER_IDENT, 1, b"from the peer"),
+        );
+        answer[6] = 0x40;
+        answer[10..12].copy_from_slice(&[0, 0]);
+        let sum = ip::checksum(&answer[..20]);
+        answer[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(
+            respond(&from_guest(ip::TYPE_IPV4, &answer)).lines,
+            ["icmp echo reply from 10.0.2.15 seq 1 len 13: ok"]
+        );
+    }
+
+    /// Each malformed frame has exactly one defect: undone, it is a valid
+    /// echo request to the guest.
+    #[test]
+    fn malformed_frames_differ_from_valid_ones_by_one_defect() {
+        let frames = ip::malformed(GUEST);
+        assert_eq!(frames.len(), 14);
+        for (index, frame) in frames.iter().enumerate() {
+            let seq = 900 + index as u16;
+            let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+            let destination = &frame[..6];
+            let defects =
+                usize::from(destination != GUEST) + usize::from(ethertype != ip::TYPE_IPV4);
+            if ethertype == ip::TYPE_ARP {
+                assert_eq!(frame[18], 8, "the ARP hardware length");
+                continue;
+            }
+            let packet = &frame[14..];
+            if defects > 0 || packet.len() < 20 {
+                assert!(defects == 1 || packet.len() == 10, "frame {index}");
+                continue;
+            }
+            assert_ne!(
+                *packet,
+                ip::ipv4(
+                    ip::PEER_IP,
+                    ip::GUEST_IP,
+                    1,
+                    &ip::echo(8, ip::BAD_IDENT, seq, b"malformed")
+                )[..],
+                "frame {index} has a defect"
+            );
+        }
     }
 }

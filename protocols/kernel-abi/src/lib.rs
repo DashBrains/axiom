@@ -393,6 +393,10 @@ pub mod syscall {
     /// `net_info(device, pointer)`: writes a [`crate::net::Info`] record
     /// (the handle needs `READ`).
     pub const NET_INFO: u64 = 26;
+    /// `ticks()`: returns in `rdx` the timer ticks since boot (100 per
+    /// second), for a program's own deadlines (M20, ADR 0024). Timeouts
+    /// passed to the kernel stay relative.
+    pub const TICKS: u64 = 27;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -649,6 +653,11 @@ pub mod process {
     /// when there is one (ADR 0021): a client sends it a fresh endpoint of
     /// its own, and is served on that channel.
     pub const SERVICES_SLOT: usize = 2;
+    /// The network service's connect endpoint, when it runs (M20, ADR
+    /// 0024): the same connect protocol, with the network service behind
+    /// it. Grants are positional, so it is passed only after
+    /// [`SERVICES_SLOT`].
+    pub const NETWORK_SLOT: usize = 3;
 
     /// One handle to delegate: the caller's handle and the rights the child
     /// receives.
@@ -784,6 +793,7 @@ mod tests {
             [syscall::NET_SEND, syscall::NET_RECEIVE, syscall::NET_INFO],
             [24, 25, 26]
         );
+        assert_eq!(syscall::TICKS, 27);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -865,7 +875,8 @@ mod tests {
         const { assert!(channel::MAX_HANDLES <= process::MAX_GRANTS) };
         const { assert!(channel::MAX_BYTES as u64 <= syscall::MAX_WRITE_LEN) };
         const { assert!(channel::MAX_WAIT * 4 <= channel::MAX_BYTES) };
-        const { assert!(process::SERVICES_SLOT < process::MAX_GRANTS) };
+        const { assert!(process::SERVICES_SLOT < process::NETWORK_SLOT) };
+        const { assert!(process::NETWORK_SLOT < process::MAX_GRANTS) };
         assert!(channel::ENDPOINT_RIGHTS.contains(Rights::DUPLICATE));
         assert!(!channel::ENDPOINT_RIGHTS.contains(Rights::ADMIN));
     }

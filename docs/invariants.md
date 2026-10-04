@@ -572,11 +572,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   the set, which has no wake flag and is polled), and is removed from
   every endpoint when it returns. It takes nothing from any queue.
 - **X7 — A boot service is reached only through its connect endpoint.**
-  The kernel shell starts it; `usermode` grants the connect endpoint in
-  slot 2 (`WRITE` and `DUPLICATE`), and `sh` passes it on. When the
-  service ends, the kernel closes its process and the connect endpoint,
-  so its clients see `PeerClosed`. Kernel-test images start none unless a
-  test does.
+  The kernel shell starts them (the network service only with a NIC);
+  `usermode` grants the counting service's connect endpoint in slot 2 and
+  the network service's in slot 3 (`WRITE` and `DUPLICATE`; slot 3 only
+  after slot 2), and `sh` passes them on. When a service ends, the kernel
+  closes its process and its connect endpoint, so its clients see
+  `PeerClosed`. Kernel-test images start none unless a test does.
 
 ## Programs and user spawn
 
@@ -683,9 +684,10 @@ Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
     disk either (ADR 0018).
 - **D6 — Frames reach user space only through the kernel's `NetDevice`
   object (M19, ADR 0022).**
-  - The kernel creates it when a NIC is bound and keeps the only handle;
-    it reaches a process by delegation only, never through `usermode` or
-    `sh`.
+  - The kernel creates it when a NIC is bound and keeps its own handle.
+    It reaches a process by delegation only: at boot, to the network
+    service (`READ` and `WRITE`, without `DUPLICATE`, so it goes no
+    further; M20); never through `usermode` or `sh`.
   - `net_send` needs `WRITE` and a 14–1,514-byte frame; `net_receive` and
     `net_info` need `READ`; neither blocks. A frame that does not fit the
     reader's buffer stays.
@@ -694,3 +696,25 @@ Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
     drops new ones. A send with all 16 transmit buffers in flight is
     `Busy`.
   - `NET` comes after `OBJECTS` (readiness in `wait_any`), never before.
+
+## The network service
+
+Established in M20 (ADR 0024). The rules hold in user space (`net-stack`
+and `netd`), so a failure there cannot reach the kernel; the `net-stack`
+and `net-protocol` host tests and the `netd` and `ping` QEMU cases check
+them.
+
+- **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4, and
+  ICMP header is validated, in a fixed order, before any field is used.
+  A frame that fails is dropped and counted by one reason, and nothing is
+  sent, learned, or delivered for it. IPv4 fragments are always dropped.
+- **N2 — Everything is bounded.** `net-stack` and `netd` allocate nothing:
+  8 ARP entries (with retry, expiry, and eviction rules), 6 clients, one
+  request in progress per client, 192 bytes of ping data, and fixed frame
+  buffers. Unsolicited ARP messages refresh entries but never create
+  them.
+- **N3 — Every request is answered once, and nothing spins.** Each
+  request gets exactly one reply, by its deadline at the latest. A client
+  that is gone or does not read is dropped. A failed device answers
+  pings with `DeviceFailed` and leaves the wait set; it is probed every
+  second, never polled in a loop.

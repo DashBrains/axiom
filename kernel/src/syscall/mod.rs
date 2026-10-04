@@ -93,6 +93,7 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         syscall::NET_SEND => net::send(process, frame.rdi, frame.rsi, frame.rdx),
         syscall::NET_RECEIVE => net::receive(process, frame.rdi, frame.rsi, frame.rdx),
         syscall::NET_INFO => net::info(process, frame.rdi, frame.rsi),
+        syscall::TICKS => Ok(clock::ticks()),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

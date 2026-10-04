@@ -274,7 +274,7 @@ impl ShellTask {
 impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
         reap_child(&mut self.kernel);
-        let _ = process::services::reap();
+        process::services::reap();
         // The foreground child, and any user thread that reads the console,
         // owns its input until it is reaped or killed (ADR 0012, C1).
         let budget = if self.kernel.child.is_some() || scheduler::console_input_claimed() {
@@ -290,16 +290,22 @@ impl Task for ShellTask {
 
 /// Runs the shell in a fresh executor, forever.
 pub fn run() -> ! {
-    // The shell's session begins with the boot services (ADR 0021).
-    match process::services::start() {
-        Ok(_) => console::write_fmt(format_args!(
-            "Axiom: services: {} started\n",
-            process::services::SERVICE
-        )),
-        Err(error) => console::write_fmt(format_args!(
-            "Axiom: services: {} not started ({error:?})\n",
-            process::services::SERVICE
-        )),
+    // The shell's session begins with the boot services (ADR 0021, ADR
+    // 0024); the network service only if there is a network device.
+    for service in process::services::Service::ALL {
+        if !service.available() {
+            continue;
+        }
+        match process::services::start(service) {
+            Ok(_) => console::write_fmt(format_args!(
+                "Axiom: services: {} started\n",
+                service.program()
+            )),
+            Err(error) => console::write_fmt(format_args!(
+                "Axiom: services: {} not started ({error:?})\n",
+                service.program()
+            )),
+        }
     }
     let mut shell = ShellTask::new();
     let mut executor: Executor<'_, 4> = Executor::new();

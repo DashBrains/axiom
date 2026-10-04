@@ -34,8 +34,16 @@ forwards to host servers, and a socket netdev to a peer.
 - **Availability:** `dgram` exists in QEMU 7.2 and later, so in both
   versions used.
 - **`romfile=`:** removes the NIC's option ROM, so the firmware never tries
-  network boot. The disk boots first, and no firmware frames appear (M19
-  checked: the peer saw only the guest's test frames).
+  network boot, and the disk boots first.
+  - *Amended in M20:* firmware with a built-in VirtIO network driver
+    (Ubuntu's OVMF, in the CI container) still starts its IPv6 stack on
+    some boots, and sends one or two IPv6 neighbor solicitations before
+    the kernel resets the device. OVMF's fw_cfg switches that turn off PXE
+    did not stop them.
+  - The kernel sends nothing until it has reset the device, and the link
+    keeps frames in order. So `netpeer` treats foreign frames that arrive
+    before the guest's first frame as the firmware's: it logs them as
+    `before the guest: …` and does not count them as `other`.
 - **Fixed addresses:** the guest's MAC is `52:54:00:12:34:56`, and the
   peer's is `02:00:00:00:00:01` (locally administered).
 - **Ports:** UDP 47201 (QEMU) and 47202 (peer), fixed per run. The

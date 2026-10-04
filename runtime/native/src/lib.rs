@@ -470,6 +470,12 @@ pub fn net_info(device: Handle) -> Result<abi::net::Info, AxiomError> {
     abi::net::Info::decode(&record).ok_or(AxiomError::InvalidArgument)
 }
 
+/// Timer ticks since boot (100 per second), for the program's own
+/// deadlines; timeouts passed to the kernel are relative.
+pub fn ticks() -> u64 {
+    syscall(syscall::TICKS, [0; 5]).unwrap_or(0)
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

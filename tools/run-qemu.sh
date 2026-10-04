@@ -3,9 +3,12 @@
 # with the FAT32 data volume (target/fat-disk.img) as a writable VirtIO
 # block device, mounted at /disk.
 #
-# Usage: tools/run-qemu.sh [--release] [--keep-disk] [-- extra QEMU args...]
+# Usage: tools/run-qemu.sh [--release] [--keep-disk] [--net] [-- extra QEMU args...]
 #   --keep-disk  boot the data volume left by the previous run (what it
 #                wrote persists) instead of a fresh one
+#   --net        attach a VirtIO NIC whose only neighbor is tools/netpeer
+#                (10.0.2.2, started here, log target/netpeer.log), as in
+#                the network test cases (ADR 0023); `ping 10.0.2.2` works
 # Quit QEMU with Ctrl-A then X.
 #
 # Environment: QEMU, OVMF_CODE, OVMF_VARS (see tools/qemu-env.sh).
@@ -19,17 +22,19 @@ source tools/qemu-env.sh
 build_args=()
 qemu_extra=()
 keep_disk=0
+net=0
 while (($#)); do
     case "$1" in
         --release) build_args+=(--release) ;;
         --keep-disk) keep_disk=1 ;;
+        --net) net=1 ;;
         --)
             shift
             qemu_extra=("$@")
             break
             ;;
         *)
-            echo "usage: $0 [--release] [--keep-disk] [-- extra QEMU args...]" >&2
+            echo "usage: $0 [--release] [--keep-disk] [--net] [-- extra QEMU args...]" >&2
             exit 2
             ;;
     esac
@@ -48,11 +53,23 @@ fi
 
 prepare_firmware_vars target/ovmf-vars.fd
 
+net_args=()
+if ((net)); then
+    cargo build -q -p netpeer
+    target/debug/netpeer --listen 127.0.0.1:47202 --guest 127.0.0.1:47201 \
+        --log target/netpeer.log --seconds 86400 &
+    peer_pid=$!
+    trap 'kill "$peer_pid" 2>/dev/null || true' EXIT
+    prepare_network_args
+    net_args=("${network_args[@]}")
+fi
+
 echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
-exec "$qemu" \
+"$qemu" \
     "${qemu_machine_args[@]}" \
     "${firmware_vars_args[@]}" \
     -drive "format=raw,file=$image" \
     "${data_disk_args[@]}" \
+    ${net_args[@]+"${net_args[@]}"} \
     -nographic \
     ${qemu_extra[@]+"${qemu_extra[@]}"}

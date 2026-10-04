@@ -95,6 +95,21 @@ prepare_firmware_vars() {
     firmware_vars_args=(-drive "if=pflash,format=raw,file=$1")
 }
 
+# The test network (ADR 0023): sets `network_args`, a VirtIO NIC (MAC
+# 52:54:00:12:34:56) whose only neighbor is tools/netpeer, over QEMU's
+# dgram netdev on 127.0.0.1 (QEMU on UDP 47201, the peer on 47202).
+# `romfile=` removes the NIC's option ROM, so the firmware never tries
+# network boot. Firmware with a built-in VirtIO network driver (Ubuntu's
+# OVMF) still starts its IPv6 stack on some boots and sends a neighbor
+# solicitation or two before the kernel resets the device; netpeer logs
+# frames before the guest's first as the firmware's (M20).
+prepare_network_args() {
+    network_args=(
+        -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=47201,remote.type=inet,remote.host=127.0.0.1,remote.port=47202"
+        -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
+    )
+}
+
 # Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
 # further arguments go to mkfatdisk first (`--nearly-full N`).
 build_fat_disk() {

@@ -1,116 +1,165 @@
 # Axiom status
 
 ## Current milestone
-M19 — VirtIO network device, bounded packet buffers, and frames for a user-space service: complete
+M20 — the network service: Ethernet, ARP, IPv4, and ICMP (`ping`): complete
 
 ## Verified
-- **Prerequisites** (on `ef889ec`): `docs/status.md` recorded M18 complete (commit `fe1d04c`), with `services` and `service` passing on macOS and in the Ubuntu 24.04 container. The networking roadmap was reconfirmed as the post-M17 revision left it: the driver in the kernel, the stack from Ethernet up as a user-space service (M20–M22), and this milestone handing it frames.
-- **Acceptance — `tools/test-serial.sh net`:** pass (33), 28 checks from ring 3 through syscall proxies holding delegated `NetDevice` handles, against `netpeer` on QEMU's `dgram` netdev (ADR 0023).
-  - **Boot:** `Axiom: net: virtio-net at 00:03.0, mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed`.
-  - **Frames:**
-    - `net_info` reports the harness's MAC;
-    - a short (60-byte), a minimum (14-byte, header only), and a full-size (1,514-byte) frame each come back from the peer exactly (addresses swapped, `E` marked `e`).
-  - **Refusals:**
-    - nothing waiting reads as 0;
-    - frames of 13 and 1,515 bytes, and a frame outside the user window (`InvalidArgument`);
-    - a directory handle (`WrongKind`);
-    - the delegated handle has no `DUPLICATE` (`AccessDenied`);
-    - `net_send` without `WRITE`, and `net_receive`, `net_info`, and `wait_any` without `READ` (`AccessDenied`);
-    - a frame larger than the reader's 20-byte buffer is `InvalidArgument` and stays, then reads whole.
-  - **Waiting:**
-    - `wait_any` returns the device (index 1) beside a channel, and the channel (index 0) when it is the one ready;
-    - with nothing ready, a 3-tick wait is `TimedOut`;
-    - a thread blocked in `wait_any(FOREVER)` on the device wakes and reads the echo of a frame another process sent.
-  - **Backpressure:** a burst of 40 64-byte frames left unread fills exactly the 16 receive buffers and stays at 16 for 20 more ticks; then all 40 arrive, in order, and nothing was dropped (QEMU held the rest).
-  - **Faults:** an injected malformed completion fails the device: receive and send are `Io`, `info` shows `failed` and 1 malformed. After `reinitialize`, an echo flows again.
-  - **Afterwards:** every count is back at its baseline.
-  - **The peer's side** (its log, checked by the harness): `burst 19 -> 40 frames`, `quit`, and no `other` frames (no firmware or stray traffic): `netpeer: 9 frames in, 47 out, 0 other`.
-- **The block cases on the shared core:** `block`, `fat`, `disk`, `fat-write`, `persist`, and `editor` pass unchanged on the refactored `virtio-blk`.
-- `cargo test --workspace --exclude kernel` — pass, 250 host tests (230 before):
-  - `virtio-core` 6 new: out-of-order completion, a full queue, every malformed completion (index, id, length, a chain completed twice), forged completions, index wrap-around with descriptor reuse, size bounds;
-  - `virtio-net` 10 new, against a simulated device: negotiation and posting, exact round trips, size checks, transmit exhaustion, receive exhaustion with the device holding frames, every bad-metadata case, an unset buffer count, ring violations and recovery, injected faults, a device without a MAC;
-  - `virtio-blk` 12, unchanged;
-  - `netpeer` 3 new (echo, burst, quit and other traffic);
-  - `abi` 1 new (the `net::Info` record), with the frozen numbers covering syscalls 24–26 and kind 10.
+- **Prerequisites** (on `2afbc7b`): `docs/status.md` recorded M19 complete (commit `aa71e47`), with `net` passing on macOS and in the Ubuntu 24.04 container. A user program holding the `NetDevice` handle exchanged raw frames with `netpeer`, and the post-M19 revision listed what M20 inherits (a kernel-held handle, non-blocking frame syscalls, per-tick polling, no recovery outside test kernels).
+- **Acceptance — `tools/test-serial.sh netd`:** pass (33), 29 checks. The test starts `netd` as a boot service holding the device and drives it from ring 3 through syscall proxies speaking its protocol, against `netpeer` (`10.0.2.2`).
+  - **Status:** the device's MAC, `10.0.2.15/24`, the device working, an empty ARP cache, nothing sent.
+  - **ARP and ICMP:**
+    - a ping to the peer is answered (32 bytes, TTL 64, data matched) after one ARP request, and the cache then holds `10.0.2.2` at `02:00:00:00:00:01`;
+    - a second ping sends no ARP request;
+    - `10.0.2.3` (silent) is `Unreachable` after exactly 3 ARP requests, and its entry shows failed;
+    - `10.0.3.1`, `8.8.8.8`, our own address, and the broadcast address are `NoRoute`, and nothing is sent;
+    - an echo the peer ignores (`axiom:silent`) is `TimedOut`.
+  - **Malformed frames:**
+    - on `axiom:malformed`, the peer sends 14 frames ahead of the reply: IPv6, another MAC, 10 bytes of IPv4, version 6, header length 16, a bad header checksum, a total length beyond the frame, two fragments, a bad ICMP checksum, 4 bytes of ICMP, an ARP hardware length of 8, another IPv4 destination, and UDP;
+    - the counters rise by exactly not-for-us 2, unsupported 2, truncated 2, malformed 3, checksum 2, length 1, and fragment 2;
+    - no echo or ARP reply is sent for any of them (and the peer logs no reply to one), and 15 frames were received.
+  - **The peer's requests:** on `axiom:ping-me`, the peer's ARP request for `10.0.2.15` and its echo request (padded to 60 bytes) are answered and counted.
+  - **The protocol:**
+    - another version is refused `Unsupported`, and a short ping, a ping with 193 data bytes, an unknown operation, and an empty message `BadRequest`;
+    - a request carrying a handle is refused, and the handle is closed (its peer sees `PeerClosed`);
+    - the client is still served after each refusal.
+  - **Clients:**
+    - while one client's ping waits for ARP, another process's client is answered;
+    - with 6 clients connected, the 7th connection is refused (`PeerClosed`);
+    - a client that leaves with a ping in progress is dropped, freeing its place;
+    - a client that does not read is disconnected after 4 replies;
+    - the first client is still served.
+  - **The device:**
+    - an injected malformed completion fails the device: pings get `DeviceFailed`, and the status shows it;
+    - the failed device does not keep the service busy: at most 2 switch-ins in 20 ticks, against at least 10 while it polls a working device;
+    - after `net::reinitialize`, the service's probe finds the device working, and pings are answered again.
+  - **Afterwards:**
+    - the peer is told to quit;
+    - stopping the service closes its clients' channels (`PeerClosed`);
+    - every count is back at its baseline.
+  - **The peer's log** (checked by the harness):
+    - one ARP request for `10.0.2.2` (replied), and three each for `.3`, `.4`, and `.5` (no answer);
+    - `malformed: 14 frames`, the `ping-me` exchange (`arp reply: 10.0.2.15 is at 52:54:00:12:34:56`, `icmp echo reply from 10.0.2.15 seq 1 len 13: ok`), the silent echo, and `quit`;
+    - no `bad`, `unexpected`, or `other` line.
+- **Acceptance — `tools/test-serial.sh ping`:** pass (0; interactive, the kernel shell image with the NIC and `netpeer`).
+  - **Boot:** `Axiom: services: wcd started`, then `Axiom: services: netd started`.
+  - **In `usermode sh`:**
+    - `ping 10.0.2.2` prints `PING 10.0.2.2: 32 data bytes`, three `32 bytes from 10.0.2.2: seq N, ttl 64, time T ms`, and `--- 10.0.2.2: 3 sent, 3 received`;
+    - `ping 10.0.2.3 1` prints `10.0.2.3: seq 1: unreachable (no ARP reply)` and exits 1;
+    - `ping 10.0.3.1` prints `ping: 10.0.3.1: no route (not on the local network)`;
+    - `ping nowhere` and `ping 10.0.2.2 11` print the usage and exit 2.
+  - **`objects`** is identical before and after: `9/64 handles in use (… channel 2, process 2, … net device 1); 15 objects live`.
+  - **The peer's log:** one ARP request for `.2`, three echo requests of 32 bytes, three ARP requests for `.3`, and nothing bad.
+- **Firmware traffic (found in the Ubuntu container):**
+  - the first container run failed `ping` on one foreign frame in the peer's log. With the frame's type and sender logged, 3 of 5 rounds of `ping`/`netd` showed 1–2 IPv6 frames (86 and 78 bytes, EtherType 86dd) from the NIC's MAC, always before the guest's first frame. This is Ubuntu's OVMF, whose built-in VirtIO network driver starts its IPv6 stack;
+  - OVMF's fw_cfg switches that turn off PXE did not stop them (5 more rounds: the frames still appeared), so they were not kept;
+  - the kernel resets the device before it sends anything, and the link keeps order, so `netpeer` now logs foreign frames before the guest's first as `before the guest: …` (ADR 0023, amended). Afterwards, 5 rounds of `ping`, `netd`, and `net` passed (15/15), with three firmware frames classified that way;
+  - QEMU 11.1's firmware on macOS never sent any.
+- **The existing cases:** images without a NIC start only `wcd`, so `shell`, `userland`, and `service` are unchanged. `net` passes with the extended `netpeer` (its M19 frames behave as before), and `services` passes with the service table.
+- `cargo test --workspace --exclude kernel` — pass, 271 host tests (250 before):
+  - `net-stack` 11 new: checksum vectors (RFC 1071 and a real header); ARP answers, resolution, coalescing, retries, failure and its expiry, eviction of the least recently used, refreshes, and unsolicited messages ignored; exact echo replies, with link padding and at full size; 28 malformed frames, each dropped for its one defect with nothing sent or learned; no-route addresses; refused sends counted; 20,000 randomly damaged frames;
+  - `net-protocol` 5 new: every message round-trips, malformed requests are refused, and address text parses strictly;
+  - `netpeer` 8 (5 new): ARP answered for `10.0.2.2` only, echo requests checked and answered, the commands' frames sent before the reply, each malformed frame differing from a valid one, and foreign frames before the guest's first logged as the firmware's;
+  - `abi` 19: the frozen numbers cover syscall 27, and the slot constants are ordered.
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - `virtio-core`: the used index allowed past the chains in flight, or the used length not checked → `malformed_completions_are_refused` (and `virtio-blk`'s and `virtio-net`'s ring-violation tests);
-  - `virtio-net`:
-    - the GSO field ignored → `bad_metadata_drops_the_frame_and_keeps_the_buffer`;
-    - a violation leaving the device ready → `ring_violations_reset_the_device_until_reinitialized`, and in QEMU `the device counts the violation`;
-    - a dropped frame's buffer not re-posted → `bad_metadata_drops_the_frame_and_keeps_the_buffer`;
-      - **Gap found and closed:** this was not caught at first. The test read the 16 frames one by one, and each read returned a buffer, so the device filled the lost buffer's place. It now polls first and requires all 16 buffers to hold frames at once.
-  - the kernel:
-    - `wait_any` not re-polling the device each tick → `net` times out (the waiter never wakes);
-    - `net_receive` not requiring `READ` → `net_receive needs READ`.
+  - **`net-stack`:**
+    - the IPv4 header checksum, the total-length bound, the fragment check, the ICMP checksum, or the source check removed → `malformed_frames_are_dropped_by_reason`;
+    - ARP lookups not coalesced → `a_ping_resolves_its_address_once_then_goes_out` and the retry test;
+    - entries with waiters evictable → `the_cache_is_bounded_and_evicts_the_least_recently_used`;
+    - unsolicited replies, or requests between other hosts, creating entries → `unsolicited_arp_teaches_nothing_new_but_refreshes`.
+  - **`netd`:**
+    - a failed device left in the wait set → `netd` fails: the service spins on the always-ready device and stops answering pings (`ping: TimedOut` at the failure check);
+    - requests carrying handles served → `a request carrying a handle is refused, and the handle closed`;
+    - clients that do not read kept → `netd` times out (the client is never disconnected).
+  - **The loader** not granting slot 3 → `ping` fails (`ping: no network service`).
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 30 clippy runs (the workspace plus all 29 kernel test features), 250 host tests, the release image, and 32/32 QEMU cases (`net` new).
-  - `tools/test-serial.sh --release` — 32/32.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 30 clippy runs, 250 host tests, 32/32 QEMU cases, `net` included (`dgram` works there as on QEMU 11.1). The boot archive (14 programs) is byte-identical on both hosts and unchanged from M18 (no user program changed): SHA-256 `9b520f27…c86d06`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 31 clippy runs (the workspace plus all 30 kernel test features), 271 host tests, the release image, and 34/34 QEMU cases (`netd` and `ping` new).
+  - `tools/test-serial.sh --release` — 34/34.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 31 clippy runs, 271 host tests, 34/34 QEMU cases. The firmware's IPv6 frames appeared in that run's `net` and `ping` logs, classified as `before the guest`.
+  - **Boot archive:** byte-identical on both hosts (16 programs): SHA-256 `21e92be0…6229a4`.
 - **Interactive smoke test:**
-  `tools/run-qemu.sh` (normal image) with the test NIC (`-- -netdev dgram,… -device virtio-net-pci,…`) and `netpeer` started by hand, driven through stdin:
-  - boot prints `Axiom: net: virtio-net at 00:03.0, mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed`, then `Axiom: services: wcd started`;
-  - `devices` shows the NIC beside the block device;
-  - `objects` shows the kernel's handle: `7/64 handles in use (… directory 1, net device 1); 10 objects live`;
-  - `mem` shows 594 frames in use (M18's 576 plus the 18 DMA pages);
-  - in `usermode sh`, `write /notes.txt alpha beta` then `wc /notes.txt` gives `1 2 11`, and `wc /disk/README.TXT` gives `1 8 45`; then `exit`;
-  - `objects` and the 594 frames are unchanged, the NIC still shows 0 frames each way, and `reboot`.
+  - **`tools/run-qemu.sh --net`** (normal image, with the NIC and `netpeer`), driven through stdin:
+    - boot prints the NIC, `Axiom: services: wcd started`, and `Axiom: services: netd started`;
+    - `objects` shows `9/64 handles … net device 1; 15 objects live`, and `mem` shows 611 frames in use and 20 user pages in 2 address spaces;
+    - in `usermode sh`:
+      - `ping 10.0.2.2 2` gets 2 replies;
+      - `ping 10.0.2.9 1` is unreachable after 3 ARP requests (in the peer's log);
+      - `write /notes.txt alpha beta` then `wc /notes.txt` gives `1 2 11` through `wcd`;
+    - after `exit`, `objects` and the 611 frames are unchanged; `reboot`;
+    - the peer was stopped when the script ended.
+  - **`tools/run-qemu.sh`** (no NIC): only `wcd` starts, and `objects` is M19's `6/64 … net device 0; 9 objects live`; `reboot`.
 
-  No panic. The peer received nothing during the boot (no firmware network traffic).
+  No panic.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§9 and §11:** the network driver is kernel-resident like the block driver, behind a polled API, and reaches user space only through a typed, rights-checked handle; nothing in an interrupt handler touches it.
-  - **§13:** `drivers/virtio/` and `tools/netpeer/` are documented and enforced by the layout check.
-  - Nothing above raw frames exists: no IP, sockets, or service yet.
+  - **§2–§3:** the network stack runs as an isolated user-space service, as §3 intends for networking. The kernel's network exposure is still raw frames, and the kernel never parses an IP header.
+  - **§6:** the service protocol is versioned and specifies limits, backpressure, cancellation, and peer death.
+  - **§12:** boot services remain started by the kernel shell, with no supervisor or restart policy.
+  - **§13:** the new code is in documented areas (`system/networking/`, `protocols/network/`, `system/utilities/`); no layout change.
 
 ## Changed
-- `drivers/virtio/core/` — new (`virtio-core`): the modern PCI transport, a split virtqueue with several chains in flight and validated completions, DMA accessors; host tests.
-- `drivers/storage/virtio-blk/` — runs on `virtio-core`; behavior and tests unchanged.
-- `drivers/network/virtio-net/` — new: the network driver core (fixed buffer pools, frame validation, failure and re-initialization, fault injection for tests); host tests against a simulated device.
-- `kernel/src/devices/virtio.rs` — new: the VirtIO glue both drivers share (capability walk, MMIO regions, DMA pages), moved out of `block.rs`.
-- `kernel/src/devices/block.rs` — uses it.
-- `kernel/src/devices/net.rs` — new: binding, polling, `send`/`receive`/`ready`, and test hooks.
-- `kernel/src/devices/mod.rs` — probes the NIC.
-- `kernel/src/boot/mod.rs` — creates the `NetDevice` object when a NIC is bound.
-- `kernel/src/objects/mod.rs` — `Object::NetDevice` and the kernel's handle to it.
-- `kernel/src/syscall/net.rs` — new: `net_send`, `net_receive`, `net_info`.
-- `kernel/src/syscall/mod.rs` — their dispatch.
-- `kernel/src/syscall/ipc.rs` — `wait_any` accepts the device and polls it at least every tick.
-- `kernel/src/console/shell.rs` — `devices` shows the NIC; `objects` counts `net device` handles.
-- `kernel/src/tests/net.rs` — new: the `net` case.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs` — registration; proxy calls for the new syscalls.
-- `kernel/Cargo.toml` — the two driver crates; `test-net`.
-- `protocols/kernel-abi/src/lib.rs` — `ObjectKind::NetDevice` (10), syscalls 24–26, `abi::net`; tests.
-- `runtime/native/src/lib.rs` — `net_send`, `net_receive`, `net_info`.
-- `tools/netpeer/` — new: the host-side test peer.
-- `tools/test-serial.sh` — the `net` case, with the peer and the NIC; the `objects` line in `shell`, `userland`, and `service`.
-- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13 — `drivers/virtio` and `tools/netpeer`.
-- `Cargo.toml`, `Cargo.lock` — the three new members.
-- `docs/adr/0022-virtio-net-and-the-frame-handle.md`, `docs/adr/0023-test-network-topology.md` — new.
-- `docs/invariants.md` — D6 new; D2–D4, X6, and A6 updated.
-- `README.md` — the `net` case, `devices`, and the layout.
+- `protocols/network/` — new (`net-protocol`): the service protocol, version 1; host tests.
+- `system/networking/stack/` — new (`net-stack`): Ethernet II, ARP, IPv4, and ICMP echo; host tests.
+- `system/networking/netd/` — new (`user-netd`): the network service.
+- `system/utilities/ping/` — new (`user-ping`): the client.
+- `protocols/kernel-abi/src/lib.rs` — `TICKS` (27), `NETWORK_SLOT` (3); tests.
+- `runtime/native/src/lib.rs` — `ticks`.
+- `kernel/src/syscall/mod.rs` — dispatches `ticks`.
+- `kernel/src/process/services.rs` — boot services as a table (`Service`); `netd` with the device grant, only with a NIC.
+- `kernel/src/process/loader.rs` — grants slot 3 after slot 2.
+- `kernel/src/console/shell.rs` — starts every available service; `reap` covers them all.
+- `kernel/src/devices/net.rs` — the test hooks also for `test-netd`.
+- `kernel/src/tests/netd.rs` — new: the `netd` case.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `tests/services.rs` — registration, proxy helpers, the service table.
+- `kernel/Cargo.toml` — `test-netd`, with `net-protocol` for it only.
+- `system/shell/sh/src/main.rs` — passes slot 3.
+- `tools/netpeer/` — the IPv4 side (`src/ip.rs`): ARP, echo, guest-frame checks, commands, malformed frames; firmware frames before the guest's first; `other` lines name the EtherType and sender; tests.
+- `tools/qemu-env.sh` — `prepare_network_args`, the NIC and link shared by the harness and `run-qemu.sh`.
+- `tools/test-serial.sh` — the `netd` and `ping` cases; the NIC and peer for every session that needs them; peer-log checks shared with `net`.
+- `tools/run-qemu.sh` — `--net`.
+- `tools/build-image.sh` — ships `netd` and `ping`.
+- `Cargo.toml`, `Cargo.lock` — the four new members.
+- `docs/adr/0024-the-network-service.md` — new.
+- `docs/adr/0023-test-network-topology.md` — amended: firmware frames before the guest's first.
+- `docs/invariants.md` — N1–N3 new; X7 and D6 updated.
+- `README.md` — `ping`, the network service, `--net`, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-Recorded in [ADR 0022](adr/0022-virtio-net-and-the-frame-handle.md) and [ADR 0023](adr/0023-test-network-topology.md):
-- **A shared VirtIO core** (`drivers/virtio/core`, a new `drivers/` area) with a multi-chain split virtqueue that validates every completion against driver-held state; `virtio-blk` moved onto it.
-- **Fixed buffer pools:** 16 receive and 16 transmit buffers of 2 KiB, 18 DMA pages (28 of 256 with the block driver). One descriptor per frame, no offloads or mergeable buffers; `num_buffers` 0 or 1 is accepted (QEMU leaves it 0).
-- **Polling on use:** each send, receive, and readiness check polls; a thread waiting on the device wakes every tick (`POLL_TICKS`). No kernel poller task, nothing in interrupt context.
-- **Backpressure:** unread frames hold receive buffers and are never overwritten; the device holds or drops what does not fit; a full transmit pool is `Busy`.
-- **The frame handle:** a `NetDevice` object (kind 10) created at boot, held only by the kernel, handed out by delegation. Syscalls `net_send` (24), `net_receive` (25), `net_info` (26); `wait_any` accepts it with `READ`. Two copies per frame. M20 starts the network service as a boot service holding it.
-- **Test network:** QEMU's `dgram` netdev to `tools/netpeer` over loopback UDP (ports 47201/47202), no root, no host network; the plan for M20–M24's peers is in ADR 0023.
-- **Dependencies:** no external crates. New workspace crates: `virtio-core`, `virtio-net`, and `netpeer` (host tool, `std` only).
+All recorded in [ADR 0024](adr/0024-the-network-service.md):
+- **Placement:**
+  - the stack is a host-tested `no_std` library (`system/networking/stack`), run by the `netd` service;
+  - the client protocol is a contract crate (`protocols/network`);
+  - the kernel only hands `netd` the device.
+- **Reaching the service: a second grant slot** (`NETWORK_SLOT` 3, after slot 2), not a broker. Each service is reached by its own capability. Revisit when a third service appears or grant slots run out.
+- **Boot services are a table.** `netd` starts only with a NIC, holding the device with `READ` and `WRITE` (no `DUPLICATE`).
+- **The protocol:**
+  - one request at a time per client, and exactly one reply each;
+  - `STATUS` and `PING`;
+  - typed statuses;
+  - refusals that keep the client;
+  - cancellation by closing the channel;
+  - disconnection of clients that do not read;
+  - 6 clients.
+- **The stack:**
+  - strict validation in a fixed order, drops counted by 7 reasons;
+  - ARP with 8 entries, coalescing, 3 retries, negative caching for 1 s, and LRU eviction that spares entries with waiters, learning only from requests for us;
+  - no fragments, routing, loopback, or broadcast IPv4;
+  - static `10.0.2.15/24`.
+- **Time:** `ticks` (syscall 27) lets programs keep their own deadlines; kernel timeouts stay relative.
+- **A failed device:** reported (`DeviceFailed`), left out of the wait set and probed every second. Nothing resets it outside test kernels; recovery policy waits for a supervisor.
+- **Dependencies:** no external crates. New workspace crates: `net-protocol`, `net-stack`, `user-netd`, and `user-ping`.
 
 ## Known limitations
-- **One NIC, polled:** frames are noticed within a tick of a wait, and a waiter on the device is switched in every tick.
-- **Fixed pools** of 16 + 16 buffers; no offloads, VLANs, multiqueue, or mergeable buffers.
-- **Two copies per frame;** no shared memory.
-- **Oversized frames from the wire are not tested in QEMU:** without mergeable buffers QEMU queues a frame that fits no buffer rather than delivering it. The driver's checks are host-tested.
-- **No holder yet:** only test kernels delegate the handle; `usermode` and `sh` do not pass it, and no service exists until M20.
-- **Shared ports:** two `net` runs at once in one network namespace would contend for UDP 47201/47202.
-- **Not yet a microkernel:** the VFS, FAT32, and both drivers are in the kernel.
-- **GitHub CI:** hasn't run M19 yet (not pushed).
+- **One interface, static address,** no routing, loopback, IPv4 broadcast, or fragments; M21 brings DHCP.
+- **Small, fixed limits:** 8 ARP entries, 6 clients, one request per client, 192 bytes of ping data.
+- **A failed device stays failed** in normal images until reboot.
+- **Polling cost:** the idle service is switched in every tick while it waits on the device (M19's polling); there are no device interrupts.
+- **Time resolution:** ticks are 10 ms, so `ping` times are whole ticks (often 0 or 10 ms).
+- **Grant slots:** slot 3 is the last of 4. A program started by `sh` has no free slot, and the network slot needs the services slot before it.
+- **Not yet a microkernel:** the VFS, FAT32, and both drivers are still in the kernel.
+- **GitHub CI:** hasn't run M20 yet (not pushed).
 
 ## Next milestone
-M20 — Ethernet, ARP, IPv4, and ICMP, as specified in `docs/BUILD_SPEC.md`; not started.
+M21 — UDP, DHCP, and DNS, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

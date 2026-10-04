@@ -81,6 +81,17 @@
 #                 device, a 40-frame burst that fills the 16 receive buffers
 #                 and then arrives whole and in order, and an injected
 #                 malformed completion; counts at baseline (33)
+#   netd          the network service (M20) started with the NIC's handle,
+#                 driven from ring 3 against netpeer: ARP resolution and
+#                 caching, ICMP echo both ways, unreachable and off-network
+#                 hosts, timeouts, 14 malformed frames dropped by reason,
+#                 refused requests, concurrent clients and their limits, a
+#                 failed device reported without spinning and recovered;
+#                 counts at baseline (33)
+#   ping          interactive: `ping` through `sh` reaches netpeer through
+#                 the network service (slot 3); an unreachable host, an
+#                 address off the network, and bad arguments; the object
+#                 counts are the same before and after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
 #                 cycles, and the boot service: concurrent clients, a
@@ -131,14 +142,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -160,7 +171,8 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 readonly shell_prompt="axiom> "
-# UDP ports for the `net` case: QEMU's end and netpeer's.
+# UDP ports for the network cases: QEMU's end and netpeer's (as in
+# prepare_network_args).
 readonly guest_port=47201
 readonly peer_port=47202
 
@@ -196,7 +208,15 @@ case_boots() {
 # Whether $session is driven over serial.
 interactive() {
     case "$session" in
-        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2 | service) return 0 ;;
+        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2 | service | ping) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whether $session gets the NIC and netpeer.
+needs_network() {
+    case "$session" in
+        net | netd | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -227,18 +247,16 @@ run_qemu() {
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
     prepare_firmware_vars "target/test-ovmf-vars-$session.fd"
-    # The `net` case gets a VirtIO NIC whose only neighbor is netpeer, over
-    # QEMU's dgram netdev on 127.0.0.1 (ADR 0023).
+    # The network cases get a VirtIO NIC whose only neighbor is netpeer,
+    # over QEMU's dgram netdev on 127.0.0.1 (ADR 0023).
     local net_args=() peer_pid=""
-    if [[ "$session" == net ]]; then
+    if needs_network; then
         cargo build -q -p netpeer
         target/debug/netpeer --listen "127.0.0.1:$peer_port" --guest "127.0.0.1:$guest_port" \
             --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" &
         peer_pid=$!
-        net_args=(
-            -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$guest_port,remote.type=inet,remote.host=127.0.0.1,remote.port=$peer_port"
-            -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
-        )
+        prepare_network_args
+        net_args=("${network_args[@]}")
     fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
@@ -272,6 +290,7 @@ run_qemu() {
             editor) drive_session "${editor_steps[@]}" ;;
             editor-2) drive_session "${editor_reboot_steps[@]}" ;;
             service) drive_session "${service_steps[@]}" ;;
+            ping) drive_session "${ping_steps[@]}" ;;
         esac
     fi
 
@@ -523,6 +542,20 @@ readonly service_steps=(
     'k:objects'
 )
 
+# `ping` through `sh` (M20): the network service in slot 3 reaches
+# netpeer; the kernel shell's object counts before and after.
+readonly ping_steps=(
+    'k:objects'
+    's:usermode sh'
+    'u:ping 10.0.2.2'
+    'u:ping 10.0.2.3 1'
+    'u:ping 10.0.3.1'
+    'u:ping nowhere'
+    'u:ping 10.0.2.2 11'
+    'x:exit'
+    'k:objects'
+)
+
 # Boot 2: the edit survived the reboot.
 readonly editor_reboot_steps=(
     's:usermode sh'
@@ -595,6 +628,24 @@ expect_next() {
     if [[ "$actual" != "$expected" ]]; then
         fail_case "after '$anchor': expected [$(echo $expected)], found [$(echo $actual)]"
     fi
+}
+
+# expect_peer_lines REGEX N: netpeer's log for the session has exactly N
+# whole lines matching REGEX.
+expect_peer_lines() {
+    local count
+    count="$(grep -c -x -E -- "$1" "target/test-netpeer-$session.log" 2>/dev/null || true)"
+    if [[ "${count:-0}" != "$2" ]]; then
+        fail_case "netpeer: expected $2 line(s) matching '$1', found ${count:-0}"
+    fi
+}
+
+# expect_clean_peer: the guest sent netpeer nothing it could not parse,
+# nothing of another EtherType, and no reply to a malformed frame.
+expect_clean_peer() {
+    expect_peer_lines 'other .*' 0
+    expect_peer_lines 'bad .*' 0
+    expect_peer_lines 'unexpected .*' 0
 }
 
 case_failed=0
@@ -943,16 +994,51 @@ check_case() {
             expect_lines '^test net: 28 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side: echoes, the 40-frame burst, and the quit.
-            local peer_log="target/test-netpeer-$session.log"
-            if ! grep -q -x 'burst 19 -> 40 frames' "$peer_log"; then
-                fail_case "netpeer never sent the burst"
-            fi
-            if ! grep -q -x 'quit' "$peer_log"; then
-                fail_case "netpeer never got the quit frame"
-            fi
-            if grep -q '^other ' "$peer_log"; then
-                fail_case "the guest sent frames that are not test frames"
-            fi
+            expect_peer_lines 'burst 19 -> 40 frames' 1
+            expect_peer_lines 'quit' 1
+            expect_clean_peer
+            ;;
+        netd)
+            expect_status "$status_success"
+            expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, ' 1
+            expect_lines '^(axiom[$>] )*netd: .* ok$' 29
+            expect_lines '^test netd: 29 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The peer's side: what it answered, what it saw, and nothing
+            # malformed or unexpected from the guest.
+            expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
+            expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
+            expect_peer_lines 'arp request for 10.0.2.4 from 10.0.2.15: no answer' 3
+            expect_peer_lines 'arp request for 10.0.2.5 from 10.0.2.15: no answer' 3
+            expect_peer_lines 'malformed: 14 frames' 1
+            expect_peer_lines 'ping-me: arp request and echo request sent' 1
+            expect_peer_lines 'arp reply: 10.0.2.15 is at 52:54:00:12:34:56' 1
+            expect_peer_lines 'icmp echo reply from 10.0.2.15 seq 1 len 13: ok' 1
+            expect_peer_lines 'icmp echo request seq 8 len 12: silent' 1
+            expect_peer_lines 'quit' 1
+            expect_clean_peer
+            ;;
+        ping)
+            expect_status 0
+            expect_lines '^Axiom: services: wcd started$' 1
+            expect_lines '^Axiom: services: netd started$' 1
+            expect_next '^axiom\$ ping 10\.0\.2\.2$' 'PING 10.0.2.2: 32 data bytes'
+            expect_lines '^32 bytes from 10\.0\.2\.2: seq [123], ttl 64, time [0-9]+ ms$' 3
+            expect_lines '^--- 10\.0\.2\.2: 3 sent, 3 received$' 1
+            expect_next '^axiom\$ ping 10\.0\.2\.3 1$' 'PING 10.0.2.3: 32 data bytes' \
+                '10.0.2.3: seq 1: unreachable (no ARP reply)' '--- 10.0.2.3: 1 sent, 0 received' \
+                'sh: ping exited with 1'
+            expect_next '^axiom\$ ping 10\.0\.3\.1$' 'PING 10.0.3.1: 32 data bytes' \
+                'ping: 10.0.3.1: no route (not on the local network)' 'sh: ping exited with 1'
+            expect_next '^axiom\$ ping nowhere$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
+            expect_next '^axiom\$ ping 10\.0\.2\.2 11$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
+            # Nothing outlives the session but the two boot services.
+            expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
+            expect_lines 'KERNEL PANIC' 0
+            expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
+            expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
+            expect_peer_lines 'icmp echo request seq [123] len 32: replied' 3
+            expect_clean_peer
             ;;
         services)
             expect_status "$status_success"
@@ -1055,7 +1141,7 @@ for case in "${cases[@]}"; do
         # kernel shell, with nothing else.
         case "$session" in
             boot) image_args=(--test) ;;
-            persist | persist-* | fat-write-* | editor | editor-* | service) image_args=(--test-case disk) ;;
+            persist | persist-* | fat-write-* | editor | editor-* | service | ping) image_args=(--test-case disk) ;;
             *) image_args=(--test-case "$case") ;;
         esac
 

@@ -6,8 +6,9 @@
 //!   directory. The child gets the console and the base directory (READ,
 //!   WRITE, and DUPLICATE, so it can pass them on to helpers and services
 //!   it starts; ADR 0020) and the rest of the line as its arguments, plus
-//!   the boot services' connect endpoint in slot 2 if `sh` has one (ADR
-//!   0021). The shell waits for it and reports a non-zero exit or a fault.
+//!   the boot services' connect endpoints it has: the counting service's
+//!   in slot 2 (ADR 0021) and the network service's in slot 3 (ADR 0024).
+//!   The shell waits for it and reports a non-zero exit or a fault.
 //! - **Input:** the shell blocks in `read` only between commands, so a
 //!   running child has the console to itself.
 
@@ -32,8 +33,9 @@ const PROMPT: &str = "axiom$ ";
 struct Sh {
     console: Handle,
     directory: Handle,
-    /// The boot services' connect endpoint, if `sh` was given one.
+    /// The boot services' connect endpoints, if `sh` was given them.
     services: Option<Handle>,
+    network: Option<Handle>,
 }
 
 static COMMANDS: [Command<Sh>; 4] = [
@@ -103,18 +105,29 @@ fn run_program(inv: &mut Invocation<'_, Sh>, name: &str) -> bool {
             handle: inv.ctx.directory,
             rights,
         },
+        Grant {
+            handle: inv.ctx.directory,
+            rights,
+        },
     ];
-    // The boot services' connect endpoint, passed on in the same slot.
-    let count = match inv.ctx.services {
-        Some(services) => {
-            grants[process::SERVICES_SLOT] = Grant {
-                handle: services,
-                rights: Rights::WRITE | Rights::DUPLICATE,
+    // The boot services' connect endpoints, passed on in the same slots
+    // (positional: the network service's follows the counting service's).
+    let reach = Rights::WRITE | Rights::DUPLICATE;
+    let mut count = 2;
+    if let Some(services) = inv.ctx.services {
+        grants[process::SERVICES_SLOT] = Grant {
+            handle: services,
+            rights: reach,
+        };
+        count = 3;
+        if let Some(network) = inv.ctx.network {
+            grants[process::NETWORK_SLOT] = Grant {
+                handle: network,
+                rights: reach,
             };
-            3
+            count = 4;
         }
-        None => 2,
-    };
+    }
     let grants = grants.get(..count).unwrap_or(&[]);
     let spawned = user_runtime::spawn(file, grants, inv.args.as_bytes());
     let _ = user_runtime::close(file);
@@ -180,6 +193,7 @@ fn run(start: &Start) -> u64 {
         console,
         directory,
         services: start.handle(process::SERVICES_SLOT),
+        network: start.handle(process::NETWORK_SLOT),
     };
     let mut terminal = Terminal {
         handle: console,

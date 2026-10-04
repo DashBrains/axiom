@@ -397,7 +397,7 @@ impl Proxy {
 
     /// The arguments of a `wait_any` on `endpoints` (written to `PATH_A`),
     /// for `post`.
-    #[cfg(any(feature = "test-services", feature = "test-net"))]
+    #[cfg(any(feature = "test-services", feature = "test-net", feature = "test-netd"))]
     pub fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
         let mut words = alloc::vec::Vec::new();
         for handle in endpoints {
@@ -408,7 +408,7 @@ impl Proxy {
     }
 
     /// Waits on `endpoints`; returns the ready index.
-    #[cfg(any(feature = "test-services", feature = "test-net"))]
+    #[cfg(any(feature = "test-services", feature = "test-net", feature = "test-netd"))]
     pub fn wait_any(&mut self, endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
         let args = self.wait_any_args(endpoints, timeout);
         self.call(syscall::WAIT_ANY, args)
