@@ -13,6 +13,9 @@ use crate::Ipv4Address;
 
 pub const HEADER: usize = 20;
 pub const PROTOCOL_ICMP: u8 = 1;
+pub const PROTOCOL_UDP: u8 = 17;
+/// The limited broadcast address (RFC 919).
+pub const BROADCAST: Ipv4Address = [255; 4];
 /// "Don't fragment": set on everything the stack sends.
 const DONT_FRAGMENT: u16 = 0x4000;
 const RESERVED: u16 = 0x8000;
@@ -64,16 +67,25 @@ pub fn parse(bytes: &[u8]) -> Result<Packet<'_>, DropReason> {
 /// The Internet checksum (RFC 1071) of `bytes`. A header holding its own
 /// correct checksum sums to 0.
 pub fn checksum(bytes: &[u8]) -> u16 {
-    let (words, rest) = bytes.as_chunks::<2>();
-    let mut sum: u32 = words
-        .iter()
-        .map(|word| u32::from(u16::from_be_bytes(*word)))
-        .sum();
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
+    checksum_of(&[bytes])
+}
+
+/// The Internet checksum of `parts` taken as one sequence. Every part but
+/// the last must have an even length (UDP's pseudo-header is 12 bytes).
+pub fn checksum_of(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    for part in parts {
+        let (words, rest) = part.as_chunks::<2>();
+        sum += words
+            .iter()
+            .map(|word| u32::from(u16::from_be_bytes(*word)))
+            .sum::<u32>();
+        if let [last] = rest {
+            sum += u32::from(*last) << 8;
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
     }
     !(sum as u16)
 }

@@ -1,5 +1,6 @@
-//! The network service's protocol layers (M20, ADR 0024): Ethernet II,
-//! ARP, IPv4, and ICMP echo, for one interface with a static address.
+//! The network service's protocol layers (M20–M21, ADR 0024, ADR 0025):
+//! Ethernet II, ARP, IPv4, ICMP echo, and UDP for one interface, with the
+//! DHCP and DNS clients the service runs over UDP ([`dhcp`], [`dns`]).
 //!
 //! - **No allocation:** every table is a fixed array, and frames are built
 //!   in one transmit buffer inside the [`Stack`].
@@ -9,15 +10,23 @@
 //! - **Time** is the caller's: every call that needs it takes `now` in
 //!   ticks, and [`Stack::next_deadline`] says when to call
 //!   [`Stack::poll`] next.
+//! - **The interface** starts unconfigured (DHCP gives it an address) or
+//!   configured; [`Stack::configure`] changes it, and forgets the ARP cache
+//!   when the address changes. Unconfigured, it answers nothing and accepts
+//!   only UDP broadcasts.
 //! - **Scope:** on-link destinations only (no routing), no fragments (they
-//!   are dropped), no IPv6, no broadcast or multicast IPv4.
+//!   are dropped), no IPv6 or multicast. The only broadcast is the limited
+//!   one (`255.255.255.255`), for UDP to a bound port.
 
 #![cfg_attr(not(test), no_std)]
 
 pub mod arp;
+pub mod dhcp;
+pub mod dns;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
+pub mod udp;
 
 pub use net_protocol::{Counters, DropReason};
 
@@ -31,6 +40,10 @@ pub const MAX_FRAME: usize = 1514;
 pub const TTL: u8 = 64;
 /// Echo data that fits one frame.
 pub const MAX_ECHO_DATA: usize = MAX_FRAME - ethernet::HEADER - ipv4::HEADER - icmp::HEADER;
+/// UDP data that fits one frame.
+pub const MAX_UDP_DATA: usize = MAX_FRAME - ethernet::HEADER - ipv4::HEADER - udp::HEADER;
+/// UDP ports bound at once.
+pub const UDP_PORTS: usize = 8;
 
 /// Where frames go: the network device, or a test's capture.
 pub trait Link {
@@ -38,7 +51,8 @@ pub trait Link {
     fn send(&mut self, frame: &[u8]) -> bool;
 }
 
-/// The interface's static configuration.
+/// The interface's configuration. Unconfigured, the address is
+/// `0.0.0.0` and the prefix 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub mac: Mac,
@@ -80,11 +94,22 @@ pub enum Event<'a> {
         ttl: u8,
         data: &'a [u8],
     },
+    /// A UDP datagram for a bound port.
+    Datagram {
+        from: Ipv4Address,
+        source_port: u16,
+        destination_port: u16,
+        /// Sent to the limited broadcast address.
+        broadcast: bool,
+        data: &'a [u8],
+    },
 }
 
-/// Why a ping could not be sent.
+/// Why a packet could not be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PingError {
+pub enum SendError {
+    /// The interface has no address.
+    NotConfigured,
     /// Not another host on the local network.
     NoRoute,
     /// No answer to ARP.
@@ -95,7 +120,7 @@ pub enum PingError {
     SendFailed,
 }
 
-/// How a ping went out.
+/// How a packet went out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
     /// The echo request is on the link.
@@ -106,6 +131,8 @@ pub enum Sent {
 
 pub struct Stack {
     config: Config,
+    configured: bool,
+    ports: [Option<u16>; UDP_PORTS],
     arp: arp::Cache,
     counters: Counters,
     ident: u16,
@@ -113,9 +140,12 @@ pub struct Stack {
 }
 
 impl Stack {
+    /// A stack whose interface is configured with `config`.
     pub const fn new(config: Config) -> Self {
         Self {
             config,
+            configured: true,
+            ports: [None; UDP_PORTS],
             arp: arp::Cache::new(),
             counters: Counters {
                 received: 0,
@@ -132,8 +162,66 @@ impl Stack {
         }
     }
 
+    /// A stack whose interface has no address yet.
+    pub const fn unconfigured(mac: Mac) -> Self {
+        let mut stack = Self::new(Config {
+            mac,
+            address: [0; 4],
+            prefix: 0,
+        });
+        stack.configured = false;
+        stack
+    }
+
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Gives the interface an address and prefix, or takes it away. The ARP
+    /// cache is forgotten when the address or prefix changes.
+    pub fn configure(&mut self, interface: Option<(Ipv4Address, u8)>) {
+        let (address, prefix) = interface.unwrap_or(([0; 4], 0));
+        if interface.is_some() != self.configured
+            || address != self.config.address
+            || prefix != self.config.prefix
+        {
+            self.arp = arp::Cache::new();
+        }
+        self.configured = interface.is_some();
+        self.config.address = address;
+        self.config.prefix = prefix;
+    }
+
+    /// Whether `address` is another host on the configured local network.
+    pub fn on_link(&self, address: Ipv4Address) -> bool {
+        self.configured && self.config.on_link(address)
+    }
+
+    /// Delivers datagrams for UDP `port`. False if it is 0, already bound,
+    /// or every slot is taken.
+    pub fn bind(&mut self, port: u16) -> bool {
+        if port == 0 || self.ports.contains(&Some(port)) {
+            return false;
+        }
+        match self.ports.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => {
+                *slot = Some(port);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn unbind(&mut self, port: u16) {
+        for slot in &mut self.ports {
+            if *slot == Some(port) {
+                *slot = None;
+            }
+        }
     }
 
     pub fn counters(&self) -> Counters {
@@ -176,6 +264,8 @@ impl Stack {
             return Event::Dropped(DropReason::NotForUs);
         }
         match frame.ethertype {
+            // Without an address, ARP is never about us.
+            ethernet::TYPE_ARP if !self.configured => Event::Dropped(DropReason::NotForUs),
             ethernet::TYPE_ARP => self.arp_in(&frame, now, link),
             ethernet::TYPE_IPV4 => self.ipv4_in(&frame, link),
             _ => Event::Dropped(DropReason::Unsupported),
@@ -240,18 +330,50 @@ impl Stack {
             Ok(packet) => packet,
             Err(reason) => return Event::Dropped(reason),
         };
-        if packet.destination != self.config.address {
+        let to_us = self.configured && packet.destination == self.config.address;
+        let broadcast = packet.destination == ipv4::BROADCAST;
+        // The limited broadcast reaches only UDP (DHCP).
+        if !to_us && !(broadcast && packet.protocol == ipv4::PROTOCOL_UDP) {
             return Event::Dropped(DropReason::NotForUs);
         }
         if packet.fragment {
             return Event::Dropped(DropReason::Fragment);
         }
-        if !ipv4::valid_source(packet.source) || packet.source == self.config.address {
+        if !ipv4::valid_source(packet.source)
+            || (self.configured && packet.source == self.config.address)
+        {
             return Event::Dropped(DropReason::Malformed);
         }
-        if packet.protocol != ipv4::PROTOCOL_ICMP {
-            return Event::Dropped(DropReason::Unsupported);
+        match packet.protocol {
+            ipv4::PROTOCOL_ICMP => self.icmp_in(frame, &packet, link),
+            ipv4::PROTOCOL_UDP => self.udp_in(&packet, broadcast),
+            _ => Event::Dropped(DropReason::Unsupported),
         }
+    }
+
+    fn udp_in<'a>(&mut self, packet: &ipv4::Packet<'a>, broadcast: bool) -> Event<'a> {
+        let datagram = match udp::parse(packet.source, packet.destination, packet.payload) {
+            Ok(datagram) => datagram,
+            Err(reason) => return Event::Dropped(reason),
+        };
+        if !self.ports.contains(&Some(datagram.destination_port)) {
+            return Event::Dropped(DropReason::NotForUs);
+        }
+        Event::Datagram {
+            from: packet.source,
+            source_port: datagram.source_port,
+            destination_port: datagram.destination_port,
+            broadcast,
+            data: datagram.data,
+        }
+    }
+
+    fn icmp_in<'a>(
+        &mut self,
+        frame: &ethernet::Frame<'a>,
+        packet: &ipv4::Packet<'a>,
+        link: &mut impl Link,
+    ) -> Event<'a> {
         let echo = match icmp::parse(packet.payload) {
             Ok(echo) => echo,
             Err(reason) => return Event::Dropped(reason),
@@ -286,32 +408,96 @@ impl Stack {
         data: &[u8],
         now: Ticks,
         link: &mut impl Link,
-    ) -> Result<Sent, PingError> {
+    ) -> Result<Sent, SendError> {
+        let mac = match self.resolve(to, now, link)? {
+            Some(mac) => mac,
+            None => return Ok(Sent::AwaitingArp),
+        };
+        let echo = icmp::Echo {
+            request: true,
+            ident,
+            seq,
+            data: data.get(..MAX_ECHO_DATA).unwrap_or(data),
+        };
+        if self.send_echo(mac, to, &echo, link) {
+            Ok(Sent::Now)
+        } else {
+            Err(SendError::SendFailed)
+        }
+    }
+
+    /// Sends a UDP datagram to `to` (resolved like a ping), or to the
+    /// limited broadcast address: then from `0.0.0.0` while the interface
+    /// has no address.
+    pub fn send_udp(
+        &mut self,
+        to: Ipv4Address,
+        datagram: &udp::Datagram<'_>,
+        now: Ticks,
+        link: &mut impl Link,
+    ) -> Result<Sent, SendError> {
+        let mac = if to == ipv4::BROADCAST {
+            ethernet::BROADCAST
+        } else {
+            match self.resolve(to, now, link)? {
+                Some(mac) => mac,
+                None => return Ok(Sent::AwaitingArp),
+            }
+        };
+        let source = self.config.address;
+        let Some((header, rest)) = self.tx.split_first_chunk_mut::<{ ethernet::HEADER }>() else {
+            return Err(SendError::SendFailed);
+        };
+        ethernet::write_header(header, mac, self.config.mac, ethernet::TYPE_IPV4);
+        let Some((ip, payload)) = rest.split_first_chunk_mut::<{ ipv4::HEADER }>() else {
+            return Err(SendError::SendFailed);
+        };
+        let Some(length) = udp::write(payload, source, to, datagram) else {
+            return Err(SendError::SendFailed);
+        };
+        self.ident = self.ident.wrapping_add(1);
+        ipv4::write_header(
+            ip,
+            &ipv4::Header {
+                source,
+                destination: to,
+                protocol: ipv4::PROTOCOL_UDP,
+                ttl: TTL,
+                ident: self.ident,
+                payload: length,
+            },
+        );
+        if self.transmit(ethernet::HEADER + ipv4::HEADER + length, link) {
+            Ok(Sent::Now)
+        } else {
+            Err(SendError::SendFailed)
+        }
+    }
+
+    /// The MAC for an on-link `to`: `Some` once resolved, `None` while ARP
+    /// works on it (a request is sent when this starts it).
+    fn resolve(
+        &mut self,
+        to: Ipv4Address,
+        now: Ticks,
+        link: &mut impl Link,
+    ) -> Result<Option<Mac>, SendError> {
+        if !self.configured {
+            return Err(SendError::NotConfigured);
+        }
         if !self.config.on_link(to) {
-            return Err(PingError::NoRoute);
+            return Err(SendError::NoRoute);
         }
         match self.arp.lookup(to, now) {
-            arp::Lookup::Ready(mac) => {
-                let echo = icmp::Echo {
-                    request: true,
-                    ident,
-                    seq,
-                    data: data.get(..MAX_ECHO_DATA).unwrap_or(data),
-                };
-                if self.send_echo(mac, to, &echo, link) {
-                    Ok(Sent::Now)
-                } else {
-                    Err(PingError::SendFailed)
-                }
-            }
+            arp::Lookup::Ready(mac) => Ok(Some(mac)),
             arp::Lookup::Pending { request } => {
                 if request {
                     self.send_arp_request(to, link);
                 }
-                Ok(Sent::AwaitingArp)
+                Ok(None)
             }
-            arp::Lookup::Failed => Err(PingError::Unreachable),
-            arp::Lookup::Full => Err(PingError::Busy),
+            arp::Lookup::Failed => Err(SendError::Unreachable),
+            arp::Lookup::Full => Err(SendError::Busy),
         }
     }
 

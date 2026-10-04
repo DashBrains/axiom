@@ -334,6 +334,9 @@ dependencies = [
 [[package]]
 name = "netpeer"
 version = "0.1.0"
+dependencies = [
+ "net-stack",
+]
 
 [[package]]
 name = "object-arena"
@@ -517,6 +520,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-host"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
+ "user-runtime",
+]
+
+[[package]]
 name = "user-ls"
 version = "0.1.0"
 dependencies = [
@@ -527,6 +538,14 @@ dependencies = [
 name = "user-mkdir"
 version = "0.1.0"
 dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-net"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
  "user-runtime",
 ]
 

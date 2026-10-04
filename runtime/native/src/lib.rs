@@ -552,6 +552,43 @@ impl<const N: usize> Default for Region<N> {
     }
 }
 
+/// A static value (in `.bss` or `.data`, not on the 16 KiB stack) that a
+/// program claims at most once, like [`Region`] for any type: `take` hands
+/// out the only reference there will ever be.
+pub struct Static<T> {
+    taken: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the value is reachable only through the one `&mut` that `take`
+// returns, guarded by the atomic flag; `T: Send` lets that reference be
+// used from whichever thread took it.
+unsafe impl<T: Send> Sync for Static<T> {}
+
+impl<T> Static<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// The value, the first time; `None` afterwards.
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "the atomic flag makes this the only reference ever handed out"
+    )]
+    pub fn take(&'static self) -> Option<&'static mut T> {
+        if self.taken.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: the flag was clear, so no reference to the value exists,
+        // and it is now set, so none will be created again: this `&mut` is
+        // unique for the rest of the program.
+        Some(unsafe { &mut *self.value.get() })
+    }
+}
+
 /// A console (or file) as a `fmt::Write` target. Write errors are dropped:
 /// there is nowhere to report them.
 pub struct Out(pub Handle);

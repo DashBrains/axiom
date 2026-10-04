@@ -6,3 +6,7 @@ publish.workspace = true
 description = "Host tool: the controlled Ethernet peer QEMU's dgram netdev talks to in network tests"
 
 [dependencies]
+
+[dev-dependencies]
+# The guest's own clients, run against the servers here.
+net-stack = { path = "../../system/networking/stack" }

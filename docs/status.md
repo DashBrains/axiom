@@ -1,165 +1,143 @@
 # Axiom status
 
 ## Current milestone
-M20 — the network service: Ethernet, ARP, IPv4, and ICMP (`ping`): complete
+M21 — UDP, DHCP, and DNS: complete
 
 ## Verified
-- **Prerequisites** (on `2afbc7b`): `docs/status.md` recorded M19 complete (commit `aa71e47`), with `net` passing on macOS and in the Ubuntu 24.04 container. A user program holding the `NetDevice` handle exchanged raw frames with `netpeer`, and the post-M19 revision listed what M20 inherits (a kernel-held handle, non-blocking frame syscalls, per-tick polling, no recovery outside test kernels).
-- **Acceptance — `tools/test-serial.sh netd`:** pass (33), 29 checks. The test starts `netd` as a boot service holding the device and drives it from ring 3 through syscall proxies speaking its protocol, against `netpeer` (`10.0.2.2`).
-  - **Status:** the device's MAC, `10.0.2.15/24`, the device working, an empty ARP cache, nothing sent.
-  - **ARP and ICMP:**
-    - a ping to the peer is answered (32 bytes, TTL 64, data matched) after one ARP request, and the cache then holds `10.0.2.2` at `02:00:00:00:00:01`;
-    - a second ping sends no ARP request;
-    - `10.0.2.3` (silent) is `Unreachable` after exactly 3 ARP requests, and its entry shows failed;
-    - `10.0.3.1`, `8.8.8.8`, our own address, and the broadcast address are `NoRoute`, and nothing is sent;
-    - an echo the peer ignores (`axiom:silent`) is `TimedOut`.
-  - **Malformed frames:**
-    - on `axiom:malformed`, the peer sends 14 frames ahead of the reply: IPv6, another MAC, 10 bytes of IPv4, version 6, header length 16, a bad header checksum, a total length beyond the frame, two fragments, a bad ICMP checksum, 4 bytes of ICMP, an ARP hardware length of 8, another IPv4 destination, and UDP;
-    - the counters rise by exactly not-for-us 2, unsupported 2, truncated 2, malformed 3, checksum 2, length 1, and fragment 2;
-    - no echo or ARP reply is sent for any of them (and the peer logs no reply to one), and 15 frames were received.
-  - **The peer's requests:** on `axiom:ping-me`, the peer's ARP request for `10.0.2.15` and its echo request (padded to 60 bytes) are answered and counted.
-  - **The protocol:**
-    - another version is refused `Unsupported`, and a short ping, a ping with 193 data bytes, an unknown operation, and an empty message `BadRequest`;
-    - a request carrying a handle is refused, and the handle is closed (its peer sees `PeerClosed`);
-    - the client is still served after each refusal.
-  - **Clients:**
-    - while one client's ping waits for ARP, another process's client is answered;
-    - with 6 clients connected, the 7th connection is refused (`PeerClosed`);
-    - a client that leaves with a ping in progress is dropped, freeing its place;
-    - a client that does not read is disconnected after 4 replies;
-    - the first client is still served.
-  - **The device:**
-    - an injected malformed completion fails the device: pings get `DeviceFailed`, and the status shows it;
-    - the failed device does not keep the service busy: at most 2 switch-ins in 20 ticks, against at least 10 while it polls a working device;
-    - after `net::reinitialize`, the service's probe finds the device working, and pings are answered again.
-  - **Afterwards:**
-    - the peer is told to quit;
-    - stopping the service closes its clients' channels (`PeerClosed`);
-    - every count is back at its baseline.
-  - **The peer's log** (checked by the harness):
-    - one ARP request for `10.0.2.2` (replied), and three each for `.3`, `.4`, and `.5` (no answer);
-    - `malformed: 14 frames`, the `ping-me` exchange (`arp reply: 10.0.2.15 is at 52:54:00:12:34:56`, `icmp echo reply from 10.0.2.15 seq 1 len 13: ok`), the silent echo, and `quit`;
-    - no `bad`, `unexpected`, or `other` line.
-- **Acceptance — `tools/test-serial.sh ping`:** pass (0; interactive, the kernel shell image with the NIC and `netpeer`).
-  - **Boot:** `Axiom: services: wcd started`, then `Axiom: services: netd started`.
-  - **In `usermode sh`:**
-    - `ping 10.0.2.2` prints `PING 10.0.2.2: 32 data bytes`, three `32 bytes from 10.0.2.2: seq N, ttl 64, time T ms`, and `--- 10.0.2.2: 3 sent, 3 received`;
-    - `ping 10.0.2.3 1` prints `10.0.2.3: seq 1: unreachable (no ARP reply)` and exits 1;
-    - `ping 10.0.3.1` prints `ping: 10.0.3.1: no route (not on the local network)`;
-    - `ping nowhere` and `ping 10.0.2.2 11` print the usage and exit 2.
-  - **`objects`** is identical before and after: `9/64 handles in use (… channel 2, process 2, … net device 1); 15 objects live`.
-  - **The peer's log:** one ARP request for `.2`, three echo requests of 32 bytes, three ARP requests for `.3`, and nothing bad.
-- **Firmware traffic (found in the Ubuntu container):**
-  - the first container run failed `ping` on one foreign frame in the peer's log. With the frame's type and sender logged, 3 of 5 rounds of `ping`/`netd` showed 1–2 IPv6 frames (86 and 78 bytes, EtherType 86dd) from the NIC's MAC, always before the guest's first frame. This is Ubuntu's OVMF, whose built-in VirtIO network driver starts its IPv6 stack;
-  - OVMF's fw_cfg switches that turn off PXE did not stop them (5 more rounds: the frames still appeared), so they were not kept;
-  - the kernel resets the device before it sends anything, and the link keeps order, so `netpeer` now logs foreign frames before the guest's first as `before the guest: …` (ADR 0023, amended). Afterwards, 5 rounds of `ping`, `netd`, and `net` passed (15/15), with three firmware frames classified that way;
-  - QEMU 11.1's firmware on macOS never sent any.
-- **The existing cases:** images without a NIC start only `wcd`, so `shell`, `userland`, and `service` are unchanged. `net` passes with the extended `netpeer` (its M19 frames behave as before), and `services` passes with the service table.
-- `cargo test --workspace --exclude kernel` — pass, 271 host tests (250 before):
-  - `net-stack` 11 new: checksum vectors (RFC 1071 and a real header); ARP answers, resolution, coalescing, retries, failure and its expiry, eviction of the least recently used, refreshes, and unsolicited messages ignored; exact echo replies, with link padding and at full size; 28 malformed frames, each dropped for its one defect with nothing sent or learned; no-route addresses; refused sends counted; 20,000 randomly damaged frames;
-  - `net-protocol` 5 new: every message round-trips, malformed requests are refused, and address text parses strictly;
-  - `netpeer` 8 (5 new): ARP answered for `10.0.2.2` only, echo requests checked and answered, the commands' frames sent before the reply, each malformed frame differing from a valid one, and foreign frames before the guest's first logged as the firmware's;
-  - `abi` 19: the frozen numbers cover syscall 27, and the slot constants are ordered.
+- **Prerequisites** (on `37d2132`): `docs/status.md` recorded M20 complete (commit `411a303`), with `netd` and `ping` passing on macOS and in the Ubuntu 24.04 container (firmware frames classified by `netpeer`). The post-M20 revision listed what M21 inherits: a static address, no broadcast, the one-request model, 256-byte messages, and `netpeer` rejecting UDP.
+- **Acceptance — `tools/test-serial.sh dns`:** pass (33), 21 checks, driven from ring 3 through a syscall proxy speaking the protocol. The peer runs with a 20 s lease.
+  - **DHCP:**
+    - one exchange (1 discover, offer, request, ack) gives state `Bound`, `10.0.2.15/24`, router, DNS, and DHCP server `10.0.2.2`, and a 20 s lease;
+    - a ping to the peer at that address is answered;
+    - at T1 (10 s) the lease is renewed by unicast (`dhcp request 10.0.2.15 (renewing) -> ack` in the peer's log), and the address is kept with more than 10 s left.
+  - **Lookups:**
+    - `peer.axiom.test` resolves to `10.0.2.2` with TTL 60, and `Peer.AXIOM.test` then comes from the cache;
+    - `alias.axiom.test` follows its CNAME to `10.0.2.2`;
+    - `mismatch.axiom.test` first gets a response with another ID, which is ignored, and then the right one (`10.0.2.40`);
+    - `short.axiom.test` (TTL 1) is cached, then asked for again after 150 ticks.
+  - **Refusals:**
+    - `nope` is `NotFound`, `empty` is `NoAddress`, and `servfail` is `ServerFailure`;
+    - `truncated`, `oversized` (678 bytes), and `cyclic` (a compression pointer to itself) are `BadResponse` with their problem;
+    - `silent` times out (`TimedOut`) after at least 300 ticks and three sends;
+    - `a..b`, `under_score.test`, `-dash.test`, and an empty name are refused (`BadRequest`) with no query.
+  - **Clients:** while one client's lookup waits on the silent server, another process's client resolves `alias.axiom.test` from the cache; the first then times out on its own (after two sends in 200 ticks).
+  - **Counters, exact:** 16 queries, 5 answers, 3 cache hits, and 1 each of mismatched, truncated, oversized, malformed, not found, server failure, and no address.
+  - **Afterwards:** stopping the service closes its clients' channels, and every count is back at its baseline.
+  - **The peer's log:** one discover, one selecting and one renewing request, every query with its outcome (16 in all, five for `silent`), and nothing bad.
+- **`tools/test-serial.sh ping`** (interactive, the kernel shell image with the NIC and peer): pass (0).
+  - the M20 steps, at the address DHCP gave;
+  - `net` prints `address 10.0.2.15/24 (DHCP Bound, lease 3600 s, … s left)`, the servers, the device, the drop and DHCP and DNS counters, and the ARP cache;
+  - `host peer.axiom.test` twice prints `… has address 10.0.2.2 (ttl 60 s)`, then `(cached, ttl … s)`;
+  - `host nope.axiom.test` is `not found`, and `host bad..name` is `not a valid name` (exit 1 each);
+  - `objects` is identical before and after;
+  - the peer's log shows the DHCP exchange and the two queries.
+- **`netd` (M20's case):** passes, after waiting for DHCP. Its first status now shows 2 frames sent (the DHCP broadcasts). Its malformed set's "unsupported protocol" frame is now TCP, since UDP is parsed.
+- **The other cases** are unchanged.
+- `cargo test --workspace --exclude kernel` — pass, 295 host tests (271 before):
+  - `net-stack` 30 (19 new):
+    - UDP (checksums computed independently, zero checksums, lengths, unbound ports);
+    - the unconfigured interface (only UDP broadcasts; broadcasts sent from `0.0.0.0`) and reconfiguration;
+    - DHCP (the exchange, backoff and restart, 18 refused replies, NAKs, renewal by unicast, rebinding by broadcast, expiry);
+    - DNS (exact queries, name rules, compression, case, CNAMEs, TTLs, 26 refused responses, the cache, matching, retries, deadlines, ports, and 50,000 damaged responses);
+  - `net-protocol` 7 (2 new): `CONFIG`, `RESOLVE`, and their replies, with every refusal;
+  - `netpeer` 11 (3 new): the guest's own DHCP client and DNS parser (`net-stack`) run against the servers. They get and renew a lease, and each name gets its expected answer or refusal.
 - **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
   - **`net-stack`:**
-    - the IPv4 header checksum, the total-length bound, the fragment check, the ICMP checksum, or the source check removed → `malformed_frames_are_dropped_by_reason`;
-    - ARP lookups not coalesced → `a_ping_resolves_its_address_once_then_goes_out` and the retry test;
-    - entries with waiters evictable → `the_cache_is_bounded_and_evicts_the_least_recently_used`;
-    - unsolicited replies, or requests between other hosts, creating entries → `unsolicited_arp_teaches_nothing_new_but_refreshes`.
-  - **`netd`:**
-    - a failed device left in the wait set → `netd` fails: the service spins on the always-ready device and stops answering pings (`ping: TimedOut` at the failure check);
-    - requests carrying handles served → `a request carrying a handle is refused, and the handle closed`;
-    - clients that do not read kept → `netd` times out (the client is never disconnected).
-  - **The loader** not granting slot 3 → `ping` fails (`ping: no network service`).
+    - the UDP checksum ignored → `configured_udp_is_checked_and_delivered`;
+    - an unconfigured interface taking unicast → `an_unconfigured_interface_takes_only_udp_broadcasts`;
+    - a broadcast reaching ICMP → `configured_udp_is_checked_and_delivered`.
+  - **DHCP:**
+    - the transaction ID ignored, repeated options allowed, or non-contiguous masks allowed → `replies_that_are_not_ours_are_ignored`;
+    - renewal by broadcast instead of unicast → `leases_are_renewed_then_rebound_then_given_up`.
+    - **Gap found and closed:** the mask mutation was not caught at first. The test's "gap in the mask" case added a second mask option, so it was refused as a repeated option, never for the gap. It now replaces the mask.
+  - **DNS:**
+    - the ID, the question, the truncation flag, or the size limit ignored → `bad_responses_are_refused_by_reason` (and the resolver tests);
+    - responses from any sender accepted → `mismatched_responses_are_ignored_and_the_real_one_taken`;
+    - the cache ignoring TTLs → `the_cache_keeps_answers_for_their_ttl`;
+    - compression pointers allowed to loop → the tests hang, killed by a 300 s alarm.
+  - **`netd`:** lookup ports never unbound → `dns` fails (lookups after the 7th are `Busy`).
+  - **A process error, not a defect:** I first ran the container's network rounds while the mutation script was editing the tree. Its copy was built with the compression-loop mutant, and `dns` hung there on `cyclic.axiom.test` (`netd` spinning). From a fresh copy and an empty `target/`, `netd` is byte-identical to the macOS build, and `dns`, `netd`, and `ping` pass in the container (2 rounds each). A run killed mid-mutation had also left `dns.rs` mutated; it was restored, and the tree checked for leftover mutations.
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 31 clippy runs (the workspace plus all 30 kernel test features), 271 host tests, the release image, and 34/34 QEMU cases (`netd` and `ping` new).
-  - `tools/test-serial.sh --release` — 34/34.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; source copied without `target/`): `tools/ci.sh all` exit 0 — layout ok, 31 clippy runs, 271 host tests, 34/34 QEMU cases. The firmware's IPv6 frames appeared in that run's `net` and `ping` logs, classified as `before the guest`.
-  - **Boot archive:** byte-identical on both hosts (16 programs): SHA-256 `21e92be0…6229a4`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 32 clippy runs (the workspace plus all 31 kernel test features), 295 host tests, the release image, and 35/35 QEMU cases (`dns` new).
+  - `tools/test-serial.sh --release` — 35/35.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`): `tools/ci.sh all` exit 0 — layout ok, 32 clippy runs, 295 host tests, 35/35 QEMU cases. The firmware's IPv6 frames appeared before the guest in 4 network logs, and were classified as such.
+  - **Boot archive:** byte-identical on both hosts (18 programs): SHA-256 `85308802…a8521c`.
 - **Interactive smoke test:**
-  - **`tools/run-qemu.sh --net`** (normal image, with the NIC and `netpeer`), driven through stdin:
-    - boot prints the NIC, `Axiom: services: wcd started`, and `Axiom: services: netd started`;
-    - `objects` shows `9/64 handles … net device 1; 15 objects live`, and `mem` shows 611 frames in use and 20 user pages in 2 address spaces;
+  - **`tools/run-qemu.sh --net`**, driven through stdin:
+    - boot starts `wcd` and `netd`; `objects` shows `9/64 … net device 1; 15 objects live`, and `mem` 618 frames in use;
     - in `usermode sh`:
+      - `net` shows `address 10.0.2.15/24 (DHCP Bound, lease 3600 s, … s left)`, the servers, and the counters;
+      - `host alias.axiom.test` gives `10.0.2.2`;
+      - `host cyclic.axiom.test` gives `bad response (malformed)`;
       - `ping 10.0.2.2 2` gets 2 replies;
-      - `ping 10.0.2.9 1` is unreachable after 3 ARP requests (in the peer's log);
-      - `write /notes.txt alpha beta` then `wc /notes.txt` gives `1 2 11` through `wcd`;
-    - after `exit`, `objects` and the 611 frames are unchanged; `reboot`;
-    - the peer was stopped when the script ended.
-  - **`tools/run-qemu.sh`** (no NIC): only `wcd` starts, and `objects` is M19's `6/64 … net device 0; 9 objects live`; `reboot`.
+      - `wc /disk/README.TXT` gives `1 8 45`;
+    - after `exit`, `objects` and the 618 frames are unchanged; `reboot`;
+    - the peer's log shows the DHCP exchange, the two queries, and the pings, and the peer was stopped when the script ended.
+  - **`tools/run-qemu.sh`** (no NIC): only `wcd` starts, and `objects` is unchanged; `reboot`.
 
   No panic.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§2–§3:** the network stack runs as an isolated user-space service, as §3 intends for networking. The kernel's network exposure is still raw frames, and the kernel never parses an IP header.
-  - **§6:** the service protocol is versioned and specifies limits, backpressure, cancellation, and peer death.
-  - **§12:** boot services remain started by the kernel shell, with no supervisor or restart policy.
-  - **§13:** the new code is in documented areas (`system/networking/`, `protocols/network/`, `system/utilities/`); no layout change.
+  - **§3:** DHCP and DNS run in the user-space network service, and the kernel did not change.
+  - **§6:** the protocol's new requests keep the failure semantics (one reply each, cancellation by closing, typed failures).
+  - **§13:** the new code is in documented areas (`system/networking/stack`, `system/utilities/{net,host}`); no layout change.
 
 ## Changed
-- `protocols/network/` — new (`net-protocol`): the service protocol, version 1; host tests.
-- `system/networking/stack/` — new (`net-stack`): Ethernet II, ARP, IPv4, and ICMP echo; host tests.
-- `system/networking/netd/` — new (`user-netd`): the network service.
-- `system/utilities/ping/` — new (`user-ping`): the client.
-- `protocols/kernel-abi/src/lib.rs` — `TICKS` (27), `NETWORK_SLOT` (3); tests.
-- `runtime/native/src/lib.rs` — `ticks`.
-- `kernel/src/syscall/mod.rs` — dispatches `ticks`.
-- `kernel/src/process/services.rs` — boot services as a table (`Service`); `netd` with the device grant, only with a NIC.
-- `kernel/src/process/loader.rs` — grants slot 3 after slot 2.
-- `kernel/src/console/shell.rs` — starts every available service; `reap` covers them all.
-- `kernel/src/devices/net.rs` — the test hooks also for `test-netd`.
-- `kernel/src/tests/netd.rs` — new: the `netd` case.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `tests/services.rs` — registration, proxy helpers, the service table.
-- `kernel/Cargo.toml` — `test-netd`, with `net-protocol` for it only.
-- `system/shell/sh/src/main.rs` — passes slot 3.
-- `tools/netpeer/` — the IPv4 side (`src/ip.rs`): ARP, echo, guest-frame checks, commands, malformed frames; firmware frames before the guest's first; `other` lines name the EtherType and sender; tests.
-- `tools/qemu-env.sh` — `prepare_network_args`, the NIC and link shared by the harness and `run-qemu.sh`.
-- `tools/test-serial.sh` — the `netd` and `ping` cases; the NIC and peer for every session that needs them; peer-log checks shared with `net`.
-- `tools/run-qemu.sh` — `--net`.
-- `tools/build-image.sh` — ships `netd` and `ping`.
-- `Cargo.toml`, `Cargo.lock` — the four new members.
-- `docs/adr/0024-the-network-service.md` — new.
-- `docs/adr/0023-test-network-topology.md` — amended: firmware frames before the guest's first.
-- `docs/invariants.md` — N1–N3 new; X7 and D6 updated.
-- `README.md` — `ping`, the network service, `--net`, the cases, and the layout.
+- `system/networking/stack/src/udp.rs` — new: UDP.
+- `system/networking/stack/src/dhcp.rs`, `dhcp/tests.rs` — new: the DHCP client.
+- `system/networking/stack/src/dns.rs`, `dns/tests.rs` — new: the DNS client, cache, and resolver.
+- `system/networking/stack/src/lib.rs`, `ipv4.rs`, `tests.rs` — the unconfigured interface, configuration changes, broadcast, UDP ports, `send_udp`, `SendError` (was `PingError`), `checksum_of`; tests (M20's "UDP is unsupported" case is now TCP).
+- `protocols/network/src/lib.rs`, `tests.rs` — `CONFIG`, `RESOLVE`, statuses 8–12, `Problem`, `DhcpState`, the DHCP and DNS counters; `MAX_NAME` 250.
+- `system/networking/netd/src/main.rs` — DHCP and DNS in the service; its state in a `Static`.
+- `runtime/native/src/lib.rs` — `Static<T>`.
+- `system/utilities/net/`, `system/utilities/host/` — new programs.
+- `system/utilities/ping/src/main.rs` — `NotConfigured`.
+- `tools/netpeer/src/services.rs` — new: the DHCP and DNS servers; tests.
+- `tools/netpeer/src/ip.rs`, `main.rs`, `Cargo.toml` — UDP dispatch, `--lease`, the malformed set's TCP frame; `net-stack` as a dev-dependency.
+- `kernel/src/tests/dns.rs` — new: the `dns` case.
+- `kernel/src/tests/netclient.rs` — new: the protocol client shared by `netd` and `dns`.
+- `kernel/src/tests/netd.rs` — uses it; waits for DHCP.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-dns`.
+- `tools/test-serial.sh` — the `dns` case; `net` and `host` in `ping`; the peer's lease per case.
+- `tools/build-image.sh` — ships `net` and `host`.
+- `Cargo.toml`, `Cargo.lock` — the two new members.
+- `docs/adr/0025-udp-dhcp-and-dns.md` — new.
+- `docs/adr/0023-test-network-topology.md` — M21's servers done.
+- `docs/invariants.md` — N1–N3 extended, N4 new.
+- `README.md` — `net`, `host`, DHCP and DNS, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0024](adr/0024-the-network-service.md):
-- **Placement:**
-  - the stack is a host-tested `no_std` library (`system/networking/stack`), run by the `netd` service;
-  - the client protocol is a contract crate (`protocols/network`);
-  - the kernel only hands `netd` the device.
-- **Reaching the service: a second grant slot** (`NETWORK_SLOT` 3, after slot 2), not a broker. Each service is reached by its own capability. Revisit when a third service appears or grant slots run out.
-- **Boot services are a table.** `netd` starts only with a NIC, holding the device with `READ` and `WRITE` (no `DUPLICATE`).
-- **The protocol:**
-  - one request at a time per client, and exactly one reply each;
-  - `STATUS` and `PING`;
-  - typed statuses;
-  - refusals that keep the client;
-  - cancellation by closing the channel;
-  - disconnection of clients that do not read;
-  - 6 clients.
-- **The stack:**
-  - strict validation in a fixed order, drops counted by 7 reasons;
-  - ARP with 8 entries, coalescing, 3 retries, negative caching for 1 s, and LRU eviction that spares entries with waiters, learning only from requests for us;
-  - no fragments, routing, loopback, or broadcast IPv4;
-  - static `10.0.2.15/24`.
-- **Time:** `ticks` (syscall 27) lets programs keep their own deadlines; kernel timeouts stay relative.
-- **A failed device:** reported (`DeviceFailed`), left out of the wait set and probed every second. Nothing resets it outside test kernels; recovery policy waits for a supervisor.
-- **Dependencies:** no external crates. New workspace crates: `net-protocol`, `net-stack`, `user-netd`, and `user-ping`.
+All recorded in [ADR 0025](adr/0025-udp-dhcp-and-dns.md):
+- **Placement:** UDP, DHCP, and DNS are host-tested modules of `net-stack` that only return messages; `netd` sends them. No kernel change.
+- **Clients do not get UDP** in this milestone; only DHCP and DNS use it. Datagrams go only to bound ports (8 slots), and the service consumes each as it arrives, so no receive queue is needed.
+- **Broadcast:** only UDP to `255.255.255.255`. An unconfigured interface takes nothing else, sends from `0.0.0.0`, and answers nothing.
+- **DHCP:**
+  - RFC 2131's states, with retransmission bounds;
+  - strict reply validation;
+  - unicast renewal at T1, broadcast rebinding at T2, and the address given up at expiry or on a NAK;
+  - no DECLINE, conflict detection, INFORM, RELEASE, or relays.
+- **DNS:**
+  - A records only;
+  - random IDs and ports;
+  - mismatched responses ignored;
+  - backward-only compression pointers;
+  - 512-byte responses, and no TCP fallback;
+  - CNAME chains of at most 8;
+  - an 8-entry TTL cache.
+- **The protocol stays version 1:** additive `CONFIG`, `RESOLVE`, and statuses 8–12.
+- **Dependencies:** no external crates. New workspace crates: `user-net` and `user-host`. `netpeer` has a dev-dependency on `net-stack`.
 
 ## Known limitations
-- **One interface, static address,** no routing, loopback, IPv4 broadcast, or fragments; M21 brings DHCP.
-- **Small, fixed limits:** 8 ARP entries, 6 clients, one request per client, 192 bytes of ping data.
-- **A failed device stays failed** in normal images until reboot.
-- **Polling cost:** the idle service is switched in every tick while it waits on the device (M19's polling); there are no device interrupts.
-- **Time resolution:** ticks are 10 ms, so `ping` times are whole ticks (often 0 or 10 ms).
-- **Grant slots:** slot 3 is the last of 4. A program started by `sh` has no free slot, and the network slot needs the services slot before it.
-- **Not yet a microkernel:** the VFS, FAT32, and both drivers are still in the kernel.
-- **GitHub CI:** hasn't run M20 yet (not pushed).
+- **DNS servers must be on the local network.** The router from DHCP is recorded but unused (no routing).
+- **A records only;** no TCP fallback for truncated answers; names up to 250 bytes; 8 cache entries.
+- **No client-facing UDP.**
+- **Predictable IDs and ports:** transaction IDs and ports come from a seed of the MAC and the start time. That is acceptable on the hermetic test network, and is not a claim of spoofing resistance.
+- **Rebinding, expiry, and NAKs** are tested on the host only. In QEMU only the renewal is exercised (a 20 s lease).
+- **Every earlier limitation stands:** one interface, no fragments, 6 clients, polling, and a failed device staying failed.
+- **GitHub CI:** hasn't run M21 yet (not pushed).
 
 ## Next milestone
-M21 — UDP, DHCP, and DNS, as specified in `docs/BUILD_SPEC.md`; not started.
+M22 — TCP client, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

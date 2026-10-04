@@ -1,26 +1,31 @@
-//! `netd`: the network service (M20, ADR 0024). It holds the kernel's
-//! frame handle and runs the protocol layers in user space (`net-stack`:
-//! Ethernet, ARP, IPv4, ICMP), serving clients over channels
-//! (`net-protocol`, version 1).
+//! `netd`: the network service (M20–M21; ADR 0024, ADR 0025). It holds the
+//! kernel's frame handle and runs the protocol layers in user space
+//! (`net-stack`: Ethernet, ARP, IPv4, ICMP, UDP, and the DHCP and DNS
+//! clients), serving clients over channels (`net-protocol`, version 1).
 //!
 //! - **Grants:** slot 0 is its end of the connect channel (`READ` and
 //!   `WRITE`), slot 1 the `NetDevice` handle (`READ` and `WRITE`, no
 //!   `DUPLICATE`: it cannot pass the device on). It has no console and no
 //!   directory.
-//! - **Address:** static, [`ADDRESS`]/[`PREFIX`] (the test network of ADR
-//!   0023); the MAC is the device's.
+//! - **Address:** from DHCP. The interface starts unconfigured and takes
+//!   the lease's address, prefix, and DNS server; it loses them if the
+//!   lease ends. Until then, pings and lookups are `NotConfigured`.
 //! - **Waiting:** one `wait_any` over the device, the connect endpoint, and
 //!   every client without a request in progress, with a timeout at the
-//!   next deadline (an ARP retry, a ping's timeout, or a probe of a failed
-//!   device). Up to [`MAX_CLIENTS`] clients are served at once.
-//! - **Requests:** one at a time per client. A ping waiting for ARP or for
-//!   its reply takes the client out of the wait set until it is answered,
-//!   so its further requests wait in its channel.
+//!   next deadline (DHCP, an ARP or DNS retry, a request's timeout, or a
+//!   probe of a failed device). Up to [`MAX_CLIENTS`] clients are served at
+//!   once.
+//! - **Requests:** one at a time per client. A ping or a lookup in progress
+//!   takes the client out of the wait set until it is answered, so its
+//!   further requests wait in its channel. A lookup's query uses its own
+//!   UDP port, bound while it is in progress.
 //! - **The device:** a `Busy` send is retried a few times, a tick apart,
-//!   then counted as failed. A device failure (`Io`) answers every ping in
-//!   progress with `DeviceFailed`; the device then leaves the wait set
+//!   then counted as failed. A device failure (`Io`) answers every request
+//!   in progress with `DeviceFailed`; the device then leaves the wait set
 //!   (where it would always be ready) and is probed every [`PROBE_TICKS`],
 //!   so a failed device costs no busy loop. Nothing here resets it.
+//! - **Memory:** the service's state is a [`Static`], off the 16 KiB stack
+//!   (there is no heap).
 //! - **End:** once the connect endpoint's peer is gone and no client is
 //!   connected, it exits with status 0. Started at boot, the kernel keeps
 //!   that peer, so it runs until it is stopped.
@@ -29,19 +34,18 @@
 #![no_main]
 
 use net_protocol::{
-    ArpEntry, CONNECT, MAX_ARP, MAX_MESSAGE, MAX_PING_DATA, PingReply, Request, Status,
-    StatusReply, VERSION,
+    ArpEntry, CONNECT, ConfigReply, MAX_ARP, MAX_MESSAGE, MAX_PING_DATA, PingReply, Problem,
+    Request, ResolveReply, Status, StatusReply, VERSION,
 };
-use net_stack::{Config, Event, Link, MAX_FRAME, PingError, Sent, Stack};
-use user_runtime::Start;
+use net_stack::dhcp::{self, Change, Destination};
+use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
+use net_stack::{Event, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, udp};
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::{Start, Static};
 
 user_runtime::main!(run);
 
-/// The interface's address on the test network (ADR 0023).
-pub const ADDRESS: [u8; 4] = [10, 0, 2, 15];
-pub const PREFIX: u8 = 24;
 /// Clients served at once: the wait set also holds the device and the
 /// connect endpoint.
 pub const MAX_CLIENTS: usize = MAX_WAIT - 2;
@@ -53,6 +57,9 @@ const SEND_ATTEMPTS: u32 = 4;
 const RECEIVE_BURST: usize = 16;
 /// Echo identifiers: this base plus the client's slot.
 const IDENT_BASE: u16 = 0x4e00;
+
+// One query slot per client.
+const _: () = assert!(dns::QUERIES >= MAX_CLIENTS);
 
 struct Device {
     handle: Handle,
@@ -104,6 +111,14 @@ struct Ping {
 struct Client {
     endpoint: Handle,
     ping: Option<Ping>,
+    /// A lookup in progress (its query is the resolver's, in this slot).
+    resolving: bool,
+}
+
+impl Client {
+    fn busy(&self) -> bool {
+        self.ping.is_some() || self.resolving
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,8 +131,18 @@ enum Owner {
 struct Service {
     stack: Stack,
     device: Device,
+    dhcp: dhcp::Client,
+    /// The DHCP message being sent, kept until it goes out (it may wait
+    /// for ARP when renewing).
+    dhcp_out: [u8; dhcp::MAX_MESSAGE],
+    dhcp_unsent: Option<dhcp::Outgoing>,
+    resolver: Resolver,
+    dns_out: [u8; dns::MAX_MESSAGE],
     clients: [Option<Client>; MAX_CLIENTS],
+    frame: [u8; MAX_FRAME],
 }
+
+static SERVICE: Static<Option<Service>> = Static::new(None);
 
 fn run(start: &Start) -> u64 {
     let (Some(entry), Some(handle)) = (start.handle(0), start.handle(1)) else {
@@ -126,28 +151,41 @@ fn run(start: &Start) -> u64 {
     let Ok(info) = user_runtime::net_info(handle) else {
         return 3;
     };
-    let mut service = Service {
-        stack: Stack::new(Config {
-            mac: info.mac,
-            address: ADDRESS,
-            prefix: PREFIX,
-        }),
+    let Some(slot) = SERVICE.take() else {
+        return 4;
+    };
+    // Transaction IDs and DNS ports vary with the MAC and the start time.
+    let mut seed = [0u8; 8];
+    seed[..6].copy_from_slice(&info.mac);
+    let seed = u64::from_le_bytes(seed) ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let service = slot.insert(Service {
+        stack: Stack::unconfigured(info.mac),
         device: Device {
             handle,
             failed: false,
             probe_at: 0,
         },
+        dhcp: dhcp::Client::new(info.mac, seed),
+        dhcp_out: [0; dhcp::MAX_MESSAGE],
+        dhcp_unsent: None,
+        resolver: Resolver::new(seed.rotate_left(17)),
+        dns_out: [0; dns::MAX_MESSAGE],
         clients: [None; MAX_CLIENTS],
-    };
+        frame: [0; MAX_FRAME],
+    });
+    service.stack.bind(dhcp::CLIENT_PORT);
     let mut entry_open = true;
-    let mut frame = [0u8; MAX_FRAME];
     loop {
         let now = user_runtime::ticks();
         if service.device.failed && now >= service.device.probe_at {
-            service.probe(&mut frame);
+            service.probe();
         }
         if !service.device.failed {
             service.stack.poll(now, &mut service.device);
+            let step = service.dhcp.poll(now, &mut service.dhcp_out);
+            service.apply(step);
+            service.flush_dhcp(now);
+            service.send_queries(now);
         }
         service.advance(now);
         if !entry_open && service.clients.iter().all(Option::is_none) {
@@ -171,7 +209,7 @@ fn run(start: &Start) -> u64 {
         }
         for (index, client) in service.clients.iter().enumerate() {
             if let Some(client) = client
-                && client.ping.is_none()
+                && !client.busy()
             {
                 add(client.endpoint, Owner::Client(index));
             }
@@ -181,8 +219,8 @@ fn run(start: &Start) -> u64 {
             None => FOREVER,
         };
         if size == 0 {
-            // Only deadlines are left (every client waits on a ping, and
-            // the device failed): sleep until the next.
+            // Only deadlines are left (every client waits, and the device
+            // failed): sleep until the next.
             user_runtime::sleep(timeout.min(PROBE_TICKS));
             continue;
         }
@@ -192,7 +230,7 @@ fn run(start: &Start) -> u64 {
             Err(_) => return 1,
         };
         match owners[ready] {
-            Owner::Device => service.receive_frames(&mut frame),
+            Owner::Device => service.receive_frames(),
             Owner::Entry => {
                 if !service.accept(entry) {
                     entry_open = false;
@@ -210,19 +248,23 @@ impl Service {
             .iter()
             .flatten()
             .filter_map(|client| client.ping.map(|ping| ping.deadline));
-        let device = match self.device.failed {
-            true => Some(self.device.probe_at),
-            false => self.stack.next_deadline(),
+        let others = match self.device.failed {
+            true => [Some(self.device.probe_at), None, None],
+            false => [
+                self.stack.next_deadline(),
+                Some(self.dhcp.next_deadline()),
+                self.resolver.next_deadline(),
+            ],
         };
-        pings.chain(device).min()
+        pings.chain(others.into_iter().flatten()).min()
     }
 
-    /// Reads waiting frames into the stack, and answers pings whose replies
-    /// arrived.
-    fn receive_frames(&mut self, frame: &mut [u8; MAX_FRAME]) {
+    /// Reads waiting frames into the stack, and answers requests whose
+    /// replies arrived.
+    fn receive_frames(&mut self) {
         for _ in 0..RECEIVE_BURST {
-            match user_runtime::net_receive(self.device.handle, frame) {
-                Ok(Some(length)) => self.handle_frame(frame.get(..length).unwrap_or(&[])),
+            match user_runtime::net_receive(self.device.handle, &mut self.frame) {
+                Ok(Some(length)) => self.handle_frame(length),
                 Ok(None) => return,
                 Err(_) => {
                     self.device.fail();
@@ -232,43 +274,138 @@ impl Service {
         }
     }
 
-    fn handle_frame(&mut self, frame: &[u8]) {
+    /// Handles the frame of `length` bytes in `self.frame`.
+    fn handle_frame(&mut self, length: usize) {
         let now = user_runtime::ticks();
-        let Event::EchoReply {
-            from,
-            ident,
-            seq,
-            ttl,
-            data,
-        } = self.stack.receive(frame, now, &mut self.device)
-        else {
-            return;
-        };
-        let Some(index) = ident.checked_sub(IDENT_BASE).map(usize::from) else {
-            return;
-        };
-        let Some(Some(client)) = self.clients.get_mut(index) else {
-            return;
-        };
-        let Some(ping) = client.ping else {
-            return;
-        };
-        let Some(sent_at) = ping.sent_at else {
-            return;
-        };
-        if ping.to != from || ping.seq != seq {
-            return;
+        let frame = self.frame.get(..length).unwrap_or(&[]);
+        match self.stack.receive(frame, now, &mut self.device) {
+            Event::EchoReply {
+                from,
+                ident,
+                seq,
+                ttl,
+                data,
+            } => {
+                let answered = match_ping(&mut self.clients, from, ident, seq, ttl, data, now);
+                if let Some((index, reply)) = answered {
+                    self.reply(index, &reply.encode());
+                }
+            }
+            Event::Datagram {
+                from,
+                source_port,
+                destination_port,
+                data,
+                ..
+            } => {
+                if destination_port == dhcp::CLIENT_PORT && source_port == dhcp::SERVER_PORT {
+                    let step = self.dhcp.receive(data, now, &mut self.dhcp_out);
+                    self.apply(step);
+                    self.flush_dhcp(now);
+                } else if let Some((slot, outcome)) =
+                    self.resolver
+                        .receive(from, source_port, destination_port, data, now)
+                {
+                    self.stack.unbind(destination_port);
+                    self.finish_lookup(slot, resolve_reply(outcome));
+                }
+            }
+            Event::Handled | Event::Dropped(_) => {}
         }
-        client.ping = None;
-        let reply = PingReply {
-            status: Status::Ok,
-            seq,
-            ttl,
-            rtt: u32::try_from(now.saturating_sub(sent_at)).unwrap_or(u32::MAX),
-            length: u16::try_from(data.len()).unwrap_or(u16::MAX),
-            matched: ping.data.get(..ping.length) == Some(data),
+    }
+
+    /// Takes what the DHCP client decided: an address gained or lost, and
+    /// a message to send.
+    fn apply(&mut self, step: dhcp::Step) {
+        match step.change {
+            Some(Change::Configured(lease)) => {
+                self.stack.configure(Some((lease.address, lease.prefix)));
+                self.resolver.set_server(lease.dns);
+            }
+            Some(Change::Deconfigured) => {
+                self.stack.configure(None);
+                self.resolver.set_server(None);
+                for index in 0..MAX_CLIENTS {
+                    self.fail_lookup(index, Status::NotConfigured);
+                }
+            }
+            None => {}
+        }
+        if let Some(send) = step.send {
+            self.dhcp_unsent = Some(send);
+        }
+    }
+
+    /// Sends the DHCP message waiting to go; it stays while ARP resolves
+    /// the server. Any other failure drops it (the client retransmits).
+    fn flush_dhcp(&mut self, now: u64) {
+        let Some(send) = self.dhcp_unsent else {
+            return;
         };
-        self.reply(index, &reply.encode());
+        let to = match send.to {
+            Destination::Broadcast => ipv4::BROADCAST,
+            Destination::Server(server) => server,
+        };
+        let datagram = udp::Datagram {
+            source_port: dhcp::CLIENT_PORT,
+            destination_port: dhcp::SERVER_PORT,
+            data: self.dhcp_out.get(..send.length).unwrap_or(&[]),
+        };
+        match self.stack.send_udp(to, &datagram, now, &mut self.device) {
+            Ok(Sent::AwaitingArp) => {}
+            _ => self.dhcp_unsent = None,
+        }
+    }
+
+    /// Sends every DNS query that is due, and answers lookups past their
+    /// deadline.
+    fn send_queries(&mut self, now: u64) {
+        for slot in 0..dns::QUERIES {
+            let Some(query) = self.resolver.due(slot, now, &mut self.dns_out) else {
+                continue;
+            };
+            let datagram = udp::Datagram {
+                source_port: query.port,
+                destination_port: dns::PORT,
+                data: self.dns_out.get(..query.length).unwrap_or(&[]),
+            };
+            match self
+                .stack
+                .send_udp(query.server, &datagram, now, &mut self.device)
+            {
+                Ok(Sent::Now) => self.resolver.sent(slot, now),
+                Ok(Sent::AwaitingArp) => {}
+                Err(SendError::NotConfigured) => self.fail_lookup(slot, Status::NotConfigured),
+                // The server cannot be reached on the local network.
+                Err(SendError::NoRoute | SendError::Unreachable) => {
+                    self.fail_lookup(slot, Status::ServerFailure)
+                }
+                // Busy or refused: counted as sent, and retried.
+                Err(SendError::Busy | SendError::SendFailed) => self.resolver.sent(slot, now),
+            }
+        }
+        while let Some((slot, port)) = self.resolver.expired(now) {
+            self.stack.unbind(port);
+            self.finish_lookup(slot, ResolveReply::failed(Status::TimedOut, Problem::None));
+        }
+    }
+
+    /// Ends `slot`'s lookup, if any, with `status`.
+    fn fail_lookup(&mut self, slot: usize, status: Status) {
+        if let Some(port) = self.resolver.cancel(slot) {
+            self.stack.unbind(port);
+            self.finish_lookup(slot, ResolveReply::failed(status, Problem::None));
+        }
+    }
+
+    fn finish_lookup(&mut self, slot: usize, reply: ResolveReply) {
+        let Some(Some(client)) = self.clients.get_mut(slot) else {
+            return;
+        };
+        if client.resolving {
+            client.resolving = false;
+            self.reply(slot, &reply.encode());
+        }
     }
 
     /// Takes a connect request on the connect endpoint. False once its
@@ -287,6 +424,7 @@ impl Service {
                 self.clients[slot] = Some(Client {
                     endpoint,
                     ping: None,
+                    resolving: false,
                 });
             }
             // Closing it is the refusal: the client sees PeerClosed.
@@ -295,7 +433,7 @@ impl Service {
         true
     }
 
-    /// Reads and answers one request from a client.
+    /// Reads and answers (or starts) one request from a client.
     fn serve(&mut self, index: usize) {
         let Some(Some(client)) = self.clients.get(index) else {
             return;
@@ -324,11 +462,16 @@ impl Service {
                 return;
             }
         };
+        let now = user_runtime::ticks();
         match request {
             Request::Status => {
                 let mut out = [0u8; MAX_MESSAGE];
                 let length = self.status().encode(&mut out);
                 self.reply(index, out.get(..length).unwrap_or(&[]));
+            }
+            Request::Config => {
+                let reply = self.config(now);
+                self.reply(index, &reply.encode());
             }
             Request::Ping {
                 to,
@@ -336,7 +479,6 @@ impl Service {
                 timeout,
                 data,
             } => {
-                let now = user_runtime::ticks();
                 let mut ping = Ping {
                     to,
                     seq,
@@ -353,6 +495,51 @@ impl Service {
                 }
                 self.try_ping(index, now);
             }
+            Request::Resolve { timeout, name } => {
+                if let Some(reply) = self.start_lookup(index, name, timeout, now) {
+                    self.reply(index, &reply.encode());
+                }
+            }
+        }
+    }
+
+    /// Starts a lookup; the reply now if it is answered or refused at once.
+    fn start_lookup(
+        &mut self,
+        index: usize,
+        name: &[u8],
+        timeout: u32,
+        now: u64,
+    ) -> Option<ResolveReply> {
+        let failed = |status| Some(ResolveReply::failed(status, Problem::None));
+        let Some(name) = Name::parse(name) else {
+            return failed(Status::BadRequest);
+        };
+        if self.device.failed {
+            return failed(Status::DeviceFailed);
+        }
+        if !self.stack.is_configured() {
+            return failed(Status::NotConfigured);
+        }
+        match self.resolver.start(index, &name, u64::from(timeout), now) {
+            Ok(Some(outcome)) => Some(resolve_reply(outcome)),
+            Ok(None) => {
+                let bound = self
+                    .resolver
+                    .port(index)
+                    .is_some_and(|port| self.stack.bind(port));
+                if !bound {
+                    let _ = self.resolver.cancel(index);
+                    return failed(Status::Busy);
+                }
+                if let Some(Some(client)) = self.clients.get_mut(index) {
+                    client.resolving = true;
+                }
+                // Sent on this pass if the server's address is known.
+                self.send_queries(now);
+                None
+            }
+            Err(failure) => Some(resolve_reply(Outcome::Failed(failure))),
         }
     }
 
@@ -382,11 +569,12 @@ impl Service {
                     None
                 }
                 Ok(Sent::AwaitingArp) => None,
-                Err(PingError::NoRoute) => Some(Status::NoRoute),
-                Err(PingError::Unreachable) => Some(Status::Unreachable),
-                Err(PingError::Busy) => Some(Status::Busy),
-                Err(PingError::SendFailed) if self.device.failed => Some(Status::DeviceFailed),
-                Err(PingError::SendFailed) => Some(Status::Busy),
+                Err(SendError::NotConfigured) => Some(Status::NotConfigured),
+                Err(SendError::NoRoute) => Some(Status::NoRoute),
+                Err(SendError::Unreachable) => Some(Status::Unreachable),
+                Err(SendError::Busy) => Some(Status::Busy),
+                Err(SendError::SendFailed) if self.device.failed => Some(Status::DeviceFailed),
+                Err(SendError::SendFailed) => Some(Status::Busy),
             }
         };
         if let Some(status) = failure {
@@ -396,10 +584,13 @@ impl Service {
         }
     }
 
-    /// Time and device state move every ping on: timeouts, a failed
+    /// Time and device state move every request on: timeouts, a failed
     /// device, addresses resolved or failed.
     fn advance(&mut self, now: u64) {
         for index in 0..MAX_CLIENTS {
+            if self.device.failed {
+                self.fail_lookup(index, Status::DeviceFailed);
+            }
             let Some(Some(client)) = self.clients.get_mut(index) else {
                 continue;
             };
@@ -425,12 +616,12 @@ impl Service {
 
     /// Checks whether a failed device works again (after a reset by the
     /// kernel); a frame read meanwhile is handled.
-    fn probe(&mut self, frame: &mut [u8; MAX_FRAME]) {
-        match user_runtime::net_receive(self.device.handle, frame) {
+    fn probe(&mut self) {
+        match user_runtime::net_receive(self.device.handle, &mut self.frame) {
             Ok(received) => {
                 self.device.failed = false;
                 if let Some(length) = received {
-                    self.handle_frame(frame.get(..length).unwrap_or(&[]));
+                    self.handle_frame(length);
                 }
             }
             Err(_) => self.device.probe_at = user_runtime::ticks() + PROBE_TICKS,
@@ -456,6 +647,23 @@ impl Service {
         }
     }
 
+    fn config(&self, now: u64) -> ConfigReply {
+        let lease = self.dhcp.lease();
+        let none = [0u8; 4];
+        ConfigReply {
+            state: self.dhcp.state(),
+            address: self.stack.config().address,
+            prefix: self.stack.config().prefix,
+            router: lease.and_then(|lease| lease.router).unwrap_or(none),
+            dns: self.resolver.server().unwrap_or(none),
+            server: lease.map_or(none, |lease| lease.server),
+            lease: lease.map_or(0, |lease| lease.seconds),
+            remaining: self.dhcp.remaining(now),
+            dhcp: self.dhcp.counters(),
+            dns_counters: self.resolver.counters(),
+        }
+    }
+
     /// Sends a reply; a client that is gone or not reading is
     /// disconnected, so it stalls no one else.
     fn reply(&mut self, index: usize, bytes: &[u8]) {
@@ -467,11 +675,71 @@ impl Service {
         }
     }
 
+    /// Closes a client's channel and cancels its request.
     fn disconnect(&mut self, index: usize) {
         if let Some(slot) = self.clients.get_mut(index)
             && let Some(client) = slot.take()
         {
             let _ = user_runtime::close(client.endpoint);
+            if let Some(port) = self.resolver.cancel(index) {
+                self.stack.unbind(port);
+            }
+        }
+    }
+}
+
+/// The client whose ping an echo reply answers, and its reply.
+fn match_ping(
+    clients: &mut [Option<Client>; MAX_CLIENTS],
+    from: [u8; 4],
+    ident: u16,
+    seq: u16,
+    ttl: u8,
+    data: &[u8],
+    now: u64,
+) -> Option<(usize, PingReply)> {
+    let index = usize::from(ident.checked_sub(IDENT_BASE)?);
+    let client = clients.get_mut(index)?.as_mut()?;
+    let ping = client.ping?;
+    let sent_at = ping.sent_at?;
+    if ping.to != from || ping.seq != seq {
+        return None;
+    }
+    client.ping = None;
+    Some((
+        index,
+        PingReply {
+            status: Status::Ok,
+            seq,
+            ttl,
+            rtt: u32::try_from(now.saturating_sub(sent_at)).unwrap_or(u32::MAX),
+            length: u16::try_from(data.len()).unwrap_or(u16::MAX),
+            matched: ping.data.get(..ping.length) == Some(data),
+        },
+    ))
+}
+
+fn resolve_reply(outcome: Outcome) -> ResolveReply {
+    match outcome {
+        Outcome::Answered { answer, cached } => ResolveReply {
+            status: Status::Ok,
+            address: answer.address,
+            ttl: answer.ttl,
+            cached,
+            problem: Problem::None,
+        },
+        Outcome::Failed(failure) => {
+            let (status, problem) = match failure {
+                Failure::NotFound => (Status::NotFound, Problem::None),
+                Failure::ServerFailure => (Status::ServerFailure, Problem::None),
+                Failure::NoAddress => (Status::NoAddress, Problem::None),
+                Failure::Truncated => (Status::BadResponse, Problem::Truncated),
+                Failure::Oversized => (Status::BadResponse, Problem::Oversized),
+                Failure::Malformed | Failure::Mismatched => {
+                    (Status::BadResponse, Problem::Malformed)
+                }
+            };
+            ResolveReply::failed(status, problem)
         }
     }
 }

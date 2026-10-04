@@ -88,10 +88,19 @@
 #                 refused requests, concurrent clients and their limits, a
 #                 failed device reported without spinning and recovered;
 #                 counts at baseline (33)
+#   dns           DHCP and DNS in the network service (M21) against
+#                 netpeer's servers (a 20 s lease): the lease and its
+#                 renewal, answers, CNAMEs, the cache and TTL expiry, and
+#                 every refusal (NXDOMAIN, no address, server failure,
+#                 truncated, oversized, and looping responses, another
+#                 ID, silence); exact counters; counts at baseline (33)
 #   ping          interactive: `ping` through `sh` reaches netpeer through
-#                 the network service (slot 3); an unreachable host, an
-#                 address off the network, and bad arguments; the object
-#                 counts are the same before and after; QEMU status 0
+#                 the network service (slot 3), at the address DHCP gave;
+#                 an unreachable host, an address off the network, and bad
+#                 arguments; `net` shows the lease, and `host` resolves a
+#                 name, then from the cache, and refuses a missing and an
+#                 invalid one; the object counts are the same before and
+#                 after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
 #                 cycles, and the boot service: concurrent clients, a
@@ -142,14 +151,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -216,7 +225,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | ping) return 0 ;;
+        net | netd | dns | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -252,8 +261,13 @@ run_qemu() {
     local net_args=() peer_pid=""
     if needs_network; then
         cargo build -q -p netpeer
+        # The `dns` case sees a lease renewed: a 20 s lease renews at 10 s.
+        local lease=3600
+        if [[ "$session" == dns ]]; then
+            lease=20
+        fi
         target/debug/netpeer --listen "127.0.0.1:$peer_port" --guest "127.0.0.1:$guest_port" \
-            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" &
+            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" --lease "$lease" &
         peer_pid=$!
         prepare_network_args
         net_args=("${network_args[@]}")
@@ -552,6 +566,11 @@ readonly ping_steps=(
     'u:ping 10.0.3.1'
     'u:ping nowhere'
     'u:ping 10.0.2.2 11'
+    'u:net'
+    'u:host peer.axiom.test'
+    'u:host peer.axiom.test'
+    'u:host nope.axiom.test'
+    'u:host bad..name'
     'x:exit'
     'k:objects'
 )
@@ -1032,12 +1051,44 @@ check_case() {
                 'ping: 10.0.3.1: no route (not on the local network)' 'sh: ping exited with 1'
             expect_next '^axiom\$ ping nowhere$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
             expect_next '^axiom\$ ping 10\.0\.2\.2 11$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
+            expect_lines '^axiom\$ net$' 1
+            expect_lines '^address 10\.0\.2\.15/24 \(DHCP Bound, lease 3600 s, [0-9]+ s left\)$' 1
+            expect_lines '^router 10\.0\.2\.2, DNS 10\.0\.2\.2, DHCP server 10\.0\.2\.2$' 1
+            expect_lines '^device 52:54:00:12:34:56 \(ok\): [0-9]+ frames in, [0-9]+ out, 0 send failures$' 1
+            expect_lines '^dhcp: 1 discovers, 1 offers, 1 requests, 1 acks, 0 naks, 0 ignored, 0 renewals$' 1
+            expect_lines '^arp 10\.0\.2\.2 at 02:00:00:00:00:01$' 1
+            expect_lines '^peer\.axiom\.test has address 10\.0\.2\.2 \(ttl 60 s\)$' 1
+            expect_lines '^peer\.axiom\.test has address 10\.0\.2\.2 \(cached, ttl [0-9]+ s\)$' 1
+            expect_next '^axiom\$ host nope\.axiom\.test$' 'host: nope.axiom.test: not found' 'sh: host exited with 1'
+            expect_next '^axiom\$ host bad\.\.name$' 'host: bad..name: not a valid name' 'sh: host exited with 1'
             # Nothing outlives the session but the two boot services.
             expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
             expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
             expect_peer_lines 'icmp echo request seq [123] len 32: replied' 3
+            expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
+            expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
+            expect_peer_lines 'dns query peer.axiom.test -> 10.0.2.2' 1
+            expect_peer_lines 'dns query nope.axiom.test -> nxdomain' 1
+            expect_clean_peer
+            ;;
+        dns)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*dns: .* ok$' 21
+            expect_lines '^test dns: 21 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
+            expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
+            expect_peer_lines 'dhcp request 10.0.2.15 \(renewing\) -> ack' 1
+            expect_peer_lines 'dns query peer.axiom.test -> 10.0.2.2' 1
+            expect_peer_lines 'dns query alias.axiom.test -> alias of peer.axiom.test, 10.0.2.2' 1
+            expect_peer_lines 'dns query mismatch.axiom.test -> another id, then 10.0.2.40' 1
+            expect_peer_lines 'dns query short.axiom.test -> 10.0.2.30, ttl 1' 2
+            expect_peer_lines 'dns query silent.axiom.test -> no response' 5
+            expect_peer_lines 'dns query (nope|empty|servfail|truncated|cyclic)\.axiom\.test -> .*' 5
+            expect_peer_lines 'dns query oversized.axiom.test -> oversized, [0-9]+ bytes' 1
+            expect_peer_lines 'dns query .*' 16
             expect_clean_peer
             ;;
         services)

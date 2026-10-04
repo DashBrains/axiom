@@ -77,6 +77,9 @@ reads its log afterwards.
   the malformed responses M21 must reject (mismatched IDs, truncation,
   compression loops, oversized records). Neither the host's resolver nor
   slirp's DNS is used.
+  *Done in M21* (`tools/netpeer/src/services.rs`, ADR 0025): the lease's
+  length is set per case (`--lease`), and each malformed response has its
+  own name in `axiom.test`.
 - **M22 (TCP):** `netpeer` grows a minimal TCP endpoint for the test
   conversations: handshake, data larger than one segment, FIN and RST. It
   can drop a chosen segment, so retransmission is tested deterministically.

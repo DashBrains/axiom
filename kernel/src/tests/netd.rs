@@ -1,7 +1,8 @@
 //! `test-netd`: the network service (M20, ADR 0024), started as a boot
 //! service holding the kernel's `NetDevice` handle, and driven from ring 3
 //! through syscall proxies speaking its protocol, against `netpeer` (ADR
-//! 0023).
+//! 0023). Since M21 the address comes from `netpeer`'s DHCP server, and
+//! the case waits for it first.
 //!
 //! - **ARP and ICMP:** a ping to the peer resolves its address once
 //!   (cached afterwards); a silent host is unreachable after three ARP
@@ -24,81 +25,20 @@
 
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
-use core::fmt::Debug;
 use net_protocol::{
-    ArpEntry, ArpState, CONNECT, DropReason, MAX_MESSAGE, PING, PingReply, Request, STATUS, Status,
-    StatusReply, VERSION,
+    ArpEntry, ArpState, DropReason, MAX_MESSAGE, PING, PingReply, Request, STATUS, Status, VERSION,
 };
 
 use crate::console::println;
 use crate::devices::net;
 use crate::process::services::{self, Service};
-use crate::scheduler::{self, clock};
+use crate::scheduler;
 use crate::tests::counts;
+use crate::tests::netclient::{
+    ADDRESS, Checks, MAC, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping, reply,
+    status, wait_configured,
+};
 use crate::tests::proxy::Proxy;
-
-const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
-const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
-const ADDRESS: [u8; 4] = [10, 0, 2, 15];
-const PEER: [u8; 4] = [10, 0, 2, 2];
-const RW: Rights = Rights::READ.union(Rights::WRITE);
-/// Ticks to wait for any answer.
-const PATIENCE: u64 = 600;
-/// A ping's timeout: longer than ARP's three tries (150 ticks).
-const TIMEOUT: u32 = 400;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("netd: {name} ok");
-    }
-}
-
-/// Connects through `entry`; returns the client's end of its channel.
-fn connected(p: &mut Proxy, entry: Handle) -> Result<Handle, AxiomError> {
-    let (mine, theirs) = p.channel()?;
-    let sent = p.send(entry, &[VERSION, CONNECT], &[(theirs, RW)]);
-    p.close(theirs)?;
-    sent.map(|()| mine)
-}
-
-/// Sends `request` and returns the reply's bytes.
-fn ask(p: &mut Proxy, channel: Handle, request: &[u8]) -> Result<Vec<u8>, AxiomError> {
-    p.send(channel, request, &[])?;
-    reply(p, channel)
-}
-
-fn reply(p: &mut Proxy, channel: Handle) -> Result<Vec<u8>, AxiomError> {
-    p.wait_any(&[channel], PATIENCE)?;
-    p.receive(channel, MAX_MESSAGE, 0).map(|(bytes, _)| bytes)
-}
-
-fn encode(request: &Request<'_>) -> Vec<u8> {
-    let mut out = [0u8; MAX_MESSAGE];
-    let length = request.encode(&mut out);
-    out[..length].to_vec()
-}
-
-fn status(p: &mut Proxy, channel: Handle) -> StatusReply {
-    let bytes = ask(p, channel, &encode(&Request::Status)).expect("status");
-    StatusReply::decode(&bytes).expect("a status reply")
-}
-
-fn ping(p: &mut Proxy, channel: Handle, to: [u8; 4], seq: u16, data: &[u8]) -> PingReply {
-    let request = Request::Ping {
-        to,
-        seq,
-        timeout: TIMEOUT,
-        data,
-    };
-    let bytes = ask(p, channel, &encode(&request)).expect("ping");
-    PingReply::decode(&bytes).expect("a ping reply")
-}
 
 /// What a successful ping is checked on (its time varies).
 fn answered(reply: PingReply) -> (Status, u16, u8, u16, bool) {
@@ -111,16 +51,12 @@ fn answered(reply: PingReply) -> (Status, u16, u8, u16, bool) {
     )
 }
 
-fn idle(ticks: u64) {
-    let until = clock::ticks() + ticks;
-    while clock::ticks() < until {
-        scheduler::kernel_yield();
-    }
-}
-
 pub fn run() {
     let baseline = counts();
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks {
+        case: "netd",
+        passed: 0,
+    };
     c.expect(
         "the network service starts with the device",
         services::start(Service::Network).map_err(|_| ()),
@@ -153,9 +89,10 @@ pub fn run() {
 }
 
 fn arp_and_icmp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+    wait_configured(p, ch);
     let first = status(p, ch);
     c.expect(
-        "status: the device's MAC, 10.0.2.15/24, nothing resolved or sent",
+        "status: the device's MAC, 10.0.2.15/24 from DHCP (two broadcasts), nothing resolved",
         (
             first.mac,
             first.address,
@@ -164,7 +101,7 @@ fn arp_and_icmp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             first.arp[0],
             first.counters.sent,
         ),
-        (MAC, ADDRESS, 24, true, None, 0),
+        (MAC, ADDRESS, 24, true, None, 2),
     );
     c.expect(
         "a ping to the peer is answered",

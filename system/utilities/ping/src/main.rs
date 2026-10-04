@@ -132,6 +132,10 @@ fn pings(out: &mut Out, client: Handle, address: [u8; 4], count: u16) -> u64 {
                 let _ = writeln!(out, "ping: the network device has failed");
                 return 1;
             }
+            Status::NotConfigured => {
+                let _ = writeln!(out, "ping: no address yet (DHCP)");
+                return 1;
+            }
             status => {
                 let _ = writeln!(out, "ping: {shown}: {status:?}");
                 return 1;

@@ -145,3 +145,88 @@ fn addresses_parse_strictly() {
         "52:54:00:12:34:56"
     );
 }
+
+#[test]
+fn config_and_resolve_requests_round_trip_and_are_checked() {
+    let mut out = [0u8; MAX_MESSAGE];
+    let length = Request::Config.encode(&mut out);
+    assert_eq!(Request::decode(&out[..length]), Ok(Request::Config));
+    let name = [b'a'; MAX_NAME];
+    let resolve = Request::Resolve {
+        timeout: 200,
+        name: &name,
+    };
+    let length = resolve.encode(&mut out);
+    assert_eq!(length, 6 + MAX_NAME);
+    assert_eq!(Request::decode(&out[..length]), Ok(resolve));
+    let request = |timeout: u32, name: &[u8]| {
+        let mut out = vec![1, RESOLVE];
+        out.extend_from_slice(&timeout.to_le_bytes());
+        out.extend_from_slice(name);
+        out
+    };
+    for bad in [
+        request(200, b""),
+        request(0, b"x"),
+        request(MAX_PING_TIMEOUT + 1, b"x"),
+        request(200, &[b'a'; MAX_NAME + 1]),
+        vec![1, CONFIG, 0],
+        vec![1, RESOLVE, 1, 0, 0],
+    ] {
+        assert_eq!(Request::decode(&bad), Err(Status::BadRequest), "{bad:?}");
+    }
+}
+
+#[test]
+fn resolve_and_config_replies_round_trip() {
+    let reply = ResolveReply {
+        status: Status::Ok,
+        address: [10, 0, 2, 2],
+        ttl: 60,
+        cached: true,
+        problem: Problem::None,
+    };
+    assert_eq!(ResolveReply::decode(&reply.encode()), Some(reply));
+    let bad = ResolveReply::failed(Status::BadResponse, Problem::Malformed);
+    assert_eq!(ResolveReply::decode(&bad.encode()), Some(bad));
+    let mut broken = reply.encode();
+    broken[12] = 9;
+    assert_eq!(ResolveReply::decode(&broken), None);
+    for code in 8..=12 {
+        assert_eq!(Status::from_code(code).map(|s| s as u8), Some(code));
+    }
+    assert_eq!(Status::from_code(13), None);
+
+    let dns_counters = DnsCounters {
+        queries: 5,
+        no_address: 9,
+        ..DnsCounters::default()
+    };
+    let config = ConfigReply {
+        state: DhcpState::Bound,
+        address: [10, 0, 2, 15],
+        prefix: 24,
+        router: [10, 0, 2, 2],
+        dns: [10, 0, 2, 2],
+        server: [10, 0, 2, 2],
+        lease: 3600,
+        remaining: 3599,
+        dhcp: DhcpCounters {
+            discovers: 1,
+            offers: 2,
+            requests: 3,
+            acks: 4,
+            naks: 5,
+            ignored: 6,
+            renewals: 7,
+        },
+        dns_counters,
+    };
+    let encoded = config.encode();
+    assert!(encoded.len() <= MAX_MESSAGE);
+    assert_eq!(ConfigReply::decode(&encoded), Some(config));
+    let mut broken = encoded;
+    broken[3] = 6;
+    assert_eq!(ConfigReply::decode(&broken), None);
+    assert!(DhcpState::Renewing.configured() && !DhcpState::Requesting.configured());
+}

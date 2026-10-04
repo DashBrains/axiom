@@ -699,22 +699,38 @@ Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
 
 ## The network service
 
-Established in M20 (ADR 0024). The rules hold in user space (`net-stack`
-and `netd`), so a failure there cannot reach the kernel; the `net-stack`
-and `net-protocol` host tests and the `netd` and `ping` QEMU cases check
-them.
+Established in M20 (ADR 0024) and extended in M21 (ADR 0025). The rules
+hold in user space (`net-stack` and `netd`), so a failure there cannot
+reach the kernel; the `net-stack`, `net-protocol`, and `netpeer` host
+tests and the `netd`, `dns`, and `ping` QEMU cases check them.
 
-- **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4, and
-  ICMP header is validated, in a fixed order, before any field is used.
-  A frame that fails is dropped and counted by one reason, and nothing is
-  sent, learned, or delivered for it. IPv4 fragments are always dropped.
+- **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4,
+  ICMP, and UDP header is validated, in a fixed order, before any field
+  is used. A frame that fails is dropped and counted by one reason, and
+  nothing is sent, learned, or delivered for it. IPv4 fragments are
+  always dropped. UDP reaches only bound ports; the only broadcast taken
+  is UDP to `255.255.255.255`. Without an address, the stack answers
+  nothing.
 - **N2 — Everything is bounded.** `net-stack` and `netd` allocate nothing:
-  8 ARP entries (with retry, expiry, and eviction rules), 6 clients, one
-  request in progress per client, 192 bytes of ping data, and fixed frame
-  buffers. Unsolicited ARP messages refresh entries but never create
-  them.
+  8 ARP entries (with retry, expiry, and eviction rules), 8 UDP ports, 6
+  clients, one request in progress per client, 192 bytes of ping data,
+  8 DNS cache entries, and fixed frame and message buffers. Unsolicited
+  ARP messages refresh entries but never create them.
 - **N3 — Every request is answered once, and nothing spins.** Each
   request gets exactly one reply, by its deadline at the latest. A client
   that is gone or does not read is dropped. A failed device answers
-  pings with `DeviceFailed` and leaves the wait set; it is probed every
+  requests with `DeviceFailed` and leaves the wait set; it is probed every
   second, never polled in a loop.
+- **N4 — Configuration and names come only from matching, valid
+  answers.**
+  - A DHCP reply counts only for the current transaction ID and our
+    hardware address, with well-formed options, the message type the
+    state expects, and a usable address, mask, and server; anything else
+    is counted and ignored.
+  - A DNS response counts only from the configured server's port 53, for
+    the query's ID and question; others are counted and ignored, and the
+    query keeps waiting. Responses over 512 bytes, truncated, or not well
+    formed end the lookup as `BadResponse`.
+  - Compression pointers only go backwards, so name parsing always ends.
+  - Every retransmission and wait has a bound, and losing the lease takes
+    the address away.

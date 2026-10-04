@@ -268,7 +268,7 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
     assert_eq!(stack.next_deadline(), None);
     assert_eq!(
         stack.ping(silent, 1, 1, b"", failed_at, &mut link),
-        Err(PingError::Unreachable)
+        Err(SendError::Unreachable)
     );
     assert_eq!(
         stack
@@ -300,7 +300,7 @@ fn the_cache_is_bounded_and_evicts_the_least_recently_used() {
     }
     assert_eq!(
         stack.ping([10, 0, 2, 99], 1, 1, b"", 0, &mut link),
-        Err(PingError::Busy)
+        Err(SendError::Busy)
     );
     // Answers make them reachable; host 100 is then used again.
     for host in 0..arp::ENTRIES as u8 {
@@ -487,8 +487,8 @@ fn malformed_frames_are_dropped_by_reason() {
             DropReason::Malformed,
         ),
         (
-            "UDP",
-            frame(&ip_packet(PEER, ADDRESS, 17, &good_icmp)),
+            "TCP",
+            frame(&ip_packet(PEER, ADDRESS, 6, &good_icmp)),
             DropReason::Unsupported,
         ),
         (
@@ -612,7 +612,7 @@ fn only_other_hosts_on_the_network_are_pinged() {
     ] {
         assert_eq!(
             stack.ping(to, 1, 1, b"", 0, &mut link),
-            Err(PingError::NoRoute),
+            Err(SendError::NoRoute),
             "{to:?}"
         );
     }
@@ -644,7 +644,7 @@ fn refused_sends_are_counted() {
     );
     assert_eq!(
         stack.ping(PEER, 1, 1, b"x", 2, &mut link),
-        Err(PingError::SendFailed)
+        Err(SendError::SendFailed)
     );
     let counters = stack.counters();
     assert_eq!(
@@ -696,4 +696,213 @@ fn damaged_frames_never_panic() {
         assert_eq!(&sent[6..12], &MAC);
     }
     assert_eq!(stack.counters().received, 20_000);
+}
+
+/// A UDP datagram with a correct checksum (computed by `plain_checksum`
+/// over the pseudo-header).
+fn udp_packet(
+    source: Ipv4Address,
+    destination: Ipv4Address,
+    ports: (u16, u16),
+    data: &[u8],
+) -> Vec<u8> {
+    let length = (8 + data.len()) as u16;
+    let mut udp = ports.0.to_be_bytes().to_vec();
+    udp.extend_from_slice(&ports.1.to_be_bytes());
+    udp.extend_from_slice(&length.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(data);
+    let mut pseudo = source.to_vec();
+    pseudo.extend_from_slice(&destination);
+    pseudo.extend_from_slice(&[0, 17]);
+    pseudo.extend_from_slice(&length.to_be_bytes());
+    pseudo.extend_from_slice(&udp);
+    let sum = plain_checksum(&pseudo);
+    udp[6..8].copy_from_slice(&sum.to_be_bytes());
+    ip_packet(source, destination, 17, &udp)
+}
+
+#[test]
+fn an_unconfigured_interface_takes_only_udp_broadcasts() {
+    let (mut stack, mut link) = (Stack::unconfigured(MAC), Capture::default());
+    assert!(!stack.is_configured());
+    assert!(stack.bind(68));
+    let offer = ethernet(
+        ethernet::BROADCAST,
+        PEER_MAC,
+        0x0800,
+        &udp_packet(PEER, [255; 4], (67, 68), b"offer"),
+    );
+    assert_eq!(
+        stack.receive(&offer, 0, &mut link),
+        Event::Datagram {
+            from: PEER,
+            source_port: 67,
+            destination_port: 68,
+            broadcast: true,
+            data: b"offer"
+        }
+    );
+    let unicast = ethernet(
+        MAC,
+        PEER_MAC,
+        0x0800,
+        &udp_packet(PEER, ADDRESS, (67, 68), b"x"),
+    );
+    let other_port = ethernet(
+        ethernet::BROADCAST,
+        PEER_MAC,
+        0x0800,
+        &udp_packet(PEER, [255; 4], (67, 69), b"x"),
+    );
+    let arp_request = ethernet(
+        ethernet::BROADCAST,
+        PEER_MAC,
+        0x0806,
+        &arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS)),
+    );
+    for frame in [
+        unicast,
+        other_port,
+        arp_request,
+        echo_request_from_peer(1, b"x"),
+    ] {
+        assert_eq!(
+            stack.receive(&frame, 0, &mut link),
+            Event::Dropped(DropReason::NotForUs)
+        );
+    }
+    assert!(link.frames.is_empty(), "answers nothing");
+    assert_eq!(
+        stack.ping(PEER, 1, 1, b"", 0, &mut link),
+        Err(SendError::NotConfigured)
+    );
+    // A broadcast goes out from 0.0.0.0, with a correct UDP checksum.
+    let datagram = udp::Datagram {
+        source_port: 68,
+        destination_port: 67,
+        data: b"discover",
+    };
+    assert_eq!(
+        stack.send_udp([255; 4], &datagram, 0, &mut link),
+        Ok(Sent::Now)
+    );
+    let frame = &link.frames[0];
+    assert_eq!(&frame[..6], &ethernet::BROADCAST);
+    assert_eq!(&frame[26..30], &[0, 0, 0, 0]);
+    assert_eq!(&frame[30..34], &[255; 4]);
+    assert_eq!(plain_checksum(&frame[14..34]), 0, "IPv4 header checksum");
+    let mut pseudo = vec![0, 0, 0, 0, 255, 255, 255, 255, 0, 17];
+    pseudo.extend_from_slice(&((frame.len() - 34) as u16).to_be_bytes());
+    pseudo.extend_from_slice(&frame[34..]);
+    assert_eq!(
+        plain_checksum(&pseudo),
+        0,
+        "UDP checksum, computed independently"
+    );
+    let parsed = udp::parse([0; 4], [255; 4], &frame[34..]).unwrap();
+    assert_eq!(parsed, datagram);
+    assert_eq!(
+        stack.send_udp(PEER, &datagram, 0, &mut link),
+        Err(SendError::NotConfigured)
+    );
+}
+
+#[test]
+fn configured_udp_is_checked_and_delivered() {
+    let (mut stack, mut link) = (Stack::unconfigured(MAC), Capture::default());
+    stack.configure(Some((ADDRESS, 24)));
+    assert!(stack.bind(50000));
+    assert!(!stack.bind(50000), "bound already");
+    assert!(!stack.bind(0));
+    let good = udp_packet(PEER, ADDRESS, (53, 50000), b"answer");
+    let frame = |ip: &[u8]| ethernet(MAC, PEER_MAC, 0x0800, ip);
+    assert!(matches!(
+        stack.receive(&frame(&good), 0, &mut link),
+        Event::Datagram {
+            data: b"answer",
+            broadcast: false,
+            ..
+        }
+    ));
+    let mut zero_sum = good.clone();
+    zero_sum[26..28].copy_from_slice(&[0, 0]);
+    assert!(
+        matches!(
+            stack.receive(&frame(&zero_sum), 0, &mut link),
+            Event::Datagram { .. }
+        ),
+        "no checksum sent"
+    );
+    let mut bad_sum = good.clone();
+    bad_sum[27] ^= 1;
+    let mut long = good.clone();
+    long[24..26].copy_from_slice(&200u16.to_be_bytes());
+    let mut short = good.clone();
+    short[24..26].copy_from_slice(&7u16.to_be_bytes());
+    for (what, ip, reason) in [
+        ("a bad checksum", bad_sum, DropReason::Checksum),
+        ("a length beyond the packet", long, DropReason::Length),
+        ("a length under the header", short, DropReason::Malformed),
+        (
+            "4 bytes of UDP",
+            ip_packet(PEER, ADDRESS, 17, &[0, 53, 0xc3]),
+            DropReason::Truncated,
+        ),
+        (
+            "an unbound port",
+            udp_packet(PEER, ADDRESS, (53, 50001), b"x"),
+            DropReason::NotForUs,
+        ),
+    ] {
+        assert_eq!(
+            stack.receive(&frame(&ip), 0, &mut link),
+            Event::Dropped(reason),
+            "{what}"
+        );
+    }
+    // A broadcast echo request is not answered.
+    let broadcast_echo = ethernet(
+        ethernet::BROADCAST,
+        PEER_MAC,
+        0x0800,
+        &ip_packet(PEER, [255; 4], 1, &icmp_echo(8, 1, 1, b"")),
+    );
+    assert_eq!(
+        stack.receive(&broadcast_echo, 0, &mut link),
+        Event::Dropped(DropReason::NotForUs)
+    );
+    assert!(link.frames.is_empty());
+    // Unicast waits for ARP, then goes to the resolved MAC.
+    let datagram = udp::Datagram {
+        source_port: 50000,
+        destination_port: 53,
+        data: b"query",
+    };
+    assert_eq!(
+        stack.send_udp(PEER, &datagram, 0, &mut link),
+        Ok(Sent::AwaitingArp)
+    );
+    stack.receive(&arp_reply_from_peer(), 1, &mut link);
+    assert_eq!(stack.send_udp(PEER, &datagram, 2, &mut link), Ok(Sent::Now));
+    let sent = link.frames.last().unwrap();
+    assert_eq!(&sent[..6], &PEER_MAC);
+    assert_eq!(udp::parse(ADDRESS, PEER, &sent[34..]), Ok(datagram));
+    assert_eq!(
+        stack.send_udp([10, 0, 3, 1], &datagram, 2, &mut link),
+        Err(SendError::NoRoute)
+    );
+    // A new address forgets what ARP learned; the same one keeps it.
+    stack.configure(Some((ADDRESS, 24)));
+    assert_eq!(stack.arp().entries(3).count(), 1);
+    stack.configure(Some(([10, 0, 2, 16], 24)));
+    assert_eq!(stack.arp().entries(3).count(), 0);
+    stack.configure(None);
+    assert!(!stack.is_configured() && stack.config().address == [0; 4]);
+    // Every port slot can be bound, then no more.
+    stack.unbind(50000);
+    for port in 1..=UDP_PORTS as u16 {
+        assert!(stack.bind(port));
+    }
+    assert!(!stack.bind(999));
 }

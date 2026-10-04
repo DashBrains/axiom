@@ -4,7 +4,7 @@
 //! 127.0.0.1, so a host process can be the guest's only neighbor: no root,
 //! no host network, the same on macOS and Linux.
 //!
-//! Usage: `netpeer --listen ADDR --guest ADDR --log FILE [--seconds N]`
+//! Usage: `netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]`
 //!
 //! Test frames use the IEEE local-experimental EtherType 0x88B5. The first
 //! payload byte is a command:
@@ -16,7 +16,8 @@
 //!
 //! ARP and IPv4 frames go to the peer's IPv4 side (M20, [`ip`]): it is
 //! `10.0.2.2`, answers ARP and ICMP echo, checks every guest frame, and
-//! runs the commands a guest test sends in echo data.
+//! runs the commands a guest test sends in echo data. UDP goes to its DHCP
+//! and DNS servers (M21, [`services`]); `--lease` sets the DHCP lease.
 //!
 //! Frames of any other EtherType are counted as `other` and ignored, except
 //! before the guest's first frame, where they are the firmware's and logged
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 use ip::Response;
 
 mod ip;
+mod services;
 
 /// The peer's own MAC address (locally administered).
 pub const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -175,10 +177,14 @@ fn run(args: &[String]) -> Result<(), String> {
             "--guest" => guest = Some(value.clone()),
             "--log" => log = Some(value.clone()),
             "--seconds" => seconds = value.parse().map_err(|_| "bad --seconds".to_string())?,
+            "--lease" => services::LEASE_SECONDS.store(
+                value.parse().map_err(|_| "bad --lease".to_string())?,
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    let usage = "usage: netpeer --listen ADDR --guest ADDR --log FILE [--seconds N]";
+    let usage = "usage: netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]";
     let (listen, guest, log) = match (listen, guest, log) {
         (Some(l), Some(g), Some(f)) => (l, g, f),
         _ => return Err(usage.into()),
