@@ -12,10 +12,11 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M19 are complete: the 0.2
-and 0.3 horizons are closed, and 0.4 has channel IPC, a long-lived,
-multi-client user-space service, and a network device that hands raw
-Ethernet frames to user space. A user-space shell, tools, and a full-screen
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M20 are complete: the 0.2
+and 0.3 horizons are closed, and 0.4 has channel IPC, long-lived,
+multi-client user-space services, a network device that hands raw Ethernet
+frames to user space, and a user-space network service that answers ARP
+and ICMP and serves `ping`. A user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -39,8 +40,8 @@ current system provides:
 - ring 3 behind an `int 0x80` syscall gate: `write`, `exit`, `close`,
   `duplicate`, `yield`, `read`, `sleep`, nine file syscalls, `spawn`,
   `wait`, `sync`, `channel`, `send`, `receive`, `wait_any`, `net_send`,
-  `net_receive`, and `net_info`, all with validated handles and pointers;
-  x87/SSE disabled in ring 3;
+  `net_receive`, `net_info`, and `ticks`, all with validated handles and
+  pointers; x87/SSE disabled in ring 3;
 - interrupt-driven serial input, with blocking console `read`;
 - an in-kernel VFS (the host-tested `vfs` crate) with one bounded, writable
   RAM file system, reached only through `File` and `Directory` handles;
@@ -48,7 +49,8 @@ current system provides:
   `mkinitramfs`) whose programs are installed in `/bin` at boot;
 - a `no_std` user runtime (with a one-shot static `Region` in place of a
   heap) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
-  `rmdir`, `stat`, `sync`, `wc`, `wcd`, `hello`, and `crash`. `sh` passes
+  `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `hello`, and
+  `crash`. `sh` passes
   its children the console and base directory with `DUPLICATE`, so they
   can delegate; `usermode sh` in the kernel shell
   starts the user shell, and its `exit` returns;
@@ -71,21 +73,28 @@ current system provides:
   gone; endpoints travel in messages under three rules that rule out
   reference cycles; `wait_any` waits on up to 8 endpoints with a timeout
   (`TimedOut`);
-- a boot service: the kernel shell starts `wcd` and keeps its connect
-  endpoint, which `usermode` and `sh` pass in grant slot 2; `wcd` serves up
-  to 7 clients on their own channels, and `wc` is its client;
+- boot services: the kernel shell starts `wcd` and, when a NIC is bound,
+  `netd`, keeping their connect endpoints, which `usermode` and `sh` pass
+  in grant slots 2 and 3; `wcd` serves up to 7 clients on their own
+  channels, and `wc` is its client;
 - a polled VirtIO network driver (`virtio-net`; ADR 0022) with fixed pools
   of 16 receive and 16 transmit buffers, serving raw frames through a
   `NetDevice` handle that only the kernel holds and that `wait_any`
   accepts beside channel endpoints;
+- the network service (ADR 0024): `netd` holds the `NetDevice` handle and
+  runs `net-stack` (Ethernet II, ARP, IPv4, ICMP echo; host-tested and
+  allocation-free) at a static `10.0.2.15/24`, serving clients over
+  channels with a versioned protocol (`net-protocol`); `ping` is its
+  client;
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
-  `tools/netpeer`, a host-side peer on loopback UDP;
-- 250 host tests and 32 deterministic QEMU cases, three of them
+  `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and
+  ICMP and sends malformed frames on command;
+- 271 host tests and 34 deterministic QEMU cases, three of them
   multi-boot, which also pass in an Ubuntu 24.04 container matching the CI
   runner.
 
-M20 is the next milestone: the user-space network service, with Ethernet,
-ARP, IPv4, and ICMP. It is **not implemented**.
+M21 is the next milestone: UDP, DHCP, and DNS in the network service. It
+is **not implemented**.
 
 ## Relationship to other documents
 
@@ -195,7 +204,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M19. The earlier full list is under "Lessons
+These are hard-won facts from M0–M20. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -490,18 +499,42 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   cannot stop at `next == 0`. `virtio-core` keeps each chain's length in
   driver memory and never reads the device-visible table back.
 - **The test network (ADR 0023):**
-  - `tools/test-serial.sh` attaches the NIC (`-netdev dgram` on UDP
-    47201, `virtio-net-pci,…,romfile=,mac=52:54:00:12:34:56`) only to the
-    `net` session today, builds `netpeer`, starts it before QEMU with the
-    case's time limit, and kills it afterwards. Its log
-    (`target/test-netpeer-<session>.log`) is checked like the serial log.
-  - `romfile=` removes the NIC's option ROM, so OVMF never tries network
-    boot and sends no frames.
-  - `tools/run-qemu.sh` attaches no NIC; pass the same `-netdev`/`-device`
-    after `--` and start `netpeer` by hand for an interactive session.
-  - `netpeer` acts only on EtherType 0x88B5 frames (echo, burst, quit)
-    and logs any other frame as `other`, which fails the `net` case. M20
-    must teach it ARP and IPv4 and keep a check for stray traffic.
+  - `prepare_network_args` (`tools/qemu-env.sh`) gives the NIC and link.
+    `tools/test-serial.sh` attaches them to the sessions `needs_network`
+    lists (`net`, `netd`, `ping`), builds `netpeer`, starts it before QEMU
+    with the case's time limit, and kills it afterwards.
+  - The peer's log (`target/test-netpeer-<session>.log`) is checked with
+    `expect_peer_lines`, and `expect_clean_peer` fails on any `bad`,
+    `unexpected`, or `other` line.
+  - `tools/run-qemu.sh --net` does the same for an interactive session
+    (log `target/netpeer.log`).
+  - **Ubuntu's OVMF talks first.** Its built-in VirtIO network driver
+    sends one or two IPv6 neighbor solicitations on some boots, before
+    the kernel resets the device; `romfile=` does not stop them, and
+    neither did OVMF's PXE switches. `netpeer` logs foreign frames before
+    the guest's first as `before the guest: …`. macOS's firmware never
+    sent any, so only the container shows this: run new network cases
+    there several times.
+  - **Commands ride in the guest's own traffic.** `netpeer` acts on echo
+    data starting `axiom:` (`malformed`, `ping-me`, `silent`, `quit`),
+    sending its frames before the reply. QEMU's `dgram` link keeps order,
+    and `netd` reads up to 16 frames per wake, so by the time the reply is
+    delivered, every frame before it has been processed. Extend the same
+    way for M21–M22 (for example, DNS answers chosen by the query name).
+- **Testing a user-space service from a test kernel (M20):** start it
+  with `services::start(Service::…)` (test images start none), give a
+  proxy its connect endpoint, and speak its protocol through the proxy.
+  `services::process` and `process::thread_slot` give its thread, so
+  `scheduler::switch_ins` can show it is idle. Compare against a busy
+  baseline in the same test, so the check is shown to measure something.
+- **Handle transfer copies.** A test that sends a handle and expects its
+  peer to see `PeerClosed` once the receiver closes it must close its own
+  copy first (M20 got this wrong at first).
+- **Boot services are a table** (`process::services::Service`): a new
+  service needs its program, its grants, an availability rule, and a
+  slot or another way to be reached. All 4 grant slots are now taken for
+  programs started by the shells (console, directory, two services), and
+  slots are positional.
 - **The nearly-full image already has a `filler.bin`** (the file that makes
   it nearly full). Creating that name with truncation frees the volume;
   tests use other names.
@@ -536,7 +569,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M17 | Channel IPC with handle transfer, proven by a user-space service | Complete (`7add3af`) |
 | M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Complete (`fe1d04c`) |
 | M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Complete (`aa71e47`) |
-| M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Not started |
+| M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Complete (`411a303`) |
 | M21 | Network service: UDP, DHCP, and DNS | Not started |
 | M22 | Network service: TCP client | Not started |
 | M23 | HTTP client and curl-like user program | Not started |
@@ -558,7 +591,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show b060cc3:docs/BUILD_SPEC.md`, M17 in
 `git show 6c99006:docs/BUILD_SPEC.md`, M18 in
 `git show b611249:docs/BUILD_SPEC.md`, M19 in
-`git show ef889ec:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show ef889ec:docs/BUILD_SPEC.md`, M20 in
+`git show 2afbc7b:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -568,6 +602,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M20 — the network service | `net-stack` (Ethernet II, ARP with 8 entries, coalescing, retries, negative caching, and LRU eviction, IPv4 with ordered validation and no fragments, ICMP echo; drops counted by 7 reasons; 11 host tests including 28 malformed frames and 20,000 damaged ones); `net-protocol` version 1 (`STATUS`, `PING`, typed statuses; 5 host tests); `netd`, a boot service holding the device (6 clients, one request each, a failed device probed, not spun on), started only with a NIC; `ping`; `NETWORK_SLOT` (3); `ticks` (27); `netpeer` as `10.0.2.2` with ARP, echo, guest-frame checks, and commands; QEMU cases `netd` (29 checks) and `ping` | ADR 0024 (ADR 0023 amended), invariants N1–N3 |
 | M19 — VirtIO network device and frames | `virtio-core` (shared modern transport, split virtqueue with several chains in flight and validated completions; 6 host tests), with `virtio-blk` moved onto it unchanged; `virtio-net` (VERSION_1 and MAC only, 16 + 16 buffers of 2 KiB in 18 DMA pages, frames of 14–1,514 bytes, bad metadata dropped and re-posted, reset on ring violations; 10 host tests against a simulated device); polling on use, with `wait_any` waiters re-polling every tick; the `NetDevice` kind (10), held by the kernel and delegated; `net_send` (24), `net_receive` (25), `net_info` (26); `tools/netpeer` on QEMU's `dgram` netdev; QEMU case `net` (28 checks) | ADR 0022, ADR 0023, invariant D6 |
 | M18 — multi-source waits, endpoint transfer, services | `wait_any` (23) over up to 8 endpoints with a relative timeout (`TimedOut`, error 19); endpoint transfer under three rules (not into its own queue, no endpoints in the sent endpoint's queue, destination not queued), with per-endpoint counts, provably acyclic and one level deep; release batch 72; boot services started by the kernel shell, reached through `SERVICES_SLOT` (2), reported and closed when they end; `wcd` serving 7 clients at once and disconnecting slow ones; `wc` connecting through slot 2; QEMU case `services` (42 checks) | ADR 0021, invariants X5–X7 |
 | M17 — channel IPC and a first service | Channel endpoints as arena objects linked by generation-checked ids; `channel` (20), `send` (21, never blocks, `Busy` when full), `receive` (22, blocks; `PeerClosed`, error 18); 256-byte, 4-handle messages, 4 per endpoint, queues allocated at creation (`kernel/message-queue`, host-tested); handle transfer with `spawn`'s rules, all-or-nothing receive, queued handles released with their endpoint; endpoints not sendable (no cycles); `Block::Message` with per-slot wake flags; `wcd` service and `wc` client; `sh` grants `DUPLICATE`; QEMU cases `ipc` (49 checks) and `service` | ADR 0020, invariants X1–X4 |
@@ -577,96 +612,43 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M20 inherits, which its plan below accounts for:
-- **The frame handle (ADR 0022).** The kernel creates the one `NetDevice`
-  handle at boot when a NIC is bound and holds it with `READ`, `WRITE`,
-  and `DUPLICATE`; nothing outside test kernels delegates it yet.
-  `services::start` starts only `wcd`, with the standard grants: starting
-  the network service needs a way to hand it the device handle as a grant.
-- **Syscalls 24–26 never block.** `net_receive` returns 0 when nothing is
-  waiting; `wait_any` with the device's handle (`READ`) is the way to
-  sleep until a frame arrives, or until the device fails. There is no way
-  to wait for transmit room: `net_send` is `Busy` with all 16 transmit
-  buffers in flight, so the service must retry after a `sleep` or a
-  `wait_any` timeout.
-- **Polling cost.** A thread waiting on the device is woken every tick
-  (`POLL_TICKS`) to poll, and frames are noticed within a tick. A
-  long-lived service waiting on the device costs one switch-in per tick
-  while idle.
-- **A failed device stays failed.** A ring violation resets the device and
-  every later call is `Io`; only test kernels call `net::reinitialize`.
-  Decide whether the kernel recovers on its own or the service asks.
-- **Backpressure.** Unread frames hold the 16 receive buffers. QEMU queues
-  further frames until buffers return (another device would drop them),
-  so a service that falls behind delays, rather than loses, frames under
-  QEMU; do not rely on that for correctness.
-- **Copies.** Each frame is copied twice (user buffer ↔ ring-0 stack ↔ DMA
-  buffer); there is no shared memory.
-- **The test network (ADR 0023):** the guest's MAC is `52:54:00:12:34:56`
-  and `netpeer`'s `02:00:00:00:00:01`; M20 uses static addresses
-  `10.0.2.15/24` (guest) and `10.0.2.2` (peer). `netpeer` speaks only the
-  M19 test EtherType today, and only the `net` session gets a NIC; an
-  interactive `ping` case needs the harness to attach one to its session.
-- **`wait_any` takes at most 8 handles.** A service waiting on the device
-  and a connect endpoint has room for 6 clients.
-- **Capacities:** 8 user threads (`wcd` holds one, and the network service
-  will hold another), 64 objects, 16 handles per process; user programs
-  have no heap and at most 48 pages (a static `Region` for buffers and
-  tables); the DMA window has 228 of 256 pages free.
-- **Boot services are reached through one slot.** Slot 2 carries `wcd`'s
-  connect endpoint; M20 decides between a second slot and a broker.
-- **ABI numbering (rule 9):** the next syscall is 27, the next error code
+What M21 inherits, which its plan below accounts for:
+- **The service, the stack, and the protocol (ADR 0024).** `netd`
+  (`system/networking/netd`) runs `net-stack` and speaks `net-protocol`
+  version 1 (`STATUS`, `PING`). M21 adds to all three; decide whether new
+  operations extend version 1 (old clients unaffected) or start version 2.
+- **The address is a constant.** `netd` configures `10.0.2.15/24` at
+  start; `net-stack::Config` is fixed for the stack's lifetime. DHCP needs
+  the stack to run without an address and then take one (and lose it).
+- **No IPv4 broadcast.** The stack drops every packet not addressed to
+  its own address (`NotForUs`), treats `0.0.0.0` and `255.255.255.255`
+  sources as `Malformed`, and only pings hosts on the local network. DHCP
+  sends from `0.0.0.0` to `255.255.255.255`, and may receive broadcast or
+  unicast replies to an address not yet configured.
+- **No routing.** Every destination must be on the local network. The DNS
+  server of the test network (`netpeer`, `10.0.2.2`) is on-link; a
+  default gateway is still out of scope unless M21 needs one.
+- **Requests in progress.** A client's request that waits (ARP, an echo)
+  takes it out of the wait set until it is answered, by its deadline at
+  the latest. DNS lookups fit the same model; a UDP endpoint that receives
+  over time does not, and needs its own design.
+- **Messages are 256 bytes.** A request or reply, including a UDP
+  datagram exposed to a client, must fit; anything larger needs several
+  messages or another data path.
+- **Limits:** 6 clients, 8 ARP entries, fixed buffers, no heap in user
+  programs (a static `Region` if tables grow), and 48 pages per program.
+- **Time:** `ticks` (syscall 27) gives the service its clock in 10 ms
+  ticks; DHCP lease times and DNS TTLs are in seconds.
+- **The test peer.** `netpeer` (`tools/netpeer/src/ip.rs`) answers ARP and
+  ICMP echo for `10.0.2.2` and fails the case on any IPv4 or ARP frame it
+  cannot parse; UDP from the guest is reported `bad ipv4 … flags, ttl, or
+  protocol` today. M21 adds its DHCP and DNS servers (ADR 0023).
+- **A failed device stays failed** outside test kernels; the service
+  reports it and probes once a second.
+- **Grant slots are full** (4 of 4 for programs started by the shells).
+  New user-facing commands are clients of `netd` through slot 3.
+- **ABI numbering (rule 9):** the next syscall is 28, the next error code
   20, and the next object kind 11.
-
----
-
-## M20 — Ethernet, ARP, IPv4, and ICMP
-
-### Prerequisite
-
-M19 is complete: a user program holding the `NetDevice` handle exchanges
-raw frames with `netpeer` (ADR 0022, ADR 0023).
-
-### Scope
-
-- From here through TCP (M22), every protocol layer runs in the user-space
-  network service (`system/networking/`), built as host-tested `no_std`
-  libraries plus the service program. The service holds the frame handle
-  (M19) and serves clients over channels, each client on its own channel
-  (endpoint transfer, M18).
-- Start the service as a boot service holding the `NetDevice` handle,
-  extending `services::start` to pass a service its own grants. The
-  service waits on the device and its channels with `wait_any`, retries
-  `Busy` sends after a short wait, and reports `Io` (a failed device)
-  rather than spinning. Decide and record who re-initializes a failed
-  device.
-- Ethernet II framing and ethertype dispatch.
-- ARP cache with bounded entries, expiry, request coalescing, and validation.
-- IPv4 parsing/serialization with checksum validation, length checks, TTL, and
-  a deliberately limited fragmentation policy (initially reject fragments).
-- ICMP echo request/reply and a user-space `ping` tool, a client of the
-  network service. Programs reach boot services through the connect
-  endpoint in slot 2 (ADR 0021), which has one service behind it today:
-  decide whether the network service gets a second slot or a broker
-  serves both behind one connect endpoint.
-- Define the service's protocol (versioned messages, limits, failure
-  semantics: peer death, cancellation, backpressure) in an ADR; later
-  milestones extend it.
-- Static address configuration for deterministic tests (`10.0.2.15/24`,
-  peer `10.0.2.2`; ADR 0023).
-- Extend `netpeer` (host-tested) to answer ARP for its address and ICMP
-  echo requests, and to send, on the guest's command, the malformed frames
-  the acceptance needs. Attach the NIC and the peer to every session that
-  needs them, including an interactive one for `ping`.
-
-### Acceptance
-
-`ping` reaches a controlled QEMU peer; ARP resolution is observed; malformed
-frames, bad checksums, fragments, and oversized lengths are safely rejected.
-
-### Stop before
-
-IPv6, routing, UDP, DHCP, DNS, TCP, firewalling, or raw-socket exposure.
 
 ---
 
@@ -674,15 +656,36 @@ IPv6, routing, UDP, DHCP, DNS, TCP, firewalling, or raw-socket exposure.
 
 ### Prerequisite
 
-M20 IPv4 and ICMP tests pass.
+M20 is complete: `netd` answers ARP and ICMP and serves `ping` through
+slot 3, and `netpeer` is the test network's `10.0.2.2` (ADR 0024).
 
 ### Scope
 
-- Bounded UDP endpoints and receive queues.
-- DHCP client with timeouts, retransmission bounds, and lease state.
+- All of it goes in the network service: UDP, DHCP, and DNS as
+  host-tested layers of `net-stack` (or a sibling library in
+  `system/networking/`), run by `netd`. The kernel changes only if a
+  mechanism is missing.
+- Bounded UDP endpoints and receive queues, with UDP checksum validation
+  (a zero checksum means none). Decide whether clients get UDP through the
+  protocol in this milestone, or only the service's own DHCP and DNS use
+  it; either way, a datagram a client sees fits a 256-byte message.
+- IPv4 broadcast as DHCP needs it: sending from `0.0.0.0` to
+  `255.255.255.255`, and receiving the replies before an address is
+  configured. Keep every other M20 drop rule.
+- DHCP client with timeouts, retransmission bounds, and lease state,
+  replacing the static address (`net-stack`'s configuration becomes
+  changeable). Decide what the service reports, and what happens to
+  requests in progress, while it has no address or its lease ends.
 - DNS client supporting A records, transaction validation, compression-pointer
   loop prevention, response bounds, and TTL-based cache expiry.
-- User-facing commands for address/status and name lookup.
+- Extend the protocol for status (address, lease, DNS server) and name
+  lookup, and record its version decision in an ADR.
+- User-facing commands for address/status and name lookup, as clients of
+  `netd` through slot 3.
+- Extend `netpeer` (host-tested) with a DHCP server (one lease for the
+  guest's MAC) and a DNS server for a fixed test zone, including the
+  malformed responses below, chosen by query name or by a command in the
+  guest's traffic; keep its checks of every guest frame.
 
 ### Acceptance
 
@@ -692,7 +695,8 @@ DNS responses without panic.
 
 QEMU user networking's built-in DNS forwards to the host's real resolver, so
 it is not hermetic. Test resolution goes to `netpeer`'s DHCP and DNS
-servers (ADR 0023), which also produce the malformed responses.
+servers (ADR 0023), which also produce the malformed responses. `ping` by
+the address DHCP gave, and the M20 checks, keep passing.
 
 ### Stop before
 
@@ -724,6 +728,12 @@ The controlled server is `netpeer`'s TCP endpoint (ADR 0023), which can
 drop a chosen segment so retransmission is tested deterministically. At
 this milestone's revision, choose how M23 and M24 reach their HTTP and TLS
 servers (ADR 0023 names both options).
+
+The stream reaches its client through `netd`'s protocol. M20's model (one
+request in progress per client, one reply each, 256-byte messages) does
+not carry a byte stream: decide the data path (a connection as its own
+channel, with flow control by queue depth, or shared memory) and how the
+service waits on many connections within `wait_any`'s 8 handles.
 
 ### Acceptance
 
@@ -885,8 +895,9 @@ M17 showed what that needs first, and M18 added it: a service waits on
 several sources at once (`wait_any`), each client gets its own channel
 (endpoint transfer, without reference cycles), and programs reach a boot
 service through a connect endpoint in grant slot 2. M19 added the driver
-and the `NetDevice` handle the service will hold, which `wait_any`
-accepts beside its channels.
+and the `NetDevice` handle, which `wait_any` accepts beside channels, and
+M20 the service itself: `netd`, holding the handle and reached through
+grant slot 3, with Ethernet, ARP, IPv4, and ICMP in user space.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), TLS and certificate validation (M24), and the Git client
