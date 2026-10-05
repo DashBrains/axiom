@@ -12,11 +12,12 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M21 are complete: the 0.2
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M22 are complete: the 0.2
 and 0.3 horizons are closed, and 0.4 has channel IPC, long-lived,
 multi-client user-space services, a network device that hands raw Ethernet
 frames to user space, and a user-space network service that configures
-itself with DHCP, resolves names with DNS, and serves `ping`. A user-space shell, tools, and a full-screen
+itself with DHCP, resolves names with DNS, and carries TCP connections,
+each on a channel of its own. A user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -49,7 +50,7 @@ current system provides:
   `mkinitramfs`) whose programs are installed in `/bin` at boot;
 - a `no_std` user runtime (with a one-shot static `Region` in place of a
   heap) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
-  `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `net`, `host`,
+  `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `net`, `host`, `nc`,
   `hello`, and
   `crash`. `sh` passes
   its children the console and base directory with `DUPLICATE`, so they
@@ -82,20 +83,21 @@ current system provides:
   of 16 receive and 16 transmit buffers, serving raw frames through a
   `NetDevice` handle that only the kernel holds and that `wait_any`
   accepts beside channel endpoints;
-- the network service (ADR 0024, ADR 0025): `netd` holds the `NetDevice`
-  handle and runs `net-stack` (Ethernet II, ARP, IPv4, ICMP echo, UDP,
-  and DHCP and DNS clients; host-tested and allocation-free), taking its
-  address from DHCP and serving clients over channels with a versioned
-  protocol (`net-protocol`); `ping`, `net`, and `host` are its clients;
+- the network service (ADR 0024–0026): `netd` holds the `NetDevice`
+  handle and runs `net-stack` (Ethernet II, ARP, IPv4, ICMP echo, UDP, a
+  TCP client, and DHCP and DNS clients; host-tested and allocation-free),
+  taking its address from DHCP and serving 4 clients over channels with
+  a versioned protocol (`net-protocol`); up to 2 TCP connections, each a
+  channel of its own; `ping`, `net`, `host`, and `nc` are its clients;
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
   `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and
   ICMP, runs DHCP and DNS servers (with a malformed response per test
-  name), and sends malformed frames on command;
-- 295 host tests and 35 deterministic QEMU cases, three of them
+  name), and a TCP endpoint with a scripted behavior per port;
+- 315 host tests and 36 deterministic QEMU cases, three of them
   multi-boot, which also pass in an Ubuntu 24.04 container matching the CI
   runner.
 
-M22 is the next milestone: a TCP client in the network service. It is
+M23 is the next milestone: an HTTP client and a curl-like program. It is
 **not implemented**.
 
 ## Relationship to other documents
@@ -206,7 +208,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M21. The earlier full list is under "Lessons
+These are hard-won facts from M0–M22. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -554,6 +556,28 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   only `cargo`).
 - **Long runs outlive the tool's 30-minute background limit.** Split
   mutation lists, or set a longer timeout.
+- **The first endpoint a client sends can be `Busy` (M22).** Right after
+  a connect request, the client's channel's other end is still in the
+  connect endpoint's queue, and the transfer rules (X5) refuse to send
+  an endpoint to it until the service takes the message. CI caught `nc`
+  failing this way once. Clients retry such a request briefly (as `nc`
+  does), or make a plain request first.
+- **A large service state is a constant static (M22).**
+  `Option::insert(value)` and `*self = Self::new()` build the value on
+  the 16 KiB stack first; `netd` (32 KiB of state) is a
+  `Static::new(Service::EMPTY)` filled in place, and big structures
+  (`tcp::Connection`) are reset field by field. A constant that is not
+  all zeros lands in `.data`, which costs file bytes.
+- **A channel has no "room again" wake.** A service that waits for a
+  client's queue to drain (TCP delivery, the final `CLOSE`) retries every
+  tick, and cannot see a client close a channel it is not reading (a
+  blocked cancellation is noticed only when something else times out).
+- **Run the smoke test with real programs against the peer.** M22's
+  found the peer flagging normal TCP (data in flight when a RST arrives)
+  as an error; the peer's checks must accept every legal race.
+- **Kill a hung mutant's whole process group.** `perl -e 'setpgrp(0,0);
+  $SIG{ALRM} = sub { kill(-9, getpgrp()) }; alarm N; system(@ARGV)'`
+  kills the test binary too; M21's `alarm` + `exec` left it running.
 - **Handle transfer copies.** A test that sends a handle and expects its
   peer to see `PeerClosed` once the receiver closes it must close its own
   copy first (M20 got this wrong at first).
@@ -598,7 +622,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Complete (`aa71e47`) |
 | M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Complete (`411a303`) |
 | M21 | Network service: UDP, DHCP, and DNS | Complete (`a877b74`) |
-| M22 | Network service: TCP client | Not started |
+| M22 | Network service: TCP client | Complete (`b499c62`) |
 | M23 | HTTP client and curl-like user program | Not started |
 | M24 | TLS, certificate validation, and HTTPS | Not started |
 | M25 | Limited Git smart-HTTP clone | Not started |
@@ -620,7 +644,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show b611249:docs/BUILD_SPEC.md`, M19 in
 `git show ef889ec:docs/BUILD_SPEC.md`, M20 in
 `git show 2afbc7b:docs/BUILD_SPEC.md`, M21 in
-`git show 37d2132:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 37d2132:docs/BUILD_SPEC.md`, M22 in
+`git show f5444f9:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -630,6 +655,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M22 — TCP client | `net-stack::tcp`, a client-only state machine (strict parsing, the RFC 9293 acceptability test, RST only at `RCV.NXT` and challenge ACKs, in-order receiving bounded by a 4 KiB buffer, sending within window and MSS, one retransmission timer with backoff and a bound, bounded zero-window probes, `TIME-WAIT`; 14 host tests); `net-protocol` version 1 extended (`OPEN` carrying the connection's own channel, `CONNECTIONS`, statuses 13–14, `stream` messages); `netd` with 2 connections and 4 clients, backpressure both ways, cancellation by closing; `nc`; `netpeer`'s scripted TCP endpoint; QEMU case `tcp` (20 checks) | ADR 0026 (ADR 0023, 0024 amended), invariant N5 |
 | M21 — UDP, DHCP, and DNS | `net-stack` UDP (checksums, 8 bound ports), an unconfigured interface taking only UDP broadcasts, and reconfiguration; a DHCP client (RFC 2131 states, bounded retries, strict replies, unicast renewal, broadcast rebinding, expiry) and a DNS client (random IDs and ports, ordered checks, mismatches ignored, backward-only compression, CNAMEs, an 8-entry TTL cache, a per-client resolver) as host-tested state machines (30 host tests); `net-protocol` version 1 extended (`CONFIG`, `RESOLVE`, statuses 8–12); `netd` configured by DHCP; programs `net` and `host`; `user_runtime::Static`; `netpeer` DHCP and DNS servers with one name per malformed response; QEMU case `dns` (21 checks) | ADR 0025, invariant N4 |
 | M20 — the network service | `net-stack` (Ethernet II, ARP with 8 entries, coalescing, retries, negative caching, and LRU eviction, IPv4 with ordered validation and no fragments, ICMP echo; drops counted by 7 reasons; 11 host tests including 28 malformed frames and 20,000 damaged ones); `net-protocol` version 1 (`STATUS`, `PING`, typed statuses; 5 host tests); `netd`, a boot service holding the device (6 clients, one request each, a failed device probed, not spun on), started only with a NIC; `ping`; `NETWORK_SLOT` (3); `ticks` (27); `netpeer` as `10.0.2.2` with ARP, echo, guest-frame checks, and commands; QEMU cases `netd` (29 checks) and `ping` | ADR 0024 (ADR 0023 amended), invariants N1–N3 |
 | M19 — VirtIO network device and frames | `virtio-core` (shared modern transport, split virtqueue with several chains in flight and validated completions; 6 host tests), with `virtio-blk` moved onto it unchanged; `virtio-net` (VERSION_1 and MAC only, 16 + 16 buffers of 2 KiB in 18 DMA pages, frames of 14–1,514 bytes, bad metadata dropped and re-posted, reset on ring violations; 10 host tests against a simulated device); polling on use, with `wait_any` waiters re-polling every tick; the `NetDevice` kind (10), held by the kernel and delegated; `net_send` (24), `net_receive` (25), `net_info` (26); `tools/netpeer` on QEMU's `dgram` netdev; QEMU case `net` (28 checks) | ADR 0022, ADR 0023, invariant D6 |
@@ -641,89 +667,37 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M22 inherits, which its plan below accounts for:
-- **The service and its parts (ADR 0024, ADR 0025).** `netd` runs
-  `net-stack`, whose protocol layers are state machines that return the
-  next message and take `now`. TCP fits the same shape: a host-tested
-  connection state machine, sent through `Stack::send_udp`'s sibling.
-  `net-stack` has no TCP yet, and drops protocol 6 as `Unsupported`
-  (M20's malformed set uses TCP for exactly that).
-- **Addresses and names:** DHCP configures the interface (it may be
-  unconfigured at first, and can lose its address when the lease ends);
-  `RESOLVE` gives addresses for names. Destinations must still be on the
-  local network: there is no routing, and the DHCP router is unused.
-- **The protocol cannot carry a stream.** Version 1 is one request in
-  progress per client, one reply each, and 256-byte messages, with
-  `wait_any`'s 8 handles shared by the device, the connect endpoint, and
-  6 clients. A connection's data needs its own path (see M22's scope).
-- **Bounded memory:** no heap; `netd`'s state is a `user_runtime::Static`
-  (it can grow, within 48 program pages); 8 UDP ports; fixed frame
-  buffers.
-- **Time:** `ticks` in 10 ms steps; retransmission timers are in ticks.
-- **The test peer:** `netpeer` (`tools/netpeer/src/{ip,services}.rs`)
-  logs every guest frame it understands and fails the case on anything
-  else; TCP from the guest is reported as bad today. Its servers are
-  chosen by name or by a command in the guest's traffic; a TCP endpoint
-  that can drop a chosen segment follows the same pattern (ADR 0023).
-- **Firmware frames** may precede the guest on Ubuntu's OVMF; `netpeer`
-  already classifies them.
-- **ABI numbering (rule 9):** the next syscall is 28, the next error code
-  20, and the next object kind 11. The service protocol's next operation
-  is 6 and its next status 13.
+What M23 inherits, which its plan below accounts for:
+- **Connections (ADR 0026).** A client creates a channel, sends one end
+  with `OPEN` (destination, port, timeout), and gets `OpenReply`. Then:
+  - it sends `[DATA, …]` (at most 255 bytes) and `[SHUTDOWN]`;
+  - it receives `[DATA, …]`, then exactly one `[CLOSE, status]`;
+  - closing the channel cancels the connection.
 
----
-
-## M22 — TCP client
-
-### Prerequisite
-
-M21 is complete: `netd` takes its address from DHCP and resolves names
-with DNS (ADR 0025).
-
-### Scope
-
-Implement a client-focused bounded TCP state machine in `net-stack`,
-host-tested like DHCP and DNS (it returns segments to send and takes
-`now`):
-
-- active open and close;
-- sequence/window validation;
-- retransmission with bounded timers/retries;
-- ordered receive buffering;
-- MSS negotiation sufficient for the controlled environment;
-- application backpressure and cancellation.
-
-Start with one or a very small bounded number of connections. Do not promise
-full RFC coverage.
-
-The controlled server is `netpeer`'s TCP endpoint (ADR 0023), which can
-drop a chosen segment so retransmission is tested deterministically. At
-this milestone's revision, choose how M23 and M24 reach their HTTP and TLS
-servers (ADR 0023 names both options).
-
-The stream reaches its client through `netd`'s protocol. Version 1's
-model (one request in progress per client, one reply each, 256-byte
-messages) does not carry a byte stream: decide the data path (a
-connection as its own channel, with flow control by queue depth, or
-shared memory), how the service waits on many connections within
-`wait_any`'s 8 handles, and whether that is version 2 of the protocol.
-Record it in an ADR. A small command-line client that connects to a
-resolved name and exchanges data proves it end to end.
-
-Extend `netpeer` with its TCP endpoint (host-tested, against the guest's
-own state machine as M21 did for DHCP and DNS), and keep its check of
-every guest frame.
-
-### Acceptance
-
-- Connect to a controlled server, exchange payload larger than one segment,
-  close cleanly, and recover from an injected lost packet.
-- Invalid sequence numbers, resets, timeouts, and buffer exhaustion produce
-  deterministic errors rather than hangs.
-
-### Stop before
-
-TCP server/listen, congestion-control breadth, IPv6, POSIX sockets, TLS, or HTTP.
+  `nc` is the working example, including the brief retry of a first
+  `OPEN` that is `Busy`.
+- **Bounds:** 2 connections at once, 4 clients, 4 KiB TCP buffers, and
+  channel queues of 4 messages. Sends are `Busy` while the connection's
+  buffer is full; the client retries after a tick.
+- **Throughput is low and unmeasured:** every byte is copied several
+  times, and `netd` polls the device and blocked deliveries every tick.
+  M23's tests must not depend on speed; record a measurement if
+  throughput matters.
+- **Names and addresses:** `RESOLVE` gives addresses; there is no routing,
+  so servers must be on the local network (`10.0.2.0/24`).
+- **User programs:** no heap, 48 pages, and a 16 KiB stack. Large
+  buffers go in a `Region` or `Static`. Files on `/disk` are written
+  through file handles and are durable after `sync` (ADR 0018); a save
+  that must not damage an existing file goes through a temporary file
+  and a rename (as `edit` does, R6).
+- **The test peer:** `netpeer`'s TCP endpoint chooses a scripted behavior
+  per port (`tools/netpeer/src/tcp.rs`); it respects the guest's window,
+  never retransmits, and checks every guest segment. An HTTP server
+  belongs on a new port there (decided at the post-M22 revision; see
+  ADR 0023).
+- **ABI numbering (rule 9):** no kernel change since M20: the next
+  syscall is 28, the next error code 20, the next object kind 11. The
+  service protocol's next operation is 8 and its next status 15.
 
 ---
 
@@ -731,16 +705,28 @@ TCP server/listen, congestion-control breadth, IPv6, POSIX sockets, TLS, or HTTP
 
 ### Prerequisite
 
-M22 TCP client tests pass.
+M22 is complete: `netd` carries TCP connections, each on its own channel
+(ADR 0026).
 
 ### Scope
 
-- Implement bounded HTTP/1.1 client parsing: status line, headers, content
-  length, chunked transfer, connection close, limits, and cancellation.
+- Implement bounded HTTP/1.1 client parsing as a host-tested `no_std`
+  library in user space (it is not the network service's job): status
+  line, headers, content length, chunked transfer, connection close,
+  limits, and cancellation. It parses incrementally, from data that
+  arrives in pieces of at most 255 bytes, and never needs the whole
+  response in memory.
 - Add a user-space `fetch` or `curl`-like program for `http://` URLs.
 - Stream response data to stdout or a file handle; do not require buffering the
   entire body.
 - Reject unsupported redirects initially or follow a small bounded number.
+- Extend `netpeer` with an HTTP server on a new port (decided after M22,
+  ADR 0023), with one path per behavior: a small and a multi-segment
+  resource, chunked bodies, and each malformed or oversized response the
+  acceptance names, and a silent one for the timeout. Test it on the host
+  against the guest's own parser, as M21 and M22 did.
+- Saving to `/disk` must not leave a partial file looking complete:
+  write a temporary file, check the length, rename, and `sync`.
 
 ### Acceptance
 
@@ -776,6 +762,11 @@ M23 HTTP is stable and filesystem-backed configuration is available.
   limits either way.
 - Prefer a small audited `no_std`-compatible TLS implementation only after a
   dependency/security review; do not improvise cryptography.
+- The controlled TLS server is `netpeer` (decided after M22, ADR 0023):
+  a host-side TLS library there, reviewed like the guest's, serving
+  repository-owned test certificates (valid, wrong name, expired, not
+  yet valid, unknown issuer, bad signature) on their own ports, and a
+  downgrade attempt.
 - Provide entropy through an explicitly reviewed platform mechanism, for
   example RDRAND or a VirtIO RNG device.
 - Validate hostname, certificate chain, validity period, signature algorithm,
@@ -877,7 +868,8 @@ service through a connect endpoint in grant slot 2. M19 added the driver
 and the `NetDevice` handle, which `wait_any` accepts beside channels, and
 M20 the service itself: `netd`, holding the handle and reached through
 grant slot 3, with Ethernet, ARP, IPv4, and ICMP in user space. M21 added
-UDP, DHCP, and DNS to it, still with no kernel change.
+UDP, DHCP, and DNS to it, and M22 a TCP client with a channel per
+connection, still with no kernel change.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), TLS and certificate validation (M24), and the Git client

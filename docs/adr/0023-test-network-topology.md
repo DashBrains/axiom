@@ -94,6 +94,13 @@ reads its log afterwards.
     terminate TLS with repository-owned test certificates;
   - running the guest on slirp with `restrict=on` and `guestfwd` to
     repository-owned host servers, with static addressing and no DNS.
+  *Decided after M22:* extend `netpeer`. It keeps one hermetic peer that
+  checks every guest frame, scripts each malformed response by path or
+  port as it already does for DNS and TCP, and can be tested on the host
+  against the guest's own clients. slirp's forwarding would split the
+  test network in two and give up those checks. M23 adds an HTTP server
+  on a new port. M24 adds TLS with a host-side TLS library, reviewed like
+  any dependency, and repository-owned test certificates.
 
 ### Determinism
 
