@@ -12,12 +12,14 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M22 are complete: the 0.2
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M23 are complete: the 0.2
 and 0.3 horizons are closed, and 0.4 has channel IPC, long-lived,
 multi-client user-space services, a network device that hands raw Ethernet
-frames to user space, and a user-space network service that configures
+frames to user space, a user-space network service that configures
 itself with DHCP, resolves names with DNS, and carries TCP connections,
-each on a channel of its own. A user-space shell, tools, and a full-screen
+each on a channel of its own, and an HTTP/1.1 client that downloads
+`http://` resources to the console or saves them whole to `/disk`. A
+user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -51,8 +53,7 @@ current system provides:
 - a `no_std` user runtime (with a one-shot static `Region` in place of a
   heap) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
   `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `net`, `host`, `nc`,
-  `hello`, and
-  `crash`. `sh` passes
+  `fetch`, `hello`, and `crash`. `sh` passes
   its children the console and base directory with `DUPLICATE`, so they
   can delegate; `usermode sh` in the kernel shell
   starts the user shell, and its `exit` returns;
@@ -88,17 +89,23 @@ current system provides:
   TCP client, and DHCP and DNS clients; host-tested and allocation-free),
   taking its address from DHCP and serving 4 clients over channels with
   a versioned protocol (`net-protocol`); up to 2 TCP connections, each a
-  channel of its own; `ping`, `net`, `host`, and `nc` are its clients;
+  channel of its own; `ping`, `net`, `host`, `nc`, and `fetch` are its
+  clients;
+- `http-client` (ADR 0027), a host-tested, allocation-free HTTP/1.1
+  response parser that takes data in pieces and never buffers the body,
+  and `fetch <url> [file]`, which saves only complete 2xx responses
+  (through `file.part`, a rename, and a sync);
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
   `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and
   ICMP, runs DHCP and DNS servers (with a malformed response per test
-  name), and a TCP endpoint with a scripted behavior per port;
-- 315 host tests and 36 deterministic QEMU cases, three of them
+  name), a TCP endpoint with a scripted behavior per port, and an HTTP
+  server on port 80 with a scripted response per path;
+- 325 host tests and 37 deterministic QEMU cases, three of them
   multi-boot, which also pass in an Ubuntu 24.04 container matching the CI
-  runner.
+  runner, with a boot archive identical on both hosts.
 
-M23 is the next milestone: an HTTP client and a curl-like program. It is
-**not implemented**.
+M24 is the next milestone: wall-clock time and entropy for user space,
+the platform prerequisites of TLS. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -121,8 +128,8 @@ preceding milestone.
 |---|---|---|
 | 0.2 | Preemptible user programs loaded from validated ELF images | M7–M10 |
 | 0.3 | User shell and tools can edit files that survive reboot (reached) | M11–M16 |
-| 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource | M17–M24 |
-| Later | Limited Git fetch/clone built on the filesystem and HTTPS stack | M25 |
+| 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource | M17–M25 |
+| Later | Limited Git fetch/clone built on the filesystem and HTTPS stack | M26 |
 
 The primary path is user mode, then filesystem, then IPC, then networking. A
 clone tool depends on all of them and is intentionally last.
@@ -208,7 +215,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M22. The earlier full list is under "Lessons
+These are hard-won facts from M0–M23. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -484,8 +491,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   `service` cases include the service; kernel-test images (which keep
   exact baselines, such as `spawn`'s "every ring-0 stack") start none
   unless a test calls `services::start`.
-- **A user program cannot read the tick count**, so every timeout in the
-  ABI is relative.
+- **Every timeout in the ABI is relative.** User programs could not read
+  the tick count until `ticks` (27, M20); deadlines stay relative.
 - **Check a simulated device against the real one (M19).** The first
   `virtio-net` accepted only `num_buffers == 1`, as the specification
   suggests, and its simulated device agreed; QEMU leaves the field 0
@@ -505,7 +512,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **The test network (ADR 0023):**
   - `prepare_network_args` (`tools/qemu-env.sh`) gives the NIC and link.
     `tools/test-serial.sh` attaches them to the sessions `needs_network`
-    lists (`net`, `netd`, `ping`), builds `netpeer`, starts it before QEMU
+    lists (`net`, `netd`, `dns`, `tcp`, `http`, `ping`), builds `netpeer`, starts it before QEMU
     with the case's time limit, and kills it afterwards.
   - The peer's log (`target/test-netpeer-<session>.log`) is checked with
     `expect_peer_lines`, and `expect_clean_peer` fails on any `bad`,
@@ -578,6 +585,35 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Kill a hung mutant's whole process group.** `perl -e 'setpgrp(0,0);
   $SIG{ALRM} = sub { kill(-9, getpgrp()) }; alarm N; system(@ARGV)'`
   kills the test binary too; M21's `alarm` + `exec` left it running.
+- **Run a program as `usermode` does, from a test kernel (M23).**
+  `loader::start_program(name, args)` grants exactly what `usermode`
+  grants, so the network service reaches slot 3 only when both boot
+  services run (`services::start` for each). Poll `process::try_wait` with
+  a tick deadline and `kernel_yield`, and print a newline after each run,
+  since a program's last line may not end one. Check its saved files
+  twice: through the proxy in the kernel, and with `mkfatdisk --list` and
+  `--check` on the host (a `fat-rw` data disk).
+- **The archive can differ between hosts through `core` (M23).**
+  rustc writes `core`'s panic locations as `/rustc/<commit>/…`, then,
+  with `rust-src` installed, translates them to the local toolchain path.
+  `fetch` was the first program to keep such a location, so its bytes
+  differed between macOS and the container.
+  `-Ztranslate-remapped-path-to-local-path=no` in `.cargo/config.toml`
+  (for `x86_64-unknown-none`) keeps the `/rustc` form. Cargo's
+  `trim-paths = "all"` was rejected: it changed `edit`'s code on Linux
+  only. When the archives differ, compare the programs one by one, then
+  `strings` and a disassembly of the one that differs. A new dependency
+  (a TLS library) is the likeliest next cause; a toolchain update must
+  recheck the flag.
+- **A mutation that panics points at panicking code (M23).** Raising the
+  HTTP head limit past its buffer made the parser panic on indexing
+  rather than fail a test. User-space parsers use `get`/`get_mut` too, so
+  the buffer itself is a second bound.
+- **Saves of downloaded data:** `fetch` writes `file.part` with
+  `EXCLUSIVE` (so it never writes into an existing file), renames it over
+  `file` only after a complete response, syncs, and removes it on
+  failure. Reuse this for anything written from the network (M25's
+  trust anchors, M26's checkout).
 - **Handle transfer copies.** A test that sends a handle and expects its
   peer to see `PeerClosed` once the receiver closes it must close its own
   copy first (M20 got this wrong at first).
@@ -623,9 +659,10 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Complete (`411a303`) |
 | M21 | Network service: UDP, DHCP, and DNS | Complete (`a877b74`) |
 | M22 | Network service: TCP client | Complete (`b499c62`) |
-| M23 | HTTP client and curl-like user program | Not started |
-| M24 | TLS, certificate validation, and HTTPS | Not started |
-| M25 | Limited Git smart-HTTP clone | Not started |
+| M23 | HTTP client and curl-like user program | Complete (`08bbd77`) |
+| M24 | Wall-clock time and entropy for user space | Not started |
+| M25 | TLS, certificate validation, and HTTPS | Not started |
+| M26 | Limited Git smart-HTTP clone | Not started |
 
 ---
 
@@ -645,7 +682,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show ef889ec:docs/BUILD_SPEC.md`, M20 in
 `git show 2afbc7b:docs/BUILD_SPEC.md`, M21 in
 `git show 37d2132:docs/BUILD_SPEC.md`, M22 in
-`git show f5444f9:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show f5444f9:docs/BUILD_SPEC.md`, M23 in
+`git show b9f5deb:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -655,6 +693,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M23 — HTTP client and `fetch` | `http-client`, a `no_std` library: `http://` URLs, the one GET request, and an incremental response parser emitting events (a 4 KiB head, 32 header lines, a 64-byte chunk line, a caller's body limit; one source for the body's length; truncation and excess data refused; every error final; 7 host tests, including every split and 30,000 damaged responses); `fetch <url> [file]` (5 s connect and idle timeouts, a 16 MiB body, redirects reported, saves through an exclusive `file.part`, a rename, and a sync); `netpeer`'s HTTP server on port 80, one behavior per path; `-Ztranslate-remapped-path-to-local-path=no` for an archive identical across hosts; QEMU case `http` (13 checks, with host checks of the saved files) | ADR 0027 (ADR 0014, 0023 amended), invariant N6 |
 | M22 — TCP client | `net-stack::tcp`, a client-only state machine (strict parsing, the RFC 9293 acceptability test, RST only at `RCV.NXT` and challenge ACKs, in-order receiving bounded by a 4 KiB buffer, sending within window and MSS, one retransmission timer with backoff and a bound, bounded zero-window probes, `TIME-WAIT`; 14 host tests); `net-protocol` version 1 extended (`OPEN` carrying the connection's own channel, `CONNECTIONS`, statuses 13–14, `stream` messages); `netd` with 2 connections and 4 clients, backpressure both ways, cancellation by closing; `nc`; `netpeer`'s scripted TCP endpoint; QEMU case `tcp` (20 checks) | ADR 0026 (ADR 0023, 0024 amended), invariant N5 |
 | M21 — UDP, DHCP, and DNS | `net-stack` UDP (checksums, 8 bound ports), an unconfigured interface taking only UDP broadcasts, and reconfiguration; a DHCP client (RFC 2131 states, bounded retries, strict replies, unicast renewal, broadcast rebinding, expiry) and a DNS client (random IDs and ports, ordered checks, mismatches ignored, backward-only compression, CNAMEs, an 8-entry TTL cache, a per-client resolver) as host-tested state machines (30 host tests); `net-protocol` version 1 extended (`CONFIG`, `RESOLVE`, statuses 8–12); `netd` configured by DHCP; programs `net` and `host`; `user_runtime::Static`; `netpeer` DHCP and DNS servers with one name per malformed response; QEMU case `dns` (21 checks) | ADR 0025, invariant N4 |
 | M20 — the network service | `net-stack` (Ethernet II, ARP with 8 entries, coalescing, retries, negative caching, and LRU eviction, IPv4 with ordered validation and no fragments, ICMP echo; drops counted by 7 reasons; 11 host tests including 28 malformed frames and 20,000 damaged ones); `net-protocol` version 1 (`STATUS`, `PING`, typed statuses; 5 host tests); `netd`, a boot service holding the device (6 clients, one request each, a failed device probed, not spun on), started only with a NIC; `ping`; `NETWORK_SLOT` (3); `ticks` (27); `netpeer` as `10.0.2.2` with ARP, echo, guest-frame checks, and commands; QEMU cases `netd` (29 checks) and `ping` | ADR 0024 (ADR 0023 amended), invariants N1–N3 |
@@ -667,99 +706,116 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M23 inherits, which its plan below accounts for:
-- **Connections (ADR 0026).** A client creates a channel, sends one end
-  with `OPEN` (destination, port, timeout), and gets `OpenReply`. Then:
-  - it sends `[DATA, …]` (at most 255 bytes) and `[SHUTDOWN]`;
-  - it receives `[DATA, …]`, then exactly one `[CLOSE, status]`;
-  - closing the channel cancels the connection.
-
-  `nc` is the working example, including the brief retry of a first
-  `OPEN` that is `Busy`.
-- **Bounds:** 2 connections at once, 4 clients, 4 KiB TCP buffers, and
-  channel queues of 4 messages. Sends are `Busy` while the connection's
-  buffer is full; the client retries after a tick.
-- **Throughput is low and unmeasured:** every byte is copied several
-  times, and `netd` polls the device and blocked deliveries every tick.
-  M23's tests must not depend on speed; record a measurement if
-  throughput matters.
-- **Names and addresses:** `RESOLVE` gives addresses; there is no routing,
-  so servers must be on the local network (`10.0.2.0/24`).
-- **User programs:** no heap, 48 pages, and a 16 KiB stack. Large
-  buffers go in a `Region` or `Static`. Files on `/disk` are written
-  through file handles and are durable after `sync` (ADR 0018); a save
-  that must not damage an existing file goes through a temporary file
-  and a rename (as `edit` does, R6).
-- **The test peer:** `netpeer`'s TCP endpoint chooses a scripted behavior
-  per port (`tools/netpeer/src/tcp.rs`); it respects the guest's window,
-  never retransmits, and checks every guest segment. An HTTP server
-  belongs on a new port there (decided at the post-M22 revision; see
-  ADR 0023).
+What M24 inherits, which its plan below accounts for:
+- **No time but ticks.** User programs have `ticks` (27): 100 Hz since
+  boot, emulated under TCG, so not wall-clock time and not exact. Nothing
+  reads the CMOS real-time clock.
+- **No entropy source.** `netd` seeds its DHCP transaction IDs, DNS IDs
+  and ports, and TCP initial sequence numbers from the MAC address and
+  the tick count: predictable, and acceptable only for a hermetic test
+  network. QEMU runs with its default CPU model, which under TCG reports
+  no RDRAND; `-cpu max` would add it.
+- **The platform code's place.** Port I/O and CPU instructions belong
+  under `kernel/src/arch/x86_64/` (rule 8) behind narrow interfaces, as
+  the PIT, COM1, and PCI configuration access are. A VirtIO RNG device
+  would be a third driver on `virtio-core`, beside block and network.
+- **What TLS (M25) will need from this:** UTC seconds good enough for
+  certificate validity periods, and unpredictable bytes for the
+  handshake, from user space, through syscalls whose failure is explicit
+  (never a silent fallback to the tick count).
+- **User programs:** no heap, 48 pages, a 16 KiB stack; `fetch` is about
+  11 pages plus its stack. M25 must size TLS buffers (records up to
+  16 KiB, arriving in 255-byte `DATA` messages) against this.
+- **`fetch` and `http-client`:** `parse_url` refuses `https://` as
+  `NotHttp`, and the parser takes plaintext in pieces of any size, so
+  M25 can feed it decrypted data unchanged.
+- **The archive's identity across hosts** now relies on
+  `-Ztranslate-remapped-path-to-local-path=no` (ADR 0014); compare program
+  by program when it breaks.
 - **ABI numbering (rule 9):** no kernel change since M20: the next
   syscall is 28, the next error code 20, the next object kind 11. The
   service protocol's next operation is 8 and its next status 15.
 
 ---
 
-## M23 — HTTP client and curl-like program
+## M24 — wall-clock time and entropy for user space
 
 ### Prerequisite
 
-M22 is complete: `netd` carries TCP connections, each on its own channel
-(ADR 0026).
+M23 is complete: `fetch` downloads `http://` resources through the
+network service (ADR 0027). User programs have only `ticks`, and `netd`
+seeds its identifiers from the MAC address and the tick count.
 
 ### Scope
 
-- Implement bounded HTTP/1.1 client parsing as a host-tested `no_std`
-  library in user space (it is not the network service's job): status
-  line, headers, content length, chunked transfer, connection close,
-  limits, and cancellation. It parses incrementally, from data that
-  arrives in pieces of at most 255 bytes, and never needs the whole
-  response in memory.
-- Add a user-space `fetch` or `curl`-like program for `http://` URLs.
-- Stream response data to stdout or a file handle; do not require buffering the
-  entire body.
-- Reject unsupported redirects initially or follow a small bounded number.
-- Extend `netpeer` with an HTTP server on a new port (decided after M22,
-  ADR 0023), with one path per behavior: a small and a multi-segment
-  resource, chunked bodies, and each malformed or oversized response the
-  acceptance names, and a silent one for the timeout. Test it on the host
-  against the guest's own parser, as M21 and M22 did.
-- Saving to `/disk` must not leave a partial file looking complete:
-  write a temporary file, check the length, rename, and `sync`.
+- **Wall-clock time:**
+  - read the CMOS real-time clock at boot through port I/O under
+    `kernel/src/arch/x86_64/`;
+  - decode it in a host-tested pure function (BCD or binary, 12- or
+    24-hour, the update-in-progress flag, two equal reads), refusing
+    impossible values instead of guessing;
+  - keep UTC as the boot time plus elapsed ticks;
+  - add a `time` syscall (28) returning seconds since the Unix epoch, or
+    a defined error when the clock was invalid.
+
+  Document the trust and accuracy limits in an ADR: the clock is whatever
+  the host's QEMU says, there is no NTP, and TCG's ticks drift.
+- **Entropy:** choose, in an ADR, a reviewed hardware source. The
+  options:
+  - RDRAND: requires a CPU model that has it (`-cpu max` under TCG); check
+    CPUID and bound retries;
+  - VirtIO RNG (`virtio-rng-pci`): a small driver on `virtio-core`.
+
+  Add a `random` syscall (29) that fills a bounded user buffer from that
+  source, and fails with a defined error when no source exists. There is
+  no fallback to ticks, and no kernel CSPRNG designed here: bytes pass
+  through from the reviewed source.
+- **Use it:** `netd` seeds its DHCP and DNS identifiers, ports, and TCP
+  initial sequence numbers from `random`. Without a source it keeps
+  today's seed and reports that in `net`.
+- **A program, `date`,** prints the UTC date and time.
+- **Test settings:** pin QEMU's clock for the tests (`-rtc base=…`), and
+  attach the entropy source in the cases that need it and in
+  `run-qemu.sh`.
 
 ### Acceptance
 
-- Fetch known small and multi-segment resources from a controlled server.
-- Save a response to the persistent filesystem and verify its bytes.
-- Reject oversized headers, invalid chunk framing, conflicting lengths, and
-  response timeout safely.
+- With QEMU's clock pinned, `time` returns the pinned time plus the
+  elapsed boot time (within a stated bound), and `date` prints it.
+- Every invalid or inconsistent RTC reading is refused by the host-tested
+  decoder.
+- `random` fills buffers from the chosen source, refuses bad buffers and
+  lengths, and fails explicitly when the source is absent (a case without
+  it).
+- `netd`'s identifiers come from `random` when it is available.
+- The archive stays identical across hosts.
 
 ### Stop before
 
-HTTPS, cookies, compression, authentication, proxying, HTTP/2, or claiming
-general curl compatibility.
+TLS, NTP, time zones, setting the clock, a kernel CSPRNG, or claims about
+the quality of the entropy beyond the source's own documentation.
 
 ---
 
-## M24 — TLS and HTTPS
+## M25 — TLS and HTTPS
 
 ### Prerequisite
 
-M23 HTTP is stable and filesystem-backed configuration is available.
+M24 is complete: user programs have UTC seconds (`time`) and bytes from a
+reviewed entropy source (`random`). `fetch` and `http-client` (M23) work
+over plaintext.
 
 ### Scope
 
-- **Wall-clock time:** certificate validity checks need real time, and Axiom
-  only counts ticks since boot. Add a reviewed source first: the CMOS
-  real-time clock through port I/O, or a network time source. Document its
-  trust and accuracy limits.
+- **Time and entropy** come from M24's `time` and `random`; a failure of
+  either fails the handshake.
 - **Memory:** a TLS stack and certificate parsing run in user space, which
   has no heap today, and a program is limited to 48 pages (192 KiB)
   including BSS (R5). Plan a reviewed user memory mechanism (or a static
   arena of explicit size) before this milestone. The kernel heap is 2 MiB,
-  and half of it is the RAM file system's budget. Enforce per-connection
-  limits either way.
+  and half of it is the RAM file system's budget. Records of up to 16 KiB
+  arrive in 255-byte `DATA` messages and must be reassembled. Enforce
+  per-connection limits either way.
 - Prefer a small audited `no_std`-compatible TLS implementation only after a
   dependency/security review; do not improvise cryptography.
 - The controlled TLS server is `netpeer` (decided after M22, ADR 0023):
@@ -767,12 +823,14 @@ M23 HTTP is stable and filesystem-backed configuration is available.
   repository-owned test certificates (valid, wrong name, expired, not
   yet valid, unknown issuer, bad signature) on their own ports, and a
   downgrade attempt.
-- Provide entropy through an explicitly reviewed platform mechanism, for
-  example RDRAND or a VirtIO RNG device.
 - Validate hostname, certificate chain, validity period, signature algorithm,
-  and trust anchor. Store trust anchors as a versioned system resource.
-- Extend the curl-like tool to `https://` while retaining strict size and
-  timeout limits.
+  and trust anchor. Store trust anchors as a versioned system resource
+  (in the boot archive, or on `/disk` saved as M23's `fetch` saves).
+- Extend `fetch` to `https://` (port 443 by default) while retaining
+  strict size and timeout limits, feeding decrypted data to the same
+  `http-client` parser.
+- Keep the boot archive identical across hosts with the TLS library
+  compiled in.
 
 ### Acceptance
 
@@ -788,7 +846,7 @@ features, or production-security claims.
 
 ---
 
-## M25 — limited Git smart-HTTP clone
+## M26 — limited Git smart-HTTP clone
 
 ### Prerequisite
 
@@ -869,11 +927,12 @@ and the `NetDevice` handle, which `wait_any` accepts beside channels, and
 M20 the service itself: `netd`, holding the handle and reached through
 grant slot 3, with Ethernet, ARP, IPv4, and ICMP in user space. M21 added
 UDP, DHCP, and DNS to it, and M22 a TCP client with a channel per
-connection, still with no kernel change.
+connection, still with no kernel change. M23 added HTTP as a library
+(`http-client`) and a program (`fetch`), again with no kernel change.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
-client (M23), TLS and certificate validation (M24), and the Git client
-(M25). The kernel's exposure ends at raw frames.
+client (M23), TLS and certificate validation (M25), and the Git client
+(M26). The kernel's exposure ends at raw frames.
 
 ### IPC before networking (decided after M16)
 
@@ -897,7 +956,7 @@ future native filesystem decision requires a separate design and ADR.
 
 ### Scope guardrail
 
-The table is a horizon, not a commitment to implement M7–M25 unchanged. After
+The table is a horizon, not a commitment to implement M7–M26 unchanged. After
 every accepted milestone, rewrite the remaining plan around the evidence. In
 particular, split any milestone whose implementation cannot remain reviewable
 and independently testable.

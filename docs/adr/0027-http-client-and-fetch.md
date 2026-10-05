@@ -159,5 +159,5 @@ Its host tests run the guest's own parser on every path.
     `file` fail until it is removed;
   - the body limit is 16 MiB, and `/disk`'s free space is checked only by
     the writes.
-- **M24** puts TLS between `fetch` and the connection, using the same
-  parser for HTTPS.
+- **M25** (after M24's wall-clock time and entropy) puts TLS between
+  `fetch` and the connection, using the same parser for HTTPS.
