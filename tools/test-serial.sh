@@ -102,13 +102,23 @@
 #                 segments dropped and counted, two connections at once and
 #                 a third refused, cancellation by closing; counts at
 #                 baseline (33)
+#   http          `fetch` (M23) against netpeer's HTTP server, on a fresh
+#                 writable FAT32 volume: a small resource printed, 20,000
+#                 bytes and a chunked body saved and read back exactly, a
+#                 body ended by the close, a URL by address replacing a
+#                 file; a 404, a
+#                 redirect (not followed), oversized heads, conflicting
+#                 lengths, bad chunks, a body cut short, a silent server,
+#                 and bad URLs all exit 1, leaving no file and no `.part`
+#                 and an existing file unchanged; the host lists the saved
+#                 files and checks the volume clean; counts at baseline (33)
 #   ping          interactive: `ping` through `sh` reaches netpeer through
 #                 the network service (slot 3), at the address DHCP gave;
 #                 an unreachable host, an address off the network, and bad
 #                 arguments; `net` shows the lease, and `host` resolves a
 #                 name, then from the cache, and refuses a missing and an
 #                 invalid one; `nc` echoes a line over TCP and reports a
-#                 refused port; the object counts are the same before and
+#                 refused port; `fetch` prints a resource; the object counts are the same before and
 #                 after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
@@ -160,14 +170,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -234,7 +244,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | dns | tcp | ping) return 0 ;;
+        net | netd | dns | tcp | http | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -254,13 +264,13 @@ run_qemu() {
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
     # `block` and `shell` test the block layer on a fresh, writable copy of
-    # the fixture disk; `fat-write` and `persist` get a fresh, writable FAT32
+    # the fixture disk; `fat-write`, `persist`, and `http` get a fresh, writable FAT32
     # volume that their later boots keep; every other case shares the
     # read-only FAT32 volume, built once per run.
     case "$session" in
         block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
         fat-write | edit) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
-        persist | editor) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
+        persist | editor | http) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
         *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
@@ -582,6 +592,7 @@ readonly ping_steps=(
     'u:host bad..name'
     'u:nc peer.axiom.test 7 hello over tcp'
     'u:nc 10.0.2.2 9999'
+    'u:fetch http://peer.axiom.test/small.txt'
     'x:exit'
     'k:objects'
 )
@@ -1082,6 +1093,7 @@ check_case() {
             expect_next '^axiom\$ host bad\.\.name$' 'host: bad..name: not a valid name' 'sh: host exited with 1'
             expect_next '^axiom\$ nc peer\.axiom\.test 7 hello over tcp$' 'hello over tcp'
             expect_next '^axiom\$ nc 10\.0\.2\.2 9999$' 'nc: 10.0.2.2 9999: connection refused' 'sh: nc exited with 1'
+            expect_next '^axiom\$ fetch http://peer\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
             expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
@@ -1095,7 +1107,47 @@ check_case() {
             expect_peer_lines 'dns query nope.axiom.test -> nxdomain' 1
             expect_peer_lines 'tcp closed \(port 7, 15 bytes in, 15 out\)' 1
             expect_peer_lines 'tcp syn to 9999: refused' 1
+            expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 1
             expect_clean_peer
+            ;;
+        http)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*http: .* ok$' 13
+            expect_lines '^test http: 13 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # What `fetch` printed.
+            expect_lines '^hello from netpeer$' 1
+            expect_lines '^fetch: saved 20000 bytes to disk/http/big\.bin$' 1
+            expect_lines '^fetch: saved 24 bytes to disk/http/chunked\.txt$' 1
+            expect_lines '^no length: until the close$' 1
+            expect_lines '^fetch: saved 27 bytes to disk/http/small\.txt$' 1
+            expect_lines '^fetch: saved 19 bytes to disk/http/small\.txt$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/missing: 404 Not Found$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/redirect: 301 Moved Permanently; redirect to http://peer\.axiom\.test/small\.txt not followed$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/huge-header: response header too large$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/many-headers: too many header lines$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/(conflict|te-and-length): conflicting body lengths$' 2
+            expect_lines '^fetch: http://peer\.axiom\.test/bad-chunk: invalid chunked framing$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/short: connection closed before the end of the body$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test/silent: timed out$' 1
+            expect_lines '^fetch: https://peer\.axiom\.test/: only http:// URLs are supported$' 1
+            expect_lines '^fetch: http://peer\.axiom\.test:99999/: not a valid URL$' 1
+            expect_lines '^fetch: http://nope\.axiom\.test/: host not found$' 1
+            expect_lines '^usage: fetch <url> \[file\]$' 1
+            # The peer's side: every request exactly as `fetch` sends it.
+            expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 2
+            expect_peer_lines 'http GET /big.bin -> 200 \(20061 bytes\)' 1
+            expect_peer_lines 'http GET /chunked.txt -> 200 .*' 1
+            expect_peer_lines 'http GET /close.txt -> 200 .*' 2
+            expect_peer_lines 'http GET /missing -> 404 .*' 1
+            expect_peer_lines 'http GET /redirect -> 301 .*' 1
+            expect_peer_lines 'http GET /(huge-header|many-headers|bad-chunk|conflict|te-and-length|short) -> 200 .*' 6
+            expect_peer_lines 'http GET /silent -> no answer' 1
+            expect_peer_lines 'dns query nope.axiom.test -> nxdomain' 1
+            expect_clean_peer
+            # The saved files, read on the host; the saves were synced.
+            host_lists '/http/big.bin 20000' '/http/chunked.txt 24' '/http/small.txt 19'
+            host_check clean
             ;;
         tcp)
             expect_status "$status_success"

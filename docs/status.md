@@ -1,127 +1,128 @@
 # Axiom status
 
 ## Current milestone
-M22 — TCP client: complete
+M23 — HTTP client and curl-like program: complete
 
 ## Verified
-- **Prerequisites** (on `f5444f9`): `docs/status.md` recorded M21 complete (commit `a877b74`), with `dns`, `netd`, and `ping` passing on macOS and in the Ubuntu 24.04 container. `netd` takes its address from DHCP and resolves names. The post-M21 revision asked for TCP as a host-tested state machine and for an ADR on the stream's data path.
-- **Acceptance — `tools/test-serial.sh tcp`:** pass (33), 20 checks, driven from ring 3 through a syscall proxy against `netpeer`'s scripted TCP endpoint (`10.0.2.2`).
-  - **Exchange:** `OPEN` to port 7 is answered `Ok` with MSS 1460 and a port of at least 49152. 3,000 bytes (three segments, sent in 250-byte messages) come back exactly. After `SHUTDOWN`: `CLOSE Ok`, then the channel closes (`PeerClosed`). Counters: 1 opened, 1 established, 0 retransmissions, 0 invalid.
-  - **Loss:** port 2000 drops the first data segment. The guest retransmits it after its timeout, and the 21 bytes come back whole; exactly 1 retransmission. Peer log: `tcp lossy: dropped seq 0 len 21`, then `tcp lossy: retransmission seq 0 len 21`.
-  - **Receive backpressure:**
-    - port 19's 10,000 bytes, unread for 100 ticks, stop at exactly 4 × 255 + 4,096 = 5,116 bytes (the channel's queue and the receive buffer);
-    - the guest's window closes (`tcp window 0 from guest`);
-    - reading lets all 10,000 bytes through in order (`tcp window open from guest`), then `CLOSE Ok`.
-  - **Failures:**
-    - port 9999 is `Refused` (its channel closed);
-    - port 2002 is `TimedOut` after at least 300 ticks, by the request's deadline (three SYNs);
-    - port 2001's RST ends the connection with `CLOSE Reset`;
-    - port 2003's four invalid segments are dropped and counted (`invalid` +4), and the connection carries on to `ok` and `CLOSE Ok`. The four: out of the window, a RST outside it, an ACK of unsent data, and a RST in the window but not at its edge;
-    - counters: 1 refused, 1 timed out, 1 reset.
-  - **Limits and cancellation:** two connections to port 7 at once each carry their own data; a third `OPEN` is `Busy` (no SYN sent). Closing both channels aborts both (`aborted` +2, two RSTs in the peer's log), and every slot is freed.
-  - **Send backpressure:** port 2004 accepts with a zero window. The 4,096-byte send buffer (16 messages of 250) and the channel's queue (4) fill, and the 21st send is `Busy`, not a hang.
-  - **Afterwards:** stopping the service closes its clients' channels, and every count is back at its baseline.
-  - **The peer's log** (checked by the harness): three SYNs to port 7, `tcp closed (port 7, 3000 bytes in, 3000 out)`, the lossy and bulk lines, the refusal, three ignored SYNs, the reset, the invalid segments, `tcp closed (port 2003, 2 bytes in, 3 out)`, two RSTs from the guest, the zero-window SYN, and nothing bad.
-- **`tools/test-serial.sh ping`** (interactive): pass (0).
-  - The M20 and M21 steps.
-  - `nc peer.axiom.test 7 hello over tcp` prints `hello over tcp`.
-  - `nc 10.0.2.2 9999` prints `nc: 10.0.2.2 9999: connection refused` and exits 1.
-  - `net` shows a `tcp:` counters line.
-  - The peer's log shows `tcp closed (port 7, 15 bytes in, 15 out)` and the refusal.
-- **A race CI found:** the first full CI run failed `ping` once. `nc 10.0.2.2 9999` printed `the network service: Busy`, because `nc` sent `OPEN` before `netd` had taken its connect message. Until then, its channel's other end sits in the connect endpoint's queue, and the transfer rules (X5) refuse to send an endpoint to it. `nc` now retries a request carrying an endpoint while it is `Busy` (bounded, 100 ticks). The `ping` case then passed three times in a row, and in every run since.
-- **`netd` (M20's case):** passes with 4 clients (the 5th connection refused), since two of `wait_any`'s handles now go to connections.
-- **Other cases:** unchanged. M20's malformed set's "unsupported protocol" frame is now protocol 99, since TCP is parsed.
-- `cargo test --workspace --exclude kernel` — pass, 315 host tests (295 before):
-  - `net-stack` 44 (14 new):
-    - 13 TCP tests: parsing, the handshake and MSS, sending within the window, in-order receiving and the window, retransmission with backoff and its bound, SYN timeouts and refusals, invalid segments, active, passive, and simultaneous closes, abort, wraparound, persist probes, and 20,000 damaged segments;
-    - 1 test of the stack's TCP delivery and `send_ipv4`;
-  - `net-protocol` 8 (1 new): `OPEN`, `CONNECTIONS`, and their replies;
-  - `netpeer` 16 (5 new): the guest's own `tcp::Connection` run against the endpoint (echo and close, loss, bulk within the window, refusal, reset, silence, invalid segments, zero-window probes until `TimedOut`, and bad segments).
-- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - **`net-stack` TCP:**
-    - the window check skipped, any in-window RST resetting, or an ACK of unsent data taken → `invalid_segments_are_dropped_and_answered`;
-    - data after a gap taken → `receiving_is_in_order_and_bounded_by_the_buffer`;
-    - retransmissions unbounded → `an_unanswered_syn_times_out_and_a_rst_refuses`;
-    - no backoff → `lost_segments_are_retransmitted_with_backoff_then_given_up`;
-    - the peer's window ignored, or no window probe → `a_closed_window_is_probed_then_given_up`;
-    - the checksum ignored → `segments_are_parsed_strictly`.
-  - **`netd`** (each makes `tcp` fail):
-    - received data dropped when the client's queue is full;
-    - the channel read without room in the send buffer (`never Busy`);
-    - a closed channel not cancelling its connection.
+- **Prerequisites** (on `b9f5deb`): `docs/status.md` recorded M22 complete (commit `b499c62`), with `tcp` and `ping` passing on macOS and in the Ubuntu 24.04 container. `netd` carries TCP connections, each on a channel of its own (ADR 0026). The post-M22 revision chose `netpeer` for M23's HTTP server and asked for a host-tested, incremental parser in user space and saves through a temporary file and a rename.
+- **Acceptance — `tools/test-serial.sh http`:** pass (33), 13 checks. `/bin/fetch` runs exactly as `usermode` runs it (both boot services running, so it gets the network service in slot 3), against `netpeer`'s HTTP server on port 80 of `10.0.2.2`, on a fresh writable FAT32 volume.
+  - **Known resources:**
+    - `/small.txt` (19 bytes) is printed (exit 0);
+    - `/big.bin` (20,000 bytes, many segments; the peer's log shows the guest's window closing and reopening) is saved to `/disk/http/big.bin`, read back through the kernel's VFS equal to the pattern, and no `.part` remains;
+    - `/chunked.txt` (four chunks, an extension, a trailer) is saved decoded, exactly 24 bytes;
+    - `/close.txt` (no length) is printed to the close;
+    - a URL by address, `http://10.0.2.2/small.txt`, saved over an existing `small.txt` (which first held `/close.txt`'s 27 bytes), replaces it with exactly the 19 bytes.
+  - **Refusals** (each exits 1 with one `fetch: URL: why` line):
+    - `404 Not Found`;
+    - `301 Moved Permanently; redirect to http://peer.axiom.test/small.txt not followed`;
+    - `response header too large` (a 5,000-byte header line);
+    - `too many header lines` (40);
+    - `conflicting body lengths`, for two different `Content-Length`s and for a length with chunked coding;
+    - `invalid chunked framing`, saving to `bad.txt`: neither `bad.txt` nor `bad.txt.part` exists afterwards;
+    - `connection closed before the end of the body` (a length of 1,000, then 10 bytes), saving over `small.txt`: it still holds its 19 bytes, and no `.part` remains;
+    - `timed out` for the silent path, after at least 500 ticks;
+    - `only http:// URLs are supported`, `not a valid URL` (port 99999), and `host not found`;
+    - no arguments prints the usage and exits 2.
+  - **Afterwards:** stopping both services, every count is back at its baseline.
+  - **The peer's log** (checked by the harness): every request exactly as `fetch` sends it, by path and status (`http GET /big.bin -> 200 (20061 bytes)`, …, `http GET /silent -> no answer`), the `nxdomain` lookup, and nothing bad.
+  - **The host's view of the volume:** `mkfatdisk --list` shows `/http/big.bin 20000`, `/http/chunked.txt 24`, and `/http/small.txt 19`, and `mkfatdisk --check` finds it consistent and clean, so every save was synced.
+- **`tools/test-serial.sh ping`** (interactive): pass (0). Besides the M20–M22 steps, `fetch http://peer.axiom.test/small.txt` prints `hello from netpeer`, and the peer's log shows `http GET /small.txt -> 200 (77 bytes)`.
+- **Other cases:** unchanged.
+- `cargo test --workspace --exclude kernel` — pass, 325 host tests (315 before):
+  - `http-client` 7 (new):
+    - URLs, and the exact request;
+    - every framing (length, chunked, close) split at every byte;
+    - the head and its location;
+    - 28 bad responses, each refused by its reason;
+    - reset;
+    - 30,000 damaged responses, which end without a panic;
+  - `netpeer` 19 (3 new): every path through the guest's own parser; the guest's request accepted and others refused; and an HTTP exchange over the guest's own `tcp::Connection`.
+- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; a hang counts as caught, since the whole process group is killed after 300 s). Each was caught:
+  - **`http-client`** (by `bad_responses_are_refused_by_reason`):
+    - two lengths taken;
+    - a length with chunked coding taken;
+    - header lines unbounded;
+    - chunk sizes not checked;
+    - a body cut short accepted;
+    - excess data accepted.
+  - **`netpeer`:** the `Host` header not checked (by `the_guests_request_is_accepted_and_others_refused`).
+  - **`fetch`** (each makes `http` fail):
+    - saving after a failure;
+    - the `.part` file left behind;
+    - no idle timeout;
+    - a non-2xx response taken.
+  - **The head limit:** raising it 4 times first showed a panic, in the parser's indexing, rather than a test failure. Accumulating now uses `get_mut`, so the 4 KiB buffer bounds the head even if the limit were wrong. After the change, raising the `limit` argument alone has no effect (the buffer still bounds the head), and raising the effective limit (`limit + 64`, which loosens the 64-byte chunk line) is caught. The other mutations ran before this change, on code it did not touch.
   - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
-- **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 33 clippy runs (the workspace plus all 32 kernel test features), 315 host tests, the release image, and 36/36 QEMU cases (`tcp` new).
-  - `tools/test-serial.sh --release` — 36/36, run before the smoke test's `netpeer` log change. Its five network cases were run again after it in release: pass.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 33 clippy runs, 315 host tests, 36/36 QEMU cases. Firmware frames appeared before the guest in 5 network logs, classified as such.
-  - **Boot archive:** byte-identical on both hosts (19 programs): SHA-256 `1474ae89…f471c5`.
+- **The archive across hosts (found by the container run):**
+  - **The cause:** `fetch` is the first program whose code keeps panic locations inside `core`. rustc stores those as `/rustc/<commit>/…`, then translates them to the local `rust-src`, so `fetch` named `/Users/…/.rustup/…` on macOS and `/root/.rustup/…` in the container.
+  - **What was tried first:** Cargo's `trim-paths = "all"` fixed `fetch`, but changed `edit`'s code on Linux only (deterministic, and checked by building twice), so the archives still differed.
+  - **The fix:** `.cargo/config.toml` passes `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`. With it, all 20 programs were byte-identical on both hosts (checked program by program), and every program but `fetch` is unchanged. ADR 0014 is amended.
+- **Final runs** (after both changes):
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 34 clippy runs (the workspace plus all 33 kernel test features), 325 host tests, the release image, and 37/37 QEMU cases (`http` new).
+  - `tools/test-serial.sh --release` — 37/37.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 34 clippy runs, 325 host tests, 37/37 QEMU cases. Firmware frames appeared before the guest in 5 network logs, classified as such.
+  - **Boot archive:** byte-identical on both hosts (20 programs): SHA-256 `66884ff5…a61091`.
 - **Interactive smoke test:**
   - **`tools/run-qemu.sh --net`**, driven through stdin:
     - boot starts `wcd` and `netd`; `objects` shows `9/64 … 15 objects live`, and `mem` 625 frames in use;
     - in `usermode sh`:
-      - `nc peer.axiom.test 7 smoke test line` prints the line back;
-      - `nc 10.0.2.2 19` prints the 10,000 bulk bytes (the peer's log shows the window closing and reopening twice);
-      - `nc 10.0.2.2 2001 x` prints `connection reset`;
-      - `net` shows `tcp: 3 opened, 3 established, 0 refused, 1 reset, …`;
-    - after `exit`, `objects` and the 625 frames are unchanged; `reboot`;
-    - the peer was stopped when the script ended.
+      - `fetch http://peer.axiom.test/small.txt` prints `hello from netpeer`;
+      - `fetch http://peer.axiom.test/big.bin /disk/big.bin` saves 20,000 bytes, and `stat` agrees;
+      - `/chunked.txt` prints decoded;
+      - `/redirect` is reported, not followed (exit 1);
+      - `/short` saved over `/disk/big.bin` fails (exit 1), `stat` still shows 20,000 bytes, and `ls /disk` lists no `.part`;
+      - `/silent` times out (exit 1); `https://example.com/` is refused; no arguments is usage (exit 2);
+    - after `exit`, `objects` and the 625 frames are unchanged.
 
-  No panic.
-  - **What it found:** after the reset port's RST, the guest's second segment (the newline, already in flight) reached the peer, which logged it as `bad tcp … data for no connection`. That is normal TCP, not a guest error, so `netpeer` now logs it as `tcp late data for a closed connection`. The final runs below include the change.
+    No panic. The peer's log shows each request and nothing bad. Nothing was left running.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** TCP runs in the user-space network service, and the kernel did not change.
-  - **§6:** each connection is a channel with typed messages, bounded queues, backpressure both ways, cancellation by closing, and a defined end (`CLOSE` with a status); shared memory is still absent.
-  - **§13:** the new code is in documented areas; no layout change.
+  - **§3:** HTTP runs in a user program and a user-space library. The kernel and `netd` did not change; the kernel's only change is its test case.
+  - **§6:** `fetch` uses the connection channels as they are; cancellation is closing the channel.
+  - **§13:** the new code is in documented areas (`system/networking/http`, `system/utilities/fetch`); no layout change.
 
 ## Changed
-- `system/networking/stack/src/tcp.rs`, `tcp/tests.rs` — new: the TCP client.
-- `system/networking/stack/src/lib.rs`, `ipv4.rs`, `tests.rs` — TCP delivery to bound ports, `send_ipv4`, a public `resolve`, `set_mac`; tests.
-- `system/networking/stack/src/dns.rs` — `Resolver::reseed`.
-- `protocols/network/src/lib.rs`, `tests.rs` — `OPEN`, `CONNECTIONS`, statuses 13–14, `stream`, `OpenReply`, `TcpState`, `TcpCounters`, `ConnectionsReply`.
-- `system/networking/netd/src/connections.rs` — new: connections on their own channels.
-- `system/networking/netd/src/main.rs` — 4 clients and 2 connections in the wait set; `OPEN` with its handle; `CONNECTIONS`; the service as a constant static filled in place.
-- `system/utilities/nc/` — new program (its endpoint-carrying request retried while `Busy`).
-- `system/utilities/net/src/main.rs` — TCP counters and connections.
-- `tools/netpeer/src/tcp.rs` — new: the TCP endpoint; tests.
-- `tools/netpeer/src/main.rs`, `ip.rs` — TCP routed to the endpoint; `check_header`; the malformed set's protocol 99.
-- `kernel/src/tests/tcp.rs` — new: the `tcp` case.
-- `kernel/src/tests/netclient.rs` — connection helpers.
-- `kernel/src/tests/netd.rs` — 4 clients.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-tcp`.
-- `tools/test-serial.sh` — the `tcp` case; `nc` in `ping`; `expect_peer_seen`.
-- `tools/build-image.sh` — ships `nc`.
-- `Cargo.toml`, `Cargo.lock` — `user-nc`.
-- `docs/adr/0026-tcp-and-connection-channels.md` — new.
-- `docs/adr/0024-the-network-service.md` — 4 clients (amended).
-- `docs/adr/0023-test-network-topology.md` — M22's endpoint done.
-- `docs/invariants.md` — N1 and N2 extended, N5 new.
-- `README.md` — `nc`, TCP, the cases, and the layout.
+- `system/networking/http/` — new: `http-client`, the URL parser, the request writer, and the incremental response parser; tests.
+- `system/utilities/fetch/` — new program (`user-fetch`).
+- `tools/netpeer/src/http.rs` — new: the HTTP server's paths and request check; tests.
+- `tools/netpeer/src/tcp.rs`, `main.rs`, `Cargo.toml` — port 80 served by `http`; a test over the guest's TCP; `http-client` as a dev-dependency.
+- `kernel/src/tests/http.rs` — new: the `http` case.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-http`.
+- `tools/test-serial.sh` — the `http` case (NIC, writable volume, output, peer, and host checks); `fetch` in `ping`.
+- `tools/build-image.sh` — ships `fetch`.
+- `Cargo.toml`, `Cargo.lock` — `http-client` and `user-fetch`.
+- `.cargo/config.toml` — `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`.
+- `docs/adr/0027-http-client-and-fetch.md` — new.
+- `docs/adr/0014-initramfs-archive.md` — panic locations across hosts (amended).
+- `docs/adr/0023-test-network-topology.md` — M23's server done.
+- `docs/invariants.md` — N6 new.
+- `README.md` — `fetch`, HTTP, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0026](adr/0026-tcp-and-connection-channels.md):
-- **TCP is a host-tested state machine in `net-stack`** that returns segments.
-  - 4 KiB buffers each way;
-  - strict validation with challenge ACKs (RFC 5961);
-  - in-order receiving;
-  - one retransmission timer with backoff and a bound;
-  - bounded zero-window probes;
-  - client-side only.
-- **A channel per connection.** `OPEN` carries the service's end; typed `DATA`, `SHUTDOWN`, and `CLOSE` messages carry the stream. Protocol version 1 is extended: operations 6–7 and statuses 13–14 are new, and only `OPEN` carries a handle.
-- **Backpressure both ways** through the channel queues and the TCP window; delivery is retried every tick while the client's queue is full.
-- **Bounds:** 2 connections and 4 clients (`wait_any`'s 8 handles); the service's state is one constant static.
-- **Dependencies:** no external crates. New workspace crate: `user-nc`.
+All recorded in [ADR 0027](adr/0027-http-client-and-fetch.md), except the build flag (ADR 0014):
+- **HTTP is a client's library, not the service's.** `http-client` is a `no_std` parser that takes data in pieces of any size, emits events, and never buffers the body.
+  - Bounds: a 4 KiB head, 32 header lines, a 64-byte chunk line, and the caller's body limit.
+  - The body's length has exactly one source; conflicts are refused.
+  - Every error is final.
+- **`fetch` is a client of the network service.** One GET per connection, with `Connection: close`. It reads until `CLOSE`, so excess data is caught.
+  - Bounds: 5 s to connect, 5 s idle, and a 16 MiB body.
+  - Non-2xx fails, and redirects are reported, not followed.
+- **Saves are whole or absent:** a new `file.part` (`EXCLUSIVE`), renamed over `file` and synced only after a complete 2xx response; removed on failure.
+- **`netpeer` serves HTTP on port 80,** one behavior per path, checking each request.
+- **The archive stays identical across hosts:** `core`'s panic locations keep the toolchain's `/rustc/<commit>` form.
+- **Dependencies:** no external crates. New workspace crates: `http-client` and `user-fetch`.
 
 ## Known limitations
-- **Two connections, 4 KiB buffers,** and low throughput: several copies per byte, and per-tick polling.
-- **Client-side TCP only:** no congestion control beyond backoff, no SACK, timestamps, or window scaling, and no RST for segments to no connection.
-- **A blocked cancellation:** a connection whose send buffer is full against a closed window does not see its client close the channel; it ends when its window probes time out (about 31 s).
-- **Fewer clients:** the network service serves 4 clients (it was 6).
+- **Plain HTTP only:** GET, one request per connection; no redirects, cookies, compression, authentication, proxies, or HTTP/2. `fetch` is not curl-compatible.
+- **Throughput is low and unmeasured:** TCP's 4 KiB buffers, several copies per byte, and per-tick polling (ADR 0026).
+- **A leftover `.part`:** a `file.part` left by a crash or reset makes saving to `file` fail until it is removed (`fetch` creates the `.part` with `EXCLUSIVE`). This path is not tested.
+- **Free space:** `/disk`'s free space is checked only by the writes; by design a full volume fails the save and removes the `.part`, but this path is not tested.
 - **No routing:** servers must be on the local network.
-- **GitHub CI:** hasn't run M22 yet (not pushed).
+- **The build flag is unstable:** `-Ztranslate-remapped-path-to-local-path` is a nightly option of the pinned toolchain; a toolchain update must recheck the archive across hosts.
+- **GitHub CI:** hasn't run M23 yet (not pushed).
 
 ## Next milestone
-M23 — HTTP client and curl-like program, as specified in `docs/BUILD_SPEC.md`; not started.
+M24 — TLS and HTTPS, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

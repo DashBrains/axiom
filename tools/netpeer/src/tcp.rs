@@ -12,6 +12,7 @@
 //! | 2002 | never answers a SYN |
 //! | 2003 | on the first data, sends a segment far outside the guest's window, a RST outside it, an ACK of data never sent, and a RST in the window but not at its edge, then a valid `ok` and FIN |
 //! | 2004 | accepts with a zero window and never opens it (probes are refused) |
+//! | 80 | HTTP: one request, answered by path, then closes ([`crate::http`]) |
 //! | any other | refuses (RST) |
 //!
 //! Log lines: `tcp syn to P from G -> syn-ack (guest mss M)`, `tcp syn to
@@ -36,6 +37,7 @@ pub const RESET: u16 = 2001;
 pub const SILENT: u16 = 2002;
 pub const INVALID: u16 = 2003;
 pub const ZERO_WINDOW: u16 = 2004;
+pub const HTTP: u16 = 80;
 /// Bytes the bulk port sends.
 pub const BULK_BYTES: usize = 10_000;
 const FIN: u8 = 0x01;
@@ -149,6 +151,9 @@ struct Connection {
     dropped: Option<u32>,
     /// The invalid port has sent its segments: log the guest's answers.
     watching: bool,
+    /// The HTTP request so far, and whether it was answered.
+    request: Vec<u8>,
+    answered: bool,
     bytes_in: usize,
     bytes_out: usize,
 }
@@ -274,6 +279,35 @@ impl Endpoint {
                 acknowledge = true;
                 match connection.port {
                     ECHO | LOSSY => connection.outbox.extend_from_slice(segment.payload),
+                    HTTP if !connection.answered => {
+                        connection.request.extend_from_slice(segment.payload);
+                        if let Some(end) =
+                            connection.request.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            connection.answered = true;
+                            let request = connection.request[..end + 4].to_vec();
+                            match crate::http::check(&request) {
+                                Ok(path) => match crate::http::answer(&path) {
+                                    Some(answer) => {
+                                        let status =
+                                            String::from_utf8_lossy(&answer[9..12]).to_string();
+                                        response.lines.push(format!(
+                                            "http GET {path} -> {status} ({} bytes)",
+                                            answer.len()
+                                        ));
+                                        connection.outbox.extend_from_slice(&answer);
+                                        connection.fin_queued = true;
+                                    }
+                                    None => {
+                                        response.lines.push(format!("http GET {path} -> no answer"))
+                                    }
+                                },
+                                Err(why) => response
+                                    .lines
+                                    .push(format!("bad http from the guest: {why}")),
+                            }
+                        }
+                    }
                     RESET => {
                         response.replies.push(frame(
                             connection.guest_mac,
@@ -396,7 +430,7 @@ impl Endpoint {
                 response.lines.push(format!("tcp syn to {port}: ignored"));
                 return;
             }
-            ECHO | BULK | LOSSY | RESET | INVALID | ZERO_WINDOW => {}
+            ECHO | BULK | LOSSY | RESET | INVALID | ZERO_WINDOW | HTTP => {}
             _ => {
                 response.replies.push(frame(
                     guest_mac,
@@ -433,6 +467,8 @@ impl Endpoint {
             guest_fin: false,
             dropped: None,
             watching: false,
+            request: vec![],
+            answered: false,
             bytes_in: 0,
             bytes_out: 0,
         });
@@ -699,6 +735,39 @@ mod tests {
             .filter(|line| line.starts_with("tcp zero-window: probe"))
             .count();
         assert_eq!(probes, 1 + tcp::MAX_RETRIES as usize);
+    }
+
+    #[test]
+    fn http_over_the_guests_tcp() {
+        let mut link = Link::new(HTTP);
+        link.settle();
+        let mut request = [0u8; 512];
+        let url = http_client::parse_url("http://peer.axiom.test/big.bin").unwrap();
+        let n = http_client::write_request(&mut request, &url).unwrap();
+        link.guest.send(&request[..n]);
+        for _ in 0..40 {
+            link.settle();
+            if link.guest.at_end() {
+                break;
+            }
+        }
+        let mut parser = http_client::Parser::new(1 << 20);
+        let mut body = Vec::new();
+        let mut sink = |event: http_client::Event<'_>| {
+            if let http_client::Event::Data(data) = event {
+                body.extend_from_slice(data);
+            }
+            true
+        };
+        parser.feed(&link.received, &mut sink).unwrap();
+        parser.finish(&mut sink).unwrap();
+        assert_eq!(body, crate::http::big());
+        assert!(
+            link.log
+                .contains(&"http GET /big.bin -> 200 (20061 bytes)".to_string()),
+            "{:?}",
+            link.log
+        );
     }
 
     #[test]

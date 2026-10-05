@@ -699,11 +699,11 @@ Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
 
 ## The network service
 
-Established in M20 (ADR 0024) and extended in M21 and M22 (ADR 0025, ADR
-0026). The rules hold in user space (`net-stack` and `netd`), so a failure
-there cannot reach the kernel; the `net-stack`, `net-protocol`, and
-`netpeer` host tests and the `netd`, `dns`, `tcp`, and `ping` QEMU cases
-check them.
+Established in M20 (ADR 0024) and extended in M21, M22, and M23 (ADR
+0025–0027). The rules hold in user space (`net-stack`, `netd`,
+`http-client`, and `fetch`), so a failure there cannot reach the kernel;
+the `net-stack`, `net-protocol`, `http-client`, and `netpeer` host tests
+and the `netd`, `dns`, `tcp`, `http`, and `ping` QEMU cases check them.
 
 - **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4,
   ICMP, UDP, and TCP header is validated, in a fixed order, before any
@@ -749,3 +749,17 @@ check them.
     and its slot and port are freed.
   - A client gets exactly one `CLOSE` per connection, after all its
     data, unless the device fails or the address is lost.
+- **N6 — HTTP responses are untrusted, and a save is whole or absent**
+  (M23, ADR 0027).
+  - `http-client` parses incrementally under fixed limits: a 4 KiB head,
+    32 header lines, a 64-byte chunk-size line, and the caller's body
+    limit. It never buffers the body. The body's length has exactly one
+    source; a response with two disagreeing ones is refused, never
+    guessed at.
+  - Every error is final, and `fetch` takes nothing more from that
+    connection.
+  - `fetch` writes only to a new `file.part`. It renames that over `file`
+    and syncs only after a complete 2xx response; otherwise it removes
+    `file.part`, and `file` is unchanged.
+  - Every wait in `fetch` has a bound, and a stalled server ends in
+    `timed out` and an aborted connection.

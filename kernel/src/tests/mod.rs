@@ -22,6 +22,8 @@ mod fs;
 mod fs_negative;
 #[cfg(feature = "test-handles")]
 mod handles;
+#[cfg(feature = "test-http")]
+mod http;
 #[cfg(feature = "test-input")]
 mod input;
 #[cfg(feature = "test-ipc")]
@@ -30,7 +32,12 @@ mod ipc;
 mod memory;
 #[cfg(feature = "test-net")]
 mod net;
-#[cfg(any(feature = "test-netd", feature = "test-dns", feature = "test-tcp"))]
+#[cfg(any(
+    feature = "test-netd",
+    feature = "test-dns",
+    feature = "test-tcp",
+    feature = "test-http"
+))]
 mod netclient;
 #[cfg(feature = "test-netd")]
 mod netd;
@@ -48,7 +55,8 @@ mod process;
     feature = "test-net",
     feature = "test-netd",
     feature = "test-dns",
-    feature = "test-tcp"
+    feature = "test-tcp",
+    feature = "test-http"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -85,7 +93,8 @@ use crate::console::println;
     feature = "test-net",
     feature = "test-netd",
     feature = "test-dns",
-    feature = "test-tcp"
+    feature = "test-tcp",
+    feature = "test-http"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -119,7 +128,8 @@ pub struct Counts {
     feature = "test-net",
     feature = "test-netd",
     feature = "test-dns",
-    feature = "test-tcp"
+    feature = "test-tcp",
+    feature = "test-http"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -174,7 +184,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-net") as usize
     + cfg!(feature = "test-netd") as usize
     + cfg!(feature = "test-dns") as usize
-    + cfg!(feature = "test-tcp") as usize;
+    + cfg!(feature = "test-tcp") as usize
+    + cfg!(feature = "test-http") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -238,6 +249,8 @@ pub fn run() -> ! {
     dns::run();
     #[cfg(feature = "test-tcp")]
     tcp::run();
+    #[cfg(feature = "test-http")]
+    http::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

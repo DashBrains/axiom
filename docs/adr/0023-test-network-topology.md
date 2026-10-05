@@ -99,7 +99,8 @@ reads its log afterwards.
   port as it already does for DNS and TCP, and can be tested on the host
   against the guest's own clients. slirp's forwarding would split the
   test network in two and give up those checks. M23 adds an HTTP server
-  on a new port. M24 adds TLS with a host-side TLS library, reviewed like
+  on a new port. *Done in M23* (`tools/netpeer/src/http.rs`, ADR 0027):
+  port 80, one behavior per path. M24 adds TLS with a host-side TLS library, reviewed like
   any dependency, and repository-owned test certificates.
 
 ### Determinism

@@ -8,5 +8,6 @@ description = "Host tool: the controlled Ethernet peer QEMU's dgram netdev talks
 [dependencies]
 
 [dev-dependencies]
-# The guest's own clients, run against the servers here.
+# The guest's own clients and parsers, run against the servers here.
 net-stack = { path = "../../system/networking/stack" }
+http-client = { path = "../../system/networking/http" }

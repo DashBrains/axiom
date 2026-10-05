@@ -208,6 +208,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-client"
+version = "0.1.0"
+
+[[package]]
 name = "initramfs"
 version = "0.1.0"
 
@@ -335,6 +339,7 @@ dependencies = [
 name = "netpeer"
 version = "0.1.0"
 dependencies = [
+ "http-client",
  "net-stack",
 ]
 
@@ -509,6 +514,15 @@ name = "user-edit"
 version = "0.1.0"
 dependencies = [
  "edit-core",
+ "user-runtime",
+]
+
+[[package]]
+name = "user-fetch"
+version = "0.1.0"
+dependencies = [
+ "http-client",
+ "net-protocol",
  "user-runtime",
 ]
 

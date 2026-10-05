@@ -6,3 +6,10 @@ feature-unification = true
 
 [resolver]
 feature-unification = "package"
+
+# Inlined `core` code carries panic locations. rustc writes them as
+# `/rustc/<commit>/…` but, with `rust-src` installed, translates them back
+# to this machine's toolchain path, which would make the boot archive
+# differ between hosts (ADR 0014). Keep the untranslated form.
+[target.x86_64-unknown-none]
+rustflags = ["-Ztranslate-remapped-path-to-local-path=no"]

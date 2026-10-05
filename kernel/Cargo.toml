@@ -27,7 +27,7 @@ pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
 virtio-core = { path = "../drivers/virtio/core" }
 virtio-net = { path = "../drivers/network/virtio-net" }
-# The network service's protocol, for the `netd`, `dns`, and `tcp` cases only
+# The network service's protocol, for the network test cases only
 # (the kernel itself never speaks it).
 net-protocol = { path = "../protocols/network", optional = true }
 # The test data disk fixture, for the `block` case only.
@@ -74,3 +74,4 @@ test-net = ["qemu-test", "virtio-net/testing"]
 test-netd = ["qemu-test", "virtio-net/testing", "dep:net-protocol"]
 test-dns = ["qemu-test", "dep:net-protocol"]
 test-tcp = ["qemu-test", "dep:net-protocol"]
+test-http = ["qemu-test", "dep:net-protocol"]

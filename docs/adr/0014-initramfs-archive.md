@@ -56,7 +56,15 @@ host-tested), little-endian:
   `--strip-all`. Their symbol names hash the package ID, which includes the
   checkout path. With symbols kept, the archive built on macOS and in the
   Linux container differed only in `.strtab`. Stripped, the two are
-  byte-identical (checked).
+  byte-identical (checked). *Amended in M23:* `fetch` was the first
+  program to keep panic locations inside `core`, which name the toolchain
+  by its absolute path on the build machine: rustc stores them as
+  `/rustc/<commit>/…`, then translates them to the local `rust-src`.
+  `.cargo/config.toml` now passes
+  `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`,
+  so they stay `/rustc/<commit>/…` on every host. (Cargo's `trim-paths =
+  "all"` was tried first: it fixed `fetch` but changed `edit`'s code on
+  Linux only.)
 
 **Where programs live: copied into `/bin`.**
 - At boot, `loader::install_boot_programs` parses the archive completely.

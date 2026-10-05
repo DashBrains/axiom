@@ -18,7 +18,8 @@
 //! `10.0.2.2`, answers ARP and ICMP echo, checks every guest frame, and
 //! runs the commands a guest test sends in echo data. UDP goes to its DHCP
 //! and DNS servers (M21, [`services`]); `--lease` sets the DHCP lease. TCP
-//! goes to its endpoint (M22, [`tcp`]), whose ports are scripted.
+//! goes to its endpoint (M22, [`tcp`]), whose ports are scripted; port 80
+//! is its HTTP server (M23, [`http`]).
 //!
 //! Frames of any other EtherType are counted as `other` and ignored, except
 //! before the guest's first frame, where they are the firmware's and logged
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use ip::Response;
 
+mod http;
 mod ip;
 mod services;
 mod tcp;

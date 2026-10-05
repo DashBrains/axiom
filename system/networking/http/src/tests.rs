@@ -1,0 +1,444 @@
+//! Host tests: URLs, the request, and responses fed in every split.
+
+use super::*;
+
+/// Feeds `response` in pieces of `step` bytes; returns the head's status,
+/// the body, whether it ended, and the error, if any.
+fn run(response: &[u8], step: usize, close: bool) -> (u16, Vec<u8>, bool, Result<(), Error>) {
+    let mut parser = Parser::new(1 << 20);
+    let mut status = 0;
+    let mut body = Vec::new();
+    let mut ended = false;
+    let mut sink = |event: Event<'_>| {
+        match event {
+            Event::Head(head) => status = head.status,
+            Event::Data(data) => body.extend_from_slice(data),
+            Event::End => ended = true,
+        }
+        true
+    };
+    let mut result = Ok(());
+    for piece in response.chunks(step.max(1)) {
+        result = parser.feed(piece, &mut sink);
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() && close {
+        result = parser.finish(&mut sink);
+    }
+    (status, body, ended, result)
+}
+
+/// The same outcome for every way of cutting the response into pieces.
+fn outcome(response: &[u8], close: bool) -> (u16, Vec<u8>, bool, Result<(), Error>) {
+    let whole = run(response, response.len(), close);
+    for step in [1, 2, 3, 7, 64, 255] {
+        assert_eq!(run(response, step, close), whole, "step {step}");
+    }
+    whole
+}
+
+#[test]
+fn urls_are_parsed_strictly() {
+    assert_eq!(
+        parse_url("http://peer.axiom.test/small.txt"),
+        Ok(Url {
+            host: "peer.axiom.test",
+            port: 80,
+            path: "/small.txt"
+        })
+    );
+    assert_eq!(
+        parse_url("HTTP://10.0.2.2:8080/a?b=c#frag"),
+        Ok(Url {
+            host: "10.0.2.2",
+            port: 8080,
+            path: "/a?b=c"
+        })
+    );
+    assert_eq!(
+        parse_url("http://host"),
+        Ok(Url {
+            host: "host",
+            port: 80,
+            path: "/"
+        })
+    );
+    assert_eq!(
+        parse_url("http://host?q"),
+        Ok(Url {
+            host: "host",
+            port: 80,
+            path: "?q"
+        })
+    );
+    assert_eq!(parse_url("https://host/"), Err(UrlError::NotHttp));
+    assert_eq!(parse_url("ftp://host/"), Err(UrlError::NotHttp));
+    for bad in [
+        "host/path",
+        "http://",
+        "http:///path",
+        "http://user@host/",
+        "http://host:/",
+        "http://host:0/",
+        "http://host:65536/",
+        "http://host:8x/",
+        "http://ho st/",
+        "http://host/a b",
+        "http://host/\u{7f}",
+    ] {
+        assert_eq!(parse_url(bad), Err(UrlError::Malformed), "{bad}");
+    }
+    let long = format!("http://host/{}", "a".repeat(MAX_URL));
+    assert_eq!(parse_url(&long), Err(UrlError::TooLong));
+}
+
+#[test]
+fn requests_are_exact() {
+    let mut out = [0u8; 512];
+    let url = parse_url("http://peer.axiom.test/small.txt").unwrap();
+    let n = write_request(&mut out, &url).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&out[..n]).unwrap(),
+        "GET /small.txt HTTP/1.1\r\nHost: peer.axiom.test\r\nUser-Agent: axiom-fetch/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    let n = write_request(&mut out, &parse_url("http://h:8080?q").unwrap()).unwrap();
+    assert!(
+        core::str::from_utf8(&out[..n])
+            .unwrap()
+            .starts_with("GET /?q HTTP/1.1\r\nHost: h:8080\r\n")
+    );
+    assert_eq!(write_request(&mut out[..40], &url), None);
+}
+
+#[test]
+fn bodies_are_framed_by_length_chunks_or_close() {
+    let length = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello";
+    assert_eq!(
+        outcome(length, false),
+        (200, b"hello".to_vec(), true, Ok(()))
+    );
+    assert_eq!(
+        outcome(length, true),
+        (200, b"hello".to_vec(), true, Ok(()))
+    );
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\nwiki\r\n5;ext=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Trailer: yes\r\n\r\n";
+    assert_eq!(
+        outcome(chunked, false),
+        (200, b"wikipedia in\r\n\r\nchunks.".to_vec(), true, Ok(()))
+    );
+    let close = b"HTTP/1.0 200 OK\r\n\r\nuntil the end";
+    assert_eq!(
+        outcome(close, false),
+        (200, b"until the end".to_vec(), false, Ok(()))
+    );
+    assert_eq!(
+        outcome(close, true),
+        (200, b"until the end".to_vec(), true, Ok(()))
+    );
+    // No body for 204 and 304, or a zero length.
+    for empty in [
+        &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+        b"HTTP/1.1 304 Not Modified\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let (_, body, ended, result) = outcome(empty, false);
+        assert_eq!((body.len(), ended, result), (0, true, Ok(())));
+    }
+    // Repeated identical lengths are fine; the reason may be empty.
+    assert_eq!(
+        outcome(
+            b"HTTP/1.1 200 \r\nContent-Length: 1\r\ncontent-length: 1\r\n\r\nx",
+            false
+        )
+        .3,
+        Ok(())
+    );
+    assert_eq!(
+        outcome(b"HTTP/1.1 404\r\nContent-Length: 0\r\n\r\n", false).0,
+        404
+    );
+}
+
+#[test]
+fn the_head_reports_status_reason_and_location() {
+    let mut parser = Parser::new(100);
+    let mut seen = None;
+    parser
+        .feed(
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://x/y\r\nContent-Length: 0\r\n\r\n",
+            &mut |event| {
+                if let Event::Head(head) = event {
+                    seen = Some((
+                        head.status,
+                        head.reason().to_string(),
+                        head.location().map(str::to_string),
+                        head.success(),
+                    ));
+                }
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        seen,
+        Some((
+            301,
+            "Moved Permanently".to_string(),
+            Some("http://x/y".to_string()),
+            false
+        ))
+    );
+}
+
+#[test]
+fn bad_responses_are_refused_by_reason() {
+    let big_header = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(MAX_HEAD));
+    let many: String = (0..=MAX_HEADERS).map(|i| format!("X-{i}: v\r\n")).collect();
+    let many = format!("HTTP/1.1 200 OK\r\n{many}\r\n");
+    let many_trailers: String = (0..=MAX_HEADERS).map(|i| format!("T-{i}: v\r\n")).collect();
+    let many_trailers =
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{many_trailers}\r\n");
+    let cases: Vec<(&str, Vec<u8>, bool, Error)> = vec![
+        (
+            "HTTP/2",
+            b"HTTP/2 200 OK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "lowercase version",
+            b"http/1.1 200 OK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a 2-digit code",
+            b"HTTP/1.1 20 OK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a letter in the code",
+            b"HTTP/1.1 2x0 OK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a 1xx response",
+            b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a bare LF",
+            b"HTTP/1.1 200 OK\nA: b\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a header without a colon",
+            b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a space in a name",
+            b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a folded line",
+            b"HTTP/1.1 200 OK\r\nA: b\r\n c\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a length that is not digits",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a length list",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a head over 4 KiB",
+            big_header.into_bytes(),
+            false,
+            Error::HeadTooLarge,
+        ),
+        (
+            "33 headers",
+            many.into_bytes(),
+            false,
+            Error::TooManyHeaders,
+        ),
+        (
+            "two different lengths",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello".to_vec(),
+            false,
+            Error::ConflictingLength,
+        ),
+        (
+            "a length and chunks",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            false,
+            Error::ConflictingLength,
+        ),
+        (
+            "gzip",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec(),
+            false,
+            Error::UnsupportedEncoding,
+        ),
+        (
+            "chunked twice",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec(),
+            false,
+            Error::UnsupportedEncoding,
+        ),
+        (
+            "a chunk size that is not hex",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+            false,
+            Error::BadChunk,
+        ),
+        (
+            "an empty chunk size",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\n".to_vec(),
+            false,
+            Error::BadChunk,
+        ),
+        (
+            "16 hex digits",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000000000000000\r\n".to_vec(),
+            false,
+            Error::BadChunk,
+        ),
+        (
+            "a chunk-size line over 64 bytes",
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;{}\r\n",
+                "e".repeat(70)
+            )
+            .into_bytes(),
+            false,
+            Error::BadChunk,
+        ),
+        (
+            "chunk data without its CRLF",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n".to_vec(),
+            false,
+            Error::BadChunk,
+        ),
+        (
+            "33 trailers",
+            many_trailers.into_bytes(),
+            false,
+            Error::TooManyHeaders,
+        ),
+        (
+            "a short body",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".to_vec(),
+            true,
+            Error::Truncated,
+        ),
+        (
+            "chunks cut off",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab".to_vec(),
+            true,
+            Error::Truncated,
+        ),
+        (
+            "a head cut off",
+            b"HTTP/1.1 200 OK\r\nContent-".to_vec(),
+            true,
+            Error::Truncated,
+        ),
+        (
+            "bytes after the body",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA".to_vec(),
+            false,
+            Error::ExcessData,
+        ),
+        (
+            "a length over the limit",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n".to_vec(),
+            false,
+            Error::BodyTooLarge,
+        ),
+    ];
+    for (what, response, close, error) in cases {
+        for step in [1, 5, response.len()] {
+            assert_eq!(
+                run(&response, step, close).3,
+                Err(error),
+                "{what}, step {step}"
+            );
+        }
+    }
+    // A body until close over the limit.
+    let mut parser = Parser::new(4);
+    assert_eq!(
+        parser.feed(b"HTTP/1.1 200 OK\r\n\r\n12345", &mut |_| true),
+        Err(Error::BodyTooLarge)
+    );
+    // A sink that stops.
+    let mut parser = Parser::new(100);
+    assert_eq!(
+        parser.feed(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+            &mut |_| false
+        ),
+        Err(Error::Stopped)
+    );
+}
+
+#[test]
+fn reset_starts_over() {
+    let mut parser = Parser::new(10);
+    parser
+        .feed(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(parser.done());
+    parser.reset(10);
+    assert!(!parser.done());
+    parser
+        .feed(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ny",
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(parser.done());
+}
+
+#[test]
+fn damaged_responses_never_panic() {
+    let original = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nLocation: /x\r\n\r\n4\r\nwiki\r\n0\r\nT: v\r\n\r\n".to_vec();
+    let mut seed = 0x51ed_270b_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..30_000 {
+        let mut bytes = original.clone();
+        for _ in 0..(next() % 4 + 1) {
+            let at = (next() as usize) % bytes.len();
+            bytes[at] = next() as u8;
+        }
+        let step = (next() % 16 + 1) as usize;
+        let _ = run(&bytes, step, next() % 2 == 0);
+    }
+}
