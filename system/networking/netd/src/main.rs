@@ -24,8 +24,11 @@
 //!   in progress with `DeviceFailed`; the device then leaves the wait set
 //!   (where it would always be ready) and is probed every [`PROBE_TICKS`],
 //!   so a failed device costs no busy loop. Nothing here resets it.
-//! - **Memory:** the service's state is a [`Static`], off the 16 KiB stack
-//!   (there is no heap).
+//! - **TCP** (M22, ADR 0026): up to [`MAX_CONNECTIONS`] connections, each
+//!   on its own channel (see [`connections`]).
+//! - **Memory:** the service's state is a [`Static`], built constant and
+//!   filled in place: it is far bigger than the 16 KiB stack (there is no
+//!   heap).
 //! - **End:** once the connect endpoint's peer is gone and no client is
 //!   connected, it exits with status 0. Started at boot, the kernel keeps
 //!   that peer, so it runs until it is stopped.
@@ -34,21 +37,24 @@
 #![no_main]
 
 use net_protocol::{
-    ArpEntry, CONNECT, ConfigReply, MAX_ARP, MAX_MESSAGE, MAX_PING_DATA, PingReply, Problem,
-    Request, ResolveReply, Status, StatusReply, VERSION,
+    ArpEntry, CONNECT, ConfigReply, ConnectionEntry, ConnectionsReply, MAX_ARP, MAX_CONNECTIONS,
+    MAX_MESSAGE, MAX_PING_DATA, OpenReply, PingReply, Problem, Request, ResolveReply, Status,
+    StatusReply, TcpCounters, TcpState, VERSION,
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
-use net_stack::{Event, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, udp};
+use net_stack::{Event, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, tcp, udp};
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{Start, Static};
 
+mod connections;
+
 user_runtime::main!(run);
 
-/// Clients served at once: the wait set also holds the device and the
-/// connect endpoint.
-pub const MAX_CLIENTS: usize = MAX_WAIT - 2;
+/// Clients served at once: the wait set also holds the device, the
+/// connect endpoint, and the connections' channels.
+pub const MAX_CLIENTS: usize = MAX_WAIT - 2 - MAX_CONNECTIONS;
 /// Ticks between probes of a failed device.
 pub const PROBE_TICKS: u64 = 100;
 /// Tries for a send the device refuses as `Busy`, a tick apart.
@@ -113,11 +119,13 @@ struct Client {
     ping: Option<Ping>,
     /// A lookup in progress (its query is the resolver's, in this slot).
     resolving: bool,
+    /// An `OPEN` waiting for its connection.
+    opening: bool,
 }
 
 impl Client {
     fn busy(&self) -> bool {
-        self.ping.is_some() || self.resolving
+        self.ping.is_some() || self.resolving || self.opening
     }
 }
 
@@ -126,6 +134,7 @@ enum Owner {
     Device,
     Entry,
     Client(usize),
+    Connection(usize),
 }
 
 struct Service {
@@ -140,9 +149,54 @@ struct Service {
     dns_out: [u8; dns::MAX_MESSAGE],
     clients: [Option<Client>; MAX_CLIENTS],
     frame: [u8; MAX_FRAME],
+    connections: [connections::Slot; MAX_CONNECTIONS],
+    segment: [u8; tcp::MAX_SEGMENT],
+    /// TCP counters kept by the service, and those of freed connections.
+    tcp_totals: TcpCounters,
+    tcp_retired: TcpCounters,
+    /// For TCP's initial sequence numbers and ports.
+    rng: u64,
 }
 
-static SERVICE: Static<Option<Service>> = Static::new(None);
+const NO_COUNTS: TcpCounters = TcpCounters {
+    opened: 0,
+    established: 0,
+    refused: 0,
+    reset: 0,
+    timed_out: 0,
+    aborted: 0,
+    retransmissions: 0,
+    segments_in: 0,
+    segments_out: 0,
+    invalid: 0,
+};
+
+impl Service {
+    /// Everything but what is known only at start (the device, the MAC,
+    /// the seed), which `run` fills in place.
+    const EMPTY: Self = Self {
+        stack: Stack::unconfigured([0; 6]),
+        device: Device {
+            handle: Handle::from_raw(0),
+            failed: false,
+            probe_at: 0,
+        },
+        dhcp: dhcp::Client::new([0; 6], 1),
+        dhcp_out: [0; dhcp::MAX_MESSAGE],
+        dhcp_unsent: None,
+        resolver: Resolver::new(1),
+        dns_out: [0; dns::MAX_MESSAGE],
+        clients: [None; MAX_CLIENTS],
+        frame: [0; MAX_FRAME],
+        connections: [connections::Slot::EMPTY, connections::Slot::EMPTY],
+        segment: [0; tcp::MAX_SEGMENT],
+        tcp_totals: NO_COUNTS,
+        tcp_retired: NO_COUNTS,
+        rng: 1,
+    };
+}
+
+static SERVICE: Static<Service> = Static::new(Service::EMPTY);
 
 fn run(start: &Start) -> u64 {
     let (Some(entry), Some(handle)) = (start.handle(0), start.handle(1)) else {
@@ -151,28 +205,20 @@ fn run(start: &Start) -> u64 {
     let Ok(info) = user_runtime::net_info(handle) else {
         return 3;
     };
-    let Some(slot) = SERVICE.take() else {
+    let Some(service) = SERVICE.take() else {
         return 4;
     };
-    // Transaction IDs and DNS ports vary with the MAC and the start time.
+    // Transaction IDs, ports, and sequence numbers vary with the MAC and
+    // the start time.
     let mut seed = [0u8; 8];
     seed[..6].copy_from_slice(&info.mac);
     let seed = u64::from_le_bytes(seed) ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let service = slot.insert(Service {
-        stack: Stack::unconfigured(info.mac),
-        device: Device {
-            handle,
-            failed: false,
-            probe_at: 0,
-        },
-        dhcp: dhcp::Client::new(info.mac, seed),
-        dhcp_out: [0; dhcp::MAX_MESSAGE],
-        dhcp_unsent: None,
-        resolver: Resolver::new(seed.rotate_left(17)),
-        dns_out: [0; dns::MAX_MESSAGE],
-        clients: [None; MAX_CLIENTS],
-        frame: [0; MAX_FRAME],
-    });
+    // Filled in place: a new `Service` would not fit on the stack.
+    service.device.handle = handle;
+    service.stack.set_mac(info.mac);
+    service.dhcp = dhcp::Client::new(info.mac, seed);
+    service.resolver.reseed(seed.rotate_left(17));
+    service.rng = seed.rotate_left(41) | 1;
     service.stack.bind(dhcp::CLIENT_PORT);
     let mut entry_open = true;
     loop {
@@ -186,6 +232,7 @@ fn run(start: &Start) -> u64 {
             service.apply(step);
             service.flush_dhcp(now);
             service.send_queries(now);
+            service.run_connections(now);
         }
         service.advance(now);
         if !entry_open && service.clients.iter().all(Option::is_none) {
@@ -214,6 +261,11 @@ fn run(start: &Start) -> u64 {
                 add(client.endpoint, Owner::Client(index));
             }
         }
+        for (slot, connection) in service.connections.iter().enumerate() {
+            if connection.readable() {
+                add(connection.channel, Owner::Connection(slot));
+            }
+        }
         let timeout = match service.next_deadline() {
             Some(deadline) => deadline.saturating_sub(user_runtime::ticks()),
             None => FOREVER,
@@ -237,6 +289,7 @@ fn run(start: &Start) -> u64 {
                 }
             }
             Owner::Client(index) => service.serve(index),
+            Owner::Connection(slot) => service.read_connection(slot, user_runtime::ticks()),
         }
     }
 }
@@ -256,7 +309,15 @@ impl Service {
                 self.resolver.next_deadline(),
             ],
         };
-        pings.chain(others.into_iter().flatten()).min()
+        let connections = self
+            .connections
+            .iter()
+            .filter_map(connections::Slot::next_deadline)
+            .filter(|_| !self.device.failed);
+        pings
+            .chain(others.into_iter().flatten())
+            .chain(connections)
+            .min()
     }
 
     /// Reads waiting frames into the stack, and answers requests whose
@@ -310,6 +371,14 @@ impl Service {
                     self.finish_lookup(slot, resolve_reply(outcome));
                 }
             }
+            Event::Segment { from, segment } => {
+                // The segment borrows the frame: hand it over here, and
+                // move the connection on below.
+                let slot = connections::segment_arrives(&mut self.connections, from, &segment, now);
+                if let Some(slot) = slot {
+                    self.step_connection(slot, now);
+                }
+            }
             Event::Handled | Event::Dropped(_) => {}
         }
     }
@@ -328,6 +397,7 @@ impl Service {
                 for index in 0..MAX_CLIENTS {
                     self.fail_lookup(index, Status::NotConfigured);
                 }
+                self.end_connections(Status::NotConfigured);
             }
             None => {}
         }
@@ -425,6 +495,7 @@ impl Service {
                     endpoint,
                     ping: None,
                     resolving: false,
+                    opening: false,
                 });
             }
             // Closing it is the refusal: the client sees PeerClosed.
@@ -448,11 +519,19 @@ impl Service {
                     return;
                 }
             };
-        // Requests carry no handles.
-        close_all(handles.get(..count).unwrap_or(&[]));
         let bytes = message.get(..length).unwrap_or(&[]);
+        let now = user_runtime::ticks();
+        // `OPEN` carries exactly one handle: the connection's channel. No
+        // other request carries any.
+        if let (Ok(Request::Open { to, port, timeout }), 1) = (Request::decode(bytes), count) {
+            if let Some(reply) = self.start_open(index, handles[0], to, port, timeout, now) {
+                self.reply(index, &reply.encode());
+            }
+            return;
+        }
+        close_all(handles.get(..count).unwrap_or(&[]));
         let request = match Request::decode(bytes) {
-            Ok(request) if count == 0 => request,
+            Ok(request) if count == 0 && !matches!(request, Request::Open { .. }) => request,
             decoded => {
                 let status = decoded.err().unwrap_or(Status::BadRequest);
                 self.reply(
@@ -462,7 +541,6 @@ impl Service {
                 return;
             }
         };
-        let now = user_runtime::ticks();
         match request {
             Request::Status => {
                 let mut out = [0u8; MAX_MESSAGE];
@@ -500,6 +578,13 @@ impl Service {
                     self.reply(index, &reply.encode());
                 }
             }
+            Request::Connections => {
+                let mut out = [0u8; MAX_MESSAGE];
+                let length = self.connections_reply().encode(&mut out);
+                self.reply(index, out.get(..length).unwrap_or(&[]));
+            }
+            // Started above, with its handle, or refused.
+            Request::Open { .. } => {}
         }
     }
 
@@ -587,6 +672,9 @@ impl Service {
     /// Time and device state move every request on: timeouts, a failed
     /// device, addresses resolved or failed.
     fn advance(&mut self, now: u64) {
+        if self.device.failed {
+            self.end_connections(Status::DeviceFailed);
+        }
         for index in 0..MAX_CLIENTS {
             if self.device.failed {
                 self.fail_lookup(index, Status::DeviceFailed);
@@ -684,6 +772,7 @@ impl Service {
             if let Some(port) = self.resolver.cancel(index) {
                 self.stack.unbind(port);
             }
+            self.cancel_opens(index);
         }
     }
 }

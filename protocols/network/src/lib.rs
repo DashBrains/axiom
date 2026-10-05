@@ -1,6 +1,7 @@
 //! The network service's client protocol, version 1 (M20, ADR 0024;
-//! `CONFIG`, `RESOLVE`, and statuses 8–12 added in M21, ADR 0025, without
-//! changing earlier messages).
+//! `CONFIG`, `RESOLVE`, and statuses 8–12 added in M21, ADR 0025; `OPEN`,
+//! `CONNECTIONS`, statuses 13–14, and the [`stream`] messages in M22, ADR
+//! 0026; none of them changes an earlier message).
 //!
 //! - **Reaching the service:** as with every boot service (ADR 0021), a
 //!   client sends `[VERSION, CONNECT]` with one end of a fresh channel
@@ -22,7 +23,9 @@
 //!     `PeerClosed`;
 //!   - a failed device is reported (`DeviceFailed`), never waited on.
 //!
-//! Requests carry no handles; every number is little-endian.
+//! Requests carry no handles, except `OPEN`, which carries exactly one:
+//! the service's end of the connection's own channel. Every number is
+//! little-endian.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -41,6 +44,12 @@ pub const PING: u8 = 3;
 pub const CONFIG: u8 = 4;
 /// The IPv4 address of a name (DNS A records, through a cache).
 pub const RESOLVE: u8 = 5;
+/// A TCP connection, carried on its own channel ([`stream`]).
+pub const OPEN: u8 = 6;
+/// The TCP counters and connections.
+pub const CONNECTIONS: u8 = 7;
+/// TCP connections at once.
+pub const MAX_CONNECTIONS: usize = 2;
 
 /// Every message fits one channel message.
 pub const MAX_MESSAGE: usize = abi::channel::MAX_BYTES;
@@ -84,6 +93,10 @@ pub enum Status {
     BadResponse = 11,
     /// The name exists, but has no IPv4 address.
     NoAddress = 12,
+    /// The peer refused the connection (a RST answered the SYN).
+    Refused = 13,
+    /// The peer reset the connection.
+    Reset = 14,
 }
 
 impl Status {
@@ -102,6 +115,8 @@ impl Status {
             10 => Self::ServerFailure,
             11 => Self::BadResponse,
             12 => Self::NoAddress,
+            13 => Self::Refused,
+            14 => Self::Reset,
             _ => return None,
         })
     }
@@ -121,6 +136,16 @@ pub enum Request<'a> {
         data: &'a [u8],
     },
     Config,
+    /// `[VERSION, OPEN, to (4), port (2), timeout (4)]`, with one handle:
+    /// the service's end of a fresh channel (`READ` and `WRITE`) that will
+    /// carry the connection.
+    Open {
+        to: [u8; 4],
+        port: u16,
+        /// Ticks to wait for the connection, 1 to [`MAX_PING_TIMEOUT`].
+        timeout: u32,
+    },
+    Connections,
     /// `[VERSION, RESOLVE, timeout (4), name...]`.
     Resolve {
         /// Ticks, 1 to [`MAX_PING_TIMEOUT`].
@@ -158,6 +183,17 @@ impl<'a> Request<'a> {
                 out[1] = CONFIG;
                 2
             }
+            Self::Open { to, port, timeout } => {
+                out[1] = OPEN;
+                out[2..6].copy_from_slice(&to);
+                out[6..8].copy_from_slice(&port.to_le_bytes());
+                out[8..12].copy_from_slice(&timeout.to_le_bytes());
+                12
+            }
+            Self::Connections => {
+                out[1] = CONNECTIONS;
+                2
+            }
             Self::Resolve { timeout, name } => {
                 out[1] = RESOLVE;
                 out[2..6].copy_from_slice(&timeout.to_le_bytes());
@@ -190,6 +226,19 @@ impl<'a> Request<'a> {
                 })
             }
             [_, CONFIG] => Ok(Self::Config),
+            [_, CONNECTIONS] => Ok(Self::Connections),
+            [_, OPEN, a, b, c, d, p0, p1, t0, t1, t2, t3] => {
+                let port = u16::from_le_bytes([*p0, *p1]);
+                let timeout = u32::from_le_bytes([*t0, *t1, *t2, *t3]);
+                if port == 0 || !(1..=MAX_PING_TIMEOUT).contains(&timeout) {
+                    return Err(Status::BadRequest);
+                }
+                Ok(Self::Open {
+                    to: [*a, *b, *c, *d],
+                    port,
+                    timeout,
+                })
+            }
             [_, RESOLVE, ..] if bytes.len() > RESOLVE_HEADER => {
                 let timeout = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
                 let name = &bytes[RESOLVE_HEADER..];
@@ -546,6 +595,239 @@ impl ResolveReply {
             ttl: u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
             cached: bytes[11] == 1,
             problem: Problem::from_code(bytes[12])?,
+        })
+    }
+}
+
+/// The reply to [`Request::Open`], once the connection is established or
+/// has failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenReply {
+    pub status: Status,
+    /// Our port, and the MSS the peer allows.
+    pub local_port: u16,
+    pub mss: u16,
+}
+
+impl OpenReply {
+    pub const SIZE: usize = 7;
+
+    pub const fn failed(status: Status) -> Self {
+        Self {
+            status,
+            local_port: 0,
+            mss: 0,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[..3].copy_from_slice(&[VERSION, OPEN, self.status as u8]);
+        out[3..5].copy_from_slice(&self.local_port.to_le_bytes());
+        out[5..7].copy_from_slice(&self.mss.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
+        if bytes[..2] != [VERSION, OPEN] {
+            return None;
+        }
+        Some(Self {
+            status: Status::from_code(bytes[2])?,
+            local_port: u16::from_le_bytes([bytes[3], bytes[4]]),
+            mss: u16::from_le_bytes([bytes[5], bytes[6]]),
+        })
+    }
+}
+
+/// The messages on a connection's own channel. Each starts with its kind.
+///
+/// - **From the client:** `[DATA, bytes...]` (1 to [`stream::MAX_DATA`]
+///   bytes to send); `[SHUTDOWN]` (no more to send: our FIN). Closing its
+///   end aborts the connection (a RST).
+/// - **From the service:** `[DATA, bytes...]` (received bytes, in order);
+///   then exactly one `[CLOSE, status]`, after which the service closes
+///   its end: `Ok` once the peer has closed and everything was delivered,
+///   or why it ended (`Reset`, `TimedOut`, `DeviceFailed`, ...).
+/// - **Backpressure:** each direction is the channel's queue (4
+///   messages). The service reads a client's data only while the
+///   connection's send buffer has room, so the client's `send` is `Busy`
+///   when it gets ahead; and it delivers received data only while the
+///   client's queue has room, so TCP's window closes when the client
+///   does not read.
+pub mod stream {
+    use super::{MAX_MESSAGE, Status};
+
+    pub const DATA: u8 = 1;
+    pub const SHUTDOWN: u8 = 2;
+    pub const CLOSE: u8 = 3;
+    /// Data bytes in one message.
+    pub const MAX_DATA: usize = MAX_MESSAGE - 1;
+
+    pub fn close(status: Status) -> [u8; 2] {
+        [CLOSE, status as u8]
+    }
+}
+
+/// A TCP connection's state (RFC 9293), as `CONNECTIONS` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TcpState {
+    Closed = 0,
+    SynSent = 1,
+    Established = 2,
+    FinWait1 = 3,
+    FinWait2 = 4,
+    Closing = 5,
+    TimeWait = 6,
+    CloseWait = 7,
+    LastAck = 8,
+}
+
+impl TcpState {
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Closed,
+            1 => Self::SynSent,
+            2 => Self::Established,
+            3 => Self::FinWait1,
+            4 => Self::FinWait2,
+            5 => Self::Closing,
+            6 => Self::TimeWait,
+            7 => Self::CloseWait,
+            8 => Self::LastAck,
+            _ => return None,
+        })
+    }
+}
+
+/// The TCP counters since the service started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpCounters {
+    pub opened: u32,
+    pub established: u32,
+    pub refused: u32,
+    pub reset: u32,
+    pub timed_out: u32,
+    /// Ended by their client (a RST sent).
+    pub aborted: u32,
+    pub retransmissions: u32,
+    pub segments_in: u32,
+    pub segments_out: u32,
+    /// Segments dropped by validation (window, ACK, RST, SYN, order).
+    pub invalid: u32,
+}
+
+impl TcpCounters {
+    const WORDS: usize = 10;
+
+    fn words(&self) -> [u32; Self::WORDS] {
+        [
+            self.opened,
+            self.established,
+            self.refused,
+            self.reset,
+            self.timed_out,
+            self.aborted,
+            self.retransmissions,
+            self.segments_in,
+            self.segments_out,
+            self.invalid,
+        ]
+    }
+
+    fn from_words(w: [u32; Self::WORDS]) -> Self {
+        Self {
+            opened: w[0],
+            established: w[1],
+            refused: w[2],
+            reset: w[3],
+            timed_out: w[4],
+            aborted: w[5],
+            retransmissions: w[6],
+            segments_in: w[7],
+            segments_out: w[8],
+            invalid: w[9],
+        }
+    }
+}
+
+/// One connection in a `CONNECTIONS` reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionEntry {
+    pub state: TcpState,
+    pub local_port: u16,
+    pub remote: [u8; 4],
+    pub remote_port: u16,
+    /// Bytes sent (retransmissions not counted) and received.
+    pub sent: u32,
+    pub received: u32,
+}
+
+/// The reply to [`Request::Connections`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionsReply {
+    pub counters: TcpCounters,
+    pub connections: [Option<ConnectionEntry>; MAX_CONNECTIONS],
+}
+
+impl ConnectionsReply {
+    const FIXED: usize = 3 + TcpCounters::WORDS * 4 + 1;
+    const ENTRY: usize = 17;
+
+    pub fn encode(&self, out: &mut [u8; MAX_MESSAGE]) -> usize {
+        out[..3].copy_from_slice(&[VERSION, CONNECTIONS, Status::Ok as u8]);
+        let (words, _) = out[3..3 + TcpCounters::WORDS * 4].as_chunks_mut::<4>();
+        for (slot, word) in words.iter_mut().zip(self.counters.words()) {
+            *slot = word.to_le_bytes();
+        }
+        let mut at = Self::FIXED;
+        let mut count = 0u8;
+        for entry in self.connections.iter().flatten() {
+            out[at] = entry.state as u8;
+            out[at + 1..at + 3].copy_from_slice(&entry.local_port.to_le_bytes());
+            out[at + 3..at + 7].copy_from_slice(&entry.remote);
+            out[at + 7..at + 9].copy_from_slice(&entry.remote_port.to_le_bytes());
+            out[at + 9..at + 13].copy_from_slice(&entry.sent.to_le_bytes());
+            out[at + 13..at + 17].copy_from_slice(&entry.received.to_le_bytes());
+            at += Self::ENTRY;
+            count += 1;
+        }
+        out[Self::FIXED - 1] = count;
+        at
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let fixed = bytes.get(..Self::FIXED)?;
+        if fixed[..3] != [VERSION, CONNECTIONS, Status::Ok as u8] {
+            return None;
+        }
+        let count = usize::from(fixed[Self::FIXED - 1]);
+        if count > MAX_CONNECTIONS || bytes.len() != Self::FIXED + count * Self::ENTRY {
+            return None;
+        }
+        let mut words = [0u32; TcpCounters::WORDS];
+        let (chunks, _) = fixed[3..3 + TcpCounters::WORDS * 4].as_chunks::<4>();
+        for (word, chunk) in words.iter_mut().zip(chunks) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        let mut connections = [None; MAX_CONNECTIONS];
+        let (entries, _) = bytes[Self::FIXED..].as_chunks::<{ Self::ENTRY }>();
+        for (slot, e) in connections.iter_mut().zip(entries) {
+            let long = |at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]);
+            *slot = Some(ConnectionEntry {
+                state: TcpState::from_code(e[0])?,
+                local_port: u16::from_le_bytes([e[1], e[2]]),
+                remote: [e[3], e[4], e[5], e[6]],
+                remote_port: u16::from_le_bytes([e[7], e[8]]),
+                sent: long(9),
+                received: long(13),
+            });
+        }
+        Some(Self {
+            counters: TcpCounters::from_words(words),
+            connections,
         })
     }
 }

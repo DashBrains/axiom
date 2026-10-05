@@ -30,7 +30,7 @@ mod ipc;
 mod memory;
 #[cfg(feature = "test-net")]
 mod net;
-#[cfg(any(feature = "test-netd", feature = "test-dns"))]
+#[cfg(any(feature = "test-netd", feature = "test-dns", feature = "test-tcp"))]
 mod netclient;
 #[cfg(feature = "test-netd")]
 mod netd;
@@ -47,7 +47,8 @@ mod process;
     feature = "test-services",
     feature = "test-net",
     feature = "test-netd",
-    feature = "test-dns"
+    feature = "test-dns",
+    feature = "test-tcp"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -56,6 +57,8 @@ mod sched;
 mod services;
 #[cfg(feature = "test-spawn")]
 mod spawn;
+#[cfg(feature = "test-tcp")]
+mod tcp;
 #[cfg(feature = "test-timer")]
 mod timer;
 #[cfg(feature = "test-user")]
@@ -81,7 +84,8 @@ use crate::console::println;
     feature = "test-services",
     feature = "test-net",
     feature = "test-netd",
-    feature = "test-dns"
+    feature = "test-dns",
+    feature = "test-tcp"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -114,7 +118,8 @@ pub struct Counts {
     feature = "test-services",
     feature = "test-net",
     feature = "test-netd",
-    feature = "test-dns"
+    feature = "test-dns",
+    feature = "test-tcp"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -168,7 +173,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-services") as usize
     + cfg!(feature = "test-net") as usize
     + cfg!(feature = "test-netd") as usize
-    + cfg!(feature = "test-dns") as usize;
+    + cfg!(feature = "test-dns") as usize
+    + cfg!(feature = "test-tcp") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -230,6 +236,8 @@ pub fn run() -> ! {
     netd::run();
     #[cfg(feature = "test-dns")]
     dns::run();
+    #[cfg(feature = "test-tcp")]
+    tcp::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

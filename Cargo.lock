@@ -542,6 +542,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-nc"
+version = "0.1.0"
+dependencies = [
+ "net-protocol",
+ "user-runtime",
+]
+
+[[package]]
 name = "user-net"
 version = "0.1.0"
 dependencies = [

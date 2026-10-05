@@ -1,6 +1,7 @@
-//! The network service's protocol layers (M20–M21, ADR 0024, ADR 0025):
-//! Ethernet II, ARP, IPv4, ICMP echo, and UDP for one interface, with the
-//! DHCP and DNS clients the service runs over UDP ([`dhcp`], [`dns`]).
+//! The network service's protocol layers (M20–M22; ADR 0024, ADR 0025,
+//! ADR 0026): Ethernet II, ARP, IPv4, ICMP echo, UDP, and TCP for one
+//! interface, with the DHCP and DNS clients the service runs over UDP
+//! ([`dhcp`], [`dns`]) and the TCP client's connections ([`tcp`]).
 //!
 //! - **No allocation:** every table is a fixed array, and frames are built
 //!   in one transmit buffer inside the [`Stack`].
@@ -16,7 +17,8 @@
 //!   only UDP broadcasts.
 //! - **Scope:** on-link destinations only (no routing), no fragments (they
 //!   are dropped), no IPv6 or multicast. The only broadcast is the limited
-//!   one (`255.255.255.255`), for UDP to a bound port.
+//!   one (`255.255.255.255`), for UDP to a bound port. TCP segments reach
+//!   only bound ports (no listener, and no RST for others).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -26,6 +28,7 @@ pub mod dns;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
+pub mod tcp;
 pub mod udp;
 
 pub use net_protocol::{Counters, DropReason};
@@ -44,6 +47,8 @@ pub const MAX_ECHO_DATA: usize = MAX_FRAME - ethernet::HEADER - ipv4::HEADER - i
 pub const MAX_UDP_DATA: usize = MAX_FRAME - ethernet::HEADER - ipv4::HEADER - udp::HEADER;
 /// UDP ports bound at once.
 pub const UDP_PORTS: usize = 8;
+/// TCP ports bound at once (one per connection).
+pub const TCP_PORTS: usize = 4;
 
 /// Where frames go: the network device, or a test's capture.
 pub trait Link {
@@ -94,6 +99,11 @@ pub enum Event<'a> {
         ttl: u8,
         data: &'a [u8],
     },
+    /// A TCP segment for a bound port.
+    Segment {
+        from: Ipv4Address,
+        segment: tcp::Segment<'a>,
+    },
     /// A UDP datagram for a bound port.
     Datagram {
         from: Ipv4Address,
@@ -133,6 +143,7 @@ pub struct Stack {
     config: Config,
     configured: bool,
     ports: [Option<u16>; UDP_PORTS],
+    tcp_ports: [Option<u16>; TCP_PORTS],
     arp: arp::Cache,
     counters: Counters,
     ident: u16,
@@ -146,6 +157,7 @@ impl Stack {
             config,
             configured: true,
             ports: [None; UDP_PORTS],
+            tcp_ports: [None; TCP_PORTS],
             arp: arp::Cache::new(),
             counters: Counters {
                 received: 0,
@@ -175,6 +187,11 @@ impl Stack {
 
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// Sets the interface's MAC (a stack built before the device is known).
+    pub fn set_mac(&mut self, mac: Mac) {
+        self.config.mac = mac;
     }
 
     pub fn is_configured(&self) -> bool {
@@ -218,6 +235,28 @@ impl Stack {
 
     pub fn unbind(&mut self, port: u16) {
         for slot in &mut self.ports {
+            if *slot == Some(port) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Delivers segments for TCP `port`, like [`Stack::bind`] for UDP.
+    pub fn bind_tcp(&mut self, port: u16) -> bool {
+        if port == 0 || self.tcp_ports.contains(&Some(port)) {
+            return false;
+        }
+        match self.tcp_ports.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => {
+                *slot = Some(port);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn unbind_tcp(&mut self, port: u16) {
+        for slot in &mut self.tcp_ports {
             if *slot == Some(port) {
                 *slot = None;
             }
@@ -347,7 +386,23 @@ impl Stack {
         match packet.protocol {
             ipv4::PROTOCOL_ICMP => self.icmp_in(frame, &packet, link),
             ipv4::PROTOCOL_UDP => self.udp_in(&packet, broadcast),
+            ipv4::PROTOCOL_TCP if to_us => self.tcp_in(&packet),
             _ => Event::Dropped(DropReason::Unsupported),
+        }
+    }
+
+    fn tcp_in<'a>(&mut self, packet: &ipv4::Packet<'a>) -> Event<'a> {
+        let segment = match tcp::parse(packet.source, packet.destination, packet.payload) {
+            Ok(segment) => segment,
+            Err(reason) => return Event::Dropped(reason),
+        };
+        // No listener: a segment for no connection is dropped (no RST).
+        if !self.tcp_ports.contains(&Some(segment.destination_port)) {
+            return Event::Dropped(DropReason::NotForUs);
+        }
+        Event::Segment {
+            from: packet.source,
+            segment,
         }
     }
 
@@ -474,9 +529,55 @@ impl Stack {
         }
     }
 
+    /// Sends `payload` as an IPv4 packet of `protocol` to an on-link `to`,
+    /// resolved like a ping (a TCP segment, already checksummed).
+    pub fn send_ipv4(
+        &mut self,
+        to: Ipv4Address,
+        protocol: u8,
+        payload: &[u8],
+        now: Ticks,
+        link: &mut impl Link,
+    ) -> Result<Sent, SendError> {
+        let mac = match self.resolve(to, now, link)? {
+            Some(mac) => mac,
+            None => return Ok(Sent::AwaitingArp),
+        };
+        let source = self.config.address;
+        let length = ethernet::HEADER + ipv4::HEADER + payload.len();
+        let Some((header, rest)) = self.tx.split_first_chunk_mut::<{ ethernet::HEADER }>() else {
+            return Err(SendError::SendFailed);
+        };
+        ethernet::write_header(header, mac, self.config.mac, ethernet::TYPE_IPV4);
+        let Some((ip, body)) = rest.split_first_chunk_mut::<{ ipv4::HEADER }>() else {
+            return Err(SendError::SendFailed);
+        };
+        let Some(body) = body.get_mut(..payload.len()) else {
+            return Err(SendError::SendFailed);
+        };
+        body.copy_from_slice(payload);
+        self.ident = self.ident.wrapping_add(1);
+        ipv4::write_header(
+            ip,
+            &ipv4::Header {
+                source,
+                destination: to,
+                protocol,
+                ttl: TTL,
+                ident: self.ident,
+                payload: payload.len(),
+            },
+        );
+        if self.transmit(length, link) {
+            Ok(Sent::Now)
+        } else {
+            Err(SendError::SendFailed)
+        }
+    }
+
     /// The MAC for an on-link `to`: `Some` once resolved, `None` while ARP
     /// works on it (a request is sent when this starts it).
-    fn resolve(
+    pub fn resolve(
         &mut self,
         to: Ipv4Address,
         now: Ticks,

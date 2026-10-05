@@ -173,8 +173,10 @@ fn respond_arp(guest_mac: [u8; 6], payload: &[u8]) -> Response {
     }
 }
 
-fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
-    let bad = |what: &str| Response::line(format!("bad ipv4 from the guest: {what}"));
+/// The checks of every IPv4 header from the guest; `Some` with the report
+/// if one fails.
+pub fn check_header(packet: &[u8]) -> Option<Response> {
+    let bad = |what: &str| Some(Response::line(format!("bad ipv4 from the guest: {what}")));
     if packet.len() < 20 || packet[0] != 0x45 {
         return bad("header");
     }
@@ -188,9 +190,18 @@ fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
     if packet[6..8] != [0x40, 0] || packet[8] != 64 {
         return bad("flags or ttl");
     }
+    None
+}
+
+fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
+    let bad = |what: &str| Response::line(format!("bad ipv4 from the guest: {what}"));
+    if let Some(report) = check_header(packet) {
+        return report;
+    }
     match packet[9] {
         1 => {}
         17 => return crate::services::respond_udp(guest_mac, packet),
+        // TCP needs the endpoint's state (`Peer::handle`).
         _ => return bad("protocol"),
     }
     if packet[12..16] != GUEST_IP || packet[16..20] != PEER_IP {
@@ -318,7 +329,7 @@ pub fn malformed(guest_mac: [u8; 6]) -> Vec<Vec<u8>> {
         ethernet(guest_mac, TYPE_ARP, &bad_arp),
         // not-for-us: another IPv4 destination
         to_guest(&ipv4(PEER_IP, [10, 0, 2, 99], 1, &icmp(912))),
-        // unsupported: TCP
-        to_guest(&ipv4(PEER_IP, GUEST_IP, 6, &icmp(913))),
+        // unsupported: an unassigned protocol
+        to_guest(&ipv4(PEER_IP, GUEST_IP, 99, &icmp(913))),
     ]
 }

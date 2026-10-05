@@ -85,6 +85,9 @@ reads its log afterwards.
   can drop a chosen segment, so retransmission is tested deterministically.
   *Rejected: slirp for TCP.* It cannot inject loss, and its DNS forwards
   to the host's resolver.
+  *Done in M22* (`tools/netpeer/src/tcp.rs`, ADR 0026): one scripted
+  behavior per port (echo, bulk, a dropped segment, reset, silence,
+  invalid segments, a zero window, refusal).
 - **M23 (HTTP) and M24 (TLS):** decided at M22's revision, between two
   options; both are hermetic:
   - extending `netpeer`'s TCP endpoint to serve fixed HTTP responses and

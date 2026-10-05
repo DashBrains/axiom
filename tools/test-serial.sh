@@ -94,12 +94,21 @@
 #                 every refusal (NXDOMAIN, no address, server failure,
 #                 truncated, oversized, and looping responses, another
 #                 ID, silence); exact counters; counts at baseline (33)
+#   tcp           the network service's TCP client (M22) against netpeer's
+#                 scripted ports: 3,000 bytes echoed, a dropped segment
+#                 retransmitted, a 10,000-byte transfer held back by a
+#                 closed window and then read whole, a zero window making
+#                 sends Busy, refused, silent, and reset ports, invalid
+#                 segments dropped and counted, two connections at once and
+#                 a third refused, cancellation by closing; counts at
+#                 baseline (33)
 #   ping          interactive: `ping` through `sh` reaches netpeer through
 #                 the network service (slot 3), at the address DHCP gave;
 #                 an unreachable host, an address off the network, and bad
 #                 arguments; `net` shows the lease, and `host` resolves a
 #                 name, then from the cache, and refuses a missing and an
-#                 invalid one; the object counts are the same before and
+#                 invalid one; `nc` echoes a line over TCP and reports a
+#                 refused port; the object counts are the same before and
 #                 after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
@@ -151,14 +160,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -225,7 +234,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | dns | ping) return 0 ;;
+        net | netd | dns | tcp | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -571,6 +580,8 @@ readonly ping_steps=(
     'u:host peer.axiom.test'
     'u:host nope.axiom.test'
     'u:host bad..name'
+    'u:nc peer.axiom.test 7 hello over tcp'
+    'u:nc 10.0.2.2 9999'
     'x:exit'
     'k:objects'
 )
@@ -656,6 +667,14 @@ expect_peer_lines() {
     count="$(grep -c -x -E -- "$1" "target/test-netpeer-$session.log" 2>/dev/null || true)"
     if [[ "${count:-0}" != "$2" ]]; then
         fail_case "netpeer: expected $2 line(s) matching '$1', found ${count:-0}"
+    fi
+}
+
+# expect_peer_seen REGEX: netpeer's log has at least one whole line
+# matching REGEX (for counts that depend on timing).
+expect_peer_seen() {
+    if ! grep -q -x -E -- "$1" "target/test-netpeer-$session.log" 2>/dev/null; then
+        fail_case "netpeer: no line matching '$1'"
     fi
 }
 
@@ -1061,6 +1080,9 @@ check_case() {
             expect_lines '^peer\.axiom\.test has address 10\.0\.2\.2 \(cached, ttl [0-9]+ s\)$' 1
             expect_next '^axiom\$ host nope\.axiom\.test$' 'host: nope.axiom.test: not found' 'sh: host exited with 1'
             expect_next '^axiom\$ host bad\.\.name$' 'host: bad..name: not a valid name' 'sh: host exited with 1'
+            expect_next '^axiom\$ nc peer\.axiom\.test 7 hello over tcp$' 'hello over tcp'
+            expect_next '^axiom\$ nc 10\.0\.2\.2 9999$' 'nc: 10.0.2.2 9999: connection refused' 'sh: nc exited with 1'
+            expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
             expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
@@ -1071,6 +1093,31 @@ check_case() {
             expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
             expect_peer_lines 'dns query peer.axiom.test -> 10.0.2.2' 1
             expect_peer_lines 'dns query nope.axiom.test -> nxdomain' 1
+            expect_peer_lines 'tcp closed \(port 7, 15 bytes in, 15 out\)' 1
+            expect_peer_lines 'tcp syn to 9999: refused' 1
+            expect_clean_peer
+            ;;
+        tcp)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*tcp: .* ok$' 20
+            expect_lines '^test tcp: 20 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The peer's side of every connection.
+            expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 3
+            expect_peer_lines 'tcp closed \(port 7, 3000 bytes in, 3000 out\)' 1
+            expect_peer_lines 'tcp lossy: dropped seq 0 len 21' 1
+            expect_peer_lines 'tcp lossy: retransmission seq 0 len 21' 1
+            expect_peer_seen 'tcp window 0 from guest'
+            expect_peer_seen 'tcp window open from guest'
+            expect_peer_lines 'tcp bulk: 10000 bytes sent' 1
+            expect_peer_lines 'tcp closed \(port 19, 0 bytes in, 10000 out\)' 1
+            expect_peer_lines 'tcp syn to 9999: refused' 1
+            expect_peer_lines 'tcp syn to 2002: ignored' 3
+            expect_peer_lines 'tcp reset: sent rst' 1
+            expect_peer_lines 'tcp invalid: sent 4 invalid segments' 1
+            expect_peer_lines 'tcp closed \(port 2003, 2 bytes in, 3 out\)' 1
+            expect_peer_lines 'tcp rst from guest \(port 7\)' 2
+            expect_peer_lines 'tcp syn to 2004 from .*' 1
             expect_clean_peer
             ;;
         dns)

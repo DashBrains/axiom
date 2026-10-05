@@ -63,7 +63,8 @@ Questions this milestone had to settle:
 - **Connecting:** as with `wcd` (ADR 0021), `[1, CONNECT]` and one channel
   end go to the connect endpoint. A refused connection is closed
   (`PeerClosed`). There are at most 6 clients: `wait_any`'s 8 handles,
-  less the device and the connect endpoint.
+  less the device and the connect endpoint. *Amended in M22* (ADR 0026):
+  4 clients, since two handles now go to TCP connections' channels.
 - **One request at a time per client.** A client with a request in
   progress (a ping waiting for ARP or its reply) leaves the service's wait
   set until it is answered. Its further requests wait in its channel's

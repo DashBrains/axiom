@@ -192,10 +192,9 @@ fn resolve_and_config_replies_round_trip() {
     let mut broken = reply.encode();
     broken[12] = 9;
     assert_eq!(ResolveReply::decode(&broken), None);
-    for code in 8..=12 {
+    for code in 8..=14 {
         assert_eq!(Status::from_code(code).map(|s| s as u8), Some(code));
     }
-    assert_eq!(Status::from_code(13), None);
 
     let dns_counters = DnsCounters {
         queries: 5,
@@ -229,4 +228,76 @@ fn resolve_and_config_replies_round_trip() {
     broken[3] = 6;
     assert_eq!(ConfigReply::decode(&broken), None);
     assert!(DhcpState::Renewing.configured() && !DhcpState::Requesting.configured());
+}
+
+#[test]
+fn open_and_connections_round_trip_and_are_checked() {
+    let mut out = [0u8; MAX_MESSAGE];
+    let open = Request::Open {
+        to: [10, 0, 2, 2],
+        port: 7,
+        timeout: 500,
+    };
+    let length = open.encode(&mut out);
+    assert_eq!(&out[..length], &[1, OPEN, 10, 0, 2, 2, 7, 0, 0xf4, 1, 0, 0]);
+    assert_eq!(Request::decode(&out[..length]), Ok(open));
+    let length = Request::Connections.encode(&mut out);
+    assert_eq!(Request::decode(&out[..length]), Ok(Request::Connections));
+    for bad in [
+        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 1, 0, 0],
+        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 1, 0, 0, 0, 0],
+        vec![1, OPEN, 10, 0, 2, 2, 0, 0, 1, 0, 0, 0],
+        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 0, 0, 0, 0],
+        vec![1, CONNECTIONS, 0],
+    ] {
+        assert_eq!(Request::decode(&bad), Err(Status::BadRequest), "{bad:?}");
+    }
+    let reply = OpenReply {
+        status: Status::Ok,
+        local_port: 49200,
+        mss: 1460,
+    };
+    assert_eq!(OpenReply::decode(&reply.encode()), Some(reply));
+    assert_eq!(
+        OpenReply::decode(&OpenReply::failed(Status::Refused).encode()).map(|r| r.status),
+        Some(Status::Refused)
+    );
+    assert_eq!(Status::from_code(14), Some(Status::Reset));
+    assert_eq!(Status::from_code(15), None);
+    assert_eq!(stream::close(Status::Reset), [stream::CLOSE, 14]);
+    assert_eq!(stream::MAX_DATA, 255);
+
+    let entry = ConnectionEntry {
+        state: TcpState::Established,
+        local_port: 49200,
+        remote: [10, 0, 2, 2],
+        remote_port: 7,
+        sent: 3000,
+        received: 2999,
+    };
+    let connections = ConnectionsReply {
+        counters: TcpCounters {
+            opened: 1,
+            retransmissions: 2,
+            invalid: 3,
+            ..TcpCounters::default()
+        },
+        connections: [
+            Some(entry),
+            Some(ConnectionEntry {
+                state: TcpState::TimeWait,
+                ..entry
+            }),
+        ],
+    };
+    let length = connections.encode(&mut out);
+    assert_eq!(ConnectionsReply::decode(&out[..length]), Some(connections));
+    let empty = ConnectionsReply {
+        counters: TcpCounters::default(),
+        connections: [None; MAX_CONNECTIONS],
+    };
+    let length = empty.encode(&mut out);
+    assert_eq!(ConnectionsReply::decode(&out[..length]), Some(empty));
+    out[length - 1] = 3;
+    assert_eq!(ConnectionsReply::decode(&out[..length]), None);
 }

@@ -120,3 +120,79 @@ pub fn idle(ticks: u64) {
         scheduler::kernel_yield();
     }
 }
+
+/// Opens a connection to `to:port` through `channel`: the status, and the
+/// client's end of the connection's channel (closed unless `Ok`).
+#[cfg(feature = "test-tcp")]
+pub fn open(
+    p: &mut Proxy,
+    channel: Handle,
+    to: [u8; 4],
+    port: u16,
+    timeout: u32,
+) -> (net_protocol::OpenReply, Handle) {
+    let (mine, theirs) = p.channel().expect("channel");
+    let request = Request::Open { to, port, timeout };
+    p.send(channel, &encode(&request), &[(theirs, RW)])
+        .expect("open");
+    p.close(theirs).expect("close");
+    let bytes = reply(p, channel).expect("open reply");
+    let reply = net_protocol::OpenReply::decode(&bytes)
+        .or_else(|| net_protocol::reply_status(&bytes).map(net_protocol::OpenReply::failed))
+        .expect("an open reply");
+    (reply, mine)
+}
+
+/// Sends `data` on a connection in `stream` messages, waiting while the
+/// service has no room.
+#[cfg(feature = "test-tcp")]
+pub fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
+    for chunk in data.chunks(250) {
+        let mut message = alloc::vec![net_protocol::stream::DATA];
+        message.extend_from_slice(chunk);
+        let deadline = clock::ticks() + PATIENCE;
+        loop {
+            match p.send(connection, &message, &[]) {
+                Ok(()) => break,
+                Err(AxiomError::Busy) if clock::ticks() < deadline => idle(1),
+                Err(error) => panic!("send: {error:?}"),
+            }
+        }
+    }
+}
+
+/// Reads a connection until `length` bytes have come, or it ends.
+/// Returns the bytes and the `CLOSE` status, if one came.
+#[cfg(feature = "test-tcp")]
+pub fn read_data(
+    p: &mut Proxy,
+    connection: Handle,
+    length: usize,
+) -> (Vec<u8>, Option<net_protocol::Status>) {
+    let mut data = Vec::new();
+    while data.len() < length {
+        let Ok(message) = reply(p, connection) else {
+            return (data, None);
+        };
+        match message.split_first() {
+            Some((&net_protocol::stream::DATA, bytes)) => data.extend_from_slice(bytes),
+            Some((&net_protocol::stream::CLOSE, &[code])) => {
+                return (data, net_protocol::Status::from_code(code));
+            }
+            _ => panic!("a bad stream message"),
+        }
+    }
+    (data, None)
+}
+
+/// The next message after the data: the `CLOSE` status.
+#[cfg(feature = "test-tcp")]
+pub fn read_close(p: &mut Proxy, connection: Handle) -> Option<net_protocol::Status> {
+    read_data(p, connection, usize::MAX).1
+}
+
+#[cfg(feature = "test-tcp")]
+pub fn connections(p: &mut Proxy, channel: Handle) -> net_protocol::ConnectionsReply {
+    let bytes = ask(p, channel, &encode(&Request::Connections)).expect("connections");
+    net_protocol::ConnectionsReply::decode(&bytes).expect("a connections reply")
+}

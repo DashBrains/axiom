@@ -487,8 +487,8 @@ fn malformed_frames_are_dropped_by_reason() {
             DropReason::Malformed,
         ),
         (
-            "TCP",
-            frame(&ip_packet(PEER, ADDRESS, 6, &good_icmp)),
+            "an unassigned protocol",
+            frame(&ip_packet(PEER, ADDRESS, 99, &good_icmp)),
             DropReason::Unsupported,
         ),
         (
@@ -905,4 +905,59 @@ fn configured_udp_is_checked_and_delivered() {
         assert!(stack.bind(port));
     }
     assert!(!stack.bind(999));
+}
+
+#[test]
+fn tcp_segments_reach_bound_ports_and_go_out_resolved() {
+    let (mut stack, mut link) = (stack(), Capture::default());
+    let header = tcp::Header {
+        source_port: 7,
+        destination_port: 50000,
+        seq: 1,
+        ack: 2,
+        flags: tcp::ACK,
+        window: 100,
+        mss: None,
+    };
+    let mut segment = [0u8; 64];
+    let length = tcp::write(&mut segment, PEER, ADDRESS, &header, b"hi").unwrap();
+    let frame = |bytes: &[u8]| ethernet(MAC, PEER_MAC, 0x0800, &ip_packet(PEER, ADDRESS, 6, bytes));
+    assert_eq!(
+        stack.receive(&frame(&segment[..length]), 0, &mut link),
+        Event::Dropped(DropReason::NotForUs),
+        "no connection on the port"
+    );
+    assert!(stack.bind_tcp(50000));
+    assert!(!stack.bind_tcp(50000));
+    match stack.receive(&frame(&segment[..length]), 0, &mut link) {
+        Event::Segment { from, segment } => {
+            assert_eq!((from, segment.seq, segment.payload), (PEER, 1, &b"hi"[..]));
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut bad = segment[..length].to_vec();
+    bad[21] ^= 1;
+    assert_eq!(
+        stack.receive(&frame(&bad), 0, &mut link),
+        Event::Dropped(DropReason::Checksum)
+    );
+    assert!(link.frames.is_empty(), "no RST, nothing sent");
+    // Sending waits for ARP, then goes to the resolved MAC.
+    assert_eq!(
+        stack.send_ipv4(PEER, 6, b"segment", 0, &mut link),
+        Ok(Sent::AwaitingArp)
+    );
+    stack.receive(&arp_reply_from_peer(), 1, &mut link);
+    assert_eq!(stack.resolve(PEER, 1, &mut link), Ok(Some(PEER_MAC)));
+    assert_eq!(
+        stack.send_ipv4(PEER, 6, b"segment", 2, &mut link),
+        Ok(Sent::Now)
+    );
+    let sent = link.frames.last().unwrap();
+    assert_eq!(
+        (&sent[..6], sent[23], &sent[34..]),
+        (&PEER_MAC[..], 6, &b"segment"[..])
+    );
+    stack.unbind_tcp(50000);
+    assert!(stack.bind_tcp(50000));
 }

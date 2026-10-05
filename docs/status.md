@@ -1,143 +1,127 @@
 # Axiom status
 
 ## Current milestone
-M21 — UDP, DHCP, and DNS: complete
+M22 — TCP client: complete
 
 ## Verified
-- **Prerequisites** (on `37d2132`): `docs/status.md` recorded M20 complete (commit `411a303`), with `netd` and `ping` passing on macOS and in the Ubuntu 24.04 container (firmware frames classified by `netpeer`). The post-M20 revision listed what M21 inherits: a static address, no broadcast, the one-request model, 256-byte messages, and `netpeer` rejecting UDP.
-- **Acceptance — `tools/test-serial.sh dns`:** pass (33), 21 checks, driven from ring 3 through a syscall proxy speaking the protocol. The peer runs with a 20 s lease.
-  - **DHCP:**
-    - one exchange (1 discover, offer, request, ack) gives state `Bound`, `10.0.2.15/24`, router, DNS, and DHCP server `10.0.2.2`, and a 20 s lease;
-    - a ping to the peer at that address is answered;
-    - at T1 (10 s) the lease is renewed by unicast (`dhcp request 10.0.2.15 (renewing) -> ack` in the peer's log), and the address is kept with more than 10 s left.
-  - **Lookups:**
-    - `peer.axiom.test` resolves to `10.0.2.2` with TTL 60, and `Peer.AXIOM.test` then comes from the cache;
-    - `alias.axiom.test` follows its CNAME to `10.0.2.2`;
-    - `mismatch.axiom.test` first gets a response with another ID, which is ignored, and then the right one (`10.0.2.40`);
-    - `short.axiom.test` (TTL 1) is cached, then asked for again after 150 ticks.
-  - **Refusals:**
-    - `nope` is `NotFound`, `empty` is `NoAddress`, and `servfail` is `ServerFailure`;
-    - `truncated`, `oversized` (678 bytes), and `cyclic` (a compression pointer to itself) are `BadResponse` with their problem;
-    - `silent` times out (`TimedOut`) after at least 300 ticks and three sends;
-    - `a..b`, `under_score.test`, `-dash.test`, and an empty name are refused (`BadRequest`) with no query.
-  - **Clients:** while one client's lookup waits on the silent server, another process's client resolves `alias.axiom.test` from the cache; the first then times out on its own (after two sends in 200 ticks).
-  - **Counters, exact:** 16 queries, 5 answers, 3 cache hits, and 1 each of mismatched, truncated, oversized, malformed, not found, server failure, and no address.
+- **Prerequisites** (on `f5444f9`): `docs/status.md` recorded M21 complete (commit `a877b74`), with `dns`, `netd`, and `ping` passing on macOS and in the Ubuntu 24.04 container. `netd` takes its address from DHCP and resolves names. The post-M21 revision asked for TCP as a host-tested state machine and for an ADR on the stream's data path.
+- **Acceptance — `tools/test-serial.sh tcp`:** pass (33), 20 checks, driven from ring 3 through a syscall proxy against `netpeer`'s scripted TCP endpoint (`10.0.2.2`).
+  - **Exchange:** `OPEN` to port 7 is answered `Ok` with MSS 1460 and a port of at least 49152. 3,000 bytes (three segments, sent in 250-byte messages) come back exactly. After `SHUTDOWN`: `CLOSE Ok`, then the channel closes (`PeerClosed`). Counters: 1 opened, 1 established, 0 retransmissions, 0 invalid.
+  - **Loss:** port 2000 drops the first data segment. The guest retransmits it after its timeout, and the 21 bytes come back whole; exactly 1 retransmission. Peer log: `tcp lossy: dropped seq 0 len 21`, then `tcp lossy: retransmission seq 0 len 21`.
+  - **Receive backpressure:**
+    - port 19's 10,000 bytes, unread for 100 ticks, stop at exactly 4 × 255 + 4,096 = 5,116 bytes (the channel's queue and the receive buffer);
+    - the guest's window closes (`tcp window 0 from guest`);
+    - reading lets all 10,000 bytes through in order (`tcp window open from guest`), then `CLOSE Ok`.
+  - **Failures:**
+    - port 9999 is `Refused` (its channel closed);
+    - port 2002 is `TimedOut` after at least 300 ticks, by the request's deadline (three SYNs);
+    - port 2001's RST ends the connection with `CLOSE Reset`;
+    - port 2003's four invalid segments are dropped and counted (`invalid` +4), and the connection carries on to `ok` and `CLOSE Ok`. The four: out of the window, a RST outside it, an ACK of unsent data, and a RST in the window but not at its edge;
+    - counters: 1 refused, 1 timed out, 1 reset.
+  - **Limits and cancellation:** two connections to port 7 at once each carry their own data; a third `OPEN` is `Busy` (no SYN sent). Closing both channels aborts both (`aborted` +2, two RSTs in the peer's log), and every slot is freed.
+  - **Send backpressure:** port 2004 accepts with a zero window. The 4,096-byte send buffer (16 messages of 250) and the channel's queue (4) fill, and the 21st send is `Busy`, not a hang.
   - **Afterwards:** stopping the service closes its clients' channels, and every count is back at its baseline.
-  - **The peer's log:** one discover, one selecting and one renewing request, every query with its outcome (16 in all, five for `silent`), and nothing bad.
-- **`tools/test-serial.sh ping`** (interactive, the kernel shell image with the NIC and peer): pass (0).
-  - the M20 steps, at the address DHCP gave;
-  - `net` prints `address 10.0.2.15/24 (DHCP Bound, lease 3600 s, … s left)`, the servers, the device, the drop and DHCP and DNS counters, and the ARP cache;
-  - `host peer.axiom.test` twice prints `… has address 10.0.2.2 (ttl 60 s)`, then `(cached, ttl … s)`;
-  - `host nope.axiom.test` is `not found`, and `host bad..name` is `not a valid name` (exit 1 each);
-  - `objects` is identical before and after;
-  - the peer's log shows the DHCP exchange and the two queries.
-- **`netd` (M20's case):** passes, after waiting for DHCP. Its first status now shows 2 frames sent (the DHCP broadcasts). Its malformed set's "unsupported protocol" frame is now TCP, since UDP is parsed.
-- **The other cases** are unchanged.
-- `cargo test --workspace --exclude kernel` — pass, 295 host tests (271 before):
-  - `net-stack` 30 (19 new):
-    - UDP (checksums computed independently, zero checksums, lengths, unbound ports);
-    - the unconfigured interface (only UDP broadcasts; broadcasts sent from `0.0.0.0`) and reconfiguration;
-    - DHCP (the exchange, backoff and restart, 18 refused replies, NAKs, renewal by unicast, rebinding by broadcast, expiry);
-    - DNS (exact queries, name rules, compression, case, CNAMEs, TTLs, 26 refused responses, the cache, matching, retries, deadlines, ports, and 50,000 damaged responses);
-  - `net-protocol` 7 (2 new): `CONFIG`, `RESOLVE`, and their replies, with every refusal;
-  - `netpeer` 11 (3 new): the guest's own DHCP client and DNS parser (`net-stack`) run against the servers. They get and renew a lease, and each name gets its expected answer or refusal.
-- **Mutation checks** (each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
-  - **`net-stack`:**
-    - the UDP checksum ignored → `configured_udp_is_checked_and_delivered`;
-    - an unconfigured interface taking unicast → `an_unconfigured_interface_takes_only_udp_broadcasts`;
-    - a broadcast reaching ICMP → `configured_udp_is_checked_and_delivered`.
-  - **DHCP:**
-    - the transaction ID ignored, repeated options allowed, or non-contiguous masks allowed → `replies_that_are_not_ours_are_ignored`;
-    - renewal by broadcast instead of unicast → `leases_are_renewed_then_rebound_then_given_up`.
-    - **Gap found and closed:** the mask mutation was not caught at first. The test's "gap in the mask" case added a second mask option, so it was refused as a repeated option, never for the gap. It now replaces the mask.
-  - **DNS:**
-    - the ID, the question, the truncation flag, or the size limit ignored → `bad_responses_are_refused_by_reason` (and the resolver tests);
-    - responses from any sender accepted → `mismatched_responses_are_ignored_and_the_real_one_taken`;
-    - the cache ignoring TTLs → `the_cache_keeps_answers_for_their_ttl`;
-    - compression pointers allowed to loop → the tests hang, killed by a 300 s alarm.
-  - **`netd`:** lookup ports never unbound → `dns` fails (lookups after the 7th are `Busy`).
-  - **A process error, not a defect:** I first ran the container's network rounds while the mutation script was editing the tree. Its copy was built with the compression-loop mutant, and `dns` hung there on `cyclic.axiom.test` (`netd` spinning). From a fresh copy and an empty `target/`, `netd` is byte-identical to the macOS build, and `dns`, `netd`, and `ping` pass in the container (2 rounds each). A run killed mid-mutation had also left `dns.rs` mutated; it was restored, and the tree checked for leftover mutations.
+  - **The peer's log** (checked by the harness): three SYNs to port 7, `tcp closed (port 7, 3000 bytes in, 3000 out)`, the lossy and bulk lines, the refusal, three ignored SYNs, the reset, the invalid segments, `tcp closed (port 2003, 2 bytes in, 3 out)`, two RSTs from the guest, the zero-window SYN, and nothing bad.
+- **`tools/test-serial.sh ping`** (interactive): pass (0).
+  - The M20 and M21 steps.
+  - `nc peer.axiom.test 7 hello over tcp` prints `hello over tcp`.
+  - `nc 10.0.2.2 9999` prints `nc: 10.0.2.2 9999: connection refused` and exits 1.
+  - `net` shows a `tcp:` counters line.
+  - The peer's log shows `tcp closed (port 7, 15 bytes in, 15 out)` and the refusal.
+- **A race CI found:** the first full CI run failed `ping` once. `nc 10.0.2.2 9999` printed `the network service: Busy`, because `nc` sent `OPEN` before `netd` had taken its connect message. Until then, its channel's other end sits in the connect endpoint's queue, and the transfer rules (X5) refuse to send an endpoint to it. `nc` now retries a request carrying an endpoint while it is `Busy` (bounded, 100 ticks). The `ping` case then passed three times in a row, and in every run since.
+- **`netd` (M20's case):** passes with 4 clients (the 5th connection refused), since two of `wait_any`'s handles now go to connections.
+- **Other cases:** unchanged. M20's malformed set's "unsupported protocol" frame is now protocol 99, since TCP is parsed.
+- `cargo test --workspace --exclude kernel` — pass, 315 host tests (295 before):
+  - `net-stack` 44 (14 new):
+    - 13 TCP tests: parsing, the handshake and MSS, sending within the window, in-order receiving and the window, retransmission with backoff and its bound, SYN timeouts and refusals, invalid segments, active, passive, and simultaneous closes, abort, wraparound, persist probes, and 20,000 damaged segments;
+    - 1 test of the stack's TCP delivery and `send_ipv4`;
+  - `net-protocol` 8 (1 new): `OPEN`, `CONNECTIONS`, and their replies;
+  - `netpeer` 16 (5 new): the guest's own `tcp::Connection` run against the endpoint (echo and close, loss, bulk within the window, refusal, reset, silence, invalid segments, zero-window probes until `TimedOut`, and bad segments).
+- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; the tests pass again):
+  - **`net-stack` TCP:**
+    - the window check skipped, any in-window RST resetting, or an ACK of unsent data taken → `invalid_segments_are_dropped_and_answered`;
+    - data after a gap taken → `receiving_is_in_order_and_bounded_by_the_buffer`;
+    - retransmissions unbounded → `an_unanswered_syn_times_out_and_a_rst_refuses`;
+    - no backoff → `lost_segments_are_retransmitted_with_backoff_then_given_up`;
+    - the peer's window ignored, or no window probe → `a_closed_window_is_probed_then_given_up`;
+    - the checksum ignored → `segments_are_parsed_strictly`.
+  - **`netd`** (each makes `tcp` fail):
+    - received data dropped when the client's queue is full;
+    - the channel read without room in the send buffer (`never Busy`);
+    - a closed channel not cancelling its connection.
+  - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
 - **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 32 clippy runs (the workspace plus all 31 kernel test features), 295 host tests, the release image, and 35/35 QEMU cases (`dns` new).
-  - `tools/test-serial.sh --release` — 35/35.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`): `tools/ci.sh all` exit 0 — layout ok, 32 clippy runs, 295 host tests, 35/35 QEMU cases. The firmware's IPv6 frames appeared before the guest in 4 network logs, and were classified as such.
-  - **Boot archive:** byte-identical on both hosts (18 programs): SHA-256 `85308802…a8521c`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 33 clippy runs (the workspace plus all 32 kernel test features), 315 host tests, the release image, and 36/36 QEMU cases (`tcp` new).
+  - `tools/test-serial.sh --release` — 36/36, run before the smoke test's `netpeer` log change. Its five network cases were run again after it in release: pass.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 33 clippy runs, 315 host tests, 36/36 QEMU cases. Firmware frames appeared before the guest in 5 network logs, classified as such.
+  - **Boot archive:** byte-identical on both hosts (19 programs): SHA-256 `1474ae89…f471c5`.
 - **Interactive smoke test:**
   - **`tools/run-qemu.sh --net`**, driven through stdin:
-    - boot starts `wcd` and `netd`; `objects` shows `9/64 … net device 1; 15 objects live`, and `mem` 618 frames in use;
+    - boot starts `wcd` and `netd`; `objects` shows `9/64 … 15 objects live`, and `mem` 625 frames in use;
     - in `usermode sh`:
-      - `net` shows `address 10.0.2.15/24 (DHCP Bound, lease 3600 s, … s left)`, the servers, and the counters;
-      - `host alias.axiom.test` gives `10.0.2.2`;
-      - `host cyclic.axiom.test` gives `bad response (malformed)`;
-      - `ping 10.0.2.2 2` gets 2 replies;
-      - `wc /disk/README.TXT` gives `1 8 45`;
-    - after `exit`, `objects` and the 618 frames are unchanged; `reboot`;
-    - the peer's log shows the DHCP exchange, the two queries, and the pings, and the peer was stopped when the script ended.
-  - **`tools/run-qemu.sh`** (no NIC): only `wcd` starts, and `objects` is unchanged; `reboot`.
+      - `nc peer.axiom.test 7 smoke test line` prints the line back;
+      - `nc 10.0.2.2 19` prints the 10,000 bulk bytes (the peer's log shows the window closing and reopening twice);
+      - `nc 10.0.2.2 2001 x` prints `connection reset`;
+      - `net` shows `tcp: 3 opened, 3 established, 0 refused, 1 reset, …`;
+    - after `exit`, `objects` and the 625 frames are unchanged; `reboot`;
+    - the peer was stopped when the script ended.
 
   No panic.
+  - **What it found:** after the reset port's RST, the guest's second segment (the newline, already in flight) reached the peer, which logged it as `bad tcp … data for no connection`. That is normal TCP, not a guest error, so `netpeer` now logs it as `tcp late data for a closed connection`. The final runs below include the change.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** DHCP and DNS run in the user-space network service, and the kernel did not change.
-  - **§6:** the protocol's new requests keep the failure semantics (one reply each, cancellation by closing, typed failures).
-  - **§13:** the new code is in documented areas (`system/networking/stack`, `system/utilities/{net,host}`); no layout change.
+  - **§3:** TCP runs in the user-space network service, and the kernel did not change.
+  - **§6:** each connection is a channel with typed messages, bounded queues, backpressure both ways, cancellation by closing, and a defined end (`CLOSE` with a status); shared memory is still absent.
+  - **§13:** the new code is in documented areas; no layout change.
 
 ## Changed
-- `system/networking/stack/src/udp.rs` — new: UDP.
-- `system/networking/stack/src/dhcp.rs`, `dhcp/tests.rs` — new: the DHCP client.
-- `system/networking/stack/src/dns.rs`, `dns/tests.rs` — new: the DNS client, cache, and resolver.
-- `system/networking/stack/src/lib.rs`, `ipv4.rs`, `tests.rs` — the unconfigured interface, configuration changes, broadcast, UDP ports, `send_udp`, `SendError` (was `PingError`), `checksum_of`; tests (M20's "UDP is unsupported" case is now TCP).
-- `protocols/network/src/lib.rs`, `tests.rs` — `CONFIG`, `RESOLVE`, statuses 8–12, `Problem`, `DhcpState`, the DHCP and DNS counters; `MAX_NAME` 250.
-- `system/networking/netd/src/main.rs` — DHCP and DNS in the service; its state in a `Static`.
-- `runtime/native/src/lib.rs` — `Static<T>`.
-- `system/utilities/net/`, `system/utilities/host/` — new programs.
-- `system/utilities/ping/src/main.rs` — `NotConfigured`.
-- `tools/netpeer/src/services.rs` — new: the DHCP and DNS servers; tests.
-- `tools/netpeer/src/ip.rs`, `main.rs`, `Cargo.toml` — UDP dispatch, `--lease`, the malformed set's TCP frame; `net-stack` as a dev-dependency.
-- `kernel/src/tests/dns.rs` — new: the `dns` case.
-- `kernel/src/tests/netclient.rs` — new: the protocol client shared by `netd` and `dns`.
-- `kernel/src/tests/netd.rs` — uses it; waits for DHCP.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-dns`.
-- `tools/test-serial.sh` — the `dns` case; `net` and `host` in `ping`; the peer's lease per case.
-- `tools/build-image.sh` — ships `net` and `host`.
-- `Cargo.toml`, `Cargo.lock` — the two new members.
-- `docs/adr/0025-udp-dhcp-and-dns.md` — new.
-- `docs/adr/0023-test-network-topology.md` — M21's servers done.
-- `docs/invariants.md` — N1–N3 extended, N4 new.
-- `README.md` — `net`, `host`, DHCP and DNS, the cases, and the layout.
+- `system/networking/stack/src/tcp.rs`, `tcp/tests.rs` — new: the TCP client.
+- `system/networking/stack/src/lib.rs`, `ipv4.rs`, `tests.rs` — TCP delivery to bound ports, `send_ipv4`, a public `resolve`, `set_mac`; tests.
+- `system/networking/stack/src/dns.rs` — `Resolver::reseed`.
+- `protocols/network/src/lib.rs`, `tests.rs` — `OPEN`, `CONNECTIONS`, statuses 13–14, `stream`, `OpenReply`, `TcpState`, `TcpCounters`, `ConnectionsReply`.
+- `system/networking/netd/src/connections.rs` — new: connections on their own channels.
+- `system/networking/netd/src/main.rs` — 4 clients and 2 connections in the wait set; `OPEN` with its handle; `CONNECTIONS`; the service as a constant static filled in place.
+- `system/utilities/nc/` — new program (its endpoint-carrying request retried while `Busy`).
+- `system/utilities/net/src/main.rs` — TCP counters and connections.
+- `tools/netpeer/src/tcp.rs` — new: the TCP endpoint; tests.
+- `tools/netpeer/src/main.rs`, `ip.rs` — TCP routed to the endpoint; `check_header`; the malformed set's protocol 99.
+- `kernel/src/tests/tcp.rs` — new: the `tcp` case.
+- `kernel/src/tests/netclient.rs` — connection helpers.
+- `kernel/src/tests/netd.rs` — 4 clients.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-tcp`.
+- `tools/test-serial.sh` — the `tcp` case; `nc` in `ping`; `expect_peer_seen`.
+- `tools/build-image.sh` — ships `nc`.
+- `Cargo.toml`, `Cargo.lock` — `user-nc`.
+- `docs/adr/0026-tcp-and-connection-channels.md` — new.
+- `docs/adr/0024-the-network-service.md` — 4 clients (amended).
+- `docs/adr/0023-test-network-topology.md` — M22's endpoint done.
+- `docs/invariants.md` — N1 and N2 extended, N5 new.
+- `README.md` — `nc`, TCP, the cases, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0025](adr/0025-udp-dhcp-and-dns.md):
-- **Placement:** UDP, DHCP, and DNS are host-tested modules of `net-stack` that only return messages; `netd` sends them. No kernel change.
-- **Clients do not get UDP** in this milestone; only DHCP and DNS use it. Datagrams go only to bound ports (8 slots), and the service consumes each as it arrives, so no receive queue is needed.
-- **Broadcast:** only UDP to `255.255.255.255`. An unconfigured interface takes nothing else, sends from `0.0.0.0`, and answers nothing.
-- **DHCP:**
-  - RFC 2131's states, with retransmission bounds;
-  - strict reply validation;
-  - unicast renewal at T1, broadcast rebinding at T2, and the address given up at expiry or on a NAK;
-  - no DECLINE, conflict detection, INFORM, RELEASE, or relays.
-- **DNS:**
-  - A records only;
-  - random IDs and ports;
-  - mismatched responses ignored;
-  - backward-only compression pointers;
-  - 512-byte responses, and no TCP fallback;
-  - CNAME chains of at most 8;
-  - an 8-entry TTL cache.
-- **The protocol stays version 1:** additive `CONFIG`, `RESOLVE`, and statuses 8–12.
-- **Dependencies:** no external crates. New workspace crates: `user-net` and `user-host`. `netpeer` has a dev-dependency on `net-stack`.
+All recorded in [ADR 0026](adr/0026-tcp-and-connection-channels.md):
+- **TCP is a host-tested state machine in `net-stack`** that returns segments.
+  - 4 KiB buffers each way;
+  - strict validation with challenge ACKs (RFC 5961);
+  - in-order receiving;
+  - one retransmission timer with backoff and a bound;
+  - bounded zero-window probes;
+  - client-side only.
+- **A channel per connection.** `OPEN` carries the service's end; typed `DATA`, `SHUTDOWN`, and `CLOSE` messages carry the stream. Protocol version 1 is extended: operations 6–7 and statuses 13–14 are new, and only `OPEN` carries a handle.
+- **Backpressure both ways** through the channel queues and the TCP window; delivery is retried every tick while the client's queue is full.
+- **Bounds:** 2 connections and 4 clients (`wait_any`'s 8 handles); the service's state is one constant static.
+- **Dependencies:** no external crates. New workspace crate: `user-nc`.
 
 ## Known limitations
-- **DNS servers must be on the local network.** The router from DHCP is recorded but unused (no routing).
-- **A records only;** no TCP fallback for truncated answers; names up to 250 bytes; 8 cache entries.
-- **No client-facing UDP.**
-- **Predictable IDs and ports:** transaction IDs and ports come from a seed of the MAC and the start time. That is acceptable on the hermetic test network, and is not a claim of spoofing resistance.
-- **Rebinding, expiry, and NAKs** are tested on the host only. In QEMU only the renewal is exercised (a 20 s lease).
-- **Every earlier limitation stands:** one interface, no fragments, 6 clients, polling, and a failed device staying failed.
-- **GitHub CI:** hasn't run M21 yet (not pushed).
+- **Two connections, 4 KiB buffers,** and low throughput: several copies per byte, and per-tick polling.
+- **Client-side TCP only:** no congestion control beyond backoff, no SACK, timestamps, or window scaling, and no RST for segments to no connection.
+- **A blocked cancellation:** a connection whose send buffer is full against a closed window does not see its client close the channel; it ends when its window probes time out (about 31 s).
+- **Fewer clients:** the network service serves 4 clients (it was 6).
+- **No routing:** servers must be on the local network.
+- **GitHub CI:** hasn't run M22 yet (not pushed).
 
 ## Next milestone
-M22 — TCP client, as specified in `docs/BUILD_SPEC.md`; not started.
+M23 — HTTP client and curl-like program, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

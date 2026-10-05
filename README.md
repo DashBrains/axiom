@@ -101,6 +101,7 @@ axiom>
 | `ping <address> [count]` | Send ICMP echo requests (default 3, at most 10) to a host on the local network through the network service, and print each reply |
 | `net` | Print the network service's address and DHCP lease, servers, device state, frame, DHCP, and DNS counters, and ARP cache |
 | `host <name>` | Look a name's IPv4 address up through the network service (DNS) |
+| `nc <host> <port> [text]` | Open a TCP connection through the network service, send the text and a newline, and print what comes back until the peer closes |
 | `hello` | Print `hello from user mode` and exit with 42 |
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
@@ -117,10 +118,11 @@ clients that stop reading.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
-ADR 0024, ADR 0025). It holds the kernel's frame handle and runs Ethernet,
-ARP, IPv4, ICMP, UDP, and DHCP and DNS clients in user space. It takes its
+ADR 0024–0026). It holds the kernel's frame handle and runs Ethernet, ARP,
+IPv4, ICMP, UDP, TCP, and DHCP and DNS clients in user space. It takes its
 address from DHCP. Programs get its connect endpoint in grant slot 3;
-`ping`, `net`, and `host` are its clients. `--net` also starts
+`ping`, `net`, `host`, and `nc` are its clients; each TCP connection is a
+channel of its own. `--net` also starts
 `tools/netpeer`, the test peer at `10.0.2.2`, which leases `10.0.2.15/24`
 and serves DNS for `axiom.test`:
 
@@ -143,6 +145,10 @@ axiom$ host peer.axiom.test
 peer.axiom.test has address 10.0.2.2 (cached, ttl 59 s)
 axiom$ host nope.axiom.test
 host: nope.axiom.test: not found
+axiom$ nc peer.axiom.test 7 hello over tcp
+hello over tcp
+axiom$ nc 10.0.2.2 9999
+nc: 10.0.2.2 9999: connection refused
 ```
 
 Files outside `/disk` live in memory and are lost at reboot. `/disk` is the
@@ -227,9 +233,10 @@ boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `ipc` | 49 checks on channels from ring 3 (the syscall proxy): messages both ways and in order, the 4-message queue limit (`Busy`), refusals (oversized payloads, too many handles, bad pointers, wrong kinds, missing rights) that queue nothing, messages that do not fit staying queued, file handles transferred with reduced rights, every transfer refusal (rights not held, no `DUPLICATE`, endpoints, invalid handles), a full receiver table, `channel` with one free handle or arena slot; between two processes, a blocked receiver off the CPU until a message arrives, `PeerClosed` on the peer's death, messages delivered before it, and queued handles released with their endpoint; the `wcd` service counting a transferred file, refusing a bad request, ending cleanly when its client closes, leaves early, or faults, and its death waking a blocked client; counts at baseline | 33 |
 | `net` | 28 checks on the VirtIO network device from ring 3, against `netpeer` (a host process on QEMU's `dgram` netdev, ADR 0023): the MAC; exact echoes of short, minimum, and full-size frames; refused sizes, pointers, kinds, and rights; a frame that does not fit staying; `wait_any` on the device beside a channel, and a waiter blocked on it woken by a frame; a 40-frame burst left unread filling exactly the 16 receive buffers, then arriving whole and in order; an injected malformed completion failing the device (`Io`) until re-initialized; counts at baseline. The peer's log must show the burst, the quit, and no stray frames | 33 |
-| `netd` | 29 checks on the network service, started with the NIC's handle and driven from ring 3 against `netpeer` (now also `10.0.2.2`, answering ARP and ICMP echo and running commands carried in echo data): status and counters once DHCP has configured the address; a ping resolving the peer with one ARP request, then cached; a silent host unreachable after 3 ARP requests; addresses off the network refused with nothing sent; a timeout; 14 malformed frames from the peer (bad checksums, fragments, oversized lengths, bad headers, other addresses and protocols), each dropped by its exact reason and none answered; the peer's ARP and echo requests answered; refused requests; concurrent clients, the 7th refused, a client that leaves and one that does not read; an injected device failure reported without spinning, then recovery; counts at baseline. The peer's log must show each ARP request and reply, and nothing bad, unexpected, or foreign from the guest | 33 |
+| `netd` | 29 checks on the network service, started with the NIC's handle and driven from ring 3 against `netpeer` (now also `10.0.2.2`, answering ARP and ICMP echo and running commands carried in echo data): status and counters once DHCP has configured the address; a ping resolving the peer with one ARP request, then cached; a silent host unreachable after 3 ARP requests; addresses off the network refused with nothing sent; a timeout; 14 malformed frames from the peer (bad checksums, fragments, oversized lengths, bad headers, other addresses and protocols), each dropped by its exact reason and none answered; the peer's ARP and echo requests answered; refused requests; concurrent clients, the 5th refused, a client that leaves and one that does not read; an injected device failure reported without spinning, then recovery; counts at baseline. The peer's log must show each ARP request and reply, and nothing bad, unexpected, or foreign from the guest | 33 |
 | `dns` | 21 checks on DHCP and DNS in the network service, against `netpeer`'s servers (a 20 s lease): the lease in one exchange, a ping at that address, and the renewal at T1; answers, CNAMEs, the cache (without case) and TTL expiry; `NXDOMAIN`, no address, and server failure; truncated, oversized, and compression-loop responses refused; a response with another ID ignored and the right one taken; a silent server timing out after three sends; invalid names refused without a query; a slow lookup not holding up another client; exact DHCP and DNS counters; counts at baseline. The peer's log must show every DHCP message and DNS query, and nothing bad from the guest | 33 |
-| `ping` | Interactive, with the NIC and `netpeer`: `ping` through `sh` (slot 3) gets 3 replies from `10.0.2.2` at the address DHCP gave; an unreachable host, an address off the network, and bad arguments; `net` shows the lease, servers, and counters; `host` resolves a name, then from the cache, and refuses a missing and an invalid one; the kernel shell's object counts are the same before and after | 0 (reset) |
+| `tcp` | 20 checks on the network service's TCP client against `netpeer`'s scripted ports: 3,000 bytes echoed exactly and a clean close; a dropped segment retransmitted once; an unread 10,000-byte transfer held at the channel and buffer (the window closes), then read whole and in order; a zero window making sends `Busy`; refused, silent (timed out by the deadline), and reset ports; four invalid segments dropped and counted while the connection continues; two connections at once, a third `Busy`, and cancellation by closing; counts at baseline. The peer's log must show every connection's side | 33 |
+| `ping` | Interactive, with the NIC and `netpeer`: `ping` through `sh` (slot 3) gets 3 replies from `10.0.2.2` at the address DHCP gave; an unreachable host, an address off the network, and bad arguments; `net` shows the lease, servers, and counters; `host` resolves a name, then from the cache, and refuses a missing and an invalid one; `nc` echoes a line over TCP and reports a refused port; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `services` | 42 checks: `wait_any` (readiness by message or peer death, nothing taken, polling and timeouts, refused sets, a blocked waiter off the CPU until another process sends); endpoints sent in messages, every transfer rule's refusal (including the cycle), queued endpoints destroyed once no handle reaches them, and a two-level release chain; the boot service with concurrent clients, a killed client, a client that stops reading, the connection limit, `wc` reaching it with no thread to start its own, and its stop waking its clients; counts at baseline | 33 |
 | `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
@@ -318,19 +325,19 @@ drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against 
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
-system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, and DHCP and DNS clients for the network service (host-tested)
+system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and DHCP and DNS clients for the network service (host-tested)
 system/networking/netd/     the network service (package user-netd)
 system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
 system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
 system/shell/sh/            the user shell (package user-sh)
-system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, wc, wcd, ping, net, host, hello, crash (packages user-<name>)
+system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, wc, wcd, ping, net, host, nc, hello, crash (packages user-<name>)
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
-tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS)
+tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP)
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh           build and boot in QEMU (--net: with the NIC and netpeer)

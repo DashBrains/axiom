@@ -15,7 +15,7 @@
 //! - **The peer's requests:** its ARP request and echo request are
 //!   answered.
 //! - **The protocol:** malformed requests are refused and the client is
-//!   still served; clients are served at once; the 7th connection is
+//!   still served; clients are served at once; the 5th connection is
 //!   refused; a client that goes away or does not read is dropped.
 //! - **The device:** an injected failure is reported (`DeviceFailed`)
 //!   without the service spinning, and it recovers once the kernel
@@ -298,8 +298,9 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
         Some(Status::Unreachable),
     );
 
-    // Six clients at once (ch, ch2, and four more); the 7th is refused.
-    let mut more: Vec<Handle> = (0..4)
+    // Four clients at once (ch, ch2, and two more; the wait set also holds
+    // two TCP connections since M22); the 5th is refused.
+    let mut more: Vec<Handle> = (0..2)
         .map(|_| connected(p, entry).expect("connect"))
         .collect();
     for &channel in &more {
@@ -307,7 +308,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
     }
     let seventh = connected(p, entry).expect("connect");
     c.expect(
-        "a 7th connection is refused",
+        "a 5th connection is refused",
         reply(p, seventh).map(|_| ()),
         Err(AxiomError::PeerClosed),
     );

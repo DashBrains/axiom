@@ -418,6 +418,12 @@ impl Resolver {
         self.server
     }
 
+    /// Changes the seed of IDs and ports (a resolver built before it was
+    /// known).
+    pub fn reseed(&mut self, seed: u64) {
+        self.rng = seed | 1;
+    }
+
     /// Sets the server (from DHCP). A different server empties the cache.
     pub fn set_server(&mut self, server: Option<Ipv4Address>) {
         if server != self.server {

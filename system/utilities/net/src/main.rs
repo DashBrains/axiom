@@ -1,8 +1,9 @@
 //! `net`: prints the network service's view of the interface (M21): its
 //! address and DHCP lease, the router, DNS, and DHCP servers, the device's
-//! state, and the frame, DHCP, and DNS counters, then the ARP cache. It is
-//! a client of `netd` (ADR 0024, ADR 0025), reached through slot 3, and
-//! sends it `CONFIG` and `STATUS`.
+//! state, and the frame, DHCP, DNS, and TCP counters, then the TCP
+//! connections and the ARP cache. It is a client of `netd` (ADR 0024, ADR
+//! 0025, ADR 0026), reached through slot 3, and sends it `CONFIG`,
+//! `STATUS`, and `CONNECTIONS`.
 
 #![no_std]
 #![no_main]
@@ -10,8 +11,8 @@
 use core::fmt::Write;
 
 use net_protocol::{
-    ArpState, CONNECT, ConfigReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Request, StatusReply,
-    VERSION,
+    ArpState, CONNECT, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Request,
+    StatusReply, VERSION,
 };
 use user_runtime::abi::process::{self, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
@@ -55,6 +56,8 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
     let config = ConfigReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
     let length = ask(client, Request::Status, &mut reply)?;
     let status = StatusReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
+    let length = ask(client, Request::Connections, &mut reply)?;
+    let tcp = ConnectionsReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
     if config.state.configured() {
         let _ = writeln!(
             out,
@@ -116,6 +119,30 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
         n.server_failure,
         n.no_address
     );
+    let t = tcp.counters;
+    let _ = writeln!(
+        out,
+        "tcp: {} opened, {} established, {} refused, {} reset, {} timed out, {} aborted, {} retransmissions, {} invalid",
+        t.opened,
+        t.established,
+        t.refused,
+        t.reset,
+        t.timed_out,
+        t.aborted,
+        t.retransmissions,
+        t.invalid
+    );
+    for entry in tcp.connections.iter().flatten() {
+        let _ = writeln!(
+            out,
+            "tcp {}:{} {:?}, {} bytes sent, {} received",
+            Ipv4(entry.remote),
+            entry.remote_port,
+            entry.state,
+            entry.sent,
+            entry.received
+        );
+    }
     for entry in status.arp.iter().flatten() {
         match entry.state {
             ArpState::Reachable => {

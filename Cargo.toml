@@ -28,6 +28,7 @@ members = [
     "system/utilities/host",
     "system/utilities/ls",
     "system/utilities/mkdir",
+    "system/utilities/nc",
     "system/utilities/net",
     "system/utilities/ping",
     "system/utilities/rm",

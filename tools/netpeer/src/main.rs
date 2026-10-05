@@ -17,7 +17,8 @@
 //! ARP and IPv4 frames go to the peer's IPv4 side (M20, [`ip`]): it is
 //! `10.0.2.2`, answers ARP and ICMP echo, checks every guest frame, and
 //! runs the commands a guest test sends in echo data. UDP goes to its DHCP
-//! and DNS servers (M21, [`services`]); `--lease` sets the DHCP lease.
+//! and DNS servers (M21, [`services`]); `--lease` sets the DHCP lease. TCP
+//! goes to its endpoint (M22, [`tcp`]), whose ports are scripted.
 //!
 //! Frames of any other EtherType are counted as `other` and ignored, except
 //! before the guest's first frame, where they are the firmware's and logged
@@ -36,6 +37,7 @@ use ip::Response;
 
 mod ip;
 mod services;
+mod tcp;
 
 /// The peer's own MAC address (locally administered).
 pub const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -47,6 +49,8 @@ const MAX_FRAME: usize = 1514;
 struct Peer {
     /// Whether the guest kernel has sent a frame the peer speaks.
     guest_started: bool,
+    /// The TCP endpoint, which keeps connections across frames.
+    tcp: tcp::Endpoint,
 }
 
 impl Peer {
@@ -57,7 +61,16 @@ impl Peer {
     /// anything, and the link keeps frames in order. They are logged as
     /// `before the guest: …` and not counted as `other`.
     fn handle(&mut self, frame: &[u8]) -> Response {
-        let mut response = respond(frame);
+        let tcp =
+            frame.len() >= 34 && frame[12..14] == ip::TYPE_IPV4.to_be_bytes() && frame[23] == 6;
+        let mut response = match tcp {
+            true => {
+                let guest_mac: [u8; 6] = frame[6..12].try_into().unwrap_or([0; 6]);
+                let packet = &frame[14..];
+                ip::check_header(packet).unwrap_or_else(|| self.tcp.respond(guest_mac, packet))
+            }
+            false => respond(frame),
+        };
         if !response.other {
             self.guest_started = true;
         } else if !self.guest_started {

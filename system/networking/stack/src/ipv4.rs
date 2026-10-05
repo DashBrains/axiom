@@ -13,6 +13,7 @@ use crate::Ipv4Address;
 
 pub const HEADER: usize = 20;
 pub const PROTOCOL_ICMP: u8 = 1;
+pub const PROTOCOL_TCP: u8 = 6;
 pub const PROTOCOL_UDP: u8 = 17;
 /// The limited broadcast address (RFC 919).
 pub const BROADCAST: Ipv4Address = [255; 4];
