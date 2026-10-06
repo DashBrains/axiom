@@ -1,7 +1,7 @@
 //! The network service's client protocol, version 1 (M20, ADR 0024;
 //! `CONFIG`, `RESOLVE`, and statuses 8–12 added in M21, ADR 0025; `OPEN`,
 //! `CONNECTIONS`, statuses 13–14, and the [`stream`] messages in M22, ADR
-//! 0026; none of them changes an earlier message).
+//! 0026; `SEED` in M24, ADR 0028; none of them changes an earlier message).
 //!
 //! - **Reaching the service:** as with every boot service (ADR 0021), a
 //!   client sends `[VERSION, CONNECT]` with one end of a fresh channel
@@ -48,6 +48,8 @@ pub const RESOLVE: u8 = 5;
 pub const OPEN: u8 = 6;
 /// The TCP counters and connections.
 pub const CONNECTIONS: u8 = 7;
+/// Where the service's identifiers come from ([`SeedReply`]).
+pub const SEED: u8 = 8;
 /// TCP connections at once.
 pub const MAX_CONNECTIONS: usize = 2;
 
@@ -146,6 +148,8 @@ pub enum Request<'a> {
         timeout: u32,
     },
     Connections,
+    /// `[VERSION, SEED]`.
+    Seed,
     /// `[VERSION, RESOLVE, timeout (4), name...]`.
     Resolve {
         /// Ticks, 1 to [`MAX_PING_TIMEOUT`].
@@ -194,6 +198,10 @@ impl<'a> Request<'a> {
                 out[1] = CONNECTIONS;
                 2
             }
+            Self::Seed => {
+                out[1] = SEED;
+                2
+            }
             Self::Resolve { timeout, name } => {
                 out[1] = RESOLVE;
                 out[2..6].copy_from_slice(&timeout.to_le_bytes());
@@ -227,6 +235,7 @@ impl<'a> Request<'a> {
             }
             [_, CONFIG] => Ok(Self::Config),
             [_, CONNECTIONS] => Ok(Self::Connections),
+            [_, SEED] => Ok(Self::Seed),
             [_, OPEN, a, b, c, d, p0, p1, t0, t1, t2, t3] => {
                 let port = u16::from_le_bytes([*p0, *p1]);
                 let timeout = u32::from_le_bytes([*t0, *t1, *t2, *t3]);
@@ -638,6 +647,42 @@ impl OpenReply {
             local_port: u16::from_le_bytes([bytes[3], bytes[4]]),
             mss: u16::from_le_bytes([bytes[5], bytes[6]]),
         })
+    }
+}
+
+/// Where the service's identifiers come from: DHCP transaction IDs, DNS
+/// IDs and ports, and TCP initial sequence numbers and ports (M24, ADR
+/// 0028). They are drawn from a generator seeded once, at start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SeedSource {
+    /// The kernel's entropy source (`random`).
+    Entropy = 1,
+    /// None was available: the MAC address and the start tick, which an
+    /// observer can predict.
+    Predictable = 2,
+}
+
+/// The reply to [`Request::Seed`]: `[VERSION, SEED, Ok, source]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedReply {
+    pub source: SeedSource,
+}
+
+impl SeedReply {
+    pub const SIZE: usize = 4;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        [VERSION, SEED, Status::Ok as u8, self.source as u8]
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let source = match bytes {
+            [VERSION, SEED, status, 1] if *status == Status::Ok as u8 => SeedSource::Entropy,
+            [VERSION, SEED, status, 2] if *status == Status::Ok as u8 => SeedSource::Predictable,
+            _ => return None,
+        };
+        Some(Self { source })
     }
 }
 

@@ -112,6 +112,16 @@
 #                 and bad URLs all exit 1, leaving no file and no `.part`
 #                 and an existing file unchanged; the host lists the saved
 #                 files and checks the volume clean; counts at baseline (33)
+#   clock         wall-clock time and entropy (M24), two boots with the NIC
+#                 and netpeer, QEMU's clock pinned to 2024-02-29 12:00:00
+#                 UTC. Boot 1, with RDRAND: `time` from ring 3 at or after
+#                 the pinned time, advancing with the ticks and agreeing
+#                 with a fresh CMOS reading; `random` filling 256 bytes,
+#                 refusing bad lengths and buffers with nothing written, Busy
+#                 after 10 failed attempts (injected) and retrying 9;
+#                 netd's identifiers from the entropy source. Boot 2,
+#                 without RDRAND: `random` Unavailable, netd's identifiers
+#                 predictable. Counts at baseline; success (33) each
 #   ping          interactive: `ping` through `sh` reaches netpeer through
 #                 the network service (slot 3), at the address DHCP gave;
 #                 an unreachable host, an address off the network, and bad
@@ -138,7 +148,8 @@
 #                 check passes, clean. Boot 2: the same content reads back
 #                 read-write; status 0
 #   userland      interactive: `usermode sh`, then the M12 acceptance
-#                 transcript in the user shell, `exit` back to the kernel
+#                 transcript in the user shell (and `date`, on the pinned
+#                 clock), `exit` back to the kernel
 #                 shell with counts unchanged, and a second sh session;
 #                 ends with `reboot`; QEMU status 0
 #
@@ -170,14 +181,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -228,7 +239,7 @@ trap stop_background EXIT
 # `CASE-N`, on the same data disk.
 case_boots() {
     case "$1" in
-        fat-write | persist | editor) echo 2 ;;
+        fat-write | persist | editor | clock) echo 2 ;;
         *) echo 1 ;;
     esac
 }
@@ -244,7 +255,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | dns | tcp | http | ping) return 0 ;;
+        net | netd | dns | tcp | http | clock | clock-2 | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -271,6 +282,7 @@ run_qemu() {
         block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
         fat-write | edit) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
         persist | editor | http) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
+        clock-2) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
         *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
     esac
@@ -291,8 +303,16 @@ run_qemu() {
         prepare_network_args
         net_args=("${network_args[@]}")
     fi
+    # Every session sees the same date (ADR 0028); `clock-2` runs on a CPU
+    # without RDRAND.
+    local cpu_args=("${qemu_cpu_args[@]}")
+    if [[ "$session" == clock-2 ]]; then
+        cpu_args=(-cpu qemu64)
+    fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
+        "${cpu_args[@]}" \
+        -rtc base=2024-02-29T12:00:00 \
         "${firmware_vars_args[@]}" \
         -drive "format=raw,file=$image" \
         "${data_disk_args[@]}" \
@@ -478,6 +498,8 @@ readonly userland_steps=(
     'u:stat /notes/hello.txt'
     'u:ls'
     'u:hello'
+    'u:date'
+    'u:date now'
     'u:crash'
     'u:frobnicate'
     'u:cat /notes/missing.txt'
@@ -878,6 +900,10 @@ check_case() {
             # Distinct programs, an unknown one, a crash, and failures.
             expect_lines '^hello from user mode$' 1
             expect_lines '^sh: hello exited with 42$' 1
+            # The pinned clock (ADR 0028), a few seconds after boot.
+            expect_lines '^axiom\$ date$' 1
+            expect_lines '^2024-02-29 12:0[0-4]:[0-5][0-9] UTC$' 1
+            expect_next '^axiom\$ date now$' 'usage: date' 'sh: date exited with 2'
             expect_lines '^crash: writing to an unmapped address$' 1
             expect_lines '^sh: crash terminated by page fault \(vector 14\)$' 1
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
@@ -1085,6 +1111,7 @@ check_case() {
             expect_lines '^address 10\.0\.2\.15/24 \(DHCP Bound, lease 3600 s, [0-9]+ s left\)$' 1
             expect_lines '^router 10\.0\.2\.2, DNS 10\.0\.2\.2, DHCP server 10\.0\.2\.2$' 1
             expect_lines '^device 52:54:00:12:34:56 \(ok\): [0-9]+ frames in, [0-9]+ out, 0 send failures$' 1
+            expect_lines "^identifiers: from the kernel's entropy source$" 1
             expect_lines '^dhcp: 1 discovers, 1 offers, 1 requests, 1 acks, 0 naks, 0 ignored, 0 renewals$' 1
             expect_lines '^arp 10\.0\.2\.2 at 02:00:00:00:00:01$' 1
             expect_lines '^peer\.axiom\.test has address 10\.0\.2\.2 \(ttl 60 s\)$' 1
@@ -1148,6 +1175,23 @@ check_case() {
             # The saved files, read on the host; the saves were synced.
             host_lists '/http/big.bin 20000' '/http/chunked.txt 24' '/http/small.txt 19'
             host_check clean
+            ;;
+        clock | clock-2)
+            expect_status "$status_success"
+            expect_lines '^Axiom: clock: 2024-02-29 12:0[0-4]:[0-5][0-9] UTC \(CMOS\)$' 1
+            expect_lines '^clock: time\(\) minus a fresh CMOS reading: Ok\(-?[0-2]\) s$' 1
+            expect_lines 'KERNEL PANIC' 0
+            if [[ "$session" == clock ]]; then
+                expect_lines '^Axiom: entropy: RDRAND$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 11
+                expect_lines '^test clock: 11 checks passed \(RDRAND\)$' 1
+            else
+                expect_lines '^Axiom: entropy: none \(no RDRAND\)$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 7
+                expect_lines '^test clock: 7 checks passed \(no RDRAND\)$' 1
+            fi
+            expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
+            expect_clean_peer
             ;;
         tcp)
             expect_status "$status_success"

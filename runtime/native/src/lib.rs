@@ -476,6 +476,25 @@ pub fn ticks() -> u64 {
     syscall(syscall::TICKS, [0; 5]).unwrap_or(0)
 }
 
+/// UTC seconds since the Unix epoch (`abi::time::Civil::from_unix` gives
+/// the date); `Unavailable` without a valid clock (M24).
+pub fn time() -> Result<u64, AxiomError> {
+    syscall(syscall::TIME, [0; 5])
+}
+
+/// Fills `buffer` from the kernel's entropy source, in pieces of at most
+/// `MAX_RANDOM` bytes; `Unavailable` without a source, `Busy` if it failed
+/// (M24). On an error the buffer may be partly filled.
+pub fn random(buffer: &mut [u8]) -> Result<(), AxiomError> {
+    for piece in buffer.chunks_mut(syscall::MAX_RANDOM as usize) {
+        syscall(
+            syscall::RANDOM,
+            [piece.as_mut_ptr() as u64, piece.len() as u64, 0, 0, 0],
+        )?;
+    }
+    Ok(())
+}
+
 /// Starts the program in `file` with `grants` and `args`; returns a
 /// `Process` handle (READ only).
 pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, AxiomError> {

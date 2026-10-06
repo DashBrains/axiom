@@ -1,5 +1,6 @@
-//! Devices (M13, M19; ADR 0016, ADR 0022): PCI discovery at boot, and the
-//! block and network devices the kernel drives.
+//! Devices (M13, M19, M24; ADR 0016, ADR 0022, ADR 0028): PCI discovery at
+//! boot, the block and network devices the kernel drives, the wall clock,
+//! and the entropy source.
 //!
 //! The kernel-resident pieces are scaffolding until drivers can run as
 //! services (ARCHITECTURE §11): the PCI logic lives in the host-tested
@@ -13,8 +14,10 @@ use crate::arch::PciConfig;
 use crate::console::println;
 
 pub mod block;
+pub mod entropy;
 pub mod net;
 pub mod virtio;
+pub mod wall_clock;
 
 /// Most PCI functions recorded.
 pub const MAX_FUNCTIONS: usize = 32;
@@ -28,8 +31,10 @@ struct Discovered {
 /// serializes configuration-mechanism accesses (`PciConfig`).
 static PCI: Mutex<Option<(PciConfig, Discovered)>> = Mutex::new(None);
 
-/// Scans PCI and binds the block device, if any. Runs once, at boot, after
-/// the timer starts (requests are polled against ticks).
+/// Scans PCI and binds the block and network devices, if any, then reads
+/// the wall clock and looks for the entropy source. Runs once, at boot,
+/// after the timer starts (requests are polled against ticks, and the
+/// clock counts from its reading's tick).
 pub fn init() {
     let mut config = PciConfig;
     let mut found = [pci::Function {
@@ -69,6 +74,15 @@ pub fn init() {
         Ok(info) => println!("Axiom: net: {info}"),
         Err(net::NetError::NoDevice) => {}
         Err(error) => println!("Axiom: net: not bound ({error:?})"),
+    }
+    match wall_clock::init() {
+        Ok(civil) => println!("Axiom: clock: {civil} UTC (CMOS)"),
+        Err(error) => println!("Axiom: clock: unavailable ({error:?})"),
+    }
+    if entropy::init() {
+        println!("Axiom: entropy: RDRAND");
+    } else {
+        println!("Axiom: entropy: none (no RDRAND)");
     }
 }
 

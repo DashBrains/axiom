@@ -247,7 +247,8 @@ pub fn describe(error: AxiomError) -> &'static str {
         | AxiomError::NotEmpty
         | AxiomError::InvalidImage
         | AxiomError::PeerClosed
-        | AxiomError::TimedOut => "unexpected error",
+        | AxiomError::TimedOut
+        | AxiomError::Unavailable => "unexpected error",
     }
 }
 

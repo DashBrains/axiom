@@ -12,6 +12,7 @@ use abi::{AxiomError, Handle, syscall, user};
 use object_arena::ObjectId;
 
 use crate::arch::ring3::{self, SyscallFrame};
+use crate::devices::{self, entropy};
 use crate::memory;
 use crate::objects::{self, Object, arena_error};
 use crate::scheduler::{self, Block, clock};
@@ -94,6 +95,8 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
         syscall::NET_RECEIVE => net::receive(process, frame.rdi, frame.rsi, frame.rdx),
         syscall::NET_INFO => net::info(process, frame.rdi, frame.rsi),
         syscall::TICKS => Ok(clock::ticks()),
+        syscall::TIME => devices::wall_clock::now().ok_or(AxiomError::Unavailable),
+        syscall::RANDOM => random(frame.rdi, frame.rsi),
         _ => Err(AxiomError::InvalidArgument),
     }
 }
@@ -153,4 +156,32 @@ fn sleep(ticks: u64) -> Result<u64, AxiomError> {
         scheduler::block_current(Block::Until(clock::ticks().saturating_add(ticks)));
     }
     Ok(0)
+}
+
+/// `random(pointer, length)` (M24, ADR 0028): checks the length, then that
+/// a source exists, then the user memory; fills a buffer on the ring-0
+/// stack and copies it out only if it filled completely.
+fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
+    if length > syscall::MAX_RANDOM {
+        return Err(AxiomError::InvalidArgument);
+    }
+    if !entropy::present() {
+        return Err(AxiomError::Unavailable);
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    check_user_range(pointer, length, true)?;
+    let mut bytes = [0u8; syscall::MAX_RANDOM as usize];
+    let bytes = bytes
+        .get_mut(..length as usize)
+        .ok_or(AxiomError::InvalidArgument)?;
+    entropy::fill(bytes).map_err(|error| match error {
+        entropy::EntropyError::Unavailable => AxiomError::Unavailable,
+        entropy::EntropyError::Failed => AxiomError::Busy,
+    })?;
+    // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
+    // user-writable in this thread's address space (U6, U7).
+    unsafe { ring3::copy_to_user(pointer, bytes) };
+    Ok(length)
 }

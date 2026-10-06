@@ -45,8 +45,10 @@ find_ovmf_vars() {
     return 1
 }
 
-# Sets `qemu`, `ovmf_code`, `ovmf_vars`, and `qemu_machine_args`, or exits
-# with an error.
+# Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`, and
+# `qemu_cpu_args`, or exits with an error. The CPU is QEMU's default model
+# with RDRAND added: the kernel's entropy source (ADR 0028), which TCG
+# emulates from the host's random numbers.
 resolve_qemu_env() {
     qemu="${QEMU:-qemu-system-x86_64}"
     if ! command -v "$qemu" >/dev/null 2>&1; then
@@ -83,6 +85,7 @@ resolve_qemu_env() {
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
         -no-reboot
     )
+    qemu_cpu_args=(-cpu qemu64,+rdrand)
 }
 
 # Gives one boot a fresh copy of the firmware's variable store at $1: sets

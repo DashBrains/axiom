@@ -1,7 +1,8 @@
 //! x86_64 support: port I/O, COM1 serial output, descriptor tables, exception
 //! and IRQ handlers, the PIC/PIT timer, paging, interrupt control, halting,
-//! and QEMU test exit.
+//! the CMOS registers and RDRAND, and QEMU test exit.
 
+pub mod cmos;
 mod gdt;
 mod interrupts;
 pub mod paging;
@@ -11,6 +12,7 @@ mod pit;
 mod port;
 #[cfg(feature = "qemu-test")]
 pub mod qemu;
+pub mod rdrand;
 pub mod ring3;
 pub mod serial;
 #[cfg(any(

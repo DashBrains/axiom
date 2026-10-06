@@ -67,6 +67,7 @@ fi
 echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
 "$qemu" \
     "${qemu_machine_args[@]}" \
+    "${qemu_cpu_args[@]}" \
     "${firmware_vars_args[@]}" \
     -drive "format=raw,file=$image" \
     "${data_disk_args[@]}" \

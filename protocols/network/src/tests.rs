@@ -262,6 +262,32 @@ fn open_and_connections_round_trip_and_are_checked() {
         OpenReply::decode(&OpenReply::failed(Status::Refused).encode()).map(|r| r.status),
         Some(Status::Refused)
     );
+    let length = Request::Seed.encode(&mut out);
+    assert_eq!(&out[..length], &[1, SEED]);
+    assert_eq!(Request::decode(&out[..length]), Ok(Request::Seed));
+    assert_eq!(Request::decode(&[1, SEED, 0]), Err(Status::BadRequest));
+    for source in [SeedSource::Entropy, SeedSource::Predictable] {
+        let reply = SeedReply { source };
+        assert_eq!(SeedReply::decode(&reply.encode()), Some(reply));
+    }
+    assert_eq!(
+        SeedReply {
+            source: SeedSource::Entropy
+        }
+        .encode(),
+        [1, SEED, 0, 1]
+    );
+    for bad in [
+        &[1, SEED, 0, 0][..],
+        &[1, SEED, 0, 3],
+        &[1, SEED, 0],
+        &[1, SEED, 0, 1, 0],
+        &[1, SEED, 6, 1],
+        &[2, SEED, 0, 1],
+        &[1, STATUS, 0, 1],
+    ] {
+        assert_eq!(SeedReply::decode(bad), None, "{bad:?}");
+    }
     assert_eq!(Status::from_code(14), Some(Status::Reset));
     assert_eq!(Status::from_code(15), None);
     assert_eq!(stream::close(Status::Reset), [stream::CLOSE, 14]);

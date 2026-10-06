@@ -222,6 +222,9 @@ pub enum AxiomError {
     /// A wait's deadline passed before anything it waited for happened
     /// (ADR 0021).
     TimedOut = 19,
+    /// This machine has no such facility: no valid wall-clock reading, or
+    /// no entropy source (ADR 0028).
+    Unavailable = 20,
 }
 
 impl AxiomError {
@@ -250,6 +253,7 @@ impl AxiomError {
             17 => Some(Self::Corrupted),
             18 => Some(Self::PeerClosed),
             19 => Some(Self::TimedOut),
+            20 => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -397,6 +401,20 @@ pub mod syscall {
     /// second), for a program's own deadlines (M20, ADR 0024). Timeouts
     /// passed to the kernel stay relative.
     pub const TICKS: u64 = 27;
+    /// `time()`: returns in `rdx` the UTC time in whole seconds since the
+    /// Unix epoch (see [`crate::time`]): the CMOS clock as read at boot,
+    /// plus the timer ticks since (M24, ADR 0028). `Unavailable` if the
+    /// clock's reading at boot was not a valid date and time.
+    pub const TIME: u64 = 28;
+    /// `random(pointer, length)`: fills `length` bytes of user memory (at
+    /// most [`MAX_RANDOM`]; the buffer must be user-writable) from the
+    /// kernel's entropy source, and returns `length` in `rdx`. All or
+    /// nothing: `Unavailable` if the machine has no source, `Busy` if the
+    /// source failed every bounded retry (try again later). There is no
+    /// fallback (M24, ADR 0028).
+    pub const RANDOM: u64 = 29;
+    /// Largest `length` accepted by `random`.
+    pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
     pub const MAX_WRITE_LEN: u64 = 1024;
     /// Status for success; any other status is an `AxiomError` code.
@@ -457,6 +475,127 @@ pub mod net {
             (r0 == 0 && r1 == 0).then_some(Self {
                 mac: [a, b, c, d, e, f],
             })
+        }
+    }
+}
+
+/// Wall-clock time (M24, ADR 0028): what `time` returns, and the calendar
+/// it stands for. Seconds count from 1970-01-01 00:00:00 UTC in the
+/// proleptic Gregorian calendar with no leap seconds, as Unix time does.
+pub mod time {
+    use core::fmt;
+
+    /// The last year a [`Civil`] may hold.
+    pub const MAX_YEAR: u16 = 9999;
+    const SECONDS_PER_DAY: u64 = 86_400;
+
+    /// A UTC date and time of day.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Civil {
+        pub year: u16,
+        /// 1–12.
+        pub month: u8,
+        /// 1 to the month's length.
+        pub day: u8,
+        /// 0–23.
+        pub hour: u8,
+        /// 0–59.
+        pub minute: u8,
+        /// 0–59 (no leap seconds).
+        pub second: u8,
+    }
+
+    /// Whether `year` has a February 29.
+    pub const fn is_leap_year(year: u16) -> bool {
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+    }
+
+    /// The number of days in `month` (1–12) of `year`; 0 for another month.
+    pub const fn days_in_month(year: u16, month: u8) -> u8 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if is_leap_year(year) => 29,
+            2 => 28,
+            _ => 0,
+        }
+    }
+
+    impl Civil {
+        /// Seconds since the epoch, or `None` if a field is out of range
+        /// or the time is before 1970 or after [`MAX_YEAR`].
+        pub const fn to_unix(&self) -> Option<u64> {
+            let valid = self.year >= 1970
+                && self.year <= MAX_YEAR
+                && self.month >= 1
+                && self.day >= 1
+                && self.day <= days_in_month(self.year, self.month)
+                && self.hour < 24
+                && self.minute < 60
+                && self.second < 60;
+            if !valid {
+                return None;
+            }
+            // Days from 0000-03-01, counting years from March, so the
+            // leap day ends each year (H. Hinnant's `days_from_civil`).
+            let march_year = (self.year - (self.month <= 2) as u16) as u64;
+            let era = march_year / 400;
+            let year_of_era = march_year - era * 400;
+            let month_from_march = (self.month as u64 + 9) % 12;
+            let day_of_year = (153 * month_from_march + 2) / 5 + self.day as u64 - 1;
+            let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+            let days = era * 146_097 + day_of_era - 719_468;
+            Some(
+                days * SECONDS_PER_DAY
+                    + self.hour as u64 * 3600
+                    + self.minute as u64 * 60
+                    + self.second as u64,
+            )
+        }
+
+        /// The date and time `seconds` after the epoch, or `None` past
+        /// [`MAX_YEAR`].
+        pub const fn from_unix(seconds: u64) -> Option<Self> {
+            let days = seconds / SECONDS_PER_DAY;
+            let in_day = seconds % SECONDS_PER_DAY;
+            // The inverse of `to_unix` (H. Hinnant's `civil_from_days`).
+            let shifted = days + 719_468;
+            let era = shifted / 146_097;
+            let day_of_era = shifted - era * 146_097;
+            let year_of_era =
+                (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+            let day_of_year =
+                day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+            let month_from_march = (5 * day_of_year + 2) / 153;
+            let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+            let month = if month_from_march < 10 {
+                month_from_march + 3
+            } else {
+                month_from_march - 9
+            };
+            let year = year_of_era + era * 400 + (month <= 2) as u64;
+            if year > MAX_YEAR as u64 {
+                return None;
+            }
+            Some(Self {
+                year: year as u16,
+                month: month as u8,
+                day: day as u8,
+                hour: (in_day / 3600) as u8,
+                minute: (in_day / 60 % 60) as u8,
+                second: (in_day % 60) as u8,
+            })
+        }
+    }
+
+    /// `YYYY-MM-DD HH:MM:SS`.
+    impl fmt::Display for Civil {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                self.year, self.month, self.day, self.hour, self.minute, self.second
+            )
         }
     }
 }
@@ -794,6 +933,8 @@ mod tests {
             [24, 25, 26]
         );
         assert_eq!(syscall::TICKS, 27);
+        assert_eq!([syscall::TIME, syscall::RANDOM], [28, 29]);
+        assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
@@ -843,16 +984,97 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=19 {
+        for code in 1..=20 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
             );
         }
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(20), None);
+        assert_eq!(AxiomError::from_code(21), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
+        assert_eq!(AxiomError::Unavailable.code(), 20);
+    }
+
+    fn civil(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> time::Civil {
+        time::Civil {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        }
+    }
+
+    #[test]
+    fn civil_time_matches_known_unix_times() {
+        let known = [
+            (civil(1970, 1, 1, 0, 0, 0), 0),
+            (civil(1970, 1, 1, 0, 0, 1), 1),
+            (civil(1970, 12, 31, 23, 59, 59), 31_535_999),
+            (civil(2000, 2, 29, 0, 0, 0), 951_782_400),
+            (civil(2000, 3, 1, 0, 0, 0), 951_868_800),
+            (civil(2024, 2, 29, 12, 0, 0), 1_709_208_000),
+            (civil(2038, 1, 19, 3, 14, 8), 2_147_483_648),
+            (civil(2100, 3, 1, 0, 0, 0), 4_107_542_400),
+            (civil(9999, 12, 31, 23, 59, 59), 253_402_300_799),
+        ];
+        for (date, seconds) in known {
+            assert_eq!(date.to_unix(), Some(seconds), "{date}");
+            assert_eq!(time::Civil::from_unix(seconds), Some(date), "{seconds}");
+        }
+        assert_eq!(time::Civil::from_unix(253_402_300_800), None);
+        assert_eq!(time::Civil::from_unix(u64::MAX), None);
+        assert_eq!(
+            civil(2024, 2, 29, 12, 0, 5).to_string(),
+            "2024-02-29 12:00:05"
+        );
+    }
+
+    #[test]
+    fn every_day_from_1970_to_2200_round_trips() {
+        let mut expected = 0u64;
+        for year in 1970..=2200u16 {
+            for month in 1..=12u8 {
+                for day in 1..=time::days_in_month(year, month) {
+                    for (hour, minute, second) in [(0, 0, 0), (13, 37, 42), (23, 59, 59)] {
+                        let date = civil(year, month, day, hour, minute, second);
+                        let seconds = expected
+                            + u64::from(hour) * 3600
+                            + u64::from(minute) * 60
+                            + u64::from(second);
+                        assert_eq!(date.to_unix(), Some(seconds), "{date}");
+                        assert_eq!(time::Civil::from_unix(seconds), Some(date));
+                    }
+                    expected += 86_400;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_dates_and_times_are_refused() {
+        assert!(time::is_leap_year(2000) && time::is_leap_year(2024));
+        assert!(!time::is_leap_year(1900) && !time::is_leap_year(2100));
+        for date in [
+            civil(1969, 12, 31, 23, 59, 59),
+            civil(10_000, 1, 1, 0, 0, 0),
+            civil(2024, 0, 1, 0, 0, 0),
+            civil(2024, 13, 1, 0, 0, 0),
+            civil(2024, 1, 0, 0, 0, 0),
+            civil(2024, 1, 32, 0, 0, 0),
+            civil(2024, 4, 31, 0, 0, 0),
+            civil(2023, 2, 29, 0, 0, 0),
+            civil(2100, 2, 29, 0, 0, 0),
+            civil(2024, 2, 30, 0, 0, 0),
+            civil(2024, 1, 1, 24, 0, 0),
+            civil(2024, 1, 1, 0, 60, 0),
+            civil(2024, 1, 1, 0, 0, 60),
+        ] {
+            assert_eq!(date.to_unix(), None, "{date:?}");
+        }
     }
 
     #[test]

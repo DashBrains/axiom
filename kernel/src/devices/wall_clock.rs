@@ -1,0 +1,40 @@
+//! The wall clock (M24, ADR 0028): the CMOS real-time clock, read once at
+//! boot, plus the timer ticks since. `time` reports it.
+//!
+//! The clock is whatever the machine (under QEMU, the host) set. There is
+//! no NTP, and ticks follow emulated time under TCG, so it drifts.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::time::Civil;
+
+use crate::arch;
+use crate::scheduler::clock;
+
+/// No valid reading.
+const NONE: u64 = u64::MAX;
+
+/// Seconds since the Unix epoch at the boot reading, and the tick it was
+/// taken at.
+static BOOT_SECONDS: AtomicU64 = AtomicU64::new(NONE);
+static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the clock and keeps the reading. Runs once at boot, after the
+/// timer starts.
+pub fn init() -> Result<Civil, cmos_rtc::Error> {
+    let reading = cmos_rtc::read_settled(arch::cmos::read)?;
+    let (civil, seconds) = cmos_rtc::decode(&reading)?;
+    BOOT_TICKS.store(clock::ticks(), Ordering::Relaxed);
+    BOOT_SECONDS.store(seconds, Ordering::Release);
+    Ok(civil)
+}
+
+/// UTC seconds since the Unix epoch, or `None` without a valid reading.
+pub fn now() -> Option<u64> {
+    let seconds = BOOT_SECONDS.load(Ordering::Acquire);
+    if seconds == NONE {
+        return None;
+    }
+    let elapsed = clock::ticks().saturating_sub(BOOT_TICKS.load(Ordering::Relaxed));
+    Some(seconds.saturating_add(elapsed / u64::from(arch::TICK_HZ)))
+}

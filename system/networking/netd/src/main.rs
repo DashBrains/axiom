@@ -38,8 +38,8 @@
 
 use net_protocol::{
     ArpEntry, CONNECT, ConfigReply, ConnectionEntry, ConnectionsReply, MAX_ARP, MAX_CONNECTIONS,
-    MAX_MESSAGE, MAX_PING_DATA, OpenReply, PingReply, Problem, Request, ResolveReply, Status,
-    StatusReply, TcpCounters, TcpState, VERSION,
+    MAX_MESSAGE, MAX_PING_DATA, OpenReply, PingReply, Problem, Request, ResolveReply, SeedReply,
+    SeedSource, Status, StatusReply, TcpCounters, TcpState, VERSION,
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
@@ -156,6 +156,8 @@ struct Service {
     tcp_retired: TcpCounters,
     /// For TCP's initial sequence numbers and ports.
     rng: u64,
+    /// Where every generator's seed came from (`SEED`).
+    seed_source: SeedSource,
 }
 
 const NO_COUNTS: TcpCounters = TcpCounters {
@@ -193,10 +195,25 @@ impl Service {
         tcp_totals: NO_COUNTS,
         tcp_retired: NO_COUNTS,
         rng: 1,
+        seed_source: SeedSource::Predictable,
     };
 }
 
 static SERVICE: Static<Service> = Static::new(Service::EMPTY);
+
+/// The seed for transaction IDs, ports, and sequence numbers (M24, ADR
+/// 0028): from the kernel's entropy source, or, without one, from the MAC
+/// and the start time, which an observer can predict.
+fn seed(mac: [u8; 6]) -> (u64, SeedSource) {
+    let mut random = [0u8; 8];
+    if user_runtime::random(&mut random).is_ok() {
+        return (u64::from_le_bytes(random), SeedSource::Entropy);
+    }
+    let mut seed = [0u8; 8];
+    seed[..6].copy_from_slice(&mac);
+    let seed = u64::from_le_bytes(seed) ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (seed, SeedSource::Predictable)
+}
 
 fn run(start: &Start) -> u64 {
     let (Some(entry), Some(handle)) = (start.handle(0), start.handle(1)) else {
@@ -208,12 +225,9 @@ fn run(start: &Start) -> u64 {
     let Some(service) = SERVICE.take() else {
         return 4;
     };
-    // Transaction IDs, ports, and sequence numbers vary with the MAC and
-    // the start time.
-    let mut seed = [0u8; 8];
-    seed[..6].copy_from_slice(&info.mac);
-    let seed = u64::from_le_bytes(seed) ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (seed, source) = seed(info.mac);
     // Filled in place: a new `Service` would not fit on the stack.
+    service.seed_source = source;
     service.device.handle = handle;
     service.stack.set_mac(info.mac);
     service.dhcp = dhcp::Client::new(info.mac, seed);
@@ -582,6 +596,12 @@ impl Service {
                 let mut out = [0u8; MAX_MESSAGE];
                 let length = self.connections_reply().encode(&mut out);
                 self.reply(index, out.get(..length).unwrap_or(&[]));
+            }
+            Request::Seed => {
+                let reply = SeedReply {
+                    source: self.seed_source,
+                };
+                self.reply(index, &reply.encode());
             }
             // Started above, with its handle, or refused.
             Request::Open { .. } => {}

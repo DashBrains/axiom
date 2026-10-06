@@ -27,7 +27,7 @@ fail() {
 # with docs/ARCHITECTURE.md §13.
 allowed_in() {
     case "$1" in
-        kernel) echo "src handle-table object-arena message-queue" ;;
+        kernel) echo "src handle-table object-arena message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities" ;;
         drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native libc posix linux-compat" ;;

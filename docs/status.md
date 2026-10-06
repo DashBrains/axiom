@@ -1,128 +1,121 @@
 # Axiom status
 
 ## Current milestone
-M23 — HTTP client and curl-like program: complete
+M24 — wall-clock time and entropy for user space: complete
 
 ## Verified
-- **Prerequisites** (on `b9f5deb`): `docs/status.md` recorded M22 complete (commit `b499c62`), with `tcp` and `ping` passing on macOS and in the Ubuntu 24.04 container. `netd` carries TCP connections, each on a channel of its own (ADR 0026). The post-M22 revision chose `netpeer` for M23's HTTP server and asked for a host-tested, incremental parser in user space and saves through a temporary file and a rename.
-- **Acceptance — `tools/test-serial.sh http`:** pass (33), 13 checks. `/bin/fetch` runs exactly as `usermode` runs it (both boot services running, so it gets the network service in slot 3), against `netpeer`'s HTTP server on port 80 of `10.0.2.2`, on a fresh writable FAT32 volume.
-  - **Known resources:**
-    - `/small.txt` (19 bytes) is printed (exit 0);
-    - `/big.bin` (20,000 bytes, many segments; the peer's log shows the guest's window closing and reopening) is saved to `/disk/http/big.bin`, read back through the kernel's VFS equal to the pattern, and no `.part` remains;
-    - `/chunked.txt` (four chunks, an extension, a trailer) is saved decoded, exactly 24 bytes;
-    - `/close.txt` (no length) is printed to the close;
-    - a URL by address, `http://10.0.2.2/small.txt`, saved over an existing `small.txt` (which first held `/close.txt`'s 27 bytes), replaces it with exactly the 19 bytes.
-  - **Refusals** (each exits 1 with one `fetch: URL: why` line):
-    - `404 Not Found`;
-    - `301 Moved Permanently; redirect to http://peer.axiom.test/small.txt not followed`;
-    - `response header too large` (a 5,000-byte header line);
-    - `too many header lines` (40);
-    - `conflicting body lengths`, for two different `Content-Length`s and for a length with chunked coding;
-    - `invalid chunked framing`, saving to `bad.txt`: neither `bad.txt` nor `bad.txt.part` exists afterwards;
-    - `connection closed before the end of the body` (a length of 1,000, then 10 bytes), saving over `small.txt`: it still holds its 19 bytes, and no `.part` remains;
-    - `timed out` for the silent path, after at least 500 ticks;
-    - `only http:// URLs are supported`, `not a valid URL` (port 99999), and `host not found`;
-    - no arguments prints the usage and exits 2.
-  - **Afterwards:** stopping both services, every count is back at its baseline.
-  - **The peer's log** (checked by the harness): every request exactly as `fetch` sends it, by path and status (`http GET /big.bin -> 200 (20061 bytes)`, …, `http GET /silent -> no answer`), the `nxdomain` lookup, and nothing bad.
-  - **The host's view of the volume:** `mkfatdisk --list` shows `/http/big.bin 20000`, `/http/chunked.txt 24`, and `/http/small.txt 19`, and `mkfatdisk --check` finds it consistent and clean, so every save was synced.
-- **`tools/test-serial.sh ping`** (interactive): pass (0). Besides the M20–M22 steps, `fetch http://peer.axiom.test/small.txt` prints `hello from netpeer`, and the peer's log shows `http GET /small.txt -> 200 (77 bytes)`.
-- **Other cases:** unchanged.
-- `cargo test --workspace --exclude kernel` — pass, 325 host tests (315 before):
-  - `http-client` 7 (new):
-    - URLs, and the exact request;
-    - every framing (length, chunked, close) split at every byte;
-    - the head and its location;
-    - 28 bad responses, each refused by its reason;
-    - reset;
-    - 30,000 damaged responses, which end without a panic;
-  - `netpeer` 19 (3 new): every path through the guest's own parser; the guest's request accepted and others refused; and an HTTP exchange over the guest's own `tcp::Connection`.
+- **Prerequisites** (on `8131c3a`): `docs/status.md` recorded M23 complete (commit `08bbd77`), with `fetch` passing on macOS and in the Ubuntu 24.04 container. User programs had only `ticks`, and `netd` seeded its identifiers from the MAC address and the tick count. The post-M23 revision split the old M24 and asked for a strict, host-tested CMOS decoder, a reviewed entropy source chosen in an ADR, and explicit failures.
+- **Acceptance — `tools/test-serial.sh clock`:** pass, two boots (33 each). Both run with the NIC and `netpeer`, and with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`, now used by every case).
+  - **Boot 1, `-cpu qemu64,+rdrand`, 11 checks** from ring 3 through the syscall proxy:
+    - the boot line `Axiom: clock: 2024-02-29 12:00:02 UTC (CMOS)`;
+    - `time` equals the kernel's clock (within 1 s) and lies between the pinned time and 300 s after;
+    - `time` advances 3 seconds over 300 ticks (4 allowed if a tick boundary falls between the reads);
+    - a fresh CMOS reading agrees within 2 s: measured drift 0 s, on both hosts;
+    - `random` fills 256 bytes, and two fills differ;
+    - a length of 0 returns 0, and 257 is `InvalidArgument`;
+    - unmapped, read-only (code), kernel, and partly mapped buffers are `InvalidArgument`, and the 8 mapped bytes of the partial buffer are unchanged;
+    - 10 injected failed attempts make the call `Busy` with nothing written, and 9 are retried (the 10th fills the buffer);
+    - `netd`'s `SEED` reply is `Entropy`;
+    - every count is back at its baseline.
+  - **Boot 2, `-cpu qemu64` (no RDRAND), 7 checks:**
+    - `Axiom: entropy: none (no RDRAND)`;
+    - the same three `time` checks;
+    - `random` is `Unavailable` for lengths 0, 1, and 256, with nothing written, and 257 is still `InvalidArgument`;
+    - `netd`'s `SEED` reply is `Predictable`;
+    - every count is back at its baseline.
+  - The peer's log shows each boot's DHCP exchange and nothing bad.
+- **Acceptance — invalid RTC readings:** the `cmos-rtc` host tests refuse every impossible reading by reason. They also try every value of every register (each decoded exactly when it names a real time), and a simulated chip that is updating, changes midway, never settles, or never finishes updating.
+- **`tools/test-serial.sh userland`** (interactive): pass (0). `date` prints `2024-02-29 12:00:04 UTC`, and `date now` prints the usage and exits 2.
+- **`tools/test-serial.sh ping`** (interactive): pass (0). `net` shows `identifiers: from the kernel's entropy source`.
+- **Other cases:** unchanged. Every boot now prints `Axiom: clock:` and `Axiom: entropy:` lines.
+- `cargo test --workspace --exclude kernel` — pass, 335 host tests (325 before):
+  - `cmos-rtc` 7 (new): BCD, binary, and 12-hour decoding; refusals by reason; every value of every register; the reading protocol against a simulated chip;
+  - `abi` 22 (3 new): `Civil` against known Unix times (the epoch, leap days, 2038, 9999-12-31), every day from 1970 to 2200 both ways, and impossible dates; the new numbers;
+  - `net-protocol`: `SEED` and `SeedReply`, in an existing test.
 - **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; a hang counts as caught, since the whole process group is killed after 300 s). Each was caught:
-  - **`http-client`** (by `bad_responses_are_refused_by_reason`):
-    - two lengths taken;
-    - a length with chunked coding taken;
-    - header lines unbounded;
-    - chunk sizes not checked;
-    - a body cut short accepted;
-    - excess data accepted.
-  - **`netpeer`:** the `Host` header not checked (by `the_guests_request_is_accepted_and_others_refused`).
-  - **`fetch`** (each makes `http` fail):
-    - saving after a failure;
-    - the `.part` file left behind;
-    - no idle timeout;
-    - a non-2xx response taken.
-  - **The head limit:** raising it 4 times first showed a panic, in the parser's indexing, rather than a test failure. Accumulating now uses `get_mut`, so the 4 KiB buffer bounds the head even if the limit were wrong. After the change, raising the `limit` argument alone has no effect (the buffer still bounds the head), and raising the effective limit (`limit + 64`, which loosens the 64-byte chunk line) is caught. The other mutations ran before this change, on code it did not touch.
+  - **`cmos-rtc`:** BCD digits not checked; PM ignored; readings not compared; updates ignored; the century not checked; binary mode ignored.
+  - **`abi`:** no century leap-year rule; second 60 taken.
+  - **The `clock` case:**
+    - one more RDRAND attempt;
+    - a failed fill copied out anyway. The first try at this mutation left the `?` in place, so it changed nothing and was not caught; the corrected one was caught;
+    - length 0 answered without a source;
+    - ticks not added to the boot reading;
+    - `netd` never seeding from `random`;
+    - `netd` reporting `Entropy` regardless.
+  - **Not tested by a mutation:** raising `random`'s length bound alone changes nothing, because the 256-byte stack buffer refuses longer lengths anyway.
   - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
-- **The archive across hosts (found by the container run):**
-  - **The cause:** `fetch` is the first program whose code keeps panic locations inside `core`. rustc stores those as `/rustc/<commit>/…`, then translates them to the local `rust-src`, so `fetch` named `/Users/…/.rustup/…` on macOS and `/root/.rustup/…` in the container.
-  - **What was tried first:** Cargo's `trim-paths = "all"` fixed `fetch`, but changed `edit`'s code on Linux only (deterministic, and checked by building twice), so the archives still differed.
-  - **The fix:** `.cargo/config.toml` passes `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`. With it, all 20 programs were byte-identical on both hosts (checked program by program), and every program but `fetch` is unchanged. ADR 0014 is amended.
-- **Final runs** (after both changes):
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 34 clippy runs (the workspace plus all 33 kernel test features), 325 host tests, the release image, and 37/37 QEMU cases (`http` new).
-  - `tools/test-serial.sh --release` — 37/37.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 34 clippy runs, 325 host tests, 37/37 QEMU cases. Firmware frames appeared before the guest in 5 network logs, classified as such.
-  - **Boot archive:** byte-identical on both hosts (20 programs): SHA-256 `66884ff5…a61091`.
+- **Final runs:**
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 35 clippy runs (the workspace plus all 34 kernel test features), 335 host tests, the release image, and 38/38 QEMU cases (`clock` new, two boots).
+  - `tools/test-serial.sh --release` — 38/38.
+  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 35 clippy runs, 335 host tests, 38/38 QEMU cases. QEMU 8.2.2 accepts `+rdrand` under TCG; a feature TCG lacks draws a warning there, and this one draws none. Drift 0 s. No firmware frames appeared before the guest in this run.
+  - **Boot archive:** byte-identical on both hosts (21 programs): SHA-256 `ed425d6b…fcead2`.
 - **Interactive smoke test:**
-  - **`tools/run-qemu.sh --net`**, driven through stdin:
-    - boot starts `wcd` and `netd`; `objects` shows `9/64 … 15 objects live`, and `mem` 625 frames in use;
+  - **`tools/run-qemu.sh --net`** (the host's clock, not pinned), driven through stdin:
+    - boot prints `Axiom: entropy: RDRAND` and starts `wcd` and `netd`;
+    - `objects` shows `9/64 … 15 objects live`, and `mem` 625 frames in use;
     - in `usermode sh`:
-      - `fetch http://peer.axiom.test/small.txt` prints `hello from netpeer`;
-      - `fetch http://peer.axiom.test/big.bin /disk/big.bin` saves 20,000 bytes, and `stat` agrees;
-      - `/chunked.txt` prints decoded;
-      - `/redirect` is reported, not followed (exit 1);
-      - `/short` saved over `/disk/big.bin` fails (exit 1), `stat` still shows 20,000 bytes, and `ls /disk` lists no `.part`;
-      - `/silent` times out (exit 1); `https://example.com/` is refused; no arguments is usage (exit 2);
+      - `date` printed `2026-10-05 15:19:22 UTC`. The host showed 15:18:48 just before QEMU started; the script waits 25 s, then 3 s per line;
+      - `date x` printed the usage;
+      - `net` showed `identifiers: from the kernel's entropy source`;
+      - `fetch` still works;
     - after `exit`, `objects` and the 625 frames are unchanged.
 
-    No panic. The peer's log shows each request and nothing bad. Nothing was left running.
+    No panic. Nothing was left running. The firmware's memory map now has 123 regions (105 in M23's smoke test). Frames in use are the same. A guess, not verified: OVMF allocates differently once the CPU has RDRAND.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** HTTP runs in a user program and a user-space library. The kernel and `netd` did not change; the kernel's only change is its test case.
-  - **§6:** `fetch` uses the connection channels as they are; cancellation is closing the channel.
-  - **§13:** the new code is in documented areas (`system/networking/http`, `system/utilities/fetch`); no layout change.
+  - **§3:** the clock and the entropy source are privileged platform mechanisms. Policy stays out of the kernel: there is no pool, no mixing, and no fallback.
+  - **Invariant 3:** port I/O and RDRAND are under `kernel/src/arch/x86_64/` (`cmos`, `rdrand`), behind two narrow modules.
+  - **§13:** the new host-tested kernel library `kernel/cmos-rtc` was added to §13 and `tools/check-layout.sh` together. `date` is in `system/utilities`.
 
 ## Changed
-- `system/networking/http/` — new: `http-client`, the URL parser, the request writer, and the incremental response parser; tests.
-- `system/utilities/fetch/` — new program (`user-fetch`).
-- `tools/netpeer/src/http.rs` — new: the HTTP server's paths and request check; tests.
-- `tools/netpeer/src/tcp.rs`, `main.rs`, `Cargo.toml` — port 80 served by `http`; a test over the guest's TCP; `http-client` as a dev-dependency.
-- `kernel/src/tests/http.rs` — new: the `http` case.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-http`.
-- `tools/test-serial.sh` — the `http` case (NIC, writable volume, output, peer, and host checks); `fetch` in `ping`.
-- `tools/build-image.sh` — ships `fetch`.
-- `Cargo.toml`, `Cargo.lock` — `http-client` and `user-fetch`.
-- `.cargo/config.toml` — `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`.
-- `docs/adr/0027-http-client-and-fetch.md` — new.
-- `docs/adr/0014-initramfs-archive.md` — panic locations across hosts (amended).
-- `docs/adr/0023-test-network-topology.md` — M23's server done.
-- `docs/invariants.md` — N6 new.
-- `README.md` — `fetch`, HTTP, the cases, and the layout.
+- `kernel/cmos-rtc/` — new: the reading protocol and strict decoder; tests.
+- `kernel/src/arch/x86_64/cmos.rs`, `rdrand.rs` — new: CMOS register access; RDRAND presence and one attempt.
+- `kernel/src/arch/mod.rs`, `arch/x86_64/mod.rs` — export them.
+- `kernel/src/devices/wall_clock.rs`, `entropy.rs` — new: the boot reading plus ticks; the bounded RDRAND source, with test-only injected failures.
+- `kernel/src/devices/mod.rs` — reads the clock and looks for RDRAND at boot; prints both.
+- `kernel/src/syscall/mod.rs` — `time` (28) and `random` (29).
+- `protocols/kernel-abi/src/lib.rs` — `Unavailable` (20), `TIME`, `RANDOM`, `MAX_RANDOM`, the `time` module (`Civil`); tests.
+- `runtime/native/src/lib.rs` — `time()` and `random()`.
+- `system/utilities/date/` — new program (`user-date`).
+- `protocols/network/src/lib.rs`, `tests.rs` — operation `SEED` (8), `SeedSource`, `SeedReply`.
+- `system/networking/netd/src/main.rs` — seeds from `random`, or reports a predictable seed; answers `SEED`.
+- `system/utilities/net/src/main.rs` — prints the identifiers' source.
+- `system/utilities/edit/core/src/file.rs` — the new error in its message table.
+- `kernel/src/tests/clock.rs` — new: the `clock` case.
+- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-clock`; `cmos-rtc`.
+- `tools/qemu-env.sh`, `tools/run-qemu.sh` — `-cpu qemu64,+rdrand`.
+- `tools/test-serial.sh` — the pinned clock for every session; the `clock` case (two boots, the second without RDRAND); `date` in `userland`; the identifiers line in `ping`.
+- `tools/build-image.sh` — ships `date`.
+- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` — `kernel/cmos-rtc` in §13.
+- `Cargo.toml`, `Cargo.lock` — `cmos-rtc` and `user-date`.
+- `docs/adr/0028-wall-clock-time-and-entropy.md` — new.
+- `docs/invariants.md` — D7 and D8.
+- `README.md` — the boot lines, `date`, `net`, the `clock` case, the pinned clock, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0027](adr/0027-http-client-and-fetch.md), except the build flag (ADR 0014):
-- **HTTP is a client's library, not the service's.** `http-client` is a `no_std` parser that takes data in pieces of any size, emits events, and never buffers the body.
-  - Bounds: a 4 KiB head, 32 header lines, a 64-byte chunk line, and the caller's body limit.
-  - The body's length has exactly one source; conflicts are refused.
-  - Every error is final.
-- **`fetch` is a client of the network service.** One GET per connection, with `Connection: close`. It reads until `CLOSE`, so excess data is caught.
-  - Bounds: 5 s to connect, 5 s idle, and a 16 MiB body.
-  - Non-2xx fails, and redirects are reported, not followed.
-- **Saves are whole or absent:** a new `file.part` (`EXCLUSIVE`), renamed over `file` and synced only after a complete 2xx response; removed on failure.
-- **`netpeer` serves HTTP on port 80,** one behavior per path, checking each request.
-- **The archive stays identical across hosts:** `core`'s panic locations keep the toolchain's `/rustc/<commit>` form.
-- **Dependencies:** no external crates. New workspace crates: `http-client` and `user-fetch`.
+All recorded in [ADR 0028](adr/0028-wall-clock-time-and-entropy.md):
+- **Time is the CMOS clock read once at boot, plus ticks.**
+  - The reading is bounded: two agreeing readings outside an update.
+  - It is decoded strictly, with the century register required.
+  - `time` (28) returns UTC Unix seconds or `Unavailable` (new error 20).
+  - `abi::time::Civil` defines and converts the value.
+- **Entropy is RDRAND,** chosen over a VirtIO RNG driver as the smaller mechanism that also exists on real hardware. It passes through with no pool, mixing, or fallback.
+  - Each value gets 10 attempts, then `Busy`.
+  - `random` (29) fills up to 256 bytes, all or nothing.
+- **QEMU runs `-cpu qemu64,+rdrand`,** the default model plus RDRAND, and every test session pins the clock.
+- **`netd` seeds from `random`,** and says so through a new, additive operation `SEED` (8).
+- **Dependencies:** no external crates. New workspace crates: `cmos-rtc` (a kernel library) and `user-date`.
 
 ## Known limitations
-- **Plain HTTP only:** GET, one request per connection; no redirects, cookies, compression, authentication, proxies, or HTTP/2. `fetch` is not curl-compatible.
-- **Throughput is low and unmeasured:** TCP's 4 KiB buffers, several copies per byte, and per-tick polling (ADR 0026).
-- **A leftover `.part`:** a `file.part` left by a crash or reset makes saving to `file` fail until it is removed (`fetch` creates the `.part` with `EXCLUSIVE`). This path is not tested.
-- **Free space:** `/disk`'s free space is checked only by the writes; by design a full volume fails the save and removes the `.part`, but this path is not tested.
-- **No routing:** servers must be on the local network.
-- **The build flag is unstable:** `-Ztranslate-remapped-path-to-local-path` is a nightly option of the pinned toolchain; a toolchain update must recheck the archive across hosts.
-- **GitHub CI:** hasn't run M23 yet (not pushed).
+- **The clock is read once.** It then drifts with the ticks (TCG's emulated time), and nothing sets or corrects it. A machine without a century register at 0x32 has no clock.
+- **RDRAND is trusted as the CPU gives it.** A CPU without RDRAND has no source; a VirtIO RNG driver would be the next source.
+- **RDRAND's own failure path is not exercised.** QEMU's RDRAND never fails, so only injected failures exercise the retry bound.
+- **`netd`'s identifiers are seeded, not drawn from `random` each time.** Between seeds they come from non-cryptographic generators.
+- **The protocol reports only the seed's source,** not its quality.
+- **GitHub CI:** hasn't run M24 yet (not pushed).
 
 ## Next milestone
-M24 — wall-clock time and entropy for user space, as specified in `docs/BUILD_SPEC.md`; not started.
+M25 — TLS, certificate validation, and HTTPS, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

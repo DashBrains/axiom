@@ -314,7 +314,7 @@ kernel/                privileged mechanisms: the kernel crate and its libraries
                        (config access, MMIO/DMA memory, clocks; ADR 0016)
     tests/             QEMU test cases (feature-gated, test images only)
   <library>/           host-tested `no_std` kernel libraries (handle-table,
-                       object-arena, message-queue)
+                       object-arena, message-queue, cmos-rtc)
 system/                user-space system components
   supervisor/  process/  filesystem/  networking/  identity/
   device-manager/  logging/  shell/  utilities/

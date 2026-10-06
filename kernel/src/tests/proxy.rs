@@ -403,7 +403,8 @@ impl Proxy {
         feature = "test-netd",
         feature = "test-dns",
         feature = "test-tcp",
-        feature = "test-http"
+        feature = "test-http",
+        feature = "test-clock"
     ))]
     pub fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
         let mut words = alloc::vec::Vec::new();
@@ -421,7 +422,8 @@ impl Proxy {
         feature = "test-netd",
         feature = "test-dns",
         feature = "test-tcp",
-        feature = "test-http"
+        feature = "test-http",
+        feature = "test-clock"
     ))]
     pub fn wait_any(&mut self, endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
         let args = self.wait_any_args(endpoints, timeout);

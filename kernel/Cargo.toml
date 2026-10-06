@@ -23,6 +23,7 @@ bootloader_api = "=0.11.17"
 handle-table = { path = "handle-table" }
 object-arena = { path = "object-arena" }
 message-queue = { path = "message-queue" }
+cmos-rtc = { path = "cmos-rtc" }
 pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
 virtio-core = { path = "../drivers/virtio/core" }
@@ -75,3 +76,4 @@ test-netd = ["qemu-test", "virtio-net/testing", "dep:net-protocol"]
 test-dns = ["qemu-test", "dep:net-protocol"]
 test-tcp = ["qemu-test", "dep:net-protocol"]
 test-http = ["qemu-test", "dep:net-protocol"]
+test-clock = ["qemu-test", "dep:net-protocol"]

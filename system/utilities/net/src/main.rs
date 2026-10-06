@@ -1,9 +1,10 @@
 //! `net`: prints the network service's view of the interface (M21): its
 //! address and DHCP lease, the router, DNS, and DHCP servers, the device's
 //! state, and the frame, DHCP, DNS, and TCP counters, then the TCP
-//! connections and the ARP cache. It is a client of `netd` (ADR 0024, ADR
-//! 0025, ADR 0026), reached through slot 3, and sends it `CONFIG`,
-//! `STATUS`, and `CONNECTIONS`.
+//! connections and the ARP cache, and where its identifiers come from
+//! (M24). It is a client of `netd` (ADR 0024–0026, ADR 0028), reached
+//! through slot 3, and sends it `CONFIG`, `STATUS`, `CONNECTIONS`, and
+//! `SEED`.
 
 #![no_std]
 #![no_main]
@@ -12,7 +13,7 @@ use core::fmt::Write;
 
 use net_protocol::{
     ArpState, CONNECT, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Request,
-    StatusReply, VERSION,
+    SeedReply, SeedSource, StatusReply, VERSION,
 };
 use user_runtime::abi::process::{self, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
@@ -58,6 +59,8 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
     let status = StatusReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
     let length = ask(client, Request::Connections, &mut reply)?;
     let tcp = ConnectionsReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
+    let length = ask(client, Request::Seed, &mut reply)?;
+    let seed = SeedReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
     if config.state.configured() {
         let _ = writeln!(
             out,
@@ -87,6 +90,14 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
         counters.received,
         counters.sent,
         counters.send_failed
+    );
+    let _ = writeln!(
+        out,
+        "identifiers: {}",
+        match seed.source {
+            SeedSource::Entropy => "from the kernel's entropy source",
+            SeedSource::Predictable => "predictable (no entropy source)",
+        }
     );
     let _ = write!(out, "dropped:");
     for reason in DropReason::ALL {

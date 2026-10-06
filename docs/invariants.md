@@ -625,9 +625,10 @@ cases check these rules.
 
 ## Devices
 
-Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
-`virtio-core`, `virtio-blk`, and `virtio-net` host tests and the `block`,
-`shell`, and `net` QEMU cases check these rules.
+Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
+0028). The `pci`, `virtio-core`, `virtio-blk`, `virtio-net`, `cmos-rtc`,
+and `abi` host tests and the `block`, `shell`, `net`, and `clock` QEMU
+cases check these rules.
 
 - **D1 — Device memory is never RAM.** `memory::mmio::map` refuses ranges
   that are misaligned, overflow, or overlap any `Usable` or `Bootloader`
@@ -696,6 +697,25 @@ Established in M13 (ADR 0016) and extended in M19 (ADR 0022). The `pci`,
     drops new ones. A send with all 16 transmit buffers in flight is
     `Busy`.
   - `NET` comes after `OBJECTS` (readiness in `wait_any`), never before.
+- **D7 — The wall clock is a strict reading or nothing (M24, ADR
+  0028).**
+  - The CMOS clock is read once at boot: two readings in a row, each
+    outside an update, that agree, within bounded polls and attempts.
+  - It is decoded strictly (BCD digits, 12- or 24-hour, the century
+    register), and a reading that names no real UTC time from 1970 to
+    9999 is refused, never adjusted.
+  - `time` is that reading plus whole elapsed seconds of ticks, or
+    `Unavailable`. Nothing sets the clock.
+- **D8 — Random bytes come only from the reviewed source, or not at all
+  (M24, ADR 0028).**
+  - `random` passes RDRAND's values through: no pool, no mixing, and no
+    fallback to the tick count or any other value. Without RDRAND it is
+    `Unavailable`.
+  - Each 64-bit value gets at most 10 attempts; past that the call is
+    `Busy`.
+  - It is all or nothing: bytes are gathered on the ring-0 stack and
+    copied to the (checked, writable) user buffer only when every one
+    was filled. At most 256 bytes per call.
 
 ## The network service
 
