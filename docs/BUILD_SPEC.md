@@ -12,15 +12,16 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M24 are complete: the 0.2
-and 0.3 horizons are closed, and 0.4 has channel IPC, long-lived,
-multi-client user-space services, a network device that hands raw Ethernet
-frames to user space, a user-space network service that configures
-itself with DHCP, resolves names with DNS, and carries TCP connections,
-each on a channel of its own, an HTTP/1.1 client that downloads
-`http://` resources to the console or saves them whole to `/disk`, and
-wall-clock time and hardware random bytes for user programs. A
-user-space shell, tools, and a full-screen
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M25 are complete, and
+the 0.2, 0.3, and 0.4 horizons are closed. 0.4 has channel IPC,
+long-lived, multi-client user-space services, a network device that hands
+raw Ethernet frames to user space, a user-space network service that
+configures itself with DHCP, resolves names with DNS, and carries TCP
+connections, each on a channel of its own, wall-clock time and hardware
+random bytes for user programs, and an HTTP/1.1 client that downloads
+`http://` and `https://` resources (TLS 1.3, with the server's
+certificate checked against a trust anchor) to the console or saves them
+whole to `/disk`. A user-space shell, tools, and a full-screen
 editor work over an in-memory file system and a writable FAT32 volume from
 a VirtIO data disk, mounted at `/disk`, whose contents survive reboot. The
 current system provides:
@@ -31,7 +32,7 @@ current system provides:
 - exception and panic reporting; every exception taken in ring 3 is contained;
 - physical-frame allocation with checked reclamation, kernel paging that only
   adds mappings (with the kernel half frozen once processes exist),
-  per-process address spaces with W^X user pages, and a fixed 2 MiB heap;
+  per-process address spaces with W^X user pages, and a fixed 4 MiB heap;
 - a 100 Hz PIT timer, a cooperative kernel-task executor, and a preemptive
   round-robin scheduler: the boot context is the kernel thread, and user
   threads are preempted only in ring 3 (never in kernel code or syscalls);
@@ -60,7 +61,7 @@ current system provides:
 - a canonical, reproducible boot archive (`initramfs`, packed by
   `mkinitramfs`) whose programs are installed in `/bin` at boot;
 - a `no_std` user runtime (with a one-shot static `Region` in place of a
-  heap) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
+  heap; programs get a 32 KiB stack and up to 96 pages) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
   `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `net`, `host`, `nc`,
   `fetch`, `date`, `hello`, and `crash`. `sh` passes
   its children the console and base directory with `DUPLICATE`, so they
@@ -104,18 +105,26 @@ current system provides:
   response parser that takes data in pieces and never buffers the body,
   and `fetch <url> [file]`, which saves only complete 2xx responses
   (through `file.part`, a rename, and a sync);
+- `tls-client` (ADR 0029), a host-tested `no_std` library: `embedded-tls`
+  for TLS 1.3 (`TLS_AES_128_GCM_SHA256`, `secp256r1`,
+  `ecdsa_secp256r1_sha256`), every certificate decision made by
+  `rustls-webpki` through our verifier, and RustCrypto primitives on
+  portable backends. `fetch` speaks `https://` and fails closed without a
+  clock, entropy, or the trust anchors in `/disk/etc/anchors` (N7);
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
   `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and
   ICMP, runs DHCP and DNS servers (with a malformed response per test
-  name), a TCP endpoint with a scripted behavior per port, and an HTTP
-  server on port 80 with a scripted response per path;
-- 335 host tests and 38 deterministic QEMU cases, four of them
+  name), a TCP endpoint with a scripted behavior per port, an HTTP
+  server on port 80 with a scripted response per path, and a TLS 1.3
+  server on ports 443 and 4431–4439, one certificate behavior per port,
+  from a committed test PKI;
+- 349 host tests and 39 deterministic QEMU cases, five of them
   multi-boot, all run with QEMU's clock pinned to 2024-02-29 12:00:00
   UTC, which also pass in an Ubuntu 24.04 container matching the CI
   runner, with a boot archive identical on both hosts.
 
-M25 is the next milestone: TLS, certificate validation, and HTTPS. It is
-**not implemented**.
+M26 is the next milestone: Git objects and packs, parsed and verified
+offline, the first half of a limited clone. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -138,8 +147,8 @@ preceding milestone.
 |---|---|---|
 | 0.2 | Preemptible user programs loaded from validated ELF images | M7–M10 |
 | 0.3 | User shell and tools can edit files that survive reboot (reached) | M11–M16 |
-| 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource | M17–M25 |
-| Later | Limited Git fetch/clone built on the filesystem and HTTPS stack | M26 |
+| 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource (reached) | M17–M25 |
+| Later | Limited Git clone built on the filesystem and HTTPS stack | M26–M27 |
 
 The primary path is user mode, then filesystem, then IPC, then networking. A
 clone tool depends on all of them and is intentionally last.
@@ -225,7 +234,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M24. The earlier full list is under "Lessons
+These are hard-won facts from M0–M25. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -347,9 +356,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     Call it at the end of every file-system test.
 - **User programs have no heap.** There is no memory-mapping syscall.
   `shell-core` is allocation-free, and programs use static buffers and a
-  16 KiB stack. A program's segments, BSS included, must fit in 48 pages
-  (192 KiB; `abi::process::MAX_PROGRAM_PAGES`). Changing that limit changes
-  a shared ABI constant (R5, rule 9).
+  32 KiB stack. A program's segments, BSS included, must fit in 96 pages
+  (384 KiB; `abi::process::MAX_PROGRAM_PAGES`; 16 KiB and 48 pages until
+  M25). Changing either changes a shared ABI constant (R5, rule 9).
 - **User processes (ADR 0015):**
   - Entry: granted handles in `rdi`..`rcx` (by convention slot 0 the
     console, slot 1 the base directory), argument bytes in `r8`/`r9`.
@@ -462,9 +471,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   the program consumed every byte. Print a newline after it exits: its
   last output may not end one.
 - **Programs that need memory:** claim a static `user_runtime::Region`
-  once (it lands in `.bss`: pages, not file bytes). Keep the 16 KiB stack
+  once (it lands in `.bss`: pages, not file bytes). Keep the 32 KiB stack
   for small buffers. Count pages from the ELF program headers against the
-  48-page limit.
+  96-page limit.
 - **Show results before handling typed-ahead keys.** A program that draws
   once per console read can lose a message under keys that arrive in the
   same read; the editor draws right after any key that leaves one.
@@ -581,7 +590,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   does), or make a plain request first.
 - **A large service state is a constant static (M22).**
   `Option::insert(value)` and `*self = Self::new()` build the value on
-  the 16 KiB stack first; `netd` (32 KiB of state) is a
+  the stack first; `netd` (32 KiB of state) is a
   `Static::new(Service::EMPTY)` filled in place, and big structures
   (`tcp::Connection`) are reset field by field. A constant that is not
   all zeros lands in `.data`, which costs file bytes.
@@ -610,11 +619,10 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   differed between macOS and the container.
   `-Ztranslate-remapped-path-to-local-path=no` in `.cargo/config.toml`
   (for `x86_64-unknown-none`) keeps the `/rustc` form. Cargo's
-  `trim-paths = "all"` was rejected: it changed `edit`'s code on Linux
-  only. When the archives differ, compare the programs one by one, then
-  `strings` and a disassembly of the one that differs. A new dependency
-  (a TLS library) is the likeliest next cause; a toolchain update must
-  recheck the flag.
+  `trim-paths` was rejected: it changed `edit`'s code on Linux only (M25
+  found why; see below). When the archives differ, compare the programs
+  one by one, then `strings` and a disassembly of the one that differs. A
+  toolchain update must recheck the flag.
 - **A mutation that panics points at panicking code (M23).** Raising the
   HTTP head limit past its buffer made the parser panic on indexing
   rather than fail a test. User-space parsers use `get`/`get_mut` too, so
@@ -622,8 +630,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Saves of downloaded data:** `fetch` writes `file.part` with
   `EXCLUSIVE` (so it never writes into an existing file), renames it over
   `file` only after a complete response, syncs, and removes it on
-  failure. Reuse this for anything written from the network (M25's
-  trust anchors, M26's checkout).
+  failure. Reuse this for anything written from the network (M27's
+  checkout).
 - **Every test session runs on a pinned clock (M24).** `-rtc
   base=2024-02-29T12:00:00` makes dates deterministic (a leap day:
   `date` prints `2024-02-29 12:0x:xx UTC`); `run-qemu.sh` uses the host's
@@ -652,6 +660,54 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **The firmware's memory map moved with the CPU model (M24).** With
   RDRAND, OVMF's map in the smoke test had 123 regions instead of 105;
   frames in use were unchanged. Never assert on firmware details.
+- **Cargo's crate metadata depends on the host (M25).** Cargo hashes the
+  host triple into the `-C metadata` of build scripts and proc macros,
+  and from there into every crate above one: every program (each has a
+  `build.rs`) and crates like `heapless`. Symbol hashes come from it, and
+  rustc orders generic instances by symbol name, so code differed between
+  macOS and Linux (`edit` by chance in M23, `fetch` in M25).
+  `tools/build-image.sh` builds through `tools/rustc-stable-metadata.sh`,
+  a `RUSTC_WRAPPER` giving target crates a hash of host-independent
+  inputs, and remaps the cargo home in registry crates' panic locations
+  (ADR 0029). Cargo does not fingerprint the wrapper: after changing it,
+  remove `target/x86_64-unknown-none`. A plain `cargo build` of a program
+  is still host-dependent; compare archives built by `build-image.sh`.
+- **RustCrypto picks SIMD at run time (M25).** Ring 3 has no SSE, so AES,
+  GHASH, and SHA-2 are forced to portable backends (`--cfg
+  aes_force_soft`, `--cfg polyval_force_soft`, `sha2`'s `force-soft`),
+  and LLVM crashed compiling some SIMD paths for this target. Any new
+  cryptographic crate needs the same check: search the program's
+  disassembly for `xmm`, `ymm`, `pclmul`, `aesenc`, and `sha1rnds4` or
+  `sha256rnds2`.
+- **Measure a program's stack (M25).** The first HTTPS fetch overflowed
+  the 16 KiB stack into its guard page (a contained page fault). Find the
+  need by shrinking `STACK_PAGES` until a case fails (20 KiB failed, 24
+  passed), and bound recursion (certificate path building) at the
+  measured depth.
+- **Extra test files get their own disk kind (M25).** Adding
+  `/disk/etc/anchors` to every volume broke the nearly-full volume's
+  exact cluster arithmetic (`edit`, `fat-write`) and the fixture's
+  listings. Sessions that need extra files use a kind of their own
+  (`fat-tls`); the shared volumes stay as they are.
+- **Committed test keys are made once (M25).** `tools/netpeer/certs/make.sh`
+  makes the test PKI with random keys, so it runs only deliberately and
+  its output is committed; a host test checks the committed anchors
+  against `ca.der`. The valid certificates' windows (2024-01-01 to
+  2036-01-01) cover the pinned date and today.
+- **Tests shorter than a timer never see it fire (M25).** ARP entries
+  expire 60 s after they are learned, and no test case lives that long.
+  A window update lost to an expiry (M22's code, fixed in M25) showed
+  only in the smoke test, where fetches 15 or 20 s apart lined an expiry
+  up with a transfer. To reproduce such a race, shorten the timer in a
+  scratch build, but not below what retransmission needs: a 6-tick
+  expiry broke every handshake and showed nothing. A segment `netd`
+  cannot send is lost, so anything without a retransmission timer must
+  be owed again (`Connection::not_sent`); and a test peer that sends
+  must probe a closed window.
+- **A QEMU that ignores SIGTERM hangs the run (M25).** Once on macOS,
+  `sched`'s QEMU printed nothing and survived the watchdog's SIGTERM; the
+  run ended only at the tool's 60-minute background limit. Give full
+  runs a 2-hour limit, and watch for a log that stops growing.
 - **Handle transfer copies.** A test that sends a handle and expects its
   peer to see `PeerClosed` once the receiver closes it must close its own
   copy first (M20 got this wrong at first).
@@ -670,7 +726,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   8.2 (CI) and 11.1 (macOS) schedule differently. The M10 console-input bug
   only showed in the container. The container copies the source without
   `target/` and needs several GB of free disk; M10's first attempt filled
-  the Mac's disk. Compare `sha256sum target/initramfs.img` with the macOS
+  the Mac's disk, and in M25 a full disk crashed the machine twice. Check
+  `df` first (about 3 GB per run), and afterwards delete the copy and its
+  cargo home. Compare `sha256sum target/initramfs.img` with the macOS
   build: the archive must be identical across hosts. The container needs
   `git` and the repository's `.git` (the layout check uses `git ls-files`).
   Never copy a tree *with* `target/` for a side run: `cp` gives the copied
@@ -699,8 +757,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M22 | Network service: TCP client | Complete (`b499c62`) |
 | M23 | HTTP client and curl-like user program | Complete (`08bbd77`) |
 | M24 | Wall-clock time and entropy for user space | Complete (`f63d5d8`) |
-| M25 | TLS, certificate validation, and HTTPS | Not started |
-| M26 | Limited Git smart-HTTP clone | Not started |
+| M25 | TLS, certificate validation, and HTTPS | Complete (`08db02c`) |
+| M26 | Git objects and packs, offline | Not started |
+| M27 | Limited Git smart-HTTP clone | Not started |
 
 ---
 
@@ -722,7 +781,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show 37d2132:docs/BUILD_SPEC.md`, M22 in
 `git show f5444f9:docs/BUILD_SPEC.md`, M23 in
 `git show b9f5deb:docs/BUILD_SPEC.md`, M24 in
-`git show 8131c3a:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 8131c3a:docs/BUILD_SPEC.md`, M25 in
+`git show 91a71c3:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -732,6 +792,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M25 — TLS and HTTPS | A dependency review before any code (`embedded-tls` 0.19.0, with `rustls-webpki` 0.103.15 deciding every certificate through our verifier, and RustCrypto on portable backends; `ring`, `aws-lc-rs`, and `rustls-rustcrypto` rejected); `tls-client` (TLS 1.3 with one suite, group, and signature scheme; chains of at most one intermediate; the `AXTA` v1 anchors file; 6 host tests); `fetch https://`, failing closed without a clock, entropy, or anchors, with refusals by reason and `close_notify` required for close-delimited bodies; by measurement, a 32 KiB user stack, 96-page programs, a 4 MiB heap, and a 2 MiB RAM budget; `netpeer`'s TLS server (`rustls` with `ring`) on 443 and 4431–4439 with a committed test PKI; host-independent crate metadata for an archive identical across hosts; a lost TCP window update fixed (`Connection::not_sent`, `netpeer`'s zero-window probe); QEMU case `https` (two boots: 12 checks with RDRAND, 3 without) | ADR 0029 (ADR 0014, 0026 amended), invariant N7 |
 | M24 — wall-clock time and entropy | `cmos-rtc` (bounded, agreeing CMOS readings; strict BCD/binary, 12/24-hour, century decoding; 7 host tests against a simulated chip and every register value); the clock read once at boot plus ticks; `time` (28) and `Unavailable` (error 20); `abi::time::Civil` (3 host tests, every day 1970–2200); RDRAND under `arch` with 10 attempts per value, `random` (29), up to 256 bytes, all or nothing; `-cpu qemu64,+rdrand` and a pinned clock for every test session; `netd` seeded from `random`, with `SEED` (protocol operation 8); `date`; QEMU case `clock` (two boots: 11 checks with RDRAND, 7 without) | ADR 0028, invariants D7–D8 |
 | M23 — HTTP client and `fetch` | `http-client`, a `no_std` library: `http://` URLs, the one GET request, and an incremental response parser emitting events (a 4 KiB head, 32 header lines, a 64-byte chunk line, a caller's body limit; one source for the body's length; truncation and excess data refused; every error final; 7 host tests, including every split and 30,000 damaged responses); `fetch <url> [file]` (5 s connect and idle timeouts, a 16 MiB body, redirects reported, saves through an exclusive `file.part`, a rename, and a sync); `netpeer`'s HTTP server on port 80, one behavior per path; `-Ztranslate-remapped-path-to-local-path=no` for an archive identical across hosts; QEMU case `http` (13 checks, with host checks of the saved files) | ADR 0027 (ADR 0014, 0023 amended), invariant N6 |
 | M22 — TCP client | `net-stack::tcp`, a client-only state machine (strict parsing, the RFC 9293 acceptability test, RST only at `RCV.NXT` and challenge ACKs, in-order receiving bounded by a 4 KiB buffer, sending within window and MSS, one retransmission timer with backoff and a bound, bounded zero-window probes, `TIME-WAIT`; 14 host tests); `net-protocol` version 1 extended (`OPEN` carrying the connection's own channel, `CONNECTIONS`, statuses 13–14, `stream` messages); `netd` with 2 connections and 4 clients, backpressure both ways, cancellation by closing; `nc`; `netpeer`'s scripted TCP endpoint; QEMU case `tcp` (20 checks) | ADR 0026 (ADR 0023, 0024 amended), invariant N5 |
@@ -746,133 +807,132 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M25 inherits, which its plan below accounts for:
-- **Time and entropy (ADR 0028).**
-  - `user_runtime::time()` gives UTC Unix seconds; `abi::time::Civil`
-    converts them, and certificate times can be compared as seconds.
-  - `user_runtime::random(buffer)` fills from RDRAND, 256 bytes per call.
-  - Both fail explicitly with `Unavailable` (and `random` with `Busy`), so
-    TLS must fail closed, never fall back. `clock-2`'s CPU (`-cpu qemu64`)
-    is a ready way to show a handshake refusing to run without entropy.
-- **The pinned clock:** every test session believes it is 2024-02-29
-  12:00 UTC, a few seconds after boot. Test certificates can have exact
-  windows around it: valid from 2024-01-01, expired on 2024-02-28, not
-  valid until 2024-03-01. The smoke test runs on the host's clock
-  (2026), so the valid certificate must cover both.
-- **User programs:** no heap, 48 pages (192 KiB, BSS included), a 16 KiB
-  stack; `fetch` is about 11 pages plus its stack. Large state goes in a
-  `Static` or `Region`. Connections carry at most 255 bytes per `DATA`
-  message, so TLS records (up to 16 KiB plus overhead) must be
-  reassembled into a buffer.
-- **`fetch` and `http-client` (ADR 0027):** `parse_url` refuses
-  `https://` as `NotHttp`; the parser takes plaintext in pieces of any
-  size, so decrypted data can be fed to it unchanged. Saves go through
-  an exclusive `file.part`, a rename, and a sync.
-- **The test peer (ADR 0023):** `netpeer` serves HTTP on port 80 by path,
-  and TLS belongs there too, on ports of its own, with a host-side TLS
-  library (decided after M22).
-- **No external crate has entered a user program yet.** The archive's
-  identity across hosts relies on
-  `-Ztranslate-remapped-path-to-local-path=no` (ADR 0014); a TLS crate is
-  the likeliest thing to break it, so compare program by program.
-- **ABI numbering (rule 9):** the next syscall is 30, the next error code
-  21, the next object kind 11. The service protocol's next operation is
-  9 and its next status 15.
+What M26 inherits, which its plan below accounts for:
+- **Porting a Git implementation is not an option.** `gitoxide` needs
+  `std` and an allocator; `libgit2` is C, which would also make the boot
+  archive host-dependent. The client is our own, small, and built on
+  reviewed primitives, as M25 built TLS.
+- **No Git primitive exists in the tree.** There is SHA-256 (`sha2`, on
+  its portable backend) but no SHA-1 and no inflate. Each is a new
+  dependency, reviewed like M25's, and pure Rust, so the archive stays
+  host-independent.
+- **Memory:** no heap; a program has 96 pages (384 KiB, BSS included) and
+  a 32 KiB stack. `fetch` uses about 68 pages, most of them TLS (about
+  53 pages of code), so a clone program with TLS has about 28 pages for
+  Git unless the limit grows again by measurement (R5). The kernel heap
+  is 4 MiB; the RAM file system has 2 MiB, about 0.75 MiB of it `/bin`.
+- **HTTPS lives in `fetch`.** `tls-client` is a library, but the session
+  around it (the clock and entropy checks, the entropy pool, loading the
+  anchors, the stream over a connection channel) is in `fetch`'s
+  `main.rs`. A second HTTPS program needs it moved into a library first.
+- **`http-client` writes only `GET` requests** (`write_request`). Git's
+  smart HTTP also `POST`s a negotiation body to `git-upload-pack`.
+- **Downloads so far are small:** 2 connections, 4 KiB receive buffers,
+  255-byte messages; 20,000 bytes over HTTPS is the largest measured.
+  Throughput is unmeasured.
+- **The test peer** (ADR 0023) answers HTTP on port 80 and HTTPS on 443
+  by path, from answers built in memory (`tools/netpeer/src/http.rs`); a
+  Git server belongs there too.
+- **The data volume** (ADR 0017, 0018): FAT32 lookups ignore case, names
+  are at most 64 bytes, some characters are refused, a directory holds at
+  most 4,096 slots, and there are no timestamps or permissions. Saves go
+  through an exclusive `.part`, a rename, and a sync.
+- **ABI numbering (rule 9):** unchanged by M25: the next syscall is 30,
+  the next error code 21, the next object kind 11. The service protocol's
+  next operation is 9 and its next status 15.
 
 ---
 
-## M25 — TLS and HTTPS
+## M26 — Git objects and packs, offline
+
+The original M26 (clone over HTTPS, onto the disk, with checkout) is split
+in two: the parsing and verification of Git data, testable on the host
+without a network, then the clone (M27).
 
 ### Prerequisite
 
-M24 is complete (`f63d5d8`): user programs have UTC seconds (`time`) and
-bytes from RDRAND (`random`), both failing explicitly (ADR 0028). `fetch`
-and `http-client` (M23) work over plaintext.
+M25 is complete (`08db02c`): `fetch` downloads `https://` resources with
+the server's certificate checked (ADR 0029). Nothing in the tree parses
+Git data.
 
 ### Scope
 
-- **First, the dependency review, in an ADR, before any code:**
-  - the guest's TLS library and its cryptography: `no_std` support, what
-    it needs from an allocator, its `unsafe` and assembly, maintenance,
-    license, and size against the 48-page program limit;
-  - the memory it needs: a static arena of explicit size (a `Region`), a
-    bounded user allocator in `user-runtime`, or a higher page limit for
-    one program (R5), whichever is smallest and reviewable;
-  - the host-side TLS library for `netpeer`, and how the repository's
-    test certificates are made and kept reproducible.
-
-  Prefer a small, audited `no_std`-compatible implementation; do not
-  improvise cryptography.
-- **Time and entropy** come from M24's `time` and `random`; a failure of
-  either fails the handshake.
-- **Memory:** the kernel heap is 2 MiB, and half of it is the RAM file
-  system's budget, so TLS state stays in the program. Records of up to
-  16 KiB arrive in 255-byte `DATA` messages and must be reassembled.
-  Enforce per-connection limits either way.
-- The controlled TLS server is `netpeer` (decided after M22, ADR 0023):
-  a host-side TLS library there, reviewed like the guest's, serving
-  repository-owned test certificates (valid, wrong name, expired, not
-  yet valid, unknown issuer, bad signature) on their own ports, and a
-  downgrade attempt. Their validity windows sit around the tests' pinned
-  date (2024-02-29); the valid one also covers today, for the smoke
-  test.
-- Validate hostname, certificate chain, validity period, signature algorithm,
-  and trust anchor. Store trust anchors as a versioned system resource
-  (in the boot archive, or on `/disk` saved as M23's `fetch` saves).
-- Extend `fetch` to `https://` (port 443 by default) while retaining
-  strict size and timeout limits, feeding decrypted data to the same
-  `http-client` parser.
-- Keep the boot archive identical across hosts with the TLS library
-  compiled in.
+- **First, the review, in an ADR, before any code:**
+  - SHA-1 (with or without collision detection, as Git's SHA-1DC has) and
+    inflate (zlib), each `no_std` without an allocator: its `unsafe`,
+    SIMD use, maintenance, license, and size;
+  - the memory plan: how pack data, inflated objects, and delta bases fit
+    in a program's pages, with bounds per object, per delta chain, and per
+    pack, or by how much the limit must grow;
+  - the object database M27 will write: the received pack and an index
+    (no deflate needed), or loose objects (which need deflate).
+- **A host-tested `no_std` library** for the clone program, in its
+  directory (`system/utilities/clone/core`, as `edit/core`):
+  - pkt-line framing with strict lengths, including flush and delimiter
+    packets;
+  - packs: the header, object headers, zlib streams, offset and reference
+    deltas (bounds on sizes, chain depth, and copy ranges), and the
+    trailing checksum;
+  - objects: commits (their tree), trees (modes, names, ids), and blobs;
+    an object id is the SHA-1 of the canonical header and content, and
+    SHA-256 repositories are refused;
+  - tree names checked against path traversal and against what the FAT32
+    volume can hold (above), including names that differ only in case.
+- **Test data from real Git:** a small repository made by a committed
+  script, packed by the host's `git pack-objects` (with deltas), and
+  damaged variants: truncated, a bad checksum, a delta past its base, a
+  chain past the bound, oversized objects, `..` and `/` in names, and
+  names that differ only in case.
+- **Measure** the library built for `x86_64-unknown-none` in a probe, as
+  M25 measured TLS: code, data, BSS, and stack against the limits.
 
 ### Acceptance
 
-- Connect to a controlled valid TLS server and fetch an HTTPS resource.
-- Reject wrong hostname, expired/not-yet-valid certificate, unknown issuer,
-  invalid signature, and protocol downgrade.
-- Refuse to connect without entropy (`random` `Unavailable`) or without a
-  valid clock, rather than continuing.
-- Record the exact supported TLS versions and algorithms.
-- The boot archive stays identical across hosts.
+- Every object in the test pack is parsed, resolved, and hashed to the id
+  `git` gives it.
+- Each damaged input is refused with a specific error, never a panic,
+  including many randomly damaged packs.
+- Tree checks refuse traversal and names the volume cannot hold.
+- The ADR records the review, the bounds, the measured size, and the
+  object database format; the library holds no SIMD instruction.
 
 ### Stop before
 
-Client certificates, broad cipher compatibility, QUIC, HTTP/2, browser PKI
-features, or production-security claims. If no library passes the review,
-or none fits user space without a kernel change the review cannot
-justify, stop and report: the plan is revised, not the review.
+Networking, smart HTTP, writing to `/disk`, refs, checkout, pack
+generation, deflate (unless the object database format needs it), and
+SHA-256 repositories.
 
 ---
 
-## M26 — limited Git smart-HTTP clone
+## M27 — limited Git smart-HTTP clone
 
 ### Prerequisite
 
-Persistent filesystem, DNS, TCP, HTTPS, and streaming file writes are stable.
-Reconfirm that this milestone is still worth implementing rather than porting
-an existing user-space Git implementation.
+M26 is complete: Git packs and objects are parsed and verified within
+measured bounds, and the object database format is decided.
 
 ### Scope
 
 Implement a deliberately limited clone path:
 
+- `fetch`'s HTTPS session moved into a library the clone program shares,
+  with `fetch` unchanged in behavior;
+- `http-client` gains a `POST` with a body;
 - HTTPS smart protocol discovery and one fetch negotiation path;
 - one branch and one remote;
-- SHA-1 repositories only initially, explicitly rejecting unsupported object
-  formats;
-- pkt-line framing and strict response limits;
-- packfile receipt, checksum verification, object decompression, delta bounds,
-  object database creation, refs, and working-tree checkout;
-- no credentials, pushes, submodules, LFS, hooks, partial clone, or alternates.
+- SHA-1 repositories only, explicitly rejecting unsupported object
+  formats and capabilities;
+- packfile receipt with M26's checks, object database creation, refs, and
+  working-tree checkout, saved so that a failure never leaves a checkout
+  that looks complete;
+- `netpeer` serves the M26 test repository over smart HTTP on port 443,
+  with damaged answers by path;
+- no credentials, pushes, submodules, LFS, hooks, partial clone, or
+  alternates.
 
-Treat all repository names, paths, pack offsets, sizes, deltas, and compressed
-data as hostile input.
-
-The data disk's FAT32 volume ignores case in lookups, limits names to 64
-bytes, refuses some characters, caps directories at 4,096 slots, and has
-no timestamps or permissions (ADR 0017, ADR 0018). Reject repositories
-whose tree cannot be represented, such as paths that differ only in case,
-rather than checking out a lossy copy.
+Treat all repository names, paths, pack offsets, sizes, deltas, and
+compressed data as hostile input. Reject repositories whose tree cannot be
+represented on the volume, rather than checking out a lossy copy.
 
 ### Acceptance
 
@@ -881,6 +941,7 @@ rather than checking out a lossy copy.
 - Reject truncated/corrupt packfiles, hash mismatch, path traversal, excessive
   object sizes, and unsupported capabilities without leaving a falsely
   successful checkout.
+- The boot archive stays identical across hosts.
 
 ### Stop before
 
@@ -926,11 +987,13 @@ M20 the service itself: `netd`, holding the handle and reached through
 grant slot 3, with Ethernet, ARP, IPv4, and ICMP in user space. M21 added
 UDP, DHCP, and DNS to it, and M22 a TCP client with a channel per
 connection, still with no kernel change. M23 added HTTP as a library
-(`http-client`) and a program (`fetch`), again with no kernel change.
+(`http-client`) and a program (`fetch`), again with no kernel change, and
+M25 TLS (`tls-client`), with only memory constants changed in the
+kernel.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), TLS and certificate validation (M25), and the Git client
-(M26). The kernel's exposure ends at raw frames.
+(M26–M27). The kernel's exposure ends at raw frames.
 
 ### IPC before networking (decided after M16)
 
@@ -954,7 +1017,7 @@ future native filesystem decision requires a separate design and ADR.
 
 ### Scope guardrail
 
-The table is a horizon, not a commitment to implement M7–M26 unchanged. After
+The table is a horizon, not a commitment to implement M7–M27 unchanged. After
 every accepted milestone, rewrite the remaining plan around the evidence. In
 particular, split any milestone whose implementation cannot remain reviewable
 and independently testable.
