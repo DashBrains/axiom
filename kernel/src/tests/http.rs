@@ -10,7 +10,7 @@
 //! - **Refusals** (each exits 1): 404, a redirect (not followed), a head
 //!   over 4 KiB, too many header lines, conflicting lengths (two lengths,
 //!   and a length with chunked coding), invalid chunked framing, a body
-//!   cut short, a server that never answers (timed out), an `https://`
+//!   cut short, a server that never answers (timed out), an `ftp://`
 //!   URL, a malformed URL, an unknown host.
 //! - **Saving safely:** a failed fetch leaves neither the target nor its
 //!   `.part` file, and never changes an existing target.
@@ -34,15 +34,15 @@ use crate::tests::proxy::{DATA, Proxy};
 
 const READ: u64 = Rights::READ.bits() as u64;
 const RWD: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
-const SMALL: &[u8] = b"hello from netpeer\n";
+pub(super) const SMALL: &[u8] = b"hello from netpeer\n";
 
-fn big() -> Vec<u8> {
+pub(super) fn big() -> Vec<u8> {
     (0..20_000).map(|i| (i % 251) as u8).collect()
 }
 
 /// Runs `/bin/fetch ARGS` as `usermode` would; returns how it ended and
 /// how many ticks it took.
-fn fetch(args: &str) -> (UserReturn, u64) {
+pub(super) fn fetch(args: &str) -> (UserReturn, u64) {
     let started = clock::ticks();
     let child = loader::start_program("fetch", args.as_bytes()).expect("start fetch");
     let deadline = started + 2000;
@@ -59,12 +59,12 @@ fn fetch(args: &str) -> (UserReturn, u64) {
     (status, clock::ticks() - started)
 }
 
-fn exit(args: &str) -> UserReturn {
+pub(super) fn exit(args: &str) -> UserReturn {
     fetch(args).0
 }
 
 /// A file's bytes, read through the proxy.
-fn read_file(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u8>, AxiomError> {
+pub(super) fn read_file(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u8>, AxiomError> {
     let file = p.open(root, path, READ)?;
     let mut bytes = Vec::new();
     loop {
@@ -78,7 +78,7 @@ fn read_file(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u8>, AxiomEr
     Ok(bytes)
 }
 
-fn exists(p: &mut Proxy, root: Handle, path: &str) -> bool {
+pub(super) fn exists(p: &mut Proxy, root: Handle, path: &str) -> bool {
     match p.open(root, path, READ) {
         Ok(file) => {
             p.close(file).expect("close");
@@ -214,9 +214,9 @@ fn refusals(c: &mut Checks, p: &mut Proxy, root: Handle) {
         (UserReturn::Exited(1), true),
     );
     c.expect(
-        "https, a malformed URL, and an unknown host fail; no arguments is usage",
+        "another scheme, a malformed URL, and an unknown host fail; no arguments is usage",
         [
-            exit("https://peer.axiom.test/"),
+            exit("ftp://peer.axiom.test/"),
             exit("http://peer.axiom.test:99999/"),
             exit("http://nope.axiom.test/"),
             exit(""),

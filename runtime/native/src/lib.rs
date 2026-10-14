@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The returned value is the exit status. Programs are allocation-free:
-//! there is no user heap; a program that needs more than its 16 KiB stack
+//! there is no user heap; a program that needs more than its 32 KiB stack
 //! claims a static [`Region`] once.
 
 #![no_std]
@@ -571,7 +571,7 @@ impl<const N: usize> Default for Region<N> {
     }
 }
 
-/// A static value (in `.bss` or `.data`, not on the 16 KiB stack) that a
+/// A static value (in `.bss` or `.data`, not on the 32 KiB stack) that a
 /// program claims at most once, like [`Region`] for any type: `take` hands
 /// out the only reference there will ever be.
 pub struct Static<T> {

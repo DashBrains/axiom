@@ -1,121 +1,170 @@
 # Axiom status
 
 ## Current milestone
-M24 — wall-clock time and entropy for user space: complete
+M25 — TLS, certificate validation, and HTTPS: complete. Everything below passed on the final code, on macOS and in the Ubuntu 24.04 container, with the same boot archive.
 
 ## Verified
-- **Prerequisites** (on `8131c3a`): `docs/status.md` recorded M23 complete (commit `08bbd77`), with `fetch` passing on macOS and in the Ubuntu 24.04 container. User programs had only `ticks`, and `netd` seeded its identifiers from the MAC address and the tick count. The post-M23 revision split the old M24 and asked for a strict, host-tested CMOS decoder, a reviewed entropy source chosen in an ADR, and explicit failures.
-- **Acceptance — `tools/test-serial.sh clock`:** pass, two boots (33 each). Both run with the NIC and `netpeer`, and with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`, now used by every case).
-  - **Boot 1, `-cpu qemu64,+rdrand`, 11 checks** from ring 3 through the syscall proxy:
-    - the boot line `Axiom: clock: 2024-02-29 12:00:02 UTC (CMOS)`;
-    - `time` equals the kernel's clock (within 1 s) and lies between the pinned time and 300 s after;
-    - `time` advances 3 seconds over 300 ticks (4 allowed if a tick boundary falls between the reads);
-    - a fresh CMOS reading agrees within 2 s: measured drift 0 s, on both hosts;
-    - `random` fills 256 bytes, and two fills differ;
-    - a length of 0 returns 0, and 257 is `InvalidArgument`;
-    - unmapped, read-only (code), kernel, and partly mapped buffers are `InvalidArgument`, and the 8 mapped bytes of the partial buffer are unchanged;
-    - 10 injected failed attempts make the call `Busy` with nothing written, and 9 are retried (the 10th fills the buffer);
-    - `netd`'s `SEED` reply is `Entropy`;
-    - every count is back at its baseline.
-  - **Boot 2, `-cpu qemu64` (no RDRAND), 7 checks:**
-    - `Axiom: entropy: none (no RDRAND)`;
-    - the same three `time` checks;
-    - `random` is `Unavailable` for lengths 0, 1, and 256, with nothing written, and 257 is still `InvalidArgument`;
-    - `netd`'s `SEED` reply is `Predictable`;
-    - every count is back at its baseline.
-  - The peer's log shows each boot's DHCP exchange and nothing bad.
-- **Acceptance — invalid RTC readings:** the `cmos-rtc` host tests refuse every impossible reading by reason. They also try every value of every register (each decoded exactly when it names a real time), and a simulated chip that is updating, changes midway, never settles, or never finishes updating.
-- **`tools/test-serial.sh userland`** (interactive): pass (0). `date` prints `2024-02-29 12:00:04 UTC`, and `date now` prints the usage and exits 2.
-- **`tools/test-serial.sh ping`** (interactive): pass (0). `net` shows `identifiers: from the kernel's entropy source`.
-- **Other cases:** unchanged. Every boot now prints `Axiom: clock:` and `Axiom: entropy:` lines.
-- `cargo test --workspace --exclude kernel` — pass, 335 host tests (325 before):
-  - `cmos-rtc` 7 (new): BCD, binary, and 12-hour decoding; refusals by reason; every value of every register; the reading protocol against a simulated chip;
-  - `abi` 22 (3 new): `Civil` against known Unix times (the epoch, leap days, 2038, 9999-12-31), every day from 1970 to 2200 both ways, and impossible dates; the new numbers;
-  - `net-protocol`: `SEED` and `SeedReply`, in an existing test.
-- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; a hang counts as caught, since the whole process group is killed after 300 s). Each was caught:
-  - **`cmos-rtc`:** BCD digits not checked; PM ignored; readings not compared; updates ignored; the century not checked; binary mode ignored.
-  - **`abi`:** no century leap-year rule; second 60 taken.
-  - **The `clock` case:**
-    - one more RDRAND attempt;
-    - a failed fill copied out anyway. The first try at this mutation left the `?` in place, so it changed nothing and was not caught; the corrected one was caught;
-    - length 0 answered without a source;
-    - ticks not added to the boot reading;
-    - `netd` never seeding from `random`;
-    - `netd` reporting `Entropy` regardless.
-  - **Not tested by a mutation:** raising `random`'s length bound alone changes nothing, because the 256-byte stack buffer refuses longer lengths anyway.
-  - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
-- **Final runs:**
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 35 clippy runs (the workspace plus all 34 kernel test features), 335 host tests, the release image, and 38/38 QEMU cases (`clock` new, two boots).
-  - `tools/test-serial.sh --release` — 38/38.
-  - **Ubuntu 24.04 container matching the CI runner** (QEMU 8.2.2, Ubuntu OVMF; a fresh copy without `target/`, run with nothing else editing the tree): `tools/ci.sh all` exit 0 — layout ok, 35 clippy runs, 335 host tests, 38/38 QEMU cases. QEMU 8.2.2 accepts `+rdrand` under TCG; a feature TCG lacks draws a warning there, and this one draws none. Drift 0 s. No firmware frames appeared before the guest in this run.
-  - **Boot archive:** byte-identical on both hosts (21 programs): SHA-256 `ed425d6b…fcead2`.
-- **Interactive smoke test:**
-  - **`tools/run-qemu.sh --net`** (the host's clock, not pinned), driven through stdin:
-    - boot prints `Axiom: entropy: RDRAND` and starts `wcd` and `netd`;
-    - `objects` shows `9/64 … 15 objects live`, and `mem` 625 frames in use;
-    - in `usermode sh`:
-      - `date` printed `2026-10-05 15:19:22 UTC`. The host showed 15:18:48 just before QEMU started; the script waits 25 s, then 3 s per line;
-      - `date x` printed the usage;
-      - `net` showed `identifiers: from the kernel's entropy source`;
-      - `fetch` still works;
-    - after `exit`, `objects` and the 625 frames are unchanged.
+- **Prerequisites** (on `91a71c3`): `docs/status.md` recorded M24 complete (commit `f63d5d8`): `time` and `random` fail explicitly (ADR 0028), and `fetch` and `http-client` (M23) work over plaintext. The post-M24 revision asked for a dependency review in an ADR before any code, with a stop condition.
+- **The dependency review** ([ADR 0029](adr/0029-tls-dependency-review-and-https.md)), written before any repository code, from candidates built for `x86_64-unknown-none` with the pinned toolchain in a scratch crate outside the repository:
+  - **`rustls` with `ring` or `aws-lc-rs` rejected:** their C and assembly would make the boot archive host-dependent.
+  - **`rustls-rustcrypto` rejected:** alpha and unaudited.
+  - **`embedded-tls`'s own verifiers rejected:**
+    - `rustpki` lacks basicConstraints checks and calls `unwrap()` on server data;
+    - `webpki` pins `rustls-webpki` 0.101.7 with `ring`, which RUSTSEC-2026-0098 affects.
+  - **Chosen:** `embedded-tls` 0.19.0 (TLS 1.3, `no_std`, no allocator), with certificates checked by `rustls-webpki` 0.103.15 (audited by Cure53 in 2020, past every 2026 advisory) through our verifier, and RustCrypto primitives (`aes-gcm` reviewed by NCC Group in 2020).
+  - The stop condition did not apply: the review justified the constants below by measurement.
+  - **What a connection is:**
 
-    No panic. Nothing was left running. The firmware's memory map now has 123 regions (105 in M23's smoke test). Frames in use are the same. A guess, not verified: OVMF allocates differently once the CPU has RDRAND.
+    | | Supported |
+    |---|---|
+    | Protocol | TLS 1.3 |
+    | Cipher suite | `TLS_AES_128_GCM_SHA256` |
+    | Key exchange | `secp256r1` |
+    | Signatures (handshake and certificates) | `ecdsa_secp256r1_sha256` |
+    | SNI | sent for names, not addresses |
+    | Not supported | PSK, 0-RTT, client certificates, ALPN, RSA |
+- **Acceptance — `tools/test-serial.sh https`:** pass, two boots (33 each), with the NIC, `netpeer`'s TLS server, a fresh writable volume holding `/disk/etc/anchors`, and the clock pinned to 2024-02-29.
+  - **Boot 1, with RDRAND, 12 checks:**
+    - `fetch` over TLS 1.3: `/small.txt` printed; `/big.bin` (20,000 bytes, many records) saved and read back exactly, with no `.part`; `https://10.0.2.2/…` by address; port 4438 through an intermediate CA; `/close.txt` ended by `close_notify`;
+    - refused, each with its reason printed:
+
+      | Port | `fetch` prints |
+      |---|---|
+      | 4431 | `the certificate is for another name` |
+      | 4432 | `the certificate has expired` |
+      | 4433 | `the certificate is not valid yet` |
+      | 4434 | `the certificate's issuer is not trusted` |
+      | 4435 | `the certificate's signature is invalid` |
+      | 4436 | `the certificate was issued by a non-CA` (a leaf acting as a CA) |
+      | 4437 | `the TLS handshake failed (InvalidCipherSuite)` (the TLS 1.2 ServerHello) |
+    - a refused save leaves neither the file nor its `.part`;
+    - without `close_notify` (port 4439), a close-delimited body is refused (`the connection closed without close_notify`), and a framed body completes;
+    - fail-closed: with the clock hidden, HTTPS is refused (`no valid clock, so no HTTPS`) and HTTP still works; with `random` failing (10 injected failed attempts), HTTPS is refused (`the entropy source failed, so no HTTPS`);
+    - every count is back at its baseline.
+  - **Boot 2, `-cpu qemu64` (no RDRAND), 3 checks:** HTTPS is refused (`no entropy source, so no HTTPS`), HTTP works, counts at baseline.
+  - **The peer's log:** seven `tls on P: handshake done (TLSv1_3, TLS13_AES_128_GCM_SHA256)`, each request (`https GET /big.bin on 443 -> 200 (20061 bytes)`, …), `tls downgrade: sent a TLS 1.2 ServerHello`, and nothing bad.
+  - **The host's view:** `/https/big.bin 20000`, `/https/small.txt 19`, and `/etc/anchors 123`, on a clean, consistent volume.
+- **Why the clock is hidden, not invalid:** QEMU's RTC cannot be made invalid. `-rtc base=1969-06-01` read back as 2069, because QEMU keeps century 20. The decoder's refusals are host-tested (M24); here a test-only switch (`wall_clock::HIDDEN`) makes `time` `Unavailable`.
+- **`tools/test-serial.sh ping`** (interactive): pass (0). `fetch https://peer.axiom.test/small.txt` through `sh` prints the resource; the peer's log shows the HTTPS request.
+- **Other cases:**
+  - `http`'s unsupported-scheme example is now `ftp://`, since `https://` is supported;
+  - `fs-negative` fills the larger RAM budget with as many files as it takes;
+  - the rest are unchanged.
+- **Found and fixed while implementing:**
+  - **The stack:** the first HTTPS fetch overflowed the 16 KiB user stack into its guard page (a contained page fault). Measured: 20 KiB fails when verifying through an intermediate; 24 KiB passes every check. The stack is now 32 KiB, and the chain is bounded at the measured depth (the leaf and one intermediate).
+  - **Hardware backends:** RustCrypto's AES, GHASH, and SHA-2 choose SIMD at run time, which needs SSE that ring 3 lacks, and LLVM crashed compiling two of them for this target. They are forced to portable backends; `fetch` has no SIMD instruction.
+  - **Keys:** OpenSSL wrote the keys as SEC1; they are now PKCS#8, which `rustls` takes.
+  - **Anchors only where HTTPS runs:** the first full CI put `/disk/etc/anchors` on every test volume. That broke the exact cluster arithmetic of the nearly-full volume (`edit`, `fat-write`) and the fixture's listings (`fat`, `disk`). Volumes now get anchors only through a `fat-tls` disk kind (`https`, `ping`, `run-qemu.sh`), and the fixture is unchanged.
+  - **The archive differed between hosts** (ADR 0029). The container's archive differed from macOS's in `fetch` and then `edit`:
+    - **Registry paths** in `fetch`'s panic locations named the builder's cargo home. `tools/build-image.sh` remaps it to `/cargo`. Cargo's `trim-paths` fixed `fetch`'s strings, but swapped two functions in `edit` on Linux only, as M23 had seen; it was dropped.
+    - **Crate metadata:** `fetch` still differed in code (`.text` by 192 bytes). Cargo hashes the host triple into build scripts' metadata, and from there into every crate above one, including every program. Mac and Linux had different hashes for `heapless`, `generic-array`, every program, and the RustCrypto crates, and the same for crates without a build script below them (`typenum`, `bitflags`, `rustls-webpki`). rustc orders generic instances by symbol name, so the code differed. `tools/rustc-stable-metadata.sh` (the script's `RUSTC_WRAPPER`) replaces the metadata of target crates with a hash of host-independent inputs.
+    - **Ruled out on the Mac:** another checkout path, and a toolchain cloned to another path, both built byte-identical programs; rebuilding was deterministic.
+    - **Checked:** after both changes, `tools/build-image.sh --release` in an Ubuntu 24.04 container and on macOS gave the same 21 programs byte for byte and the same archive, `2b8c4b1a…d006`. No program contains a host path. The final runs below (after the TCP fix changed `netd`) agree again, on `5215fd7d…4c66`.
+  - **A held port:** an interactive `run-qemu.sh --net` session held the test network's ports. It was closed by its owner before the network cases ran.
+  - **A stalled HTTPS download** (found by the smoke test, in M22's code; ADR 0026 amended):
+    - **Symptom:** `fetch https://…/big.bin` sometimes printed `timed out` (2 of about 30 interactive fetches; never in a test case).
+    - **Cause:** in both failures, the guest's ARP entry for the peer expired (60 s after it was learned) while the transfer's window was closed. The window update that reopened it found no entry, so `netd` dropped it, and nothing sent it again: an ACK has no retransmission timer, and `netpeer` never probed a zero window. The peer's log ends `tcp window 0 from guest`, then the guest's ARP request, then its reset 5 s later. Test cases finish within 60 s of boot, so they never meet an expiry.
+    - **Reproduced** with a temporary 15-tick expiry and neither fix: 3 of 4 HTTPS downloads timed out, with the same log. A 6-tick expiry broke even the handshake (each retransmission finds the entry expired again), so it says nothing about the fix.
+    - **Fixed on both sides:** `netd` tells TCP when a segment did not go out (`Connection::not_sent`), and the ACK is due again; `netpeer` probes a closed guest window every second (RFC 9293 3.8.6.1). With the guest fix, alone or with the probe, the 15-tick runs saved 4 of 4. The probe alone cannot recover there (its answers meet an expired entry too), so its recovery is checked by a host test instead. The temporary changes were reverted and checked against copies taken before.
+- `cargo test --workspace --exclude kernel` — pass, 349 host tests (335 before):
+  - `tls-client` 6 (new):
+    - the committed anchors;
+    - valid chains by name, by address, and through an intermediate, at the pinned date and today;
+    - every bad certificate, by reason, and the window's edges;
+    - a raw public key and a mismatched SNI;
+    - `CertificateVerify` against the transcript, with a damaged signature and another scheme;
+    - the anchors format;
+  - `netpeer` 25 (6 new): the guest's own client against the TLS server on every port, in memory (fetches, refusals by reason, the downgrade, a cut stream), the anchors file, the downgrade's bytes; a lost window update recovered by the probe;
+  - `net-stack` 45 (1 new): a window update that never left is due again, and an empty probe below the window is answered with the window;
+  - `mkfatdisk` 6 (1 new): an extra file in a new directory;
+  - `http-client`: `https://` URLs and the `Host` port, in existing tests.
+- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; a hang counts as caught, since the whole process group is killed after 300 s, or 600 s for QEMU). Each was caught:
+  - **`tls-client`:** validity time ignored; the name not checked; `CertificateVerify` not checked; the transcript not signed; any signature scheme accepted; trailing bytes in the anchors.
+  - **`fetch`** (each makes `https` fail): a cut body accepted; a fixed time without a clock; zeros without entropy.
+  - **The TCP fix** (host tests): `not_sent` doing nothing (`net-stack`'s new test fails); `netpeer` never probing (its new test fails).
+  - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
+  - **A false start:** `/tmp` had been cleared, which removed the mutation helper. The first run therefore did nothing; it was recreated and run again.
+- **Final runs** (on the final code):
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 36 clippy runs (the workspace plus all 35 kernel test features), 349 host tests, the release image, and 39/39 QEMU cases (`https` new, two boots). Archive `5215fd7d1d788081119464ce0cf68040c7f47a715b15ca547ca1b6b132ff4c66`.
+  - `tools/test-serial.sh --release` — 39/39; the same archive.
+  - **Ubuntu 24.04 container** (QEMU 8.2.2), from a copy without `target/`: `tools/ci.sh all` exit 0 (36 clippy runs, 349 host tests, 39/39 QEMU cases), and `sha256sum target/initramfs.img` gave the same `5215fd7d…4c66`.
+  - **One probe in the runs:** on both hosts, `netpeer` probed once in the `tcp` case, during its deliberate backpressure (the guest stops reading for 100 ticks); the case's checks are unaffected.
+  - **Earlier, on the code before the TCP fix:** the same three runs passed (39/39 each, archive `2b8c4b1a…d006` on both hosts). One earlier macOS attempt hung at `sched`: QEMU printed nothing, and its watchdog's SIGTERM did not end it, so the run was stopped after 60 minutes. `sched` then passed 3 times alone, and the full run passed.
+- **Interactive smoke test:**
+  - **`tools/run-qemu.sh --net`** (the host's clock, not pinned, so the valid certificate is checked against today), driven through stdin:
+    - boot prints `Axiom: clock: 2026-10-14 20:45:55 UTC (CMOS)` and `Axiom: entropy: RDRAND`, and starts `wcd` and `netd`;
+    - `objects` shows `9/64 … 15 objects live`, and `mem` 1146 frames in use;
+    - in `usermode sh`:
+      - `date` printed `2026-10-14 20:46:21 UTC`;
+      - `fetch https://peer.axiom.test/small.txt` and `fetch https://10.0.2.2/small.txt` printed `hello from netpeer`;
+      - port 4432 was refused (`the certificate has expired`), and port 4434 too (`the certificate's issuer is not trusted`);
+      - `fetch https://peer.axiom.test/big.bin disk/smoke.bin` saved 20000 bytes, and `ls disk` listed `smoke.bin`;
+      - `fetch http://…` still works;
+    - the peer's log shows three `handshake done (TLSv1_3, TLS13_AES_128_GCM_SHA256)`, and a reset from the guest on 4432 and 4434;
+    - after `exit`, `objects` and the 1146 frames are unchanged; `reboot` rebooted.
+
+    No panic. Nothing was left running. Frames in use rose from 625 in M24's smoke test, about what the larger heap (512 frames) and the services' larger stacks account for. That's arithmetic, not a measurement.
+  - **Repeated downloads** (the stall's pattern): two sessions of six `fetch https://…/big.bin` 20 s apart saved 12 of 12; in each, the ARP entry expired during the fourth connection. Before the fix, one such session timed out on the fourth.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** the clock and the entropy source are privileged platform mechanisms. Policy stays out of the kernel: there is no pool, no mixing, and no fallback.
-  - **Invariant 3:** port I/O and RDRAND are under `kernel/src/arch/x86_64/` (`cmos`, `rdrand`), behind two narrow modules.
-  - **§13:** the new host-tested kernel library `kernel/cmos-rtc` was added to §13 and `tools/check-layout.sh` together. `date` is in `system/utilities`.
+  - **§3:** TLS runs in the user program. The kernel changed only constants (the stack, the program budget, the heap, and the RAM budget) and a test-only switch.
+  - **§13:** the new code is in documented areas (`system/networking/tls`, `tools/netpeer/certs`); no layout change.
+  - **§15:** certificate validation is delegated to an audited verifier; the threat model's limits are in ADR 0029.
 
 ## Changed
-- `kernel/cmos-rtc/` — new: the reading protocol and strict decoder; tests.
-- `kernel/src/arch/x86_64/cmos.rs`, `rdrand.rs` — new: CMOS register access; RDRAND presence and one attempt.
-- `kernel/src/arch/mod.rs`, `arch/x86_64/mod.rs` — export them.
-- `kernel/src/devices/wall_clock.rs`, `entropy.rs` — new: the boot reading plus ticks; the bounded RDRAND source, with test-only injected failures.
-- `kernel/src/devices/mod.rs` — reads the clock and looks for RDRAND at boot; prints both.
-- `kernel/src/syscall/mod.rs` — `time` (28) and `random` (29).
-- `protocols/kernel-abi/src/lib.rs` — `Unavailable` (20), `TIME`, `RANDOM`, `MAX_RANDOM`, the `time` module (`Civil`); tests.
-- `runtime/native/src/lib.rs` — `time()` and `random()`.
-- `system/utilities/date/` — new program (`user-date`).
-- `protocols/network/src/lib.rs`, `tests.rs` — operation `SEED` (8), `SeedSource`, `SeedReply`.
-- `system/networking/netd/src/main.rs` — seeds from `random`, or reports a predictable seed; answers `SEED`.
-- `system/utilities/net/src/main.rs` — prints the identifiers' source.
-- `system/utilities/edit/core/src/file.rs` — the new error in its message table.
-- `kernel/src/tests/clock.rs` — new: the `clock` case.
-- `kernel/src/tests/mod.rs`, `tests/proxy.rs`, `kernel/Cargo.toml` — `test-clock`; `cmos-rtc`.
-- `tools/qemu-env.sh`, `tools/run-qemu.sh` — `-cpu qemu64,+rdrand`.
-- `tools/test-serial.sh` — the pinned clock for every session; the `clock` case (two boots, the second without RDRAND); `date` in `userland`; the identifiers line in `ping`.
-- `tools/build-image.sh` — ships `date`.
-- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` — `kernel/cmos-rtc` in §13.
-- `Cargo.toml`, `Cargo.lock` — `cmos-rtc` and `user-date`.
-- `docs/adr/0028-wall-clock-time-and-entropy.md` — new.
-- `docs/invariants.md` — D7 and D8.
-- `README.md` — the boot lines, `date`, `net`, the `clock` case, the pinned clock, and the layout.
+- `docs/adr/0029-tls-dependency-review-and-https.md` — new: the review and the decisions.
+- `system/networking/tls/` — new: `tls-client`: the verifier on `rustls-webpki`, the P-256 adapter, the anchors format, the provider; tests.
+- `system/utilities/fetch/` — `https://`: TLS preparation (clock, entropy pool, anchors), a stream over the connection channel, a transport-neutral exchange, refusals by reason.
+- `system/networking/http/src/lib.rs`, `tests.rs` — `https://` URLs (`secure`, port 443), `UnsupportedScheme`.
+- `tools/netpeer/src/tls.rs`, `tls/tests.rs` — new: the TLS server, one behavior per port, the anchors generator; tests.
+- `tools/netpeer/certs/` — new: the committed test PKI (DER certificates, PKCS#8 keys), `make.sh`, and `anchors`.
+- `tools/netpeer/src/tcp.rs`, `main.rs`, `http.rs`, `Cargo.toml` — TLS ports, `--write-anchors`, a `Host` with a port, `rustls` with `ring`; probes of a closed guest window (`persist`, `PERSIST_MS`), with a test.
+- `system/networking/stack/src/tcp.rs`, `tcp/tests.rs`, `system/networking/netd/src/connections.rs` — `Connection::not_sent`: a segment that did not go out leaves an ACK due; `netd` reports it; a test.
+- `docs/adr/0026-tcp-and-connection-channels.md` — amended: the lost window update and both fixes.
+- `protocols/kernel-abi/src/lib.rs` — `STACK_PAGES` 4 → 8, `MAX_PROGRAM_PAGES` 48 → 96.
+- `kernel/src/memory/heap.rs`, `kernel/src/filesystem/mod.rs` — the heap 2 → 4 MiB, the RAM budget 1 → 2 MiB.
+- `kernel/src/devices/wall_clock.rs` — the test-only `HIDDEN` switch.
+- `kernel/src/tests/https.rs` — new: the `https` case.
+- `kernel/src/tests/http.rs`, `fs_negative.rs`, `mod.rs`, `proxy.rs`, `kernel/Cargo.toml` — shared helpers, `ftp://`, the larger budget, `test-https`.
+- `.cargo/config.toml` — `--cfg aes_force_soft --cfg polyval_force_soft` for the target.
+- `tools/build-image.sh` — the cargo home remapped, and the metadata wrapper, for an archive identical across hosts.
+- `tools/rustc-stable-metadata.sh` — new: the `RUSTC_WRAPPER` giving target crates host-independent `-C metadata`.
+- `docs/adr/0014-initramfs-archive.md` — amended: the archive's remaining host dependence.
+- `runtime/native/src/lib.rs`, `system/networking/netd/src/main.rs` — the 32 KiB stack in comments.
+- `tools/mkfatdisk/src/main.rs` — a missing parent directory for an extra file; test.
+- `tools/qemu-env.sh`, `tools/run-qemu.sh`, `tools/test-serial.sh` — the `fat-tls` disk kind; the `https` case; HTTPS in `ping`; `ftp://` in `http`.
+- `Cargo.toml`, `Cargo.lock` — `tls-client`, and the reviewed dependencies.
+- `docs/invariants.md` — N7.
+- `README.md` — `fetch` with HTTPS, the peer's TLS ports, the `https` case, and the layout.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0028](adr/0028-wall-clock-time-and-entropy.md):
-- **Time is the CMOS clock read once at boot, plus ticks.**
-  - The reading is bounded: two agreeing readings outside an update.
-  - It is decoded strictly, with the century register required.
-  - `time` (28) returns UTC Unix seconds or `Unavailable` (new error 20).
-  - `abi::time::Civil` defines and converts the value.
-- **Entropy is RDRAND,** chosen over a VirtIO RNG driver as the smaller mechanism that also exists on real hardware. It passes through with no pool, mixing, or fallback.
-  - Each value gets 10 attempts, then `Busy`.
-  - `random` (29) fills up to 256 bytes, all or nothing.
-- **QEMU runs `-cpu qemu64,+rdrand`,** the default model plus RDRAND, and every test session pins the clock.
-- **`netd` seeds from `random`,** and says so through a new, additive operation `SEED` (8).
-- **Dependencies:** no external crates. New workspace crates: `cmos-rtc` (a kernel library) and `user-date`.
+All recorded in [ADR 0029](adr/0029-tls-dependency-review-and-https.md):
+- **The guest's TLS:** `embedded-tls` 0.19.0, with every certificate decision made by `rustls-webpki` 0.103.15 through our verifier, and RustCrypto primitives on portable backends. Everything is pure Rust, so the archive stays host-independent.
+- **TLS 1.3 only,** with one suite, one group, and one signature algorithm.
+- **Fail closed:** no HTTPS without a clock, random bytes, or anchors, and never a fallback to HTTP. A close-delimited body needs `close_notify`.
+- **Trust anchors:** a versioned file (`AXTA` v1) at `/disk/etc/anchors`, holding only the repository's test CA, on the volumes HTTPS sessions use.
+- **An archive identical across hosts:** the cargo home remapped, and host-independent crate metadata through a `RUSTC_WRAPPER`, both in `tools/build-image.sh`.
+- **A window update is never lost for good** (ADR 0026 amended): the guest owes an ACK again when a segment did not go out, and `netpeer` probes a closed window every second, as RFC 9293 asks of senders.
+- **Memory:** no allocator. The constants changed by measurement: a 32 KiB stack, 96-page programs, a 4 MiB heap, and a 2 MiB RAM budget.
+- **The test peer:** `rustls` with `ring` in `netpeer`, on ports 443 and 4431–4439, with committed certificates made by `make.sh`.
+- **Dependencies (reviewed):**
+  - guest: `embedded-tls`, `rustls-webpki`, `rustls-pki-types`, `p256`, `sha2`, `rand_core`, `embedded-io`, and their RustCrypto dependencies;
+  - host: `rustls` and `ring` for `netpeer`.
 
 ## Known limitations
-- **The clock is read once.** It then drifts with the ticks (TCG's emulated time), and nothing sets or corrects it. A machine without a century register at 0x32 has no clock.
-- **RDRAND is trusted as the CPU gives it.** A CPU without RDRAND has no source; a VirtIO RNG driver would be the next source.
-- **RDRAND's own failure path is not exercised.** QEMU's RDRAND never fails, so only injected failures exercise the retry bound.
-- **`netd`'s identifiers are seeded, not drawn from `random` each time.** Between seeds they come from non-cryptographic generators.
-- **The protocol reports only the seed's source,** not its quality.
-- **GitHub CI:** hasn't run M24 yet (not pushed).
+- **Narrow TLS:** one suite, one group, and P-256 only. Most public servers would need RSA, P-384, or other suites.
+- **`embedded-tls` is unaudited.** It ignores the ServerHello's version and suite fields (a mismatch fails in the key schedule), and has no HelloRetryRequest support.
+- **Short chains:** at most one intermediate; a deeper chain is refused until its stack use is measured.
+- **The trust anchor is a test CA whose key is public,** on a writable volume. Axiom trusts nothing real.
+- **Larger memory for everyone:** every program gets a 32 KiB stack, and the heap and RAM budget doubled, for one program's needs.
+- **One failure path is not exercised:** a `random` refill failing mid-handshake exits the program, but the pool covers the handshake, so this is untested.
+- **The metadata wrapper is outside cargo's view.** Cargo does not fingerprint `RUSTC_WRAPPER`: artifacts from before it were removed by hand once, and the script's own rustflags keep its builds apart from others. A clash of crate name, version, and features within one program would fail the build. Only `tools/build-image.sh` uses it, so a plain `cargo build` of a program still has host-dependent bytes.
+- **A missed window update waits for the next pass:** the ACK owed again goes out when `netd` next runs after the ARP reply, not from a queue; a probe from the peer costs the guest one `invalid` count. Only the window-update path was reproduced (with a 15-tick expiry); a real 60 s expiry was observed during a connection's handshake, not at a window update.
+- **The QEMU watchdog only sends SIGTERM:** a QEMU that ignores it (seen once on macOS, at `sched`, before any output) hangs the run instead of failing the case.
+- **GitHub CI:** hasn't run M25 yet (not pushed).
 
 ## Next milestone
-M25 — TLS, certificate validation, and HTTPS, as specified in `docs/BUILD_SPEC.md`; not started.
+M26 — limited Git smart-HTTP clone, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.

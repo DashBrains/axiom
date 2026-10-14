@@ -29,6 +29,10 @@
 //! - **A zero window:** while the peer's window is closed and data waits,
 //!   a one-byte probe goes out on the retransmission timer, bounded the
 //!   same way, so a window that never opens ends `TimedOut`.
+//! - **A segment that never left** ([`Connection::not_sent`], say while ARP
+//!   resolves): data and FIN come back on the retransmission timer; an ACK
+//!   has no timer, so it is due again. Otherwise a lost window update
+//!   would leave a peer that does not probe waiting on a closed window.
 //! - **Not here:** congestion control beyond the retransmission backoff,
 //!   selective acknowledgement, window scaling, timestamps, urgent data.
 
@@ -463,6 +467,14 @@ impl Connection {
         let before = self.rx.free();
         self.rx.consume(n);
         if before < usize::from(self.mss) && self.rx.free() >= usize::from(self.mss) {
+            self.ack_due = true;
+        }
+    }
+
+    /// The segment `poll` last wrote did not reach the link: an ACK is due
+    /// again (data and FIN are retransmitted on the timer).
+    pub fn not_sent(&mut self) {
+        if self.state != State::Closed {
             self.ack_due = true;
         }
     }

@@ -1,7 +1,9 @@
 //! The peer's TCP endpoint (M22; ADR 0023, ADR 0026): `10.0.2.2` accepts
 //! connections from the guest on scripted ports. It never retransmits (the
 //! guest drops nothing it should take: the peer respects its window), and
-//! it checks every guest segment (checksum, flags, sequence numbers).
+//! it checks every guest segment (checksum, flags, sequence numbers). A
+//! closed guest window that data waits on is probed every [`PERSIST_MS`]
+//! ([`Endpoint::persist`]), since the guest's update may be lost.
 //!
 //! | port | behavior |
 //! |---|---|
@@ -13,6 +15,7 @@
 //! | 2003 | on the first data, sends a segment far outside the guest's window, a RST outside it, an ACK of data never sent, and a RST in the window but not at its edge, then a valid `ok` and FIN |
 //! | 2004 | accepts with a zero window and never opens it (probes are refused) |
 //! | 80 | HTTP: one request, answered by path, then closes ([`crate::http`]) |
+//! | 443, 4431–4439 | TLS 1.3, one certificate behavior per port, with port 80's paths inside ([`crate::tls`]) |
 //! | any other | refuses (RST) |
 //!
 //! Log lines: `tcp syn to P from G -> syn-ack (guest mss M)`, `tcp syn to
@@ -23,7 +26,8 @@
 //! (port P)`, `tcp ack from guest (port P) …` (after the invalid
 //! segments), `tcp rst from guest (port P)`, `tcp closed (port P, N bytes
 //! in, M out)`, `tcp late data for a closed connection (port P)` (data the
-//! guest sent before a RST reached it). A segment that fails a check logs
+//! guest sent before a RST reached it), `tcp zero-window: probed the guest
+//! (port P)`. A segment that fails a check logs
 //! `bad tcp …`.
 
 use std::collections::HashMap;
@@ -46,6 +50,8 @@ const RST: u8 = 0x04;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 const OUR_WINDOW: u16 = 8192;
+/// Milliseconds between probes of a closed guest window.
+pub const PERSIST_MS: u64 = 1000;
 const OUR_MSS: u16 = 1460;
 
 /// A guest segment, parsed and checked.
@@ -154,8 +160,12 @@ struct Connection {
     /// The HTTP request so far, and whether it was answered.
     request: Vec<u8>,
     answered: bool,
+    /// The TLS ports' server.
+    tls: Option<crate::tls::Server>,
     bytes_in: usize,
     bytes_out: usize,
+    /// When to probe the guest's closed window next ([`Endpoint::persist`]).
+    probe_at: Option<u64>,
 }
 
 impl Connection {
@@ -308,6 +318,14 @@ impl Endpoint {
                             }
                         }
                     }
+                    port if crate::tls::PORTS.contains(&port) => {
+                        if let Some(server) = connection.tls.as_mut() {
+                            let output = server.receive(segment.payload);
+                            response.lines.extend(output.lines);
+                            connection.outbox.extend_from_slice(&output.bytes);
+                            connection.fin_queued |= output.close;
+                        }
+                    }
                     RESET => {
                         response.replies.push(frame(
                             connection.guest_mac,
@@ -391,6 +409,11 @@ impl Endpoint {
             if matches!(connection.port, ECHO | LOSSY) {
                 connection.fin_queued = true;
             }
+            // A guest that refuses a certificate just closes.
+            if let Some(line) = connection.tls.as_ref().and_then(crate::tls::Server::closed) {
+                response.lines.push(line);
+                connection.fin_queued = true;
+            }
         }
         let sent = Self::flush(connection, guest_port, &mut response);
         if acknowledge && !sent {
@@ -431,6 +454,7 @@ impl Endpoint {
                 return;
             }
             ECHO | BULK | LOSSY | RESET | INVALID | ZERO_WINDOW | HTTP => {}
+            port if crate::tls::PORTS.contains(&port) => {}
             _ => {
                 response.replies.push(frame(
                     guest_mac,
@@ -469,8 +493,12 @@ impl Endpoint {
             watching: false,
             request: vec![],
             answered: false,
+            tls: crate::tls::PORTS
+                .contains(&port)
+                .then(|| crate::tls::Server::new(port)),
             bytes_in: 0,
             bytes_out: 0,
+            probe_at: None,
         });
         response.replies.push(frame(
             guest_mac,
@@ -485,6 +513,42 @@ impl Endpoint {
             "tcp syn to {port} from {guest_port} -> syn-ack (guest mss {mss}){}",
             if retransmitted { ", again" } else { "" }
         ));
+    }
+
+    /// Probes every closed guest window that data waits on, each
+    /// [`PERSIST_MS`] (RFC 9293 3.8.6.1): the guest's window update may
+    /// have been lost. The probe is empty and one below the window, so the
+    /// guest drops it and answers with an ACK carrying its window. `now`
+    /// is in milliseconds.
+    pub fn persist(&mut self, now: u64) -> Response {
+        let mut response = Response::default();
+        for (&guest_port, connection) in &mut self.connections {
+            let waiting = connection.guest_window == 0
+                && !connection.outbox.is_empty()
+                && connection.our_next == connection.our_una;
+            match connection.probe_at {
+                _ if !waiting => connection.probe_at = None,
+                None => connection.probe_at = Some(now + PERSIST_MS),
+                Some(at) if now >= at => {
+                    response.replies.push(frame(
+                        connection.guest_mac,
+                        connection.ports(guest_port),
+                        (connection.our_next.wrapping_sub(1), connection.guest_next),
+                        ACK,
+                        OUR_WINDOW,
+                        None,
+                        b"",
+                    ));
+                    response.lines.push(format!(
+                        "tcp zero-window: probed the guest (port {})",
+                        connection.port
+                    ));
+                    connection.probe_at = Some(now + PERSIST_MS);
+                }
+                Some(_) => {}
+            }
+        }
+        response
     }
 
     /// Sends what the guest's window allows; true if it sent anything.
@@ -684,6 +748,41 @@ mod tests {
         assert_eq!(link.received, expected);
         assert!(link.log.contains(&"tcp window open from guest".to_string()));
         assert!(link.log.contains(&"tcp bulk: 10000 bytes sent".to_string()));
+    }
+
+    #[test]
+    fn a_lost_window_update_is_recovered_by_a_probe() {
+        let mut link = Link::new(BULK);
+        link.read = false;
+        link.settle();
+        assert!(link.log.contains(&"tcp window 0 from guest".to_string()));
+        // The guest reads everything, but its window update is lost.
+        let mut buffer = [0u8; 8192];
+        let n = link.guest.peek(&mut buffer);
+        link.received.extend_from_slice(&buffer[..n]);
+        link.guest.consume(n);
+        let mut out = [0u8; tcp::MAX_SEGMENT];
+        assert!(link.guest.poll(link.now, &mut out).is_some());
+        assert!(link.guest.poll(link.now, &mut out).is_none());
+        // The peer waits a full interval, then probes.
+        assert!(link.endpoint.persist(0).replies.is_empty());
+        assert!(link.endpoint.persist(PERSIST_MS - 1).replies.is_empty());
+        let probe = link.endpoint.persist(PERSIST_MS);
+        assert_eq!(probe.lines, ["tcp zero-window: probed the guest (port 19)"]);
+        let invalid = link.guest.counters().invalid;
+        for reply in probe.replies {
+            let segment = tcp::parse(PEER_IP, GUEST_IP, &reply[34..]).expect("a valid probe");
+            assert!(segment.payload.is_empty());
+            link.guest.receive(&segment, link.now);
+        }
+        assert_eq!(link.guest.counters().invalid, invalid + 1);
+        // The guest's answer reopens the window, and the transfer ends.
+        link.read = true;
+        link.settle();
+        let expected: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+        assert_eq!(link.received, expected);
+        assert!(link.log.contains(&"tcp window open from guest".to_string()));
+        assert!(link.endpoint.persist(10 * PERSIST_MS).replies.is_empty());
     }
 
     #[test]

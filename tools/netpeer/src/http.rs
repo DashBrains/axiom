@@ -122,7 +122,20 @@ pub fn check(request: &[u8]) -> Result<String, String> {
     }
     let headers: Vec<&str> = lines.collect();
     let has = |wanted: &str| headers.iter().any(|line| line.eq_ignore_ascii_case(wanted));
-    if !has("Host: peer.axiom.test") && !has("Host: 10.0.2.2") {
+    // The peer's name or address, with a port unless it is the scheme's.
+    let host_ok = headers.iter().any(|line| {
+        let Some(value) = line.strip_prefix("Host: ") else {
+            return false;
+        };
+        let (host, port) = match value.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (value, None),
+        };
+        let port_ok =
+            port.is_none_or(|port| port.parse::<u16>().is_ok_and(|p| p != 80 && p != 443));
+        (host.eq_ignore_ascii_case("peer.axiom.test") || host == "10.0.2.2") && port_ok
+    });
+    if !host_ok {
         return Err("Host".into());
     }
     if !has("Connection: close") {
@@ -186,6 +199,8 @@ mod tests {
             &b"POST / HTTP/1.1\r\nHost: peer.axiom.test\r\nConnection: close\r\n\r\n"[..],
             b"GET / HTTP/1.0\r\nHost: peer.axiom.test\r\nConnection: close\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: elsewhere\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: peer.axiom.test:443\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: peer.axiom.test:x\r\nConnection: close\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: peer.axiom.test\r\n\r\n",
             b"GET x HTTP/1.1\r\nHost: peer.axiom.test\r\nConnection: close\r\n\r\n",
         ] {

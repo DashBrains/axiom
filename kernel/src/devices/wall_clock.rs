@@ -29,8 +29,18 @@ pub fn init() -> Result<Civil, cmos_rtc::Error> {
     Ok(civil)
 }
 
+/// Test kernels only: while set, the clock reads as invalid (QEMU's RTC
+/// always holds a valid date, so this is how a case shows what happens
+/// without one).
+#[cfg(feature = "qemu-test")]
+pub static HIDDEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// UTC seconds since the Unix epoch, or `None` without a valid reading.
 pub fn now() -> Option<u64> {
+    #[cfg(feature = "qemu-test")]
+    if HIDDEN.load(Ordering::Acquire) {
+        return None;
+    }
     let seconds = BOOT_SECONDS.load(Ordering::Acquire);
     if seconds == NONE {
         return None;

@@ -156,6 +156,15 @@ Each direction is bounded by a buffer and a channel queue (4 messages):
   connection is gone; that is logged as late data, not as an error. Its host tests run the guest's own `tcp::Connection` against
   it.
 
+  *Amended in M25:* a window update that never left the guest stalled
+  HTTPS downloads in interactive sessions. When the ARP entry expired
+  (after 60 s) just as the update was sent, `netd` dropped it, and
+  nothing sent it again: an ACK has no retransmission timer, and
+  `netpeer` did not probe. Now `netd` tells TCP when a segment did not
+  go out (`Connection::not_sent`), and the ACK is due again. `netpeer`
+  also probes a closed guest window every second (RFC 9293 3.8.6.1),
+  with an empty segment one below the window.
+
 ### Tests
 
 - **Host:**

@@ -19,10 +19,11 @@ use crate::arch::paging::KernelPageTable;
 /// (level-4 entry 510), which the bootloader is configured never to use. A
 /// collision would still fail with `AlreadyMapped` instead of replacing.
 pub const HEAP_START: u64 = super::KERNEL_MANAGED_START;
-/// 2 MiB, mapped once at boot. Sized for the RAM file system's 1 MiB data
-/// budget (`filesystem::LIMITS`) plus everything else; the file system enforces its
-/// own limits well below it (ADR 0013).
-pub const HEAP_SIZE: usize = 2 * 1024 * 1024;
+/// 4 MiB, mapped once at boot. Sized for the RAM file system's 2 MiB data
+/// budget (`filesystem::LIMITS`) plus everything else, such as a program's
+/// image while it loads; the file system enforces its own limits well below
+/// it (ADR 0013; 2 MiB before M25, ADR 0029).
+pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
 struct KernelHeap(Mutex<Heap>);
 

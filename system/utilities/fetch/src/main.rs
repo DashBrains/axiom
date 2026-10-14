@@ -1,8 +1,16 @@
-//! `fetch <url> [file]`: gets an `http://` URL (M23, ADR 0027) and writes
-//! the body to the console, or to `file`. It is a client of the network
-//! service (`netd`, slot 3): it resolves the host, opens a TCP connection
-//! (a channel of its own, ADR 0026), sends one GET, and parses the
-//! response as it arrives (`http-client`), never holding the whole body.
+//! `fetch <url> [file]`: gets an `http://` or `https://` URL (M23, M25; ADR
+//! 0027, ADR 0029) and writes the body to the console, or to `file`. It is
+//! a client of the network service (`netd`, slot 3): it resolves the host,
+//! opens a TCP connection (a channel of its own, ADR 0026), sends one GET,
+//! and parses the response as it arrives (`http-client`), never holding
+//! the whole body.
+//!
+//! - **HTTPS:** TLS 1.3 (`tls-client`) over the same connection. Before it
+//!   connects, it needs a valid clock (`time`), random bytes (`random`),
+//!   and the trust anchors in `/disk/etc/anchors`; without any of them it
+//!   refuses, and it never falls back to plain HTTP. The certificate must
+//!   chain to an anchor and name the host. A body that ends with the
+//!   connection must end with `close_notify`.
 //!
 //! - **Saving:** the body goes to `file.part`, created anew (never an
 //!   existing file); only a complete response is renamed over `file` and
@@ -23,6 +31,12 @@ use http_client::{Error, Event, Parser, UrlError};
 use net_protocol::{
     CONNECT, MAX_MESSAGE, OpenReply, Request, ResolveReply, Status, VERSION, stream,
 };
+use rand_core::{CryptoRng, RngCore};
+use tls_client::embedded_io::{self, ErrorKind};
+use tls_client::{
+    MAX_ANCHORS, MAX_ANCHORS_FILE, NO_ANCHOR, Provider, READ_BUFFER, Refusal, Suite, TlsConfig,
+    TlsConnection, TlsContext, TlsError, TrustAnchor, Verifier, WRITE_BUFFER,
+};
 use user_runtime::abi::fs::{CREATE, EXCLUSIVE};
 use user_runtime::abi::process::{self, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
@@ -40,6 +54,22 @@ const SLACK: u64 = 100;
 const MAX_BODY: u64 = 16 << 20;
 
 static PARSER: Static<Parser> = Static::new(Parser::new(MAX_BODY));
+
+/// HTTPS: the record buffers, the anchors file and the anchors parsed from
+/// it, and the verifier (with its copy of the server's certificate).
+struct TlsBuffers {
+    read: [u8; READ_BUFFER],
+    write: [u8; WRITE_BUFFER],
+}
+static TLS_BUFFERS: Static<TlsBuffers> = Static::new(TlsBuffers {
+    read: [0; READ_BUFFER],
+    write: [0; WRITE_BUFFER],
+});
+static ANCHORS_FILE: Static<[u8; MAX_ANCHORS_FILE]> = Static::new([0; MAX_ANCHORS_FILE]);
+static ANCHORS: Static<[TrustAnchor<'static>; MAX_ANCHORS]> = Static::new([NO_ANCHOR; MAX_ANCHORS]);
+static VERIFIER: Static<Verifier<'static>> = Static::new(Verifier::new(&[], 0));
+/// Where the trust anchors are, beneath the base directory.
+const ANCHORS_PATH: &str = "disk/etc/anchors";
 
 /// Where the body goes.
 enum Sink {
@@ -59,6 +89,12 @@ enum Failure {
     Status,
     Write(AxiomError),
     TimedOut,
+    /// HTTPS could not start, or the stream ended badly.
+    Tls(&'static str),
+    /// The verifier refused the server.
+    Refused(Refusal),
+    /// The TLS handshake or a record failed otherwise.
+    Handshake(TlsError),
 }
 
 /// What the response said, kept for the report.
@@ -107,6 +143,9 @@ fn run(start: &Start) -> u64 {
                 Failure::Http(error) => writeln!(out, "{}", http_why(error)),
                 Failure::Write(error) => writeln!(out, "writing the file: {error:?}"),
                 Failure::TimedOut => writeln!(out, "timed out"),
+                Failure::Tls(why) => writeln!(out, "{why}"),
+                Failure::Refused(refusal) => writeln!(out, "{refusal}"),
+                Failure::Handshake(error) => writeln!(out, "the TLS handshake failed ({error:?})"),
                 Failure::Status => {
                     let reason =
                         core::str::from_utf8(&response.reason[..response.reason_len]).unwrap_or("");
@@ -167,7 +206,7 @@ fn fetch(
 ) -> Result<Option<u64>, Failure> {
     let parsed = http_client::parse_url(url).map_err(|error| {
         Failure::Usage(match error {
-            UrlError::NotHttp => "only http:// URLs are supported",
+            UrlError::UnsupportedScheme => "only http:// and https:// URLs are supported",
             UrlError::Malformed | UrlError::TooLong => "not a valid URL",
         })
     })?;
@@ -177,6 +216,11 @@ fn fetch(
     let network = start
         .handle(process::NETWORK_SLOT)
         .ok_or(Failure::Usage("no network service"))?;
+    // HTTPS starts only with a clock, random bytes, and anchors.
+    let tls = match parsed.secure {
+        true => Some(prepare_tls(out.0, directory, parsed.host)?),
+        false => None,
+    };
     let control = connect(network).map_err(Failure::Service)?;
     let connection = (|| {
         let address = match net_protocol::parse_ipv4(parsed.host) {
@@ -217,14 +261,26 @@ fn fetch(
         None => Sink::Console,
     };
     parser.reset(MAX_BODY);
-    let result = exchange(
-        out,
-        parser,
-        connection,
-        &request[..length],
-        &mut sink,
-        response,
-    );
+    let result = match tls {
+        None => exchange(
+            out,
+            parser,
+            &mut Transport::Plain(connection),
+            &request[..length],
+            &mut sink,
+            response,
+        ),
+        Some(tls) => handshake(tls, connection, parsed.host).and_then(|mut transport| {
+            exchange(
+                out,
+                parser,
+                &mut transport,
+                &request[..length],
+                &mut sink,
+                response,
+            )
+        }),
+    };
     // Closing the connection aborts it if it is still open.
     let _ = user_runtime::close(connection);
     match (sink, file, temporary) {
@@ -257,17 +313,12 @@ fn temporary_name<'a>(file: &str, out: &'a mut [u8; 256]) -> Option<&'a str> {
 fn exchange(
     out: &mut Out,
     parser: &mut Parser,
-    connection: Handle,
+    transport: &mut Transport<'_>,
     request: &[u8],
     sink: &mut Sink,
     response: &mut Response,
 ) -> Result<(), Failure> {
-    let mut message = [0u8; MAX_MESSAGE];
-    message[0] = stream::DATA;
-    for chunk in request.chunks(stream::MAX_DATA) {
-        message[1..1 + chunk.len()].copy_from_slice(chunk);
-        send_patiently(connection, &message[..1 + chunk.len()]).map_err(Failure::Service)?;
-    }
+    transport.send(request)?;
     let mut failure: Option<Failure> = None;
     let mut deliver = |event: Event<'_>| -> bool {
         match event {
@@ -307,26 +358,15 @@ fn exchange(
             Event::End => true,
         }
     };
-    let mut received = [0u8; MAX_MESSAGE];
+    let mut piece = [0u8; MAX_MESSAGE];
     loop {
-        match user_runtime::wait_any(&[connection], IDLE) {
-            Ok(_) => {}
-            Err(AxiomError::TimedOut) => return Err(Failure::TimedOut),
-            Err(error) => return Err(Failure::Service(error)),
-        }
-        let (length, _) = match user_runtime::receive(connection, &mut received, &mut []) {
-            Ok(received) => received,
-            // The channel closed without a CLOSE: the service ended.
-            Err(error) => return Err(Failure::Service(error)),
-        };
-        match received.get(..length) {
-            Some([stream::DATA, data @ ..]) => {
-                if let Err(error) = parser.feed(data, &mut deliver) {
+        match transport.next(&mut piece)? {
+            Piece::Data(length) => {
+                if let Err(error) = parser.feed(&piece[..length], &mut deliver) {
                     return Err(failure.take().unwrap_or(Failure::Http(error)));
                 }
             }
-            Some(&[stream::CLOSE, code]) => {
-                let status = Status::from_code(code).unwrap_or(Status::BadRequest);
+            Piece::Closed(status) => {
                 if status != Status::Ok && !parser.done() {
                     return Err(Failure::Network(status));
                 }
@@ -335,8 +375,331 @@ fn exchange(
                     .finish(&mut deliver)
                     .map_err(|error| failure.take().unwrap_or(Failure::Http(error)));
             }
-            _ => return Err(Failure::Service(AxiomError::InvalidArgument)),
+            // TLS without `close_notify`: only a body framed by its length
+            // or chunks, and already complete, can be trusted.
+            Piece::Cut if parser.done() => return Ok(()),
+            Piece::Cut => return Err(Failure::Tls("the connection closed without close_notify")),
         }
+    }
+}
+
+/// How the response arrives: connection messages, or TLS records on them.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value, on the stack for the whole exchange; there is no heap to box it in"
+)]
+enum Transport<'a> {
+    Plain(Handle),
+    Tls(TlsConnection<'a, Stream, Suite>),
+}
+
+/// What [`Transport::next`] got.
+enum Piece {
+    /// Bytes of the response, in the buffer.
+    Data(usize),
+    /// The connection ended, with this status; over TLS, after
+    /// `close_notify` (always `Ok`).
+    Closed(Status),
+    /// TLS only: the connection ended without `close_notify`.
+    Cut,
+}
+
+impl Transport<'_> {
+    fn send(&mut self, request: &[u8]) -> Result<(), Failure> {
+        match self {
+            Self::Plain(connection) => {
+                let mut message = [0u8; MAX_MESSAGE];
+                message[0] = stream::DATA;
+                for chunk in request.chunks(stream::MAX_DATA) {
+                    message[1..1 + chunk.len()].copy_from_slice(chunk);
+                    send_patiently(*connection, &message[..1 + chunk.len()])
+                        .map_err(Failure::Service)?;
+                }
+                Ok(())
+            }
+            Self::Tls(tls) => {
+                use embedded_io::Write as _;
+                tls.write_all(request).map_err(tls_failure)?;
+                tls.flush().map_err(tls_failure)
+            }
+        }
+    }
+
+    fn next(&mut self, buffer: &mut [u8; MAX_MESSAGE]) -> Result<Piece, Failure> {
+        match self {
+            Self::Plain(connection) => {
+                let mut received = [0u8; MAX_MESSAGE];
+                let message = receive(*connection, &mut received)?;
+                match message {
+                    Message::Data(data) => {
+                        buffer[..data.len()].copy_from_slice(data);
+                        Ok(Piece::Data(data.len()))
+                    }
+                    Message::Close(status) => Ok(Piece::Closed(status)),
+                }
+            }
+            Self::Tls(tls) => match tls.read(buffer) {
+                Ok(length) => Ok(Piece::Data(length)),
+                Err(TlsError::ConnectionClosed) => Ok(Piece::Closed(Status::Ok)),
+                // The stream ended (a CLOSE `Ok` from the service) first.
+                Err(TlsError::IoError) => Ok(Piece::Cut),
+                Err(error) => Err(tls_failure(error)),
+            },
+        }
+    }
+}
+
+/// One message on a connection's channel (ADR 0026).
+enum Message<'b> {
+    Data(&'b [u8]),
+    Close(Status),
+}
+
+/// Waits (at most [`IDLE`] ticks) for the next message.
+fn receive(connection: Handle, received: &mut [u8; MAX_MESSAGE]) -> Result<Message<'_>, Failure> {
+    match user_runtime::wait_any(&[connection], IDLE) {
+        Ok(_) => {}
+        Err(AxiomError::TimedOut) => return Err(Failure::TimedOut),
+        Err(error) => return Err(Failure::Service(error)),
+    }
+    let (length, _) = match user_runtime::receive(connection, received, &mut []) {
+        Ok(received) => received,
+        // The channel closed without a CLOSE: the service ended.
+        Err(error) => return Err(Failure::Service(error)),
+    };
+    match received.get(..length) {
+        Some([stream::DATA, data @ ..]) => Ok(Message::Data(data)),
+        Some(&[stream::CLOSE, code]) => Ok(Message::Close(
+            Status::from_code(code).unwrap_or(Status::BadRequest),
+        )),
+        _ => Err(Failure::Service(AxiomError::InvalidArgument)),
+    }
+}
+
+/// A TLS error, as a failure: the stream's own errors keep their meaning.
+fn tls_failure(error: TlsError) -> Failure {
+    match error {
+        TlsError::Io(ErrorKind::TimedOut) => Failure::TimedOut,
+        TlsError::Io(ErrorKind::ConnectionReset) => Failure::Network(Status::Reset),
+        TlsError::Io(ErrorKind::ConnectionAborted) => Failure::Network(Status::TimedOut),
+        TlsError::Io(ErrorKind::BrokenPipe) => Failure::Service(AxiomError::PeerClosed),
+        error => Failure::Handshake(error),
+    }
+}
+
+/// The connection's channel as a byte stream, for TLS.
+struct Stream {
+    connection: Handle,
+    buffer: [u8; MAX_MESSAGE],
+    start: usize,
+    end: usize,
+    ended: bool,
+}
+
+impl embedded_io::ErrorType for Stream {
+    type Error = ErrorKind;
+}
+
+impl embedded_io::Read for Stream {
+    /// `Ok(0)` once the service closed the connection cleanly (`CLOSE`
+    /// `Ok`); a reset or a timeout is an error.
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, ErrorKind> {
+        while self.start == self.end {
+            if self.ended {
+                return Ok(0);
+            }
+            let mut received = [0u8; MAX_MESSAGE];
+            match receive(self.connection, &mut received) {
+                Ok(Message::Data(data)) => {
+                    self.buffer[..data.len()].copy_from_slice(data);
+                    self.start = 0;
+                    self.end = data.len();
+                }
+                Ok(Message::Close(Status::Ok)) => self.ended = true,
+                Ok(Message::Close(Status::Reset)) => return Err(ErrorKind::ConnectionReset),
+                Ok(Message::Close(_)) => return Err(ErrorKind::ConnectionAborted),
+                Err(Failure::TimedOut) => return Err(ErrorKind::TimedOut),
+                Err(_) => return Err(ErrorKind::BrokenPipe),
+            }
+        }
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.buffer[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+}
+
+impl embedded_io::Write for Stream {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, ErrorKind> {
+        let n = bytes.len().min(stream::MAX_DATA);
+        let mut message = [0u8; MAX_MESSAGE];
+        message[0] = stream::DATA;
+        message[1..1 + n].copy_from_slice(&bytes[..n]);
+        send_patiently(self.connection, &message[..1 + n]).map_err(|_| ErrorKind::BrokenPipe)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> Result<(), ErrorKind> {
+        Ok(())
+    }
+}
+
+/// Random bytes for the handshake, from `random`, drawn ahead in a pool.
+/// The first draw happens before connecting, so a machine without a source
+/// is refused cleanly; a later refill that fails ends the program.
+struct Entropy {
+    console: Handle,
+    pool: [u8; 256],
+    used: usize,
+}
+
+impl Entropy {
+    fn new(console: Handle) -> Result<Self, AxiomError> {
+        let mut entropy = Self {
+            console,
+            pool: [0; 256],
+            used: 0,
+        };
+        user_runtime::random(&mut entropy.pool)?;
+        Ok(entropy)
+    }
+}
+
+impl RngCore for Entropy {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0u8; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0u8; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn fill_bytes(&mut self, bytes: &mut [u8]) {
+        for byte in bytes {
+            if self.used == self.pool.len() {
+                if user_runtime::random(&mut self.pool).is_err() {
+                    let _ = user_runtime::write_all(
+                        self.console,
+                        b"fetch: random bytes failed during the handshake\n",
+                    );
+                    user_runtime::exit(1);
+                }
+                self.used = 0;
+            }
+            *byte = self.pool[self.used];
+            self.used += 1;
+        }
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(bytes);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Entropy {}
+
+/// What HTTPS needs before connecting.
+struct TlsStart {
+    buffers: &'static mut TlsBuffers,
+    verifier: &'static mut Verifier<'static>,
+    entropy: Entropy,
+}
+
+/// Checks the clock, draws random bytes, and reads the trust anchors.
+fn prepare_tls(console: Handle, directory: Handle, host: &str) -> Result<TlsStart, Failure> {
+    let now = user_runtime::time().map_err(|_| Failure::Tls("no valid clock, so no HTTPS"))?;
+    let entropy = Entropy::new(console).map_err(|error| {
+        Failure::Tls(match error {
+            AxiomError::Unavailable => "no entropy source, so no HTTPS",
+            _ => "the entropy source failed, so no HTTPS",
+        })
+    })?;
+    let anchors = read_anchors(directory)?;
+    let (Some(buffers), Some(verifier)) = (TLS_BUFFERS.take(), VERIFIER.take()) else {
+        return Err(Failure::Tls("HTTPS was already used"));
+    };
+    verifier.reset(anchors, now);
+    if !verifier.expect_name(host) {
+        return Err(Failure::Usage("not a valid URL"));
+    }
+    Ok(TlsStart {
+        buffers,
+        verifier,
+        entropy,
+    })
+}
+
+/// The trust anchors in [`ANCHORS_PATH`].
+fn read_anchors(directory: Handle) -> Result<&'static [TrustAnchor<'static>], Failure> {
+    let (Some(file), Some(anchors)) = (ANCHORS_FILE.take(), ANCHORS.take()) else {
+        return Err(Failure::Tls("HTTPS was already used"));
+    };
+    let flags = u64::from(Rights::READ.bits());
+    let handle = user_runtime::open(directory, ANCHORS_PATH, flags)
+        .map_err(|_| Failure::Tls("no trust anchors (/disk/etc/anchors)"))?;
+    let mut length = 0;
+    let read = loop {
+        let Some(space) = file.get_mut(length..) else {
+            break Err(());
+        };
+        match user_runtime::read(handle, space) {
+            Ok(0) => break Ok(()),
+            Ok(n) => length += n,
+            Err(_) => break Err(()),
+        }
+        if length == MAX_ANCHORS_FILE {
+            // One more byte would be too many.
+            let mut extra = [0u8; 1];
+            break match user_runtime::read(handle, &mut extra) {
+                Ok(0) => Ok(()),
+                _ => Err(()),
+            };
+        }
+    };
+    let _ = user_runtime::close(handle);
+    read.map_err(|()| Failure::Tls("the trust anchors are invalid"))?;
+    let file: &'static [u8; MAX_ANCHORS_FILE] = file;
+    let count = tls_client::parse_anchors(&file[..length], anchors)
+        .map_err(|_| Failure::Tls("the trust anchors are invalid"))?;
+    let anchors: &'static [TrustAnchor<'static>; MAX_ANCHORS] = anchors;
+    Ok(&anchors[..count])
+}
+
+/// The TLS handshake over `connection`, for `host` (sent as SNI unless it
+/// is an address).
+fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<'static>, Failure> {
+    let TlsStart {
+        buffers,
+        verifier,
+        entropy,
+    } = tls;
+    let stream = Stream {
+        connection,
+        buffer: [0; MAX_MESSAGE],
+        start: 0,
+        end: 0,
+        ended: false,
+    };
+    let mut connection = TlsConnection::new(stream, &mut buffers.read, &mut buffers.write);
+    let config = match net_protocol::parse_ipv4(host) {
+        Some(_) => TlsConfig::new(),
+        None => TlsConfig::new().with_server_name(host),
+    };
+    let mut provider = Provider {
+        verifier,
+        rng: entropy,
+    };
+    match connection.open(TlsContext::new(&config, &mut provider)) {
+        Ok(()) => Ok(Transport::Tls(connection)),
+        Err(error) => Err(match provider.verifier.refusal() {
+            Some(refusal) => Failure::Refused(refusal),
+            None => tls_failure(error),
+        }),
     }
 }
 

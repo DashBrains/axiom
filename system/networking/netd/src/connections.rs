@@ -180,10 +180,16 @@ impl Service {
             };
             let remote = connection.remote;
             let segment = self.segment.get(..length).unwrap_or(&[]);
-            // A segment that cannot go out is lost; TCP retransmits it.
-            let _ =
+            // A segment that cannot go out (ARP still resolving) is lost:
+            // TCP retransmits data, and owes an ACK again, sent on a later
+            // pass (a lost window update would stall the peer).
+            let sent =
                 self.stack
                     .send_ipv4(remote, ipv4::PROTOCOL_TCP, segment, now, &mut self.device);
+            if sent != Ok(Sent::Now) {
+                self.connections[slot].tcp.not_sent();
+                return;
+            }
         }
     }
 

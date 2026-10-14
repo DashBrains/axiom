@@ -11,5 +11,16 @@ feature-unification = "package"
 # `/rustc/<commit>/…` but, with `rust-src` installed, translates them back
 # to this machine's toolchain path, which would make the boot archive
 # differ between hosts (ADR 0014). Keep the untranslated form.
+#
+# RustCrypto's AES and GHASH choose AES-NI and CLMUL at run time; those need
+# SSE, which ring 3 does not have (ADR 0012), and LLVM cannot even compile
+# them for this soft-float target. Force their portable backends (ADR 0029).
+# Panic locations in crates from the registry carry this machine's cargo
+# home; `tools/build-image.sh` remaps it (ADR 0029). Cargo's `trim-paths`
+# would too, but it changes `edit`'s code on Linux only (ADR 0029).
 [target.x86_64-unknown-none]
-rustflags = ["-Ztranslate-remapped-path-to-local-path=no"]
+rustflags = [
+    "-Ztranslate-remapped-path-to-local-path=no",
+    "--cfg", "aes_force_soft",
+    "--cfg", "polyval_force_soft",
+]

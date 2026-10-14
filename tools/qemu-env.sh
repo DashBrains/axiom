@@ -114,12 +114,17 @@ prepare_network_args() {
 }
 
 # Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
+# `--anchors` next adds the TLS trust anchors at etc/anchors (ADR 0029);
 # further arguments go to mkfatdisk first (`--nearly-full N`).
 build_fat_disk() {
     local disk=$1
     shift
-    cargo run -q -p mkfatdisk -- "$@" "$disk" \
-        "bin/hello=target/x86_64-unknown-none/release/user-hello"
+    local extras=("bin/hello=target/x86_64-unknown-none/release/user-hello")
+    if [[ "${1:-}" == --anchors ]]; then
+        extras+=("etc/anchors=tools/netpeer/certs/anchors")
+        shift
+    fi
+    cargo run -q -p mkfatdisk -- "$@" "$disk" "${extras[@]}"
 }
 
 # Attaches a data disk: sets `data_disk_args` (ADR 0016, ADR 0017, ADR 0018).
@@ -129,6 +134,8 @@ build_fat_disk() {
 #      fat       the FAT32 volume from tools/mkfatdisk, built once at $2,
 #                attached read-only
 #      fat-rw    the same volume, built fresh at $2, writable
+#      fat-tls   the same, with the TLS trust anchors at etc/anchors, for
+#                the sessions that use HTTPS (ADR 0029)
 #      fat-full  the same, nearly full (`mkfatdisk --nearly-full 64`),
 #                built fresh at $2, writable
 #      keep      the image already at $2, writable: a later boot of the
@@ -151,6 +158,7 @@ prepare_data_disk() {
             readonly=",readonly=on"
             ;;
         fat-rw) build_fat_disk "$disk" ;;
+        fat-tls) build_fat_disk "$disk" --anchors ;;
         fat-full) build_fat_disk "$disk" --nearly-full 64 ;;
         keep)
             if [[ ! -f "$disk" ]]; then

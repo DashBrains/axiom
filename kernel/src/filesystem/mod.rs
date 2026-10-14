@@ -22,12 +22,13 @@ use vfs::{FileSystem, Limits, Mounted, NodeId, RamFs, Usage};
 
 use crate::devices::block::{self, BlockError};
 
-/// The RAM file system's enforced limits: 1 MiB of file data in total
-/// (well inside the 2 MiB heap), 512 KiB per file, 128 nodes, and 64
-/// entries per directory.
+/// The RAM file system's enforced limits: 2 MiB of file data in total
+/// (well inside the 4 MiB heap; 1 MiB before M25, whose `/bin` alone is
+/// about 0.75 MiB, ADR 0029), 512 KiB per file, 128 nodes, and 64 entries
+/// per directory.
 pub const LIMITS: Limits = Limits {
     nodes: 128,
-    data_bytes: 1024 * 1024,
+    data_bytes: 2 * 1024 * 1024,
     file_size: 512 * 1024,
     entries_per_directory: 64,
 };

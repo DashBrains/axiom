@@ -1,5 +1,6 @@
 //! A bounded HTTP/1.1 client (RFC 9110, RFC 9112) for `fetch` (M23, ADR
-//! 0027): `http://` URLs, the request, and an incremental response parser.
+//! 0027): `http://` and `https://` URLs (M25, ADR 0029), the request, and an
+//! incremental response parser.
 //! It runs in the program, not in the network service: the service carries
 //! bytes, and protocols above TCP live in user libraries.
 //!
@@ -46,10 +47,13 @@ pub const MAX_LOCATION: usize = 200;
 const MAX_REASON: usize = 64;
 const USER_AGENT: &str = "axiom-fetch/0.1";
 
-/// An `http://` URL.
+/// An `http://` or `https://` URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Url<'a> {
+    /// `https://`: the caller runs TLS under the request.
+    pub secure: bool,
     pub host: &'a str,
+    /// 80 or 443 unless given.
     pub port: u16,
     /// The path and query, starting with `/` (the fragment removed).
     pub path: &'a str,
@@ -57,8 +61,8 @@ pub struct Url<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlError {
-    /// Another scheme (`https://` is M24's).
-    NotHttp,
+    /// Neither `http://` nor `https://`.
+    UnsupportedScheme,
     Malformed,
     TooLong,
 }
@@ -71,9 +75,13 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
         return Err(UrlError::TooLong);
     }
     let (scheme, rest) = text.split_once("://").ok_or(UrlError::Malformed)?;
-    if !scheme.eq_ignore_ascii_case("http") {
-        return Err(UrlError::NotHttp);
-    }
+    let secure = if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else {
+        return Err(UrlError::UnsupportedScheme);
+    };
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(at) => rest.split_at(at),
         None => (rest, "/"),
@@ -89,7 +97,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
                 .ok_or(UrlError::Malformed)?;
             (host, port)
         }
-        None => (authority, 80),
+        None => (authority, if secure { 443 } else { 80 }),
     };
     let host_valid = !host.is_empty()
         && host
@@ -103,7 +111,12 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(UrlError::Malformed);
     }
-    Ok(Url { host, port, path })
+    Ok(Url {
+        secure,
+        host,
+        port,
+        path,
+    })
 }
 
 /// A byte writer over a slice, for the request.
@@ -139,9 +152,9 @@ pub fn write_request(out: &mut [u8], url: &Url<'_>) -> Option<usize> {
         overflow: false,
     };
     let slash = if url.path.starts_with('/') { "" } else { "/" };
-    let port = match url.port {
-        80 => None,
-        port => Some(port),
+    let port = match (url.secure, url.port) {
+        (false, 80) | (true, 443) => None,
+        (_, port) => Some(port),
     };
     let result = fmt::Write::write_fmt(
         &mut writer,

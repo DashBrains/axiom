@@ -40,6 +40,7 @@ mod http;
 mod ip;
 mod services;
 mod tcp;
+mod tls;
 
 /// The peer's own MAC address (locally administered).
 pub const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -180,6 +181,13 @@ fn header(guest: [u8; 6]) -> Vec<u8> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // Regenerates `certs/anchors` from `certs/ca.der` (certs/make.sh).
+    if let [flag, path] = args
+        && flag == "--write-anchors"
+    {
+        let anchors = tls::anchors_file()?;
+        return std::fs::write(path, anchors).map_err(|e| format!("{path}: {e}"));
+    }
     let mut listen = None;
     let mut guest = None;
     let mut log = None;
@@ -211,11 +219,23 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut buffer = [0u8; 65536];
     let mut peer = Peer::default();
     let _ = writeln!(log, "netpeer: listening");
+    let start = Instant::now();
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             let _ = writeln!(log, "netpeer: time limit");
             break;
+        }
+        // Probes of closed guest windows (at least every 500 ms).
+        let probes = peer.tcp.persist(start.elapsed().as_millis() as u64);
+        for line in &probes.lines {
+            let _ = writeln!(log, "{line}");
+        }
+        for reply in &probes.replies {
+            socket
+                .send_to(reply, &guest)
+                .map_err(|e| format!("send: {e}"))?;
+            frames_out += 1;
         }
         socket
             .set_read_timeout(Some(left.min(Duration::from_millis(500))))

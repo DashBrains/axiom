@@ -122,13 +122,27 @@
 #                 netd's identifiers from the entropy source. Boot 2,
 #                 without RDRAND: `random` Unavailable, netd's identifiers
 #                 predictable. Counts at baseline; success (33) each
+#   https         HTTPS in `fetch` (M25) against netpeer's TLS server, two
+#                 boots with the NIC on a fresh writable volume holding the
+#                 trust anchors. Boot 1, with RDRAND: TLS 1.3 fetches (small,
+#                 20,000 bytes saved and read back, by address, through an
+#                 intermediate, a body ended by close_notify); every bad
+#                 server refused by reason (another name, expired, not yet
+#                 valid, unknown issuer, bad signature, a leaf as CA, a TLS
+#                 1.2 downgrade, a stream cut without close_notify), a
+#                 refused save leaving nothing; HTTPS refused before
+#                 connecting with the clock hidden or random failing, HTTP
+#                 still working. Boot 2, no RDRAND: HTTPS refused, HTTP
+#                 works. Host lists the saved files, volume clean; counts
+#                 at baseline; success (33) each
 #   ping          interactive: `ping` through `sh` reaches netpeer through
 #                 the network service (slot 3), at the address DHCP gave;
 #                 an unreachable host, an address off the network, and bad
 #                 arguments; `net` shows the lease, and `host` resolves a
 #                 name, then from the cache, and refuses a missing and an
 #                 invalid one; `nc` echoes a line over TCP and reports a
-#                 refused port; `fetch` prints a resource; the object counts are the same before and
+#                 refused port; `fetch` prints a resource over HTTP and
+#                 HTTPS; the object counts are the same before and
 #                 after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
@@ -181,14 +195,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock https ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | https | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -239,7 +253,7 @@ trap stop_background EXIT
 # `CASE-N`, on the same data disk.
 case_boots() {
     case "$1" in
-        fat-write | persist | editor | clock) echo 2 ;;
+        fat-write | persist | editor | clock | https) echo 2 ;;
         *) echo 1 ;;
     esac
 }
@@ -255,7 +269,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | dns | tcp | http | clock | clock-2 | ping) return 0 ;;
+        net | netd | dns | tcp | http | clock | clock-2 | https | https-2 | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -282,6 +296,7 @@ run_qemu() {
         block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
         fat-write | edit) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
         persist | editor | http) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
+        https | ping) prepare_data_disk fat-tls "target/test-disk-$case.img" "$image" ;;
         clock-2) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
         *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
         *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
@@ -303,10 +318,10 @@ run_qemu() {
         prepare_network_args
         net_args=("${network_args[@]}")
     fi
-    # Every session sees the same date (ADR 0028); `clock-2` runs on a CPU
-    # without RDRAND.
+    # Every session sees the same date (ADR 0028); `clock-2` and `https-2`
+    # run on a CPU without RDRAND.
     local cpu_args=("${qemu_cpu_args[@]}")
-    if [[ "$session" == clock-2 ]]; then
+    if [[ "$session" == clock-2 || "$session" == https-2 ]]; then
         cpu_args=(-cpu qemu64)
     fi
     "$qemu" \
@@ -615,6 +630,7 @@ readonly ping_steps=(
     'u:nc peer.axiom.test 7 hello over tcp'
     'u:nc 10.0.2.2 9999'
     'u:fetch http://peer.axiom.test/small.txt'
+    'u:fetch https://peer.axiom.test/small.txt'
     'x:exit'
     'k:objects'
 )
@@ -1121,6 +1137,7 @@ check_case() {
             expect_next '^axiom\$ nc peer\.axiom\.test 7 hello over tcp$' 'hello over tcp'
             expect_next '^axiom\$ nc 10\.0\.2\.2 9999$' 'nc: 10.0.2.2 9999: connection refused' 'sh: nc exited with 1'
             expect_next '^axiom\$ fetch http://peer\.axiom\.test/small\.txt$' 'hello from netpeer'
+            expect_next '^axiom\$ fetch https://peer\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
             expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
@@ -1135,6 +1152,7 @@ check_case() {
             expect_peer_lines 'tcp closed \(port 7, 15 bytes in, 15 out\)' 1
             expect_peer_lines 'tcp syn to 9999: refused' 1
             expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 1
+            expect_peer_lines 'https GET /small.txt on 443 -> 200 \(77 bytes\)' 1
             expect_clean_peer
             ;;
         http)
@@ -1157,7 +1175,7 @@ check_case() {
             expect_lines '^fetch: http://peer\.axiom\.test/bad-chunk: invalid chunked framing$' 1
             expect_lines '^fetch: http://peer\.axiom\.test/short: connection closed before the end of the body$' 1
             expect_lines '^fetch: http://peer\.axiom\.test/silent: timed out$' 1
-            expect_lines '^fetch: https://peer\.axiom\.test/: only http:// URLs are supported$' 1
+            expect_lines '^fetch: ftp://peer\.axiom\.test/: only http:// and https:// URLs are supported$' 1
             expect_lines '^fetch: http://peer\.axiom\.test:99999/: not a valid URL$' 1
             expect_lines '^fetch: http://nope\.axiom\.test/: host not found$' 1
             expect_lines '^usage: fetch <url> \[file\]$' 1
@@ -1174,6 +1192,51 @@ check_case() {
             expect_clean_peer
             # The saved files, read on the host; the saves were synced.
             host_lists '/http/big.bin 20000' '/http/chunked.txt 24' '/http/small.txt 19'
+            host_check clean
+            ;;
+        https | https-2)
+            expect_status "$status_success"
+            expect_lines 'KERNEL PANIC' 0
+            if [[ "$session" == https ]]; then
+                expect_lines '^(axiom[$>] )*https: .* ok$' 12
+                expect_lines '^test https: 12 checks passed \(RDRAND\)$' 1
+                expect_lines '^hello from netpeer$' 4
+                expect_lines '^fetch: saved 20000 bytes to disk/https/big\.bin$' 1
+                expect_lines '^fetch: saved 19 bytes to disk/https/small\.txt$' 1
+                expect_lines '^no length: until the close$' 2
+                # Every refusal, by reason (port 4432 twice: once saving).
+                local refusal
+                for refusal in '4431/small\.txt: the certificate is for another name' \
+                    '4433/small\.txt: the certificate is not valid yet' \
+                    "4434/small\\.txt: the certificate's issuer is not trusted" \
+                    "4435/small\\.txt: the certificate's signature is invalid" \
+                    '4436/small\.txt: the certificate was issued by a non-CA' \
+                    '4437/small\.txt: the TLS handshake failed \(InvalidCipherSuite\)' \
+                    '4439/close\.txt: the connection closed without close_notify'; do
+                    expect_lines "^fetch: https://peer\\.axiom\\.test:$refusal\$" 1
+                done
+                expect_lines '^fetch: https://peer\.axiom\.test:4432/small\.txt: the certificate has expired$' 2
+                expect_lines '^fetch: https://peer\.axiom\.test/small\.txt: no valid clock, so no HTTPS$' 1
+                expect_lines '^fetch: https://peer\.axiom\.test/small\.txt: the entropy source failed, so no HTTPS$' 1
+                # The peer's side: TLS 1.3 with the one suite, each request
+                # as sent, and the downgrade.
+                expect_peer_lines 'tls on (443|4438|4439): handshake done \(TLSv1_3, TLS13_AES_128_GCM_SHA256\)' 7
+                expect_peer_lines 'https GET /small.txt on 443 -> 200 \(77 bytes\)' 2
+                expect_peer_lines 'https GET /big.bin on 443 -> 200 \(20061 bytes\)' 1
+                expect_peer_lines 'https GET /small.txt on 4438 -> 200 \(77 bytes\)' 1
+                expect_peer_lines 'https GET /close.txt on (443|4439) -> 200 \(65 bytes\)' 2
+                expect_peer_lines 'https GET /small.txt on 4439 -> 200 \(77 bytes\)' 1
+                expect_peer_lines 'tls downgrade: sent a TLS 1.2 ServerHello' 1
+                expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 1
+                host_lists '/https/big.bin 20000' '/https/small.txt 19' '/etc/anchors 123'
+            else
+                expect_lines '^(axiom[$>] )*https: .* ok$' 3
+                expect_lines '^test https: 3 checks passed \(no RDRAND\)$' 1
+                expect_lines '^fetch: https://peer\.axiom\.test/small\.txt: no entropy source, so no HTTPS$' 1
+                expect_peer_lines 'tls on .*' 0
+                expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 1
+            fi
+            expect_clean_peer
             host_check clean
             ;;
         clock | clock-2)

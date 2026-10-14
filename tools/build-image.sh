@@ -53,8 +53,17 @@ for program in "${programs[@]}"; do
     program_args+=(-p "$program")
     pack_args+=("${program#user-}=target/x86_64-unknown-none/release/$program")
 done
-cargo build --release "${program_args[@]}"
-cargo build -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
+# Panic locations in registry crates (`fetch`'s TLS stack) carry this
+# machine's cargo home. Remap it so the archive is identical across hosts
+# (ADR 0029). The kernel gets the same flags, so the crates it shares with
+# the programs are not rebuilt between the two builds.
+# rustc gets each crate's `-C metadata` from a host-independent hash
+# (`tools/rustc-stable-metadata.sh`), for the same reason.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTC_WRAPPER="$repo_root/tools/rustc-stable-metadata.sh"
+remap=(--config "target.x86_64-unknown-none.rustflags=[\"--remap-path-prefix=${cargo_home}=/cargo\"]")
+cargo build --release "${remap[@]}" "${program_args[@]}"
+cargo build "${remap[@]}" -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
 
 kernel_elf="target/x86_64-unknown-none/${profile}/kernel"
 initramfs="target/initramfs.img"

@@ -27,7 +27,7 @@
 //! - **TCP** (M22, ADR 0026): up to [`MAX_CONNECTIONS`] connections, each
 //!   on its own channel (see [`connections`]).
 //! - **Memory:** the service's state is a [`Static`], built constant and
-//!   filled in place: it is far bigger than the 16 KiB stack (there is no
+//!   filled in place: it is far bigger than the 32 KiB stack (there is no
 //!   heap).
 //! - **End:** once the connect endpoint's peer is gone and no client is
 //!   connected, it exits with status 0. Started at boot, the kernel keeps

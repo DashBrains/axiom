@@ -326,6 +326,37 @@ fn receiving_is_in_order_and_bounded_by_the_buffer() {
 }
 
 #[test]
+fn a_window_update_that_never_left_is_due_again() {
+    let mut c = established(1000, 4000);
+    let full = pattern(BUFFER);
+    let mut seq = IRS + 1;
+    for chunk in full.chunks(1000) {
+        feed(&mut c, &peer(seq, 1001, ACK, 4000, &[], chunk), 2);
+        seq += chunk.len() as u32;
+    }
+    assert_eq!(drain(&mut c, 2).pop().map(|out| out.window), Some(0));
+    c.consume(BUFFER);
+    let update = drain(&mut c, 3);
+    assert_eq!(update.len(), 1);
+    assert_eq!(update[0].window, BUFFER as u16);
+    // Say ARP was resolving: the update never left. Nothing is due on
+    // its own, but once the caller says so, the same ACK goes out again.
+    assert!(drain(&mut c, 4).is_empty());
+    c.not_sent();
+    let again = drain(&mut c, 5);
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        (again[0].flags, again[0].ack, again[0].window),
+        (ACK, seq, BUFFER as u16)
+    );
+    // A peer's empty probe below the window is answered the same way.
+    feed(&mut c, &peer(seq - 1, 1001, ACK, 4000, &[], b""), 6);
+    let answer = drain(&mut c, 6);
+    assert_eq!(answer.len(), 1);
+    assert_eq!((answer[0].ack, answer[0].window), (seq, BUFFER as u16));
+}
+
+#[test]
 fn lost_segments_are_retransmitted_with_backoff_then_given_up() {
     let mut c = established(1000, 4000);
     c.send(b"payload");

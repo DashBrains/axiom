@@ -18,6 +18,7 @@ members = [
     "system/networking/http",
     "system/networking/netd",
     "system/networking/stack",
+    "system/networking/tls",
     "system/process/elf-check",
     "system/process/initramfs",
     "system/shell/core",

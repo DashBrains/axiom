@@ -105,7 +105,7 @@ axiom>
 | `host <name>` | Look a name's IPv4 address up through the network service (DNS) |
 | `nc <host> <port> [text]` | Open a TCP connection through the network service, send the text and a newline, and print what comes back until the peer closes |
 | `date` | Print the UTC date and time from the kernel's clock (the CMOS clock read at boot, plus the ticks since) |
-| `fetch <url> [file]` | Get an `http://` URL through the network service and print the body, or save it to `file` (complete or not at all); redirects are reported, not followed |
+| `fetch <url> [file]` | Get an `http://` or `https://` URL through the network service and print the body, or save it to `file` (complete or not at all); redirects are reported, not followed. HTTPS is TLS 1.3, with the server's certificate checked against the trust anchors in `/disk/etc/anchors` (ADR 0029) |
 | `hello` | Print `hello from user mode` and exit with 42 |
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
@@ -128,7 +128,9 @@ address from DHCP. Programs get its connect endpoint in grant slot 3;
 `ping`, `net`, `host`, `nc`, and `fetch` are its clients; each TCP
 connection is a channel of its own. `--net` also starts
 `tools/netpeer`, the test peer at `10.0.2.2`, which leases `10.0.2.15/24`,
-serves DNS for `axiom.test`, and serves HTTP on port 80:
+serves DNS for `axiom.test`, and serves HTTP on port 80 and HTTPS on port
+443 (and a bad certificate per port from 4431, for the tests), with the
+repository's test certificates (`tools/netpeer/certs`):
 
 ```text
 axiom$ ping 10.0.2.2
@@ -159,6 +161,10 @@ axiom$ fetch http://peer.axiom.test/big.bin /disk/big.bin
 fetch: saved 20000 bytes to /disk/big.bin
 axiom$ fetch http://peer.axiom.test/redirect
 fetch: http://peer.axiom.test/redirect: 301 Moved Permanently; redirect to http://peer.axiom.test/small.txt not followed
+axiom$ fetch https://peer.axiom.test/small.txt
+hello from netpeer
+axiom$ fetch https://peer.axiom.test:4432/small.txt
+fetch: https://peer.axiom.test:4432/small.txt: the certificate has expired
 ```
 
 Files outside `/disk` live in memory and are lost at reboot. `/disk` is the
@@ -247,9 +253,10 @@ with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`):
 | `netd` | 29 checks on the network service, started with the NIC's handle and driven from ring 3 against `netpeer` (now also `10.0.2.2`, answering ARP and ICMP echo and running commands carried in echo data): status and counters once DHCP has configured the address; a ping resolving the peer with one ARP request, then cached; a silent host unreachable after 3 ARP requests; addresses off the network refused with nothing sent; a timeout; 14 malformed frames from the peer (bad checksums, fragments, oversized lengths, bad headers, other addresses and protocols), each dropped by its exact reason and none answered; the peer's ARP and echo requests answered; refused requests; concurrent clients, the 5th refused, a client that leaves and one that does not read; an injected device failure reported without spinning, then recovery; counts at baseline. The peer's log must show each ARP request and reply, and nothing bad, unexpected, or foreign from the guest | 33 |
 | `dns` | 21 checks on DHCP and DNS in the network service, against `netpeer`'s servers (a 20 s lease): the lease in one exchange, a ping at that address, and the renewal at T1; answers, CNAMEs, the cache (without case) and TTL expiry; `NXDOMAIN`, no address, and server failure; truncated, oversized, and compression-loop responses refused; a response with another ID ignored and the right one taken; a silent server timing out after three sends; invalid names refused without a query; a slow lookup not holding up another client; exact DHCP and DNS counters; counts at baseline. The peer's log must show every DHCP message and DNS query, and nothing bad from the guest | 33 |
 | `tcp` | 20 checks on the network service's TCP client against `netpeer`'s scripted ports: 3,000 bytes echoed exactly and a clean close; a dropped segment retransmitted once; an unread 10,000-byte transfer held at the channel and buffer (the window closes), then read whole and in order; a zero window making sends `Busy`; refused, silent (timed out by the deadline), and reset ports; four invalid segments dropped and counted while the connection continues; two connections at once, a third `Busy`, and cancellation by closing; counts at baseline. The peer's log must show every connection's side | 33 |
-| `http` | 13 checks on `fetch`, run as `usermode` runs it, against `netpeer`'s HTTP server on a fresh writable volume: a small resource printed; 20,000 bytes (many segments) and a chunked body saved and read back exactly; a body ended by the close; a URL by address replacing an existing file; a 404 and a redirect (not followed); a head over 4 KiB, too many header lines, two lengths, a length with chunked coding, invalid chunk framing, a body cut short, and a silent server (timed out) refused; `https://`, a bad URL, an unknown host, and no arguments. A failed save leaves no file and no `.part`, and an existing file unchanged; counts at baseline. The peer's log must show every request as sent; the host lists the saved files and finds the volume clean | 33 |
+| `http` | 13 checks on `fetch`, run as `usermode` runs it, against `netpeer`'s HTTP server on a fresh writable volume: a small resource printed; 20,000 bytes (many segments) and a chunked body saved and read back exactly; a body ended by the close; a URL by address replacing an existing file; a 404 and a redirect (not followed); a head over 4 KiB, too many header lines, two lengths, a length with chunked coding, invalid chunk framing, a body cut short, and a silent server (timed out) refused; `ftp://`, a bad URL, an unknown host, and no arguments. A failed save leaves no file and no `.part`, and an existing file unchanged; counts at baseline. The peer's log must show every request as sent; the host lists the saved files and finds the volume clean | 33 |
 | `clock` | Two boots with the NIC and `netpeer`, QEMU's clock pinned to 2024-02-29 12:00:00 UTC (as for every case). Boot 1, 11 checks, with RDRAND: `time` from ring 3 at or after the pinned time, advancing 3 s in 300 ticks, and within 2 s of a fresh CMOS reading; `random` filling 256 bytes (two fills differ); a length over 256 and unmapped, read-only, kernel, and partly mapped buffers refused, with nothing written; 10 failed attempts (injected) `Busy` with nothing written, 9 retried; `netd`'s identifiers from the entropy source. Boot 2, 7 checks, without RDRAND (`-cpu qemu64`): `random` `Unavailable` for every length, `netd`'s identifiers predictable. Counts at baseline | 33, then 33 |
-| `ping` | Interactive, with the NIC and `netpeer`: `ping` through `sh` (slot 3) gets 3 replies from `10.0.2.2` at the address DHCP gave; an unreachable host, an address off the network, and bad arguments; `net` shows the lease, servers, and counters; `host` resolves a name, then from the cache, and refuses a missing and an invalid one; `nc` echoes a line over TCP and reports a refused port; `fetch` prints a resource; `net` reports identifiers from the entropy source; the kernel shell's object counts are the same before and after | 0 (reset) |
+| `https` | Two boots with the NIC and `netpeer`, on a fresh writable volume with the trust anchors. Boot 1, 12 checks, with RDRAND: `fetch` over TLS 1.3 for a small resource, 20,000 bytes saved and read back, a URL by address, a chain through an intermediate, and a body ended by `close_notify`; refused, each by its reason: another name, expired, not yet valid, an unknown issuer, a bad signature, a leaf acting as a CA, a TLS 1.2 downgrade, and a body cut without `close_notify` (a framed one is complete); a refused save leaves nothing; with the clock hidden or `random` failing, HTTPS is refused before connecting and HTTP still works. Boot 2, 3 checks, without RDRAND: HTTPS refused, HTTP works. Counts at baseline; the peer's log shows every TLS 1.3 handshake and request; the host lists the saved files and finds the volume clean | 33, then 33 |
+| `ping` | Interactive, with the NIC and `netpeer`: `ping` through `sh` (slot 3) gets 3 replies from `10.0.2.2` at the address DHCP gave; an unreachable host, an address off the network, and bad arguments; `net` shows the lease, servers, and counters; `host` resolves a name, then from the cache, and refuses a missing and an invalid one; `nc` echoes a line over TCP and reports a refused port; `fetch` prints a resource over HTTP and HTTPS; `net` reports identifiers from the entropy source; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `services` | 42 checks: `wait_any` (readiness by message or peer death, nothing taken, polling and timeouts, refused sets, a blocked waiter off the CPU until another process sends); endpoints sent in messages, every transfer rule's refusal (including the cycle), queued endpoints destroyed once no handle reaches them, and a two-level release chain; the boot service with concurrent clients, a killed client, a client that stops reading, the connection limit, `wc` reaching it with no thread to start its own, and its stop waking its clients; counts at baseline | 33 |
 | `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
@@ -341,6 +348,7 @@ system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered write
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and DHCP and DNS clients for the network service (host-tested)
 system/networking/http/     no_std HTTP/1.1 client: URLs, the request, an incremental bounded response parser (host-tested)
+system/networking/tls/      no_std TLS 1.3 client: embedded-tls, certificates checked by rustls-webpki, trust anchors (host-tested)
 system/networking/netd/     the network service (package user-netd)
 system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
@@ -352,7 +360,7 @@ runtime/native/             no_std user runtime: entry, syscall wrappers, panic 
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
-tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP)
+tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP, TLS; test certificates in certs/)
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
 tools/run-qemu.sh           build and boot in QEMU (--net: with the NIC and netpeer)

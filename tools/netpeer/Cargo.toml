@@ -6,8 +6,16 @@ publish.workspace = true
 description = "Host tool: the controlled Ethernet peer QEMU's dgram netdev talks to in network tests"
 
 [dependencies]
+# The test peer's TLS server (M25, ADR 0029): never in the boot archive, so
+# `ring`'s C and assembly do not touch the archive's identity across hosts.
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"] }
+webpki = { package = "rustls-webpki", version = "=0.103.15", default-features = false, features = ["alloc"] }
+# The anchors format the guest reads.
+tls-client = { path = "../../system/networking/tls" }
 
 [dev-dependencies]
 # The guest's own clients and parsers, run against the servers here.
 net-stack = { path = "../../system/networking/stack" }
 http-client = { path = "../../system/networking/http" }
+# Random bytes for the guest's TLS client in tests.
+rand_core = { version = "=0.6.4", features = ["getrandom"] }

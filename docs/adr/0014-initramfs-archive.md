@@ -64,7 +64,11 @@ host-tested), little-endian:
   `-Ztranslate-remapped-path-to-local-path=no` for `x86_64-unknown-none`,
   so they stay `/rustc/<commit>/…` on every host. (Cargo's `trim-paths =
   "all"` was tried first: it fixed `fetch` but changed `edit`'s code on
-  Linux only.)
+  Linux only.) *Amended in M25:* the symbol hashes, not the checkout path,
+  were the remaining risk: cargo's crate metadata depends on the host
+  triple, which reorders generic instances. `tools/build-image.sh` now
+  gives target crates host-independent metadata and remaps the cargo home
+  (ADR 0029).
 
 **Where programs live: copied into `/bin`.**
 - At boot, `loader::install_boot_programs` parses the archive completely.

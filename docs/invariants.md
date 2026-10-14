@@ -719,11 +719,12 @@ cases check these rules.
 
 ## The network service
 
-Established in M20 (ADR 0024) and extended in M21, M22, and M23 (ADR
-0025–0027). The rules hold in user space (`net-stack`, `netd`,
+Established in M20 (ADR 0024) and extended in M21–M23 and M25 (ADR
+0025–0027, ADR 0029). The rules hold in user space (`net-stack`, `netd`,
 `http-client`, and `fetch`), so a failure there cannot reach the kernel;
 the `net-stack`, `net-protocol`, `http-client`, and `netpeer` host tests
-and the `netd`, `dns`, `tcp`, `http`, and `ping` QEMU cases check them.
+and the `netd`, `dns`, `tcp`, `http`, `https`, and `ping` QEMU cases check
+them; `tls-client` and `netpeer`'s host tests check N7.
 
 - **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4,
   ICMP, UDP, and TCP header is validated, in a fixed order, before any
@@ -783,3 +784,17 @@ and the `netd`, `dns`, `tcp`, `http`, and `ping` QEMU cases check them.
     `file.part`, and `file` is unchanged.
   - Every wait in `fetch` has a bound, and a stalled server ends in
     `timed out` and an aborted connection.
+- **N7 — HTTPS fails closed, and certificates are `rustls-webpki`'s
+  decision (M25, ADR 0029).**
+  - `fetch` speaks TLS 1.3 only: one suite, one group, one signature
+    scheme. An `https://` URL never falls back to plain HTTP.
+  - Before it connects it needs `time()`, `random()`, and the trust
+    anchors in `/disk/etc/anchors`. Without any of them it refuses.
+  - The server's certificate must:
+    - chain, through at most one intermediate, to an anchor under RFC 5280
+      rules (basicConstraints, server-auth EKU, validity at `time()`);
+    - name the host (a DNS name or an IP address);
+    - prove the key with `CertificateVerify` over the handshake transcript.
+  - A body that ends with the connection must end with `close_notify`.
+  - TLS state lives in the program, in statics. Its cryptography uses
+    portable backends only, because ring 3 has no SSE (ADR 0012).

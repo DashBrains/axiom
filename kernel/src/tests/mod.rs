@@ -24,8 +24,10 @@ mod fs;
 mod fs_negative;
 #[cfg(feature = "test-handles")]
 mod handles;
-#[cfg(feature = "test-http")]
+#[cfg(any(feature = "test-http", feature = "test-https"))]
 mod http;
+#[cfg(feature = "test-https")]
+mod https;
 #[cfg(feature = "test-input")]
 mod input;
 #[cfg(feature = "test-ipc")]
@@ -39,7 +41,8 @@ mod net;
     feature = "test-dns",
     feature = "test-tcp",
     feature = "test-http",
-    feature = "test-clock"
+    feature = "test-clock",
+    feature = "test-https"
 ))]
 mod netclient;
 #[cfg(feature = "test-netd")]
@@ -60,7 +63,8 @@ mod process;
     feature = "test-dns",
     feature = "test-tcp",
     feature = "test-http",
-    feature = "test-clock"
+    feature = "test-clock",
+    feature = "test-https"
 ))]
 mod proxy;
 #[cfg(feature = "test-sched")]
@@ -99,7 +103,8 @@ use crate::console::println;
     feature = "test-dns",
     feature = "test-tcp",
     feature = "test-http",
-    feature = "test-clock"
+    feature = "test-clock",
+    feature = "test-https"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
@@ -135,7 +140,8 @@ pub struct Counts {
     feature = "test-dns",
     feature = "test-tcp",
     feature = "test-http",
-    feature = "test-clock"
+    feature = "test-clock",
+    feature = "test-https"
 ))]
 pub fn counts() -> Counts {
     use abi::ObjectKind;
@@ -192,7 +198,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-dns") as usize
     + cfg!(feature = "test-tcp") as usize
     + cfg!(feature = "test-http") as usize
-    + cfg!(feature = "test-clock") as usize;
+    + cfg!(feature = "test-clock") as usize
+    + cfg!(feature = "test-https") as usize;
 const _: () = match SELECTED_CASES {
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
@@ -260,6 +267,8 @@ pub fn run() -> ! {
     http::run();
     #[cfg(feature = "test-clock")]
     clock::run();
+    #[cfg(feature = "test-https")]
+    https::run();
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();

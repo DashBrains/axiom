@@ -44,6 +44,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://peer.axiom.test/small.txt"),
         Ok(Url {
+            secure: false,
             host: "peer.axiom.test",
             port: 80,
             path: "/small.txt"
@@ -52,6 +53,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("HTTP://10.0.2.2:8080/a?b=c#frag"),
         Ok(Url {
+            secure: false,
             host: "10.0.2.2",
             port: 8080,
             path: "/a?b=c"
@@ -60,6 +62,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://host"),
         Ok(Url {
+            secure: false,
             host: "host",
             port: 80,
             path: "/"
@@ -68,13 +71,30 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://host?q"),
         Ok(Url {
+            secure: false,
             host: "host",
             port: 80,
             path: "?q"
         })
     );
-    assert_eq!(parse_url("https://host/"), Err(UrlError::NotHttp));
-    assert_eq!(parse_url("ftp://host/"), Err(UrlError::NotHttp));
+    assert_eq!(
+        parse_url("https://host/a"),
+        Ok(Url {
+            secure: true,
+            host: "host",
+            port: 443,
+            path: "/a"
+        })
+    );
+    assert_eq!(
+        parse_url("HTTPS://host:8443").map(|u| (u.secure, u.port)),
+        Ok((true, 8443))
+    );
+    assert_eq!(parse_url("ftp://host/"), Err(UrlError::UnsupportedScheme));
+    assert_eq!(
+        parse_url("httpss://host/"),
+        Err(UrlError::UnsupportedScheme)
+    );
     for bad in [
         "host/path",
         "http://",
@@ -110,6 +130,31 @@ fn requests_are_exact() {
             .starts_with("GET /?q HTTP/1.1\r\nHost: h:8080\r\n")
     );
     assert_eq!(write_request(&mut out[..40], &url), None);
+    // The scheme's own port is left out of Host; another is kept.
+    let request = |url: &str| {
+        let mut out = [0u8; 512];
+        let n = write_request(&mut out, &parse_url(url).unwrap()).unwrap();
+        String::from_utf8(out[..n].to_vec()).unwrap()
+    };
+    assert_eq!(request("https://h/"), request("http://h/"));
+    let n = write_request(&mut out, &parse_url("https://h:4431/").unwrap()).unwrap();
+    assert!(
+        core::str::from_utf8(&out[..n])
+            .unwrap()
+            .contains("Host: h:4431\r\n")
+    );
+    let n = write_request(&mut out, &parse_url("https://h:80/").unwrap()).unwrap();
+    assert!(
+        core::str::from_utf8(&out[..n])
+            .unwrap()
+            .contains("Host: h:80\r\n")
+    );
+    let n = write_request(&mut out, &parse_url("http://h:443/").unwrap()).unwrap();
+    assert!(
+        core::str::from_utf8(&out[..n])
+            .unwrap()
+            .contains("Host: h:443\r\n")
+    );
 }
 
 #[test]

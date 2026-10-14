@@ -98,6 +98,12 @@ fn build(extra: &[(String, Vec<u8>)]) -> io::Result<Vec<u8>> {
             .write_all(fat::DEEP)?;
         root.create_dir("bin")?;
         for (path, contents) in extra {
+            // A file in a new directory (`etc/anchors`) makes it first.
+            if let Some((parent, _)) = path.rsplit_once('/')
+                && root.open_dir(parent).is_err()
+            {
+                root.create_dir(parent)?;
+            }
             root.create_file(path)?.write_all(contents)?;
         }
     }
@@ -287,6 +293,22 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         build(&[("bin/hello".into(), b"\x7fELF not really".to_vec())]).unwrap()
+    }
+
+    /// An extra file in a directory the fixture lacks (`etc/anchors`, ADR
+    /// 0029) gets the directory made first.
+    #[test]
+    fn an_extra_file_makes_its_directory() {
+        let image = build(&[("etc/anchors".into(), b"AXTA".to_vec())]).unwrap();
+        let mut cursor = Cursor::new(image);
+        let fs = fatfs::FileSystem::new(&mut cursor, options()).unwrap();
+        let mut bytes = vec![];
+        fs.root_dir()
+            .open_file("etc/anchors")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"AXTA");
     }
 
     #[test]

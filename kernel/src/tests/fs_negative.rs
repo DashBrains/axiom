@@ -397,12 +397,18 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         p.truncate(big, limits.file_size + 1),
         Err(AxiomError::NoSpace),
     );
-    let second = p
-        .open(rw, "big2", CREATE | READ | WRITE)
-        .expect("create big2");
-    // One byte per block (its last), across two files, fills whatever
-    // budget is left without touching the head.
-    'fill: for file in [big, second] {
+    // One byte per block (its last), across as many files as it takes,
+    // fills whatever budget is left without touching the head.
+    let mut fillers = alloc::vec::Vec::new();
+    let mut file = big;
+    'fill: for index in 0.. {
+        if index > 0 {
+            let name = alloc::format!("fill{index}");
+            file = p
+                .open(rw, &name, CREATE | READ | WRITE)
+                .expect("create a filler");
+            fillers.push((file, name));
+        }
         for block in 0..limits.file_size / BLOCK {
             if filesystem::usage().expect("usage").data_bytes == limits.data_bytes {
                 break 'fill;
@@ -469,10 +475,15 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         filesystem::usage().expect("usage").pins,
         pins,
     );
-    for handle in opened.into_iter().chain([big, second, third]) {
+    let (filler_handles, filler_names): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) =
+        fillers.into_iter().unzip();
+    for handle in opened.into_iter().chain([big, third]).chain(filler_handles) {
         p.close(handle).expect("close");
     }
-    for name in ["big", "big2", "big3"] {
+    for name in ["big", "big3"]
+        .into_iter()
+        .chain(filler_names.iter().map(alloc::string::String::as_str))
+    {
         p.unlink(rw, name).expect("unlink");
     }
     c.expect(
