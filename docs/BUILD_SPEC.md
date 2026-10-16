@@ -12,8 +12,10 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M25 are complete, and
-the 0.2, 0.3, and 0.4 horizons are closed. 0.4 has channel IPC,
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M26 are complete, and
+the 0.2, 0.3, and 0.4 horizons are closed; 0.5 has begun with M26,
+which routes off the local network and reaches the real Internet
+through QEMU's user networking. 0.4 has channel IPC,
 long-lived, multi-client user-space services, a network device that hands
 raw Ethernet frames to user space, a user-space network service that
 configures itself with DHCP, resolves names with DNS, and carries TCP
@@ -101,6 +103,13 @@ current system provides:
   a versioned protocol (`net-protocol`); up to 2 TCP connections, each a
   channel of its own; its identifiers seeded from `random` (reported by
   `SEED`); `ping`, `net`, `host`, `nc`, and `fetch` are its clients;
+- one default route (ADR 0030, N8): on-link destinations directly, every
+  other unicast address through DHCP's router; ARP only for next hops;
+  `NoRoute` for addresses that are not hosts, and off-link without a
+  router;
+- `tools/run-qemu.sh --internet` (ADR 0030): the NIC on QEMU's user
+  networking (slirp), the real Internet outbound only, for interactive
+  sessions; no test uses it;
 - `http-client` (ADR 0027), a host-tested, allocation-free HTTP/1.1
   response parser that takes data in pieces and never buffers the body,
   and `fetch <url> [file]`, which saves only complete 2xx responses
@@ -117,14 +126,16 @@ current system provides:
   name), a TCP endpoint with a scripted behavior per port, an HTTP
   server on port 80 with a scripted response per path, and a TLS 1.3
   server on ports 443 and 4431–4439, one certificate behavior per port,
-  from a committed test PKI;
-- 349 host tests and 39 deterministic QEMU cases, five of them
+  from a committed test PKI; it is also the guest's router, with one
+  host behind it (`192.0.2.80`, answering ping, DNS, and TCP), and checks
+  that the guest routes;
+- 355 host tests and 40 deterministic QEMU cases, five of them
   multi-boot, all run with QEMU's clock pinned to 2024-02-29 12:00:00
   UTC, which also pass in an Ubuntu 24.04 container matching the CI
   runner, with a boot archive identical on both hosts.
 
-M26 is the next milestone: reaching the Internet, through routing and
-QEMU's user networking. It is **not implemented**.
+M27 is the next milestone: HTTPS to public sites. It is **not
+implemented**.
 
 ## Relationship to other documents
 
@@ -234,7 +245,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M25. The earlier full list is under "Lessons
+These are hard-won facts from M0–M26. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -531,8 +542,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **The test network (ADR 0023):**
   - `prepare_network_args` (`tools/qemu-env.sh`) gives the NIC and link.
     `tools/test-serial.sh` attaches them to the sessions `needs_network`
-    lists (`net`, `netd`, `dns`, `tcp`, `http`, `ping`), builds `netpeer`, starts it before QEMU
-    with the case's time limit, and kills it afterwards.
+    lists (every case with a NIC), builds `netpeer`, starts it before
+    QEMU with the case's time limit (and `--lease` or `--dns` where a
+    case needs them), and kills it afterwards.
   - The peer's log (`target/test-netpeer-<session>.log`) is checked with
     `expect_peer_lines`, and `expect_clean_peer` fails on any `bad`,
     `unexpected`, or `other` line.
@@ -542,9 +554,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     sends one or two IPv6 neighbor solicitations on some boots, before
     the kernel resets the device; `romfile=` does not stop them, and
     neither did OVMF's PXE switches. `netpeer` logs foreign frames before
-    the guest's first as `before the guest: …`. macOS's firmware never
-    sent any, so only the container shows this: run new network cases
-    there several times.
+    the guest's first as `before the guest: …`. It is rarer on macOS
+    (first seen there in M26, in `route`) but happens on both: run new
+    network cases in the container several times.
   - **Commands ride in the guest's own traffic.** `netpeer` acts on echo
     data starting `axiom:` (`malformed`, `ping-me`, `silent`, `quit`),
     sending its frames before the reply. QEMU's `dgram` link keeps order,
@@ -707,6 +719,30 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   `sched`'s QEMU printed nothing and survived the watchdog's SIGTERM; the
   run ended only at the tool's 60-minute background limit. Give full
   runs a 2-hour limit, and watch for a log that stops growing.
+- **Adding a capability flips tests that asserted its absence (M26).**
+  `netd`'s case pinged `10.0.3.1` and `8.8.8.8` to show "no route", and
+  the `ping` session did the same; with routing they went to the router.
+  Search the tests for the old refusal (`NoRoute`, "not on the local
+  network") before running them, and keep each check's meaning (now:
+  addresses that are not hosts).
+- **A test peer that plays several hosts keeps its old log lines (M26).**
+  `netpeer`'s far host adds its address to its lines (`icmp echo request
+  to 192.0.2.80 …`, `tcp syn to 192.0.2.80:7 …`) and leaves the peer's
+  own lines unchanged, so no earlier case's patterns changed.
+- **A check that a frame went to the right place belongs to the peer.**
+  The guest cannot see its own frames' MACs; `netpeer` reports any IPv4
+  frame not sent to the router's MAC, ARP for an off-link address, and
+  on-link traffic sent to the router, and every case fails on `bad`.
+- **Measure the real network before predicting it (M26).** The plan
+  expected public HTTPS refused for its unknown issuer; every site sends
+  3–4 certificates, so the chain bound refused them first. `openssl
+  s_client -showcerts` (with the guest's own suite, group, and signature
+  algorithm) on the host shows what a server sends.
+- **The Internet is smoke-only (M26).** Remote sites fail on their own
+  (`neverssl.com` timed out from the host as well), so `--internet`
+  results go in the status, never in a check. Drive such a session with
+  timed stdin (lines ending in `\r`, then Ctrl-A x to quit) and a
+  whole-process-group time limit.
 - **Handle transfer copies.** A test that sends a handle and expects its
   peer to see `PeerClosed` once the receiver closes it must close its own
   copy first (M20 got this wrong at first).
@@ -757,7 +793,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M23 | HTTP client and curl-like user program | Complete (`08bbd77`) |
 | M24 | Wall-clock time and entropy for user space | Complete (`f63d5d8`) |
 | M25 | TLS, certificate validation, and HTTPS | Complete (`08db02c`) |
-| M26 | Reaching the Internet: routing and QEMU's user networking | Not started |
+| M26 | Reaching the Internet: routing and QEMU's user networking | Complete (`f0fad03`) |
 | M27 | HTTPS to public sites | Not started |
 
 ---
@@ -781,7 +817,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show f5444f9:docs/BUILD_SPEC.md`, M23 in
 `git show b9f5deb:docs/BUILD_SPEC.md`, M24 in
 `git show 8131c3a:docs/BUILD_SPEC.md`, M25 in
-`git show 91a71c3:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 91a71c3:docs/BUILD_SPEC.md`, M26 in
+`git show 2b0e204:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -791,6 +828,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M26 — routing and the real Internet | One default route in `net-stack` (`Config::next_hop`: on-link directly, otherwise DHCP's on-link router; no route for non-host addresses or without a router; ARP only for next hops); `netd` configures the router and refuses `OPEN` with no route; `run-qemu.sh --internet` on QEMU's user networking; `netpeer` as the router with a host behind it (`192.0.2.80`: ping, DNS, TCP) checking every frame's MAC and every ARP request, and `--dns`; QEMU case `route` (15 checks); the smoke test reached the Internet (DHCP, DNS, ping 1.1.1.1, `fetch http://example.com`, google.com's redirect), and public HTTPS is refused by the chain bound | ADR 0030 (ADR 0023–0027 amended), invariant N8 |
 | M25 — TLS and HTTPS | A dependency review before any code (`embedded-tls` 0.19.0, with `rustls-webpki` 0.103.15 deciding every certificate through our verifier, and RustCrypto on portable backends; `ring`, `aws-lc-rs`, and `rustls-rustcrypto` rejected); `tls-client` (TLS 1.3 with one suite, group, and signature scheme; chains of at most one intermediate; the `AXTA` v1 anchors file; 6 host tests); `fetch https://`, failing closed without a clock, entropy, or anchors, with refusals by reason and `close_notify` required for close-delimited bodies; by measurement, a 32 KiB user stack, 96-page programs, a 4 MiB heap, and a 2 MiB RAM budget; `netpeer`'s TLS server (`rustls` with `ring`) on 443 and 4431–4439 with a committed test PKI; host-independent crate metadata for an archive identical across hosts; a lost TCP window update fixed (`Connection::not_sent`, `netpeer`'s zero-window probe); QEMU case `https` (two boots: 12 checks with RDRAND, 3 without) | ADR 0029 (ADR 0014, 0026 amended), invariant N7 |
 | M24 — wall-clock time and entropy | `cmos-rtc` (bounded, agreeing CMOS readings; strict BCD/binary, 12/24-hour, century decoding; 7 host tests against a simulated chip and every register value); the clock read once at boot plus ticks; `time` (28) and `Unavailable` (error 20); `abi::time::Civil` (3 host tests, every day 1970–2200); RDRAND under `arch` with 10 attempts per value, `random` (29), up to 256 bytes, all or nothing; `-cpu qemu64,+rdrand` and a pinned clock for every test session; `netd` seeded from `random`, with `SEED` (protocol operation 8); `date`; QEMU case `clock` (two boots: 11 checks with RDRAND, 7 without) | ADR 0028, invariants D7–D8 |
 | M23 — HTTP client and `fetch` | `http-client`, a `no_std` library: `http://` URLs, the one GET request, and an incremental response parser emitting events (a 4 KiB head, 32 header lines, a 64-byte chunk line, a caller's body limit; one source for the body's length; truncation and excess data refused; every error final; 7 host tests, including every split and 30,000 damaged responses); `fetch <url> [file]` (5 s connect and idle timeouts, a 16 MiB body, redirects reported, saves through an exclusive `file.part`, a rename, and a sync); `netpeer`'s HTTP server on port 80, one behavior per path; `-Ztranslate-remapped-path-to-local-path=no` for an archive identical across hosts; QEMU case `http` (13 checks, with host checks of the saved files) | ADR 0027 (ADR 0014, 0023 amended), invariant N6 |
@@ -806,86 +844,37 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M26 inherits, which its plan below accounts for:
-- **The NIC reaches only `netpeer`.** Every network session, including
-  `run-qemu.sh --net`, uses QEMU's `dgram` netdev to `tools/netpeer` on
-  127.0.0.1 (ADR 0023); nothing leaves the host.
-- **No routing.** `net-stack` sends only to on-link addresses
-  (`Config::on_link`, from the address and prefix); anything else fails
-  `NoRoute` before a frame goes out, and `ping` refuses off-link hosts.
-  DHCP's lease already carries a router and a DNS server; `net` shows the
-  router, and nothing uses it.
-- **`netpeer` already mirrors QEMU's user networking:** it leases
-  `10.0.2.15/24` with router and DNS server `10.0.2.2`. QEMU's `user`
-  netdev (slirp) leases `10.0.2.15/24` with router `10.0.2.2` and DNS
-  server `10.0.2.3`, and forwards TCP, UDP, and (where the host allows
-  unprivileged ICMP sockets) ping through the host's own sockets.
-- **The stack is small:** IPv4 only, no fragments, a 4 KiB TCP receive
-  window without window scaling, 2 connections, DNS over UDP only (a
-  truncated answer is refused, with no TCP fallback), and ARP entries
-  that expire after 60 s.
-- **`fetch` over HTTP:** `GET` only, HTTP/1.1 with a `Host` header,
-  chunked or length-delimited bodies, redirects reported, not followed;
-  5 s connect and idle timeouts.
-- **HTTPS trusts only the repository's test CA** (ADR 0029), so a public
-  site's certificate is refused (`the certificate's issuer is not
-  trusted`) until M27.
-- **ABI numbering (rule 9):** unchanged by M25: the next syscall is 30,
-  the next error code 21, the next object kind 11. The service protocol's
-  next operation is 9 and its next status 15.
-
----
-
-## M26 — reaching the Internet: routing and QEMU's user networking
-
-### Prerequisite
-
-M25 is complete (`08db02c`): `fetch` downloads `http://` and `https://`
-resources from `netpeer`. The guest reaches nothing else.
-
-### Scope
-
-- **Routing in `net-stack`:** a destination on the local network goes
-  directly; any other goes to the router's MAC address (resolved by ARP).
-  The router comes from the DHCP lease and must itself be on-link; no
-  router means `NoRoute`, as today. One default route, no routing table.
-- **`ping`, `host`, `nc`, and `fetch` reach off-link addresses** through
-  it; `ping` stops refusing them.
-- **`run-qemu.sh --internet`:** QEMU's `user` netdev instead of
-  `netpeer`, for interactive sessions only. Record in an ADR (amending
-  ADR 0023) what it forwards, what it does not (inbound connections), the
-  ICMP caveat, and that the hermetic network stays the only one the tests
-  use.
-- **Deterministic tests stay hermetic:** `netpeer` gains an off-link host
-  behind its router address (an address outside `10.0.2.0/24`, answering
-  ping, DNS, and HTTP), so a QEMU case checks that off-link traffic goes
-  to the router's MAC and on-link traffic does not. Host tests cover the
-  route choice: on-link, off-link, no router, and a router off the local
-  network.
-- **Whatever the real network shows:** check the guest's DHCP against
-  QEMU's server, and its DNS against a real resolver (CNAME chains,
-  several addresses, answers it refuses). Fix what is a defect; record
-  what is a limitation.
-
-### Acceptance
-
-- In the `--internet` smoke test (not a CI check, since it needs the
-  Internet): DHCP configures the guest from QEMU's server, `host
-  example.com` resolves, `fetch http://example.com` prints the page,
-  `fetch http://google.com` reports its redirect, and `ping 1.1.1.1`
-  answers where the host allows unprivileged ICMP (otherwise the status
-  says so).
-- A QEMU case shows off-link traffic sent through the router, on the
-  hermetic network.
-- `https://` to a public site is refused for its unknown issuer, cleanly.
-- The boot archive stays identical across hosts.
-
-### Stop before
-
-Public-site HTTPS (M27), IPv6, a routing table or several interfaces,
-inbound connections or port forwarding, NAT, IP fragmentation, window
-scaling, DNS over TCP, a bridged or tap network, or any test in CI that
-needs the Internet.
+What M27 inherits, which its plan below accounts for:
+- **The real Internet, interactively:** `run-qemu.sh --internet` (QEMU's
+  user networking, ADR 0030). `fetch http://` works against public
+  sites; no test can use them.
+- **What public sites send** (measured on 2026-10-16 with `openssl
+  s_client`, offering only the guest's TLS parameters):
+  - example.com, www.google.com, github.com, cloudflare.com,
+    www.wikipedia.org, and letsencrypt.org all completed a handshake
+    with `TLS_AES_128_GCM_SHA256`, `secp256r1`, and
+    `ecdsa_secp256r1_sha256` (none needed HelloRetryRequest), and so
+    did the guest: each was refused only at the certificate;
+  - they send 3 or 4 certificates (2.4–4.1 KB of DER), more than
+    `MAX_CHAIN` (2): the leaf, one or two intermediates, and a
+    cross-signed root. The chain-count check runs before path building,
+    so the guest prints `the server sent no certificate, or too many`,
+    never the issuer;
+  - every leaf has a P-256 key, but every chain needs P-384: the
+    intermediates are signed with ECDSA P-384 and SHA-384 (by roots
+    such as GTS Root R4, Sectigo E46, Root YE, SSL.com ECC 2022), and
+    Let's Encrypt's leaves are signed with SHA-384 by a P-384
+    intermediate. The extra cross-signed roots are signed with RSA, and
+    a store holding the P-384 roots does not need them;
+  - the deepest path to such a root has two intermediates (example.com
+    through SSL.com, the Let's Encrypt sites through YE2 and Root YE);
+    M25 measured the stack only through one.
+- **`fetch`:** about 68 of 96 pages; a 32 KiB stack; the anchors file
+  (`AXTA` v1) holds at most 4 anchors in 4,096 bytes; the leaf copy
+  (`MAX_CERTIFICATE`) is 4,096 bytes (the largest leaf seen: 1,637).
+- **ABI numbering (rule 9):** unchanged by M26: the next syscall is 30,
+  the next error code 21, the next object kind 11; the service
+  protocol's next operation is 9 and its next status 15.
 
 ---
 
@@ -893,8 +882,8 @@ needs the Internet.
 
 ### Prerequisite
 
-M26 is complete: the guest reaches the Internet through QEMU's user
-networking, and `fetch http://` works against public sites.
+M26 is complete (`f0fad03`): the guest reaches the Internet through
+QEMU's user networking, and `fetch http://` works against public sites.
 
 ### Scope
 
@@ -903,16 +892,20 @@ networking, and `fetch http://` works against public sites.
   - the trust anchors: a public root store (its source, how it is pinned
     and updated, and its size), and how it is stored: the `AXTA` v1 file
     holds at most 4 anchors in 4,096 bytes;
-  - signatures: RSA (PKCS#1 v1.5 and PSS) and ECDSA P-384, beside P-256,
-    from reviewed pure-Rust crates (no C or assembly, so the archive stays
+  - signatures: ECDSA P-384 (every measured chain needs it) and RSA
+    (PKCS#1 v1.5 and PSS, for sites with RSA keys), beside P-256, from
+    reviewed pure-Rust crates (no C or assembly, so the archive stays
     host-independent), each forced to portable backends;
   - cipher suites and groups real servers require (`TLS_AES_256_GCM_SHA384`,
     `TLS_CHACHA20_POLY1305_SHA256`, X25519), and what `embedded-tls`
     supports; it has no HelloRetryRequest, which a server preferring
     another group sends;
-  - chains: their real depth and size against `MAX_CHAIN` (2), the
-    4,096-byte certificate copy, and the stack, measured again (M25
-    measured 24 KiB for P-256 through one intermediate);
+  - chains: how many certificates to accept (servers send 3–4,
+    including cross-signed roots a path need not use) apart from how
+    deep a path may be (two intermediates measured), the order of the
+    checks so that an unknown issuer is reported as such, and the
+    stack, measured again (M25 measured 24 KiB for P-256 through one
+    intermediate);
   - pages: `fetch` takes about 68 of 96.
 - **Keep the test PKI:** `netpeer`'s certificates stay the trust anchor
   of every test case, beside the public store, with new ports for the new
@@ -978,7 +971,7 @@ UDP, DHCP, and DNS to it, and M22 a TCP client with a channel per
 connection, still with no kernel change. M23 added HTTP as a library
 (`http-client`) and a program (`fetch`), again with no kernel change, and
 M25 TLS (`tls-client`), with only memory constants changed in the
-kernel.
+kernel. M26 added routing in the service, with no kernel change.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
 client (M23), and TLS and certificate validation (M25, M27). The
