@@ -123,8 +123,8 @@ current system provides:
   UTC, which also pass in an Ubuntu 24.04 container matching the CI
   runner, with a boot archive identical on both hosts.
 
-M26 is the next milestone: Git objects and packs, parsed and verified
-offline, the first half of a limited clone. It is **not implemented**.
+M26 is the next milestone: reaching the Internet, through routing and
+QEMU's user networking. It is **not implemented**.
 
 ## Relationship to other documents
 
@@ -148,10 +148,10 @@ preceding milestone.
 | 0.2 | Preemptible user programs loaded from validated ELF images | M7–M10 |
 | 0.3 | User shell and tools can edit files that survive reboot (reached) | M11–M16 |
 | 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource (reached) | M17–M25 |
-| Later | Limited Git clone built on the filesystem and HTTPS stack | M26–M27 |
+| 0.5 | The network beyond the test peer: routing, the real Internet through QEMU's user networking, and HTTPS to public sites | M26–M27 |
 
-The primary path is user mode, then filesystem, then IPC, then networking. A
-clone tool depends on all of them and is intentionally last.
+The primary path was user mode, then filesystem, then IPC, then
+networking. What follows M27 is not planned yet.
 
 ## Non-negotiable rules
 
@@ -630,8 +630,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 - **Saves of downloaded data:** `fetch` writes `file.part` with
   `EXCLUSIVE` (so it never writes into an existing file), renames it over
   `file` only after a complete response, syncs, and removes it on
-  failure. Reuse this for anything written from the network (M27's
-  checkout).
+  failure. Reuse this for anything written from the network.
 - **Every test session runs on a pinned clock (M24).** `-rtc
   base=2024-02-29T12:00:00` makes dates deterministic (a leap day:
   `date` prints `2024-02-29 12:0x:xx UTC`); `run-qemu.sh` uses the host's
@@ -758,8 +757,8 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M23 | HTTP client and curl-like user program | Complete (`08bbd77`) |
 | M24 | Wall-clock time and entropy for user space | Complete (`f63d5d8`) |
 | M25 | TLS, certificate validation, and HTTPS | Complete (`08db02c`) |
-| M26 | Git objects and packs, offline | Not started |
-| M27 | Limited Git smart-HTTP clone | Not started |
+| M26 | Reaching the Internet: routing and QEMU's user networking | Not started |
+| M27 | HTTPS to public sites | Not started |
 
 ---
 
@@ -808,145 +807,135 @@ The original instructions are in Git history: M7 and M8 in
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
 What M26 inherits, which its plan below accounts for:
-- **Porting a Git implementation is not an option.** `gitoxide` needs
-  `std` and an allocator; `libgit2` is C, which would also make the boot
-  archive host-dependent. The client is our own, small, and built on
-  reviewed primitives, as M25 built TLS.
-- **No Git primitive exists in the tree.** There is SHA-256 (`sha2`, on
-  its portable backend) but no SHA-1 and no inflate. Each is a new
-  dependency, reviewed like M25's, and pure Rust, so the archive stays
-  host-independent.
-- **Memory:** no heap; a program has 96 pages (384 KiB, BSS included) and
-  a 32 KiB stack. `fetch` uses about 68 pages, most of them TLS (about
-  53 pages of code), so a clone program with TLS has about 28 pages for
-  Git unless the limit grows again by measurement (R5). The kernel heap
-  is 4 MiB; the RAM file system has 2 MiB, about 0.75 MiB of it `/bin`.
-- **HTTPS lives in `fetch`.** `tls-client` is a library, but the session
-  around it (the clock and entropy checks, the entropy pool, loading the
-  anchors, the stream over a connection channel) is in `fetch`'s
-  `main.rs`. A second HTTPS program needs it moved into a library first.
-- **`http-client` writes only `GET` requests** (`write_request`). Git's
-  smart HTTP also `POST`s a negotiation body to `git-upload-pack`.
-- **Downloads so far are small:** 2 connections, 4 KiB receive buffers,
-  255-byte messages; 20,000 bytes over HTTPS is the largest measured.
-  Throughput is unmeasured.
-- **The test peer** (ADR 0023) answers HTTP on port 80 and HTTPS on 443
-  by path, from answers built in memory (`tools/netpeer/src/http.rs`); a
-  Git server belongs there too.
-- **The data volume** (ADR 0017, 0018): FAT32 lookups ignore case, names
-  are at most 64 bytes, some characters are refused, a directory holds at
-  most 4,096 slots, and there are no timestamps or permissions. Saves go
-  through an exclusive `.part`, a rename, and a sync.
+- **The NIC reaches only `netpeer`.** Every network session, including
+  `run-qemu.sh --net`, uses QEMU's `dgram` netdev to `tools/netpeer` on
+  127.0.0.1 (ADR 0023); nothing leaves the host.
+- **No routing.** `net-stack` sends only to on-link addresses
+  (`Config::on_link`, from the address and prefix); anything else fails
+  `NoRoute` before a frame goes out, and `ping` refuses off-link hosts.
+  DHCP's lease already carries a router and a DNS server; `net` shows the
+  router, and nothing uses it.
+- **`netpeer` already mirrors QEMU's user networking:** it leases
+  `10.0.2.15/24` with router and DNS server `10.0.2.2`. QEMU's `user`
+  netdev (slirp) leases `10.0.2.15/24` with router `10.0.2.2` and DNS
+  server `10.0.2.3`, and forwards TCP, UDP, and (where the host allows
+  unprivileged ICMP sockets) ping through the host's own sockets.
+- **The stack is small:** IPv4 only, no fragments, a 4 KiB TCP receive
+  window without window scaling, 2 connections, DNS over UDP only (a
+  truncated answer is refused, with no TCP fallback), and ARP entries
+  that expire after 60 s.
+- **`fetch` over HTTP:** `GET` only, HTTP/1.1 with a `Host` header,
+  chunked or length-delimited bodies, redirects reported, not followed;
+  5 s connect and idle timeouts.
+- **HTTPS trusts only the repository's test CA** (ADR 0029), so a public
+  site's certificate is refused (`the certificate's issuer is not
+  trusted`) until M27.
 - **ABI numbering (rule 9):** unchanged by M25: the next syscall is 30,
   the next error code 21, the next object kind 11. The service protocol's
   next operation is 9 and its next status 15.
 
 ---
 
-## M26 — Git objects and packs, offline
-
-The original M26 (clone over HTTPS, onto the disk, with checkout) is split
-in two: the parsing and verification of Git data, testable on the host
-without a network, then the clone (M27).
+## M26 — reaching the Internet: routing and QEMU's user networking
 
 ### Prerequisite
 
-M25 is complete (`08db02c`): `fetch` downloads `https://` resources with
-the server's certificate checked (ADR 0029). Nothing in the tree parses
-Git data.
+M25 is complete (`08db02c`): `fetch` downloads `http://` and `https://`
+resources from `netpeer`. The guest reaches nothing else.
 
 ### Scope
 
-- **First, the review, in an ADR, before any code:**
-  - SHA-1 (with or without collision detection, as Git's SHA-1DC has) and
-    inflate (zlib), each `no_std` without an allocator: its `unsafe`,
-    SIMD use, maintenance, license, and size;
-  - the memory plan: how pack data, inflated objects, and delta bases fit
-    in a program's pages, with bounds per object, per delta chain, and per
-    pack, or by how much the limit must grow;
-  - the object database M27 will write: the received pack and an index
-    (no deflate needed), or loose objects (which need deflate).
-- **A host-tested `no_std` library** for the clone program, in its
-  directory (`system/utilities/clone/core`, as `edit/core`):
-  - pkt-line framing with strict lengths, including flush and delimiter
-    packets;
-  - packs: the header, object headers, zlib streams, offset and reference
-    deltas (bounds on sizes, chain depth, and copy ranges), and the
-    trailing checksum;
-  - objects: commits (their tree), trees (modes, names, ids), and blobs;
-    an object id is the SHA-1 of the canonical header and content, and
-    SHA-256 repositories are refused;
-  - tree names checked against path traversal and against what the FAT32
-    volume can hold (above), including names that differ only in case.
-- **Test data from real Git:** a small repository made by a committed
-  script, packed by the host's `git pack-objects` (with deltas), and
-  damaged variants: truncated, a bad checksum, a delta past its base, a
-  chain past the bound, oversized objects, `..` and `/` in names, and
-  names that differ only in case.
-- **Measure** the library built for `x86_64-unknown-none` in a probe, as
-  M25 measured TLS: code, data, BSS, and stack against the limits.
+- **Routing in `net-stack`:** a destination on the local network goes
+  directly; any other goes to the router's MAC address (resolved by ARP).
+  The router comes from the DHCP lease and must itself be on-link; no
+  router means `NoRoute`, as today. One default route, no routing table.
+- **`ping`, `host`, `nc`, and `fetch` reach off-link addresses** through
+  it; `ping` stops refusing them.
+- **`run-qemu.sh --internet`:** QEMU's `user` netdev instead of
+  `netpeer`, for interactive sessions only. Record in an ADR (amending
+  ADR 0023) what it forwards, what it does not (inbound connections), the
+  ICMP caveat, and that the hermetic network stays the only one the tests
+  use.
+- **Deterministic tests stay hermetic:** `netpeer` gains an off-link host
+  behind its router address (an address outside `10.0.2.0/24`, answering
+  ping, DNS, and HTTP), so a QEMU case checks that off-link traffic goes
+  to the router's MAC and on-link traffic does not. Host tests cover the
+  route choice: on-link, off-link, no router, and a router off the local
+  network.
+- **Whatever the real network shows:** check the guest's DHCP against
+  QEMU's server, and its DNS against a real resolver (CNAME chains,
+  several addresses, answers it refuses). Fix what is a defect; record
+  what is a limitation.
 
 ### Acceptance
 
-- Every object in the test pack is parsed, resolved, and hashed to the id
-  `git` gives it.
-- Each damaged input is refused with a specific error, never a panic,
-  including many randomly damaged packs.
-- Tree checks refuse traversal and names the volume cannot hold.
-- The ADR records the review, the bounds, the measured size, and the
-  object database format; the library holds no SIMD instruction.
-
-### Stop before
-
-Networking, smart HTTP, writing to `/disk`, refs, checkout, pack
-generation, deflate (unless the object database format needs it), and
-SHA-256 repositories.
-
----
-
-## M27 — limited Git smart-HTTP clone
-
-### Prerequisite
-
-M26 is complete: Git packs and objects are parsed and verified within
-measured bounds, and the object database format is decided.
-
-### Scope
-
-Implement a deliberately limited clone path:
-
-- `fetch`'s HTTPS session moved into a library the clone program shares,
-  with `fetch` unchanged in behavior;
-- `http-client` gains a `POST` with a body;
-- HTTPS smart protocol discovery and one fetch negotiation path;
-- one branch and one remote;
-- SHA-1 repositories only, explicitly rejecting unsupported object
-  formats and capabilities;
-- packfile receipt with M26's checks, object database creation, refs, and
-  working-tree checkout, saved so that a failure never leaves a checkout
-  that looks complete;
-- `netpeer` serves the M26 test repository over smart HTTP on port 443,
-  with damaged answers by path;
-- no credentials, pushes, submodules, LFS, hooks, partial clone, or
-  alternates.
-
-Treat all repository names, paths, pack offsets, sizes, deltas, and
-compressed data as hostile input. Reject repositories whose tree cannot be
-represented on the volume, rather than checking out a lossy copy.
-
-### Acceptance
-
-- Clone a small controlled repository over HTTPS onto the Axiom data disk.
-- Reboot and verify refs, objects, and working-tree file contents.
-- Reject truncated/corrupt packfiles, hash mismatch, path traversal, excessive
-  object sizes, and unsupported capabilities without leaving a falsely
-  successful checkout.
+- In the `--internet` smoke test (not a CI check, since it needs the
+  Internet): DHCP configures the guest from QEMU's server, `host
+  example.com` resolves, `fetch http://example.com` prints the page,
+  `fetch http://google.com` reports its redirect, and `ping 1.1.1.1`
+  answers where the host allows unprivileged ICMP (otherwise the status
+  says so).
+- A QEMU case shows off-link traffic sent through the router, on the
+  hermetic network.
+- `https://` to a public site is refused for its unknown issuer, cleanly.
 - The boot archive stays identical across hosts.
 
 ### Stop before
 
-Push, authentication, arbitrary public-repository compatibility, submodules,
-LFS, hooks, merge, rebase, or claiming full Git compatibility.
+Public-site HTTPS (M27), IPv6, a routing table or several interfaces,
+inbound connections or port forwarding, NAT, IP fragmentation, window
+scaling, DNS over TCP, a bridged or tap network, or any test in CI that
+needs the Internet.
+
+---
+
+## M27 — HTTPS to public sites
+
+### Prerequisite
+
+M26 is complete: the guest reaches the Internet through QEMU's user
+networking, and `fetch http://` works against public sites.
+
+### Scope
+
+- **First, the review, in an ADR (amending ADR 0029), before any code,**
+  measured against real sites' handshakes and certificate chains:
+  - the trust anchors: a public root store (its source, how it is pinned
+    and updated, and its size), and how it is stored: the `AXTA` v1 file
+    holds at most 4 anchors in 4,096 bytes;
+  - signatures: RSA (PKCS#1 v1.5 and PSS) and ECDSA P-384, beside P-256,
+    from reviewed pure-Rust crates (no C or assembly, so the archive stays
+    host-independent), each forced to portable backends;
+  - cipher suites and groups real servers require (`TLS_AES_256_GCM_SHA384`,
+    `TLS_CHACHA20_POLY1305_SHA256`, X25519), and what `embedded-tls`
+    supports; it has no HelloRetryRequest, which a server preferring
+    another group sends;
+  - chains: their real depth and size against `MAX_CHAIN` (2), the
+    4,096-byte certificate copy, and the stack, measured again (M25
+    measured 24 KiB for P-256 through one intermediate);
+  - pages: `fetch` takes about 68 of 96.
+- **Keep the test PKI:** `netpeer`'s certificates stay the trust anchor
+  of every test case, beside the public store, with new ports for the new
+  algorithms (an RSA chain, a P-384 chain) and their failures.
+- **Fail closed as before (N7):** an unknown issuer, an algorithm not
+  supported, or a chain past the bounds refuses with its reason.
+
+### Acceptance
+
+- In the `--internet` smoke test: `fetch https://` succeeds against a
+  stated list of public sites, chosen to cover each supported algorithm
+  and chain shape.
+- The new algorithms' valid chains, and their bad signatures, are tested
+  against `netpeer` in QEMU cases.
+- The ADR records the root store's source and version, and the exact
+  supported versions, suites, groups, and signature algorithms.
+- The boot archive stays identical across hosts.
+
+### Stop before
+
+Revocation (OCSP, CRLs), Certificate Transparency, TLS 1.2, client
+certificates, HTTP/2, session resumption, automatic root-store updates,
+or any production-security claim.
 
 ---
 
@@ -955,7 +944,7 @@ LFS, hooks, merge, rebase, or claiming full Git compatibility.
 ### Why filesystem precedes networking
 
 Filesystem work creates visible utility sooner and is required by the editor,
-TLS trust store, downloaded files, and clone. Networking also depends on new
+TLS trust store, and downloaded files. Networking also depends on new
 PCI/DMA/driver infrastructure and a long protocol stack. The block-device path
 reuses the same PCI/DMA foundation with fewer protocols, making it the safer
 first hardware expansion.
@@ -992,8 +981,8 @@ M25 TLS (`tls-client`), with only memory constants changed in the
 kernel.
 
 Protocol parsing above TCP stays in user programs and libraries: the HTTP
-client (M23), TLS and certificate validation (M25), and the Git client
-(M26–M27). The kernel's exposure ends at raw frames.
+client (M23), and TLS and certificate validation (M25, M27). The
+kernel's exposure ends at raw frames.
 
 ### IPC before networking (decided after M16)
 
@@ -1014,6 +1003,14 @@ the final Axiom filesystem. Its weak crash behavior is documented in ADR
 0018: an interrupted update is detected through the clean flag and the
 volume is mounted read-only, never repaired. A
 future native filesystem decision requires a separate design and ADR.
+
+### Git removed (after M25)
+
+From the original plan until M25, the roadmap ended with a limited Git
+smart-HTTP clone. After M25 it was dropped: reaching the real Internet
+(M26) and public HTTPS (M27) come first, and what follows them is not
+planned yet. The Git plan, split into an offline object library and the
+clone, is in `git show aea4e76:docs/BUILD_SPEC.md`.
 
 ### Scope guardrail
 
