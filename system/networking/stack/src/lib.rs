@@ -1,6 +1,6 @@
-//! The network service's protocol layers (M20–M22; ADR 0024, ADR 0025,
-//! ADR 0026): Ethernet II, ARP, IPv4, ICMP echo, UDP, and TCP for one
-//! interface, with the DHCP and DNS clients the service runs over UDP
+//! The network service's protocol layers (M20–M22, M26; ADR 0024, ADR
+//! 0025, ADR 0026, ADR 0030): Ethernet II, ARP, IPv4, ICMP echo, UDP, and
+//! TCP for one interface, with the DHCP and DNS clients the service runs over UDP
 //! ([`dhcp`], [`dns`]) and the TCP client's connections ([`tcp`]).
 //!
 //! - **No allocation:** every table is a fixed array, and frames are built
@@ -15,8 +15,11 @@
 //!   configured; [`Stack::configure`] changes it, and forgets the ARP cache
 //!   when the address changes. Unconfigured, it answers nothing and accepts
 //!   only UDP broadcasts.
-//! - **Scope:** on-link destinations only (no routing), no fragments (they
-//!   are dropped), no IPv6 or multicast. The only broadcast is the limited
+//! - **Routing** ([`Config::next_hop`]): a destination on the local network
+//!   is sent to directly; any other unicast address goes to the router
+//!   DHCP gave (one default route, no table), which must itself be on the
+//!   local network. Without one, off-link destinations have no route.
+//! - **Scope:** no fragments (they are dropped), no IPv6 or multicast. The only broadcast is the limited
 //!   one (`255.255.255.255`), for UDP to a bound port. TCP segments reach
 //!   only bound ports (no listener, and no RST for others).
 
@@ -57,13 +60,24 @@ pub trait Link {
 }
 
 /// The interface's configuration. Unconfigured, the address is
-/// `0.0.0.0` and the prefix 0.
+/// `0.0.0.0`, the prefix 0, and there is no router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub mac: Mac,
     pub address: Ipv4Address,
     /// Network prefix length, 8 to 30.
     pub prefix: u8,
+    /// The default router: every destination off the local network goes
+    /// to it.
+    pub router: Option<Ipv4Address>,
+}
+
+/// What configures the interface (DHCP's lease).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub address: Ipv4Address,
+    pub prefix: u8,
+    pub router: Option<Ipv4Address>,
 }
 
 impl Config {
@@ -82,6 +96,24 @@ impl Config {
             && theirs != ours
             && theirs & !mask != 0
             && theirs & !mask != !mask
+    }
+
+    /// Where a packet to `to` goes first (RFC 1122 3.3.1): `to` itself if
+    /// it is another host on the local network, otherwise the router, if
+    /// there is one on the local network. `None` (no route) for our own
+    /// address, the network's own and broadcast addresses, addresses
+    /// never sent to (`0.0.0.0/8`, loopback, multicast, reserved), and
+    /// any address off the local network without a router.
+    pub fn next_hop(&self, to: Ipv4Address) -> Option<Ipv4Address> {
+        if self.on_link(to) {
+            return Some(to);
+        }
+        let mask = self.mask();
+        let local = u32::from_be_bytes(to) & mask == u32::from_be_bytes(self.address) & mask;
+        if local || matches!(to[0], 0 | 127 | 224..) {
+            return None;
+        }
+        self.router.filter(|router| self.on_link(*router))
     }
 }
 
@@ -120,9 +152,9 @@ pub enum Event<'a> {
 pub enum SendError {
     /// The interface has no address.
     NotConfigured,
-    /// Not another host on the local network.
+    /// Not a host address, or off the local network without a router.
     NoRoute,
-    /// No answer to ARP.
+    /// No answer to ARP (from the host, or from the router).
     Unreachable,
     /// Every ARP entry is being resolved.
     Busy,
@@ -180,6 +212,7 @@ impl Stack {
             mac,
             address: [0; 4],
             prefix: 0,
+            router: None,
         });
         stack.configured = false;
         stack
@@ -198,10 +231,19 @@ impl Stack {
         self.configured
     }
 
-    /// Gives the interface an address and prefix, or takes it away. The ARP
-    /// cache is forgotten when the address or prefix changes.
-    pub fn configure(&mut self, interface: Option<(Ipv4Address, u8)>) {
-        let (address, prefix) = interface.unwrap_or(([0; 4], 0));
+    /// Gives the interface an address, prefix, and router, or takes them
+    /// away. The ARP cache is forgotten when the address or prefix
+    /// changes.
+    pub fn configure(&mut self, interface: Option<Interface>) {
+        let Interface {
+            address,
+            prefix,
+            router,
+        } = interface.unwrap_or(Interface {
+            address: [0; 4],
+            prefix: 0,
+            router: None,
+        });
         if interface.is_some() != self.configured
             || address != self.config.address
             || prefix != self.config.prefix
@@ -211,11 +253,13 @@ impl Stack {
         self.configured = interface.is_some();
         self.config.address = address;
         self.config.prefix = prefix;
+        self.config.router = router;
     }
 
-    /// Whether `address` is another host on the configured local network.
-    pub fn on_link(&self, address: Ipv4Address) -> bool {
-        self.configured && self.config.on_link(address)
+    /// Where a packet to `to` goes first ([`Config::next_hop`]); `None`
+    /// while unconfigured.
+    pub fn next_hop(&self, to: Ipv4Address) -> Option<Ipv4Address> {
+        self.configured.then(|| self.config.next_hop(to)).flatten()
     }
 
     /// Delivers datagrams for UDP `port`. False if it is 0, already bound,
@@ -529,8 +573,8 @@ impl Stack {
         }
     }
 
-    /// Sends `payload` as an IPv4 packet of `protocol` to an on-link `to`,
-    /// resolved like a ping (a TCP segment, already checksummed).
+    /// Sends `payload` as an IPv4 packet of `protocol` to `to`, resolved
+    /// like a ping (a TCP segment, already checksummed).
     pub fn send_ipv4(
         &mut self,
         to: Ipv4Address,
@@ -575,8 +619,10 @@ impl Stack {
         }
     }
 
-    /// The MAC for an on-link `to`: `Some` once resolved, `None` while ARP
-    /// works on it (a request is sent when this starts it).
+    /// The MAC that packets to `to` go to: its own on the local network,
+    /// the router's otherwise ([`Config::next_hop`]). `Some` once
+    /// resolved, `None` while ARP works on it (a request is sent when this
+    /// starts it).
     pub fn resolve(
         &mut self,
         to: Ipv4Address,
@@ -586,14 +632,12 @@ impl Stack {
         if !self.configured {
             return Err(SendError::NotConfigured);
         }
-        if !self.config.on_link(to) {
-            return Err(SendError::NoRoute);
-        }
-        match self.arp.lookup(to, now) {
+        let hop = self.config.next_hop(to).ok_or(SendError::NoRoute)?;
+        match self.arp.lookup(hop, now) {
             arp::Lookup::Ready(mac) => Ok(Some(mac)),
             arp::Lookup::Pending { request } => {
                 if request {
-                    self.send_arp_request(to, link);
+                    self.send_arp_request(hop, link);
                 }
                 Ok(None)
             }

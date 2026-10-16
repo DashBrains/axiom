@@ -205,7 +205,8 @@ Its host tests run the guest's own DHCP client and DNS parser
 - **Limits:**
   - one interface;
   - DNS servers must be on the local network (no routing, so the
-    router from DHCP is recorded but not used);
+    router from DHCP is recorded but not used); *since M26* (ADR 0030)
+    they may be anywhere the router reaches;
   - A records only;
   - no TCP fallback for truncated answers;
   - 8 cache entries;

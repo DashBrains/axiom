@@ -1,13 +1,15 @@
-//! `ping <address> [count]`: sends ICMP echo requests to a host on the
-//! local network and prints each reply (M20). It is a client of the
-//! network service (`netd`, ADR 0024), reached through the connect
-//! endpoint in slot 3; it never touches the network device.
+//! `ping <address> [count]`: sends ICMP echo requests to a host and prints
+//! each reply (M20; hosts off the local network through the router since
+//! M26). It is a client of the network service (`netd`, ADR 0024),
+//! reached through the connect endpoint in slot 3; it never touches the
+//! network device.
 //!
 //! - **Requests:** `count` (default 3, at most 10) echo requests of 32 data
 //!   bytes, one second apart, each with a 3 s timeout.
 //! - **Output:** one line per request (`32 bytes from … time 10 ms`, timed
-//!   out, or unreachable), then a summary. An address off the local
-//!   network (`no route`) or a failed device ends it at once.
+//!   out, or unreachable), then a summary. An address with no route (not
+//!   a host address, or off the network without a router) or a failed
+//!   device ends it at once.
 //! - **Exit status:** 0 if any reply came back, 1 otherwise, 2 for usage.
 
 #![no_std]
@@ -125,7 +127,7 @@ fn pings(out: &mut Out, client: Handle, address: [u8; 4], count: u16) -> u64 {
                 let _ = writeln!(out, "{shown}: seq {seq}: the network service is busy");
             }
             Status::NoRoute => {
-                let _ = writeln!(out, "ping: {shown}: no route (not on the local network)");
+                let _ = writeln!(out, "ping: {shown}: no route");
                 return 1;
             }
             Status::DeviceFailed => {

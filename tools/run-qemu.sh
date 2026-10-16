@@ -3,12 +3,16 @@
 # with the FAT32 data volume (target/fat-disk.img) as a writable VirtIO
 # block device, mounted at /disk.
 #
-# Usage: tools/run-qemu.sh [--release] [--keep-disk] [--net] [-- extra QEMU args...]
+# Usage: tools/run-qemu.sh [--release] [--keep-disk] [--net | --internet]
+#                          [-- extra QEMU args...]
 #   --keep-disk  boot the data volume left by the previous run (what it
 #                wrote persists) instead of a fresh one
 #   --net        attach a VirtIO NIC whose only neighbor is tools/netpeer
 #                (10.0.2.2, started here, log target/netpeer.log), as in
 #                the network test cases (ADR 0023); `ping 10.0.2.2` works
+#   --internet   attach the same NIC to QEMU's user networking instead: the
+#                real Internet, outbound only, through the host's sockets
+#                (ADR 0030); no test uses it
 # Quit QEMU with Ctrl-A then X.
 #
 # Environment: QEMU, OVMF_CODE, OVMF_VARS (see tools/qemu-env.sh).
@@ -23,23 +27,31 @@ build_args=()
 qemu_extra=()
 keep_disk=0
 net=0
+internet=0
+usage="usage: $0 [--release] [--keep-disk] [--net | --internet] [-- extra QEMU args...]"
 while (($#)); do
     case "$1" in
         --release) build_args+=(--release) ;;
         --keep-disk) keep_disk=1 ;;
         --net) net=1 ;;
+        --internet) internet=1 ;;
         --)
             shift
             qemu_extra=("$@")
             break
             ;;
         *)
-            echo "usage: $0 [--release] [--keep-disk] [--net] [-- extra QEMU args...]" >&2
+            echo "$usage" >&2
             exit 2
             ;;
     esac
     shift
 done
+
+if ((net && internet)); then
+    echo "$usage" >&2
+    exit 2
+fi
 
 resolve_qemu_env
 
@@ -61,6 +73,9 @@ if ((net)); then
     peer_pid=$!
     trap 'kill "$peer_pid" 2>/dev/null || true' EXIT
     prepare_network_args
+    net_args=("${network_args[@]}")
+elif ((internet)); then
+    prepare_internet_args
     net_args=("${network_args[@]}")
 fi
 

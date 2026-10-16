@@ -1,18 +1,22 @@
 //! The peer's UDP services (M21; ADR 0023): a DHCP server with one lease
 //! for the guest, and a DNS server for the test zone `axiom.test`, both at
-//! `10.0.2.2`. Every guest datagram is checked (UDP checksum and length,
+//! `10.0.2.2`; the far host behind the router (M26) runs the same DNS
+//! server. Every guest datagram is checked (UDP checksum and length,
 //! the DHCP or DNS message); one that fails logs `bad …`, which fails the
 //! case.
 //!
-//! - **DHCP:** offers `10.0.2.15/24` with router and DNS server `10.0.2.2`
-//!   and the lease set by `--lease` (default 3600 s). A REQUEST for that
+//! - **DHCP:** offers `10.0.2.15/24` with router `10.0.2.2`, the DNS
+//!   server set by `--dns` (default `10.0.2.2`), and the lease set by
+//!   `--lease` (default 3600 s). A REQUEST for that
 //!   address is ACKed whether selecting, renewing, or rebinding; one for
 //!   another address is NAKed. Replies are broadcast when the request asks
 //!   for it, and unicast otherwise. Log: `dhcp discover -> offer
 //!   10.0.2.15`, `dhcp request 10.0.2.15 (selecting|renewing|rebinding) ->
 //!   ack`.
-//! - **DNS** answers by name (each logged `dns query NAME -> WHAT`):
+//! - **DNS** answers by name (each logged `dns query NAME -> WHAT`, with
+//!   ` (at 192.0.2.80)` when the far host answers):
 //!   - `peer.axiom.test`: A `10.0.2.2`, TTL 60;
+//!   - `far.axiom.test`: A `192.0.2.80`, TTL 60;
 //!   - `alias.axiom.test`: a CNAME to `peer.axiom.test`, then its A record;
 //!   - `short.axiom.test`: A `10.0.2.30`, TTL 1;
 //!   - `empty.axiom.test`: no records (no address);
@@ -27,10 +31,14 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::ip::{GUEST_IP, PEER_IP, Response, TYPE_IPV4, checksum, ethernet, ip, ipv4};
+use crate::ip::{
+    FAR_IP, GUEST_IP, PEER_IP, Response, TYPE_IPV4, checksum, ethernet, ip, ipv4, serves,
+};
 
 /// The lease the DHCP server grants, in seconds (`--lease`).
 pub static LEASE_SECONDS: AtomicU32 = AtomicU32::new(3600);
+/// The DNS server the lease names (`--dns`): the peer, `10.0.2.2`.
+pub static DNS_SERVER: AtomicU32 = AtomicU32::new(u32::from_be_bytes(PEER_IP));
 const BROADCAST_IP: [u8; 4] = [255; 4];
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
 
@@ -82,8 +90,9 @@ pub fn respond_udp(guest_mac: [u8; 6], packet: &[u8]) -> Response {
     let data = &datagram[8..];
     match ports {
         (68, 67) => respond_dhcp(guest_mac, source, destination, data),
-        (port, 53) if source == GUEST_IP && destination == PEER_IP && port >= 49152 => {
-            respond_dns(guest_mac, port, data)
+        (port, 53) if source == GUEST_IP && serves(destination) && port >= 49152 => {
+            let server = destination.try_into().unwrap_or(PEER_IP);
+            respond_dns(guest_mac, server, port, data)
         }
         _ => bad(&format!(
             "ports {}->{} from {}",
@@ -206,7 +215,7 @@ fn respond_dhcp(guest_mac: [u8; 6], source: &[u8], destination: &[u8], data: &[u
         option(51, &lease.to_be_bytes());
         option(1, &[255, 255, 255, 0]);
         option(3, &PEER_IP);
-        option(6, &PEER_IP);
+        option(6, &DNS_SERVER.load(Ordering::Relaxed).to_be_bytes());
     }
     reply.push(255);
     let (mac, to) = match message.broadcast || kind == 6 {
@@ -287,7 +296,8 @@ fn dns_response(id: u16, name: &str, truncated: bool, rcode: u8, answers: &[Vec<
 /// The question's name, compressed.
 const TO_QUESTION: [u8; 2] = [0xc0, 12];
 
-fn respond_dns(guest_mac: [u8; 6], port: u16, data: &[u8]) -> Response {
+/// Answers a query to `server` (the peer or the far host).
+fn respond_dns(guest_mac: [u8; 6], server: [u8; 4], port: u16, data: &[u8]) -> Response {
     let (id, name) = match parse_query(data) {
         Ok(query) => query,
         Err(what) => return Response::line(format!("bad dns from the guest: {what}")),
@@ -297,6 +307,10 @@ fn respond_dns(guest_mac: [u8; 6], port: u16, data: &[u8]) -> Response {
         "peer.axiom.test" => (
             vec![dns_response(id, &name, false, 0, &[a(PEER_IP, 60)])],
             "10.0.2.2".into(),
+        ),
+        "far.axiom.test" => (
+            vec![dns_response(id, &name, false, 0, &[a(FAR_IP, 60)])],
+            "192.0.2.80".into(),
         ),
         "alias.axiom.test" => {
             let target = wire("peer.axiom.test");
@@ -360,11 +374,14 @@ fn respond_dns(guest_mac: [u8; 6], port: u16, data: &[u8]) -> Response {
                 ethernet(
                     guest_mac,
                     TYPE_IPV4,
-                    &udp(PEER_IP, GUEST_IP, (53, port), response),
+                    &udp(server, GUEST_IP, (53, port), response),
                 )
             })
             .collect(),
-        lines: vec![format!("dns query {name} -> {what}")],
+        lines: vec![match server == PEER_IP {
+            true => format!("dns query {name} -> {what}"),
+            false => format!("dns query {name} -> {what} (at {})", ip(&server)),
+        }],
         ..Response::default()
     }
 }
@@ -510,21 +527,43 @@ mod tests {
 
     /// Looks `name` up against the server; every response it sends, parsed.
     fn lookup(name: &str) -> (Vec<Result<Answer, Failure>>, Vec<String>) {
+        lookup_at(PEER_IP, name)
+    }
+
+    /// Looks `name` up against the server at `server`.
+    fn lookup_at(server: [u8; 4], name: &str) -> (Vec<Result<Answer, Failure>>, Vec<String>) {
         let parsed = Name::parse(name.as_bytes()).unwrap();
         let mut query = [0u8; dns::MAX_MESSAGE];
         let length = dns::write_query(&mut query, 0x5151, &parsed);
-        let response = ip::respond(&from_guest(
-            GUEST_IP,
-            PEER_IP,
-            (50000, 53),
-            &query[..length],
-        ));
+        let response = ip::respond(&from_guest(GUEST_IP, server, (50000, 53), &query[..length]));
+        for reply in &response.replies {
+            assert_eq!(&reply[26..30], &server, "answered from the server asked");
+        }
         let results = response
             .replies
             .iter()
             .map(|reply| dns::parse_response(data_of(reply), 0x5151, &parsed))
             .collect();
         (results, response.lines)
+    }
+
+    #[test]
+    fn the_far_host_answers_dns_too() {
+        let far = Ok(Answer {
+            address: FAR_IP,
+            ttl: 60,
+        });
+        assert_eq!(lookup("far.axiom.test").0, [far]);
+        let (results, lines) = lookup_at(FAR_IP, "far.axiom.test");
+        assert_eq!(results, [far]);
+        assert_eq!(
+            lines,
+            ["dns query far.axiom.test -> 192.0.2.80 (at 192.0.2.80)"]
+        );
+        // Off the network and not the far host: the router drops it.
+        let response = ip::respond(&from_guest(GUEST_IP, [198, 51, 100, 1], (50000, 53), b"x"));
+        assert_eq!(response.lines, ["router: nothing at 198.51.100.1, dropped"]);
+        assert!(response.replies.is_empty());
     }
 
     #[test]

@@ -202,7 +202,8 @@ Each direction is bounded by a buffer and a channel queue (4 messages):
   - 2 connections and 4 clients;
   - 4 KiB buffers, so the throughput is low (several copies per byte and
     per-tick polling);
-  - no routing, so servers must be on the local network;
+  - no routing, so servers must be on the local network (until M26,
+    ADR 0030);
   - client-side only;
   - while backpressured, a client cancelling a connection blocked on a
     closed window is noticed only when it times out.

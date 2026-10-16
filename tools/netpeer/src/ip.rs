@@ -1,7 +1,19 @@
 //! The peer's IPv4 side (M20; ADR 0023): it is `10.0.2.2`, answers ARP
 //! for that address and ICMP echo requests to it, and checks every IPv4
-//! and ARP frame the guest sends. Echo data starting `axiom:` is a command
-//! from the guest's test:
+//! and ARP frame the guest sends.
+//!
+//! It is also the guest's router (M26; ADR 0030), with one host behind
+//! it, [`FAR_IP`] (`192.0.2.80`), which answers ping, DNS, and TCP like
+//! the peer (with its own address). The checks that the guest routes:
+//! every IPv4 frame goes to the peer's MAC (the router's) unless it is the
+//! limited broadcast (`bad ipv4 from the guest: to MAC M`); an on-link
+//! address other than the peer's never reaches the router (`bad ipv4 from
+//! the guest: on-link A sent to the router`); and the guest never asks
+//! ARP for an off-link address (`bad arp from the guest: request for
+//! off-link A`). Packets for any other off-link address are dropped, as a
+//! router without a route would (`router: nothing at A, dropped`).
+//!
+//! Echo data starting `axiom:` is a command from the guest's test:
 //! - `axiom:malformed`: first send [`malformed`]'s frames, each with one
 //!   defect, then the reply;
 //! - `axiom:ping-me`: first ask ARP for the guest's address and send it an
@@ -11,7 +23,7 @@
 //!
 //! Log lines the harness checks: `arp request for A from B: replied` (or
 //! `: no answer`), `arp reply: A is at M`, `icmp echo request seq N len L:
-//! replied`, `icmp echo reply from A seq N len L: ok`, `malformed: N
+//! replied` (`icmp echo request to 192.0.2.80 seq N …` for the far host), `icmp echo reply from A seq N len L: ok`, `malformed: N
 //! frames`. A guest frame that fails a check logs `bad …`, and a reply to
 //! a malformed frame logs `unexpected …`; either fails the case.
 
@@ -19,6 +31,8 @@ use crate::PEER_MAC;
 
 pub const PEER_IP: [u8; 4] = [10, 0, 2, 2];
 pub const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+/// The host behind the peer's router (TEST-NET-1, RFC 5737).
+pub const FAR_IP: [u8; 4] = [192, 0, 2, 80];
 pub const TYPE_IPV4: u16 = 0x0800;
 pub const TYPE_ARP: u16 = 0x0806;
 /// Echo identifier of the peer's own requests (`ping-me`).
@@ -43,6 +57,25 @@ impl Response {
             lines: vec![text],
             ..Self::default()
         }
+    }
+}
+
+/// Whether the peer answers for `address`: itself, or the far host.
+pub fn serves(address: &[u8]) -> bool {
+    address == PEER_IP || address == FAR_IP
+}
+
+/// Whether `address` is on the guest's network, `10.0.2.0/24`.
+pub fn on_link(address: &[u8]) -> bool {
+    address.get(..3) == Some(&PEER_IP[..3])
+}
+
+/// What log lines add for the far host: `" to 192.0.2.80"`; nothing for
+/// the peer, so its lines are unchanged.
+pub fn to(host: &[u8]) -> String {
+    match host == PEER_IP {
+        true => String::new(),
+        false => format!(" to {}", ip(host)),
     }
 }
 
@@ -127,8 +160,40 @@ pub fn respond(frame: &[u8]) -> Response {
     let payload = &frame[14..];
     match ethertype {
         TYPE_ARP => respond_arp(guest_mac, payload),
-        _ => respond_ipv4(guest_mac, payload),
+        _ => check_link(frame).unwrap_or_else(|| respond_ipv4(guest_mac, payload)),
     }
+}
+
+/// An IPv4 frame from the guest goes to the peer's MAC (the only host on
+/// the link, and the router), or to the broadcast MAC for the limited
+/// broadcast (DHCP); `Some` with the report otherwise.
+pub fn check_link(frame: &[u8]) -> Option<Response> {
+    let destination = frame.get(..6)?;
+    let broadcast = destination == [0xff; 6] && frame.get(30..34) == Some(&[255; 4][..]);
+    match destination == PEER_MAC || broadcast {
+        true => None,
+        false => Some(Response::line(format!(
+            "bad ipv4 from the guest: to MAC {}",
+            mac(destination)
+        ))),
+    }
+}
+
+/// The router's part, for a checked packet from the guest: `None` for a
+/// host the peer serves (or the limited broadcast), otherwise what
+/// becomes of it.
+pub fn forward(packet: &[u8]) -> Option<Response> {
+    let destination = &packet[16..20];
+    if serves(destination) || destination == [255; 4] {
+        return None;
+    }
+    Some(Response::line(match on_link(destination) {
+        true => format!(
+            "bad ipv4 from the guest: on-link {} sent to the router",
+            ip(destination)
+        ),
+        false => format!("router: nothing at {}, dropped", ip(destination)),
+    }))
 }
 
 fn respond_arp(guest_mac: [u8; 6], payload: &[u8]) -> Response {
@@ -146,6 +211,10 @@ fn respond_arp(guest_mac: [u8; 6], payload: &[u8]) -> Response {
         ));
     }
     match op {
+        1 if !on_link(target_ip) => Response::line(format!(
+            "bad arp from the guest: request for off-link {}",
+            ip(target_ip)
+        )),
         1 if target_ip == PEER_IP => Response {
             replies: vec![ethernet(
                 guest_mac,
@@ -195,7 +264,7 @@ pub fn check_header(packet: &[u8]) -> Option<Response> {
 
 fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
     let bad = |what: &str| Response::line(format!("bad ipv4 from the guest: {what}"));
-    if let Some(report) = check_header(packet) {
+    if let Some(report) = check_header(packet).or_else(|| forward(packet)) {
         return report;
     }
     match packet[9] {
@@ -204,7 +273,8 @@ fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
         // TCP needs the endpoint's state (`Peer::handle`).
         _ => return bad("protocol"),
     }
-    if packet[12..16] != GUEST_IP || packet[16..20] != PEER_IP {
+    let host: [u8; 4] = packet[16..20].try_into().unwrap_or_default();
+    if packet[12..16] != GUEST_IP || !serves(&host) {
         return bad("addresses");
     }
     let icmp = &packet[20..];
@@ -224,18 +294,23 @@ fn respond_ipv4(guest_mac: [u8; 6], packet: &[u8]) -> Response {
             Response::line(format!("unexpected reply to malformed frame {seq}"))
         }
         0 => bad("echo reply"),
-        8 => respond_echo(guest_mac, ident, seq, data),
+        8 => respond_echo(guest_mac, host, ident, seq, data),
         _ => bad("icmp type"),
     }
 }
 
-fn respond_echo(guest_mac: [u8; 6], ident: u16, seq: u16, data: &[u8]) -> Response {
+/// Answers an echo request to `host` (the peer or the far host).
+fn respond_echo(guest_mac: [u8; 6], host: [u8; 4], ident: u16, seq: u16, data: &[u8]) -> Response {
     let reply = ethernet(
         guest_mac,
         TYPE_IPV4,
-        &ipv4(PEER_IP, GUEST_IP, 1, &echo(0, ident, seq, data)),
+        &ipv4(host, GUEST_IP, 1, &echo(0, ident, seq, data)),
     );
-    let replied = format!("icmp echo request seq {seq} len {}: replied", data.len());
+    let replied = format!(
+        "icmp echo request{} seq {seq} len {}: replied",
+        to(&host),
+        data.len()
+    );
     let mut response = Response::default();
     if data.starts_with(b"axiom:silent") {
         response.lines.push(format!(

@@ -135,14 +135,25 @@
 #                 still working. Boot 2, no RDRAND: HTTPS refused, HTTP
 #                 works. Host lists the saved files, volume clean; counts
 #                 at baseline; success (33) each
+#   route         routing (M26) on the hermetic network: netpeer is the
+#                 router, with a host behind it (192.0.2.80) that is also
+#                 the lease's DNS server. Ping, lookups, and a TCP echo
+#                 reach it through the router, ARP asking only for the
+#                 router; an off-link address with nothing behind the
+#                 router times out; a silent on-link host is unreachable
+#                 (asked for, not routed); non-host addresses have no
+#                 route. The peer checks every frame went to the router's
+#                 MAC, and no ARP named an off-link address; counts at
+#                 baseline (33)
 #   ping          interactive: `ping` through `sh` reaches netpeer through
-#                 the network service (slot 3), at the address DHCP gave;
-#                 an unreachable host, an address off the network, and bad
-#                 arguments; `net` shows the lease, and `host` resolves a
+#                 the network service (slot 3), at the address DHCP gave,
+#                 and the host behind it as router; an unreachable host,
+#                 an address with no route, and bad arguments; `net` shows the lease, and `host` resolves a
 #                 name, then from the cache, and refuses a missing and an
 #                 invalid one; `nc` echoes a line over TCP and reports a
 #                 refused port; `fetch` prints a resource over HTTP and
-#                 HTTPS; the object counts are the same before and
+#                 HTTPS, and from the host behind the router; the object
+#                 counts are the same before and
 #                 after; QEMU status 0
 #   services      waiting on several channels (`wait_any`), endpoints in
 #                 messages and the rules that keep them from forming
@@ -195,14 +206,14 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock https ping)
+readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock https route ping)
 
 build_args=()
 cases=()
 for arg in "$@"; do
     case "$arg" in
         --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | https | ping) cases+=("$arg") ;;
+        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | https | route | ping) cases+=("$arg") ;;
         *)
             echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
             exit 2
@@ -269,7 +280,7 @@ interactive() {
 # Whether $session gets the NIC and netpeer.
 needs_network() {
     case "$session" in
-        net | netd | dns | tcp | http | clock | clock-2 | https | https-2 | ping) return 0 ;;
+        net | netd | dns | tcp | http | clock | clock-2 | https | https-2 | route | ping) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -308,12 +319,17 @@ run_qemu() {
     if needs_network; then
         cargo build -q -p netpeer
         # The `dns` case sees a lease renewed: a 20 s lease renews at 10 s.
-        local lease=3600
+        # The `route` case's DNS server is the host behind the router.
+        local lease=3600 dns=10.0.2.2
         if [[ "$session" == dns ]]; then
             lease=20
         fi
+        if [[ "$session" == route ]]; then
+            dns=192.0.2.80
+        fi
         target/debug/netpeer --listen "127.0.0.1:$peer_port" --guest "127.0.0.1:$guest_port" \
-            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" --lease "$lease" &
+            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" --lease "$lease" \
+            --dns "$dns" &
         peer_pid=$!
         prepare_network_args
         net_args=("${network_args[@]}")
@@ -613,13 +629,15 @@ readonly service_steps=(
 )
 
 # `ping` through `sh` (M20): the network service in slot 3 reaches
-# netpeer; the kernel shell's object counts before and after.
+# netpeer, and the host behind it as router (M26); the kernel shell's
+# object counts before and after.
 readonly ping_steps=(
     'k:objects'
     's:usermode sh'
     'u:ping 10.0.2.2'
     'u:ping 10.0.2.3 1'
-    'u:ping 10.0.3.1'
+    'u:ping 192.0.2.80 1'
+    'u:ping 10.0.2.255'
     'u:ping nowhere'
     'u:ping 10.0.2.2 11'
     'u:net'
@@ -631,6 +649,7 @@ readonly ping_steps=(
     'u:nc 10.0.2.2 9999'
     'u:fetch http://peer.axiom.test/small.txt'
     'u:fetch https://peer.axiom.test/small.txt'
+    'u:fetch http://far.axiom.test/small.txt'
     'x:exit'
     'k:objects'
 )
@@ -1119,8 +1138,11 @@ check_case() {
             expect_next '^axiom\$ ping 10\.0\.2\.3 1$' 'PING 10.0.2.3: 32 data bytes' \
                 '10.0.2.3: seq 1: unreachable (no ARP reply)' '--- 10.0.2.3: 1 sent, 0 received' \
                 'sh: ping exited with 1'
-            expect_next '^axiom\$ ping 10\.0\.3\.1$' 'PING 10.0.3.1: 32 data bytes' \
-                'ping: 10.0.3.1: no route (not on the local network)' 'sh: ping exited with 1'
+            expect_next '^axiom\$ ping 192\.0\.2\.80 1$' 'PING 192.0.2.80: 32 data bytes'
+            expect_lines '^32 bytes from 192\.0\.2\.80: seq 1, ttl 64, time [0-9]+ ms$' 1
+            expect_lines '^--- 192\.0\.2\.80: 1 sent, 1 received$' 1
+            expect_next '^axiom\$ ping 10\.0\.2\.255$' 'PING 10.0.2.255: 32 data bytes' \
+                'ping: 10.0.2.255: no route' 'sh: ping exited with 1'
             expect_next '^axiom\$ ping nowhere$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
             expect_next '^axiom\$ ping 10\.0\.2\.2 11$' 'usage: ping <address> [count]' 'sh: ping exited with 2'
             expect_lines '^axiom\$ net$' 1
@@ -1138,6 +1160,7 @@ check_case() {
             expect_next '^axiom\$ nc 10\.0\.2\.2 9999$' 'nc: 10.0.2.2 9999: connection refused' 'sh: nc exited with 1'
             expect_next '^axiom\$ fetch http://peer\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_next '^axiom\$ fetch https://peer\.axiom\.test/small\.txt$' 'hello from netpeer'
+            expect_next '^axiom\$ fetch http://far\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
             expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
@@ -1145,6 +1168,9 @@ check_case() {
             expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
             expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
             expect_peer_lines 'icmp echo request seq [123] len 32: replied' 3
+            expect_peer_lines 'icmp echo request to 192.0.2.80 seq 1 len 32: replied' 1
+            expect_peer_lines 'dns query far.axiom.test -> 192.0.2.80' 1
+            expect_peer_lines 'http GET /small.txt to 192.0.2.80 -> 200 \(77 bytes\)' 1
             expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
             expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
             expect_peer_lines 'dns query peer.axiom.test -> 10.0.2.2' 1
@@ -1295,6 +1321,26 @@ check_case() {
             expect_peer_lines 'dns query (nope|empty|servfail|truncated|cyclic)\.axiom\.test -> .*' 5
             expect_peer_lines 'dns query oversized.axiom.test -> oversized, [0-9]+ bytes' 1
             expect_peer_lines 'dns query .*' 16
+            expect_clean_peer
+            ;;
+        route)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*route: .* ok$' 15
+            expect_lines '^test route: 15 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            # The peer's side: the far host answered through the router;
+            # ARP named the router and the silent on-link host only.
+            expect_peer_lines 'dhcp request 10.0.2.15 \(selecting\) -> ack' 1
+            expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
+            expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
+            expect_peer_lines 'arp request for .*' 4
+            expect_peer_lines 'icmp echo request to 192.0.2.80 seq 1 len 18: replied' 1
+            expect_peer_lines 'dns query far.axiom.test -> 192.0.2.80 \(at 192.0.2.80\)' 1
+            expect_peer_lines 'dns query peer.axiom.test -> 10.0.2.2 \(at 192.0.2.80\)' 1
+            expect_peer_lines 'tcp syn to 192.0.2.80:7 from .* -> syn-ack \(guest mss 1460\)' 1
+            expect_peer_lines 'tcp closed \(port 7, 2000 bytes in, 2000 out\)' 1
+            expect_peer_lines 'router: nothing at 198.51.100.1, dropped' 1
+            expect_peer_lines 'router: .*' 1
             expect_clean_peer
             ;;
         services)

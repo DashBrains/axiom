@@ -133,7 +133,7 @@ impl Service {
         if !self.stack.is_configured() {
             return refuse(Status::NotConfigured);
         }
-        if !self.stack.on_link(to) {
+        if self.stack.next_hop(to).is_none() {
             return refuse(Status::NoRoute);
         }
         let Some(slot) = self.connections.iter().position(|slot| !slot.active) else {

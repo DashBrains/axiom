@@ -6,8 +6,9 @@
 //!
 //! - **ARP and ICMP:** a ping to the peer resolves its address once
 //!   (cached afterwards); a silent host is unreachable after three ARP
-//!   requests; addresses off the network have no route; an echo the peer
-//!   ignores times out.
+//!   requests; addresses that are not hosts have no route (since M26,
+//!   those off the network go through the router: the `route` case); an
+//!   echo the peer ignores times out.
 //! - **Malformed frames:** on command, the peer sends 14 frames, each
 //!   with one defect (bad checksums, fragments, oversized lengths, bad
 //!   headers, other addresses and protocols). Each is dropped and counted
@@ -147,10 +148,10 @@ fn arp_and_icmp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     );
     let sent = after.counters.sent;
     c.expect(
-        "addresses off the network, and our own, have no route",
+        "addresses that are not hosts, and our own, have no route",
         [
-            ping(p, ch, [10, 0, 3, 1], 4, b"").status,
-            ping(p, ch, [8, 8, 8, 8], 5, b"").status,
+            ping(p, ch, [0, 0, 0, 0], 4, b"").status,
+            ping(p, ch, [127, 0, 0, 1], 5, b"").status,
             ping(p, ch, ADDRESS, 6, b"").status,
             ping(p, ch, [10, 0, 2, 255], 7, b"").status,
         ],

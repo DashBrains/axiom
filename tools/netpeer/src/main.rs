@@ -4,7 +4,8 @@
 //! 127.0.0.1, so a host process can be the guest's only neighbor: no root,
 //! no host network, the same on macOS and Linux.
 //!
-//! Usage: `netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]`
+//! Usage: `netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]
+//! [--dns A.B.C.D]`
 //!
 //! Test frames use the IEEE local-experimental EtherType 0x88B5. The first
 //! payload byte is a command:
@@ -16,8 +17,11 @@
 //!
 //! ARP and IPv4 frames go to the peer's IPv4 side (M20, [`ip`]): it is
 //! `10.0.2.2`, answers ARP and ICMP echo, checks every guest frame, and
-//! runs the commands a guest test sends in echo data. UDP goes to its DHCP
-//! and DNS servers (M21, [`services`]); `--lease` sets the DHCP lease. TCP
+//! runs the commands a guest test sends in echo data. It is also the
+//! guest's router, with one host behind it (M26, [`ip::FAR_IP`]). UDP goes
+//! to its DHCP and DNS servers (M21, [`services`]); `--lease` sets the
+//! DHCP lease, and `--dns` the DNS server it names (the peer, or the far
+//! host, which serves DNS too). TCP
 //! goes to its endpoint (M22, [`tcp`]), whose ports are scripted; port 80
 //! is its HTTP server (M23, [`http`]).
 //!
@@ -70,7 +74,10 @@ impl Peer {
             true => {
                 let guest_mac: [u8; 6] = frame[6..12].try_into().unwrap_or([0; 6]);
                 let packet = &frame[14..];
-                ip::check_header(packet).unwrap_or_else(|| self.tcp.respond(guest_mac, packet))
+                ip::check_link(frame)
+                    .or_else(|| ip::check_header(packet))
+                    .or_else(|| ip::forward(packet))
+                    .unwrap_or_else(|| self.tcp.respond(guest_mac, packet))
             }
             false => respond(frame),
         };
@@ -204,10 +211,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 value.parse().map_err(|_| "bad --lease".to_string())?,
                 std::sync::atomic::Ordering::Relaxed,
             ),
+            "--dns" => services::DNS_SERVER.store(
+                u32::from(
+                    value
+                        .parse::<std::net::Ipv4Addr>()
+                        .map_err(|_| "bad --dns".to_string())?,
+                ),
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    let usage = "usage: netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]";
+    let usage = "usage: netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N] \
+                 [--dns A.B.C.D]";
     let (listen, guest, log) = match (listen, guest, log) {
         (Some(l), Some(g), Some(f)) => (l, g, f),
         _ => return Err(usage.into()),
@@ -388,6 +404,72 @@ mod tests {
             ["arp request for 10.0.2.3 from 10.0.2.15: no answer"]
         );
         assert!(silent.replies.is_empty());
+    }
+
+    fn guest_ping_to(destination: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut frame = guest_ping(data);
+        let packet = &mut frame[14..];
+        packet[16..20].copy_from_slice(&destination);
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let sum = ip::checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn the_router_reaches_the_far_host_and_drops_the_rest() {
+        let response = respond(&guest_ping_to(ip::FAR_IP, b"far"));
+        assert_eq!(
+            response.lines,
+            ["icmp echo request to 192.0.2.80 seq 1 len 3: replied"]
+        );
+        let reply = &response.replies[0];
+        assert_eq!((&reply[..6], &reply[6..12]), (&GUEST[..], &PEER_MAC[..]));
+        assert_eq!(&reply[26..34], &[ip::FAR_IP, ip::GUEST_IP].concat()[..]);
+        assert_eq!(&reply[34..], &ip::echo(0, 0x4e00, 1, b"far")[..]);
+        let dropped = respond(&guest_ping_to([198, 51, 100, 1], b"x"));
+        assert_eq!(dropped.lines, ["router: nothing at 198.51.100.1, dropped"]);
+        assert!(dropped.replies.is_empty());
+    }
+
+    #[test]
+    fn frames_the_guest_misroutes_are_reported() {
+        // An on-link address that is not the peer, sent to the router.
+        let on_link = respond(&guest_ping_to([10, 0, 2, 3], b"x"));
+        assert_eq!(
+            on_link.lines,
+            ["bad ipv4 from the guest: on-link 10.0.2.3 sent to the router"]
+        );
+        // IPv4 to any MAC but the router's (or the limited broadcast's).
+        let mut elsewhere = guest_ping(b"x");
+        elsewhere[..6].copy_from_slice(&[2, 0, 0, 0, 0, 0x99]);
+        assert_eq!(
+            respond(&elsewhere).lines,
+            ["bad ipv4 from the guest: to MAC 02:00:00:00:00:99"]
+        );
+        let mut broadcast = guest_ping(b"x");
+        broadcast[..6].copy_from_slice(&[0xff; 6]);
+        assert!(respond(&broadcast).lines[0].starts_with("bad ipv4 from the guest: to MAC"));
+        // TCP takes another path (`Peer::handle`): checked there too.
+        let mut tcp = elsewhere.clone();
+        tcp[23] = 6;
+        tcp[24..26].copy_from_slice(&[0, 0]);
+        let sum = ip::checksum(&tcp[14..34]);
+        tcp[24..26].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(
+            Peer::default().handle(&tcp).lines,
+            ["bad ipv4 from the guest: to MAC 02:00:00:00:00:99"]
+        );
+        // ARP for an off-link address: the guest should ask for the router.
+        let request = from_guest(
+            ip::TYPE_ARP,
+            &ip::arp(1, (GUEST, ip::GUEST_IP), ([0; 6], ip::FAR_IP)),
+        );
+        assert_eq!(
+            respond(&request).lines,
+            ["bad arp from the guest: request for off-link 192.0.2.80"]
+        );
+        assert!(respond(&request).replies.is_empty());
     }
 
     #[test]

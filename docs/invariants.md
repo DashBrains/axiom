@@ -719,12 +719,13 @@ cases check these rules.
 
 ## The network service
 
-Established in M20 (ADR 0024) and extended in M21–M23 and M25 (ADR
-0025–0027, ADR 0029). The rules hold in user space (`net-stack`, `netd`,
-`http-client`, and `fetch`), so a failure there cannot reach the kernel;
-the `net-stack`, `net-protocol`, `http-client`, and `netpeer` host tests
-and the `netd`, `dns`, `tcp`, `http`, `https`, and `ping` QEMU cases check
-them; `tls-client` and `netpeer`'s host tests check N7.
+Established in M20 (ADR 0024) and extended in M21–M23, M25, and M26 (ADR
+0025–0027, ADR 0029, ADR 0030). The rules hold in user space
+(`net-stack`, `netd`, `http-client`, and `fetch`), so a failure there
+cannot reach the kernel; the `net-stack`, `net-protocol`, `http-client`,
+and `netpeer` host tests and the `netd`, `dns`, `tcp`, `http`, `https`,
+`route`, and `ping` QEMU cases check them; `tls-client` and `netpeer`'s
+host tests check N7.
 
 - **N1 — Received frames are untrusted.** Every Ethernet, ARP, IPv4,
   ICMP, UDP, and TCP header is validated, in a fixed order, before any
@@ -798,3 +799,15 @@ them; `tls-client` and `netpeer`'s host tests check N7.
   - A body that ends with the connection must end with `close_notify`.
   - TLS state lives in the program, in statics. Its cryptography uses
     portable backends only, because ring 3 has no SSE (ADR 0012).
+- **N8 — A packet goes to its next hop, and only to a host (M26, ADR
+  0030).**
+  - A destination on the local network is sent to its own MAC; any other
+    to the router's. The router comes from DHCP and must itself be
+    another host on the local network; without one, nothing leaves the
+    network (`NoRoute`).
+  - ARP is asked only for next hops, never for an off-link address.
+  - Our own address, the network's own and broadcast addresses,
+    `0.0.0.0/8`, loopback, multicast, and reserved addresses are never
+    sent to.
+  - `net-stack`'s host tests check the choice; in the `route` case,
+    `netpeer` checks every frame's MAC and every ARP request.

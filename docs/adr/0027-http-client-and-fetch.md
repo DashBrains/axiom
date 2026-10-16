@@ -145,7 +145,8 @@ Its host tests run the guest's own parser on every path.
 
 ## Consequences
 
-- **What now exists:** HTTP/1.1 downloads from on-link servers, streamed
+- **What now exists:** HTTP/1.1 downloads from on-link servers (any
+  server the router reaches since M26, ADR 0030), streamed
   to the console or saved whole to `/disk`. The kernel and `netd` did not
   change.
 - **Limits:**

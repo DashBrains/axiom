@@ -7,11 +7,21 @@ const PEER_MAC: Mac = [0x02, 0, 0, 0, 0, 0x01];
 const ADDRESS: Ipv4Address = [10, 0, 2, 15];
 const PEER: Ipv4Address = [10, 0, 2, 2];
 
+/// DHCP's configuration: a /24 with the peer as its router.
+fn interface(address: Ipv4Address) -> Interface {
+    Interface {
+        address,
+        prefix: 24,
+        router: Some(PEER),
+    }
+}
+
 fn stack() -> Stack {
     Stack::new(Config {
         mac: MAC,
         address: ADDRESS,
         prefix: 24,
+        router: None,
     })
 }
 
@@ -600,6 +610,7 @@ fn malformed_frames_are_dropped_by_reason() {
     assert_eq!(link.frames.len(), 1);
 }
 
+/// Without a router, only other hosts on the local network can be reached.
 #[test]
 fn only_other_hosts_on_the_network_are_pinged() {
     let (mut stack, mut link) = (stack(), Capture::default());
@@ -621,9 +632,152 @@ fn only_other_hosts_on_the_network_are_pinged() {
         mac: MAC,
         address: [10, 1, 2, 3],
         prefix: 8,
+        router: None,
     });
     assert!(wide.config().on_link([10, 200, 0, 1]));
     assert!(!wide.config().on_link([11, 0, 0, 1]));
+}
+
+/// A host behind the router (TEST-NET-1).
+const FAR: Ipv4Address = [192, 0, 2, 80];
+
+#[test]
+fn the_next_hop_is_the_host_on_link_and_the_router_off_link() {
+    let routed = |router| Config {
+        mac: MAC,
+        address: ADDRESS,
+        prefix: 24,
+        router,
+    };
+    let config = routed(Some(PEER));
+    assert_eq!(config.next_hop([10, 0, 2, 3]), Some([10, 0, 2, 3]));
+    assert_eq!(config.next_hop(PEER), Some(PEER));
+    for to in [
+        FAR,
+        [8, 8, 8, 8],
+        [10, 0, 3, 1],
+        [1, 1, 1, 1],
+        [223, 255, 255, 1],
+    ] {
+        assert_eq!(config.next_hop(to), Some(PEER), "{to:?}");
+    }
+    // Never a destination: ours, the network's and broadcast addresses,
+    // this network (0/8), loopback, multicast, reserved, broadcast.
+    for to in [
+        ADDRESS,
+        [10, 0, 2, 0],
+        [10, 0, 2, 255],
+        [0, 0, 0, 0],
+        [0, 1, 2, 3],
+        [127, 0, 0, 1],
+        [224, 0, 0, 1],
+        [240, 0, 0, 1],
+        [255, 255, 255, 255],
+    ] {
+        assert_eq!(config.next_hop(to), None, "{to:?}");
+    }
+    // No router, a router off the local network, or our own address as
+    // the router: no route off the network; on-link hosts still reachable.
+    for router in [
+        None,
+        Some([10, 0, 3, 1]),
+        Some(ADDRESS),
+        Some([10, 0, 2, 255]),
+    ] {
+        let config = routed(router);
+        assert_eq!(config.next_hop(FAR), None, "{router:?}");
+        assert_eq!(config.next_hop(PEER), Some(PEER), "{router:?}");
+    }
+    // Unconfigured, nothing has a route.
+    let mut stack = Stack::unconfigured(MAC);
+    assert_eq!(stack.next_hop(PEER), None);
+    stack.configure(Some(interface(ADDRESS)));
+    assert_eq!(stack.next_hop(FAR), Some(PEER));
+    stack.configure(None);
+    assert_eq!((stack.next_hop(FAR), stack.config().router), (None, None));
+}
+
+#[test]
+fn off_link_packets_go_to_the_routers_mac() {
+    let (mut stack, mut link) = (Stack::unconfigured(MAC), Capture::default());
+    stack.configure(Some(interface(ADDRESS)));
+    // ARP asks for the router, never for the far host.
+    assert_eq!(
+        stack.ping(FAR, 7, 1, b"far", 0, &mut link),
+        Ok(Sent::AwaitingArp)
+    );
+    assert_eq!(
+        link.frames,
+        [ethernet(
+            ethernet::BROADCAST,
+            MAC,
+            0x0806,
+            &arp_packet(1, (MAC, ADDRESS), ([0; 6], PEER))
+        )]
+    );
+    stack.receive(&arp_reply_from_peer(), 1, &mut link);
+    assert_eq!(stack.ping(FAR, 7, 1, b"far", 2, &mut link), Ok(Sent::Now));
+    let icmp = sent_echo(link.frames.last().unwrap(), PEER_MAC, FAR);
+    assert_eq!(icmp, icmp_echo(8, 7, 1, b"far"));
+    // UDP and TCP too: the router's MAC, the far host's address.
+    let datagram = udp::Datagram {
+        source_port: 50000,
+        destination_port: 53,
+        data: b"query",
+    };
+    assert_eq!(stack.send_udp(FAR, &datagram, 3, &mut link), Ok(Sent::Now));
+    let sent = link.frames.last().unwrap();
+    assert_eq!(&sent[..6], &PEER_MAC);
+    assert_eq!(udp::parse(ADDRESS, FAR, &sent[34..]), Ok(datagram));
+    assert_eq!(
+        stack.send_ipv4(FAR, 6, b"segment", 4, &mut link),
+        Ok(Sent::Now)
+    );
+    let sent = link.frames.last().unwrap();
+    assert_eq!((&sent[..6], &sent[30..34]), (&PEER_MAC[..], &FAR[..]));
+    // The far host's reply arrives from the router's MAC.
+    let reply = ethernet(
+        MAC,
+        PEER_MAC,
+        0x0800,
+        &ip_packet(FAR, ADDRESS, 1, &icmp_echo(0, 7, 1, b"far")),
+    );
+    assert!(matches!(
+        stack.receive(&reply, 5, &mut link),
+        Event::EchoReply {
+            from: FAR,
+            seq: 1,
+            ..
+        }
+    ));
+    // An on-link host is asked for itself, not sent to the router.
+    let frames = link.frames.len();
+    assert_eq!(
+        stack.ping([10, 0, 2, 3], 7, 2, b"", 6, &mut link),
+        Ok(Sent::AwaitingArp)
+    );
+    assert_eq!(
+        link.frames[frames..],
+        [ethernet(
+            ethernet::BROADCAST,
+            MAC,
+            0x0806,
+            &arp_packet(1, (MAC, ADDRESS), ([0; 6], [10, 0, 2, 3]))
+        )]
+    );
+    // ARP knows the router and the on-link host only.
+    let known: Vec<_> = stack.arp().entries(6).map(|entry| entry.address).collect();
+    assert_eq!(known, [PEER, [10, 0, 2, 3]]);
+    // No route sends nothing.
+    let frames = link.frames.len();
+    for to in [ADDRESS, [10, 0, 2, 255], [127, 0, 0, 1], [224, 0, 0, 1]] {
+        assert_eq!(
+            stack.ping(to, 7, 3, b"", 7, &mut link),
+            Err(SendError::NoRoute),
+            "{to:?}"
+        );
+    }
+    assert_eq!(link.frames.len(), frames);
 }
 
 #[test]
@@ -811,7 +965,7 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
 #[test]
 fn configured_udp_is_checked_and_delivered() {
     let (mut stack, mut link) = (Stack::unconfigured(MAC), Capture::default());
-    stack.configure(Some((ADDRESS, 24)));
+    stack.configure(Some(interface(ADDRESS)));
     assert!(stack.bind(50000));
     assert!(!stack.bind(50000), "bound already");
     assert!(!stack.bind(0));
@@ -889,13 +1043,13 @@ fn configured_udp_is_checked_and_delivered() {
     assert_eq!(&sent[..6], &PEER_MAC);
     assert_eq!(udp::parse(ADDRESS, PEER, &sent[34..]), Ok(datagram));
     assert_eq!(
-        stack.send_udp([10, 0, 3, 1], &datagram, 2, &mut link),
+        stack.send_udp([10, 0, 2, 255], &datagram, 2, &mut link),
         Err(SendError::NoRoute)
     );
     // A new address forgets what ARP learned; the same one keeps it.
-    stack.configure(Some((ADDRESS, 24)));
+    stack.configure(Some(interface(ADDRESS)));
     assert_eq!(stack.arp().entries(3).count(), 1);
-    stack.configure(Some(([10, 0, 2, 16], 24)));
+    stack.configure(Some(interface([10, 0, 2, 16])));
     assert_eq!(stack.arp().entries(3).count(), 0);
     stack.configure(None);
     assert!(!stack.is_configured() && stack.config().address == [0; 4]);

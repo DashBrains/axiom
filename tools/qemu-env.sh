@@ -113,6 +113,19 @@ prepare_network_args() {
     )
 }
 
+# The real Internet (ADR 0030), for interactive sessions only: sets
+# `network_args`, the same NIC on QEMU's user networking (slirp). QEMU
+# leases 10.0.2.15/24 with router 10.0.2.2 and DNS server 10.0.2.3, and
+# carries the guest's outbound TCP and UDP (and ping, where the host
+# allows unprivileged ICMP sockets) through the host's own sockets.
+# Nothing reaches the guest from outside. IPv6 is off: the guest has none.
+prepare_internet_args() {
+    network_args=(
+        -netdev "user,id=net0,ipv6=off"
+        -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
+    )
+}
+
 # Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
 # `--anchors` next adds the TLS trust anchors at etc/anchors (ADR 0029);
 # further arguments go to mkfatdisk first (`--nearly-full N`).

@@ -123,7 +123,7 @@ pub fn idle(ticks: u64) {
 
 /// Opens a connection to `to:port` through `channel`: the status, and the
 /// client's end of the connection's channel (closed unless `Ok`).
-#[cfg(feature = "test-tcp")]
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub fn open(
     p: &mut Proxy,
     channel: Handle,
@@ -145,7 +145,7 @@ pub fn open(
 
 /// Sends `data` on a connection in `stream` messages, waiting while the
 /// service has no room.
-#[cfg(feature = "test-tcp")]
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
     for chunk in data.chunks(250) {
         let mut message = alloc::vec![net_protocol::stream::DATA];
@@ -163,7 +163,7 @@ pub fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
 
 /// Reads a connection until `length` bytes have come, or it ends.
 /// Returns the bytes and the `CLOSE` status, if one came.
-#[cfg(feature = "test-tcp")]
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub fn read_data(
     p: &mut Proxy,
     connection: Handle,
@@ -186,12 +186,12 @@ pub fn read_data(
 }
 
 /// The next message after the data: the `CLOSE` status.
-#[cfg(feature = "test-tcp")]
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub fn read_close(p: &mut Proxy, connection: Handle) -> Option<net_protocol::Status> {
     read_data(p, connection, usize::MAX).1
 }
 
-#[cfg(feature = "test-tcp")]
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub fn connections(p: &mut Proxy, channel: Handle) -> net_protocol::ConnectionsReply {
     let bytes = ask(p, channel, &encode(&Request::Connections)).expect("connections");
     net_protocol::ConnectionsReply::decode(&bytes).expect("a connections reply")

@@ -115,6 +115,9 @@ Questions this milestone had to settle:
   frame's sender without an ARP lookup.
 - **No routing:** only other hosts on the local network can be pinged,
   and not our own address (there is no loopback).
+  *Amended in M26* (ADR 0030): off-link addresses go to DHCP's router;
+  `NoRoute` is left for addresses that are not hosts, and for off-link
+  ones without a router.
 - **Static address:** `10.0.2.15/24`, a constant in `netd`. M21's DHCP
   replaces it.
 

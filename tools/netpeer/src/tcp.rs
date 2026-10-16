@@ -1,5 +1,7 @@
 //! The peer's TCP endpoint (M22; ADR 0023, ADR 0026): `10.0.2.2` accepts
-//! connections from the guest on scripted ports. It never retransmits (the
+//! connections from the guest on scripted ports, and so does the far host
+//! behind its router (M26, [`crate::ip::FAR_IP`]), whose log lines name
+//! it (`tcp syn to 192.0.2.80:80 …`, `http GET /p to 192.0.2.80 -> …`). It never retransmits (the
 //! guest drops nothing it should take: the peer respects its window), and
 //! it checks every guest segment (checksum, flags, sequence numbers). A
 //! closed guest window that data waits on is probed every [`PERSIST_MS`]
@@ -32,7 +34,7 @@
 
 use std::collections::HashMap;
 
-use crate::ip::{GUEST_IP, PEER_IP, Response, TYPE_IPV4, checksum, ethernet, ipv4};
+use crate::ip::{GUEST_IP, Response, TYPE_IPV4, checksum, ethernet, ipv4, serves, to};
 
 pub const ECHO: u16 = 7;
 pub const BULK: u16 = 19;
@@ -53,6 +55,15 @@ const OUR_WINDOW: u16 = 8192;
 /// Milliseconds between probes of a closed guest window.
 pub const PERSIST_MS: u64 = 1000;
 const OUR_MSS: u16 = 1460;
+
+/// A port as log lines show it: alone for the peer, with the far host's
+/// address for it.
+fn at(host: [u8; 4], port: u16) -> String {
+    match host == crate::ip::PEER_IP {
+        true => port.to_string(),
+        false => format!("{}:{port}", crate::ip::ip(&host)),
+    }
+}
 
 /// A guest segment, parsed and checked.
 struct Segment<'a> {
@@ -105,9 +116,12 @@ fn parse(packet: &[u8]) -> Result<Segment<'_>, String> {
     })
 }
 
-/// A segment from the peer to the guest, as a frame.
+/// A segment from `host` (the peer or the far host) to the guest, as a
+/// frame.
+#[allow(clippy::too_many_arguments)]
 fn frame(
     guest_mac: [u8; 6],
+    host: [u8; 4],
     ports: (u16, u16),
     (seq, ack): (u32, u32),
     flags: u8,
@@ -129,20 +143,22 @@ fn frame(
         segment.extend_from_slice(&mss.to_be_bytes());
     }
     segment.extend_from_slice(payload);
-    let mut pseudo = PEER_IP.to_vec();
+    let mut pseudo = host.to_vec();
     pseudo.extend_from_slice(&GUEST_IP);
     pseudo.extend_from_slice(&[0, 6]);
     pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
     pseudo.extend_from_slice(&segment);
     let sum = checksum(&pseudo);
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
-    ethernet(guest_mac, TYPE_IPV4, &ipv4(PEER_IP, GUEST_IP, 6, &segment))
+    ethernet(guest_mac, TYPE_IPV4, &ipv4(host, GUEST_IP, 6, &segment))
 }
 
 /// One connection, keyed by the guest's port.
 struct Connection {
     port: u16,
     guest_mac: [u8; 6],
+    /// The address the guest connected to: the peer or the far host.
+    host: [u8; 4],
     /// The next byte expected from the guest.
     guest_next: u32,
     our_next: u32,
@@ -186,13 +202,14 @@ impl Endpoint {
             Ok(segment) => segment,
             Err(what) => return Response::line(format!("bad tcp from the guest: {what}")),
         };
-        if packet[12..16] != GUEST_IP || packet[16..20] != PEER_IP {
+        let host: [u8; 4] = packet[16..20].try_into().unwrap_or_default();
+        if packet[12..16] != GUEST_IP || !serves(&host) {
             return Response::line("bad tcp from the guest: addresses".to_string());
         }
         let mut response = Response::default();
         let guest_port = segment.source_port;
         if segment.flags & SYN != 0 {
-            self.syn(guest_mac, &segment, &mut response);
+            self.syn(guest_mac, host, &segment, &mut response);
             return response;
         }
         let Some(connection) = self.connections.get_mut(&guest_port) else {
@@ -256,6 +273,7 @@ impl Endpoint {
             ));
             response.replies.push(frame(
                 connection.guest_mac,
+                connection.host,
                 connection.ports(guest_port),
                 (connection.our_next, connection.guest_next),
                 ACK,
@@ -302,7 +320,8 @@ impl Endpoint {
                                         let status =
                                             String::from_utf8_lossy(&answer[9..12]).to_string();
                                         response.lines.push(format!(
-                                            "http GET {path} -> {status} ({} bytes)",
+                                            "http GET {path}{} -> {status} ({} bytes)",
+                                            to(&connection.host),
                                             answer.len()
                                         ));
                                         connection.outbox.extend_from_slice(&answer);
@@ -329,6 +348,7 @@ impl Endpoint {
                     RESET => {
                         response.replies.push(frame(
                             connection.guest_mac,
+                            connection.host,
                             connection.ports(guest_port),
                             (connection.our_next, 0),
                             RST,
@@ -344,9 +364,11 @@ impl Endpoint {
                         let c = &*connection;
                         let ports = c.ports(guest_port);
                         let mac = c.guest_mac;
+                        let host = c.host;
                         response.replies.extend([
                             frame(
                                 mac,
+                                host,
                                 ports,
                                 (c.our_next.wrapping_add(100_000), c.guest_next),
                                 ACK,
@@ -356,6 +378,7 @@ impl Endpoint {
                             ),
                             frame(
                                 mac,
+                                host,
                                 ports,
                                 (c.our_next.wrapping_add(50_000), 0),
                                 RST,
@@ -365,6 +388,7 @@ impl Endpoint {
                             ),
                             frame(
                                 mac,
+                                host,
                                 ports,
                                 (c.our_next, c.guest_next.wrapping_add(1)),
                                 ACK,
@@ -374,6 +398,7 @@ impl Endpoint {
                             ),
                             frame(
                                 mac,
+                                host,
                                 ports,
                                 (c.our_next.wrapping_add(10), 0),
                                 RST,
@@ -419,6 +444,7 @@ impl Endpoint {
         if acknowledge && !sent {
             response.replies.push(frame(
                 connection.guest_mac,
+                connection.host,
                 connection.ports(guest_port),
                 (connection.our_next, connection.guest_next),
                 ACK,
@@ -439,7 +465,13 @@ impl Endpoint {
         response
     }
 
-    fn syn(&mut self, guest_mac: [u8; 6], segment: &Segment<'_>, response: &mut Response) {
+    fn syn(
+        &mut self,
+        guest_mac: [u8; 6],
+        host: [u8; 4],
+        segment: &Segment<'_>,
+        response: &mut Response,
+    ) {
         let port = segment.port;
         let guest_port = segment.source_port;
         if segment.flags & ACK != 0 {
@@ -458,6 +490,7 @@ impl Endpoint {
             _ => {
                 response.replies.push(frame(
                     guest_mac,
+                    host,
                     (port, guest_port),
                     (0, segment.seq.wrapping_add(1)),
                     RST | ACK,
@@ -465,7 +498,9 @@ impl Endpoint {
                     None,
                     b"",
                 ));
-                response.lines.push(format!("tcp syn to {port}: refused"));
+                response
+                    .lines
+                    .push(format!("tcp syn to {}: refused", at(host, port)));
                 return;
             }
         }
@@ -476,6 +511,7 @@ impl Endpoint {
         let connection = self.connections.entry(guest_port).or_insert(Connection {
             port,
             guest_mac,
+            host,
             guest_next: segment.seq.wrapping_add(1),
             our_next: iss.wrapping_add(1),
             our_una: iss,
@@ -502,6 +538,7 @@ impl Endpoint {
         });
         response.replies.push(frame(
             guest_mac,
+            host,
             (port, guest_port),
             (iss, connection.guest_next),
             SYN | ACK,
@@ -510,7 +547,8 @@ impl Endpoint {
             b"",
         ));
         response.lines.push(format!(
-            "tcp syn to {port} from {guest_port} -> syn-ack (guest mss {mss}){}",
+            "tcp syn to {} from {guest_port} -> syn-ack (guest mss {mss}){}",
+            at(host, port),
             if retransmitted { ", again" } else { "" }
         ));
     }
@@ -532,6 +570,7 @@ impl Endpoint {
                 Some(at) if now >= at => {
                     response.replies.push(frame(
                         connection.guest_mac,
+                        connection.host,
                         connection.ports(guest_port),
                         (connection.our_next.wrapping_sub(1), connection.guest_next),
                         ACK,
@@ -565,6 +604,7 @@ impl Endpoint {
             let data: Vec<u8> = connection.outbox.drain(..n).collect();
             response.replies.push(frame(
                 connection.guest_mac,
+                connection.host,
                 connection.ports(guest_port),
                 (connection.our_next, connection.guest_next),
                 ACK | PSH,
@@ -588,6 +628,7 @@ impl Endpoint {
         if connection.outbox.is_empty() && connection.fin_queued && !connection.fin_sent {
             response.replies.push(frame(
                 connection.guest_mac,
+                connection.host,
                 connection.ports(guest_port),
                 (connection.our_next, connection.guest_next),
                 FIN | ACK,
@@ -608,6 +649,7 @@ mod tests {
     use net_stack::tcp::{self, Connection as Guest, State};
 
     use super::*;
+    use crate::ip::{FAR_IP, PEER_IP};
 
     const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 
@@ -620,12 +662,18 @@ mod tests {
         received: Vec<u8>,
         now: u64,
         read: bool,
+        /// The address the guest connects to.
+        host: [u8; 4],
     }
 
     impl Link {
         fn new(port: u16) -> Self {
+            Self::to(PEER_IP, port)
+        }
+
+        fn to(host: [u8; 4], port: u16) -> Self {
             let mut guest = Guest::new();
-            guest.open((GUEST_IP, 50000), (PEER_IP, port), 1000);
+            guest.open((GUEST_IP, 50000), (host, port), 1000);
             Self {
                 endpoint: Endpoint::default(),
                 guest,
@@ -633,6 +681,7 @@ mod tests {
                 received: vec![],
                 now: 0,
                 read: true,
+                host,
             }
         }
 
@@ -643,12 +692,13 @@ mod tests {
                 let mut quiet = true;
                 while let Some(length) = self.guest.poll(self.now, &mut out) {
                     quiet = false;
-                    let packet = ipv4(GUEST_IP, PEER_IP, 6, &out[..length]);
+                    let packet = ipv4(GUEST_IP, self.host, 6, &out[..length]);
                     let response = self.endpoint.respond(GUEST_MAC, &packet);
                     self.log.extend(response.lines);
                     for reply in response.replies {
                         let packet = &reply[14..];
-                        if let Ok(segment) = tcp::parse(PEER_IP, GUEST_IP, &packet[20..]) {
+                        assert_eq!(&packet[12..16], &self.host, "from the host connected to");
+                        if let Ok(segment) = tcp::parse(self.host, GUEST_IP, &packet[20..]) {
                             self.guest.receive(&segment, self.now);
                         } else {
                             panic!("the peer sent a bad segment");
@@ -838,10 +888,34 @@ mod tests {
 
     #[test]
     fn http_over_the_guests_tcp() {
-        let mut link = Link::new(HTTP);
+        http_from(PEER_IP, "http://peer.axiom.test/big.bin", "/big.bin");
+    }
+
+    #[test]
+    fn the_far_host_serves_http_and_refuses_other_ports() {
+        let log = http_from(
+            FAR_IP,
+            "http://far.axiom.test/big.bin",
+            "/big.bin to 192.0.2.80",
+        );
+        assert!(
+            log.iter()
+                .any(|line| line.starts_with("tcp syn to 192.0.2.80:80 from 50000 -> syn-ack")),
+            "{log:?}"
+        );
+        let mut refused = Link::to(FAR_IP, 9999);
+        refused.settle();
+        assert_eq!(refused.guest.error(), Some(tcp::Error::Refused));
+        assert_eq!(refused.log, ["tcp syn to 192.0.2.80:9999: refused"]);
+    }
+
+    /// Fetches `url` from `host` with the guest's TCP and `http-client`;
+    /// checks the body and the peer's line for `what`, and returns the log.
+    fn http_from(host: [u8; 4], url: &str, what: &str) -> Vec<String> {
+        let mut link = Link::to(host, HTTP);
         link.settle();
         let mut request = [0u8; 512];
-        let url = http_client::parse_url("http://peer.axiom.test/big.bin").unwrap();
+        let url = http_client::parse_url(url).unwrap();
         let n = http_client::write_request(&mut request, &url).unwrap();
         link.guest.send(&request[..n]);
         for _ in 0..40 {
@@ -863,10 +937,11 @@ mod tests {
         assert_eq!(body, crate::http::big());
         assert!(
             link.log
-                .contains(&"http GET /big.bin -> 200 (20061 bytes)".to_string()),
+                .contains(&format!("http GET {what} -> 200 (20061 bytes)")),
             "{:?}",
             link.log
         );
+        link.log
     }
 
     #[test]

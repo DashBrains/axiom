@@ -8,8 +8,10 @@
 //!   `DUPLICATE`: it cannot pass the device on). It has no console and no
 //!   directory.
 //! - **Address:** from DHCP. The interface starts unconfigured and takes
-//!   the lease's address, prefix, and DNS server; it loses them if the
-//!   lease ends. Until then, pings and lookups are `NotConfigured`.
+//!   the lease's address, prefix, router, and DNS server; it loses them
+//!   if the lease ends. Until then, pings and lookups are `NotConfigured`.
+//!   Destinations off the local network go through the router (M26, ADR
+//!   0030).
 //! - **Waiting:** one `wait_any` over the device, the connect endpoint, and
 //!   every client without a request in progress, with a timeout at the
 //!   next deadline (DHCP, an ARP or DNS retry, a request's timeout, or a
@@ -43,7 +45,7 @@ use net_protocol::{
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
-use net_stack::{Event, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, tcp, udp};
+use net_stack::{Event, Interface, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, tcp, udp};
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{Start, Static};
@@ -402,7 +404,11 @@ impl Service {
     fn apply(&mut self, step: dhcp::Step) {
         match step.change {
             Some(Change::Configured(lease)) => {
-                self.stack.configure(Some((lease.address, lease.prefix)));
+                self.stack.configure(Some(Interface {
+                    address: lease.address,
+                    prefix: lease.prefix,
+                    router: lease.router,
+                }));
                 self.resolver.set_server(lease.dns);
             }
             Some(Change::Deconfigured) => {
@@ -460,7 +466,7 @@ impl Service {
                 Ok(Sent::Now) => self.resolver.sent(slot, now),
                 Ok(Sent::AwaitingArp) => {}
                 Err(SendError::NotConfigured) => self.fail_lookup(slot, Status::NotConfigured),
-                // The server cannot be reached on the local network.
+                // No route to the server, or no ARP answer for it.
                 Err(SendError::NoRoute | SendError::Unreachable) => {
                     self.fail_lookup(slot, Status::ServerFailure)
                 }

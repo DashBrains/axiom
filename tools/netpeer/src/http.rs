@@ -122,7 +122,8 @@ pub fn check(request: &[u8]) -> Result<String, String> {
     }
     let headers: Vec<&str> = lines.collect();
     let has = |wanted: &str| headers.iter().any(|line| line.eq_ignore_ascii_case(wanted));
-    // The peer's name or address, with a port unless it is the scheme's.
+    // The peer's or the far host's name or address, with a port unless it
+    // is the scheme's.
     let host_ok = headers.iter().any(|line| {
         let Some(value) = line.strip_prefix("Host: ") else {
             return false;
@@ -133,7 +134,10 @@ pub fn check(request: &[u8]) -> Result<String, String> {
         };
         let port_ok =
             port.is_none_or(|port| port.parse::<u16>().is_ok_and(|p| p != 80 && p != 443));
-        (host.eq_ignore_ascii_case("peer.axiom.test") || host == "10.0.2.2") && port_ok
+        let named = ["peer.axiom.test", "far.axiom.test"]
+            .iter()
+            .any(|name| host.eq_ignore_ascii_case(name));
+        (named || host == "10.0.2.2" || host == "192.0.2.80") && port_ok
     });
     if !host_ok {
         return Err("Host".into());

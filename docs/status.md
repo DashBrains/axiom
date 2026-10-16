@@ -1,170 +1,93 @@
 # Axiom status
 
 ## Current milestone
-M25 — TLS, certificate validation, and HTTPS: complete. Everything below passed on the final code, on macOS and in the Ubuntu 24.04 container, with the same boot archive.
+M26 — reaching the Internet: routing and QEMU's user networking: complete. Everything below passed on the final code, on macOS and in the Ubuntu 24.04 container, with the same boot archive.
 
 ## Verified
-- **Prerequisites** (on `91a71c3`): `docs/status.md` recorded M24 complete (commit `f63d5d8`): `time` and `random` fail explicitly (ADR 0028), and `fetch` and `http-client` (M23) work over plaintext. The post-M24 revision asked for a dependency review in an ADR before any code, with a stop condition.
-- **The dependency review** ([ADR 0029](adr/0029-tls-dependency-review-and-https.md)), written before any repository code, from candidates built for `x86_64-unknown-none` with the pinned toolchain in a scratch crate outside the repository:
-  - **`rustls` with `ring` or `aws-lc-rs` rejected:** their C and assembly would make the boot archive host-dependent.
-  - **`rustls-rustcrypto` rejected:** alpha and unaudited.
-  - **`embedded-tls`'s own verifiers rejected:**
-    - `rustpki` lacks basicConstraints checks and calls `unwrap()` on server data;
-    - `webpki` pins `rustls-webpki` 0.101.7 with `ring`, which RUSTSEC-2026-0098 affects.
-  - **Chosen:** `embedded-tls` 0.19.0 (TLS 1.3, `no_std`, no allocator), with certificates checked by `rustls-webpki` 0.103.15 (audited by Cure53 in 2020, past every 2026 advisory) through our verifier, and RustCrypto primitives (`aes-gcm` reviewed by NCC Group in 2020).
-  - The stop condition did not apply: the review justified the constants below by measurement.
-  - **What a connection is:**
+- **Prerequisites** (on `aea4e76`, with the post-M25 plan revision in the working tree): `docs/status.md` recorded M25 complete (commit `08db02c`); `fetch` downloads `http://` and `https://` resources from `netpeer`, and the guest reached nothing else. The NIC was wired only to `netpeer` (`tools/qemu-env.sh`), `net-stack` sent only on-link (`Config::on_link`, `NoRoute` otherwise), and DHCP's router was recorded but unused.
+- **Routing** ([ADR 0030](adr/0030-routing-and-user-networking.md), invariant N8): `Config::next_hop` sends on-link destinations directly and any other unicast address to DHCP's router, which must itself be on-link. Our own address, the network's own and broadcast addresses, `0.0.0.0/8`, loopback, multicast, and reserved addresses have no route, and so has everything off-link without a router. `Stack::resolve` asks ARP for the next hop only. `netd` passes the lease's router to the stack and refuses an `OPEN` with no route; the programs print `no route`.
+- **Acceptance — the `--internet` smoke test** (`tools/run-qemu.sh --internet`, macOS, QEMU 11.1, 2026-10-16, driven through stdin; not a CI check):
+  - DHCP from QEMU's server: `net` showed `address 10.0.2.15/24 (DHCP Bound, lease 86400 s …)`, `router 10.0.2.2, DNS 10.0.2.3, DHCP server 10.0.2.2`;
+  - `host example.com` printed `example.com has address 104.20.23.154 (ttl 50 s)`;
+  - `ping 1.1.1.1 2` got 2 replies (`ttl 255`: slirp answers through the host's unprivileged ICMP socket, which macOS allows);
+  - `fetch http://example.com` printed the page, and `fetch http://example.com disk/example.html` saved 577 bytes, listed by `ls disk`;
+  - `fetch http://google.com` printed `301 Moved Permanently; redirect to http://www.google.com/ not followed`;
+  - `fetch https://example.com` was refused cleanly (exit 1): `the server sent no certificate, or too many`. See the deviation below;
+  - before `usermode sh` and after `exit`, `objects` showed the same `9/64 … 15 objects live`; `reboot` rebooted. No panic.
+- **Deviation from the plan's acceptance:** it expected public HTTPS to be refused *for its unknown issuer*. Every site tried sends 3 or 4 certificates (`openssl s_client -showcerts` on the host agrees: www.google.com, github.com, and cloudflare.com 3; example.com, www.wikipedia.org, and letsencrypt.org 4), more than M25's bound of two (`MAX_CHAIN`). So `fetch` refuses them by the chain bound, before the issuer is checked. The refusal is clean and fails closed. Raising the bound needs the stack measured again, which is M27's scope, so nothing was changed.
+- **What the real network showed** (the scope's "fix what is a defect"): nothing needed fixing.
+  - DHCP against QEMU's server worked unchanged (a one-day lease; renewal at 12 h was not observed).
+  - DNS through QEMU's forwarder: CNAME chains (`www.github.com`, `www.microsoft.com`), several names with single answers (`microsoft.com`, `amazon.com`, `apple.com`, `www.wikipedia.org`), `NXDOMAIN` (`does-not-exist.invalid`: `not found`), and a name with only IPv6 addresses (`ipv6.google.com`: `no IPv4 address`). No answer over 512 bytes or truncated was met.
+  - `fetch http://neverssl.com` timed out; the host's own `curl` timed out on it in 2 of 3 tries (10 s each), so this is the site.
+- **Acceptance — `tools/test-serial.sh route`:** pass, 15 checks, on the hermetic network: `netpeer` is the router, with a host behind it (`192.0.2.80`) that is also the lease's DNS server (`--dns`).
+  - the lease names router `10.0.2.2` and DNS server `192.0.2.80`;
+  - a ping to `192.0.2.80` is answered; ARP asked once, for the router only, and knows nothing else;
+  - lookups (`far.axiom.test`, `peer.axiom.test`) go to the DNS server behind the router;
+  - a TCP connection to `192.0.2.80:7` opens, 2,000 bytes come back exactly, and it closes cleanly;
+  - an off-link address with nothing behind the router (`198.51.100.1`) times out, and still only the router is in the ARP cache;
+  - a silent on-link host (`10.0.2.3`) is asked for, not routed: unreachable after 3 ARP requests;
+  - our own address, `10.0.2.255`, `127.0.0.1`, and `224.0.0.1` have no route, and nothing was sent;
+  - counts at baseline.
 
-    | | Supported |
-    |---|---|
-    | Protocol | TLS 1.3 |
-    | Cipher suite | `TLS_AES_128_GCM_SHA256` |
-    | Key exchange | `secp256r1` |
-    | Signatures (handshake and certificates) | `ecdsa_secp256r1_sha256` |
-    | SNI | sent for names, not addresses |
-    | Not supported | PSK, 0-RTT, client certificates, ALPN, RSA |
-- **Acceptance — `tools/test-serial.sh https`:** pass, two boots (33 each), with the NIC, `netpeer`'s TLS server, a fresh writable volume holding `/disk/etc/anchors`, and the clock pinned to 2024-02-29.
-  - **Boot 1, with RDRAND, 12 checks:**
-    - `fetch` over TLS 1.3: `/small.txt` printed; `/big.bin` (20,000 bytes, many records) saved and read back exactly, with no `.part`; `https://10.0.2.2/…` by address; port 4438 through an intermediate CA; `/close.txt` ended by `close_notify`;
-    - refused, each with its reason printed:
-
-      | Port | `fetch` prints |
-      |---|---|
-      | 4431 | `the certificate is for another name` |
-      | 4432 | `the certificate has expired` |
-      | 4433 | `the certificate is not valid yet` |
-      | 4434 | `the certificate's issuer is not trusted` |
-      | 4435 | `the certificate's signature is invalid` |
-      | 4436 | `the certificate was issued by a non-CA` (a leaf acting as a CA) |
-      | 4437 | `the TLS handshake failed (InvalidCipherSuite)` (the TLS 1.2 ServerHello) |
-    - a refused save leaves neither the file nor its `.part`;
-    - without `close_notify` (port 4439), a close-delimited body is refused (`the connection closed without close_notify`), and a framed body completes;
-    - fail-closed: with the clock hidden, HTTPS is refused (`no valid clock, so no HTTPS`) and HTTP still works; with `random` failing (10 injected failed attempts), HTTPS is refused (`the entropy source failed, so no HTTPS`);
-    - every count is back at its baseline.
-  - **Boot 2, `-cpu qemu64` (no RDRAND), 3 checks:** HTTPS is refused (`no entropy source, so no HTTPS`), HTTP works, counts at baseline.
-  - **The peer's log:** seven `tls on P: handshake done (TLSv1_3, TLS13_AES_128_GCM_SHA256)`, each request (`https GET /big.bin on 443 -> 200 (20061 bytes)`, …), `tls downgrade: sent a TLS 1.2 ServerHello`, and nothing bad.
-  - **The host's view:** `/https/big.bin 20000`, `/https/small.txt 19`, and `/etc/anchors 123`, on a clean, consistent volume.
-- **Why the clock is hidden, not invalid:** QEMU's RTC cannot be made invalid. `-rtc base=1969-06-01` read back as 2069, because QEMU keeps century 20. The decoder's refusals are host-tested (M24); here a test-only switch (`wall_clock::HIDDEN`) makes `time` `Unavailable`.
-- **`tools/test-serial.sh ping`** (interactive): pass (0). `fetch https://peer.axiom.test/small.txt` through `sh` prints the resource; the peer's log shows the HTTPS request.
-- **Other cases:**
-  - `http`'s unsupported-scheme example is now `ftp://`, since `https://` is supported;
-  - `fs-negative` fills the larger RAM budget with as many files as it takes;
-  - the rest are unchanged.
-- **Found and fixed while implementing:**
-  - **The stack:** the first HTTPS fetch overflowed the 16 KiB user stack into its guard page (a contained page fault). Measured: 20 KiB fails when verifying through an intermediate; 24 KiB passes every check. The stack is now 32 KiB, and the chain is bounded at the measured depth (the leaf and one intermediate).
-  - **Hardware backends:** RustCrypto's AES, GHASH, and SHA-2 choose SIMD at run time, which needs SSE that ring 3 lacks, and LLVM crashed compiling two of them for this target. They are forced to portable backends; `fetch` has no SIMD instruction.
-  - **Keys:** OpenSSL wrote the keys as SEC1; they are now PKCS#8, which `rustls` takes.
-  - **Anchors only where HTTPS runs:** the first full CI put `/disk/etc/anchors` on every test volume. That broke the exact cluster arithmetic of the nearly-full volume (`edit`, `fat-write`) and the fixture's listings (`fat`, `disk`). Volumes now get anchors only through a `fat-tls` disk kind (`https`, `ping`, `run-qemu.sh`), and the fixture is unchanged.
-  - **The archive differed between hosts** (ADR 0029). The container's archive differed from macOS's in `fetch` and then `edit`:
-    - **Registry paths** in `fetch`'s panic locations named the builder's cargo home. `tools/build-image.sh` remaps it to `/cargo`. Cargo's `trim-paths` fixed `fetch`'s strings, but swapped two functions in `edit` on Linux only, as M23 had seen; it was dropped.
-    - **Crate metadata:** `fetch` still differed in code (`.text` by 192 bytes). Cargo hashes the host triple into build scripts' metadata, and from there into every crate above one, including every program. Mac and Linux had different hashes for `heapless`, `generic-array`, every program, and the RustCrypto crates, and the same for crates without a build script below them (`typenum`, `bitflags`, `rustls-webpki`). rustc orders generic instances by symbol name, so the code differed. `tools/rustc-stable-metadata.sh` (the script's `RUSTC_WRAPPER`) replaces the metadata of target crates with a hash of host-independent inputs.
-    - **Ruled out on the Mac:** another checkout path, and a toolchain cloned to another path, both built byte-identical programs; rebuilding was deterministic.
-    - **Checked:** after both changes, `tools/build-image.sh --release` in an Ubuntu 24.04 container and on macOS gave the same 21 programs byte for byte and the same archive, `2b8c4b1a…d006`. No program contains a host path. The final runs below (after the TCP fix changed `netd`) agree again, on `5215fd7d…4c66`.
-  - **A held port:** an interactive `run-qemu.sh --net` session held the test network's ports. It was closed by its owner before the network cases ran.
-  - **A stalled HTTPS download** (found by the smoke test, in M22's code; ADR 0026 amended):
-    - **Symptom:** `fetch https://…/big.bin` sometimes printed `timed out` (2 of about 30 interactive fetches; never in a test case).
-    - **Cause:** in both failures, the guest's ARP entry for the peer expired (60 s after it was learned) while the transfer's window was closed. The window update that reopened it found no entry, so `netd` dropped it, and nothing sent it again: an ACK has no retransmission timer, and `netpeer` never probed a zero window. The peer's log ends `tcp window 0 from guest`, then the guest's ARP request, then its reset 5 s later. Test cases finish within 60 s of boot, so they never meet an expiry.
-    - **Reproduced** with a temporary 15-tick expiry and neither fix: 3 of 4 HTTPS downloads timed out, with the same log. A 6-tick expiry broke even the handshake (each retransmission finds the entry expired again), so it says nothing about the fix.
-    - **Fixed on both sides:** `netd` tells TCP when a segment did not go out (`Connection::not_sent`), and the ACK is due again; `netpeer` probes a closed guest window every second (RFC 9293 3.8.6.1). With the guest fix, alone or with the probe, the 15-tick runs saved 4 of 4. The probe alone cannot recover there (its answers meet an expired entry too), so its recovery is checked by a host test instead. The temporary changes were reverted and checked against copies taken before.
-- `cargo test --workspace --exclude kernel` — pass, 349 host tests (335 before):
-  - `tls-client` 6 (new):
-    - the committed anchors;
-    - valid chains by name, by address, and through an intermediate, at the pinned date and today;
-    - every bad certificate, by reason, and the window's edges;
-    - a raw public key and a mismatched SNI;
-    - `CertificateVerify` against the transcript, with a damaged signature and another scheme;
-    - the anchors format;
-  - `netpeer` 25 (6 new): the guest's own client against the TLS server on every port, in memory (fetches, refusals by reason, the downgrade, a cut stream), the anchors file, the downgrade's bytes; a lost window update recovered by the probe;
-  - `net-stack` 45 (1 new): a window update that never left is due again, and an empty probe below the window is answered with the window;
-  - `mkfatdisk` 6 (1 new): an extra file in a new directory;
-  - `http-client`: `https://` URLs and the `Host` port, in existing tests.
-- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; a hang counts as caught, since the whole process group is killed after 300 s, or 600 s for QEMU). Each was caught:
-  - **`tls-client`:** validity time ignored; the name not checked; `CertificateVerify` not checked; the transcript not signed; any signature scheme accepted; trailing bytes in the anchors.
-  - **`fetch`** (each makes `https` fail): a cut body accepted; a fixed time without a clock; zeros without entropy.
-  - **The TCP fix** (host tests): `not_sent` doing nothing (`net-stack`'s new test fails); `netpeer` never probing (its new test fails).
-  - **Leftovers:** afterwards the tree was searched for every mutation's text; none was left.
-  - **A false start:** `/tmp` had been cleared, which removed the mutation helper. The first run therefore did nothing; it was recreated and run again.
+  The peer's log shows the far host's answers (`icmp echo request to 192.0.2.80 …`, `dns query … (at 192.0.2.80)`, `tcp syn to 192.0.2.80:7 …`, `tcp closed (port 7, 2000 bytes in, 2000 out)`), `router: nothing at 198.51.100.1, dropped`, ARP requests for `10.0.2.2` and `10.0.2.3` only, and nothing bad: every IPv4 frame went to the router's MAC, no ARP named an off-link address, and nothing on-link reached the router.
+- **`tools/test-serial.sh ping`** (interactive): pass. New steps: `ping 192.0.2.80 1` is answered through the router, `ping 10.0.2.255` prints `ping: 10.0.2.255: no route` (it was `ping 10.0.3.1`, which now routes), and `fetch http://far.axiom.test/small.txt` prints `hello from netpeer`.
+- **`netd`:** its "no route" check now pings `0.0.0.0`, `127.0.0.1`, our address, and `10.0.2.255` (it pinged `10.0.3.1` and `8.8.8.8`, which now go to the router); still 29 checks.
+- `cargo test --workspace --exclude kernel` — pass, 355 host tests (349 before):
+  - `net-stack` 47 (2 new): the next hop for on-link, off-link, and non-host addresses, with no router, a router off the network, and our own address as the router, and unconfigured; off-link ICMP, UDP, and TCP sent to the router's MAC with ARP asking only for the router, the far host's reply taken, an on-link host asked for itself, and nothing sent without a route;
+  - `netpeer` 29 (4 new): the router reaching the far host and dropping the rest; misrouted frames reported (an on-link address sent to the router, another MAC on both the ICMP and TCP paths, ARP for an off-link address); the far host's DNS; HTTP from the far host over the guest's own TCP, and a refused port.
+- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; killed after 600 s). Each was caught:
+  - **`net-stack`** (host tests): off-link destinations sent directly; on-link destinations sent to the router; a router off the network accepted; loopback, `0/8`, and multicast routed; ARP asked for the destination instead of the next hop;
+  - **`netpeer`** (host tests): the router-MAC check, the on-link-to-router check, and the off-link-ARP check each disabled;
+  - **the `route` case** (QEMU): on-link destinations sent to the router (the peer logged `bad ipv4 from the guest: on-link 10.0.2.3 sent to the router`); `netd` not passing the router (every off-link check failed).
+  - **Leftovers:** afterwards the tree was searched for every mutation's text and backup file; none was left.
 - **Final runs** (on the final code):
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 36 clippy runs (the workspace plus all 35 kernel test features), 349 host tests, the release image, and 39/39 QEMU cases (`https` new, two boots). Archive `5215fd7d1d788081119464ce0cf68040c7f47a715b15ca547ca1b6b132ff4c66`.
-  - `tools/test-serial.sh --release` — 39/39; the same archive.
-  - **Ubuntu 24.04 container** (QEMU 8.2.2), from a copy without `target/`: `tools/ci.sh all` exit 0 (36 clippy runs, 349 host tests, 39/39 QEMU cases), and `sha256sum target/initramfs.img` gave the same `5215fd7d…4c66`.
-  - **One probe in the runs:** on both hosts, `netpeer` probed once in the `tcp` case, during its deliberate backpressure (the guest stops reading for 100 ticks); the case's checks are unaffected.
-  - **Earlier, on the code before the TCP fix:** the same three runs passed (39/39 each, archive `2b8c4b1a…d006` on both hosts). One earlier macOS attempt hung at `sched`: QEMU printed nothing, and its watchdog's SIGTERM did not end it, so the run was stopped after 60 minutes. `sched` then passed 3 times alone, and the full run passed.
-- **Interactive smoke test:**
-  - **`tools/run-qemu.sh --net`** (the host's clock, not pinned, so the valid certificate is checked against today), driven through stdin:
-    - boot prints `Axiom: clock: 2026-10-14 20:45:55 UTC (CMOS)` and `Axiom: entropy: RDRAND`, and starts `wcd` and `netd`;
-    - `objects` shows `9/64 … 15 objects live`, and `mem` 1146 frames in use;
-    - in `usermode sh`:
-      - `date` printed `2026-10-14 20:46:21 UTC`;
-      - `fetch https://peer.axiom.test/small.txt` and `fetch https://10.0.2.2/small.txt` printed `hello from netpeer`;
-      - port 4432 was refused (`the certificate has expired`), and port 4434 too (`the certificate's issuer is not trusted`);
-      - `fetch https://peer.axiom.test/big.bin disk/smoke.bin` saved 20000 bytes, and `ls disk` listed `smoke.bin`;
-      - `fetch http://…` still works;
-    - the peer's log shows three `handshake done (TLSv1_3, TLS13_AES_128_GCM_SHA256)`, and a reset from the guest on 4432 and 4434;
-    - after `exit`, `objects` and the 1146 frames are unchanged; `reboot` rebooted.
-
-    No panic. Nothing was left running. Frames in use rose from 625 in M24's smoke test, about what the larger heap (512 frames) and the services' larger stacks account for. That's arithmetic, not a measurement.
-  - **Repeated downloads** (the stall's pattern): two sessions of six `fetch https://…/big.bin` 20 s apart saved 12 of 12; in each, the ARP entry expired during the fourth connection. Before the fix, one such session timed out on the fourth.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 37 clippy runs (the workspace, `qemu-test`, and all 35 test features), 355 host tests, the release image, and 40/40 QEMU cases (`route` new). Archive `6d520528b9282b75c20ee9ee6a620961eb8ab213c042657d1c1ef5e442258f62`.
+  - `tools/test-serial.sh --release` — 40/40; the same archive.
+  - **Ubuntu 24.04 container** (QEMU 8.2.2), from a copy without `target/`: `tools/ci.sh all` exit 0 (37 clippy runs, 355 host tests, 40/40 QEMU cases), and `sha256sum target/initramfs.img` gave the same `6d520528…8f62`. `route` and `ping` then passed 3 more times there.
+  - **A false start:** the first macOS run stopped at clippy (`.clone()` of a `Copy` value in a new `netpeer` test); fixed, and every run above is after the fix.
+- **Interactive smoke tests** (macOS, on the final code, driven through stdin):
+  - **`tools/run-qemu.sh --net`:** `ping 10.0.2.2` and `ping 192.0.2.80` answered; `ping 10.0.2.255` printed `no route`; `host far.axiom.test`, `nc far.axiom.test 7 …` (echoed), `fetch http://far.axiom.test/small.txt`, and `fetch https://peer.axiom.test/small.txt` worked; `net` listed only the router in ARP; the peer's log has nothing bad; `objects` the same before and after; `reboot` rebooted.
+  - **`tools/run-qemu.sh --internet`:** the acceptance session above, repeated on the final code with the same results.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** TLS runs in the user program. The kernel changed only constants (the stack, the program budget, the heap, and the RAM budget) and a test-only switch.
-  - **§13:** the new code is in documented areas (`system/networking/tls`, `tools/netpeer/certs`); no layout change.
-  - **§15:** certificate validation is delegated to an audited verifier; the threat model's limits are in ADR 0029.
+  - **§3:** routing is in the user-space service; the kernel did not change.
+  - **§13:** the new code is in documented areas (`system/networking`, `tools/netpeer`, `kernel/src/tests`); no layout change.
+  - **§15:** no new trust: the guest still accepts any frame for its address, and public HTTPS stays refused.
 
 ## Changed
-- `docs/adr/0029-tls-dependency-review-and-https.md` — new: the review and the decisions.
-- `system/networking/tls/` — new: `tls-client`: the verifier on `rustls-webpki`, the P-256 adapter, the anchors format, the provider; tests.
-- `system/utilities/fetch/` — `https://`: TLS preparation (clock, entropy pool, anchors), a stream over the connection channel, a transport-neutral exchange, refusals by reason.
-- `system/networking/http/src/lib.rs`, `tests.rs` — `https://` URLs (`secure`, port 443), `UnsupportedScheme`.
-- `tools/netpeer/src/tls.rs`, `tls/tests.rs` — new: the TLS server, one behavior per port, the anchors generator; tests.
-- `tools/netpeer/certs/` — new: the committed test PKI (DER certificates, PKCS#8 keys), `make.sh`, and `anchors`.
-- `tools/netpeer/src/tcp.rs`, `main.rs`, `http.rs`, `Cargo.toml` — TLS ports, `--write-anchors`, a `Host` with a port, `rustls` with `ring`; probes of a closed guest window (`persist`, `PERSIST_MS`), with a test.
-- `system/networking/stack/src/tcp.rs`, `tcp/tests.rs`, `system/networking/netd/src/connections.rs` — `Connection::not_sent`: a segment that did not go out leaves an ACK due; `netd` reports it; a test.
-- `docs/adr/0026-tcp-and-connection-channels.md` — amended: the lost window update and both fixes.
-- `protocols/kernel-abi/src/lib.rs` — `STACK_PAGES` 4 → 8, `MAX_PROGRAM_PAGES` 48 → 96.
-- `kernel/src/memory/heap.rs`, `kernel/src/filesystem/mod.rs` — the heap 2 → 4 MiB, the RAM budget 1 → 2 MiB.
-- `kernel/src/devices/wall_clock.rs` — the test-only `HIDDEN` switch.
-- `kernel/src/tests/https.rs` — new: the `https` case.
-- `kernel/src/tests/http.rs`, `fs_negative.rs`, `mod.rs`, `proxy.rs`, `kernel/Cargo.toml` — shared helpers, `ftp://`, the larger budget, `test-https`.
-- `.cargo/config.toml` — `--cfg aes_force_soft --cfg polyval_force_soft` for the target.
-- `tools/build-image.sh` — the cargo home remapped, and the metadata wrapper, for an archive identical across hosts.
-- `tools/rustc-stable-metadata.sh` — new: the `RUSTC_WRAPPER` giving target crates host-independent `-C metadata`.
-- `docs/adr/0014-initramfs-archive.md` — amended: the archive's remaining host dependence.
-- `runtime/native/src/lib.rs`, `system/networking/netd/src/main.rs` — the 32 KiB stack in comments.
-- `tools/mkfatdisk/src/main.rs` — a missing parent directory for an extra file; test.
-- `tools/qemu-env.sh`, `tools/run-qemu.sh`, `tools/test-serial.sh` — the `fat-tls` disk kind; the `https` case; HTTPS in `ping`; `ftp://` in `http`.
-- `Cargo.toml`, `Cargo.lock` — `tls-client`, and the reviewed dependencies.
-- `docs/invariants.md` — N7.
-- `README.md` — `fetch` with HTTPS, the peer's TLS ports, the `https` case, and the layout.
+- `docs/adr/0030-routing-and-user-networking.md` — new: one default route, `netpeer` as the router, and `run-qemu.sh --internet`.
+- `docs/adr/0023`, `0024`, `0025`, `0026`, `0027` — amended where they said there is no routing.
+- `system/networking/stack/src/lib.rs`, `tests.rs` — `Config::router`, `Interface`, `Config::next_hop` and `Stack::next_hop`; `resolve` resolves the next hop; `configure` takes the router; `Stack::on_link` removed (its one caller now asks for the next hop); tests.
+- `system/networking/netd/src/main.rs`, `connections.rs` — the lease's router passed to the stack; `OPEN` refused by `next_hop`.
+- `system/utilities/ping`, `nc`, `fetch` (`src/main.rs`) — `no route` wording; `ping` documents off-link hosts.
+- `tools/netpeer/src/ip.rs`, `main.rs`, `services.rs`, `tcp.rs`, `http.rs` — the router: the far host `192.0.2.80` (ping, DNS, TCP and HTTP from its own address), checks of every frame's MAC, of ARP for off-link addresses, and of on-link packets sent to the router, `router: nothing at A, dropped`; `--dns`; `far.axiom.test`; tests.
+- `kernel/src/tests/route.rs` — new: the `route` case.
+- `kernel/src/tests/netd.rs`, `mod.rs`, `netclient.rs`, `proxy.rs`, `kernel/Cargo.toml` — `test-route`; `netd`'s no-route addresses.
+- `tools/qemu-env.sh`, `tools/run-qemu.sh` — `prepare_internet_args`, `--internet`.
+- `tools/test-serial.sh` — the `route` case and its peer's `--dns`; `ping`'s new steps.
+- `docs/invariants.md` — N8.
+- `README.md` — routing, `--internet`, the `route` case, `ping`'s description.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0029](adr/0029-tls-dependency-review-and-https.md):
-- **The guest's TLS:** `embedded-tls` 0.19.0, with every certificate decision made by `rustls-webpki` 0.103.15 through our verifier, and RustCrypto primitives on portable backends. Everything is pure Rust, so the archive stays host-independent.
-- **TLS 1.3 only,** with one suite, one group, and one signature algorithm.
-- **Fail closed:** no HTTPS without a clock, random bytes, or anchors, and never a fallback to HTTP. A close-delimited body needs `close_notify`.
-- **Trust anchors:** a versioned file (`AXTA` v1) at `/disk/etc/anchors`, holding only the repository's test CA, on the volumes HTTPS sessions use.
-- **An archive identical across hosts:** the cargo home remapped, and host-independent crate metadata through a `RUSTC_WRAPPER`, both in `tools/build-image.sh`.
-- **A window update is never lost for good** (ADR 0026 amended): the guest owes an ACK again when a segment did not go out, and `netpeer` probes a closed window every second, as RFC 9293 asks of senders.
-- **Memory:** no allocator. The constants changed by measurement: a 32 KiB stack, 96-page programs, a 4 MiB heap, and a 2 MiB RAM budget.
-- **The test peer:** `rustls` with `ring` in `netpeer`, on ports 443 and 4431–4439, with committed certificates made by `make.sh`.
-- **Dependencies (reviewed):**
-  - guest: `embedded-tls`, `rustls-webpki`, `rustls-pki-types`, `p256`, `sha2`, `rand_core`, `embedded-io`, and their RustCrypto dependencies;
-  - host: `rustls` and `ring` for `netpeer`.
+All recorded in [ADR 0030](adr/0030-routing-and-user-networking.md):
+- **One default route,** from DHCP's lease, in `net-stack`; no routing table, redirects, or ICMP errors. ARP resolves next hops only.
+- **No route** for non-host addresses, and for anything off-link without an on-link router.
+- **The tests stay hermetic:** `netpeer` is the router, with one host behind it (TEST-NET-1), and checks that the guest routes.
+- **The real Internet only interactively,** through QEMU's user networking (`--internet`, IPv6 off, nothing inbound); no check needs the Internet.
+- **No new dependency,** and no change to the kernel, the ABI, or the service protocol (the next numbers stay syscall 30, error 21, kind 11, protocol operation 9, status 15).
 
 ## Known limitations
-- **Narrow TLS:** one suite, one group, and P-256 only. Most public servers would need RSA, P-384, or other suites.
-- **`embedded-tls` is unaudited.** It ignores the ServerHello's version and suite fields (a mismatch fails in the key schedule), and has no HelloRetryRequest support.
-- **Short chains:** at most one intermediate; a deeper chain is refused until its stack use is measured.
-- **The trust anchor is a test CA whose key is public,** on a writable volume. Axiom trusts nothing real.
-- **Larger memory for everyone:** every program gets a 32 KiB stack, and the heap and RAM budget doubled, for one program's needs.
-- **One failure path is not exercised:** a `random` refill failing mid-handshake exits the program, but the pool covers the handshake, so this is untested.
-- **The metadata wrapper is outside cargo's view.** Cargo does not fingerprint `RUSTC_WRAPPER`: artifacts from before it were removed by hand once, and the script's own rustflags keep its builds apart from others. A clash of crate name, version, and features within one program would fail the build. Only `tools/build-image.sh` uses it, so a plain `cargo build` of a program still has host-dependent bytes.
-- **A missed window update waits for the next pass:** the ACK owed again goes out when `netd` next runs after the ARP reply, not from a queue; a probe from the peer costs the guest one `invalid` count. Only the window-update path was reproduced (with a 15-tick expiry); a real 60 s expiry was observed during a connection's handshake, not at a window update.
-- **The QEMU watchdog only sends SIGTERM:** a QEMU that ignores it (seen once on macOS, at `sched`, before any output) hangs the run instead of failing the case.
-- **GitHub CI:** hasn't run M25 yet (not pushed).
+- **Public HTTPS is refused:** every site tried sends 3–4 certificates, over the bound of two, and only the test CA is trusted (M27).
+- **No ICMP errors:** a router's "destination unreachable" is dropped as `Unsupported`, so a host nobody routes to times out rather than failing fast.
+- **One default route,** no check that off-link packets come from the router's MAC.
+- **Ping through `--internet` depends on the host:** QEMU forwards it through unprivileged ICMP sockets, which macOS allows and Linux allows only for groups in `net.ipv4.ping_group_range`. Only macOS was tried; replies show TTL 255, slirp's.
+- **Not observed on the real network:** a DHCP renewal (QEMU leases for a day), and a DNS answer over 512 bytes or truncated. Each is handled as host-tested (ADR 0025), but not seen against a real server.
+- **The smoke test depends on the Internet and on remote sites,** so it is not repeatable as a check (`neverssl.com` timed out from the host too).
+- **The stack's other limits stay** (ADR 0024–0026): IPv4 only, no fragments, a 4 KiB TCP window without scaling, 2 connections, DNS over UDP only, 60 s ARP entries.
+- **GitHub CI:** hasn't run M26 yet (not pushed).
 
 ## Next milestone
-M26 — reaching the Internet: routing and QEMU's user networking, as specified in `docs/BUILD_SPEC.md`; not started.
+M27 — HTTPS to public sites, as specified in `docs/BUILD_SPEC.md`; not started.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.
@@ -229,3 +152,4 @@ M26 — reaching the Internet: routing and QEMU's user networking, as specified 
 - M23 — HTTP client and curl-like program: complete (commit `08bbd77`); `BUILD_SPEC.md` then revised for M23 lessons, and the old M24 split: M24 is now wall-clock time and entropy for user space (the CMOS clock behind a `time` syscall, a reviewed hardware source behind `random`, `netd` seeded from it, `date`), M25 TLS and HTTPS on top of them, and M26 the Git clone; 0.4 now ends at M25. M24 inherits ticks as the only time, `netd`'s predictable seed (MAC and ticks, also used for TCP initial sequence numbers), no RDRAND under QEMU's default CPU, platform code under `arch` behind narrow interfaces, and the next numbers (syscall 28, error 20, kind 11, protocol operation 8, status 15). New notes on running a program as `usermode` does from a test kernel, archives that differ through `core`'s panic locations, mutations that panic, and saving downloaded data.
 - M24 — wall-clock time and entropy for user space: complete (commit `f63d5d8`); `BUILD_SPEC.md` then revised for M24 lessons. M25 now begins with its dependency review (the guest's TLS library and cryptography, the user memory it needs, and `netpeer`'s TLS library and test certificates) in an ADR before any code, and stops and reports if nothing passes. Its acceptance adds refusing to connect without entropy or a valid clock, and an archive identical across hosts. M25 inherits `time` and `random` failing explicitly, the tests' pinned 2024-02-29 clock (which fixes the test certificates' windows), the 48-page program limit with `fetch` at about 11 pages, records reassembled from 255-byte messages, no external crate yet in a user program, and the next numbers (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on the pinned clock, one image on two machines, injected failures for hardware QEMU never fails, mutations that change nothing, new error codes, toolchain details, and the firmware's memory map.
 - M25 — TLS, certificate validation, and HTTPS: complete (commit `08db02c`); `BUILD_SPEC.md` then revised for M25 lessons, and the old M26 split: M26 is now Git objects and packs, parsed and verified offline by a host-tested library (after a review of SHA-1, inflate, the memory plan, and the object database format), and M27 the clone over HTTPS onto the disk; 0.4 is reached, and the later horizon is M26–M27. M26 inherits no Git primitive in the tree, a 96-page program limit of which TLS takes about 53 pages of code, HTTPS session code inside `fetch`, a `GET`-only `http-client`, small measured downloads, and unchanged next numbers (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on host-dependent crate metadata, run-time SIMD selection in RustCrypto, measuring a program's stack, a disk kind for extra test files, committed test keys, timers that tests never outlive, a QEMU that ignores SIGTERM, and checking free disk space. The plan was then revised again: Git is removed from it, M26 is now reaching the Internet (one default route through DHCP's router, `run-qemu.sh --internet` on QEMU's user networking, an off-link host behind `netpeer`'s router for the tests, and real-Internet checks only in the smoke test), and M27 HTTPS to public sites (a public root store, RSA and P-384, the suites real servers need); 0.5 is M26–M27, and nothing after M27 is planned yet.
+- M26 — reaching the Internet: routing and QEMU's user networking: complete

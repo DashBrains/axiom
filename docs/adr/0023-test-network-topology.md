@@ -1,6 +1,6 @@
 # ADR 0023: The test network topology for M19–M24
 
-- Status: accepted (M19); M20–M24 extend it
+- Status: accepted (M19); M20–M24 extend it; amended in M26 (ADR 0030)
 - Date: 2026-10-03
 
 ## Context
@@ -104,6 +104,15 @@ reads its log afterwards.
   library, reviewed like any dependency, and repository-owned test
   certificates. (After M23, TLS moved to M25: M24 now adds wall-clock
   time and entropy.)
+
+### M26: a router, and the real Internet beside the tests
+
+*Amended in M26* (ADR 0030): `netpeer` is also the guest's router, with
+one host behind it (`192.0.2.80`) answering ping, DNS, and TCP, and it
+checks that the guest routes (every frame to the router's MAC, no ARP
+for off-link addresses, nothing on-link sent to the router). The real
+Internet is reached only interactively, through slirp
+(`run-qemu.sh --internet`); the tests stay on this network.
 
 ### Determinism
 

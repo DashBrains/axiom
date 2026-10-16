@@ -111,7 +111,7 @@ fn why(status: Status) -> &'static str {
         Status::Reset => "connection reset",
         Status::TimedOut => "timed out",
         Status::Unreachable => "unreachable",
-        Status::NoRoute => "no route (not on the local network)",
+        Status::NoRoute => "no route",
         Status::Busy => "too many connections",
         Status::NotFound => "not found",
         Status::NoAddress => "no IPv4 address",
