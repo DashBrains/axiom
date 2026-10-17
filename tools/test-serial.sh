@@ -317,7 +317,7 @@ check_case() {
             ;;
         shell)
             expect_status 0
-            expect_lines '^Axiom 0\.1$' 1
+            expect_lines '^Axiom 0\.2\.0$' 1
             local prompts
             prompts="$(clean_log | grep -a -o -F "$shell_prompt" | wc -l | tr -d ' ')"
             if ((prompts != shell_expected_prompts)); then
