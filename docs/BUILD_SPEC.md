@@ -12,10 +12,10 @@ file should describe the plan we intend to execute now.
 
 ## Starting point
 
-Axiom 0.1.0 is released (M0–M6). Since then, M7–M26 are complete, and
-the 0.2, 0.3, and 0.4 horizons are closed; 0.5 has begun with M26,
-which routes off the local network and reaches the real Internet
-through QEMU's user networking. 0.4 has channel IPC,
+Axiom 0.1.0 is released (M0–M6). Since then, M7–M27 are complete, and
+the 0.2 to 0.5 horizons are closed. 0.5 routes off the local network,
+reaches the real Internet through QEMU's user networking, and downloads
+from public HTTPS sites against Mozilla's root store. 0.4 has channel IPC,
 long-lived, multi-client user-space services, a network device that hands
 raw Ethernet frames to user space, a user-space network service that
 configures itself with DHCP, resolves names with DNS, and carries TCP
@@ -63,7 +63,7 @@ current system provides:
 - a canonical, reproducible boot archive (`initramfs`, packed by
   `mkinitramfs`) whose programs are installed in `/bin` at boot;
 - a `no_std` user runtime (with a one-shot static `Region` in place of a
-  heap; programs get a 32 KiB stack and up to 96 pages) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
+  heap; programs get a 64 KiB stack and up to 120 pages) and the programs `sh`, `ls`, `cat`, `write`, `edit`, `mkdir`, `rm`,
   `rmdir`, `stat`, `sync`, `wc`, `wcd`, `netd`, `ping`, `net`, `host`, `nc`,
   `fetch`, `date`, `hello`, and `crash`. `sh` passes
   its children the console and base directory with `DUPLICATE`, so they
@@ -114,28 +114,33 @@ current system provides:
   response parser that takes data in pieces and never buffers the body,
   and `fetch <url> [file]`, which saves only complete 2xx responses
   (through `file.part`, a rename, and a sync);
-- `tls-client` (ADR 0029), a host-tested `no_std` library: `embedded-tls`
-  for TLS 1.3 (`TLS_AES_128_GCM_SHA256`, `secp256r1`,
-  `ecdsa_secp256r1_sha256`), every certificate decision made by
-  `rustls-webpki` through our verifier, and RustCrypto primitives on
-  portable backends. `fetch` speaks `https://` and fails closed without a
-  clock, entropy, or the trust anchors in `/disk/etc/anchors` (N7);
+- `tls-client` (ADR 0029, ADR 0031), a host-tested `no_std` library:
+  `embedded-tls` for TLS 1.3 (`TLS_AES_128_GCM_SHA256`, `secp256r1`),
+  every certificate decision made by `rustls-webpki` through our
+  verifier, ECDSA P-256 and P-384 (RustCrypto, portable backends), and
+  RSA of 2,048 to 4,096 bits with PKCS#1 v1.5 or PSS (our encoding
+  checks on `crypto-bigint`); chains of up to 5 certificates. `fetch`
+  speaks `https://` and fails closed without a clock, entropy, or the
+  trust anchors in `/disk/etc/anchors` (N7): Mozilla's store
+  (`webpki-roots` 1.0.9) and the test roots on the interactive volume,
+  the test roots alone in the tests;
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
   `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and
   ICMP, runs DHCP and DNS servers (with a malformed response per test
   name), a TCP endpoint with a scripted behavior per port, an HTTP
   server on port 80 with a scripted response per path, and a TLS 1.3
-  server on ports 443 and 4431–4439, one certificate behavior per port,
-  from a committed test PKI; it is also the guest's router, with one
+  server on ports 443 and 4431–4445, one certificate behavior per port
+  (P-256, RSA, P-384, and deep chains), from a committed test PKI; it is
+  also the guest's router, with one
   host behind it (`192.0.2.80`, answering ping, DNS, and TCP), and checks
   that the guest routes;
-- 355 host tests and 40 deterministic QEMU cases, five of them
+- 368 host tests and 40 deterministic QEMU cases, five of them
   multi-boot, all run with QEMU's clock pinned to 2024-02-29 12:00:00
   UTC, which also pass in an Ubuntu 24.04 container matching the CI
   runner, with a boot archive identical on both hosts.
 
-M27 is the next milestone: HTTPS to public sites. It is **not
-implemented**.
+No milestone is planned after M27. The direction stated for what
+follows is in "Planning notes" below; the next plan starts from it.
 
 ## Relationship to other documents
 
@@ -159,7 +164,7 @@ preceding milestone.
 | 0.2 | Preemptible user programs loaded from validated ELF images | M7–M10 |
 | 0.3 | User shell and tools can edit files that survive reboot (reached) | M11–M16 |
 | 0.4 | Channel IPC between user processes, a user-space network service, and a user program that resolves a name and fetches an HTTP/HTTPS resource (reached) | M17–M25 |
-| 0.5 | The network beyond the test peer: routing, the real Internet through QEMU's user networking, and HTTPS to public sites | M26–M27 |
+| 0.5 | The network beyond the test peer: routing, the real Internet through QEMU's user networking, and HTTPS to public sites (reached) | M26–M27 |
 
 The primary path was user mode, then filesystem, then IPC, then
 networking. What follows M27 is not planned yet.
@@ -245,7 +250,7 @@ paths.
 
 ## Engineering notes carried forward
 
-These are hard-won facts from M0–M26. The earlier full list is under "Lessons
+These are hard-won facts from M0–M27. The earlier full list is under "Lessons
 carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 - **Adding a QEMU case:**
@@ -367,9 +372,12 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     Call it at the end of every file-system test.
 - **User programs have no heap.** There is no memory-mapping syscall.
   `shell-core` is allocation-free, and programs use static buffers and a
-  32 KiB stack. A program's segments, BSS included, must fit in 96 pages
-  (384 KiB; `abi::process::MAX_PROGRAM_PAGES`; 16 KiB and 48 pages until
-  M25). Changing either changes a shared ABI constant (R5, rule 9).
+  64 KiB stack. A program's segments, BSS included, must fit in 120
+  pages (480 KiB; `abi::process::MAX_PROGRAM_PAGES`; 32 KiB and 96 pages
+  until M27, 16 KiB and 48 until M25). Changing either changes a shared
+  ABI constant (R5, rule 9). The page limit also bounds the largest
+  program file, which must stay under the RAM file system's 512 KiB per
+  file (`spawn`'s case makes a file one byte over it).
 - **User processes (ADR 0015):**
   - Entry: granted handles in `rdi`..`rcx` (by convention slot 0 the
     console, slot 1 the base directory), argument bytes in `r8`/`r9`.
@@ -482,9 +490,9 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   the program consumed every byte. Print a newline after it exits: its
   last output may not end one.
 - **Programs that need memory:** claim a static `user_runtime::Region`
-  once (it lands in `.bss`: pages, not file bytes). Keep the 32 KiB stack
+  once (it lands in `.bss`: pages, not file bytes). Keep the 64 KiB stack
   for small buffers. Count pages from the ELF program headers against the
-  96-page limit.
+  120-page limit.
 - **Show results before handling typed-ahead keys.** A program that draws
   once per console read can lose a message under keys that arrive in the
   same read; the editor draws right after any key that leaves one.
@@ -743,6 +751,42 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   results go in the status, never in a check. Drive such a session with
   timed stdin (lines ending in `\r`, then Ctrl-A x to quit) and a
   whole-process-group time limit.
+- **A crate's test dependencies can reach the target build (M27).**
+  Under per-package feature resolution (ADR 0001), dev-dependencies of
+  `tls-client` that turned on other features of crates `fetch` also uses
+  (the `rsa` crate's `std` and `digest`'s `alloc`, `webpki-roots`'s
+  `rustls-pki-types`) made the workspace build compile `fetch`'s crates
+  with `std`, or link two variants of one crate (`expected X, found a
+  different X`). Per-package builds still passed; only `cargo clippy
+  --workspace` and `cargo test --workspace` failed. Put such tests in a
+  host-only package (`netpeer`), with the target crates' own features
+  (`tls_client::sha2`), and run the workspace commands before trusting
+  a new test dependency.
+- **Run the guest's library against the real thing on the host (M27).**
+  A scratch crate outside the workspace, running `tls-client` over a
+  `std` TCP stream with `embedded-tls`'s `log` feature, found in minutes
+  why Meta's servers failed (a handshake message split across records);
+  the same probe measured 32 of 35 sites. Never turn such features on in
+  the workspace.
+- **Size probes need inputs the compiler cannot see (M27).** Probes
+  built to compare crates' code size folded to nothing: constant inputs,
+  then lengths (a key of 600 bytes, or a multiple of 3) that can never
+  parse. Read inputs, lengths included, with `read_volatile` and store
+  the result with `write_volatile`, then check the disassembly.
+- **A mutation that survives can mean the test cannot build the bad
+  case (M27).** Skipping PSS's zero-padding check and `s < n` survived
+  every test: no test signed an encoding with nonzero padding, or tried
+  `s + n`. Signing hand-built encodings with the raw private key, and
+  adding the modulus to a valid signature, caught both.
+- **OpenSSL rounds odd RSA sizes (M27).** `genpkey` with 2,049 bits gave
+  2,048; the 8n + 1-bit test key was made with the `rsa` crate in a
+  scratch crate and committed (`make.sh` keeps it).
+- **Public certificates as fixtures need their capture time (M27).**
+  Leaves expire within months; the tests verify the committed chains at
+  the moment they were captured.
+- **Raising an ABI limit can break a test's setup (M27).** 128 program
+  pages would have made `spawn`'s oversized file larger than the RAM file
+  system allows; 120 keeps it meaningful.
 - **Handle transfer copies.** A test that sends a handle and expects its
   peer to see `PeerClosed` once the receiver closes it must close its own
   copy first (M20 got this wrong at first).
@@ -794,7 +838,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 | M24 | Wall-clock time and entropy for user space | Complete (`f63d5d8`) |
 | M25 | TLS, certificate validation, and HTTPS | Complete (`08db02c`) |
 | M26 | Reaching the Internet: routing and QEMU's user networking | Complete (`f0fad03`) |
-| M27 | HTTPS to public sites | Not started |
+| M27 | HTTPS to public sites | Complete (`b29bf6b`) |
 
 ---
 
@@ -818,7 +862,8 @@ The original instructions are in Git history: M7 and M8 in
 `git show b9f5deb:docs/BUILD_SPEC.md`, M24 in
 `git show 8131c3a:docs/BUILD_SPEC.md`, M25 in
 `git show 91a71c3:docs/BUILD_SPEC.md`, M26 in
-`git show 2b0e204:docs/BUILD_SPEC.md`, and M0–M6 in
+`git show 2b0e204:docs/BUILD_SPEC.md`, M27 in
+`git show ac07d59:docs/BUILD_SPEC.md`, and M0–M6 in
 `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Result | Record |
@@ -828,6 +873,7 @@ The original instructions are in Git history: M7 and M8 in
 | M9 — processes and address spaces | Checked frame free list and frames-in-use accounting; per-process level-4 tables sharing a frozen kernel half; `object-arena` (reference-counted, generation-checked `ObjectId`s); `spawn`/`wait`/`close` with the kernel as parent (grants passed as entry arguments); pool of 8 guarded ring-0 stacks; `close`/`duplicate`/`yield` syscalls; QEMU cases `process` (50 leak-free cycles) and `handles` | ADR 0011, invariants F2/F4/F6, P6/P7, O1–O5 |
 | M10 — preemptive scheduling | Per-thread kernel contexts on each ring-0 stack; the boot context as the kernel thread; ring-3-only preemption; deferred reaping; kill; `process::start` and non-blocking `try_wait` (the shell's `usermode` no longer blocks); COM1 receive interrupt into a 256-byte ring; `read` (6) and `sleep` (7) block, `yield` (5) yields; x87/SSE disabled for ring 3; QEMU cases `sched` and `input` | ADR 0012, invariants S1–S7, C1, I1 |
 | M11 — VFS and RAM file system | `vfs` crate (`FileSystem` node protocol, path normalization, namespace functions, `OpenFile`, bounded `RamFs`; 22 host tests); `File` and `Directory` kinds; error codes 7–14; syscalls 8–16, with `read`/`write` on files; a root directory boot handle; heap 256 KiB → 2 MiB; the syscall proxy; QEMU cases `fs` and `fs-negative` (67 checks). Also fixed M10's console-input ownership (found in the Linux container) | ADR 0013 (ADR 0012 amended), invariants V1–V6 |
+| M27 — HTTPS to public sites | A review first, measured against 35 sites with the guest's own parameters (one suite and group suffice; RSA and P-384 needed; 2–4 certificates sent); `p384` 0.13.1; RSA (2,048–4,096 bits, PKCS#1 v1.5 and PSS) on `crypto-bigint` with RFC 8017's encoding checks written here (the `rsa` crate rejected: a heap, 73 KB); the handshake takes ECDSA with the curve's hash and RSA-PSS; up to 5 certificates; Mozilla's store via `webpki-roots` 1.0.9 in the `AXTA` v2 anchors file (name constraints) on the interactive volume (`fat-web`); by measurement a 64 KiB stack and 120-page programs; `netpeer`'s RSA, P-384, and deep-chain ports (4440–4445), RSA cross-checked against `ring`, seven public chains as fixtures; QEMU case `https` 14 checks in boot 1; Meta's split handshake messages refused | ADR 0031 (ADR 0029 amended), invariant N7 |
 | M26 — routing and the real Internet | One default route in `net-stack` (`Config::next_hop`: on-link directly, otherwise DHCP's on-link router; no route for non-host addresses or without a router; ARP only for next hops); `netd` configures the router and refuses `OPEN` with no route; `run-qemu.sh --internet` on QEMU's user networking; `netpeer` as the router with a host behind it (`192.0.2.80`: ping, DNS, TCP) checking every frame's MAC and every ARP request, and `--dns`; QEMU case `route` (15 checks); the smoke test reached the Internet (DHCP, DNS, ping 1.1.1.1, `fetch http://example.com`, google.com's redirect), and public HTTPS is refused by the chain bound | ADR 0030 (ADR 0023–0027 amended), invariant N8 |
 | M25 — TLS and HTTPS | A dependency review before any code (`embedded-tls` 0.19.0, with `rustls-webpki` 0.103.15 deciding every certificate through our verifier, and RustCrypto on portable backends; `ring`, `aws-lc-rs`, and `rustls-rustcrypto` rejected); `tls-client` (TLS 1.3 with one suite, group, and signature scheme; chains of at most one intermediate; the `AXTA` v1 anchors file; 6 host tests); `fetch https://`, failing closed without a clock, entropy, or anchors, with refusals by reason and `close_notify` required for close-delimited bodies; by measurement, a 32 KiB user stack, 96-page programs, a 4 MiB heap, and a 2 MiB RAM budget; `netpeer`'s TLS server (`rustls` with `ring`) on 443 and 4431–4439 with a committed test PKI; host-independent crate metadata for an archive identical across hosts; a lost TCP window update fixed (`Connection::not_sent`, `netpeer`'s zero-window probe); QEMU case `https` (two boots: 12 checks with RDRAND, 3 without) | ADR 0029 (ADR 0014, 0026 amended), invariant N7 |
 | M24 — wall-clock time and entropy | `cmos-rtc` (bounded, agreeing CMOS readings; strict BCD/binary, 12/24-hour, century decoding; 7 host tests against a simulated chip and every register value); the clock read once at boot plus ticks; `time` (28) and `Unavailable` (error 20); `abi::time::Civil` (3 host tests, every day 1970–2200); RDRAND under `arch` with 10 attempts per value, `random` (29), up to 256 bytes, all or nothing; `-cpu qemu64,+rdrand` and a pinned clock for every test session; `netd` seeded from `random`, with `SEED` (protocol operation 8); `date`; QEMU case `clock` (two boots: 11 checks with RDRAND, 7 without) | ADR 0028, invariants D7–D8 |
@@ -844,91 +890,26 @@ The original instructions are in Git history: M7 and M8 in
 | M13 — PCI, DMA, VirtIO block | `pci` crate (bounded enumeration, BARs, capabilities; 7 host tests) with configuration mechanism #1 under `arch`; uncached MMIO window refusing RAM; permanent DMA window; `virtio-blk` crate (modern transport, split queue, validated completions, reset on timeout or malformed completion; 12 host tests against a simulated device); `kernel/src/devices` (boot scan, binding, polled `read`/`write`/`flush`, `axiom-data` write gate); `mkdatadisk` fixture disk attached fresh per run; shell `devices` and `sector`; QEMU case `block` (46 checks) | ADR 0016, invariants D1–D5 |
 | M12 — userland and user shell | Canonical `initramfs` archive and `mkinitramfs` packer (11 host tests), installed in `/bin` at boot; user `spawn` (17) and `wait` (18) from a `File` handle, `InvalidImage` (15); entry arguments in `r8`/`r9`; `user-runtime` and programs `sh`, `ls`, `cat`, `write`, `mkdir`, `stat`, `hello`, `crash`; `shell-core` quit, fallback, and one line per poll; `usermode <program> [args]` with a foreground child owning input; QEMU cases `spawn` (45 checks) and `userland` (interactive acceptance) | ADR 0014, ADR 0015, invariants R1–R5 |
 
-What M27 inherits, which its plan below accounts for:
-- **The real Internet, interactively:** `run-qemu.sh --internet` (QEMU's
-  user networking, ADR 0030). `fetch http://` works against public
-  sites; no test can use them.
-- **What public sites send** (measured on 2026-10-16 with `openssl
-  s_client`, offering only the guest's TLS parameters):
-  - example.com, www.google.com, github.com, cloudflare.com,
-    www.wikipedia.org, and letsencrypt.org all completed a handshake
-    with `TLS_AES_128_GCM_SHA256`, `secp256r1`, and
-    `ecdsa_secp256r1_sha256` (none needed HelloRetryRequest), and so
-    did the guest: each was refused only at the certificate;
-  - they send 3 or 4 certificates (2.4–4.1 KB of DER), more than
-    `MAX_CHAIN` (2): the leaf, one or two intermediates, and a
-    cross-signed root. The chain-count check runs before path building,
-    so the guest prints `the server sent no certificate, or too many`,
-    never the issuer;
-  - every leaf has a P-256 key, but every chain needs P-384: the
-    intermediates are signed with ECDSA P-384 and SHA-384 (by roots
-    such as GTS Root R4, Sectigo E46, Root YE, SSL.com ECC 2022), and
-    Let's Encrypt's leaves are signed with SHA-384 by a P-384
-    intermediate. The extra cross-signed roots are signed with RSA, and
-    a store holding the P-384 roots does not need them;
-  - the deepest path to such a root has two intermediates (example.com
-    through SSL.com, the Let's Encrypt sites through YE2 and Root YE);
-    M25 measured the stack only through one.
-- **`fetch`:** about 68 of 96 pages; a 32 KiB stack; the anchors file
-  (`AXTA` v1) holds at most 4 anchors in 4,096 bytes; the leaf copy
-  (`MAX_CERTIFICATE`) is 4,096 bytes (the largest leaf seen: 1,637).
-- **ABI numbering (rule 9):** unchanged by M26: the next syscall is 30,
+What the next plan inherits from M27:
+- **HTTPS works with most public sites** (32 of 35 measured), with
+  three refusals by design or by dependency:
+  - handshake messages split across records (Meta's servers):
+    `embedded-tls` 0.19.0, its latest release, cannot reassemble them;
+  - TLS 1.2-only servers;
+  - one suite and one group, which every measured site accepted.
+- **Trust:** Mozilla's store changes only when `webpki-roots` is updated
+  deliberately; no revocation, Certificate Transparency, or
+  distrust-after dates. Our RSA encoding checks are unaudited (ADR
+  0031).
+- **Memory:** every program has a 64 KiB stack and up to 120 pages
+  because `fetch` needs them (114 pages); the heap is 4 MiB and the RAM
+  budget 2 MiB.
+- **Output is the serial console only** (COM1): the framebuffer the
+  bootloader maps is unused.
+- **GitHub CI** has not run since M25 (nothing pushed).
+- **ABI numbering (rule 9):** unchanged by M27: the next syscall is 30,
   the next error code 21, the next object kind 11; the service
   protocol's next operation is 9 and its next status 15.
-
----
-
-## M27 — HTTPS to public sites
-
-### Prerequisite
-
-M26 is complete (`f0fad03`): the guest reaches the Internet through
-QEMU's user networking, and `fetch http://` works against public sites.
-
-### Scope
-
-- **First, the review, in an ADR (amending ADR 0029), before any code,**
-  measured against real sites' handshakes and certificate chains:
-  - the trust anchors: a public root store (its source, how it is pinned
-    and updated, and its size), and how it is stored: the `AXTA` v1 file
-    holds at most 4 anchors in 4,096 bytes;
-  - signatures: ECDSA P-384 (every measured chain needs it) and RSA
-    (PKCS#1 v1.5 and PSS, for sites with RSA keys), beside P-256, from
-    reviewed pure-Rust crates (no C or assembly, so the archive stays
-    host-independent), each forced to portable backends;
-  - cipher suites and groups real servers require (`TLS_AES_256_GCM_SHA384`,
-    `TLS_CHACHA20_POLY1305_SHA256`, X25519), and what `embedded-tls`
-    supports; it has no HelloRetryRequest, which a server preferring
-    another group sends;
-  - chains: how many certificates to accept (servers send 3–4,
-    including cross-signed roots a path need not use) apart from how
-    deep a path may be (two intermediates measured), the order of the
-    checks so that an unknown issuer is reported as such, and the
-    stack, measured again (M25 measured 24 KiB for P-256 through one
-    intermediate);
-  - pages: `fetch` takes about 68 of 96.
-- **Keep the test PKI:** `netpeer`'s certificates stay the trust anchor
-  of every test case, beside the public store, with new ports for the new
-  algorithms (an RSA chain, a P-384 chain) and their failures.
-- **Fail closed as before (N7):** an unknown issuer, an algorithm not
-  supported, or a chain past the bounds refuses with its reason.
-
-### Acceptance
-
-- In the `--internet` smoke test: `fetch https://` succeeds against a
-  stated list of public sites, chosen to cover each supported algorithm
-  and chain shape.
-- The new algorithms' valid chains, and their bad signatures, are tested
-  against `netpeer` in QEMU cases.
-- The ADR records the root store's source and version, and the exact
-  supported versions, suites, groups, and signature algorithms.
-- The boot archive stays identical across hosts.
-
-### Stop before
-
-Revocation (OCSP, CRLs), Certificate Transparency, TLS 1.2, client
-certificates, HTTP/2, session resumption, automatic root-store updates,
-or any production-security claim.
 
 ---
 
@@ -996,6 +977,13 @@ the final Axiom filesystem. Its weak crash behavior is documented in ADR
 0018: an interrupted update is detected through the clean flag and the
 volume is mounted read-only, never repaired. A
 future native filesystem decision requires a separate design and ADR.
+
+### After 0.5: toward a proper OS (stated after M26, not planned)
+
+The direction given for what follows the Internet milestones: make the
+kernel a proper operating system, starting with output beyond the serial
+console (a screen). No milestone is planned for it yet; the next plan
+starts by reviewing it against what this one inherits.
 
 ### Git removed (after M25)
 
