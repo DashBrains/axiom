@@ -102,6 +102,26 @@ milestone blocked and report exactly which check could not run.
 Tests must terminate deterministically. QEMU tests need a timeout and a defined
 success/failure exit path; they must not depend on manual window interaction.
 
+## Subagents
+
+- Prefer handing work to subagents whenever it can be done on its own,
+  and especially to run independent work in parallel: investigations,
+  measurements, scratch builds, reviews, documentation passes, and
+  checks that do not touch the same files.
+- Spin subagents up freely. Any model may be used, but prefer a smaller
+  one such as Sonnet. Never use Haiku.
+- Give each subagent a complete brief: the goal, the relevant files and
+  rules (this file applies to it too), what it may change, and what to
+  report back.
+- The lead agent stays responsible for the task: it reviews a
+  subagent's results before relying on them, and never claims
+  verification a subagent did not actually perform.
+- Never let parallel work collide: no two agents edit the same files at
+  once, and nothing edits the tree while a mutation run, a full check
+  run, or a copy for the Linux container is in progress.
+- Subagents do not commit; commits stay with the lead agent, when the
+  user asks.
+
 ## Required handoff
 
 Before finishing a milestone, update `docs/status.md` with:
