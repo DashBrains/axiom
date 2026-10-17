@@ -131,7 +131,10 @@ Before finishing a milestone, update `docs/status.md` with:
 - changed files and their purpose;
 - architectural decisions or new dependencies;
 - concrete known limitations;
-- the next milestone, explicitly marked as not started.
+- the next milestone, explicitly marked as not started;
+- if the milestone completes a release horizon in `docs/BUILD_SPEC.md`, the
+  release to cut (version and `docs/releases/vX.Y.Z.md`), ready for the
+  user to approve.
 
 The final response must summarize the outcome, list verification performed,
 and disclose anything incomplete or unverified.

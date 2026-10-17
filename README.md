@@ -43,7 +43,7 @@ looks for RDRAND, which the emulated CPU has (`-cpu qemu64,+rdrand`;
 recovery console:
 
 ```text
-Axiom 0.1
+Axiom 0.5.0
 axiom> help
 help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot
 axiom> echo hello
@@ -342,6 +342,21 @@ kernel` and `tools/build-image.sh --release`. `tools/ci.sh qemu` runs
 To cut a release, bump `version` in `Cargo.toml` if needed and add
 `docs/releases/vX.Y.Z.md`. Push `main`, wait for CI to pass, then push the
 tag with `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and `git push origin vX.Y.Z`.
+The shell's banner prints the workspace version.
+
+Releases, each with its notes in `docs/releases/`:
+
+| Release | Milestones | Outcome |
+|---|---|---|
+| v0.1.0 | M0–M6 | UEFI boot, serial shell, memory, timer, typed handles |
+| v0.2.0 | M7–M10 | Preemptible user programs from validated ELF images |
+| v0.3.0 | M11–M16 | User shell and tools; files that survive reboot; an editor |
+| v0.4.0 | M17–M25 | Channel IPC, a user-space network service, HTTP and HTTPS |
+| v0.5.0 | M26–M27 | Routing, the real Internet, HTTPS to public sites |
+
+v0.2.0 to v0.4.0 were released after the fact (on 2026-10-17), each from a
+`release/0.N` branch with one release commit on the milestone commit that
+reached it; `main` merges those branches for their notes.
 
 ## Layout
 

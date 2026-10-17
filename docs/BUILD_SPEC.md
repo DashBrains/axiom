@@ -208,7 +208,10 @@ tests outrank stale planning text. If prerequisites are missing, mark the
 milestone blocked instead of silently implementing multiple milestones.
 
 After an accepted milestone, revise all remaining milestone scopes in this
-file before beginning the next one. Remove obsolete planning text; preserve
+file before beginning the next one. When a milestone completes a release
+horizon, cut that release too (README, "Continuous integration and
+releases"): the version, the notes in `docs/releases/`, and the tag, once CI
+passes. 0.2 to 0.4 were missed and released late. Remove obsolete planning text; preserve
 important reasoning in ADRs and history.
 
 ## Regression checks
@@ -906,7 +909,8 @@ What the next plan inherits from M27:
   budget 2 MiB.
 - **Output is the serial console only** (COM1): the framebuffer the
   bootloader maps is unused.
-- **GitHub CI** has not run since M25 (nothing pushed).
+- **Releases:** v0.1.0 to v0.5.0 are published (v0.2.0 to v0.4.0 after the
+  fact, from release branches); GitHub CI passed on M27.
 - **ABI numbering (rule 9):** unchanged by M27: the next syscall is 30,
   the next error code 21, the next object kind 11; the service
   protocol's next operation is 9 and its next status 15.
