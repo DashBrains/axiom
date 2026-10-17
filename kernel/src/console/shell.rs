@@ -265,7 +265,11 @@ pub struct ShellTask {
 impl ShellTask {
     pub const fn new() -> Self {
         Self {
-            shell: Shell::new("Axiom 0.1", PROMPT, &COMMANDS),
+            shell: Shell::new(
+                concat!("Axiom ", env!("CARGO_PKG_VERSION")),
+                PROMPT,
+                &COMMANDS,
+            ),
             kernel: Kernel { child: None },
         }
     }
