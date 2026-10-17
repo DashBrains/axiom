@@ -12,6 +12,8 @@ rustls = { version = "=0.23.45", default-features = false, features = ["ring", "
 webpki = { package = "rustls-webpki", version = "=0.103.15", default-features = false, features = ["alloc"] }
 # The anchors format the guest reads.
 tls-client = { path = "../../system/networking/tls" }
+# Mozilla's root store, for the interactive sessions' anchors (ADR 0031).
+webpki-roots = "=1.0.9"
 
 [dev-dependencies]
 # The guest's own clients and parsers, run against the servers here.
@@ -19,3 +21,9 @@ net-stack = { path = "../../system/networking/stack" }
 http-client = { path = "../../system/networking/http" }
 # Random bytes for the guest's TLS client in tests.
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
+# An independent RSA, to check the guest's against (ADR 0031): `ring`
+# (already here, under `rustls`) signs, and `crypto-bigint` (the guest's,
+# with its features) applies a raw private key. Crates with other features
+# than the guest's would break per-package feature resolution.
+ring = "=0.17.14"
+crypto-bigint = { version = "=0.5.5", default-features = false }

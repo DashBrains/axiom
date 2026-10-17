@@ -786,13 +786,17 @@ host tests check N7.
   - Every wait in `fetch` has a bound, and a stalled server ends in
     `timed out` and an aborted connection.
 - **N7 — HTTPS fails closed, and certificates are `rustls-webpki`'s
-  decision (M25, ADR 0029).**
-  - `fetch` speaks TLS 1.3 only: one suite, one group, one signature
-    scheme. An `https://` URL never falls back to plain HTTP.
+  decision (M25, ADR 0029; M27, ADR 0031).**
+  - `fetch` speaks TLS 1.3 only: one suite and one group, with its key
+    share, so no HelloRetryRequest. Signatures are ECDSA P-256 and P-384
+    and RSA (2,048 to 4,096 bits) with PKCS#1 v1.5 or PSS; the handshake
+    takes ECDSA and RSA-PSS only. An `https://` URL never falls back to
+    plain HTTP.
   - Before it connects it needs `time()`, `random()`, and the trust
     anchors in `/disk/etc/anchors`. Without any of them it refuses.
   - The server's certificate must:
-    - chain, through at most one intermediate, to an anchor under RFC 5280
+    - come with at most 5 certificates, and chain through them to an
+      anchor (Mozilla's store or the test roots) under RFC 5280
       rules (basicConstraints, server-auth EKU, validity at `time()`);
     - name the host (a DNS name or an IP address);
     - prove the key with `CertificateVerify` over the handshake transcript.

@@ -34,8 +34,8 @@ use net_protocol::{
 use rand_core::{CryptoRng, RngCore};
 use tls_client::embedded_io::{self, ErrorKind};
 use tls_client::{
-    MAX_ANCHORS, MAX_ANCHORS_FILE, NO_ANCHOR, Provider, READ_BUFFER, Refusal, Suite, TlsConfig,
-    TlsConnection, TlsContext, TlsError, TrustAnchor, Verifier, WRITE_BUFFER,
+    MAX_ANCHORS, MAX_ANCHORS_FILE, NO_ANCHOR, Provider, READ_BUFFER, Refusal, Suite, TlsConnection,
+    TlsContext, TlsError, TrustAnchor, Verifier, WRITE_BUFFER,
 };
 use user_runtime::abi::fs::{CREATE, EXCLUSIVE};
 use user_runtime::abi::process::{self, Grant};
@@ -477,8 +477,14 @@ fn receive(connection: Handle, received: &mut [u8; MAX_MESSAGE]) -> Result<Messa
 }
 
 /// A TLS error, as a failure: the stream's own errors keep their meaning.
+/// The verifier records a reason for every certificate it refuses, so a
+/// certificate error without one is `embedded-tls` failing to parse the
+/// message (it cannot take one split across records; ADR 0031).
 fn tls_failure(error: TlsError) -> Failure {
     match error {
+        TlsError::InvalidCertificate | TlsError::InvalidCertificateEntry => {
+            Failure::Tls("the server's certificate message could not be parsed")
+        }
         TlsError::Io(ErrorKind::TimedOut) => Failure::TimedOut,
         TlsError::Io(ErrorKind::ConnectionReset) => Failure::Network(Status::Reset),
         TlsError::Io(ErrorKind::ConnectionAborted) => Failure::Network(Status::TimedOut),
@@ -687,8 +693,8 @@ fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<
     };
     let mut connection = TlsConnection::new(stream, &mut buffers.read, &mut buffers.write);
     let config = match net_protocol::parse_ipv4(host) {
-        Some(_) => TlsConfig::new(),
-        None => TlsConfig::new().with_server_name(host),
+        Some(_) => tls_client::config(None),
+        None => tls_client::config(Some(host)),
     };
     let mut provider = Provider {
         verifier,

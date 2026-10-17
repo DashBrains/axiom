@@ -1,4 +1,4 @@
-//! The peer's TLS server (M25; ADR 0023, ADR 0029): `rustls` (with `ring`)
+//! The peer's TLS server (M25, M27; ADR 0023, 0029, 0031): `rustls` (with `ring`)
 //! over the TCP endpoint, one certificate behavior per port, serving the
 //! HTTP paths of port 80 inside TLS 1.3.
 //!
@@ -14,10 +14,18 @@
 //! | 4437 | nothing: a scripted TLS 1.2 ServerHello (the downgrade) |
 //! | 4438 | `via-intermediate`, with `intermediate` |
 //! | 4439 | `valid`, but closes without `close_notify` |
+//! | 4440 | `rsa-valid` (RSA 2,048, PKCS#1 v1.5 SHA-256), with `rsa-intermediate`; RSA-PSS in the handshake (M27) |
+//! | 4441 | `rsa-valid` with its signature's last byte flipped, with `rsa-intermediate` |
+//! | 4442 | `p384-valid` (P-384, SHA-384) |
+//! | 4443 | `p384-valid` with its signature's last byte flipped |
+//! | 4444 | `deep-valid` (P-256, SHA-384) under three intermediates (P-384, RSA 3,072, RSA 2,048), plus an unused `other-ca`: five certificates |
+//! | 4445 | the same five, plus `ca`: six, over the guest's bound |
 //!
 //! The certificates and keys are committed (`certs/`, made by
 //! `certs/make.sh`), so every run serves the same bytes. The guest's trust
-//! anchors are [`anchors_file`]: `ca` alone.
+//! anchors are [`anchors_file`]: the three roots `ca`, `rsa-ca`, and
+//! `p384-ca`; with `public`, Mozilla's store (`webpki-roots`) before them
+//! (ADR 0031).
 //!
 //! Log lines: `tls on P: handshake done (TLSv1_3, SUITE)`, `https GET PATH
 //! on P -> STATUS (N bytes)`, `tls on P: the guest refused the
@@ -41,8 +49,14 @@ pub const NOT_A_CA: u16 = 4436;
 pub const DOWNGRADE: u16 = 4437;
 pub const VIA_INTERMEDIATE: u16 = 4438;
 pub const NO_CLOSE_NOTIFY: u16 = 4439;
+pub const RSA: u16 = 4440;
+pub const RSA_BAD_SIGNATURE: u16 = 4441;
+pub const P384: u16 = 4442;
+pub const P384_BAD_SIGNATURE: u16 = 4443;
+pub const DEEP: u16 = 4444;
+pub const TOO_MANY: u16 = 4445;
 
-pub const PORTS: [u16; 10] = [
+pub const PORTS: [u16; 16] = [
     HTTPS,
     WRONG_NAME,
     EXPIRED,
@@ -53,6 +67,12 @@ pub const PORTS: [u16; 10] = [
     DOWNGRADE,
     VIA_INTERMEDIATE,
     NO_CLOSE_NOTIFY,
+    RSA,
+    RSA_BAD_SIGNATURE,
+    P384,
+    P384_BAD_SIGNATURE,
+    DEEP,
+    TOO_MANY,
 ];
 
 pub mod certs {
@@ -72,34 +92,52 @@ pub mod certs {
     pub const UNKNOWN_ISSUER_KEY: &[u8] = include_bytes!("../certs/unknown-issuer.key");
     pub const NOT_A_CA: &[u8] = include_bytes!("../certs/not-a-ca.der");
     pub const NOT_A_CA_KEY: &[u8] = include_bytes!("../certs/not-a-ca.key");
+    pub const OTHER_CA: &[u8] = include_bytes!("../certs/other-ca.der");
+    pub const RSA_CA: &[u8] = include_bytes!("../certs/rsa-ca.der");
+    pub const RSA_INTERMEDIATE: &[u8] = include_bytes!("../certs/rsa-intermediate.der");
+    pub const RSA_VALID: &[u8] = include_bytes!("../certs/rsa-valid.der");
+    pub const RSA_VALID_KEY: &[u8] = include_bytes!("../certs/rsa-valid.key");
+    pub const P384_CA: &[u8] = include_bytes!("../certs/p384-ca.der");
+    pub const P384_VALID: &[u8] = include_bytes!("../certs/p384-valid.der");
+    pub const P384_VALID_KEY: &[u8] = include_bytes!("../certs/p384-valid.key");
+    pub const DEEP_RSA_1: &[u8] = include_bytes!("../certs/deep-rsa-1.der");
+    pub const DEEP_RSA_2: &[u8] = include_bytes!("../certs/deep-rsa-2.der");
+    pub const DEEP_P384: &[u8] = include_bytes!("../certs/deep-p384.der");
+    pub const DEEP_VALID: &[u8] = include_bytes!("../certs/deep-valid.der");
+    pub const DEEP_VALID_KEY: &[u8] = include_bytes!("../certs/deep-valid.key");
     /// The anchors file the guest reads from `/disk/etc/anchors` (the
     /// runners put it there; the tests check it is `anchors_file()`).
     #[cfg(test)]
     pub const ANCHORS: &[u8] = include_bytes!("../certs/anchors");
 }
 
-/// `valid`, with the last byte of its signature flipped.
-pub fn bad_signature() -> Vec<u8> {
-    let mut der = certs::VALID.to_vec();
+/// `der`, with the last byte of its signature flipped.
+pub fn bad_signature(der: &[u8]) -> Vec<u8> {
+    let mut der = der.to_vec();
     if let Some(last) = der.last_mut() {
         *last ^= 0x01;
     }
     der
 }
 
-/// The guest's anchors file, made from `ca` by `rustls-webpki`.
-pub fn anchors_file() -> Result<Vec<u8>, String> {
-    let ca = CertificateDer::from(certs::CA);
-    let anchor = webpki::anchor_from_trusted_cert(&ca).map_err(|e| format!("{e:?}"))?;
-    if anchor.name_constraints.is_some() {
-        return Err("the CA has name constraints".into());
+/// The guest's anchors file: the test PKI's roots, made by
+/// `rustls-webpki`; with `public`, Mozilla's store first (`webpki-roots`,
+/// ADR 0031).
+pub fn anchors_file(public: bool) -> Result<Vec<u8>, String> {
+    let roots = [certs::CA, certs::RSA_CA, certs::P384_CA].map(CertificateDer::from);
+    let mut anchors = Vec::new();
+    if public {
+        anchors.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    for root in &roots {
+        let anchor = webpki::anchor_from_trusted_cert(root).map_err(|e| format!("{e:?}"))?;
+        if anchor.name_constraints.is_some() {
+            return Err("a test root has name constraints".into());
+        }
+        anchors.push(anchor);
     }
     let mut out = vec![0u8; tls_client::MAX_ANCHORS_FILE];
-    let length = tls_client::encode_anchors(
-        &[(&anchor.subject, &anchor.subject_public_key_info)],
-        &mut out,
-    )
-    .ok_or("the anchors do not fit")?;
+    let length = tls_client::encode_anchors(&anchors, &mut out).ok_or("the anchors do not fit")?;
     out.truncate(length);
     Ok(out)
 }
@@ -117,7 +155,7 @@ fn identity(port: u16) -> (Vec<Vec<u8>>, &'static [u8]) {
             vec![certs::UNKNOWN_ISSUER.to_vec()],
             certs::UNKNOWN_ISSUER_KEY,
         ),
-        BAD_SIGNATURE => (vec![bad_signature()], certs::VALID_KEY),
+        BAD_SIGNATURE => (vec![bad_signature(certs::VALID)], certs::VALID_KEY),
         NOT_A_CA => (
             vec![certs::NOT_A_CA.to_vec(), certs::VALID.to_vec()],
             certs::NOT_A_CA_KEY,
@@ -129,6 +167,35 @@ fn identity(port: u16) -> (Vec<Vec<u8>>, &'static [u8]) {
             ],
             certs::VIA_INTERMEDIATE_KEY,
         ),
+        RSA => (
+            vec![certs::RSA_VALID.to_vec(), certs::RSA_INTERMEDIATE.to_vec()],
+            certs::RSA_VALID_KEY,
+        ),
+        RSA_BAD_SIGNATURE => (
+            vec![
+                bad_signature(certs::RSA_VALID),
+                certs::RSA_INTERMEDIATE.to_vec(),
+            ],
+            certs::RSA_VALID_KEY,
+        ),
+        P384 => (vec![certs::P384_VALID.to_vec()], certs::P384_VALID_KEY),
+        P384_BAD_SIGNATURE => (
+            vec![bad_signature(certs::P384_VALID)],
+            certs::P384_VALID_KEY,
+        ),
+        DEEP | TOO_MANY => {
+            let mut chain = vec![
+                certs::DEEP_VALID.to_vec(),
+                certs::DEEP_P384.to_vec(),
+                certs::DEEP_RSA_2.to_vec(),
+                certs::DEEP_RSA_1.to_vec(),
+                certs::OTHER_CA.to_vec(),
+            ];
+            if port == TOO_MANY {
+                chain.push(certs::CA.to_vec());
+            }
+            (chain, certs::DEEP_VALID_KEY)
+        }
         _ => (vec![certs::VALID.to_vec()], certs::VALID_KEY),
     }
 }
@@ -313,5 +380,7 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod rsa_tests;
 #[cfg(test)]
 mod tests;

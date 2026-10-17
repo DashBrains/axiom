@@ -122,13 +122,16 @@
 #                 netd's identifiers from the entropy source. Boot 2,
 #                 without RDRAND: `random` Unavailable, netd's identifiers
 #                 predictable. Counts at baseline; success (33) each
-#   https         HTTPS in `fetch` (M25) against netpeer's TLS server, two
-#                 boots with the NIC on a fresh writable volume holding the
-#                 trust anchors. Boot 1, with RDRAND: TLS 1.3 fetches (small,
-#                 20,000 bytes saved and read back, by address, through an
-#                 intermediate, a body ended by close_notify); every bad
+#   https         HTTPS in `fetch` (M25, M27) against netpeer's TLS server,
+#                 two boots with the NIC on a fresh writable volume holding
+#                 the test trust anchors. Boot 1, with RDRAND: TLS 1.3
+#                 fetches (small, 20,000 bytes saved and read back, by
+#                 address, through an intermediate, a body ended by
+#                 close_notify; an RSA chain with RSA-PSS and 20,000 bytes
+#                 saved, a P-384 chain, a deep chain of five); every bad
 #                 server refused by reason (another name, expired, not yet
-#                 valid, unknown issuer, bad signature, a leaf as CA, a TLS
+#                 valid, unknown issuer, bad P-256, RSA, and P-384
+#                 signatures, a leaf as CA, six certificates, a TLS
 #                 1.2 downgrade, a stream cut without close_notify), a
 #                 refused save leaving nothing; HTTPS refused before
 #                 connecting with the clock hidden or random failing, HTTP
@@ -1224,10 +1227,11 @@ check_case() {
             expect_status "$status_success"
             expect_lines 'KERNEL PANIC' 0
             if [[ "$session" == https ]]; then
-                expect_lines '^(axiom[$>] )*https: .* ok$' 12
-                expect_lines '^test https: 12 checks passed \(RDRAND\)$' 1
-                expect_lines '^hello from netpeer$' 4
+                expect_lines '^(axiom[$>] )*https: .* ok$' 14
+                expect_lines '^test https: 14 checks passed \(RDRAND\)$' 1
+                expect_lines '^hello from netpeer$' 6
                 expect_lines '^fetch: saved 20000 bytes to disk/https/big\.bin$' 1
+                expect_lines '^fetch: saved 20000 bytes to disk/https/rsa\.bin$' 1
                 expect_lines '^fetch: saved 19 bytes to disk/https/small\.txt$' 1
                 expect_lines '^no length: until the close$' 2
                 # Every refusal, by reason (port 4432 twice: once saving).
@@ -1238,7 +1242,10 @@ check_case() {
                     "4435/small\\.txt: the certificate's signature is invalid" \
                     '4436/small\.txt: the certificate was issued by a non-CA' \
                     '4437/small\.txt: the TLS handshake failed \(InvalidCipherSuite\)' \
-                    '4439/close\.txt: the connection closed without close_notify'; do
+                    '4439/close\.txt: the connection closed without close_notify' \
+                    "4441/small\\.txt: the certificate's signature is invalid" \
+                    "4443/small\\.txt: the certificate's signature is invalid" \
+                    '4445/small\.txt: the server sent no certificate, or too many'; do
                     expect_lines "^fetch: https://peer\\.axiom\\.test:$refusal\$" 1
                 done
                 expect_lines '^fetch: https://peer\.axiom\.test:4432/small\.txt: the certificate has expired$' 2
@@ -1246,15 +1253,17 @@ check_case() {
                 expect_lines '^fetch: https://peer\.axiom\.test/small\.txt: the entropy source failed, so no HTTPS$' 1
                 # The peer's side: TLS 1.3 with the one suite, each request
                 # as sent, and the downgrade.
-                expect_peer_lines 'tls on (443|4438|4439): handshake done \(TLSv1_3, TLS13_AES_128_GCM_SHA256\)' 7
+                expect_peer_lines 'tls on (443|4438|4439|4440|4442|4444): handshake done \(TLSv1_3, TLS13_AES_128_GCM_SHA256\)' 10
                 expect_peer_lines 'https GET /small.txt on 443 -> 200 \(77 bytes\)' 2
                 expect_peer_lines 'https GET /big.bin on 443 -> 200 \(20061 bytes\)' 1
                 expect_peer_lines 'https GET /small.txt on 4438 -> 200 \(77 bytes\)' 1
                 expect_peer_lines 'https GET /close.txt on (443|4439) -> 200 \(65 bytes\)' 2
                 expect_peer_lines 'https GET /small.txt on 4439 -> 200 \(77 bytes\)' 1
+                expect_peer_lines 'https GET /big.bin on 4440 -> 200 \(20061 bytes\)' 1
+                expect_peer_lines 'https GET /small.txt on (4442|4444) -> 200 \(77 bytes\)' 2
                 expect_peer_lines 'tls downgrade: sent a TLS 1.2 ServerHello' 1
                 expect_peer_lines 'http GET /small.txt -> 200 \(77 bytes\)' 1
-                host_lists '/https/big.bin 20000' '/https/small.txt 19' '/etc/anchors 123'
+                host_lists '/https/big.bin 20000' '/https/rsa.bin 20000' '/https/small.txt 19' '/etc/anchors 860'
             else
                 expect_lines '^(axiom[$>] )*https: .* ok$' 3
                 expect_lines '^test https: 3 checks passed \(no RDRAND\)$' 1

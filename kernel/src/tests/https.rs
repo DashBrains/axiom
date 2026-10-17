@@ -1,4 +1,4 @@
-//! `test-https`: HTTPS in `fetch` (M25, ADR 0029), run as `usermode` runs
+//! `test-https`: HTTPS in `fetch` (M25, ADR 0029; M27, ADR 0031), run as `usermode` runs
 //! it, against `netpeer`'s TLS server, on a writable FAT32 volume that
 //! holds the trust anchors (`/disk/etc/anchors`). The harness pins the
 //! clock to 2024-02-29 12:00:00 UTC and boots this image twice: `https`
@@ -8,11 +8,14 @@
 //!   - a small resource; 20,000 bytes saved to `/disk` and read back
 //!     exactly; by address; through an intermediate CA; a body ended by
 //!     the close, after `close_notify`;
+//!   - the other algorithms: an RSA chain (RSA-PSS in the handshake, and
+//!     20,000 bytes saved), a P-384 chain, and a deep chain of five
+//!     certificates mixing them (three intermediates and an unused one);
 //!   - refused, each exit 1: another name, expired, not yet valid, an
 //!     unknown issuer, a bad signature, a leaf acting as a CA, a TLS 1.2
 //!     downgrade, and a close-delimited body cut without `close_notify` (a
-//!     framed one is complete without it); a refused save leaves no file
-//!     and no `.part`;
+//!     framed one is complete without it); bad RSA and P-384 signatures,
+//!     and six certificates; a refused save leaves no file and no `.part`;
 //!   - fail-closed: with the clock hidden, or `random` failing, HTTPS
 //!     refuses before connecting, while HTTP still works;
 //!   - every count back at its baseline.
@@ -114,6 +117,16 @@ fn served(c: &mut Checks, p: &mut Proxy, root: abi::Handle) {
         exit("https://peer.axiom.test/close.txt"),
         OK,
     );
+    c.expect(
+        "RSA (PSS in the handshake; 20,000 bytes saved), P-384, and a deep chain of five",
+        (
+            exit("https://peer.axiom.test:4440/big.bin disk/https/rsa.bin"),
+            read_file(p, root, "disk/https/rsa.bin").map(|bytes| bytes == big()),
+            exit("https://peer.axiom.test:4442/small.txt"),
+            exit("https://peer.axiom.test:4444/small.txt"),
+        ),
+        (OK, Ok(true), OK, OK),
+    );
 }
 
 fn refused(c: &mut Checks, p: &mut Proxy, root: abi::Handle) {
@@ -133,6 +146,15 @@ fn refused(c: &mut Checks, p: &mut Proxy, root: abi::Handle) {
             exit("https://peer.axiom.test:4435/small.txt"),
             exit("https://peer.axiom.test:4436/small.txt"),
             exit("https://peer.axiom.test:4437/small.txt"),
+        ],
+        [FAILED; 3],
+    );
+    c.expect(
+        "bad RSA and P-384 signatures, and six certificates, are refused",
+        [
+            exit("https://peer.axiom.test:4441/small.txt"),
+            exit("https://peer.axiom.test:4443/small.txt"),
+            exit("https://peer.axiom.test:4445/small.txt"),
         ],
         [FAILED; 3],
     );

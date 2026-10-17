@@ -127,14 +127,20 @@ prepare_internet_args() {
 }
 
 # Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
-# `--anchors` next adds the TLS trust anchors at etc/anchors (ADR 0029);
-# further arguments go to mkfatdisk first (`--nearly-full N`).
+# `--anchors` next adds the test PKI's trust anchors at etc/anchors (ADR
+# 0029), and `--public-anchors` Mozilla's store with them (ADR 0031,
+# written by netpeer from the pinned `webpki-roots`); further arguments go
+# to mkfatdisk first (`--nearly-full N`).
 build_fat_disk() {
     local disk=$1
     shift
     local extras=("bin/hello=target/x86_64-unknown-none/release/user-hello")
     if [[ "${1:-}" == --anchors ]]; then
         extras+=("etc/anchors=tools/netpeer/certs/anchors")
+        shift
+    elif [[ "${1:-}" == --public-anchors ]]; then
+        cargo run -q -p netpeer -- --write-anchors target/anchors-public --public
+        extras+=("etc/anchors=target/anchors-public")
         shift
     fi
     cargo run -q -p mkfatdisk -- "$@" "$disk" "${extras[@]}"
@@ -147,6 +153,8 @@ build_fat_disk() {
 #      fat       the FAT32 volume from tools/mkfatdisk, built once at $2,
 #                attached read-only
 #      fat-rw    the same volume, built fresh at $2, writable
+#      fat-web   the same, with Mozilla's store and the test anchors at
+#                etc/anchors, for interactive sessions (ADR 0031)
 #      fat-tls   the same, with the TLS trust anchors at etc/anchors, for
 #                the sessions that use HTTPS (ADR 0029)
 #      fat-full  the same, nearly full (`mkfatdisk --nearly-full 64`),
@@ -172,6 +180,7 @@ prepare_data_disk() {
             ;;
         fat-rw) build_fat_disk "$disk" ;;
         fat-tls) build_fat_disk "$disk" --anchors ;;
+        fat-web) build_fat_disk "$disk" --public-anchors ;;
         fat-full) build_fat_disk "$disk" --nearly-full 64 ;;
         keep)
             if [[ ! -f "$disk" ]]; then

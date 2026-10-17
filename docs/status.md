@@ -1,93 +1,120 @@
 # Axiom status
 
 ## Current milestone
-M26 — reaching the Internet: routing and QEMU's user networking: complete. Everything below passed on the final code, on macOS and in the Ubuntu 24.04 container, with the same boot archive.
+M27 — HTTPS to public sites: complete. Everything below passed on the final code, on macOS and in the Ubuntu 24.04 container, with the same boot archive.
 
 ## Verified
-- **Prerequisites** (on `aea4e76`, with the post-M25 plan revision in the working tree): `docs/status.md` recorded M25 complete (commit `08db02c`); `fetch` downloads `http://` and `https://` resources from `netpeer`, and the guest reached nothing else. The NIC was wired only to `netpeer` (`tools/qemu-env.sh`), `net-stack` sent only on-link (`Config::on_link`, `NoRoute` otherwise), and DHCP's router was recorded but unused.
-- **Routing** ([ADR 0030](adr/0030-routing-and-user-networking.md), invariant N8): `Config::next_hop` sends on-link destinations directly and any other unicast address to DHCP's router, which must itself be on-link. Our own address, the network's own and broadcast addresses, `0.0.0.0/8`, loopback, multicast, and reserved addresses have no route, and so has everything off-link without a router. `Stack::resolve` asks ARP for the next hop only. `netd` passes the lease's router to the stack and refuses an `OPEN` with no route; the programs print `no route`.
-- **Acceptance — the `--internet` smoke test** (`tools/run-qemu.sh --internet`, macOS, QEMU 11.1, 2026-10-16, driven through stdin; not a CI check):
-  - DHCP from QEMU's server: `net` showed `address 10.0.2.15/24 (DHCP Bound, lease 86400 s …)`, `router 10.0.2.2, DNS 10.0.2.3, DHCP server 10.0.2.2`;
-  - `host example.com` printed `example.com has address 104.20.23.154 (ttl 50 s)`;
-  - `ping 1.1.1.1 2` got 2 replies (`ttl 255`: slirp answers through the host's unprivileged ICMP socket, which macOS allows);
-  - `fetch http://example.com` printed the page, and `fetch http://example.com disk/example.html` saved 577 bytes, listed by `ls disk`;
-  - `fetch http://google.com` printed `301 Moved Permanently; redirect to http://www.google.com/ not followed`;
-  - `fetch https://example.com` was refused cleanly (exit 1): `the server sent no certificate, or too many`. See the deviation below;
-  - before `usermode sh` and after `exit`, `objects` showed the same `9/64 … 15 objects live`; `reboot` rebooted. No panic.
-- **Deviation from the plan's acceptance:** it expected public HTTPS to be refused *for its unknown issuer*. Every site tried sends 3 or 4 certificates (`openssl s_client -showcerts` on the host agrees: www.google.com, github.com, and cloudflare.com 3; example.com, www.wikipedia.org, and letsencrypt.org 4), more than M25's bound of two (`MAX_CHAIN`). So `fetch` refuses them by the chain bound, before the issuer is checked. The refusal is clean and fails closed. Raising the bound needs the stack measured again, which is M27's scope, so nothing was changed.
-- **What the real network showed** (the scope's "fix what is a defect"): nothing needed fixing.
-  - DHCP against QEMU's server worked unchanged (a one-day lease; renewal at 12 h was not observed).
-  - DNS through QEMU's forwarder: CNAME chains (`www.github.com`, `www.microsoft.com`), several names with single answers (`microsoft.com`, `amazon.com`, `apple.com`, `www.wikipedia.org`), `NXDOMAIN` (`does-not-exist.invalid`: `not found`), and a name with only IPv6 addresses (`ipv6.google.com`: `no IPv4 address`). No answer over 512 bytes or truncated was met.
-  - `fetch http://neverssl.com` timed out; the host's own `curl` timed out on it in 2 of 3 tries (10 s each), so this is the site.
-- **Acceptance — `tools/test-serial.sh route`:** pass, 15 checks, on the hermetic network: `netpeer` is the router, with a host behind it (`192.0.2.80`) that is also the lease's DNS server (`--dns`).
-  - the lease names router `10.0.2.2` and DNS server `192.0.2.80`;
-  - a ping to `192.0.2.80` is answered; ARP asked once, for the router only, and knows nothing else;
-  - lookups (`far.axiom.test`, `peer.axiom.test`) go to the DNS server behind the router;
-  - a TCP connection to `192.0.2.80:7` opens, 2,000 bytes come back exactly, and it closes cleanly;
-  - an off-link address with nothing behind the router (`198.51.100.1`) times out, and still only the router is in the ARP cache;
-  - a silent on-link host (`10.0.2.3`) is asked for, not routed: unreachable after 3 ARP requests;
-  - our own address, `10.0.2.255`, `127.0.0.1`, and `224.0.0.1` have no route, and nothing was sent;
-  - counts at baseline.
+- **Prerequisites** (on `ac07d59`): `docs/status.md` recorded M26 complete (commit `f0fad03`): the guest reaches the Internet through QEMU's user networking and `fetch http://` works against public sites, while every public HTTPS site was refused: too many certificates for `MAX_CHAIN` (2), ECDSA P-256 only, and only the test CA trusted. The plan asked for a review in an ADR before any code.
+- **The review** ([ADR 0031](adr/0031-https-to-public-sites.md)), written before any repository code, from evidence gathered on the host on 2026-10-16 (the measurements after the code, on 2026-10-17):
+  - **Handshakes:** `openssl s_client`, offering only the guest's suite and group (TLS 1.3, `TLS_AES_128_GCM_SHA256`, `secp256r1` with its key share), against 35 popular sites. All 35 completed it with RSA-PSS offered too; with ECDSA only, 18 failed (www.rust-lang.org, crates.io, docs.rs, www.python.org, www.kernel.org, www.debian.org, …). So no other suite or group was needed (RFC 8446 §9.1 makes both mandatory), no HelloRetryRequest can happen (the guest offers one group and sends its share), and RSA is needed.
+  - **Chains:** `rustls-webpki` built each site's path against Mozilla's store (`webpki-roots` 1.0.9) in a scratch crate: 2–4 certificates sent (up to 7,079 bytes), 1–2 intermediates used, unused cross-signed roots, certificates signed with ECDSA P-256 or P-384 (SHA-256 or SHA-384) and RSA PKCS#1 v1.5 (SHA-256 or SHA-384), RSA keys of 2,048, 3,072, and 4,096 bits; every ECDSA chain needs P-384.
+  - **Options measured** in a scratch build for the target: `p384` adds about 88 KB of code; RSA through the RustCrypto `rsa` crate about 73 KB plus a heap; RSA on `crypto-bigint` (already in the tree) about 10 KB. None has SIMD.
+  - **Advisories:** none in the RustSec database (2026-10-16) for `p384`, `crypto-bigint`, `ecdsa`, `elliptic-curve`, or `webpki-roots`.
+  - **Chosen:** Mozilla's store via `webpki-roots` 1.0.9 in an `AXTA` v2 anchors file (name constraints kept); `p384` 0.13.1; RSA verification on `crypto-bigint` 0.5.5 with RFC 8017's encoding checks written here (PKCS#1 v1.5 by comparing the whole expected encoding; PSS step by step with the salt as long as the hash); up to 5 certificates; the suite and group unchanged.
 
-  The peer's log shows the far host's answers (`icmp echo request to 192.0.2.80 …`, `dns query … (at 192.0.2.80)`, `tcp syn to 192.0.2.80:7 …`, `tcp closed (port 7, 2000 bytes in, 2000 out)`), `router: nothing at 198.51.100.1, dropped`, ARP requests for `10.0.2.2` and `10.0.2.3` only, and nothing bad: every IPv4 frame went to the router's MAC, no ARP named an off-link address, and nothing on-link reached the router.
-- **`tools/test-serial.sh ping`** (interactive): pass. New steps: `ping 192.0.2.80 1` is answered through the router, `ping 10.0.2.255` prints `ping: 10.0.2.255: no route` (it was `ping 10.0.3.1`, which now routes), and `fetch http://far.axiom.test/small.txt` prints `hello from netpeer`.
-- **`netd`:** its "no route" check now pings `0.0.0.0`, `127.0.0.1`, our address, and `10.0.2.255` (it pinged `10.0.3.1` and `8.8.8.8`, which now go to the router); still 29 checks.
-- `cargo test --workspace --exclude kernel` — pass, 355 host tests (349 before):
-  - `net-stack` 47 (2 new): the next hop for on-link, off-link, and non-host addresses, with no router, a router off the network, and our own address as the router, and unconfigured; off-link ICMP, UDP, and TCP sent to the router's MAC with ARP asking only for the router, the far host's reply taken, an on-link host asked for itself, and nothing sent without a route;
-  - `netpeer` 29 (4 new): the router reaching the far host and dropping the rest; misrouted frames reported (an on-link address sent to the router, another MAC on both the ICMP and TCP paths, ARP for an off-link address); the far host's DNS; HTTP from the far host over the guest's own TCP, and a refused port.
-- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; killed after 600 s). Each was caught:
-  - **`net-stack`** (host tests): off-link destinations sent directly; on-link destinations sent to the router; a router off the network accepted; loopback, `0/8`, and multicast routed; ARP asked for the destination instead of the next hop;
-  - **`netpeer`** (host tests): the router-MAC check, the on-link-to-router check, and the off-link-ARP check each disabled;
-  - **the `route` case** (QEMU): on-link destinations sent to the router (the peer logged `bad ipv4 from the guest: on-link 10.0.2.3 sent to the router`); `netd` not passing the router (every off-link check failed).
+    | | Supported |
+    |---|---|
+    | Protocol | TLS 1.3 |
+    | Cipher suite | `TLS_AES_128_GCM_SHA256` |
+    | Key exchange | `secp256r1` |
+    | Handshake signatures | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` |
+    | Certificate signatures | ECDSA P-256 and P-384 with SHA-256 or SHA-384; RSA (2,048–4,096 bits) PKCS#1 v1.5 or PSS with SHA-256, SHA-384, or SHA-512 |
+    | Trust anchors | Mozilla's store (`webpki-roots` 1.0.9, 121 roots) and the test roots (interactive sessions); the test roots alone (tests) |
+    | Certificates per handshake | at most 5 |
+    | Not supported | PSK, 0-RTT, client certificates, Ed25519 (advertised by `embedded-tls`, refused), TLS 1.2, HelloRetryRequest |
+- **Acceptance — the `--internet` smoke test** (`tools/run-qemu.sh --internet`, macOS, QEMU 11.1, 2026-10-17, driven through stdin; not a CI check), `fetch https://… disk/out.txt` saved:
+
+  | Site | What it covers |
+  |---|---|
+  | www.python.org (537 bytes) | RSA 2,048, one intermediate |
+  | www.microsoft.com (9,126) | RSA 4,096 with SHA-384, two intermediates |
+  | www.ebay.com (24,164) | RSA 3,072 with SHA-384, four certificates sent |
+  | www.cnn.com (3,515) | a P-384 leaf and `ecdsa_secp384r1_sha384` |
+  | letsencrypt.org (14) | a P-256 leaf signed with SHA-384, two P-384 intermediates |
+  | example.com (577) | four sent, a cross-signed root unused |
+  | crates.io (63), github.com (14,489), www.google.com (6,624) | RSA; P-256 under P-384 |
+
+  www.rust-lang.org and www.wikipedia.org completed TLS and answered with redirects (reported). Refused cleanly: www.facebook.com (`InvalidCertificate`; see below) and four badssl.com hosts, which answer TLS 1.3 with a `handshake_failure` alert (TLS 1.2 only). `objects` was the same before `usermode sh` and after `exit`; `reboot` rebooted; no panic.
+- **Found by the smoke test:** Meta's servers (www.facebook.com, www.instagram.com, www.whatsapp.com) split the Certificate message across two records (OpenSSL's trace: 1,017 and 1,972 bytes for a 2,945-byte message), and `embedded-tls` 0.19.0, the latest release, cannot reassemble it. Reproduced on the host by running the guest's own TLS code against the site, with `embedded-tls`'s log. Recorded as a limitation; `fetch` now says `the server's certificate message could not be parsed` instead of `InvalidCertificate`, since the verifier records a reason for every certificate it refuses itself.
+- **The guest's TLS on the host:** the same `tls-client` code with the public store completed the handshake with 32 of the 35 measured sites (the 3 failures are Meta's).
+- **Acceptance — `tools/test-serial.sh https`:** pass, two boots (33 each), with the NIC, `netpeer`'s TLS server, a fresh writable volume holding the test anchors (3 roots, 860 bytes), and the clock pinned to 2024-02-29.
+  - **Boot 1, 14 checks (12 before):** everything M25 checked, and:
+    - the new algorithms, served: an RSA chain (`rsa-valid` under `rsa-intermediate` under a 4,096-bit root; RSA-PSS in the handshake), 20,000 bytes saved over it and read back exactly; a P-384 chain; a deep chain of five certificates (a P-256 leaf signed with SHA-384 by a P-384 intermediate, under RSA 3,072 and 2,048 intermediates, plus an unused certificate);
+    - refused by reason: the RSA leaf's and the P-384 leaf's bad signatures (`the certificate's signature is invalid`) and six certificates (`the server sent no certificate, or too many`).
+  - **Boot 2, 3 checks:** unchanged.
+  - **The peer's log:** ten `handshake done (TLSv1_3, TLS13_AES_128_GCM_SHA256)`, including ports 4440, 4442, and 4444, every request, and nothing bad.
+  - **The host's view:** `/https/big.bin 20000`, `/https/rsa.bin 20000`, `/https/small.txt 19`, `/etc/anchors 860`, clean.
+- **Memory, by measurement** (ADR 0031):
+  - `fetch` takes 114 pages (80 of code, 34 of data and statics): over the 96 allowed, so `MAX_PROGRAM_PAGES` is 120. Not 128, so the largest program file stays under the RAM file system's 512 KiB per file, which `spawn`'s oversized-file check needs.
+  - The stack: the `https` case failed at 40 and 44 KiB (contained page faults in the guard page, on the RSA port and the deep chain) and passed at 48 and 96 KiB; `STACK_PAGES` is 16 (64 KiB).
+  - `fetch` has no SIMD instruction.
+- **Other cases:** `ping` (HTTPS on the test volume), `fs-negative` (a larger `/bin`), `spawn` (the oversized file), and `user-negative` (the stack region) passed unchanged.
+- **Found and fixed while implementing:**
+  - **Test dependencies leaked into `fetch`'s build.** Checking our RSA against the `rsa` crate, and real chains against `webpki-roots`, from `tls-client`'s own tests broke the workspace build: cargo's per-package feature resolution (ADR 0001) built `fetch`'s crates with `std` and `getrandom`, then linked two variants of `rand_core`, `rustls-pki-types`, and `digest`. Those tests moved to `netpeer` (host-only), signing with `ring` (already there, under `rustls`) and applying raw private keys with `crypto-bigint`; `tls-client` re-exports the verifier's input types for them. `rsa` is not in the tree.
+  - **OpenSSL rounds an RSA key of 2,049 bits down to 2,048.** The test key with a modulus of 8n + 1 bits (for PSS's shorter encoding) was made once with the `rsa` crate in a scratch crate and committed; `make.sh` keeps it.
+- `cargo test --workspace --exclude kernel` — pass, 368 host tests (355 before):
+  - `tls-client` 8 (2 new): the three test roots; the RSA, P-384, and deep chains and every damage (bad signatures, a missing link, six certificates, another name, expiry); P-384 handshake signatures; the v2 anchors format (constraints, bounds, version 1 refused);
+  - `netpeer` 40 (11 new): the guest's client against ports 4440–4445 (RSA with RSA-PSS, P-384, the deep chain served; bad signatures and six certificates refused by reason); the committed and public anchors files; seven public chains against Mozilla's store at their capture time (and refused with the test roots alone); RSA-PSS handshake signatures with each hash, PKCS#1 v1.5 there refused, mismatched schemes refused; and our RSA against `ring` (PKCS#1 v1.5 and PSS, every hash, 2,048/3,072/4,096-bit keys; any change refused; malformed PKCS#1 and PSS encodings; salts not the hash's length; `s + n`; strict keys; a 2,049-bit modulus).
+- **Mutation checks** (run alone, each applied by script, which asserts that its replacement matched, then reverted; killed after 900 s). Each was caught:
+  - **RSA** (`netpeer`'s tests): PKCS#1 v1.5's 0xff padding not checked; the digest not compared; PSS's final hash not compared; PSS's zero padding not checked; `s < n` not checked; an even modulus taken; an even or small exponent taken. The two PSS-padding and `s < n` mutations first survived: no test built such an encoding or signature. Tests that do were added, and both are now caught.
+  - **The verifier** (`tls-client`'s and `netpeer`'s tests): PKCS#1 v1.5 taken in the handshake; the certificate count not checked; name constraints dropped from the anchors file; ECDSA's hash ignored (always SHA-256); a scheme mismatch reported as a bad signature.
+  - **The `https` case** (QEMU): RSA PKCS#1 v1.5 accepting any signature on a non-empty message: the bad RSA signature port was accepted, and the case failed.
   - **Leftovers:** afterwards the tree was searched for every mutation's text and backup file; none was left.
+- **A review by a subagent** (read-only, a smaller model, while CI ran; per the new `AGENTS.md` rule) of the docs against the code found six discrepancies (a stale doc link after a rename, ADR dates, the ADR's handshake table, the README on which volumes hold the public store, two headers); all were fixed. The comment fixes changed no code: the archive is the same.
 - **Final runs** (on the final code):
-  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 37 clippy runs (the workspace, `qemu-test`, and all 35 test features), 355 host tests, the release image, and 40/40 QEMU cases (`route` new). Archive `6d520528b9282b75c20ee9ee6a620961eb8ab213c042657d1c1ef5e442258f62`.
+  - `cargo clean`, then `tools/ci.sh all` — exit 0: layout ok, fmt, metadata, 37 clippy runs (the workspace, `qemu-test`, and all 35 test features), 368 host tests, the release image, and 40/40 QEMU cases. Archive `2e10cba9e65302942e228116fa17b4d5953cd46f2d61942148a1a1912cc50bff`.
   - `tools/test-serial.sh --release` — 40/40; the same archive.
-  - **Ubuntu 24.04 container** (QEMU 8.2.2), from a copy without `target/`: `tools/ci.sh all` exit 0 (37 clippy runs, 355 host tests, 40/40 QEMU cases), and `sha256sum target/initramfs.img` gave the same `6d520528…8f62`. `route` and `ping` then passed 3 more times there.
-  - **A false start:** the first macOS run stopped at clippy (`.clone()` of a `Copy` value in a new `netpeer` test); fixed, and every run above is after the fix.
+  - **Ubuntu 24.04 container** (QEMU 8.2.2), from a copy without `target/`: `tools/ci.sh all` exit 0 (37 clippy runs, 368 host tests, 40/40 QEMU cases), and `sha256sum target/initramfs.img` gave the same `2e10cba9…0bff`. `https` and `ping` then passed 3 more times there.
 - **Interactive smoke tests** (macOS, on the final code, driven through stdin):
-  - **`tools/run-qemu.sh --net`:** `ping 10.0.2.2` and `ping 192.0.2.80` answered; `ping 10.0.2.255` printed `no route`; `host far.axiom.test`, `nc far.axiom.test 7 …` (echoed), `fetch http://far.axiom.test/small.txt`, and `fetch https://peer.axiom.test/small.txt` worked; `net` listed only the router in ARP; the peer's log has nothing bad; `objects` the same before and after; `reboot` rebooted.
-  - **`tools/run-qemu.sh --internet`:** the acceptance session above, repeated on the final code with the same results.
+  - **`tools/run-qemu.sh --net`** (the volume now holds Mozilla's store and the test roots): `fetch https://peer.axiom.test` on 443, 4440 (RSA), 4442 (P-384), and 4444 (the deep chain) printed `hello from netpeer`; 4441 was refused (`the certificate's signature is invalid`) and 4434 too (`the certificate's issuer is not trusted`, with the public store present); 20,000 bytes saved over RSA; the peer's log shows each handshake; `objects` the same before and after; `reboot` rebooted.
+  - **`tools/run-qemu.sh --internet`:** the acceptance list above saved again on the final code; www.facebook.com printed `the server's certificate message could not be parsed`; `fetch http://example.com` still works.
 - **Reviewed against `docs/ARCHITECTURE.md`:**
-  - **§3:** routing is in the user-space service; the kernel did not change.
-  - **§13:** the new code is in documented areas (`system/networking`, `tools/netpeer`, `kernel/src/tests`); no layout change.
-  - **§15:** no new trust: the guest still accepts any frame for its address, and public HTTPS stays refused.
+  - **§3:** TLS stays in the user program; the kernel changed only two shared constants (the stack and the program budget).
+  - **§13:** the new code is in documented areas (`system/networking/tls`, `tools/netpeer`); no layout change.
+  - **§15:** trust is Mozilla's store, pinned, on a writable volume; every certificate decision stays with an audited verifier; our RSA checks are recorded as unaudited (ADR 0031).
 
 ## Changed
-- `docs/adr/0030-routing-and-user-networking.md` — new: one default route, `netpeer` as the router, and `run-qemu.sh --internet`.
-- `docs/adr/0023`, `0024`, `0025`, `0026`, `0027` — amended where they said there is no routing.
-- `system/networking/stack/src/lib.rs`, `tests.rs` — `Config::router`, `Interface`, `Config::next_hop` and `Stack::next_hop`; `resolve` resolves the next hop; `configure` takes the router; `Stack::on_link` removed (its one caller now asks for the next hop); tests.
-- `system/networking/netd/src/main.rs`, `connections.rs` — the lease's router passed to the stack; `OPEN` refused by `next_hop`.
-- `system/utilities/ping`, `nc`, `fetch` (`src/main.rs`) — `no route` wording; `ping` documents off-link hosts.
-- `tools/netpeer/src/ip.rs`, `main.rs`, `services.rs`, `tcp.rs`, `http.rs` — the router: the far host `192.0.2.80` (ping, DNS, TCP and HTTP from its own address), checks of every frame's MAC, of ARP for off-link addresses, and of on-link packets sent to the router, `router: nothing at A, dropped`; `--dns`; `far.axiom.test`; tests.
-- `kernel/src/tests/route.rs` — new: the `route` case.
-- `kernel/src/tests/netd.rs`, `mod.rs`, `netclient.rs`, `proxy.rs`, `kernel/Cargo.toml` — `test-route`; `netd`'s no-route addresses.
-- `tools/qemu-env.sh`, `tools/run-qemu.sh` — `prepare_internet_args`, `--internet`.
-- `tools/test-serial.sh` — the `route` case and its peer's `--dns`; `ping`'s new steps.
-- `docs/invariants.md` — N8.
-- `README.md` — routing, `--internet`, the `route` case, `ping`'s description.
+- `docs/adr/0031-https-to-public-sites.md` — new: the review, the decisions, and the measurements.
+- `docs/adr/0029-tls-dependency-review-and-https.md` — amended (status line).
+- `system/networking/tls/src/lib.rs` — ECDSA P-256 and P-384 with SHA-256 or SHA-384, RSA PKCS#1 v1.5 and PSS (`ALGORITHMS`); handshake schemes by key; `MAX_CHAIN` 5; the `AXTA` v2 anchors file with name constraints (`MAX_ANCHORS` 160, 64 KiB); `config()`, what the guest offers (RSA added); re-exports for tests that drive the verifier.
+- `system/networking/tls/src/rsa.rs` — new: RSA verification on `crypto-bigint` (strict `RSAPublicKey`, `s < n`, PKCS#1 v1.5 by whole-encoding comparison, PSS per RFC 8017 §9.1.2).
+- `system/networking/tls/src/tests.rs`, `testdata/` — tests for the test roots, the RSA, P-384, and deep chains, P-384 handshake signatures, and the v2 format; seven public chains captured on 2026-10-17 (DER).
+- `system/networking/tls/Cargo.toml`, `Cargo.lock` — `p384` 0.13.1 and `crypto-bigint` 0.5.5 (normal); `p384` with `pkcs8` (tests).
+- `system/utilities/fetch/src/main.rs` — `tls_client::config`; an unparsable certificate message said plainly.
+- `protocols/kernel-abi/src/lib.rs` — `STACK_PAGES` 8 → 16, `MAX_PROGRAM_PAGES` 96 → 120.
+- `runtime/native/src/lib.rs`, `system/networking/netd/src/main.rs` — the 64 KiB stack in comments.
+- `tools/netpeer/src/tls.rs`, `main.rs`, `tcp.rs`, `Cargo.toml` — ports 4440–4445 (RSA, P-384, their bad signatures, the deep chain, six certificates); anchors of the three test roots, and `--write-anchors FILE --public` with Mozilla's store (`webpki-roots` 1.0.9); `ring` and `crypto-bigint` for tests.
+- `tools/netpeer/src/tls/rsa_tests.rs` — new: RSA against `ring`, hand-built malformed encodings signed with the raw private key, `s + n`, strict keys, a 2,049-bit modulus.
+- `tools/netpeer/src/tls/tests.rs` — the guest's client against the new ports; public chains against Mozilla's store; RSA-PSS handshake signatures.
+- `tools/netpeer/certs/` — `make.sh` makes only what is missing; new RSA, P-384, and deep-chain certificates and keys, `rsa-2049.key`, and the anchors (v2, three roots).
+- `kernel/src/tests/https.rs`, `tools/test-serial.sh` — two new checks in boot 1, and their expectations.
+- `tools/qemu-env.sh`, `tools/run-qemu.sh` — the `fat-web` disk kind (Mozilla's store and the test roots) for interactive sessions.
+- `docs/invariants.md` — N7 (algorithms, chains of five, the public store).
+- `README.md` — `fetch`, the peer's ports, `--internet` and the anchors, the `https` case.
 - `docs/status.md` — this ledger.
 
 ## Decisions
-All recorded in [ADR 0030](adr/0030-routing-and-user-networking.md):
-- **One default route,** from DHCP's lease, in `net-stack`; no routing table, redirects, or ICMP errors. ARP resolves next hops only.
-- **No route** for non-host addresses, and for anything off-link without an on-link router.
-- **The tests stay hermetic:** `netpeer` is the router, with one host behind it (TEST-NET-1), and checks that the guest routes.
-- **The real Internet only interactively,** through QEMU's user networking (`--internet`, IPv6 off, nothing inbound); no check needs the Internet.
-- **No new dependency,** and no change to the kernel, the ABI, or the service protocol (the next numbers stay syscall 30, error 21, kind 11, protocol operation 9, status 15).
+All recorded in [ADR 0031](adr/0031-https-to-public-sites.md):
+- **One suite and one group, unchanged:** all 35 measured sites accept them, and offering one group with its key share rules out HelloRetryRequest.
+- **P-384 from `p384` 0.13.1, RSA on `crypto-bigint` with our encoding checks:** no heap in user programs, 60 KB smaller than the `rsa` crate; cross-checked against `ring` and real chains.
+- **Mozilla's store through `webpki-roots` 1.0.9,** written to `/disk/etc/anchors` at disk build time (the interactive volumes), never compiled in; updated only deliberately. The tests keep the test roots alone.
+- **Up to 5 certificates;** the path's depth is bounded by them, and the stack is measured at that depth.
+- **Memory by measurement:** a 64 KiB user stack and 120-page programs (shared ABI constants, rule 9).
+- **Independent RSA in tests lives in `netpeer`,** because `tls-client`'s own test dependencies leak features into `fetch`'s build under per-package feature resolution.
+- **Dependencies (reviewed):** guest: `p384` 0.13.1, `crypto-bigint` 0.5.5 (already in the tree under `p256`); host: `webpki-roots` 1.0.9 (`netpeer`), `ring` 0.17.14 and `crypto-bigint` for `netpeer`'s tests.
 
 ## Known limitations
-- **Public HTTPS is refused:** every site tried sends 3–4 certificates, over the bound of two, and only the test CA is trusted (M27).
-- **No ICMP errors:** a router's "destination unreachable" is dropped as `Unsupported`, so a host nobody routes to times out rather than failing fast.
-- **One default route,** no check that off-link packets come from the router's MAC.
-- **Ping through `--internet` depends on the host:** QEMU forwards it through unprivileged ICMP sockets, which macOS allows and Linux allows only for groups in `net.ipv4.ping_group_range`. Only macOS was tried; replies show TTL 255, slirp's.
-- **Not observed on the real network:** a DHCP renewal (QEMU leases for a day), and a DNS answer over 512 bytes or truncated. Each is handled as host-tested (ADR 0025), but not seen against a real server.
-- **The smoke test depends on the Internet and on remote sites,** so it is not repeatable as a check (`neverssl.com` timed out from the host too).
-- **The stack's other limits stay** (ADR 0024–0026): IPv4 only, no fragments, a 4 KiB TCP window without scaling, 2 connections, DNS over UDP only, 60 s ARP entries.
-- **GitHub CI:** hasn't run M26 yet (not pushed).
+- **Handshake messages split across records are refused** (`embedded-tls` cannot reassemble them): www.facebook.com, www.instagram.com, www.whatsapp.com.
+- **One suite and one group:** a server that needs others (none of the 35 measured) is refused; TLS 1.2-only servers (badssl.com) are refused.
+- **Our RSA encoding checks are unaudited,** though cross-checked against `ring`, hand-built malformed encodings, and real chains.
+- **No revocation, Certificate Transparency, or Mozilla's distrust-after dates;** the store changes only when `webpki-roots` is updated deliberately. The anchors file is on a writable volume.
+- **Ed25519 is advertised** (by `embedded-tls`'s configuration, which cannot remove it) and refused.
+- **Larger memory for every program:** a 64 KiB stack and 120 pages, for `fetch`'s needs.
+- **The smoke test depends on the Internet and on remote sites,** so it is not repeatable as a check.
+- **GitHub CI:** hasn't run M27 yet (not pushed).
 
 ## Next milestone
-M27 — HTTPS to public sites, as specified in `docs/BUILD_SPEC.md`; not started.
+None is planned: the plan ends at M27 (0.5). `docs/BUILD_SPEC.md` is to be revised after M27 before any next milestone.
 
 ## Since M12: source layout (not a milestone)
 - **What changed:** the repository now follows the source layout in `docs/ARCHITECTURE.md` §13, and CI enforces it. No behavior changed.
@@ -153,3 +180,4 @@ M27 — HTTPS to public sites, as specified in `docs/BUILD_SPEC.md`; not started
 - M24 — wall-clock time and entropy for user space: complete (commit `f63d5d8`); `BUILD_SPEC.md` then revised for M24 lessons. M25 now begins with its dependency review (the guest's TLS library and cryptography, the user memory it needs, and `netpeer`'s TLS library and test certificates) in an ADR before any code, and stops and reports if nothing passes. Its acceptance adds refusing to connect without entropy or a valid clock, and an archive identical across hosts. M25 inherits `time` and `random` failing explicitly, the tests' pinned 2024-02-29 clock (which fixes the test certificates' windows), the 48-page program limit with `fetch` at about 11 pages, records reassembled from 255-byte messages, no external crate yet in a user program, and the next numbers (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on the pinned clock, one image on two machines, injected failures for hardware QEMU never fails, mutations that change nothing, new error codes, toolchain details, and the firmware's memory map.
 - M25 — TLS, certificate validation, and HTTPS: complete (commit `08db02c`); `BUILD_SPEC.md` then revised for M25 lessons, and the old M26 split: M26 is now Git objects and packs, parsed and verified offline by a host-tested library (after a review of SHA-1, inflate, the memory plan, and the object database format), and M27 the clone over HTTPS onto the disk; 0.4 is reached, and the later horizon is M26–M27. M26 inherits no Git primitive in the tree, a 96-page program limit of which TLS takes about 53 pages of code, HTTPS session code inside `fetch`, a `GET`-only `http-client`, small measured downloads, and unchanged next numbers (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on host-dependent crate metadata, run-time SIMD selection in RustCrypto, measuring a program's stack, a disk kind for extra test files, committed test keys, timers that tests never outlive, a QEMU that ignores SIGTERM, and checking free disk space. The plan was then revised again: Git is removed from it, M26 is now reaching the Internet (one default route through DHCP's router, `run-qemu.sh --internet` on QEMU's user networking, an off-link host behind `netpeer`'s router for the tests, and real-Internet checks only in the smoke test), and M27 HTTPS to public sites (a public root store, RSA and P-384, the suites real servers need); 0.5 is M26–M27, and nothing after M27 is planned yet.
 - M26 — reaching the Internet: routing and QEMU's user networking: complete (commit `f0fad03`); `BUILD_SPEC.md` then revised for M26 lessons. M27 inherits the real Internet only interactively (`--internet`), and measurements of what public sites send: six sites completed a handshake with the guest's one suite, group, and signature algorithm (no HelloRetryRequest), but send 3–4 certificates (over `MAX_CHAIN`, and refused by that count before the issuer is checked); every chain needs ECDSA P-384 (the intermediates are signed by P-384 roots), the cross-signed roots they also send are signed with RSA, and the deepest path has two intermediates, deeper than M25's stack measurement. M27's review now separates how many certificates are accepted from how deep a path may be, and orders the checks so an unknown issuer is reported as such. Next numbers unchanged (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on tests that asserted a missing capability, a peer playing several hosts, frame checks in the peer, measuring the real network before predicting it, and the Internet as smoke-only; the note on firmware frames before the guest corrected (seen on macOS too).
+- M27 — HTTPS to public sites: complete

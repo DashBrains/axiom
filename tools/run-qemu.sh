@@ -60,7 +60,7 @@ image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} | tail -n 1)"
 if ((keep_disk)) && [[ -f target/fat-disk.img ]]; then
     prepare_data_disk keep target/fat-disk.img "$image"
 else
-    prepare_data_disk fat-tls target/fat-disk.img "$image"
+    prepare_data_disk fat-web target/fat-disk.img "$image"
 fi
 
 prepare_firmware_vars target/ovmf-vars.fd

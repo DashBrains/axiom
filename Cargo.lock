@@ -661,12 +661,15 @@ dependencies = [
 name = "netpeer"
 version = "0.1.0"
 dependencies = [
+ "crypto-bigint",
  "http-client",
  "net-stack",
  "rand_core",
+ "ring",
  "rustls",
  "rustls-webpki",
  "tls-client",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -690,6 +693,18 @@ name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2",
+]
+
+[[package]]
+name = "p384"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
@@ -1002,9 +1017,11 @@ dependencies = [
 name = "tls-client"
 version = "0.1.0"
 dependencies = [
+ "crypto-bigint",
  "embedded-io",
  "embedded-tls",
  "p256",
+ "p384",
  "rand_core",
  "rustls-pki-types",
  "rustls-webpki",
@@ -1302,6 +1319,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

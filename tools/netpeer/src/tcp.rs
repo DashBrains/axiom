@@ -17,7 +17,7 @@
 //! | 2003 | on the first data, sends a segment far outside the guest's window, a RST outside it, an ACK of data never sent, and a RST in the window but not at its edge, then a valid `ok` and FIN |
 //! | 2004 | accepts with a zero window and never opens it (probes are refused) |
 //! | 80 | HTTP: one request, answered by path, then closes ([`crate::http`]) |
-//! | 443, 4431–4439 | TLS 1.3, one certificate behavior per port, with port 80's paths inside ([`crate::tls`]) |
+//! | 443, 4431–4445 | TLS 1.3, one certificate behavior per port, with port 80's paths inside ([`crate::tls`]) |
 //! | any other | refuses (RST) |
 //!
 //! Log lines: `tcp syn to P from G -> syn-ack (guest mss M)`, `tcp syn to

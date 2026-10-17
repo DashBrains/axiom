@@ -767,16 +767,19 @@ pub mod process {
 
     /// Top of the user stack (exclusive).
     pub const STACK_TOP: u64 = user::WINDOW_START + 0x80_0000;
-    /// Mapped stack pages below `STACK_TOP` (32 KiB); the page below them
-    /// is an unmapped guard. A TLS handshake needs 20–24 KiB (M25, ADR
-    /// 0029; 4 pages before).
-    pub const STACK_PAGES: u64 = 8;
+    /// Mapped stack pages below `STACK_TOP` (64 KiB); the page below them
+    /// is an unmapped guard. HTTPS through RSA keys and three
+    /// intermediates needs 44–48 KiB (M27, ADR 0031: 44 failed, 48
+    /// passed); a P-256 handshake 20–24 KiB (M25). 8 pages before, 4 first.
+    pub const STACK_PAGES: u64 = 16;
     /// The guard page and the stack: no program segment may touch it.
     pub const STACK_REGION: (u64, u64) =
         (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
-    /// Most pages a program's segments may use in total: 384 KiB, room for
-    /// `fetch` with TLS (M25, ADR 0029; 48 before).
-    pub const MAX_PROGRAM_PAGES: u64 = 96;
+    /// Most pages a program's segments may use in total: 480 KiB, room for
+    /// `fetch` with P-384, RSA, and the public trust anchors (114 pages;
+    /// M27, ADR 0031). 120, not 128, keeps the largest program file below
+    /// the RAM file system's 512 KiB per file. 96 before (M25), 48 first.
+    pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
     /// Handles `spawn` can pass (one per argument register).

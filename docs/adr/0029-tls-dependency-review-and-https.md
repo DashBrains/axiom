@@ -1,6 +1,6 @@
 # ADR 0029: TLS: the dependency review, and HTTPS in `fetch`
 
-- Status: accepted (M25)
+- Status: accepted (M25); amended by ADR 0031 (M27: public sites, P-384 and RSA, the public store, chains of five, a 64 KiB stack, 120-page programs)
 - Date: 2026-10-06
 
 ## Context

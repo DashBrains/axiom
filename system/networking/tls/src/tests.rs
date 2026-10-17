@@ -22,6 +22,16 @@ const EXPIRED: &[u8] = include_bytes!("../../../../tools/netpeer/certs/expired.d
 const NOT_YET_VALID: &[u8] = include_bytes!("../../../../tools/netpeer/certs/not-yet-valid.der");
 const UNKNOWN_ISSUER: &[u8] = include_bytes!("../../../../tools/netpeer/certs/unknown-issuer.der");
 const NOT_A_CA: &[u8] = include_bytes!("../../../../tools/netpeer/certs/not-a-ca.der");
+const OTHER_CA: &[u8] = include_bytes!("../../../../tools/netpeer/certs/other-ca.der");
+const RSA_INTERMEDIATE: &[u8] =
+    include_bytes!("../../../../tools/netpeer/certs/rsa-intermediate.der");
+const RSA_VALID: &[u8] = include_bytes!("../../../../tools/netpeer/certs/rsa-valid.der");
+const P384_VALID: &[u8] = include_bytes!("../../../../tools/netpeer/certs/p384-valid.der");
+const P384_VALID_KEY: &[u8] = include_bytes!("../../../../tools/netpeer/certs/p384-valid.key");
+const DEEP_RSA_1: &[u8] = include_bytes!("../../../../tools/netpeer/certs/deep-rsa-1.der");
+const DEEP_RSA_2: &[u8] = include_bytes!("../../../../tools/netpeer/certs/deep-rsa-2.der");
+const DEEP_P384: &[u8] = include_bytes!("../../../../tools/netpeer/certs/deep-p384.der");
+const DEEP_VALID: &[u8] = include_bytes!("../../../../tools/netpeer/certs/deep-valid.der");
 
 /// The tests' pinned clock, a few seconds after boot (ADR 0028).
 const PINNED: u64 = 1_709_208_005;
@@ -50,12 +60,75 @@ fn check(chain: &[&[u8]], name: &str, now: u64) -> Result<(), Option<Refusal>> {
 }
 
 #[test]
-fn the_committed_anchors_are_the_test_ca() {
+fn the_committed_anchors_are_the_three_test_roots() {
     let anchors = anchors();
-    assert_eq!(anchors.len(), 1);
-    // The CA validates its own leaf: the anchor is `ca`.
+    assert_eq!(anchors.len(), 3);
+    assert!(
+        anchors
+            .iter()
+            .all(|anchor| anchor.name_constraints.is_none())
+    );
+    // Each root validates its own leaf.
     assert_eq!(check(&[VALID], "peer.axiom.test", PINNED), Ok(()));
+    assert_eq!(
+        check(&[RSA_VALID, RSA_INTERMEDIATE], "peer.axiom.test", PINNED),
+        Ok(())
+    );
+    assert_eq!(check(&[P384_VALID], "peer.axiom.test", PINNED), Ok(()));
     assert!(CA.len() > 100);
+}
+
+#[test]
+fn rsa_p384_and_deep_chains_are_accepted_and_damage_refused() {
+    let at = |chain: &[&[u8]]| check(chain, "peer.axiom.test", PINNED);
+    let deep = [DEEP_VALID, DEEP_P384, DEEP_RSA_2, DEEP_RSA_1, OTHER_CA];
+    // Five certificates, three intermediates on the path, one unused.
+    assert_eq!(at(&deep), Ok(()));
+    assert_eq!(at(&deep[..4]), Ok(()), "without the unused one");
+    assert_eq!(
+        at(&[deep.as_slice(), &[CA]].concat()),
+        Err(Some(Refusal::Chain))
+    );
+    // A missing link leaves no path: the issuer is reported.
+    assert_eq!(
+        at(&[DEEP_VALID, DEEP_P384, DEEP_RSA_2]),
+        Err(Some(Refusal::UnknownIssuer))
+    );
+    assert_eq!(at(&[RSA_VALID]), Err(Some(Refusal::UnknownIssuer)));
+    let forged = |der: &[u8]| {
+        let mut der = der.to_vec();
+        *der.last_mut().unwrap() ^= 1;
+        der
+    };
+    assert_eq!(
+        at(&[&forged(RSA_VALID), RSA_INTERMEDIATE]),
+        Err(Some(Refusal::CertificateSignature))
+    );
+    assert_eq!(
+        at(&[RSA_VALID, &forged(RSA_INTERMEDIATE)]),
+        Err(Some(Refusal::CertificateSignature))
+    );
+    assert_eq!(
+        at(&[&forged(P384_VALID)]),
+        Err(Some(Refusal::CertificateSignature))
+    );
+    assert_eq!(
+        at(&[DEEP_VALID, &forged(DEEP_P384), DEEP_RSA_2, DEEP_RSA_1]),
+        Err(Some(Refusal::CertificateSignature))
+    );
+    // Names and windows apply to every algorithm.
+    assert_eq!(
+        check(&[P384_VALID], "other.axiom.test", PINNED),
+        Err(Some(Refusal::WrongName))
+    );
+    assert_eq!(
+        check(
+            &[RSA_VALID, RSA_INTERMEDIATE],
+            "peer.axiom.test",
+            2_082_758_401
+        ),
+        Err(Some(Refusal::Expired))
+    );
 }
 
 #[test]
@@ -119,7 +192,7 @@ fn every_bad_certificate_is_refused_by_reason() {
     );
     assert_eq!(at(&[], "peer.axiom.test"), Err(Some(Refusal::Chain)));
     assert_eq!(
-        at(&[VALID; 3], "peer.axiom.test"),
+        at(&[VALID; MAX_CHAIN + 1], "peer.axiom.test"),
         Err(Some(Refusal::Chain))
     );
     assert_eq!(at(&[VALID], "not a name"), Err(Some(Refusal::BadName)));
@@ -218,54 +291,170 @@ fn the_handshake_signature_must_match_the_certificate_and_transcript() {
         verify(signature.as_bytes(), SignatureScheme::Ed25519, &transcript),
         Err(Some(Refusal::Scheme))
     );
+    // Another curve's scheme with this key.
+    assert_eq!(
+        verify(
+            signature.as_bytes(),
+            SignatureScheme::EcdsaSecp384r1Sha384,
+            &transcript
+        ),
+        Err(Some(Refusal::Scheme))
+    );
+}
+
+/// The `CertificateVerify` message for `transcript` (RFC 8446 §4.4.3).
+fn verify_message(transcript: &Sha256) -> Vec<u8> {
+    let mut message = vec![0x20u8; 64];
+    message.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+    message.extend_from_slice(&transcript.clone().finalize());
+    message
+}
+
+/// The verifier's answer to `signature` under `scheme`, after `chain`.
+fn handshake(
+    chain: &[&[u8]],
+    scheme: SignatureScheme,
+    signature: &[u8],
+) -> Result<(), Option<Refusal>> {
+    let anchors = anchors();
+    let mut transcript = Sha256::new();
+    transcript.update(b"the handshake so far");
+    let mut verifier = Verifier::new(&anchors, PINNED);
+    assert!(verifier.expect_name("peer.axiom.test"));
+    let mut certificate = CertificateRef::with_context(&[]);
+    for der in chain {
+        certificate
+            .entries
+            .push(CertificateEntryRef::X509(der))
+            .unwrap();
+    }
+    verifier
+        .verify_certificate(&transcript, certificate)
+        .unwrap();
+    verifier
+        .verify_signature(CertificateVerifyRef {
+            signature_scheme: scheme,
+            signature,
+        })
+        .map_err(|_| verifier.refusal())
+}
+
+#[test]
+fn p384_handshake_signatures_are_checked() {
+    let mut transcript = Sha256::new();
+    transcript.update(b"the handshake so far");
+    let message = verify_message(&transcript);
+    let damage = |signature: &[u8]| {
+        let mut damaged = signature.to_vec();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        damaged
+    };
+    // P-384 with SHA-384.
+    let key = p384::ecdsa::SigningKey::from_pkcs8_der(P384_VALID_KEY).unwrap();
+    let signature: p384::ecdsa::DerSignature = key.sign(&message);
+    let p384 = [P384_VALID];
+    let scheme = SignatureScheme::EcdsaSecp384r1Sha384;
+    assert_eq!(handshake(&p384, scheme, signature.as_bytes()), Ok(()));
+    assert_eq!(
+        handshake(&p384, scheme, &damage(signature.as_bytes())),
+        Err(Some(Refusal::HandshakeSignature))
+    );
+    assert_eq!(
+        handshake(
+            &p384,
+            SignatureScheme::EcdsaSecp256r1Sha256,
+            signature.as_bytes()
+        ),
+        Err(Some(Refusal::Scheme))
+    );
+    // RSA-PSS is checked in `netpeer`'s tests, against the `rsa` crate.
+    assert_eq!(
+        handshake(
+            &p384,
+            SignatureScheme::RsaPssRsaeSha256,
+            signature.as_bytes()
+        ),
+        Err(Some(Refusal::Scheme))
+    );
 }
 
 #[test]
 fn the_anchors_format_round_trips_and_refuses_damage() {
-    let mut out = [0u8; MAX_ANCHORS_FILE];
-    let n = encode_anchors(&[(b"subject", b"key"), (b"s2", b"k2")], &mut out).unwrap();
+    let anchor =
+        |subject: &'static [u8], key: &'static [u8], constraints: Option<&'static [u8]>| {
+            TrustAnchor {
+                subject: Der::from_slice(subject),
+                subject_public_key_info: Der::from_slice(key),
+                name_constraints: constraints.map(Der::from_slice),
+            }
+        };
+    let mut out = vec![0u8; MAX_ANCHORS_FILE];
+    let n = encode_anchors(
+        &[
+            anchor(b"subject", b"key", None),
+            anchor(b"s2", b"k2", Some(b"nc")),
+        ],
+        &mut out,
+    )
+    .unwrap();
     let mut anchors = [NO_ANCHOR; MAX_ANCHORS];
     assert_eq!(parse_anchors(&out[..n], &mut anchors), Ok(2));
     assert_eq!(anchors[1].subject.as_ref(), b"s2");
     assert_eq!(anchors[0].subject_public_key_info.as_ref(), b"key");
+    assert_eq!(anchors[0].name_constraints, None);
+    assert_eq!(
+        anchors[1].name_constraints.as_ref().map(|c| c.as_ref()),
+        Some(&b"nc"[..])
+    );
     let good = out[..n].to_vec();
     let refused = |bytes: &[u8]| {
         let mut anchors = [NO_ANCHOR; MAX_ANCHORS];
         parse_anchors(bytes, &mut anchors).unwrap_err()
     };
     assert_eq!(refused(b""), AnchorsError::NotAnchors);
-    assert_eq!(refused(b"AXTB\x01\x01"), AnchorsError::NotAnchors);
+    assert_eq!(refused(b"AXTB\x02\x01\x00"), AnchorsError::NotAnchors);
     let mut version = good.clone();
-    version[4] = 2;
-    assert_eq!(refused(&version), AnchorsError::NotAnchors);
-    for count in [0u8, 5] {
+    version[4] = 1;
+    assert_eq!(refused(&version), AnchorsError::NotAnchors, "version 1");
+    for count in [0u16, MAX_ANCHORS as u16 + 1] {
         let mut bad = good.clone();
-        bad[5] = count;
+        bad[5..7].copy_from_slice(&count.to_le_bytes());
         assert_eq!(refused(&bad), AnchorsError::BadCount);
     }
+    // More anchors than room given.
+    let mut small = [NO_ANCHOR; 1];
+    assert_eq!(
+        parse_anchors(&good, &mut small),
+        Err(AnchorsError::BadCount)
+    );
     let mut more = good.clone();
     more[5] = 3;
     assert_eq!(refused(&more), AnchorsError::Malformed);
     let mut trailing = good.clone();
     trailing.push(0);
     assert_eq!(refused(&trailing), AnchorsError::Malformed);
-    for cut in 6..good.len() {
+    for cut in 7..good.len() {
         assert_eq!(
             refused(&good[..cut]),
             AnchorsError::Malformed,
             "cut at {cut}"
         );
     }
-    let mut empty_field = good.clone();
-    empty_field[6] = 0;
-    empty_field[7] = 0;
-    assert_eq!(refused(&empty_field), AnchorsError::Malformed);
+    // An empty subject or key is refused; empty constraints are none.
+    let mut empty_subject = good.clone();
+    empty_subject[7..9].copy_from_slice(&[0, 0]);
+    assert_eq!(refused(&empty_subject), AnchorsError::Malformed);
     assert_eq!(
         refused(&vec![0; MAX_ANCHORS_FILE + 1]),
         AnchorsError::TooLarge
     );
     assert_eq!(encode_anchors(&[], &mut out), None);
-    let pair: (&[u8], &[u8]) = (b"a", b"b");
-    assert_eq!(encode_anchors(&[pair; 5], &mut out), None);
-    assert_eq!(encode_anchors(&[(b"a", b"b")], &mut [0u8; 8]), None);
+    assert_eq!(encode_anchors(&[anchor(b"", b"k", None)], &mut out), None);
+    let many = vec![anchor(b"a", b"b", None); MAX_ANCHORS + 1];
+    assert_eq!(encode_anchors(&many, &mut out), None);
+    assert_eq!(
+        encode_anchors(&[anchor(b"a", b"b", None)], &mut [0u8; 8]),
+        None
+    );
 }

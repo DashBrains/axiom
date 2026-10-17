@@ -5,7 +5,7 @@
 //! no host network, the same on macOS and Linux.
 //!
 //! Usage: `netpeer --listen ADDR --guest ADDR --log FILE [--seconds N] [--lease N]
-//! [--dns A.B.C.D]`
+//! [--dns A.B.C.D]`, or `netpeer --write-anchors FILE [--public]`
 //!
 //! Test frames use the IEEE local-experimental EtherType 0x88B5. The first
 //! payload byte is a command:
@@ -188,11 +188,18 @@ fn header(guest: [u8; 6]) -> Vec<u8> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    // Regenerates `certs/anchors` from `certs/ca.der` (certs/make.sh).
-    if let [flag, path] = args
+    // Writes the guest's anchors: the test roots (`certs/anchors`, by
+    // certs/make.sh), or with `--public` Mozilla's store too (the
+    // interactive sessions' volume; ADR 0031).
+    if let Some((flag, rest)) = args.split_first()
         && flag == "--write-anchors"
     {
-        let anchors = tls::anchors_file()?;
+        let (path, public) = match rest {
+            [path] => (path, false),
+            [path, public] if public == "--public" => (path, true),
+            _ => return Err("usage: netpeer --write-anchors FILE [--public]".into()),
+        };
+        let anchors = tls::anchors_file(public)?;
         return std::fs::write(path, anchors).map_err(|e| format!("{path}: {e}"));
     }
     let mut listen = None;
