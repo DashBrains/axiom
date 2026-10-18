@@ -36,6 +36,8 @@
 //! - **Not here:** congestion control beyond the retransmission backoff,
 //!   selective acknowledgement, window scaling, timestamps, urgent data.
 
+use core::ops::ControlFlow;
+
 use net_protocol::DropReason;
 
 use crate::ipv4::{PROTOCOL_TCP, checksum_of};
@@ -124,9 +126,11 @@ pub fn parse(
     if flags & (SYN | FIN) == SYN | FIN {
         return Err(DropReason::Malformed);
     }
+
     let word = |at: usize| u16::from_be_bytes([fixed[at], fixed[at + 1]]);
     let long =
         |at: usize| u32::from_be_bytes([fixed[at], fixed[at + 1], fixed[at + 2], fixed[at + 3]]);
+
     Ok(Segment {
         source_port: word(0),
         destination_port: word(2),
@@ -191,6 +195,7 @@ pub fn write(
     let options = if header.mss.is_some() { 4 } else { 0 };
     let length = HEADER + options + payload.len();
     let out = out.get_mut(..length)?;
+
     out[0..2].copy_from_slice(&header.source_port.to_be_bytes());
     out[2..4].copy_from_slice(&header.destination_port.to_be_bytes());
     out[4..8].copy_from_slice(&header.seq.to_be_bytes());
@@ -203,6 +208,7 @@ pub fn write(
         out[20..24].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
     }
     out[HEADER + options..].copy_from_slice(payload);
+
     let sum = checksum_of(&[&pseudo_header(source, destination, length), out]);
     out[16..18].copy_from_slice(&sum.to_be_bytes());
     Some(length)
@@ -500,6 +506,7 @@ impl Connection {
         if !synchronized {
             return None;
         }
+
         let header = self.header(self.snd_nxt, RST | ACK, None);
         self.emit(out, &header, 0, 0)
     }
@@ -533,7 +540,9 @@ impl Connection {
         let n = self
             .tx
             .peek(offset, &mut payload[..length.min(MSS as usize)]);
+
         let written = write(out, self.local, self.remote, header, &payload[..n])?;
+
         self.counters.segments_out += 1;
         Some(written)
     }
@@ -553,65 +562,79 @@ impl Connection {
     /// Writes the next segment to send, if any: a retransmission, the SYN,
     /// data, a FIN, or an ACK. Call it until it returns `None`.
     pub fn poll(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
-        if let Some(at) = self.timer
-            && now >= at
-        {
-            self.timer = None;
-            if self.state == State::TimeWait {
-                self.state = State::Closed;
-                return None;
-            }
-            if self.snd_una != self.snd_nxt {
-                self.retries += 1;
-                if self.retries > MAX_RETRIES {
-                    self.fail(Error::TimedOut);
-                    return None;
-                }
-                self.counters.retransmissions += 1;
-                self.rto = (self.rto * 2).min(MAX_RTO);
-                // Go back to the oldest unacknowledged byte (a probe, if
-                // the window is still closed).
-                self.snd_nxt = self.snd_una;
-                self.fin_sent = false;
-                self.probe_due = self.snd_wnd == 0;
-            } else {
-                // The persist timer: the window is closed.
-                self.probe_due = true;
-            }
+        if self.timer.is_some_and(|at| now >= at) {
+            self.fire_timer();
         }
+
         match self.state {
-            State::Closed => return None,
-            // Only the ACK of the peer's FIN (or of its retransmission).
-            State::TimeWait => {
-                if !self.ack_due {
-                    return None;
-                }
-                self.ack_due = false;
-                let header = self.header(self.snd_nxt, ACK, None);
-                return self.emit(out, &header, 0, 0);
-            }
-            State::SynSent => {
-                if self.snd_nxt != self.iss {
-                    return None;
-                }
-                let header = self.header(self.iss, SYN, Some(MSS));
-                self.snd_nxt = self.iss.wrapping_add(1);
-                self.arm(now);
-                return self.emit(out, &header, 0, 0);
-            }
-            _ => {}
+            State::Closed => None,
+            State::TimeWait => self.poll_time_wait(out),
+            State::SynSent => self.poll_syn(now, out),
+            State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::Closing
+            | State::CloseWait
+            | State::LastAck => self.poll_synchronized(now, out),
         }
-        // Data the peer's window allows.
-        let in_flight =
-            self.snd_nxt.wrapping_sub(self.snd_una) as usize - usize::from(self.fin_sent);
+    }
+
+    /// The retransmission timer, or `TIME-WAIT`, has run out.
+    fn fire_timer(&mut self) {
+        self.timer = None;
+
+        if self.state == State::TimeWait {
+            self.state = State::Closed;
+            return;
+        }
+        if self.snd_una == self.snd_nxt {
+            // The persist timer: the window is closed.
+            self.probe_due = true;
+            return;
+        }
+
+        self.retries += 1;
+        if self.retries > MAX_RETRIES {
+            self.fail(Error::TimedOut);
+            return;
+        }
+        self.counters.retransmissions += 1;
+        self.rto = (self.rto * 2).min(MAX_RTO);
+
+        // Go back to the oldest unacknowledged byte (a probe, if the window
+        // is still closed).
+        self.snd_nxt = self.snd_una;
+        self.fin_sent = false;
+        self.probe_due = self.snd_wnd == 0;
+    }
+
+    /// Only the ACK of the peer's FIN (or of its retransmission).
+    fn poll_time_wait(&mut self, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
+        if !self.ack_due {
+            return None;
+        }
+
+        self.ack_due = false;
+        let header = self.header(self.snd_nxt, ACK, None);
+        self.emit(out, &header, 0, 0)
+    }
+
+    fn poll_syn(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
+        if self.snd_nxt != self.iss {
+            return None;
+        }
+
+        let header = self.header(self.iss, SYN, Some(MSS));
+        self.snd_nxt = self.iss.wrapping_add(1);
+        self.arm(now);
+        self.emit(out, &header, 0, 0)
+    }
+
+    fn poll_synchronized(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
+        let in_flight = self.data_in_flight();
         let unsent = self.tx.len.saturating_sub(in_flight);
-        let window = (self.snd_una.wrapping_add(self.snd_wnd)).wrapping_sub(self.snd_nxt) as i32;
-        let allowed = (window.max(0) as usize).min(usize::from(self.mss));
-        let mut length = unsent.min(allowed);
-        // A closed window: one byte, as a probe, when the timer said so.
-        if length == 0 && unsent > 0 && self.snd_wnd == 0 && self.probe_due {
-            length = 1;
-        }
+        let length = self.sendable(unsent);
+
         if length > 0 && !self.fin_sent {
             let flags = ACK | if length == unsent { PSH } else { 0 };
             let header = self.header(self.snd_nxt, flags, None);
@@ -625,31 +648,68 @@ impl Connection {
             self.arm(now);
             return self.emit(out, &header, in_flight, length);
         }
+
         // Data waits on a closed window with nothing in flight: the
         // persist timer.
         if unsent > 0 && self.snd_wnd == 0 && self.snd_una == self.snd_nxt {
             self.arm(now);
         }
+
         if self.fin_pending && !self.fin_sent && unsent == 0 {
-            let header = self.header(self.snd_nxt, FIN | ACK, None);
-            self.snd_nxt = self.snd_nxt.wrapping_add(1);
-            self.fin_sent = true;
-            self.state = match self.state {
-                State::CloseWait | State::LastAck => State::LastAck,
-                State::Closing => State::Closing,
-                State::FinWait2 => State::FinWait2,
-                _ => State::FinWait1,
-            };
-            self.ack_due = false;
-            self.arm(now);
-            return self.emit(out, &header, 0, 0);
+            return self.poll_fin(now, out);
         }
+
         if self.ack_due {
             self.ack_due = false;
             let header = self.header(self.snd_nxt, ACK, None);
             return self.emit(out, &header, 0, 0);
         }
+
         None
+    }
+
+    fn poll_fin(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
+        let header = self.header(self.snd_nxt, FIN | ACK, None);
+        self.snd_nxt = self.snd_nxt.wrapping_add(1);
+        self.fin_sent = true;
+        self.state = match self.state {
+            State::CloseWait | State::LastAck => State::LastAck,
+            State::Closing => State::Closing,
+            State::FinWait2 => State::FinWait2,
+            _ => State::FinWait1,
+        };
+        self.ack_due = false;
+        self.arm(now);
+        self.emit(out, &header, 0, 0)
+    }
+
+    /// Whether our FIN has been sent and not yet acknowledged. It then
+    /// occupies the last sequence number in flight; once acknowledged
+    /// (`fin_sent` stays set), it occupies none.
+    fn fin_outstanding(&self) -> bool {
+        self.fin_sent && self.snd_una != self.snd_nxt
+    }
+
+    /// Bytes of the send buffer sent and not yet acknowledged.
+    fn data_in_flight(&self) -> usize {
+        let sequence_space = self.snd_nxt.wrapping_sub(self.snd_una);
+        let data = sequence_space - u32::from(self.fin_outstanding());
+        usize::try_from(data).unwrap_or(usize::MAX)
+    }
+
+    /// How much of the `unsent` bytes the peer's window and the MSS allow
+    /// now.
+    fn sendable(&self, unsent: usize) -> usize {
+        let window = (self.snd_una.wrapping_add(self.snd_wnd)).wrapping_sub(self.snd_nxt) as i32;
+        let allowed = (window.max(0) as usize).min(usize::from(self.mss));
+        let length = unsent.min(allowed);
+
+        // A closed window: one byte, as a probe, when the timer said so.
+        if length == 0 && unsent > 0 && self.snd_wnd == 0 && self.probe_due {
+            return 1;
+        }
+
+        length
     }
 
     /// Whether the segment falls in the receive window (RFC 9293's four
@@ -704,6 +764,7 @@ impl Connection {
             // No simultaneous open.
             return self.invalid(false);
         }
+
         self.rcv_nxt = segment.seq.wrapping_add(1);
         self.snd_una = segment.ack;
         self.mss = segment.mss.unwrap_or(DEFAULT_MSS).clamp(64, MSS);
@@ -723,92 +784,128 @@ impl Connection {
             return self.invalid(flags & RST == 0);
         }
         if flags & RST != 0 {
-            if segment.seq == self.rcv_nxt {
-                match self.state {
-                    State::TimeWait | State::LastAck | State::Closing => {
-                        self.state = State::Closed;
-                        self.timer = None;
-                    }
-                    _ => self.fail(Error::Reset),
-                }
-            } else {
-                // RFC 5961: an in-window RST elsewhere gets a challenge ACK.
-                self.invalid(true);
-            }
-            return;
+            return self.receive_rst(segment);
         }
         if flags & SYN != 0 || flags & ACK == 0 {
             return self.invalid(flags & SYN != 0);
         }
-        // Acknowledgement.
-        if before(self.snd_nxt, segment.ack) {
-            // Acknowledges what was never sent.
+
+        if self.receive_ack(segment, now).is_break() {
+            return;
+        }
+        self.update_send_window(segment);
+        if self.receive_payload(segment).is_break() {
+            return;
+        }
+        self.receive_fin(segment, now);
+    }
+
+    fn receive_rst(&mut self, segment: &Segment<'_>) {
+        if segment.seq != self.rcv_nxt {
+            // RFC 5961: an in-window RST elsewhere gets a challenge ACK.
             return self.invalid(true);
         }
-        if before(self.snd_una, segment.ack) {
-            let acked = segment.ack.wrapping_sub(self.snd_una) as usize;
-            let fin_acked = self.fin_sent && segment.ack == self.snd_nxt;
-            self.tx.consume(acked - usize::from(fin_acked));
-            self.snd_una = segment.ack;
-            self.retries = 0;
-            self.rto = FIRST_RTO;
-            self.timer = (self.snd_una != self.snd_nxt).then_some(now + self.rto);
-            if fin_acked {
-                match self.state {
-                    State::FinWait1 => self.state = State::FinWait2,
-                    State::Closing => self.enter_time_wait(now),
-                    State::LastAck => {
-                        self.state = State::Closed;
-                        self.timer = None;
-                        return;
-                    }
-                    _ => {}
-                }
+
+        match self.state {
+            State::TimeWait | State::LastAck | State::Closing => {
+                self.state = State::Closed;
+                self.timer = None;
             }
+            _ => self.fail(Error::Reset),
         }
-        if before(self.snd_wl1, segment.seq)
-            || (self.snd_wl1 == segment.seq && !before(segment.ack, self.snd_wl2))
-        {
+    }
+
+    /// Takes the acknowledgement; `Break` if nothing more of the segment is
+    /// to be processed.
+    fn receive_ack(&mut self, segment: &Segment<'_>, now: Ticks) -> ControlFlow<()> {
+        if before(self.snd_nxt, segment.ack) {
+            // Acknowledges what was never sent.
+            self.invalid(true);
+            return ControlFlow::Break(());
+        }
+        if !before(self.snd_una, segment.ack) {
+            return ControlFlow::Continue(());
+        }
+
+        let acked = segment.ack.wrapping_sub(self.snd_una) as usize;
+        let fin_acked = self.fin_sent && segment.ack == self.snd_nxt;
+        self.tx.consume(acked - usize::from(fin_acked));
+        self.snd_una = segment.ack;
+        self.retries = 0;
+        self.rto = FIRST_RTO;
+        self.timer = (self.snd_una != self.snd_nxt).then_some(now + self.rto);
+        if !fin_acked {
+            return ControlFlow::Continue(());
+        }
+
+        match self.state {
+            State::FinWait1 => self.state = State::FinWait2,
+            State::Closing => self.enter_time_wait(now),
+            State::LastAck => {
+                self.state = State::Closed;
+                self.timer = None;
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn update_send_window(&mut self, segment: &Segment<'_>) {
+        let newer = before(self.snd_wl1, segment.seq)
+            || (self.snd_wl1 == segment.seq && !before(segment.ack, self.snd_wl2));
+        if newer {
             self.snd_wnd = u32::from(segment.window);
             self.snd_wl1 = segment.seq;
             self.snd_wl2 = segment.ack;
         }
-        // Data, in order only.
-        let mut end = segment.seq;
-        if !segment.payload.is_empty()
-            && matches!(
-                self.state,
-                State::Established | State::FinWait1 | State::FinWait2
-            )
-        {
-            if before(self.rcv_nxt, segment.seq) {
-                // A gap: dropped, and the expected byte asked for again.
-                return self.invalid(true);
-            }
-            let skip = self.rcv_nxt.wrapping_sub(segment.seq) as usize;
-            let data = segment.payload.get(skip..).unwrap_or(&[]);
-            let taken = self.rx.push(data);
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(taken as u32);
-            self.counters.bytes_received += taken as u32;
-            self.ack_due = true;
-            if taken < data.len() {
-                // Cut at the window: a FIN after it waits.
-                return;
-            }
-            end = segment.seq.wrapping_add(segment.payload.len() as u32);
-        } else if !segment.payload.is_empty() {
-            end = segment.seq.wrapping_add(segment.payload.len() as u32);
+    }
+
+    /// Takes the data, in order only; `Break` if a FIN in the segment cannot
+    /// be taken yet (a gap, or the data was cut at the window).
+    fn receive_payload(&mut self, segment: &Segment<'_>) -> ControlFlow<()> {
+        let accepts_data = matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        );
+        if segment.payload.is_empty() || !accepts_data {
+            return ControlFlow::Continue(());
         }
-        if flags & FIN != 0 && end == self.rcv_nxt && !self.peer_fin {
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            self.peer_fin = true;
-            self.ack_due = true;
-            match self.state {
-                State::Established => self.state = State::CloseWait,
-                State::FinWait1 => self.state = State::Closing,
-                State::FinWait2 => self.enter_time_wait(now),
-                _ => {}
-            }
+
+        if before(self.rcv_nxt, segment.seq) {
+            // A gap: dropped, and the expected byte asked for again.
+            self.invalid(true);
+            return ControlFlow::Break(());
+        }
+
+        let skip = self.rcv_nxt.wrapping_sub(segment.seq) as usize;
+        let data = segment.payload.get(skip..).unwrap_or(&[]);
+        let taken = self.rx.push(data);
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(taken as u32);
+        self.counters.bytes_received += taken as u32;
+        self.ack_due = true;
+
+        if taken < data.len() {
+            // Cut at the window: a FIN after it waits.
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn receive_fin(&mut self, segment: &Segment<'_>, now: Ticks) {
+        let end = segment.seq.wrapping_add(segment.payload.len() as u32);
+        if segment.flags & FIN == 0 || end != self.rcv_nxt || self.peer_fin {
+            return;
+        }
+
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.peer_fin = true;
+        self.ack_due = true;
+        match self.state {
+            State::Established => self.state = State::CloseWait,
+            State::FinWait1 => self.state = State::Closing,
+            State::FinWait2 => self.enter_time_wait(now),
+            _ => {}
         }
     }
 

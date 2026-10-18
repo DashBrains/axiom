@@ -495,6 +495,37 @@ fn an_active_close_goes_through_fin_wait_and_time_wait() {
 }
 
 #[test]
+fn a_connection_half_closed_by_us_still_acknowledges_the_peers_data() {
+    let mut c = established(1000, 4000);
+    c.shutdown();
+    let fin = drain(&mut c, 2);
+    assert_eq!(fin.len(), 1);
+    assert_eq!((fin[0].flags, fin[0].seq), (FIN | ACK, 1001));
+    feed(&mut c, &peer(IRS + 1, 1002, ACK, 4000, &[], b""), 3);
+    assert_eq!(c.state(), State::FinWait2);
+    assert_eq!(c.next_deadline(), None, "our FIN is acknowledged");
+
+    // Nothing is outstanding, so nothing is sent, now or later.
+    assert!(drain(&mut c, 3).is_empty());
+    assert!(drain(&mut c, 3 + 10 * MAX_RTO).is_empty());
+
+    // The peer may keep sending: its data is acknowledged, none of ours
+    // is repeated.
+    feed(
+        &mut c,
+        &peer(IRS + 1, 1002, ACK, 4000, &[], b"still open"),
+        4,
+    );
+    let acks = drain(&mut c, 4);
+    assert_eq!(acks.len(), 1);
+    assert_eq!((acks[0].flags, acks[0].seq), (ACK, 1002));
+    assert_eq!(acks[0].ack, IRS + 11);
+    assert!(acks[0].payload.is_empty());
+    assert_eq!(c.state(), State::FinWait2);
+    assert_eq!(c.counters().retransmissions, 0);
+}
+
+#[test]
 fn a_passive_close_and_a_simultaneous_one() {
     let mut c = established(1000, 4000);
     feed(
