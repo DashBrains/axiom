@@ -499,10 +499,21 @@ impl KernelPageTable {
 /// `root` must be the kernel's own table or a live address space whose
 /// kernel half matches the kernel's, so the running code, stack, and data
 /// stay mapped across the switch.
+///
+/// # Panics
+///
+/// If `root` is not a frame-aligned physical address. Every root comes from
+/// `create_address_space` or is the kernel's own (P7), so this means the
+/// scheduler's state is corrupt; carrying on would validate user pointers
+/// against an address space that is not the active one.
 pub unsafe fn switch_root(root: u64) {
-    let Ok(frame) = PhysFrame::from_start_address(PhysAddr::new_truncate(root)) else {
-        return;
+    let frame = PhysAddr::try_new(root)
+        .ok()
+        .and_then(|phys| PhysFrame::from_start_address(phys).ok());
+    let Some(frame) = frame else {
+        panic!("switch_root: {root:#x} is not a page-table frame (P7)");
     };
+
     let (current, flags) = Cr3::read();
     if current != frame {
         // SAFETY: forwarded from this function's contract; writing CR3
