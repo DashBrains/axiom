@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use super::*;
 
 /// A fake function: 64 config dwords, plus the size of each BAR (0 = none),
-/// so writing all-ones to a BAR reads back its size mask.
+/// so writing all-ones to a BAR reads back its size mask. The size of a
+/// 64-bit BAR sits in its lower slot.
 #[derive(Clone)]
 struct FakeFunction {
     regs: [u32; 64],
@@ -47,6 +48,7 @@ impl FakeConfig {
         let mut regs = [0u32; 64];
         regs[0] = (u32::from(id) << 16) | u32::from(vendor);
         regs[2] = class << 8;
+
         self.functions.insert(
             (bus, device, function),
             FakeFunction {
@@ -72,27 +74,28 @@ impl ConfigSpace for FakeConfig {
             return;
         };
         let index = usize::from(offset / 4);
-        if (4..10).contains(&index) && value == u32::MAX {
-            self.command_during_probe.push(function.regs[1] as u16);
-            let bar = index - 4;
-            let low_bits = function.regs[index] & 0xf;
-            let is_upper = function.is_upper_half(bar);
-            function.regs[index] = if is_upper {
-                let size = function.bar_sizes[bar - 1];
-                (!(size.wrapping_sub(1)) >> 32) as u32
-            } else {
-                let size = function.bar_sizes[bar];
-                if size == 0 {
-                    0
-                } else if low_bits & 1 == 1 {
-                    (!(size as u32 - 1)) | 1
-                } else {
-                    ((!(size.wrapping_sub(1))) as u32 & !0xf) | low_bits
-                }
-            };
+        let is_size_probe = (4..10).contains(&index) && value == u32::MAX;
+        if !is_size_probe {
+            function.regs[index] = value;
             return;
         }
-        function.regs[index] = value;
+
+        self.command_during_probe.push(function.regs[1] as u16);
+        let bar = index - 4;
+        let low_bits = function.regs[index] & 0xf;
+        function.regs[index] = if function.is_upper_half(bar) {
+            let size = function.bar_sizes[bar - 1];
+            (!(size.wrapping_sub(1)) >> 32) as u32
+        } else {
+            let size = function.bar_sizes[bar];
+            if size == 0 {
+                0
+            } else if low_bits & 1 == 1 {
+                (!(size as u32 - 1)) | 1
+            } else {
+                ((!(size.wrapping_sub(1))) as u32 & !0xf) | low_bits
+            }
+        };
     }
 }
 
@@ -174,8 +177,8 @@ fn enumeration_stops_at_the_buffer() {
     }; 4];
     assert_eq!(enumerate(&mut config, &mut out), 4);
     assert_eq!(out[3].device_id, 0x1003);
-    // The scan is bounded: 256 buses × 32 devices, plus the extra reads of
-    // each present function.
+
+    // The scan is bounded: one read for each of 256 buses × 32 devices.
     let mut empty = FakeConfig::default();
     enumerate(&mut empty, &mut out);
     assert_eq!(empty.reads, 256 * 32);
@@ -276,8 +279,10 @@ fn malformed_bars_are_rejected() {
     function.regs[9] = 0x4; // 64-bit BAR in slot 5: no upper half
     function.bar_sizes[5] = 0x1000;
     let a = addr(0, 1, 0);
+
     assert_eq!(bar(&mut config, a, 0), Err(BarError::ReservedType));
     assert_eq!(bar(&mut config, a, 5), Err(BarError::BadIndex));
+
     // A 64-bit BAR whose base + size overflows.
     let function = config.functions.get_mut(&(0, 1, 0)).unwrap();
     function.regs[6] = 0xffff_f00c;
@@ -295,8 +300,10 @@ fn capability_walks_are_bounded_and_aligned() {
     function.regs[0x98 / 4] = 0x84_09; // vendor (9), next 0x84
     function.regs[0x84 / 4] = 0x70_09;
     function.regs[0x70 / 4] = 0x00_11; // MSI-X, end
+
     let mut out = [Capability { id: 0, offset: 0 }; 8];
     let count = capabilities(&mut config, addr(0, 3, 0), &mut out);
+
     assert_eq!(
         out[..count],
         [
@@ -328,17 +335,15 @@ fn capability_walks_are_bounded_and_aligned() {
     let function = config.functions.get_mut(&(0, 3, 0)).unwrap();
     function.regs[0x70 / 4] = 0x3b_11;
     assert_eq!(capabilities(&mut config, addr(0, 3, 0), &mut out), 3);
-    function_without_list(&mut config);
 }
 
-fn function_without_list(config: &mut FakeConfig) {
+#[test]
+fn a_function_without_the_list_bit_has_no_capabilities() {
+    let mut config = FakeConfig::default();
     config.add(0, 4, 0, 0x1234, 2, 0).regs[0x34 / 4] = 0x40;
     let mut out = [Capability { id: 0, offset: 0 }; 4];
-    assert_eq!(
-        capabilities(config, addr(0, 4, 0), &mut out),
-        0,
-        "status bit clear"
-    );
+
+    assert_eq!(capabilities(&mut config, addr(0, 4, 0), &mut out), 0);
 }
 
 #[test]

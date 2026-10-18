@@ -1,4 +1,5 @@
-//! Writes (M15; ADR 0018).
+//! The mutating half of the FAT32 volume: file contents, directories, and
+//! the write ordering that keeps an interrupted operation recoverable.
 //!
 //! - **Write-through:** every change is sent to the disk before the
 //!   operation returns: metadata through the sector cache, file data
@@ -14,7 +15,7 @@
 //!   marks the entry before freeing clusters. A crash can then leave lost
 //!   clusters, a chain longer than its file's size (refused as `Corrupted`
 //!   by the reader), or a renamed file under both names, but never data
-//!   reached through freed clusters (ADR 0018 lists every window).
+//!   reached through freed clusters (`docs/adr/0018-*` lists every window).
 //! - **Refusals:** anything that would need more clusters than are free is
 //!   `NoSpace` before it changes anything. A corrupt chain is refused, not
 //!   repaired. Renaming or removing an open node is `Busy`. A failed disk
@@ -37,7 +38,7 @@ const END_OF_CHAIN: u32 = 0x0fff_ffff;
 const FREE: u32 = 0;
 const ENTRY_MASK: u32 = 0x0fff_ffff;
 const ATTR_ARCHIVE: u8 = 0x20;
-/// 1980-01-01, the earliest DOS date: there is no wall clock (ADR 0018).
+/// 1980-01-01, the earliest DOS date: there is no wall clock.
 const DOS_DATE: u16 = 0x0021;
 const ZERO: [u8; SECTOR_SIZE] = [0; SECTOR_SIZE];
 /// Bytes FAT forbids in names, besides control characters and `/`.
@@ -108,20 +109,22 @@ fn as_short(name: &str) -> Option<[u8; 11]> {
         Some(dot) => (&upper[..dot], &upper[dot + 1..]),
         None => (upper, &upper[..0]),
     };
-    if base.is_empty()
-        || base.len() > 8
-        || ext.len() > 3
-        || (ext.is_empty() && upper.contains(&b'.'))
-    {
+    let fits = !base.is_empty()
+        && base.len() <= 8
+        && ext.len() <= 3
+        && !(ext.is_empty() && upper.contains(&b'.'));
+    if !fits {
         return None;
     }
-    if !base
+
+    let all_short_chars = base
         .iter()
         .chain(ext)
-        .all(|&b| short_char(b.to_ascii_uppercase()))
-    {
+        .all(|&b| short_char(b.to_ascii_uppercase()));
+    if !all_short_chars {
         return None;
     }
+
     let mut short = [b' '; 11];
     for (slot, &byte) in short.iter_mut().zip(base) {
         *slot = byte.to_ascii_uppercase();
@@ -130,6 +133,22 @@ fn as_short(name: &str) -> Option<[u8; 11]> {
         *slot = byte.to_ascii_uppercase();
     }
     Some(short)
+}
+
+/// Copies `part` into `out` upper-cased, without spaces and dots and with
+/// characters an 8.3 name cannot hold replaced by `_`, up to `out.len()`
+/// characters; returns how many.
+fn copy_alias_chars(part: &[u8], out: &mut [u8]) -> usize {
+    let mut len = 0;
+    for &byte in part.iter().filter(|&&b| b != b' ' && b != b'.') {
+        let Some(slot) = out.get_mut(len) else {
+            break;
+        };
+        let upper = byte.to_ascii_uppercase();
+        *slot = if short_char(upper) { upper } else { b'_' };
+        len += 1;
+    }
+    len
 }
 
 /// The basis for an alias: up to 8 base and 3 extension characters.
@@ -143,32 +162,19 @@ fn alias_basis(name: &str) -> ([u8; 8], usize, [u8; 3], usize) {
         Some(dot) => (&bytes[..dot], &bytes[dot + 1..]),
         None => (bytes, &bytes[..0]),
     };
+
     let mut out_base = [b'_'; 8];
-    let mut base_len = 0;
-    for &byte in base.iter().filter(|&&b| b != b' ' && b != b'.') {
-        if base_len == 8 {
-            break;
-        }
-        let upper = byte.to_ascii_uppercase();
-        out_base[base_len] = if short_char(upper) { upper } else { b'_' };
-        base_len += 1;
-    }
+    let base_len = copy_alias_chars(base, &mut out_base);
     let mut out_ext = [b' '; 3];
-    let mut ext_len = 0;
-    for &byte in ext.iter().filter(|&&b| b != b' ' && b != b'.') {
-        if ext_len == 3 {
-            break;
-        }
-        let upper = byte.to_ascii_uppercase();
-        out_ext[ext_len] = if short_char(upper) { upper } else { b'_' };
-        ext_len += 1;
-    }
+    let ext_len = copy_alias_chars(ext, &mut out_ext);
+
     (out_base, base_len.max(1), out_ext, ext_len)
 }
 
 /// Alias number `n` of a basis: `BASE~n.EXT`.
 fn alias(basis: &([u8; 8], usize, [u8; 3], usize), n: u32) -> [u8; 11] {
     let (base, base_len, ext, ext_len) = basis;
+
     let mut digits = [0u8; 10];
     let mut count = 0;
     let mut value = n;
@@ -177,6 +183,7 @@ fn alias(basis: &([u8; 8], usize, [u8; 3], usize), n: u32) -> [u8; 11] {
         value /= 10;
         count += 1;
     }
+
     let keep = (*base_len).min(8 - 1 - count);
     let mut short = [b' '; 11];
     short[..keep].copy_from_slice(&base[..keep]);
@@ -185,6 +192,7 @@ fn alias(basis: &([u8; 8], usize, [u8; 3], usize), n: u32) -> [u8; 11] {
         short[keep + 1 + index] = digits[count - 1 - index];
     }
     short[8..8 + ext_len].copy_from_slice(&ext[..*ext_len]);
+
     short
 }
 
@@ -221,6 +229,21 @@ fn long_entry(units: &[u16], ordinal: usize, last: bool, sum: u8) -> [u8; 32] {
     raw
 }
 
+/// Where a renamed entry goes.
+struct Destination<'a> {
+    dir: u64,
+    /// The directory's first cluster.
+    start: u32,
+    name: &'a str,
+}
+
+/// A directory entry found by the structural check.
+struct Child {
+    cluster: u32,
+    size: u32,
+    is_directory: bool,
+}
+
 /// Locations of free slots found for a new entry.
 struct Slots {
     locations: [u64; LFN_MAX_ENTRIES + 1],
@@ -228,8 +251,6 @@ struct Slots {
 }
 
 impl<D: Disk> Fat32<D> {
-    // --- low level --------------------------------------------------------
-
     /// FAT entry `cluster` with its reserved high bits.
     pub(crate) fn raw_fat(&self, cluster: u32) -> Result<u32, AxiomError> {
         let offset = u64::from(cluster) * 4;
@@ -247,6 +268,7 @@ impl<D: Disk> Fat32<D> {
         if sector >= u64::from(self.geometry.total_sectors) {
             return Err(AxiomError::Corrupted);
         }
+
         let mut inner = self.inner.borrow_mut();
         let slot = load(&mut inner, sector)?;
         let Inner {
@@ -258,6 +280,7 @@ impl<D: Disk> Fat32<D> {
             ..
         } = &mut *inner;
         let data = cache.data.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
+
         f(data);
         *requests += 1;
         if let Err(error) = disk.write(sector, &data[..]) {
@@ -267,6 +290,7 @@ impl<D: Disk> Fat32<D> {
             return Err(error);
         }
         *written += 1;
+
         Ok(())
     }
 
@@ -279,12 +303,14 @@ impl<D: Disk> Fat32<D> {
         {
             return Err(AxiomError::Corrupted);
         }
+
         let mut inner = self.inner.borrow_mut();
         for slot in 0..inner.cache.sectors.len() {
             if (first..first + count).contains(&inner.cache.sectors[slot]) {
                 inner.cache.sectors[slot] = u64::MAX;
             }
         }
+
         for (index, chunk) in data.chunks(MAX_READ_SECTORS * SECTOR_SIZE).enumerate() {
             inner.requests += 1;
             let sector = first + (index * MAX_READ_SECTORS) as u64;
@@ -312,6 +338,7 @@ impl<D: Disk> Fat32<D> {
         let offset = u64::from(cluster) * 4;
         let within = (offset % SECTOR_SIZE as u64) as usize;
         let copies = if g.mirrored { g.fats } else { 1 };
+
         for copy in 0..copies {
             let start = if g.mirrored {
                 g.reserved + copy * g.fat_sectors
@@ -370,6 +397,7 @@ impl<D: Disk> Fat32<D> {
             let mut inner = self.inner.borrow_mut();
             inner.op_start = inner.written;
         }
+
         let result = f(self);
         if let Err(AxiomError::Io | AxiomError::Corrupted) = result {
             let mut inner = self.inner.borrow_mut();
@@ -386,6 +414,7 @@ impl<D: Disk> Fat32<D> {
         if self.inner.borrow().dirty {
             return Ok(());
         }
+
         self.set_fat_raw(1, |old| old & !CLEAN_SHUTDOWN)?;
         if let Some(fsinfo) = self.geometry.fsinfo {
             // The free count and next-free hint become unknown (all ones),
@@ -398,6 +427,7 @@ impl<D: Disk> Fat32<D> {
             })?;
         }
         self.flush_device()?;
+
         let mut inner = self.inner.borrow_mut();
         inner.dirty = true;
         // Marking the volume unclean is not a change of the mutation's own.
@@ -416,12 +446,14 @@ impl<D: Disk> Fat32<D> {
         if mode != Mode::ReadWrite || (!dirty && !degraded) {
             return Ok(());
         }
+
         let flushed = self.flush_device();
         if degraded {
             // Never mark a volume clean after a failed write.
             return Err(AxiomError::Io);
         }
         flushed?;
+
         if dirty {
             self.set_fat_raw(1, |old| old | CLEAN_SHUTDOWN)?;
             self.flush_device()?;
@@ -436,8 +468,6 @@ impl<D: Disk> Fat32<D> {
         inner.cursor = None;
         inner.validated = [u64::MAX; VALIDATED];
     }
-
-    // --- clusters -----------------------------------------------------------
 
     fn is_free(&self, cluster: u32) -> Result<bool, AxiomError> {
         Ok(self.raw_fat(cluster)? & ENTRY_MASK == FREE)
@@ -476,6 +506,7 @@ impl<D: Disk> Fat32<D> {
     fn take_free(&self) -> Result<u32, AxiomError> {
         let clusters = self.geometry.clusters;
         let hint = self.inner.borrow().hint;
+
         for step in 0..clusters {
             let cluster = 2 + (hint.saturating_sub(2) + step) % clusters;
             if self.is_free(cluster)? {
@@ -506,6 +537,7 @@ impl<D: Disk> Fat32<D> {
         if !self.geometry.is_cluster(start) {
             return Err(AxiomError::Corrupted);
         }
+
         let mut cluster = start;
         for _ in 0..self.geometry.clusters {
             let next = self.fat_entry(cluster)?;
@@ -527,8 +559,6 @@ impl<D: Disk> Fat32<D> {
         Ok(())
     }
 
-    // --- file contents ------------------------------------------------------
-
     /// Writes `data` at `offset` inside the chain starting at `first`,
     /// which already covers it.
     fn write_range(&self, first: u32, offset: u64, data: &[u8]) -> Result<(), AxiomError> {
@@ -541,6 +571,7 @@ impl<D: Disk> Fat32<D> {
             let sector = self.geometry.cluster_sector(cluster) + within / SECTOR_SIZE as u64;
             let skip = (within % SECTOR_SIZE as u64) as usize;
             let remaining = data.len() - done;
+
             if skip == 0 && remaining >= SECTOR_SIZE {
                 let in_cluster = ((cluster_bytes - within) as usize) / SECTOR_SIZE;
                 let whole = in_cluster.min(remaining / SECTOR_SIZE) * SECTOR_SIZE;
@@ -587,10 +618,12 @@ impl<D: Disk> Fat32<D> {
         if need <= have {
             return Ok(entry.first_cluster);
         }
+
         let extra = need - have;
         if !self.have_free(extra)? {
             return Err(AxiomError::NoSpace);
         }
+
         let added = self.allocate_chain(extra)?;
         let first = if have == 0 {
             // An empty file: the entry points at the new chain (size 0, so
@@ -602,6 +635,7 @@ impl<D: Disk> Fat32<D> {
             self.set_fat(last, added)?;
             entry.first_cluster
         };
+
         self.chains_changed();
         Ok(first)
     }
@@ -624,6 +658,7 @@ impl<D: Disk> Fat32<D> {
             .checked_add(data.len() as u64)
             .filter(|&end| end <= u64::from(u32::MAX))
             .ok_or(AxiomError::NoSpace)?;
+
         self.begin()?;
         let old = u64::from(entry.size);
         let first = self.ensure_clusters(&entry, end.max(old))?;
@@ -635,6 +670,7 @@ impl<D: Disk> Fat32<D> {
         if end > old {
             self.update_entry(node, first, end as u32)?;
         }
+
         Ok(data.len())
     }
 
@@ -651,35 +687,43 @@ impl<D: Disk> Fat32<D> {
         if size == old {
             return Ok(());
         }
+
         self.begin()?;
-        let cluster_bytes = self.geometry.cluster_bytes();
         if size > old {
             let first = self.ensure_clusters(&entry, size)?;
             self.zero_range(first, old, size)?;
             self.update_entry(node, first, size as u32)?;
         } else {
-            let need = size.div_ceil(cluster_bytes);
-            let have = old.div_ceil(cluster_bytes);
-            if need == 0 {
-                self.update_entry(node, 0, 0)?;
-                self.free_chain(entry.first_cluster)?;
-            } else {
-                self.update_entry(node, entry.first_cluster, size as u32)?;
-                if need < have {
-                    let last = self.cluster_at(entry.first_cluster, need - 1)?;
-                    let rest = self.fat_entry(last)?;
-                    self.set_fat(last, END_OF_CHAIN)?;
-                    if let Next::Cluster(rest) = rest {
-                        self.free_chain(rest)?;
-                    }
-                }
-            }
+            self.shrink(node, &entry, size)?;
         }
+
         self.chains_changed();
         Ok(())
     }
 
-    // --- directories ----------------------------------------------------------
+    /// Cuts the file to `size` bytes: the entry's size first, then the end
+    /// of the chain, then the clusters past it.
+    fn shrink(&self, node: u64, entry: &Entry, size: u64) -> Result<(), AxiomError> {
+        let cluster_bytes = self.geometry.cluster_bytes();
+        let need = size.div_ceil(cluster_bytes);
+        let have = u64::from(entry.size).div_ceil(cluster_bytes);
+
+        if need == 0 {
+            self.update_entry(node, 0, 0)?;
+            return self.free_chain(entry.first_cluster);
+        }
+
+        self.update_entry(node, entry.first_cluster, size as u32)?;
+        if need < have {
+            let last = self.cluster_at(entry.first_cluster, need - 1)?;
+            let rest = self.fat_entry(last)?;
+            self.set_fat(last, END_OF_CHAIN)?;
+            if let Next::Cluster(rest) = rest {
+                self.free_chain(rest)?;
+            }
+        }
+        Ok(())
+    }
 
     /// Calls `visit` with each raw slot of the directory starting at
     /// `start` (stopping when it returns `true`); returns the chain's last
@@ -692,6 +736,7 @@ impl<D: Disk> Fat32<D> {
         if !self.geometry.is_cluster(start) {
             return Err(AxiomError::Corrupted);
         }
+
         let per_cluster = u64::from(self.geometry.sectors_per_cluster);
         let max_clusters = (MAX_DIRECTORY_BYTES / self.geometry.cluster_bytes()).max(1);
         let mut cluster = start;
@@ -709,6 +754,7 @@ impl<D: Disk> Fat32<D> {
                     }
                 }
             }
+
             match self.fat_entry(cluster)? {
                 Next::Cluster(next) => cluster = next,
                 Next::End => return Ok((cluster, seen)),
@@ -770,6 +816,7 @@ impl<D: Disk> Fat32<D> {
         if slots.count == need {
             return Ok(slots);
         }
+
         // Grow: the run may continue from the old end into the new cluster.
         let per_cluster = u64::from(self.geometry.sectors_per_cluster) * SLOTS_PER_SECTOR;
         if (seen + per_cluster) * 32 > MAX_DIRECTORY_BYTES {
@@ -778,10 +825,12 @@ impl<D: Disk> Fat32<D> {
         if !self.have_free(1)? {
             return Err(AxiomError::NoSpace);
         }
+
         let added = self.take_free()?;
         self.zero_cluster(added)?;
         self.set_fat(last, added)?;
         self.chains_changed();
+
         let first = self.geometry.cluster_sector(added);
         let mut slot = 0u64;
         while slots.count < need {
@@ -790,6 +839,7 @@ impl<D: Disk> Fat32<D> {
             slots.count += 1;
             slot += 1;
         }
+
         Ok(slots)
     }
 
@@ -798,6 +848,30 @@ impl<D: Disk> Fat32<D> {
         self.modify_sector(location >> 4, |bytes| {
             bytes[at..at + 32].copy_from_slice(raw)
         })
+    }
+
+    /// The 8.3 name a new entry gets, and whether it also needs long-name
+    /// entries (to keep its exact case or because it is not an 8.3 name).
+    fn choose_short_name(
+        &self,
+        start: u32,
+        name: &str,
+        ignore: Option<u64>,
+    ) -> Result<([u8; 11], bool), AxiomError> {
+        if let Some(short) = as_short(name)
+            && !self.short_taken(start, &short, ignore)?
+        {
+            return Ok((short, name.bytes().any(|b| b.is_ascii_lowercase())));
+        }
+
+        let basis = alias_basis(name);
+        for n in 1..=MAX_ALIASES {
+            let candidate = alias(&basis, n);
+            if !self.short_taken(start, &candidate, ignore)? {
+                return Ok((candidate, true));
+            }
+        }
+        Err(AxiomError::NoSpace)
     }
 
     /// Adds the entry `name` to the directory `dir`, with a long name when
@@ -822,24 +896,8 @@ impl<D: Disk> Fat32<D> {
         {
             return Err(AxiomError::AlreadyExists);
         }
-        let exact = as_short(name);
-        let (short, needs_long) = match exact {
-            Some(short) if !self.short_taken(start, &short, ignore)? => {
-                (short, name.bytes().any(|b| b.is_ascii_lowercase()))
-            }
-            _ => {
-                let basis = alias_basis(name);
-                let mut chosen = None;
-                for n in 1..=MAX_ALIASES {
-                    let candidate = alias(&basis, n);
-                    if !self.short_taken(start, &candidate, ignore)? {
-                        chosen = Some(candidate);
-                        break;
-                    }
-                }
-                (chosen.ok_or(AxiomError::NoSpace)?, true)
-            }
-        };
+
+        let (short, needs_long) = self.choose_short_name(start, name, ignore)?;
         let mut units = [0u16; MAX_NAME];
         let mut unit_count = 0;
         for unit in name.encode_utf16() {
@@ -851,12 +909,16 @@ impl<D: Disk> Fat32<D> {
         } else {
             0
         };
+
         let slots = self.find_slots(start, long_entries + 1)?;
         let sum = checksum(&short);
         let (long_slots, rest) = slots
             .locations
             .split_at_checked(long_entries)
             .ok_or(AxiomError::InvalidPath)?;
+
+        // The long-name entries come first, so the name appears with the
+        // short entry's single sector write.
         for (index, &location) in long_slots.iter().enumerate() {
             let ordinal = long_entries - index;
             let raw = long_entry(&units[..unit_count], ordinal, index == 0, sum);
@@ -864,6 +926,7 @@ impl<D: Disk> Fat32<D> {
         }
         let location = *rest.first().ok_or(AxiomError::Corrupted)?;
         self.write_slot(location, &short_entry(&short, attr, cluster, size))?;
+
         Ok(location)
     }
 
@@ -872,6 +935,7 @@ impl<D: Disk> Fat32<D> {
     fn delete_entry(&self, entry: &Entry) -> Result<(), AxiomError> {
         let at = (entry.location & 0xf) as usize * 32;
         self.modify_sector(entry.location >> 4, |bytes| bytes[at] = 0xe5)?;
+
         for &location in entry.lfn.iter().take(entry.lfn_count) {
             let at = (location & 0xf) as usize * 32;
             self.modify_sector(location >> 4, |bytes| bytes[at] = 0xe5)?;
@@ -899,10 +963,12 @@ impl<D: Disk> Fat32<D> {
         if self.find(start, name)?.is_some() {
             return Err(AxiomError::AlreadyExists);
         }
+
         self.begin()?;
         if !self.have_free(1)? {
             return Err(AxiomError::NoSpace);
         }
+
         let cluster = self.take_free()?;
         self.zero_cluster(cluster)?;
         let parent = if dir == ROOT { 0 } else { start };
@@ -911,6 +977,7 @@ impl<D: Disk> Fat32<D> {
             bytes[..32].copy_from_slice(&short_entry(b".          ", ATTR_DIRECTORY, cluster, 0));
             bytes[32..64].copy_from_slice(&short_entry(b"..         ", ATTR_DIRECTORY, parent, 0));
         })?;
+
         match self.add_entry(dir, name, ATTR_DIRECTORY, cluster, 0, None) {
             Ok(location) => {
                 self.chains_changed();
@@ -958,6 +1025,7 @@ impl<D: Disk> Fat32<D> {
         if self.pinned(entry.location) {
             return Err(AxiomError::Busy);
         }
+
         let owns_chain = match kind {
             NodeKind::File => {
                 self.validate_chain(entry.location, &entry)?;
@@ -971,11 +1039,13 @@ impl<D: Disk> Fat32<D> {
                 true
             }
         };
+
         self.begin()?;
         self.delete_entry(&entry)?;
         if owns_chain {
             self.free_chain(entry.first_cluster)?;
         }
+
         self.chains_changed();
         Ok(())
     }
@@ -1029,7 +1099,11 @@ impl<D: Disk> Fat32<D> {
         to_name: &str,
     ) -> Result<(), AxiomError> {
         let from_start = self.directory(from)?;
-        let to_start = self.directory(to)?;
+        let destination = Destination {
+            dir: to,
+            start: self.directory(to)?,
+            name: to_name,
+        };
         let source = self
             .find(from_start, from_name)?
             .ok_or(AxiomError::NotFound)?;
@@ -1042,81 +1116,101 @@ impl<D: Disk> Fat32<D> {
         if source.kind == NodeKind::File {
             self.validate_chain(source.location, &source)?;
         }
-        let target = self.find(to_start, to_name)?;
-        match target {
+
+        match self.find(destination.start, to_name)? {
             Some(target) if target.location == source.location => {
                 if source.name() == to_name.as_bytes() {
                     return Ok(());
                 }
-                // A change of case: write the new name, then drop the old.
-                self.begin()?;
-                self.add_entry(
-                    to,
-                    to_name,
-                    source.attr,
-                    source.first_cluster,
-                    source.size,
-                    Some(source.location),
-                )?;
-                self.delete_entry(&source)?;
+                self.rename_in_place(&destination, &source)?;
             }
-            Some(target) => {
-                match (source.kind, target.kind) {
-                    (NodeKind::File, NodeKind::File) => {}
-                    (NodeKind::File, NodeKind::Directory) => return Err(AxiomError::IsDirectory),
-                    (NodeKind::Directory, _) => return Err(AxiomError::AlreadyExists),
-                }
-                if self.pinned(target.location) {
-                    return Err(AxiomError::Busy);
-                }
-                self.validate_chain(target.location, &target)?;
-                self.begin()?;
-                // One sector write switches the target name to the new
-                // contents; then the source name and the old contents go.
-                self.update_entry(target.location, source.first_cluster, source.size)?;
-                self.delete_entry(&source)?;
-                if target.size > 0 {
-                    self.free_chain(target.first_cluster)?;
-                }
-            }
-            None => {
-                let moves_directory = source.kind == NodeKind::Directory && from_start != to_start;
-                if moves_directory && self.within(to_start, source.first_cluster)? {
-                    return Err(AxiomError::InvalidArgument);
-                }
-                let dot_dot = match moves_directory {
-                    true => Some(
-                        self.dot_dot(source.first_cluster)?
-                            .ok_or(AxiomError::Corrupted)?
-                            .0,
-                    ),
-                    false => None,
-                };
-                self.begin()?;
-                self.add_entry(
-                    to,
-                    to_name,
-                    source.attr,
-                    source.first_cluster,
-                    source.size,
-                    None,
-                )?;
-                self.delete_entry(&source)?;
-                if let Some(at) = dot_dot {
-                    let parent = if to == ROOT { 0 } else { to_start };
-                    let sector = self.geometry.cluster_sector(source.first_cluster);
-                    self.modify_sector(sector, |bytes| {
-                        put16(bytes, at + 20, (parent >> 16) as u16);
-                        put16(bytes, at + 26, parent as u16);
-                    })?;
-                }
-            }
+            Some(target) => self.replace_file(&source, &target)?,
+            None => self.relocate(from_start, &destination, &source)?,
         }
+
         self.chains_changed();
         Ok(())
     }
 
-    // --- structural check -------------------------------------------------------
+    /// A change of case: writes the new name, then drops the old.
+    fn rename_in_place(&self, to: &Destination, source: &Entry) -> Result<(), AxiomError> {
+        self.begin()?;
+        self.add_entry(
+            to.dir,
+            to.name,
+            source.attr,
+            source.first_cluster,
+            source.size,
+            Some(source.location),
+        )?;
+        self.delete_entry(source)
+    }
+
+    /// Renames a file onto an existing file: the target name switches to
+    /// the source's contents in one sector write, then the source name and
+    /// the old contents go.
+    fn replace_file(&self, source: &Entry, target: &Entry) -> Result<(), AxiomError> {
+        match (source.kind, target.kind) {
+            (NodeKind::File, NodeKind::File) => {}
+            (NodeKind::File, NodeKind::Directory) => return Err(AxiomError::IsDirectory),
+            (NodeKind::Directory, _) => return Err(AxiomError::AlreadyExists),
+        }
+        if self.pinned(target.location) {
+            return Err(AxiomError::Busy);
+        }
+        self.validate_chain(target.location, target)?;
+
+        self.begin()?;
+        self.update_entry(target.location, source.first_cluster, source.size)?;
+        self.delete_entry(source)?;
+        if target.size > 0 {
+            self.free_chain(target.first_cluster)?;
+        }
+        Ok(())
+    }
+
+    /// Renames to a name that is free: adds the new entry, then deletes the
+    /// old, and a moved directory's `..` is updated last.
+    fn relocate(
+        &self,
+        from_start: u32,
+        to: &Destination,
+        source: &Entry,
+    ) -> Result<(), AxiomError> {
+        let moves_directory = source.kind == NodeKind::Directory && from_start != to.start;
+        if moves_directory && self.within(to.start, source.first_cluster)? {
+            return Err(AxiomError::InvalidArgument);
+        }
+        let dot_dot = match moves_directory {
+            true => Some(
+                self.dot_dot(source.first_cluster)?
+                    .ok_or(AxiomError::Corrupted)?
+                    .0,
+            ),
+            false => None,
+        };
+
+        self.begin()?;
+        self.add_entry(
+            to.dir,
+            to.name,
+            source.attr,
+            source.first_cluster,
+            source.size,
+            None,
+        )?;
+        self.delete_entry(source)?;
+
+        let Some(at) = dot_dot else {
+            return Ok(());
+        };
+        let parent = if to.dir == ROOT { 0 } else { to.start };
+        let sector = self.geometry.cluster_sector(source.first_cluster);
+        self.modify_sector(sector, |bytes| {
+            put16(bytes, at + 20, (parent >> 16) as u16);
+            put16(bytes, at + 26, parent as u16);
+        })
+    }
 
     /// Verifies the whole volume: every chain matches its entry, no cluster
     /// belongs to two chains, every allocated cluster is reachable (or
@@ -1124,93 +1218,34 @@ impl<D: Disk> Fat32<D> {
     /// agree. For tests and host tools; allocates a bitmap.
     pub fn check(&self) -> Result<Report, CheckError> {
         let g = self.geometry;
-        let mut seen: Vec<u64> = Vec::new();
         let words = (g.clusters as usize + 2).div_ceil(64);
+        let mut seen: Vec<u64> = Vec::new();
         seen.try_reserve_exact(words)
             .map_err(|_| CheckError::OutOfMemory)?;
         seen.resize(words, 0);
         let mut report = Report::default();
-        let mark =
-            |seen: &mut Vec<u64>, start: u32, expected: Option<u64>| -> Result<(), CheckError> {
-                if !g.is_cluster(start) {
-                    return Err(CheckError::Corrupted(
-                        "a chain starts outside the data area",
-                    ));
-                }
-                let mut cluster = start;
-                let mut count = 0u64;
-                loop {
-                    let (word, bit) = (cluster as usize / 64, cluster % 64);
-                    if seen[word] & (1 << bit) != 0 {
-                        return Err(CheckError::Corrupted("two chains share a cluster"));
-                    }
-                    seen[word] |= 1 << bit;
-                    count += 1;
-                    match self.fat_entry(cluster)? {
-                        Next::End => break,
-                        Next::Cluster(next) => cluster = next,
-                    }
-                }
-                if expected.is_some_and(|expected| expected != count) {
-                    return Err(CheckError::Corrupted(
-                        "a chain does not match its file's size",
-                    ));
-                }
-                Ok(())
-            };
-        mark(&mut seen, g.root_cluster, None)?;
+
+        self.mark_chain(&mut seen, g.root_cluster, None)?;
         let mut pending: Vec<(u32, u32)> = Vec::new();
         pending.push((g.root_cluster, 0));
         while let Some((dir, parent)) = pending.pop() {
             let is_root = dir == g.root_cluster;
-            let mut problem = None;
-            let mut children: Vec<(u32, u32, bool)> = Vec::new();
-            self.for_each_slot(dir, |_, raw| {
-                if raw[0] == 0 {
-                    return true;
-                }
-                if raw[0] == 0xe5
-                    || raw[11] & 0x3f == ATTR_LONG_NAME
-                    || raw[11] & ATTR_VOLUME_ID != 0
-                {
-                    return false;
-                }
-                let cluster = (u32::from(u16_at(raw, 20)) << 16) | u32::from(u16_at(raw, 26));
-                if raw[..11] == *b".          " {
-                    if !is_root && cluster != dir {
-                        problem = Some("a `.` entry points elsewhere");
-                    }
-                    return problem.is_some();
-                }
-                // Children of the root hold 0, or (as `fatfs` writes) the
-                // root cluster.
-                if raw[..11] == *b"..         " {
-                    let root_parent = parent == 0 && cluster == g.root_cluster;
-                    if !is_root && cluster != parent && !root_parent {
-                        problem = Some("a `..` entry points elsewhere");
-                    }
-                    return problem.is_some();
-                }
-                children.push((cluster, u32_at(raw, 28), raw[11] & ATTR_DIRECTORY != 0));
-                false
-            })?;
-            if let Some(problem) = problem {
-                return Err(CheckError::Corrupted(problem));
-            }
-            for (cluster, size, is_directory) in children {
-                if is_directory {
+            for child in self.checked_children(dir, parent)? {
+                if child.is_directory {
                     report.directories += 1;
-                    mark(&mut seen, cluster, None)?;
-                    pending.push((cluster, if is_root { 0 } else { dir }));
-                } else {
-                    report.files += 1;
-                    let needed = u64::from(size).div_ceil(g.cluster_bytes());
-                    if needed > 0 {
-                        mark(&mut seen, cluster, Some(needed))?;
-                    }
+                    self.mark_chain(&mut seen, child.cluster, None)?;
+                    pending.push((child.cluster, if is_root { 0 } else { dir }));
+                    continue;
+                }
+
+                report.files += 1;
+                let needed = u64::from(child.size).div_ceil(g.cluster_bytes());
+                if needed > 0 {
+                    self.mark_chain(&mut seen, child.cluster, Some(needed))?;
                 }
             }
         }
+
         for cluster in 2..g.clusters + 2 {
             let allocated = self.raw_fat(cluster)? & ENTRY_MASK != FREE;
             let reachable = seen[cluster as usize / 64] & (1 << (cluster % 64)) != 0;
@@ -1220,19 +1255,117 @@ impl<D: Disk> Fat32<D> {
                 (false, _) => report.free_clusters += 1,
             }
         }
-        if g.mirrored && g.fats == 2 {
-            let mut first = [0u8; SECTOR_SIZE];
-            let mut second = [0u8; SECTOR_SIZE];
-            for index in 0..g.fat_sectors {
-                self.read_sector(u64::from(g.reserved + index), &mut first)?;
-                self.read_sector(u64::from(g.reserved + g.fat_sectors + index), &mut second)?;
-                if first != second {
-                    return Err(CheckError::Corrupted("the FAT copies differ"));
-                }
-            }
-        }
+
+        self.check_fat_copies()?;
         report.clean = self.raw_fat(1)? & CLEAN_SHUTDOWN != 0;
         Ok(report)
+    }
+
+    /// Marks the chain starting at `start` in the `seen` bitmap, refusing a
+    /// cluster already marked. With `expected`, the chain must have exactly
+    /// that many clusters.
+    fn mark_chain(
+        &self,
+        seen: &mut [u64],
+        start: u32,
+        expected: Option<u64>,
+    ) -> Result<(), CheckError> {
+        if !self.geometry.is_cluster(start) {
+            return Err(CheckError::Corrupted(
+                "a chain starts outside the data area",
+            ));
+        }
+
+        let mut cluster = start;
+        let mut count = 0u64;
+        loop {
+            let (word, bit) = (cluster as usize / 64, cluster % 64);
+            if seen[word] & (1 << bit) != 0 {
+                return Err(CheckError::Corrupted("two chains share a cluster"));
+            }
+            seen[word] |= 1 << bit;
+            count += 1;
+            match self.fat_entry(cluster)? {
+                Next::End => break,
+                Next::Cluster(next) => cluster = next,
+            }
+        }
+
+        if expected.is_some_and(|expected| expected != count) {
+            return Err(CheckError::Corrupted(
+                "a chain does not match its file's size",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The entries of directory `dir` other than `.` and `..`, after
+    /// checking that those two point where they should. `parent` is the
+    /// parent's cluster, or 0 for a child of the root.
+    fn checked_children(&self, dir: u32, parent: u32) -> Result<Vec<Child>, CheckError> {
+        let root_cluster = self.geometry.root_cluster;
+        let is_root = dir == root_cluster;
+        let mut problem = None;
+        let mut children: Vec<Child> = Vec::new();
+
+        self.for_each_slot(dir, |_, raw| {
+            if raw[0] == 0 {
+                return true;
+            }
+            let skipped =
+                raw[0] == 0xe5 || raw[11] & 0x3f == ATTR_LONG_NAME || raw[11] & ATTR_VOLUME_ID != 0;
+            if skipped {
+                return false;
+            }
+
+            let cluster = (u32::from(u16_at(raw, 20)) << 16) | u32::from(u16_at(raw, 26));
+            if raw[..11] == *b".          " {
+                if !is_root && cluster != dir {
+                    problem = Some("a `.` entry points elsewhere");
+                }
+                return problem.is_some();
+            }
+            if raw[..11] == *b"..         " {
+                // Children of the root hold 0, or (as `fatfs` writes) the
+                // root cluster.
+                let root_parent = parent == 0 && cluster == root_cluster;
+                if !is_root && cluster != parent && !root_parent {
+                    problem = Some("a `..` entry points elsewhere");
+                }
+                return problem.is_some();
+            }
+
+            children.push(Child {
+                cluster,
+                size: u32_at(raw, 28),
+                is_directory: raw[11] & ATTR_DIRECTORY != 0,
+            });
+            false
+        })?;
+
+        match problem {
+            Some(problem) => Err(CheckError::Corrupted(problem)),
+            None => Ok(children),
+        }
+    }
+
+    /// Fails if the FAT copies differ.
+    fn check_fat_copies(&self) -> Result<(), CheckError> {
+        let g = &self.geometry;
+        if !(g.mirrored && g.fats == 2) {
+            return Ok(());
+        }
+
+        let mut first = [0u8; SECTOR_SIZE];
+        let mut second = [0u8; SECTOR_SIZE];
+        for index in 0..g.fat_sectors {
+            self.read_sector(u64::from(g.reserved + index), &mut first)?;
+            self.read_sector(u64::from(g.reserved + g.fat_sectors + index), &mut second)?;
+            if first != second {
+                return Err(CheckError::Corrupted("the FAT copies differ"));
+            }
+        }
+        Ok(())
     }
 }
 

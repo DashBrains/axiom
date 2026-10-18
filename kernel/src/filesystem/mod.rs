@@ -1,15 +1,12 @@
-//! The kernel's file systems (M11, M14, M15; ADR 0013, ADR 0017, ADR
-//! 0018): the in-kernel `vfs::RamFs`, with the data disk's FAT32 volume
-//! mounted at `/disk`, behind one lock and reached only through `File` and
-//! `Directory` handles.
-//!
-//! **Durability (ADR 0018):** writes reach the device before the syscall
-//! returns; `sync` (a syscall, the last close of a written description,
-//! every namespace change on the disk, and the shell's `reboot`) flushes
-//! the device and marks the volume cleanly unmounted.
-//!
-//! Both are prototype scaffolding. Everything above them speaks the
+//! The kernel's file systems: the in-kernel `vfs::RamFs`, with the data
+//! disk's FAT32 volume mounted at `/disk`, behind one lock and reached only
+//! through `File` and `Directory` handles. Everything above them speaks the
 //! `vfs::FileSystem` node protocol, so they can move behind IPC later.
+//!
+//! - **Durability:** writes reach the device before the syscall
+//!   returns; `sync` (a syscall, the last close of a written description,
+//!   every namespace change on the disk, and the shell's `reboot`) flushes
+//!   the device and marks the volume cleanly unmounted.
 //! - **Lock order:** `OBJECTS`, then `FS`, then `BLOCK` (FAT32 reads go to
 //!   the disk while `FS` is held) or the heap (A6).
 //! - **Interrupts:** the block layer never takes `FS`, and interrupt paths
@@ -22,10 +19,9 @@ use vfs::{FileSystem, Limits, Mounted, NodeId, RamFs, Usage};
 
 use crate::devices::block::{self, BlockError};
 
-/// The RAM file system's enforced limits: 2 MiB of file data in total
-/// (well inside the 4 MiB heap; 1 MiB before M25, whose `/bin` alone is
-/// about 0.75 MiB, ADR 0029), 512 KiB per file, 128 nodes, and 64 entries
-/// per directory.
+/// The RAM file system's enforced limits: 2 MiB of file data in total, well
+/// inside the 4 MiB heap and enough for the programs in `/bin`, 512 KiB per
+/// file, 128 nodes, and 64 entries per directory.
 pub const LIMITS: Limits = Limits {
     nodes: 128,
     data_bytes: 2 * 1024 * 1024,
@@ -171,7 +167,7 @@ pub fn close(node: NodeId) {
 }
 
 /// Drops the pin of a destroyed open-file description. If anything was
-/// written through it, syncs the volume holding the file (ADR 0018).
+/// written through it, syncs the volume holding the file.
 pub fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
     let mut fs = FS.lock();
     let Some(fs) = fs.as_mut() else {
@@ -181,9 +177,9 @@ pub fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
     if written { fs.sync(node) } else { Ok(()) }
 }
 
-/// Makes every completed change on the disk durable and marks it clean
-/// (ADR 0018). `Io` if the device failed now or since the last sync: the
-/// volume then stays marked unclean.
+/// Makes every completed change on the disk durable and marks it clean.
+/// `Io` if the device failed now or since the last sync: the volume then
+/// stays marked unclean.
 pub fn sync() -> Result<(), AxiomError> {
     match FS.lock().as_ref().and_then(Namespace::second) {
         Some(volume) => volume.sync(),

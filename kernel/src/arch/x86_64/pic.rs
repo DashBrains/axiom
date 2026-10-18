@@ -50,6 +50,7 @@ pub unsafe fn init() {
         (MASTER_DATA, MASTER_MASK),
         (SLAVE_DATA, SLAVE_MASK),
     ];
+
     for (port, value) in steps {
         // SAFETY: the caller guarantees exclusive, interrupt-free access to
         // the PICs; this is the standard ICW1–ICW4 sequence plus masks, and
@@ -90,6 +91,7 @@ pub unsafe fn in_service(irq: u8) -> bool {
     } else {
         (SLAVE_COMMAND, irq - 8)
     };
+
     // SAFETY: interrupts are disabled (caller contract); OCW3 selects the
     // in-service register for the following read and changes nothing else.
     unsafe {

@@ -19,10 +19,10 @@ use crate::arch::paging::KernelPageTable;
 /// (level-4 entry 510), which the bootloader is configured never to use. A
 /// collision would still fail with `AlreadyMapped` instead of replacing.
 pub const HEAP_START: u64 = super::KERNEL_MANAGED_START;
-/// 4 MiB, mapped once at boot. Sized for the RAM file system's 2 MiB data
-/// budget (`filesystem::LIMITS`) plus everything else, such as a program's
+/// 4 MiB, mapped once at boot. Sized for the RAM file system's data budget
+/// (`filesystem::LIMITS`, 2 MiB) plus everything else, such as a program's
 /// image while it loads; the file system enforces its own limits well below
-/// it (ADR 0013; 2 MiB before M25, ADR 0029).
+/// it.
 pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
 struct KernelHeap(Mutex<Heap>);
@@ -59,6 +59,7 @@ pub(super) fn init(
         let frame = frames.allocate().ok_or(MemoryError::OutOfFrames)?;
         page_table.map_data_page(HEAP_START + page * FRAME_SIZE, frame, frames)?;
     }
+
     // SAFETY: the range was just mapped writable to frames owned by nothing
     // else, and it stays mapped for the kernel's lifetime; `memory::init`
     // calls this only once, so the heap is still empty.
@@ -68,6 +69,7 @@ pub(super) fn init(
             HEAP_SIZE,
         );
     }
+
     Ok(())
 }
 

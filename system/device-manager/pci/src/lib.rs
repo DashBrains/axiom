@@ -1,6 +1,6 @@
-//! PCI discovery (M13; ADR 0016): bounded enumeration, BAR decoding, and
-//! capability walking over a [`ConfigSpace`] that the platform provides
-//! (the kernel uses x86 configuration mechanism #1).
+//! PCI discovery: bounded enumeration, BAR decoding, and capability walking
+//! over a [`ConfigSpace`] that the platform provides (the kernel uses x86
+//! configuration mechanism #1).
 //!
 //! Everything a device reports is untrusted:
 //! - enumeration visits at most 256 buses × 32 devices × 8 functions and
@@ -51,6 +51,8 @@ const CLASS: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0c;
 const BAR0: u8 = 0x10;
 const CAPABILITIES_POINTER: u8 = 0x34;
+/// The status register's capabilities-list bit, as seen in the dword that
+/// holds the command register (status is the upper half).
 const STATUS_CAPABILITIES: u32 = 1 << 20;
 const INVALID_VENDOR: u16 = 0xffff;
 
@@ -79,11 +81,12 @@ pub struct Function {
     pub header_type: u8,
 }
 
-/// Reads an aligned byte, word, or dword through dword accesses.
+/// Reads the byte at `offset` through a dword access.
 pub fn read8(config: &mut impl ConfigSpace, address: Address, offset: u8) -> u8 {
     (config.read32(address, offset & !3) >> ((offset & 3) * 8)) as u8
 }
 
+/// Reads the word at `offset` (2-byte aligned) through a dword access.
 pub fn read16(config: &mut impl ConfigSpace, address: Address, offset: u8) -> u16 {
     (config.read32(address, offset & !3) >> ((offset & 2) * 8)) as u16
 }
@@ -94,8 +97,10 @@ fn probe(config: &mut impl ConfigSpace, address: Address) -> Option<Function> {
     if vendor_id == INVALID_VENDOR || vendor_id == 0 {
         return None;
     }
+
     let class = config.read32(address, CLASS);
     let header = config.read32(address, HEADER_TYPE);
+
     Some(Function {
         address,
         vendor_id,
@@ -115,45 +120,37 @@ fn is_multifunction(config: &mut impl ConfigSpace, address: Address) -> bool {
 /// and returns how many it found (at most `out.len()`).
 pub fn enumerate(config: &mut impl ConfigSpace, out: &mut [Function]) -> usize {
     let mut found = 0;
+
     for bus in 0..=u8::MAX {
         for device in 0..32 {
-            let Some(first) = Address::new(bus, device, 0) else {
-                continue;
-            };
-            let Some(function) = probe(config, first) else {
-                continue;
-            };
-            let functions = if is_multifunction(config, first) {
-                8
-            } else {
-                1
-            };
-            let mut record = |function: Function| match out.get_mut(found) {
-                Some(slot) => {
-                    *slot = function;
-                    found += 1;
-                    true
-                }
-                None => false,
-            };
-            if !record(function) {
-                return found;
-            }
-            for number in 1..functions {
+            for number in 0..8 {
                 let Some(address) = Address::new(bus, device, number) else {
                     continue;
                 };
-                if let Some(function) = probe(config, address)
-                    && !record(function)
-                {
+                let Some(function) = probe(config, address) else {
+                    if number == 0 {
+                        break;
+                    }
+                    continue;
+                };
+
+                let Some(slot) = out.get_mut(found) else {
                     return found;
+                };
+                *slot = function;
+                found += 1;
+
+                if number == 0 && !is_multifunction(config, address) {
+                    break;
                 }
             }
         }
     }
+
     found
 }
 
+/// The command register.
 pub fn command(config: &mut impl ConfigSpace, address: Address) -> u16 {
     config.read32(address, COMMAND) as u16
 }
@@ -203,15 +200,15 @@ pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result
         return Ok(Bar::None);
     }
 
-    let offset = BAR0 + index * 4;
-    let original = config.read32(address, offset);
     let saved_command = command(config, address);
     set_command(
         config,
         address,
         saved_command & !(COMMAND_IO | COMMAND_MEMORY),
     );
-    let result = decode(config, address, offset, original, index);
+
+    let result = decode(config, address, index);
+
     set_command(config, address, saved_command);
     result
 }
@@ -238,73 +235,109 @@ fn is_upper_half(config: &mut impl ConfigSpace, address: Address, index: u8) -> 
     false
 }
 
-fn decode(
-    config: &mut impl ConfigSpace,
-    address: Address,
-    offset: u8,
-    original: u32,
-    index: u8,
-) -> Result<Bar, BarError> {
+/// The standard sizing probe: writes all ones to the BAR dword at `offset`,
+/// reads back which bits stuck, and restores `original`.
+fn probe_mask(config: &mut impl ConfigSpace, address: Address, offset: u8, original: u32) -> u32 {
     config.write32(address, offset, u32::MAX);
     let mask = config.read32(address, offset);
     config.write32(address, offset, original);
-    if original & 1 == 1 {
-        let mask = mask & !0x3;
-        if mask == 0 {
-            return Ok(Bar::None);
-        }
-        let size = (!mask).wrapping_add(1) & 0xffff;
-        if size == 0 || !size.is_power_of_two() {
-            return Err(BarError::BadSize);
-        }
-        return Ok(Bar::Io {
-            base: original & !0x3,
-            size,
-        });
+    mask
+}
+
+/// A BAR dword as read and probed.
+struct BarDword {
+    /// The BAR's index, 0–5.
+    index: u8,
+    /// The value before probing.
+    original: u32,
+    /// The bits that stuck when all ones were written.
+    mask: u32,
+}
+
+impl BarDword {
+    fn offset(&self) -> u8 {
+        BAR0 + self.index * 4
     }
+}
+
+fn decode(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result<Bar, BarError> {
+    let offset = BAR0 + index * 4;
+    let original = config.read32(address, offset);
+    let mask = probe_mask(config, address, offset, original);
+    let low = BarDword {
+        index,
+        original,
+        mask,
+    };
+    if original & 1 == 1 {
+        return decode_io(&low);
+    }
+
     let kind = (original >> 1) & 0x3;
-    let prefetchable = original & 0x8 != 0;
     match kind {
-        0 => {
-            let mask = mask & !0xf;
-            if mask == 0 {
-                return Ok(Bar::None);
-            }
-            let size = u64::from((!mask).wrapping_add(1));
-            let base = u64::from(original & !0xf);
-            check(Bar::Memory {
-                base,
-                size,
-                prefetchable,
-                is_64: false,
-            })
-        }
-        2 => {
-            if index + 1 >= BAR_COUNT {
-                return Err(BarError::BadIndex);
-            }
-            let high_offset = offset + 4;
-            let high_original = config.read32(address, high_offset);
-            config.write32(address, high_offset, u32::MAX);
-            let high_mask = config.read32(address, high_offset);
-            config.write32(address, high_offset, high_original);
-            let mask = (u64::from(high_mask) << 32) | u64::from(mask & !0xf);
-            if mask == 0 {
-                return Ok(Bar::None);
-            }
-            let size = (!mask).wrapping_add(1);
-            let base = (u64::from(high_original) << 32) | u64::from(original & !0xf);
-            check(Bar::Memory {
-                base,
-                size,
-                prefetchable,
-                is_64: true,
-            })
-        }
+        0 => decode_memory_32(&low),
+        2 => decode_memory_64(config, address, &low),
         _ => Err(BarError::ReservedType),
     }
 }
 
+fn decode_io(low: &BarDword) -> Result<Bar, BarError> {
+    let mask = low.mask & !0x3;
+    if mask == 0 {
+        return Ok(Bar::None);
+    }
+
+    let size = (!mask).wrapping_add(1) & 0xffff;
+    if size == 0 || !size.is_power_of_two() {
+        return Err(BarError::BadSize);
+    }
+    Ok(Bar::Io {
+        base: low.original & !0x3,
+        size,
+    })
+}
+
+fn decode_memory_32(low: &BarDword) -> Result<Bar, BarError> {
+    let mask = low.mask & !0xf;
+    if mask == 0 {
+        return Ok(Bar::None);
+    }
+
+    check(Bar::Memory {
+        base: u64::from(low.original & !0xf),
+        size: u64::from((!mask).wrapping_add(1)),
+        prefetchable: low.original & 0x8 != 0,
+        is_64: false,
+    })
+}
+
+fn decode_memory_64(
+    config: &mut impl ConfigSpace,
+    address: Address,
+    low: &BarDword,
+) -> Result<Bar, BarError> {
+    if low.index + 1 >= BAR_COUNT {
+        return Err(BarError::BadIndex);
+    }
+
+    let high_offset = low.offset() + 4;
+    let high_original = config.read32(address, high_offset);
+    let high_mask = probe_mask(config, address, high_offset, high_original);
+    let mask = (u64::from(high_mask) << 32) | u64::from(low.mask & !0xf);
+    if mask == 0 {
+        return Ok(Bar::None);
+    }
+
+    check(Bar::Memory {
+        base: (u64::from(high_original) << 32) | u64::from(low.original & !0xf),
+        size: (!mask).wrapping_add(1),
+        prefetchable: low.original & 0x8 != 0,
+        is_64: true,
+    })
+}
+
+/// Refuses a memory BAR whose size is not a power of two or whose end
+/// overflows.
 fn check(bar: Bar) -> Result<Bar, BarError> {
     if let Bar::Memory { base, size, .. } = bar
         && (size == 0 || !size.is_power_of_two() || base.checked_add(size).is_none())
@@ -329,10 +362,11 @@ pub fn capabilities(
     address: Address,
     out: &mut [Capability],
 ) -> usize {
-    let status = config.read32(address, COMMAND);
-    if status & STATUS_CAPABILITIES == 0 {
+    let command_and_status = config.read32(address, COMMAND);
+    if command_and_status & STATUS_CAPABILITIES == 0 {
         return 0;
     }
+
     let mut pointer = read8(config, address, CAPABILITIES_POINTER) & !3;
     let mut count = 0;
     while pointer >= 0x40 && count < MAX_CAPABILITIES {
