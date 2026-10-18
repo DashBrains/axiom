@@ -1,6 +1,6 @@
 //! `test-memory`: heap allocation and reuse, heap pages spanning multiple
-//! frames, frames returned by refused mappings, and frame-allocator
-//! exhaustion without handing out reserved,
+//! frames, frames returned by refused mappings, aligned access to device
+//! memory, and frame-allocator exhaustion without handing out reserved,
 //! non-usable, or duplicate frames.
 
 use alloc::boxed::Box;
@@ -15,13 +15,17 @@ use crate::arch::paging::{MapError, UserPage};
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
-use crate::memory::{self, MemoryError};
+use crate::memory::{self, MemoryError, mmio};
 
 static DATA_PROBE: u64 = 0xA710;
+
+/// The HPET's registers on the q35 machine the cases run on.
+const HPET_BASE: u64 = 0xfed0_0000;
 
 pub fn run() {
     heap();
     refused_mappings();
+    device_memory();
     frames();
 }
 
@@ -152,6 +156,37 @@ fn refused_mappings() {
     memory::destroy_address_space(root).expect("destroy the address space");
     assert_eq!(frames_in_use(), baseline, "teardown frees everything");
     println!("test memory: refused mappings ok, frames in use back at {baseline}");
+}
+
+/// Device memory is accessed only at naturally aligned absolute addresses,
+/// wherever a region starts inside its range.
+fn device_memory() {
+    let range = mmio::map(HPET_BASE, FRAME_SIZE).expect("map the HPET");
+    let registers = range.region(0, 16).expect("region at the base");
+    let id = registers.read32(0);
+    assert_ne!(id, u32::MAX, "the HPET answers an aligned read");
+    assert_eq!(
+        range.region(4, 12).expect("aligned offset").read32(0),
+        registers.read32(4),
+        "a region at an aligned offset reads the same register"
+    );
+
+    let odd = range.region(1, 15).expect("region at an odd offset");
+    assert_eq!(odd.read32(0), u32::MAX, "misaligned 32-bit read is refused");
+    assert_eq!(odd.read16(0), u16::MAX, "misaligned 16-bit read is refused");
+    assert_eq!(odd.read8(0), registers.read8(1), "bytes are always aligned");
+
+    let halfword = range.region(2, 14).expect("region at offset 2");
+    assert_eq!(halfword.read32(0), u32::MAX, "32-bit read at offset 2");
+    assert_eq!(
+        halfword.read16(0),
+        registers.read16(2),
+        "16-bit read at offset 2"
+    );
+
+    assert!(range.region(FRAME_SIZE - 3, 8).is_none(), "past the range");
+    assert!(range.region(u64::MAX, 1).is_none(), "offset overflow");
+    println!("test memory: device memory ok, misaligned absolute reads refused");
 }
 
 fn frames() {

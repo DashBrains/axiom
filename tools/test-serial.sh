@@ -855,6 +855,7 @@ check_case() {
             expect_lines '^Axiom: memory [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^test memory: heap ok, ' 1
             expect_lines '^test memory: refused mappings ok, ' 1
+            expect_lines '^test memory: device memory ok, ' 1
             expect_lines '^test memory: frames ok, [1-9][0-9]* handed out ' 1
             ;;
         heap-oom)

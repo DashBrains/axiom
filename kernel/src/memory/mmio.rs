@@ -1,6 +1,5 @@
-//! Device memory (M13; ADR 0016; D1): uncached, permanent mappings of
-//! device registers in a dedicated kernel window, and bounds-checked
-//! volatile access to them.
+//! Device memory (D1): uncached, permanent mappings of device registers in
+//! a dedicated kernel window, and bounds-checked volatile access to them.
 
 use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
 
@@ -27,6 +26,7 @@ pub fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
         return Err(MemoryError::NotDeviceMemory);
     }
     let pages = len.div_ceil(FRAME_SIZE);
+
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let overlaps_ram = memory.regions.iter().any(|region| {
@@ -39,6 +39,7 @@ pub fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
     if memory.mmio_pages + pages > MMIO_PAGES {
         return Err(MemoryError::WindowFull);
     }
+
     let virt = MMIO_BASE + memory.mmio_pages * FRAME_SIZE;
     for page in 0..pages {
         memory.page_table.map_mmio_page(
@@ -54,11 +55,12 @@ pub fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
 impl MmioRange {
     /// A view of `len` bytes at `offset`, if it lies inside the range.
     pub fn region(&self, offset: u64, len: usize) -> Option<MmioRegion> {
-        let end = offset.checked_add(len as u64)?;
-        (end <= self.len).then_some(MmioRegion {
-            base: self.virt + offset,
-            len,
-        })
+        let end = offset.checked_add(u64::try_from(len).ok()?)?;
+        if end > self.len {
+            return None;
+        }
+        let base = self.virt.checked_add(offset)?;
+        Some(MmioRegion { base, len })
     }
 }
 
@@ -76,19 +78,28 @@ impl MmioRegion {
         self.len
     }
 
+    /// The pointer to a `T` at `offset`, if it lies inside the region and
+    /// its absolute address is naturally aligned: a region may start at any
+    /// offset of its range, so alignment within the region is not enough.
     fn pointer<T>(&self, offset: usize) -> Option<*mut T> {
-        let width = core::mem::size_of::<T>();
+        let width = size_of::<T>();
         let end = offset.checked_add(width)?;
-        (end <= self.len && offset.is_multiple_of(width)).then(|| {
-            core::ptr::with_exposed_provenance_mut((self.base as usize).wrapping_add(offset))
-        })
+        if end > self.len {
+            return None;
+        }
+        let address = usize::try_from(self.base).ok()?.checked_add(offset)?;
+        if !address.is_multiple_of(width) {
+            return None;
+        }
+        Some(core::ptr::with_exposed_provenance_mut(address))
     }
 
     fn read<T: Copy>(&self, offset: usize, absent: T) -> T {
         match self.pointer::<T>(offset) {
             // SAFETY: the pointer lies inside a permanent, uncached MMIO
-            // mapping made by `map` and is naturally aligned; volatile keeps
-            // the access exactly as written, as device registers require.
+            // mapping made by `map` and is naturally aligned (`pointer`);
+            // volatile keeps the access exactly as written, as device
+            // registers require.
             Some(pointer) => unsafe { core::ptr::read_volatile(pointer) },
             None => absent,
         }
