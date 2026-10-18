@@ -1,6 +1,5 @@
-//! TLS for user programs (M25, ADR 0029; M27, ADR 0031): `embedded-tls`'s
-//! TLS 1.3 client, with every certificate decision made by
-//! `rustls-webpki`.
+//! TLS for user programs: `embedded-tls`'s TLS 1.3 client, with every
+//! certificate decision made by `rustls-webpki`.
 //!
 //! - **What a connection is:** TLS 1.3 only, `TLS_AES_128_GCM_SHA256`, and
 //!   `secp256r1` key exchange. No PSK, 0-RTT, or client certificates.
@@ -15,6 +14,11 @@
 //!   - checks the name (DNS or IP address);
 //!   - checks `CertificateVerify` over the transcript;
 //!   - remembers why it refused ([`Refusal`]).
+//! - **Authentication fails closed** (invariant N7): `embedded-tls` accepts
+//!   a server `Finished` even when no `Certificate` or `CertificateVerify`
+//!   came before it, so a completed handshake proves nothing by itself.
+//!   [`open`] succeeds only when the verifier also checked both, in order;
+//!   every caller connects through it.
 //! - **Trust anchors** are a versioned file ([`parse_anchors`]), read by
 //!   the program and parsed without allocating: the public store and the
 //!   test PKI's roots, or the test roots alone.
@@ -61,8 +65,8 @@ pub const WRITE_BUFFER: usize = 4_096;
 pub const MAX_CERTIFICATE: usize = 4_096;
 /// Certificates the server may send: its own and four more. Servers send
 /// up to 4 (unused cross-signed roots among them); a path can use no more
-/// than are sent, so this also bounds path building's recursion, measured
-/// against the user stack at this depth (ADR 0031).
+/// than are sent, so this also bounds path building's recursion; the user
+/// stack was measured at this depth.
 pub const MAX_CHAIN: usize = 5;
 /// The longest name checked against a certificate.
 pub const MAX_NAME: usize = 253;
@@ -90,14 +94,17 @@ impl SignatureVerificationAlgorithm for Ecdsa {
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
         use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+
         let mut digest = [0u8; 64];
         let digest = self.hash.digest(&[message], &mut digest);
+
         let verified = match self.curve {
             Curve::P256 => {
                 let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
                     .map_err(|_| InvalidSignature)?;
                 let signature =
                     p256::ecdsa::Signature::from_der(signature).map_err(|_| InvalidSignature)?;
+
                 key.verify_prehash(digest, &signature)
             }
             Curve::P384 => {
@@ -105,9 +112,11 @@ impl SignatureVerificationAlgorithm for Ecdsa {
                     .map_err(|_| InvalidSignature)?;
                 let signature =
                     p384::ecdsa::Signature::from_der(signature).map_err(|_| InvalidSignature)?;
+
                 key.verify_prehash(digest, &signature)
             }
         };
+
         verified.map_err(|_| InvalidSignature)
     }
 
@@ -127,11 +136,18 @@ impl SignatureVerificationAlgorithm for Ecdsa {
     }
 }
 
+/// How an RSA signature encodes its digest.
+#[derive(Clone, Copy, Debug)]
+enum Padding {
+    Pkcs1,
+    Pss,
+}
+
 /// RSA with PKCS#1 v1.5 or PSS and one hash ([`rsa`]), for `rsaEncryption`
 /// keys.
 #[derive(Debug)]
 pub struct Rsa {
-    pss: bool,
+    padding: Padding,
     hash: Hash,
 }
 
@@ -143,10 +159,12 @@ impl SignatureVerificationAlgorithm for Rsa {
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
         let key = rsa::parse_key(public_key).ok_or(InvalidSignature)?;
-        let verified = match self.pss {
-            false => rsa::verify_pkcs1(&key, self.hash, message, signature),
-            true => rsa::verify_pss(&key, self.hash, message, signature),
+
+        let verified = match self.padding {
+            Padding::Pkcs1 => rsa::verify_pkcs1(&key, self.hash, message, signature),
+            Padding::Pss => rsa::verify_pss(&key, self.hash, message, signature),
         };
+
         verified.then_some(()).ok_or(InvalidSignature)
     }
 
@@ -155,13 +173,13 @@ impl SignatureVerificationAlgorithm for Rsa {
     }
 
     fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        match (self.pss, self.hash) {
-            (false, Hash::Sha256) => alg_id::RSA_PKCS1_SHA256,
-            (false, Hash::Sha384) => alg_id::RSA_PKCS1_SHA384,
-            (false, Hash::Sha512) => alg_id::RSA_PKCS1_SHA512,
-            (true, Hash::Sha256) => alg_id::RSA_PSS_SHA256,
-            (true, Hash::Sha384) => alg_id::RSA_PSS_SHA384,
-            (true, Hash::Sha512) => alg_id::RSA_PSS_SHA512,
+        match (self.padding, self.hash) {
+            (Padding::Pkcs1, Hash::Sha256) => alg_id::RSA_PKCS1_SHA256,
+            (Padding::Pkcs1, Hash::Sha384) => alg_id::RSA_PKCS1_SHA384,
+            (Padding::Pkcs1, Hash::Sha512) => alg_id::RSA_PKCS1_SHA512,
+            (Padding::Pss, Hash::Sha256) => alg_id::RSA_PSS_SHA256,
+            (Padding::Pss, Hash::Sha384) => alg_id::RSA_PSS_SHA384,
+            (Padding::Pss, Hash::Sha512) => alg_id::RSA_PSS_SHA512,
         }
     }
 }
@@ -183,27 +201,27 @@ static ECDSA_P384_SHA384: Ecdsa = Ecdsa {
     hash: Hash::Sha384,
 };
 static RSA_PKCS1_SHA256: Rsa = Rsa {
-    pss: false,
+    padding: Padding::Pkcs1,
     hash: Hash::Sha256,
 };
 static RSA_PKCS1_SHA384: Rsa = Rsa {
-    pss: false,
+    padding: Padding::Pkcs1,
     hash: Hash::Sha384,
 };
 static RSA_PKCS1_SHA512: Rsa = Rsa {
-    pss: false,
+    padding: Padding::Pkcs1,
     hash: Hash::Sha512,
 };
 static RSA_PSS_SHA256: Rsa = Rsa {
-    pss: true,
+    padding: Padding::Pss,
     hash: Hash::Sha256,
 };
 static RSA_PSS_SHA384: Rsa = Rsa {
-    pss: true,
+    padding: Padding::Pss,
     hash: Hash::Sha384,
 };
 static RSA_PSS_SHA512: Rsa = Rsa {
-    pss: true,
+    padding: Padding::Pss,
     hash: Hash::Sha512,
 };
 
@@ -237,7 +255,7 @@ fn handshake_algorithm(
     })
 }
 
-/// What the guest offers (ADR 0031): `embedded-tls`'s signature schemes
+/// What the guest offers: `embedded-tls`'s signature schemes
 /// (ECDSA P-256 and P-384, and Ed25519, which no public CA issues and the
 /// verifier refuses) plus RSA (PKCS#1 v1.5 for certificates, PSS for the
 /// handshake), and `server_name` as SNI when given (names, never
@@ -245,18 +263,18 @@ fn handshake_algorithm(
 /// no server can ask for a HelloRetryRequest.
 pub fn config(server_name: Option<&str>) -> TlsConfig<'_> {
     let config = TlsConfig::new().enable_rsa_signatures();
+
     match server_name {
         Some(name) => config.with_server_name(name),
         None => config,
     }
 }
 
-/// The trust-anchor file, version 2 (ADR 0031): `AXTA`, the version, a
-/// 16-bit count (1 to [`MAX_ANCHORS`]), then per anchor the subject, the
+/// The trust-anchor file, version 2: `AXTA`, the version, a 16-bit count
+/// (1 to [`MAX_ANCHORS`]), then per anchor the subject, the
 /// subjectPublicKeyInfo contents, and the name constraints (empty for
 /// none): what [`TrustAnchor`] holds. Every length and count is 16-bit
-/// little-endian. Version 1 (M25) had no constraints and at most 4
-/// anchors; it is refused.
+/// little-endian. Version 1, without constraints, is refused.
 pub const ANCHORS_MAGIC: &[u8; 4] = b"AXTA";
 pub const ANCHORS_VERSION: u8 = 2;
 /// Mozilla's store has 121 (`webpki-roots` 1.0.9), the test PKI 3.
@@ -280,6 +298,19 @@ pub enum AnchorsError {
     TooLarge,
 }
 
+impl fmt::Display for AnchorsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotAnchors => "not a version-2 anchors file",
+            Self::BadCount => "no anchors, or too many",
+            Self::Malformed => "a malformed anchor",
+            Self::TooLarge => "the anchors file is too large",
+        })
+    }
+}
+
+impl core::error::Error for AnchorsError {}
+
 /// A placeholder that fills an anchors array before parsing.
 pub const NO_ANCHOR: TrustAnchor<'static> = TrustAnchor {
     subject: Der::from_slice(&[]),
@@ -288,6 +319,11 @@ pub const NO_ANCHOR: TrustAnchor<'static> = TrustAnchor {
 };
 
 /// Parses an anchors file into `out`; returns how many (the first ones).
+///
+/// # Errors
+///
+/// Any [`AnchorsError`]: the file is too large, not a version-2 anchors
+/// file, has a bad count for the format or for `out`, or is malformed.
 pub fn parse_anchors<'a>(
     bytes: &'a [u8],
     out: &mut [TrustAnchor<'a>],
@@ -295,42 +331,61 @@ pub fn parse_anchors<'a>(
     if bytes.len() > MAX_ANCHORS_FILE {
         return Err(AnchorsError::TooLarge);
     }
+
     let (header, mut rest) = bytes
         .split_at_checked(ANCHORS_HEADER)
         .ok_or(AnchorsError::NotAnchors)?;
-    if header[..4] != ANCHORS_MAGIC[..] || header[4] != ANCHORS_VERSION {
+    let [m0, m1, m2, m3, version, count_low, count_high] = *header else {
+        return Err(AnchorsError::NotAnchors);
+    };
+    if [m0, m1, m2, m3] != *ANCHORS_MAGIC || version != ANCHORS_VERSION {
         return Err(AnchorsError::NotAnchors);
     }
-    let count = usize::from(u16::from_le_bytes([header[5], header[6]]));
+
+    let count = usize::from(u16::from_le_bytes([count_low, count_high]));
     if count == 0 || count > MAX_ANCHORS || count > out.len() {
         return Err(AnchorsError::BadCount);
     }
-    let field = |rest: &mut &'a [u8], required: bool| -> Result<&'a [u8], AnchorsError> {
-        let (length, tail) = rest.split_at_checked(2).ok_or(AnchorsError::Malformed)?;
-        let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
-        let (value, tail) = tail
-            .split_at_checked(length)
-            .ok_or(AnchorsError::Malformed)?;
-        if required && value.is_empty() {
-            return Err(AnchorsError::Malformed);
-        }
-        *rest = tail;
-        Ok(value)
-    };
+
     for slot in out.iter_mut().take(count) {
-        let subject = field(&mut rest, true)?;
-        let spki = field(&mut rest, true)?;
-        let constraints = field(&mut rest, false)?;
+        let subject = take_required_field(&mut rest)?;
+        let spki = take_required_field(&mut rest)?;
+        let constraints = take_field(&mut rest)?;
         *slot = TrustAnchor {
             subject: Der::from_slice(subject),
             subject_public_key_info: Der::from_slice(spki),
             name_constraints: (!constraints.is_empty()).then(|| Der::from_slice(constraints)),
         };
     }
+
     if !rest.is_empty() {
         return Err(AnchorsError::Malformed);
     }
     Ok(count)
+}
+
+/// Takes one length-prefixed field off the front of `rest`.
+fn take_field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], AnchorsError> {
+    let (length, tail) = rest.split_at_checked(2).ok_or(AnchorsError::Malformed)?;
+    let [low, high] = *length else {
+        return Err(AnchorsError::Malformed);
+    };
+
+    let length = usize::from(u16::from_le_bytes([low, high]));
+    let (value, tail) = tail
+        .split_at_checked(length)
+        .ok_or(AnchorsError::Malformed)?;
+    *rest = tail;
+    Ok(value)
+}
+
+/// As [`take_field`], for a field that may not be empty.
+fn take_required_field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], AnchorsError> {
+    let value = take_field(rest)?;
+    if value.is_empty() {
+        return Err(AnchorsError::Malformed);
+    }
+    Ok(value)
 }
 
 /// Encodes anchors in the version-2 format; returns the length, or `None`
@@ -339,15 +394,19 @@ pub fn encode_anchors(anchors: &[TrustAnchor<'_>], out: &mut [u8]) -> Option<usi
     if anchors.is_empty() || anchors.len() > MAX_ANCHORS {
         return None;
     }
-    let mut at = 0;
+    let count = u16::try_from(anchors.len()).ok()?;
+
+    let mut at: usize = 0;
     let mut put = |bytes: &[u8]| -> Option<()> {
-        out.get_mut(at..at + bytes.len())?.copy_from_slice(bytes);
-        at += bytes.len();
+        let end = at.checked_add(bytes.len())?;
+        out.get_mut(at..end)?.copy_from_slice(bytes);
+        at = end;
         Some(())
     };
     put(ANCHORS_MAGIC)?;
     put(&[ANCHORS_VERSION])?;
-    put(&(anchors.len() as u16).to_le_bytes())?;
+    put(&count.to_le_bytes())?;
+
     for anchor in anchors {
         let constraints = anchor
             .name_constraints
@@ -364,6 +423,7 @@ pub fn encode_anchors(anchors: &[TrustAnchor<'_>], out: &mut [u8]) -> Option<usi
             put(value)?;
         }
     }
+
     (at <= MAX_ANCHORS_FILE).then_some(at)
 }
 
@@ -398,6 +458,10 @@ pub enum Refusal {
     RawPublicKey,
     /// The name to check is not a DNS name or an IP address.
     BadName,
+    /// A certificate or signature came out of order, or twice.
+    OutOfOrder,
+    /// The handshake completed without the server proving its identity.
+    Unauthenticated,
 }
 
 impl Refusal {
@@ -434,8 +498,27 @@ impl fmt::Display for Refusal {
             Self::TooLarge => "the server's certificate is too large",
             Self::RawPublicKey => "the server sent a raw public key",
             Self::BadName => "the host is not a name or an address",
+            Self::OutOfOrder => "the server's handshake messages are out of order",
+            Self::Unauthenticated => "the server did not prove its identity",
         })
     }
+}
+
+impl core::error::Error for Refusal {}
+
+/// How far the verifier has authenticated the server. The handshake's
+/// messages must arrive in this order, each exactly once.
+enum Stage {
+    /// Nothing checked yet: the server's `Certificate` comes next.
+    AwaitingCertificate,
+    /// The path and the name check out, and the leaf is kept; its
+    /// `CertificateVerify` comes next, over the transcript up to the
+    /// certificate.
+    CertificateVerified(<Suite as TlsCipherSuite>::Hash),
+    /// The leaf's key signed the transcript: the server is authenticated.
+    SignatureVerified,
+    /// The handshake was refused, and why.
+    Refused(Refusal),
 }
 
 /// Checks the server's certificates against `anchors` at `now`, for
@@ -447,8 +530,7 @@ pub struct Verifier<'a> {
     name_len: usize,
     certificate: [u8; MAX_CERTIFICATE],
     certificate_len: usize,
-    transcript: Option<<Suite as TlsCipherSuite>::Hash>,
-    refusal: Option<Refusal>,
+    stage: Stage,
 }
 
 impl<'a> Verifier<'a> {
@@ -462,8 +544,7 @@ impl<'a> Verifier<'a> {
             name_len: 0,
             certificate: [0; MAX_CERTIFICATE],
             certificate_len: 0,
-            transcript: None,
-            refusal: None,
+            stage: Stage::AwaitingCertificate,
         }
     }
 
@@ -473,8 +554,7 @@ impl<'a> Verifier<'a> {
         self.now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(now));
         self.name_len = 0;
         self.certificate_len = 0;
-        self.transcript = None;
-        self.refusal = None;
+        self.stage = Stage::AwaitingCertificate;
     }
 
     /// Sets the name the certificate must be for. `false` if it is too long.
@@ -482,6 +562,7 @@ impl<'a> Verifier<'a> {
         let Some(slot) = self.name.get_mut(..name.len()) else {
             return false;
         };
+
         slot.copy_from_slice(name.as_bytes());
         self.name_len = name.len();
         true
@@ -489,32 +570,93 @@ impl<'a> Verifier<'a> {
 
     /// Why the last handshake was refused, if the verifier refused it.
     pub fn refusal(&self) -> Option<Refusal> {
-        self.refusal
+        match self.stage {
+            Stage::Refused(refusal) => Some(refusal),
+            Stage::AwaitingCertificate
+            | Stage::CertificateVerified(_)
+            | Stage::SignatureVerified => None,
+        }
+    }
+
+    /// Whether the server proved its identity: its certificate was checked,
+    /// then its signature over the handshake.
+    pub fn is_authenticated(&self) -> bool {
+        matches!(self.stage, Stage::SignatureVerified)
+    }
+
+    /// Decides a handshake that `embedded-tls` reported as `opened`: it
+    /// succeeds only if the verifier authenticated the server too. A
+    /// handshake that completed without that is refused as
+    /// [`Refusal::Unauthenticated`].
+    ///
+    /// # Errors
+    ///
+    /// [`HandshakeError::Refused`] if the verifier refused the server or
+    /// never authenticated it; otherwise [`HandshakeError::Tls`] with
+    /// `embedded-tls`'s error.
+    pub fn conclude(&mut self, opened: Result<(), TlsError>) -> Result<(), HandshakeError> {
+        if let Some(refusal) = self.refusal() {
+            return Err(HandshakeError::Refused(refusal));
+        }
+        opened.map_err(HandshakeError::Tls)?;
+
+        if !self.is_authenticated() {
+            self.stage = Stage::Refused(Refusal::Unauthenticated);
+            return Err(HandshakeError::Refused(Refusal::Unauthenticated));
+        }
+        Ok(())
     }
 
     fn refuse(&mut self, refusal: Refusal) -> TlsError {
-        self.refusal = Some(refusal);
+        self.stage = Stage::Refused(refusal);
+
         match refusal {
             Refusal::HandshakeSignature => TlsError::InvalidSignature,
             Refusal::Scheme => TlsError::InvalidSignatureScheme,
-            _ => TlsError::InvalidCertificate,
+            Refusal::Expired
+            | Refusal::NotYetValid
+            | Refusal::WrongName
+            | Refusal::UnknownIssuer
+            | Refusal::IssuerNotCa
+            | Refusal::CertificateSignature
+            | Refusal::UnsupportedAlgorithm
+            | Refusal::InvalidCertificate
+            | Refusal::Chain
+            | Refusal::TooLarge
+            | Refusal::RawPublicKey
+            | Refusal::BadName
+            | Refusal::OutOfOrder
+            | Refusal::Unauthenticated => TlsError::InvalidCertificate,
         }
     }
 
-    fn check_path(&mut self, certificate: CertificateRef<'_>) -> Result<(), Refusal> {
-        let mut chain: [CertificateDer<'_>; MAX_CHAIN] =
-            core::array::from_fn(|_| CertificateDer::from(&[][..]));
-        if certificate.entries.is_empty() || certificate.entries.len() > MAX_CHAIN {
+    /// The server's chain as `rustls-webpki` takes it, or why not.
+    fn collect_chain<'c>(
+        certificate: &CertificateRef<'c>,
+    ) -> Result<[CertificateDer<'c>; MAX_CHAIN], Refusal> {
+        let count = certificate.entries.len();
+        if count == 0 || count > MAX_CHAIN {
             return Err(Refusal::Chain);
         }
+
+        let mut chain: [CertificateDer<'c>; MAX_CHAIN] =
+            core::array::from_fn(|_| CertificateDer::from(&[][..]));
         for (slot, entry) in chain.iter_mut().zip(certificate.entries.iter()) {
             match entry {
                 CertificateEntryRef::X509(der) => *slot = CertificateDer::from(*der),
                 CertificateEntryRef::RawPublicKey(_) => return Err(Refusal::RawPublicKey),
             }
         }
-        let count = certificate.entries.len();
-        let (leaf, intermediates) = chain[..count].split_first().ok_or(Refusal::Chain)?;
+        Ok(chain)
+    }
+
+    fn check_path(&mut self, certificate: &CertificateRef<'_>) -> Result<(), Refusal> {
+        let chain = Self::collect_chain(certificate)?;
+        let sent = chain
+            .get(..certificate.entries.len())
+            .ok_or(Refusal::Chain)?;
+        let (leaf, intermediates) = sent.split_first().ok_or(Refusal::Chain)?;
+
         let end_entity =
             webpki::EndEntityCert::try_from(leaf).map_err(|error| Refusal::of(&error))?;
         end_entity
@@ -528,12 +670,14 @@ impl<'a> Verifier<'a> {
                 None,
             )
             .map_err(|error| Refusal::of(&error))?;
-        let name =
-            core::str::from_utf8(&self.name[..self.name_len]).map_err(|_| Refusal::BadName)?;
+
+        let name = self.name.get(..self.name_len).ok_or(Refusal::BadName)?;
+        let name = core::str::from_utf8(name).map_err(|_| Refusal::BadName)?;
         let name = ServerName::try_from(name).map_err(|_| Refusal::BadName)?;
         end_entity
             .verify_is_valid_for_subject_name(&name)
             .map_err(|error| Refusal::of(&error))?;
+
         let bytes = leaf.as_ref();
         self.certificate
             .get_mut(..bytes.len())
@@ -543,15 +687,24 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    fn check_signature(&mut self, verify: &CertificateVerifyRef<'_>) -> Result<(), Refusal> {
+    fn check_signature(
+        &self,
+        transcript: <Suite as TlsCipherSuite>::Hash,
+        verify: &CertificateVerifyRef<'_>,
+    ) -> Result<(), Refusal> {
         let algorithm = handshake_algorithm(verify.signature_scheme).ok_or(Refusal::Scheme)?;
-        let transcript = self.transcript.take().ok_or(Refusal::Chain)?;
+
         // RFC 8446 §4.4.3: 64 spaces, the context string, a zero byte, and
         // the transcript hash.
         let mut message = [0x20u8; 64 + 34 + 32];
         message[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\x00");
         message[98..].copy_from_slice(&transcript.finalize());
-        let der = CertificateDer::from(&self.certificate[..self.certificate_len]);
+
+        let leaf = self
+            .certificate
+            .get(..self.certificate_len)
+            .ok_or(Refusal::TooLarge)?;
+        let der = CertificateDer::from(leaf);
         let end_entity =
             webpki::EndEntityCert::try_from(&der).map_err(|error| Refusal::of(&error))?;
         end_entity
@@ -567,7 +720,8 @@ impl TlsVerifier<Suite> for Verifier<'_> {
     /// The name was set by [`Verifier::expect_name`]; the one in the
     /// configuration (the SNI) must be the same.
     fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
-        if hostname.as_bytes() == &self.name[..self.name_len] {
+        let expected = self.name.get(..self.name_len);
+        if expected == Some(hostname.as_bytes()) {
             Ok(())
         } else {
             Err(self.refuse(Refusal::BadName))
@@ -579,16 +733,67 @@ impl TlsVerifier<Suite> for Verifier<'_> {
         transcript: &<Suite as TlsCipherSuite>::Hash,
         certificate: CertificateRef,
     ) -> Result<(), TlsError> {
-        self.check_path(certificate)
+        if !matches!(self.stage, Stage::AwaitingCertificate) {
+            return Err(self.refuse(Refusal::OutOfOrder));
+        }
+
+        self.check_path(&certificate)
             .map_err(|refusal| self.refuse(refusal))?;
-        self.transcript = Some(transcript.clone());
+        self.stage = Stage::CertificateVerified(transcript.clone());
         Ok(())
     }
 
     fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
-        self.check_signature(&verify)
-            .map_err(|refusal| self.refuse(refusal))
+        let Stage::CertificateVerified(transcript) = &self.stage else {
+            return Err(self.refuse(Refusal::OutOfOrder));
+        };
+
+        let transcript = transcript.clone();
+        self.check_signature(transcript, &verify)
+            .map_err(|refusal| self.refuse(refusal))?;
+        self.stage = Stage::SignatureVerified;
+        Ok(())
     }
+}
+
+/// Why [`open`] gave no authenticated connection.
+#[derive(Clone, Copy, Debug)]
+pub enum HandshakeError {
+    /// The verifier refused the server, or never authenticated it.
+    Refused(Refusal),
+    /// The handshake failed for another reason.
+    Tls(TlsError),
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Tls(error) => write!(f, "the TLS handshake failed ({error:?})"),
+        }
+    }
+}
+
+impl core::error::Error for HandshakeError {}
+
+/// Runs the handshake on `connection` with `config`. It succeeds only if
+/// the handshake completed and `provider`'s verifier authenticated the
+/// server ([`Verifier::conclude`]); every TLS caller connects through here.
+///
+/// # Errors
+///
+/// As [`Verifier::conclude`].
+pub fn open<S, R>(
+    connection: &mut TlsConnection<'_, S, Suite>,
+    config: &TlsConfig<'_>,
+    provider: &mut Provider<'_, '_, R>,
+) -> Result<(), HandshakeError>
+where
+    S: embedded_io::Read + embedded_io::Write,
+    R: CryptoRngCore,
+{
+    let opened = connection.open(TlsContext::new(config, &mut *provider));
+    provider.verifier.conclude(opened)
 }
 
 /// What `embedded-tls` asks for: random bytes and the verifier, borrowed so
