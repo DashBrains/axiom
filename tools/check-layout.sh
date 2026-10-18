@@ -49,7 +49,7 @@ contains() {
     return 1
 }
 
-readonly top_files="AGENTS.md CLAUDE.md README.md Cargo.toml Cargo.lock rust-toolchain.toml deny.toml .gitignore"
+readonly top_files="AGENTS.md CLAUDE.md README.md Cargo.toml Cargo.lock rust-toolchain.toml deny.toml clippy.toml .gitignore"
 readonly top_dirs=".cargo .github docs kernel system drivers runtime sdk protocols tools tests"
 readonly kernel_subsystems="arch boot memory scheduler objects capabilities ipc interrupts synchronization syscall process console filesystem devices tests"
 readonly architectures="x86_64 aarch64 riscv64"

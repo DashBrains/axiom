@@ -55,6 +55,50 @@ version = "0.5.0"
 edition = "2024"
 publish = false
 
+# Every crate inherits these with `[lints] workspace = true`. CI denies
+# warnings. Crates that need unsafe opt out of `unsafe_code` once, at the
+# crate root; crates that parse untrusted input add `indexing_slicing` and
+# `string_slice` there too. Left out on purpose, as impractical for kernel
+# code: `as_conversions`, `arithmetic_side_effects`, the pedantic group,
+# and `panic`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+trivial_numeric_casts = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+multiple_unsafe_ops_per_block = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+let_underscore_must_use = "warn"
+wildcard_enum_match_arm = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+cast_ptr_alignment = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+borrow_as_ptr = "warn"
+checked_conversions = "warn"
+fn_params_excessive_bools = "warn"
+too_many_arguments = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+fallible_impl_from = "warn"
+large_stack_arrays = "warn"
+
 # Arithmetic overflow panics in release builds too: the user programs
 # (always release) and the `--release` kernel.
 [profile.release]

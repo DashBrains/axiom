@@ -1,0 +1,8 @@
+# Tests fail by panicking, so they may unwrap, expect, and index. The QEMU
+# cases in kernel/src/tests are gated by a feature, not cfg(test), so these
+# do not reach them; they use narrowly scoped `#[expect]`s instead.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+# Any bool parameter is a flag; use an enum or split the function.
+max-fn-params-bools = 0
