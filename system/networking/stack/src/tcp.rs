@@ -22,7 +22,9 @@
 //! - **Retransmission:** one timer. When it fires, sending goes back to the
 //!   oldest unacknowledged byte (SYN and FIN included); the timeout starts
 //!   at [`FIRST_RTO`] and doubles to [`MAX_RTO`]; after [`MAX_RETRIES`]
-//!   retransmissions in a row the connection is closed `TimedOut`.
+//!   retransmissions in a row the connection is closed `TimedOut`. An
+//!   acknowledgement is taken up to the highest sequence number ever sent,
+//!   so data sent before that step back and acknowledged late counts.
 //! - **Closing:** FIN after the queued data; `TIME-WAIT` lasts
 //!   [`TIME_WAIT`]. A RST ends the connection (`Reset`), or `Refused` while
 //!   opening; `abort` sends one.
@@ -258,6 +260,20 @@ impl Ring {
     }
 }
 
+/// Where our FIN stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinState {
+    NotQueued,
+    /// Requested; it follows the queued data.
+    Queued,
+    /// Sent at least once, as sequence number `seq`. A retransmission goes
+    /// back before it without forgetting it, so an acknowledgement of a FIN
+    /// sent before the step back is still recognized.
+    Sent {
+        seq: u32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Closed,
@@ -312,8 +328,7 @@ pub struct Connection {
     /// Bytes from `snd_una` on (after the SYN): unacknowledged, then unsent.
     tx: Ring,
     rx: Ring,
-    fin_pending: bool,
-    fin_sent: bool,
+    fin: FinState,
     peer_fin: bool,
     ack_due: bool,
     /// The timer fired with the window closed: send a probe.
@@ -352,8 +367,7 @@ impl Connection {
             rcv_nxt: 0,
             tx: Ring::EMPTY,
             rx: Ring::EMPTY,
-            fin_pending: false,
-            fin_sent: false,
+            fin: FinState::NotQueued,
             peer_fin: false,
             ack_due: false,
             probe_due: false,
@@ -391,8 +405,7 @@ impl Connection {
         self.rcv_nxt = 0;
         (self.tx.start, self.tx.len) = (0, 0);
         (self.rx.start, self.rx.len) = (0, 0);
-        self.fin_pending = false;
-        self.fin_sent = false;
+        self.fin = FinState::NotQueued;
         self.peer_fin = false;
         self.ack_due = false;
         self.probe_due = false;
@@ -444,7 +457,9 @@ impl Connection {
     /// Room in the send buffer.
     pub fn send_space(&self) -> usize {
         match self.state {
-            State::Established | State::CloseWait if !self.fin_pending => self.tx.free(),
+            State::Established | State::CloseWait if self.fin == FinState::NotQueued => {
+                self.tx.free()
+            }
             _ => 0,
         }
     }
@@ -492,8 +507,9 @@ impl Connection {
 
     /// Closes our side once queued data is sent.
     pub fn shutdown(&mut self) {
-        if matches!(self.state, State::Established | State::CloseWait) {
-            self.fin_pending = true;
+        let can_close = matches!(self.state, State::Established | State::CloseWait);
+        if can_close && self.fin == FinState::NotQueued {
+            self.fin = FinState::Queued;
         }
     }
 
@@ -604,7 +620,6 @@ impl Connection {
         // Go back to the oldest unacknowledged byte (a probe, if the window
         // is still closed).
         self.snd_nxt = self.snd_una;
-        self.fin_sent = false;
         self.probe_due = self.snd_wnd == 0;
     }
 
@@ -635,7 +650,7 @@ impl Connection {
         let unsent = self.tx.len.saturating_sub(in_flight);
         let length = self.sendable(unsent);
 
-        if length > 0 && !self.fin_sent {
+        if length > 0 {
             let flags = ACK | if length == unsent { PSH } else { 0 };
             let header = self.header(self.snd_nxt, flags, None);
             self.snd_nxt = self.snd_nxt.wrapping_add(length as u32);
@@ -655,7 +670,7 @@ impl Connection {
             self.arm(now);
         }
 
-        if self.fin_pending && !self.fin_sent && unsent == 0 {
+        if self.fin_due(unsent) {
             return self.poll_fin(now, out);
         }
 
@@ -669,9 +684,12 @@ impl Connection {
     }
 
     fn poll_fin(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
-        let header = self.header(self.snd_nxt, FIN | ACK, None);
-        self.snd_nxt = self.snd_nxt.wrapping_add(1);
-        self.fin_sent = true;
+        let seq = self.snd_nxt;
+        let header = self.header(seq, FIN | ACK, None);
+        self.snd_nxt = seq.wrapping_add(1);
+        // The FIN is the last sequence number there is.
+        self.snd_max = self.snd_nxt;
+        self.fin = FinState::Sent { seq };
         self.state = match self.state {
             State::CloseWait | State::LastAck => State::LastAck,
             State::Closing => State::Closing,
@@ -683,11 +701,33 @@ impl Connection {
         self.emit(out, &header, 0, 0)
     }
 
-    /// Whether our FIN has been sent and not yet acknowledged. It then
-    /// occupies the last sequence number in flight; once acknowledged
-    /// (`fin_sent` stays set), it occupies none.
+    /// Whether the FIN goes out now: after all the queued data, or again
+    /// once a retransmission has gone back over the data before it.
+    fn fin_due(&self, unsent: usize) -> bool {
+        match self.fin {
+            FinState::NotQueued => false,
+            FinState::Queued => unsent == 0,
+            FinState::Sent { seq } => self.snd_nxt == seq,
+        }
+    }
+
+    /// Whether our FIN is sent (since the last step back) and not yet
+    /// acknowledged. It then occupies the last sequence number in flight.
     fn fin_outstanding(&self) -> bool {
-        self.fin_sent && self.snd_una != self.snd_nxt
+        let FinState::Sent { seq } = self.fin else {
+            return false;
+        };
+
+        within(self.snd_una, seq, self.snd_nxt.wrapping_sub(self.snd_una))
+    }
+
+    /// Whether an acknowledgement up to `ack` newly acknowledges our FIN.
+    fn acknowledges_fin(&self, ack: u32) -> bool {
+        let FinState::Sent { seq } = self.fin else {
+            return false;
+        };
+
+        !before(seq, self.snd_una) && before(seq, ack)
     }
 
     /// Bytes of the send buffer sent and not yet acknowledged.
@@ -818,7 +858,7 @@ impl Connection {
     /// Takes the acknowledgement; `Break` if nothing more of the segment is
     /// to be processed.
     fn receive_ack(&mut self, segment: &Segment<'_>, now: Ticks) -> ControlFlow<()> {
-        if before(self.snd_nxt, segment.ack) {
+        if before(self.snd_max, segment.ack) {
             // Acknowledges what was never sent.
             self.invalid(true);
             return ControlFlow::Break(());
@@ -827,10 +867,15 @@ impl Connection {
             return ControlFlow::Continue(());
         }
 
-        let acked = segment.ack.wrapping_sub(self.snd_una) as usize;
-        let fin_acked = self.fin_sent && segment.ack == self.snd_nxt;
+        let acked = usize::try_from(segment.ack.wrapping_sub(self.snd_una)).unwrap_or(usize::MAX);
+        let fin_acked = self.acknowledges_fin(segment.ack);
         self.tx.consume(acked - usize::from(fin_acked));
         self.snd_una = segment.ack;
+        if before(self.snd_nxt, self.snd_una) {
+            // Late: acknowledges what was sent before a retransmission went
+            // back.
+            self.snd_nxt = self.snd_una;
+        }
         self.retries = 0;
         self.rto = FIRST_RTO;
         self.timer = (self.snd_una != self.snd_nxt).then_some(now + self.rto);

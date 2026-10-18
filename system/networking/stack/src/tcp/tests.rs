@@ -563,6 +563,93 @@ fn a_passive_close_and_a_simultaneous_one() {
 }
 
 #[test]
+fn an_acknowledgement_that_arrives_after_a_retransmission_is_taken() {
+    let mut c = established(1000, 4000);
+    let data = pattern(3000);
+    c.send(&data);
+    let sent = drain(&mut c, 2);
+    assert_eq!(
+        sent.iter().map(|out| out.seq).collect::<Vec<_>>(),
+        [1001, 2001, 3001]
+    );
+
+    // The peer takes the first two segments and shrinks its window; the
+    // timer then sends the third again alone.
+    feed(&mut c, &peer(IRS + 1, 2001, ACK, 1000, &[], b""), 3);
+    let again = drain(&mut c, 3 + FIRST_RTO);
+    assert_eq!(
+        again.iter().map(|out| out.seq).collect::<Vec<_>>(),
+        [2001],
+        "only what the window allows"
+    );
+    assert_eq!(c.counters().retransmissions, 1);
+
+    // The acknowledgement of everything first sent comes late, with a
+    // wider window.
+    let invalid = c.counters().invalid;
+    feed(
+        &mut c,
+        &peer(IRS + 1, 4001, ACK, 2500, &[], b""),
+        4 + FIRST_RTO,
+    );
+    assert_eq!(c.counters().invalid, invalid, "not refused");
+    assert_eq!(c.next_deadline(), None, "all acknowledged");
+    assert!(drain(&mut c, 4 + FIRST_RTO).is_empty());
+    assert!(drain(&mut c, 4 + 10 * MAX_RTO).is_empty());
+    assert_eq!(c.counters().retransmissions, 1);
+    assert_eq!(c.counters().bytes_sent, 3000);
+
+    // The window update was applied, and sending continues after the
+    // acknowledged data.
+    c.send(&pattern(3000));
+    let more = drain(&mut c, 5 + FIRST_RTO);
+    assert_eq!(
+        more.iter()
+            .map(|out| (out.seq, out.payload.len()))
+            .collect::<Vec<_>>(),
+        [(4001, 1000), (5001, 1000), (6001, 500)]
+    );
+}
+
+#[test]
+fn an_acknowledgement_that_arrives_late_covers_a_fin_sent_before_the_retransmission() {
+    let mut c = established(1000, 4000);
+    c.send(&pattern(2000));
+    c.shutdown();
+    let sent = drain(&mut c, 2);
+    let flags: Vec<_> = sent.iter().map(|out| out.flags).collect();
+    assert_eq!(flags, [ACK, ACK | PSH, FIN | ACK]);
+    assert_eq!(sent[2].seq, 3001);
+    assert_eq!(c.state(), State::FinWait1);
+
+    // The peer takes the first segment and closes its window; the timer
+    // then probes with one byte, and the FIN is not sent again yet.
+    feed(&mut c, &peer(IRS + 1, 2001, ACK, 0, &[], b""), 3);
+    let probe = drain(&mut c, 3 + FIRST_RTO);
+    assert_eq!(probe.len(), 1);
+    assert_eq!((probe[0].seq, probe[0].payload.len()), (2001, 1));
+    assert_eq!(c.state(), State::FinWait1);
+
+    // The acknowledgement of the FIN sent before comes late.
+    let invalid = c.counters().invalid;
+    feed(
+        &mut c,
+        &peer(IRS + 1, 3002, ACK, 4000, &[], b""),
+        4 + FIRST_RTO,
+    );
+    assert_eq!(c.counters().invalid, invalid, "not refused");
+    assert_eq!(c.state(), State::FinWait2);
+    assert_eq!(c.next_deadline(), None);
+    assert!(drain(&mut c, 4 + FIRST_RTO).is_empty());
+    assert!(drain(&mut c, 4 + 10 * MAX_RTO).is_empty());
+    assert_eq!(c.counters().retransmissions, 1);
+
+    // It really was our FIN: the peer's own closes the connection.
+    feed(&mut c, &peer(IRS + 1, 3002, FIN | ACK, 4000, &[], b""), 5);
+    assert_eq!(c.state(), State::TimeWait);
+}
+
+#[test]
 fn abort_sends_a_reset() {
     let mut c = established(1000, 4000);
     let mut out = [0u8; MAX_SEGMENT];
