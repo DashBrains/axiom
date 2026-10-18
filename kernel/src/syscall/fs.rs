@@ -1,7 +1,7 @@
-//! File syscalls (ADR 0013). Each validates in the same order as `write`
-//! (U6): the handle through the caller's own table (slot, generation, kind,
-//! rights), then lengths and flags, then user memory. Only then does it
-//! touch the file system.
+//! File syscalls. Each validates in the same order as `write` (U6): the
+//! handle through the caller's own table (slot, generation, kind, rights),
+//! then lengths and flags, then user memory. Only then does it touch the
+//! file system.
 //!
 //! Paths and data pass through bounded kernel buffers on the thread's ring-0
 //! stack. A syscall is never preempted (S1), so each one is atomic with
@@ -52,6 +52,7 @@ fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId,
         if kind != ObjectKind::File && kind != ObjectKind::Directory {
             return Err(AxiomError::WrongKind);
         }
+
         let id = handles.get(handle, kind, rights)?;
         match arena.get(id).map_err(arena_error)? {
             Object::File(file) => Ok(file.node()),
@@ -63,7 +64,7 @@ fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId,
 
 /// Copies a user path into `buffer` after validating its length and range.
 /// An empty path (the base directory itself) reads no memory, so its
-/// pointer is ignored, as for any zero-length buffer (ADR 0015).
+/// pointer is ignored, as for any zero-length buffer.
 fn copy_path(pointer: u64, length: u64, buffer: &mut [u8; MAX_PATH]) -> Result<&[u8], AxiomError> {
     if length > MAX_PATH as u64 {
         return Err(AxiomError::InvalidPath);
@@ -95,6 +96,7 @@ pub(crate) fn write(
         return Err(AxiomError::InvalidArgument);
     }
     check_user_range(pointer, length, false)?;
+
     let mut buffer = [0u8; syscall::MAX_WRITE_LEN as usize];
     let data = buffer
         .get_mut(..length as usize)
@@ -102,6 +104,7 @@ pub(crate) fn write(
     // SAFETY: the range was checked above to lie in the user window and be
     // mapped user-readable in the active address space (U6, U7).
     unsafe { ring3::copy_from_user(pointer, data) };
+
     with_file(process, handle, Rights::WRITE, |file, fs| {
         file.write(fs, data)
     })
@@ -120,6 +123,7 @@ pub(crate) fn read(
         return Err(AxiomError::InvalidArgument);
     }
     check_user_range(pointer, length, true)?;
+
     let mut buffer = [0u8; syscall::MAX_WRITE_LEN as usize];
     let space = buffer
         .get_mut(..length as usize)
@@ -127,12 +131,39 @@ pub(crate) fn read(
     let count = with_file(process, handle, Rights::READ, |file, fs| {
         file.read(fs, space)
     })?;
+
     let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
     // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
     // user-writable in this thread's address space (U6, U7), and
     // `count <= length`.
     unsafe { ring3::copy_to_user(pointer, bytes) };
     Ok(count as u64)
+}
+
+/// Splits `open`'s flags into the rights of the new handle and the options
+/// for the path walk.
+fn parse_open_flags(flags: u64) -> Result<(Rights, OpenOptions), AxiomError> {
+    let rights = u16::try_from(flags & 0xffff)
+        .ok()
+        .and_then(Rights::from_bits)
+        .filter(|rights| abi_fs::OPEN_RIGHTS.contains(*rights))
+        .ok_or(AxiomError::InvalidArgument)?;
+    if flags & !0xffff & !abi_fs::OPTIONS != 0 {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    let options = OpenOptions {
+        create: flags & abi_fs::CREATE != 0,
+        exclusive: flags & abi_fs::EXCLUSIVE != 0,
+        truncate: flags & abi_fs::TRUNCATE != 0,
+        append: flags & abi_fs::APPEND != 0,
+        directory: flags & abi_fs::DIRECTORY != 0,
+    };
+    if (options.truncate || options.append) && !rights.contains(Rights::WRITE) {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    Ok((rights, options))
 }
 
 /// `open(directory, path, path_length, flags)`.
@@ -144,24 +175,8 @@ pub(crate) fn open(
     flags: u64,
 ) -> Result<u64, AxiomError> {
     let base_handle = user_handle(directory)?;
-    let rights = u16::try_from(flags & 0xffff)
-        .ok()
-        .and_then(Rights::from_bits)
-        .filter(|rights| abi_fs::OPEN_RIGHTS.contains(*rights))
-        .ok_or(AxiomError::InvalidArgument)?;
-    if flags & !0xffff & !abi_fs::OPTIONS != 0 {
-        return Err(AxiomError::InvalidArgument);
-    }
-    let options = OpenOptions {
-        create: flags & abi_fs::CREATE != 0,
-        exclusive: flags & abi_fs::EXCLUSIVE != 0,
-        truncate: flags & abi_fs::TRUNCATE != 0,
-        append: flags & abi_fs::APPEND != 0,
-        directory: flags & abi_fs::DIRECTORY != 0,
-    };
-    if (options.truncate || options.append) && !rights.contains(Rights::WRITE) {
-        return Err(AxiomError::InvalidArgument);
-    }
+    let (rights, options) = parse_open_flags(flags)?;
+
     // Traversal needs READ on the base; creating an entry also needs WRITE.
     let needed = if options.create {
         Rights::READ | Rights::WRITE
@@ -178,14 +193,24 @@ pub(crate) fn open(
             Object::Directory(node) => *node,
             _ => return Err(AxiomError::WrongKind),
         };
+
+        // Creating or truncating changes the volume and cannot be undone, so
+        // the arena slot and the handle slot must exist before it happens
+        // (V4). The objects lock is held and a syscall is never preempted
+        // (S1), so the slots found free here are still free below.
+        let changes_volume = options.create || options.truncate;
+        if changes_volume && !(arena.has_free_slot() && handles.has_free_slot()) {
+            return Err(AxiomError::OutOfMemory);
+        }
+
         let (node, kind) = with_fs(|fs| vfs::open(fs, base, path, options))?;
+
         // The node is pinned; every failure below must unpin it.
         let (object, kind) = match kind {
             vfs::NodeKind::File => {
                 let mut file = OpenFile::new(node, options.append);
-                // Creating or truncating changed the volume: the last close
-                // syncs it.
-                if options.create || options.truncate {
+                // The last close syncs a volume this description changed.
+                if changes_volume {
                     file.mark_written();
                 }
                 (Object::File(file), ObjectKind::File)
@@ -199,6 +224,7 @@ pub(crate) fn open(
                 return Err(arena_error(error));
             }
         };
+
         match handles.insert(kind, rights, id) {
             Ok(handle) => Ok(u64::from(handle.to_raw())),
             Err(error) => {
@@ -261,8 +287,8 @@ pub(crate) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
     filesystem::sync().map(|()| 0)
 }
 
-/// A namespace change is synced before its syscall returns (ADR 0018); a
-/// failed one changed nothing, or left the volume degraded.
+/// A namespace change is synced before its syscall returns; a failed one
+/// changed nothing, or left the volume degraded.
 fn synced(result: Result<(), AxiomError>) -> Result<u64, AxiomError> {
     result.and_then(|()| filesystem::sync()).map(|()| 0)
 }
@@ -292,6 +318,7 @@ pub(crate) fn readdir(
     }
     check_user_range(pointer, length, true)?;
     let index = usize::try_from(index).unwrap_or(usize::MAX);
+
     let mut name = [0u8; MAX_NAME];
     let Some((kind, name_len)) = with_fs(|fs| fs.readdir(node, index, &mut name))? else {
         return Ok(0);
@@ -365,6 +392,7 @@ pub(crate) fn rename(
     let base = writable_base(process, handle)?;
     let mut from_buffer = [0u8; MAX_PATH];
     let from = copy_path(from, from_length, &mut from_buffer)?;
+
     let mut to_buffer = [0u8; MAX_PATH];
     let to = copy_path(to, to_length, &mut to_buffer)?;
     synced(with_fs(|fs| vfs::rename(fs, base, from, to)))

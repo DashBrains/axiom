@@ -1,16 +1,18 @@
 //! `test-fs-negative`: file-syscall rights, kind misuse, path validation,
-//! and capacity exhaustion, all from ring 3 through the syscall proxy (M11).
+//! and capacity exhaustion, all from ring 3 through the syscall proxy.
 //! Every failure leaves the tree consistent and unchanged, and every count
 //! returns to its baseline.
 
 use abi::fs::{CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 use alloc::format;
+use alloc::vec::Vec;
 use core::fmt::Debug;
+use object_arena::ObjectId;
 
 use crate::console::println;
 use crate::filesystem;
-use crate::objects;
+use crate::objects::{self, Object};
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, PATH_A, Proxy, pattern};
 
@@ -475,6 +477,26 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         filesystem::usage().expect("usage").pins,
         pins,
     );
+
+    // Creating or truncating needs a handle slot and an object slot first.
+    refuse_mutating_opens(c, p, rw, big, "a full handle table", "no-handle-slot");
+    let freed = opened.pop().expect("an open handle");
+    p.close(freed).expect("close");
+    c.expect(
+        "a full handle table: the refused create left no file",
+        p.open(rw, "no-handle-slot", READ),
+        Err(AxiomError::NotFound),
+    );
+
+    let placeholders = fill_arena();
+    refuse_mutating_opens(c, p, rw, big, "a full object arena", "no-object-slot");
+    release_placeholders(&placeholders);
+    c.expect(
+        "a full object arena: the refused create left no file",
+        p.open(rw, "no-object-slot", READ),
+        Err(AxiomError::NotFound),
+    );
+
     let (filler_handles, filler_names): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) =
         fillers.into_iter().unzip();
     for handle in opened.into_iter().chain([big, third]).chain(filler_handles) {
@@ -491,4 +513,54 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         filesystem::usage(),
         Some(before),
     );
+}
+
+/// With no slot left for the new handle or object, an `open` that would
+/// create a file or truncate `big` fails and changes nothing (V4).
+fn refuse_mutating_opens(
+    c: &mut Checks,
+    p: &mut Proxy,
+    rw: Handle,
+    big: Handle,
+    scenario: &str,
+    new_name: &str,
+) {
+    let usage = filesystem::usage();
+    let size = p.stat(big).expect("stat").size;
+    assert!(size > 0, "the file to truncate has content");
+
+    c.expect(
+        &format!("{scenario}: creating a file is OutOfMemory"),
+        p.open(rw, new_name, CREATE | READ),
+        Err(AxiomError::OutOfMemory),
+    );
+    c.expect(
+        &format!("{scenario}: truncating a file is OutOfMemory"),
+        p.open(rw, "big", READ | WRITE | TRUNCATE),
+        Err(AxiomError::OutOfMemory),
+    );
+    c.expect(
+        &format!("{scenario}: the refused opens changed nothing"),
+        (filesystem::usage(), p.stat(big).expect("stat").size),
+        (usage, size),
+    );
+}
+
+/// Takes every free object slot with placeholders, which hold no resources.
+fn fill_arena() -> Vec<ObjectId> {
+    objects::with_objects(|arena, _| {
+        let mut placeholders = Vec::new();
+        while let Ok(id) = arena.insert(Object::Heap) {
+            placeholders.push(id);
+        }
+        placeholders
+    })
+}
+
+fn release_placeholders(placeholders: &[ObjectId]) {
+    objects::with_objects(|arena, _| {
+        for &id in placeholders {
+            arena.release(id).expect("release a placeholder");
+        }
+    });
 }

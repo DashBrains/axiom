@@ -1,4 +1,4 @@
-//! A bounded, allocation-free, reference-counted object arena (ADR 0011).
+//! A bounded, allocation-free, reference-counted object arena.
 //!
 //! - An [`ObjectId`] is a copyable token: a 16-bit slot index and a 16-bit
 //!   generation. Generations start at 1, so the raw value 0 is never valid.
@@ -88,6 +88,14 @@ impl<T, const N: usize> Arena<T, N> {
                 }
             }; N],
         }
+    }
+
+    /// Whether [`Arena::insert`] would find a slot: one that is neither live
+    /// nor retired.
+    pub fn has_free_slot(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::Free { .. }))
     }
 
     /// Stores `value` with one reference, which the caller now owns.
@@ -276,6 +284,27 @@ mod tests {
         assert_eq!(arena.insert(3), Err(ArenaError::Full));
         arena.release(first).unwrap();
         assert!(arena.insert(3).is_ok(), "releasing frees capacity");
+    }
+
+    #[test]
+    fn has_free_slot_matches_what_insert_can_do() {
+        let mut arena = Arena::<u32, 2>::new();
+        assert!(arena.has_free_slot());
+        let first = arena.insert(1).unwrap();
+        assert!(arena.has_free_slot());
+        arena.insert(2).unwrap();
+        assert!(!arena.has_free_slot());
+        arena.release(first).unwrap();
+        assert!(arena.has_free_slot());
+    }
+
+    #[test]
+    fn a_retired_slot_is_not_free() {
+        let mut arena = Arena::<u32, 1>::new();
+        while let Ok(id) = arena.insert(0) {
+            arena.release(id).unwrap();
+        }
+        assert!(!arena.has_free_slot());
     }
 
     #[test]

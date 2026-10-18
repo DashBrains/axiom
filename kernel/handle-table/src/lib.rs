@@ -86,6 +86,14 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         }
     }
 
+    /// Whether [`HandleTable::insert`] would find a slot: one that is neither
+    /// occupied nor retired.
+    pub fn has_free_slot(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::Free { .. }))
+    }
+
     /// Stores a new object and returns its handle.
     pub fn insert(
         &mut self,
@@ -398,6 +406,27 @@ mod tests {
             table.insert(ObjectKind::Console, RW, 3).is_ok(),
             "closing frees capacity"
         );
+    }
+
+    #[test]
+    fn has_free_slot_matches_what_insert_can_do() {
+        let mut table = Table::<2>::new();
+        assert!(table.has_free_slot());
+        let first = table.insert(ObjectKind::Console, RW, 1).unwrap();
+        assert!(table.has_free_slot());
+        table.insert(ObjectKind::Console, RW, 2).unwrap();
+        assert!(!table.has_free_slot());
+        table.close(first).unwrap();
+        assert!(table.has_free_slot());
+    }
+
+    #[test]
+    fn a_retired_slot_is_not_free() {
+        let mut table = Table::<1>::new();
+        while let Ok(handle) = table.insert(ObjectKind::Console, RW, 0) {
+            table.close(handle).unwrap();
+        }
+        assert!(!table.has_free_slot());
     }
 
     #[test]

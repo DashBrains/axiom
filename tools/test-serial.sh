@@ -1019,8 +1019,8 @@ check_case() {
             ;;
         fs-negative)
             expect_status "$status_success"
-            expect_lines '^fs-negative: .* ok$' 67
-            expect_lines '^test fs-negative: 67 checks passed$' 1
+            expect_lines '^fs-negative: .* ok$' 75
+            expect_lines '^test fs-negative: 75 checks passed$' 1
             ;;
         fat)
             expect_status "$status_success"
