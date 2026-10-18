@@ -10,6 +10,22 @@ struct FakeFunction {
     bar_sizes: [u64; 6],
 }
 
+impl FakeFunction {
+    /// Whether BAR `bar` is the upper dword of a 64-bit BAR: the hardware
+    /// knows its own layout, so walk the BARs from the first.
+    fn is_upper_half(&self, bar: usize) -> bool {
+        let mut slot = 0;
+        while slot < bar {
+            let is_64 = self.regs[4 + slot] & 0x7 == 0x4;
+            if is_64 && slot + 1 == bar {
+                return true;
+            }
+            slot += if is_64 { 2 } else { 1 };
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct FakeConfig {
     functions: HashMap<(u8, u8, u8), FakeFunction>,
@@ -60,7 +76,7 @@ impl ConfigSpace for FakeConfig {
             self.command_during_probe.push(function.regs[1] as u16);
             let bar = index - 4;
             let low_bits = function.regs[index] & 0xf;
-            let is_upper = bar > 0 && function.regs[index - 1] & 0x7 == 0x4;
+            let is_upper = function.is_upper_half(bar);
             function.regs[index] = if is_upper {
                 let size = function.bar_sizes[bar - 1];
                 (!(size.wrapping_sub(1)) >> 32) as u32
@@ -208,6 +224,11 @@ fn bars_decode_and_restore_state() {
     );
     assert_eq!(bar(&mut config, a, 6), Err(BarError::BadIndex));
     assert_eq!(
+        bar(&mut config, a, 5),
+        Ok(Bar::None),
+        "the upper half of BAR 4 is not a BAR of its own"
+    );
+    assert_eq!(
         config.functions[&(0, 3, 0)].regs,
         before,
         "every BAR and the command register restored"
@@ -219,6 +240,31 @@ fn bars_decode_and_restore_state() {
             .all(|c| c & (COMMAND_IO | COMMAND_MEMORY) == 0),
         "decoding was off during every size probe"
     );
+}
+
+#[test]
+fn a_bar_after_an_upper_half_that_looks_like_a_64_bit_bar_is_decoded() {
+    let mut config = FakeConfig::default();
+    let function = config.add(0, 3, 0, 0x1af4, 0x1042, 0x01_00_00);
+    function.regs[6] = 0x0000_000c; // BAR2: 64-bit prefetchable
+    function.regs[7] = 0x0000_0004; // BAR3: its upper half, with type-like bits
+    function.bar_sizes[2] = 0x4000;
+    function.regs[8] = 0x8108_5000; // BAR4: 32-bit memory
+    function.bar_sizes[4] = 0x1000;
+    let before = config.functions[&(0, 3, 0)].regs;
+    let a = addr(0, 3, 0);
+
+    assert_eq!(bar(&mut config, a, 3), Ok(Bar::None));
+    assert_eq!(
+        bar(&mut config, a, 4),
+        Ok(Bar::Memory {
+            base: 0x8108_5000,
+            size: 0x1000,
+            prefetchable: false,
+            is_64: false
+        })
+    );
+    assert_eq!(config.functions[&(0, 3, 0)].regs, before);
 }
 
 #[test]

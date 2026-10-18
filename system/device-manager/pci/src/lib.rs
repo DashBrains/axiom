@@ -193,11 +193,16 @@ pub enum BarError {
 }
 
 /// Decodes BAR `index` of a type-0 function, sizing it with decoding
-/// disabled and restoring the original values afterwards.
+/// disabled and restoring the original values afterwards. The upper half of
+/// a 64-bit BAR is [`Bar::None`], and is not probed.
 pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result<Bar, BarError> {
     if index >= BAR_COUNT {
         return Err(BarError::BadIndex);
     }
+    if is_upper_half(config, address, index) {
+        return Ok(Bar::None);
+    }
+
     let offset = BAR0 + index * 4;
     let original = config.read32(address, offset);
     let saved_command = command(config, address);
@@ -209,6 +214,28 @@ pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result
     let result = decode(config, address, offset, original, index);
     set_command(config, address, saved_command);
     result
+}
+
+/// Whether BAR `index` is the upper dword of a 64-bit BAR. Walks the BARs
+/// from the first, because an upper half holds an address that can look like
+/// a BAR of any type. Reads only: nothing is probed or written.
+fn is_upper_half(config: &mut impl ConfigSpace, address: Address, index: u8) -> bool {
+    let mut slot = 0;
+    while slot < index {
+        let value = config.read32(address, BAR0 + slot * 4);
+        let is_memory = value & 1 == 0;
+        let is_64 = is_memory && (value >> 1) & 0x3 == 2;
+        if !is_64 {
+            slot += 1;
+            continue;
+        }
+
+        if slot + 1 == index {
+            return true;
+        }
+        slot += 2;
+    }
+    false
 }
 
 fn decode(
