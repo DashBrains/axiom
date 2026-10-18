@@ -1,5 +1,6 @@
 //! `test-memory`: heap allocation and reuse, heap pages spanning multiple
-//! frames, and frame-allocator exhaustion without handing out reserved,
+//! frames, frames returned by refused mappings, and frame-allocator
+//! exhaustion without handing out reserved,
 //! non-usable, or duplicate frames.
 
 use alloc::boxed::Box;
@@ -7,8 +8,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use abi::user;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 
+use crate::arch::paging::{MapError, UserPage};
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
@@ -18,6 +21,7 @@ static DATA_PROBE: u64 = 0xA710;
 
 pub fn run() {
     heap();
+    refused_mappings();
     frames();
 }
 
@@ -98,6 +102,58 @@ fn heap() {
     );
 }
 
+fn frames_in_use() -> u64 {
+    memory::stats().expect("memory stats").frames_in_use
+}
+
+/// A mapping that is refused gives its frame back (F2).
+fn refused_mappings() {
+    let baseline = frames_in_use();
+
+    // The page at `HEAP_START` is already mapped.
+    assert_eq!(
+        memory::map_kernel_stack(HEAP_START - FRAME_SIZE, 1),
+        Err(MemoryError::Map(MapError::AlreadyMapped))
+    );
+    assert_eq!(
+        frames_in_use(),
+        baseline,
+        "a refused kernel mapping must free its frame"
+    );
+
+    let root = memory::create_address_space().expect("address space");
+    let page = user::WINDOW_START;
+    memory::map_user_page(root, page, UserPage::Data, |_| {}).expect("first mapping");
+    let mapped = frames_in_use();
+    assert_eq!(
+        memory::map_user_page(root, page, UserPage::Data, |_| {}),
+        Err(MemoryError::Map(MapError::AlreadyMapped))
+    );
+    assert_eq!(
+        frames_in_use(),
+        mapped,
+        "a refused user mapping must free its frame"
+    );
+    assert_eq!(
+        memory::map_user_page(
+            root,
+            user::WINDOW_START - FRAME_SIZE,
+            UserPage::Data,
+            |_| {}
+        ),
+        Err(MemoryError::Map(MapError::InvalidAddress))
+    );
+    assert_eq!(
+        frames_in_use(),
+        mapped,
+        "a user mapping outside the window must free its frame"
+    );
+
+    memory::destroy_address_space(root).expect("destroy the address space");
+    assert_eq!(frames_in_use(), baseline, "teardown frees everything");
+    println!("test memory: refused mappings ok, frames in use back at {baseline}");
+}
+
 fn frames() {
     let regions = memory::regions().expect("memory map");
     let at_boot = memory::stats().expect("memory stats");
@@ -170,7 +226,7 @@ fn frames() {
         after.allocated_frames,
         at_boot.allocated_frames + handed_out
     );
-    assert!(after.allocated_frames <= after.usable_frames);
+    assert!(after.frames_in_use <= after.usable_frames);
     println!(
         "test memory: frames ok, {handed_out} handed out after {} at boot ({} usable), none reserved or repeated, then OutOfFrames",
         at_boot.allocated_frames, after.usable_frames

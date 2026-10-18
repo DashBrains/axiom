@@ -17,7 +17,7 @@ use frame::FRAME_SIZE;
 pub use frame::{Frame, FrameAllocator};
 
 /// Start of the kernel-managed region: level-4 entry 510. The bootloader's
-/// dynamic range ends just below it (ADR 0009).
+/// dynamic range ends just below it.
 pub const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
 /// Errors reported across the memory subsystem boundary.
@@ -89,7 +89,7 @@ pub struct MemoryStats {
     pub usable_frames: u64,
     /// Frames ever handed out, including reuse (only grows).
     pub allocated_frames: u64,
-    /// Frames handed out and not yet freed (ADR 0011).
+    /// Frames handed out and not yet freed.
     pub frames_in_use: u64,
     /// Freed frames waiting for reuse.
     pub free_listed: usize,
@@ -160,6 +160,7 @@ pub fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
     if memory.is_some() {
         return Err(MemoryError::AlreadyInitialized);
     }
+
     let offset = boot_info
         .physical_memory_offset
         .into_option()
@@ -199,6 +200,7 @@ pub fn stats() -> Result<MemoryStats, MemoryError> {
         .map(|region| region.end.saturating_sub(region.start))
         .sum();
     let (heap_size, heap_used) = heap::usage();
+
     Ok(MemoryStats {
         regions: memory.regions.len(),
         usable_bytes,
@@ -254,19 +256,25 @@ pub fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
 
 /// Maps `pages` fresh kernel data pages starting one page above `base`,
 /// leaving the page at `base` unmapped as a guard, and returns the stack top.
+///
+/// A failure part-way leaves the pages mapped so far in place: kernel
+/// mappings are never removed (P3). The frame being mapped when it fails
+/// goes back to the allocator.
 pub fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
+
     for page in 1..=pages {
         let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
         memory
             .page_table
             .map_data_page(base + page * FRAME_SIZE, frame, &mut memory.frames)?;
     }
+
     Ok(base + (pages + 1) * FRAME_SIZE)
 }
 
-/// Creates an address space (ADR 0011) and returns its root.
+/// Creates an address space and returns its root.
 pub fn create_address_space() -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -274,6 +282,7 @@ pub fn create_address_space() -> Result<u64, MemoryError> {
         return Err(MemoryError::OutOfFrames);
     }
     let root = memory.page_table.create_address_space(&mut memory.frames)?;
+
     if let Some(slot) = memory.spaces.get_mut(memory.space_count) {
         *slot = root;
         memory.space_count += 1;
@@ -291,6 +300,7 @@ pub fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
         .get(..count)
         .and_then(|spaces| spaces.iter().position(|&space| space == root))
         .ok_or(MemoryError::Map(MapError::InvalidAddress))?;
+
     let reclaimed = memory
         .page_table
         .destroy_address_space(root, &mut memory.frames)?;
@@ -351,6 +361,7 @@ pub fn map_user_page(
     if !memory.is_space(root) {
         return Err(MemoryError::Map(MapError::InvalidAddress));
     }
+
     let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
     memory.page_table.fill_frame(&frame, |bytes| {
         bytes.fill(0);
@@ -359,6 +370,7 @@ pub fn map_user_page(
     memory
         .page_table
         .map_user_page(root, virt, frame, kind, &mut memory.frames)?;
+
     memory.user_pages += 1;
     Ok(())
 }

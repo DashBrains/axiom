@@ -1,5 +1,5 @@
-//! DMA pages (M13; ADR 0016; D2): zeroed RAM frames mapped into a
-//! dedicated kernel window, handed to a driver with their physical address.
+//! DMA pages (D2): zeroed RAM frames mapped into a dedicated kernel window,
+//! handed to a driver with their physical address.
 //!
 //! Drivers get the window address, never the physical-memory alias. The
 //! pages are permanent (kernel paging only adds mappings) and stay owned by
@@ -26,6 +26,7 @@ pub fn allocate() -> Result<DmaPage, MemoryError> {
     if memory.dma_pages >= DMA_PAGES {
         return Err(MemoryError::WindowFull);
     }
+
     let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
     memory.page_table.fill_frame(&frame, |bytes| bytes.fill(0));
     let phys = frame.start_address();
@@ -33,6 +34,7 @@ pub fn allocate() -> Result<DmaPage, MemoryError> {
     memory
         .page_table
         .map_data_page(virt, frame, &mut memory.frames)?;
+
     memory.dma_pages += 1;
     Ok(DmaPage { virt, phys })
 }
