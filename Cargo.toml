@@ -54,3 +54,8 @@ members = [
 version = "0.5.0"
 edition = "2024"
 publish = false
+
+# Arithmetic overflow panics in release builds too: the user programs
+# (always release) and the `--release` kernel.
+[profile.release]
+overflow-checks = true
