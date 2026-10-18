@@ -1,9 +1,11 @@
 //! Legacy 8259 PIC pair, remapped to vectors 32–47 with every line masked
-//! except IRQ 0 (the PIT timer).
+//! except IRQ 0 (the PIT timer) and IRQ 4 (COM1 receive).
 //!
 //! This module owns the PIC ports (0x20/0x21, 0xA0/0xA1). `init` runs once
-//! with interrupts disabled; afterwards only IRQ handlers touch the PICs, and
-//! they cannot nest because interrupt gates keep interrupts disabled.
+//! with interrupts disabled; afterwards only IRQ handlers touch the PICs
+//! (to acknowledge their interrupt, and, for the spurious-prone IRQ 7 and
+//! 15, to read the in-service register), and they cannot nest because
+//! interrupt gates keep interrupts disabled.
 
 use super::port::{inb, outb};
 
@@ -63,7 +65,8 @@ pub unsafe fn init() {
 ///
 /// # Safety
 ///
-/// Call only from the handler of a genuine (non-spurious) `irq`.
+/// Call only from an IRQ handler, for an `irq` the PIC has in service. The
+/// handler of a spurious IRQ 15 acknowledges only the cascade line (IRQ 2).
 pub unsafe fn end_of_interrupt(irq: u8) {
     // SAFETY: the caller is `irq`'s handler, which runs with interrupts
     // disabled, so no other PIC access interleaves.

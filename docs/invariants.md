@@ -57,8 +57,8 @@ changing memory, paging, allocation, or interrupt code.
   address space is destroyed (U9).
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
-  level-4 entry 510, 2 MiB since M11) is mapped once in `memory::init` to 512
-  fresh frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
+  level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
+  frames and never unmapped. Entry 510 also holds the ring-0 stack pool: 8
   stacks of 4 pages, each with an unmapped guard page. The pool is mapped once
   by `usermode::init` and never unmapped; slots are reused. Since M13, entry
   510 also holds the MMIO window (2 GiB in, 64 MiB; D1) and the DMA window

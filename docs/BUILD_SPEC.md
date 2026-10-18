@@ -368,7 +368,7 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     the kernel holds the only root handle and delegates it.
   - `vfs::FileSystem` is the node protocol. Mutating operations default to
     `Unsupported`, so a read-only backend implements only what it has.
-  - `RamFs` limits: 128 nodes, 1 MiB of data (half the heap), 512 KiB per
+  - `RamFs` limits: 128 nodes, 2 MiB of data (half the heap), 512 KiB per
     file, and 64 entries per directory. Paths are at most 256 bytes, names
     64, and depth 16.
   - Every failure is all or nothing, and `RamFs::check` verifies the tree.

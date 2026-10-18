@@ -6,13 +6,15 @@
 //! - **The clean flag:** FAT entry 1's clean-shutdown bit is cleared (and
 //!   flushed) before the first change after a sync, and set again by
 //!   `sync`. A volume found unclean at mount is read-only (`lib.rs`).
-//! - **Order:** new clusters are allocated and filled before anything
-//!   references them; a name is committed by its short entry, written
-//!   after its long-name entries; deletion marks the entry before freeing
-//!   clusters. A crash can then leave lost clusters, or one file whose
-//!   chain disagrees with its size (refused as `Corrupted` by the reader),
-//!   but never data reached through freed clusters (ADR 0018 lists every
-//!   window).
+//! - **Order:** an extension takes the free clusters, links them to the
+//!   chain's end (or to the entry of an empty file), zeroes any gap,
+//!   writes the data, and writes the entry's size last. A new directory
+//!   cluster is zeroed before anything references it. A name is committed
+//!   by its short entry, written after its long-name entries; deletion
+//!   marks the entry before freeing clusters. A crash can then leave lost
+//!   clusters, a chain longer than its file's size (refused as `Corrupted`
+//!   by the reader), or a renamed file under both names, but never data
+//!   reached through freed clusters (ADR 0018 lists every window).
 //! - **Refusals:** anything that would need more clusters than are free is
 //!   `NoSpace` before it changes anything. A corrupt chain is refused, not
 //!   repaired. Renaming or removing an open node is `Busy`. A failed disk
