@@ -1,17 +1,18 @@
-//! User processes (M9, M12; ADR 0011, ADR 0015): `spawn`, `wait`, and
-//! `close`, with the kernel or a user process as parent.
+//! User processes: `spawn`, `wait`, and `close`, with the kernel or a user
+//! process as parent.
 //!
 //! A process owns one address space, one thread, and a private handle table
 //! that holds only what its parent delegated into it. A user parent reaches
-//! this through the `spawn` and `wait` syscalls (`process::syscalls`); the
+//! this through the `spawn` and `wait` syscalls (`syscall::process`); the
 //! handle it gets back holds only READ and cannot be passed on, so closing
 //! it (or the parent's destruction) kills the child. `start` hands its thread
-//! to the scheduler (M10; ADR 0012). `try_wait` reaps a finished thread
-//! without blocking, for kernel tasks that must stay responsive; `wait`
-//! lets user threads run until the child finishes. The exit status stays
-//! available until the process handle is closed, which also removes a
-//! still-running thread from the scheduler (kill).
+//! to the scheduler. `try_wait` reaps a finished thread without blocking,
+//! for kernel tasks that must stay responsive; `wait` lets user threads run
+//! until the child finishes. The exit status stays available until the
+//! process handle is closed, which also removes a still-running thread from
+//! the scheduler (kill).
 
+use abi::process::{MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::HandleTable;
 use object_arena::ObjectId;
@@ -25,20 +26,18 @@ pub mod loader;
 pub mod services;
 pub mod usermode;
 
-/// Rights on the kernel's handle to a spawned process: READ to wait for it,
-/// ADMIN to configure it and delegate into it.
-pub const PROCESS_RIGHTS: Rights = Rights::READ.union(Rights::ADMIN);
+/// Rights on the kernel's handle to a spawned process: what a parent gets,
+/// plus ADMIN to configure the process and delegate into it.
+pub const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
 /// Rights on a kernel handle to a process's thread.
 pub const THREAD_RIGHTS: Rights = Rights::READ;
-/// Handles `spawn` may delegate into a new process.
-pub const MAX_GRANTS: usize = 4;
 
 /// What to load into a new process.
 #[derive(Clone, Copy)]
 pub enum ProgramImage<'a> {
     /// A static ELF, validated before anything is allocated (U11).
     Elf(&'a [u8]),
-    /// The embedded M7 test programs (test kernels only).
+    /// The embedded test programs (test kernels only).
     #[cfg(feature = "qemu-test")]
     Embedded,
 }
@@ -80,15 +79,17 @@ pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Han
     spawn_with_args(image, grants, &[])
 }
 
-/// `spawn`, with argument bytes for the program (`r8`, `r9`; ADR 0015).
+/// `spawn`, with argument bytes for the program (`r8`, `r9`).
 pub fn spawn_with_args(
     image: ProgramImage<'_>,
     grants: &[(Handle, Rights)],
     args: &[u8],
 ) -> Result<Handle, LoadError> {
     let id = create(image, args, GrantSource::Kernel, grants)?;
-    let inserted =
-        objects::with_objects(|_, kernel| kernel.insert(ObjectKind::Process, PROCESS_RIGHTS, id));
+
+    let inserted = objects::with_objects(|_, kernel| {
+        kernel.insert(ObjectKind::Process, KERNEL_PROCESS_RIGHTS, id)
+    });
     inserted.map_err(|error| {
         objects::release(&[id]);
         LoadError::Map(error)
@@ -104,9 +105,10 @@ pub(crate) fn create(
     source: GrantSource,
     grants: &[(Handle, Rights)],
 ) -> Result<ObjectId, LoadError> {
-    if grants.len() > MAX_GRANTS || args.len() > abi::process::MAX_ARGS {
+    if grants.len() > MAX_GRANTS || args.len() > MAX_ARGS {
         return Err(LoadError::Map(AxiomError::InvalidArgument));
     }
+
     let plan = match image {
         ProgramImage::Elf(bytes) => {
             Some(elf_check::validate(bytes, &loader::policy()).map_err(LoadError::Invalid)?)
@@ -121,6 +123,7 @@ pub(crate) fn create(
     };
     let root = memory::create_address_space().map_err(AxiomError::from)?;
     partial.root = Some(root);
+
     let entry = match (image, plan) {
         (ProgramImage::Elf(bytes), Some(plan)) => {
             loader::map_segments(root, bytes, &plan)?;
@@ -139,12 +142,14 @@ pub(crate) fn create(
             ids: &mut rollback,
             count: 0,
         };
+
         let space = arena
             .insert(Object::AddressSpace(AddressSpace { root }))
             .map_err(arena_error)?;
         // The address space object now owns the page tables.
         partial.root = None;
         undo.push(space);
+
         let mut handles = HandleTable::<ObjectId, { objects::PROCESS_HANDLES }>::new();
         let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
         for (&(from, rights), register) in grants.iter().zip(registers.iter_mut()) {
@@ -153,6 +158,7 @@ pub(crate) fn create(
             undo.push(id);
             *register = u64::from(handle.to_raw());
         }
+
         let thread = arena
             .insert(Object::Thread(Thread {
                 entry,
@@ -163,6 +169,7 @@ pub(crate) fn create(
             .map_err(arena_error)?;
         partial.kernel_stack = None;
         undo.push(thread);
+
         let process = arena
             .insert(Object::Process(Process {
                 handles,
@@ -176,6 +183,7 @@ pub(crate) fn create(
         undo.reset();
         Ok::<ObjectId, AxiomError>(process)
     });
+
     match result {
         Ok(process) => Ok(process),
         Err(error) => {
@@ -320,7 +328,7 @@ pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
 /// Runs user threads until the process finishes (starting it first if it
 /// has not run yet), and returns its exit status. For the kernel thread
 /// only; no lock is held while other threads run (S2). Test kernels only:
-/// the shell polls `try_wait`, and user-space `wait` arrives with M12.
+/// the shell polls `try_wait`, and user programs use the `wait` syscall.
 #[cfg(feature = "qemu-test")]
 pub fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
     loop {
