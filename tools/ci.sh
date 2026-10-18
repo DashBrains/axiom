@@ -3,8 +3,9 @@
 # complete. CI runs this script; it runs the same way locally.
 #
 # Usage: tools/ci.sh [checks|qemu|all]   (default: all)
-#   checks  source layout, formatting, clippy (normal image and every kernel test feature),
-#           host unit tests, workspace metadata, release image build
+#   checks  source layout, formatting, workspace metadata, dependency policy
+#           (cargo-deny), clippy (normal image and every kernel test feature),
+#           host unit tests, release image build
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
 
@@ -13,6 +14,15 @@ cd "$repo_root"
 
 step() {
     echo "==> $*" >&2
+}
+
+# Fails with a clear message when a tool the checks need is missing.
+require() {
+    local tool="$1" install="$2"
+    if ! "$tool" --version >/dev/null 2>&1; then
+        echo "ci.sh: $tool is not installed ($install)" >&2
+        exit 1
+    fi
 }
 
 # Kernel test features, read from the manifest so new cases are covered.
@@ -29,6 +39,10 @@ run_checks() {
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null
+
+    step "cargo deny check"
+    require cargo-deny "cargo install cargo-deny --locked --version 0.20.2"
+    cargo deny check
 
     step "cargo clippy --workspace --all-targets"
     cargo clippy --workspace --all-targets -- -D warnings

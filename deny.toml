@@ -1,0 +1,60 @@
+# cargo-deny: advisories, licenses, duplicate versions, and sources for the
+# whole workspace (`tools/ci.sh checks`).
+
+[graph]
+all-features = false
+
+[advisories]
+# Every RustSec advisory fails the check, unmaintained crates included.
+unmaintained = "all"
+yanked = "deny"
+# rustls 0.23.45 is only `netpeer`'s TLS *server* (host-only, never in the
+# boot archive), built without default features. These advisories are
+# client-side or need the `brotli` feature. Fixed in rustls 0.23.46; drop
+# these when it is updated.
+ignore = [
+    { id = "RUSTSEC-2026-0346", reason = "client session values only; netpeer is a server" },
+    { id = "RUSTSEC-2026-0347", reason = "client ECH only; netpeer is a server" },
+    { id = "RUSTSEC-2026-0348", reason = "needs the brotli feature, which netpeer does not enable" },
+    { id = "RUSTSEC-2026-0349", reason = "the client's recorded key-exchange group; netpeer is a server" },
+]
+
+[licenses]
+# What the dependency tree uses today. Adding a license is a decision:
+# review it, then add it here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+# Workspace crates are `publish = false` and carry no license.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+    # `fatfs` 0.3.6 (the bootloader's image builder and fat32's tests)
+    # still uses bitflags 1; `x86_64` and `gpt` use bitflags 2.
+    { crate = "bitflags@1.3.2", reason = "fatfs 0.3 depends on bitflags 1" },
+    # `rand_core` 0.6 (RustCrypto, the guest's TLS) uses getrandom 0.2 in
+    # host tests; `tempfile` and `uuid` (the bootloader's image builder)
+    # use 0.4. Host-only on both sides.
+    { crate = "getrandom@0.2.17", reason = "rand_core 0.6 depends on getrandom 0.2" },
+    # Windows-only: `ring` pins windows-sys 0.52, `tempfile` uses 0.61.
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17 depends on windows-sys 0.52" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
