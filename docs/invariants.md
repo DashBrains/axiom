@@ -219,6 +219,15 @@ changing memory, paging, allocation, or interrupt code.
 - **C4 — Only `arch::reboot` drives the 8042 controller.** It pulses the reset
   line and falls back to a triple fault through an empty IDT. It never
   returns.
+- **C5 — Untrusted metadata reaches the console only as printable text.**
+  The console is the host's terminal, so an escape sequence printed from
+  untrusted bytes can redraw it or make it answer with "typed" input.
+  Names are printable by construction (`vfs::path::is_valid_name` refuses
+  control characters; FAT short names are 0x21–0x7e), and the kernel
+  shell echoes only printable ASCII. `http-client` refuses a reason phrase
+  or `Location` that is not printable ASCII, the two server strings
+  `fetch` prints. Data paths stay raw on purpose, as on Unix: `cat` prints
+  a file, `nc` a peer's bytes, and `fetch` a body, exactly as received.
 
 ## Handles and objects
 
@@ -470,6 +479,11 @@ rules.
   - Directories are bounded at 4,096 slots, and chains by the cluster count.
   - Sectors outside the volume, and clusters outside the data area, are
     never read.
+  - Not checked: that no cluster is in two chains. Each chain is validated
+    on its own, so freeing one of two cross-linked files frees clusters
+    the other still names; reading that file later fails `Corrupted` once
+    they are reused or freed. Finding cross-links needs a scan of the whole
+    FAT (`check`, the host's `mkfatdisk --check`), not a per-file check.
 - **V9 — Cached state stays exact under writes (M15).** Metadata writes go
   through the sector cache and to the device in the same call; data writes
   drop any cached copy. Every change to a chain resets the chain cursor
