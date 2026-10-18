@@ -17,7 +17,9 @@
 //!   ID and our hardware address, with the magic cookie, well-formed
 //!   options, and the message type the state expects. An offer or ACK
 //!   needs a usable address, a contiguous mask of /8 to /30, a server
-//!   identifier, and a lease time. Everything else is counted `ignored`.
+//!   identifier, and a lease time. The ACK of a request must be for the
+//!   address offered (requesting) or held (renewing, rebinding). Everything
+//!   else is counted `ignored`.
 //! - **Broadcast replies:** requests made without an address set the
 //!   broadcast flag, so the server's replies reach an interface that
 //!   accepts only broadcasts.
@@ -147,6 +149,7 @@ impl Options {
     /// repeated option is malformed.
     fn parse(mut bytes: &[u8]) -> Result<Self, Ignored> {
         let mut options = Self::default();
+
         loop {
             let (&code, rest) = bytes.split_first().ok_or(Ignored::Malformed)?;
             match code {
@@ -157,47 +160,38 @@ impl Options {
                 OPTION_END => return Ok(options),
                 _ => {}
             }
+
             let (&length, rest) = rest.split_first().ok_or(Ignored::Malformed)?;
             let (value, rest) = rest
                 .split_at_checked(usize::from(length))
                 .ok_or(Ignored::Malformed)?;
             bytes = rest;
-            let address = || -> Result<Ipv4Address, Ignored> {
-                // Lists (routers, DNS servers) give their first address.
-                match value {
-                    [a, b, c, d, rest @ ..] if rest.len() % 4 == 0 => Ok([*a, *b, *c, *d]),
-                    _ => Err(Ignored::Malformed),
-                }
-            };
-            let word = || -> Result<u32, Ignored> {
-                let value: [u8; 4] = value.try_into().map_err(|_| Ignored::Malformed)?;
-                Ok(u32::from_be_bytes(value))
-            };
-            let slot_set = match code {
-                OPTION_TYPE => match value {
-                    [kind] => options.kind.replace(*kind).is_some(),
-                    _ => return Err(Ignored::Malformed),
-                },
-                OPTION_MASK => match value {
-                    [_, _, _, _] => options.mask.replace(address()?).is_some(),
-                    _ => return Err(Ignored::Malformed),
-                },
-                OPTION_ROUTER => options.router.replace(address()?).is_some(),
-                OPTION_DNS => options.dns.replace(address()?).is_some(),
-                OPTION_SERVER => match value {
-                    [_, _, _, _] => options.server.replace(address()?).is_some(),
-                    _ => return Err(Ignored::Malformed),
-                },
-                OPTION_LEASE => options.lease.replace(word()?).is_some(),
-                OPTION_T1 => options.t1.replace(word()?).is_some(),
-                OPTION_T2 => options.t2.replace(word()?).is_some(),
-                // Others are skipped.
-                _ => false,
-            };
-            if slot_set {
+
+            if options.set(code, value)? {
                 return Err(Ignored::Malformed);
             }
         }
+    }
+
+    /// Stores one option's value; returns whether the option was already
+    /// set. Options the client does not use are skipped.
+    fn set(&mut self, code: u8, value: &[u8]) -> Result<bool, Ignored> {
+        let was_set = match code {
+            OPTION_TYPE => match value {
+                [kind] => self.kind.replace(*kind).is_some(),
+                _ => return Err(Ignored::Malformed),
+            },
+            OPTION_MASK => self.mask.replace(single_address(value)?).is_some(),
+            OPTION_ROUTER => self.router.replace(first_address(value)?).is_some(),
+            OPTION_DNS => self.dns.replace(first_address(value)?).is_some(),
+            OPTION_SERVER => self.server.replace(single_address(value)?).is_some(),
+            OPTION_LEASE => self.lease.replace(word(value)?).is_some(),
+            OPTION_T1 => self.t1.replace(word(value)?).is_some(),
+            OPTION_T2 => self.t2.replace(word(value)?).is_some(),
+            _ => false,
+        };
+
+        Ok(was_set)
     }
 
     /// The lease an offer or ACK grants for `address`.
@@ -209,14 +203,15 @@ impl Options {
             .filter(|&seconds| seconds >= 1)
             .ok_or(Ignored::Malformed)?
             .min(MAX_LEASE_SECONDS);
-        let usable = |address: Ipv4Address| valid_source(address);
-        if !usable(address)
-            || !usable(server)
-            || self.router.is_some_and(|router| !usable(router))
-            || self.dns.is_some_and(|dns| !usable(dns))
-        {
+        let optional_usable = |address: Option<Ipv4Address>| address.is_none_or(valid_source);
+        let addresses_usable = valid_source(address)
+            && valid_source(server)
+            && optional_usable(self.router)
+            && optional_usable(self.dns);
+        if !addresses_usable {
             return Err(Ignored::Malformed);
         }
+
         // T1 and T2 default to half and seven eighths of the lease, and
         // must keep T1 < T2 < the lease.
         let (mut t1, mut t2) = (seconds / 2, (u64::from(seconds) * 7 / 8) as u32);
@@ -237,6 +232,24 @@ impl Options {
             t2,
         })
     }
+}
+
+/// The address in an option that holds exactly one.
+fn single_address(value: &[u8]) -> Result<Ipv4Address, Ignored> {
+    value.try_into().map_err(|_| Ignored::Malformed)
+}
+
+/// The first address of an option that holds a list (routers, DNS servers).
+fn first_address(value: &[u8]) -> Result<Ipv4Address, Ignored> {
+    match value {
+        [a, b, c, d, rest @ ..] if rest.len() % 4 == 0 => Ok([*a, *b, *c, *d]),
+        _ => Err(Ignored::Malformed),
+    }
+}
+
+fn word(value: &[u8]) -> Result<u32, Ignored> {
+    let value: [u8; 4] = value.try_into().map_err(|_| Ignored::Malformed)?;
+    Ok(u32::from_be_bytes(value))
 }
 
 /// The prefix length of a contiguous mask of /8 to /30.
@@ -334,12 +347,12 @@ impl Client {
 
     /// Seconds left on the lease in force.
     pub fn remaining(&self, now: Ticks) -> u32 {
-        self.lease()
-            .map(|lease| {
-                let end = self.at(lease.seconds);
-                (end.saturating_sub(now) / TICKS_PER_SECOND) as u32
-            })
-            .unwrap_or(0)
+        let Some(lease) = self.lease() else {
+            return 0;
+        };
+
+        let end = self.at(lease.seconds);
+        (end.saturating_sub(now) / TICKS_PER_SECOND) as u32
     }
 
     /// The tick `seconds` after the lease was granted.
@@ -392,11 +405,7 @@ impl Client {
                 self.send_extend(out, Destination::Broadcast, lease.address)
             }
             (DhcpState::Rebinding, Some(lease)) if now >= self.at(lease.seconds) => {
-                self.give_up(now);
-                Step {
-                    send: None,
-                    change: Some(Change::Deconfigured),
-                }
+                self.lose_lease(now)
             }
             (DhcpState::Renewing, Some(lease)) if now >= self.retry_at => {
                 self.renew_retry(now, self.at(lease.t2));
@@ -432,7 +441,9 @@ impl Client {
                 self.counters.acks += 1;
                 self.bind(lease, now)
             }
-            (DhcpState::Renewing | DhcpState::Rebinding, Ok(Reply::Ack(lease))) => {
+            (DhcpState::Renewing | DhcpState::Rebinding, Ok(Reply::Ack(lease)))
+                if self.lease.map(|held| held.address) == Some(lease.address) =>
+            {
                 self.counters.acks += 1;
                 self.counters.renewals += 1;
                 self.bind(lease, now)
@@ -447,11 +458,7 @@ impl Client {
             }
             (DhcpState::Renewing | DhcpState::Rebinding, Ok(Reply::Nak)) => {
                 self.counters.naks += 1;
-                self.give_up(now);
-                Step {
-                    send: None,
-                    change: Some(Change::Deconfigured),
-                }
+                self.lose_lease(now)
             }
             _ => {
                 self.counters.ignored += 1;
@@ -471,11 +478,17 @@ impl Client {
         }
     }
 
-    fn give_up(&mut self, now: Ticks) {
+    /// Takes the address away and starts over at once.
+    fn lose_lease(&mut self, now: Ticks) -> Step {
         self.state = DhcpState::Init;
         self.lease = None;
         self.offer = None;
         self.retry_at = now;
+
+        Step {
+            send: None,
+            change: Some(Change::Deconfigured),
+        }
     }
 
     /// A new exchange: a new transaction ID, first attempt.
