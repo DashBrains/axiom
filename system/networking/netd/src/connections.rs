@@ -1,4 +1,4 @@
-//! TCP connections (M22, ADR 0026): each one carried on its own channel
+//! TCP connections: each one carried on its own channel
 //! (`net_protocol::stream`), its TCP state machine in `net-stack`.
 //!
 //! - **Opening:** `OPEN` brings the service's end of the connection's
@@ -21,6 +21,17 @@
 use net_protocol::stream;
 
 use super::*;
+
+/// First port of the range local ports are drawn from.
+const EPHEMERAL_BASE: u16 = 49152;
+/// Ports in that range.
+const EPHEMERAL_PORTS: u16 = 16384;
+/// Random ports tried before an open gives up as `Busy`.
+const PORT_ATTEMPTS: usize = 8;
+
+// A free connection slot must imply a free stack port, so that only a
+// collision with a port in use can make a draw fail.
+const _: () = assert!(MAX_CONNECTIONS <= net_stack::TCP_PORTS);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -77,12 +88,14 @@ impl Slot {
         if !self.active {
             return None;
         }
+
         let phase = match self.phase {
             Phase::Resolving | Phase::Connecting => Some(self.deadline),
             _ => None,
         };
         // A blocked delivery is retried each tick.
         let blocked = self.blocked.then(|| user_runtime::ticks() + 1);
+
         [phase, blocked, self.tcp.next_deadline()]
             .into_iter()
             .flatten()
@@ -112,6 +125,20 @@ impl Service {
         self.rng
     }
 
+    /// Binds a random local port in the ephemeral range; `None` when
+    /// [`PORT_ATTEMPTS`] draws all collide with ports in use.
+    fn bind_local_port(&mut self) -> Option<u16> {
+        for _ in 0..PORT_ATTEMPTS {
+            let draw = self.random() % u64::from(EPHEMERAL_PORTS);
+            let port = EPHEMERAL_BASE + u16::try_from(draw).ok()?;
+            if self.stack.bind_tcp(port) {
+                return Some(port);
+            }
+        }
+
+        None
+    }
+
     /// Starts an `OPEN` for client `index`, with `channel` as the
     /// connection's channel; the reply now if it fails at once.
     pub(crate) fn start_open(
@@ -127,6 +154,7 @@ impl Service {
             let _ = user_runtime::close(channel);
             Some(OpenReply::failed(status))
         };
+
         if self.device.failed {
             return refuse(Status::DeviceFailed);
         }
@@ -136,15 +164,15 @@ impl Service {
         if self.stack.next_hop(to).is_none() {
             return refuse(Status::NoRoute);
         }
+
         let Some(slot) = self.connections.iter().position(|slot| !slot.active) else {
             return refuse(Status::Busy);
         };
-        let local_port = loop {
-            let port = 49152 + (self.random() % 16384) as u16;
-            if self.stack.bind_tcp(port) {
-                break port;
-            }
+
+        let Some(local_port) = self.bind_local_port() else {
+            return refuse(Status::Busy);
         };
+
         let connection = &mut self.connections[slot];
         connection.active = true;
         connection.channel = channel;
@@ -156,11 +184,13 @@ impl Service {
         connection.local_port = local_port;
         connection.shut = false;
         connection.blocked = false;
+
         self.tcp_totals.opened += 1;
         if let Some(Some(client)) = self.clients.get_mut(index) {
             client.opening = true;
         }
         self.step_connection(slot, now);
+
         None
     }
 
@@ -180,6 +210,7 @@ impl Service {
             };
             let remote = connection.remote;
             let segment = self.segment.get(..length).unwrap_or(&[]);
+
             // A segment that cannot go out (ARP still resolving) is lost:
             // TCP retransmits data, and owes an ACK again, sent on a later
             // pass (a lost window update would stall the peer).
@@ -193,33 +224,57 @@ impl Service {
         }
     }
 
+    /// Sends the SYN once the remote's address is resolved. Returns whether
+    /// the connection can go on now: false while ARP is pending, and after
+    /// the open failed.
+    fn connect_when_resolved(&mut self, slot: usize, now: u64) -> bool {
+        let remote = self.connections[slot].remote;
+
+        match self.stack.resolve(remote, now, &mut self.device) {
+            Ok(Some(_)) => {}
+            Ok(None) if now >= self.connections[slot].deadline => {
+                self.fail_open(slot, Status::TimedOut);
+                return false;
+            }
+            Ok(None) => return false,
+            Err(SendError::Unreachable) => {
+                self.fail_open(slot, Status::Unreachable);
+                return false;
+            }
+            Err(SendError::Busy) => {
+                self.fail_open(slot, Status::Busy);
+                return false;
+            }
+            Err(_) => {
+                self.fail_open(slot, Status::NoRoute);
+                return false;
+            }
+        }
+
+        let iss = self.random() as u32;
+        let local = self.stack.config().address;
+        let connection = &mut self.connections[slot];
+        connection.tcp.open(
+            (local, connection.local_port),
+            (remote, connection.port),
+            iss,
+        );
+        connection.phase = Phase::Connecting;
+
+        true
+    }
+
     pub(crate) fn step_connection(&mut self, slot: usize, now: u64) {
         if !self.connections[slot].active || self.device.failed {
             return;
         }
-        if self.connections[slot].phase == Phase::Resolving {
-            let remote = self.connections[slot].remote;
-            match self.stack.resolve(remote, now, &mut self.device) {
-                Ok(Some(_)) => {
-                    let iss = self.random() as u32;
-                    let local = self.stack.config().address;
-                    let connection = &mut self.connections[slot];
-                    connection.tcp.open(
-                        (local, connection.local_port),
-                        (remote, connection.port),
-                        iss,
-                    );
-                    connection.phase = Phase::Connecting;
-                }
-                Ok(None) if now >= self.connections[slot].deadline => {
-                    return self.fail_open(slot, Status::TimedOut);
-                }
-                Ok(None) => return,
-                Err(SendError::Unreachable) => return self.fail_open(slot, Status::Unreachable),
-                Err(SendError::Busy) => return self.fail_open(slot, Status::Busy),
-                Err(_) => return self.fail_open(slot, Status::NoRoute),
-            }
+
+        if self.connections[slot].phase == Phase::Resolving
+            && !self.connect_when_resolved(slot, now)
+        {
+            return;
         }
+
         self.pump(slot, now);
         let connection = &self.connections[slot];
         let error = connection.tcp.error();
@@ -254,8 +309,10 @@ impl Service {
             }
             Phase::Open | Phase::Resolving => {}
         }
+
         self.deliver(slot);
         self.pump(slot, now);
+
         let connection = &self.connections[slot];
         if !connection.active || connection.phase != Phase::Open {
             return;
@@ -276,9 +333,11 @@ impl Service {
     fn deliver(&mut self, slot: usize) {
         let mut message = [0u8; MAX_MESSAGE];
         message[0] = stream::DATA;
+
         loop {
             let connection = &mut self.connections[slot];
             connection.blocked = false;
+
             let n = connection.tcp.peek(message.split_at_mut(1).1);
             if n == 0 {
                 return;
@@ -309,6 +368,7 @@ impl Service {
             Err(_) => return self.abort(slot),
         };
         close_all(handles.get(..count).unwrap_or(&[]));
+
         let connection = &mut self.connections[slot];
         match (message.get(..length), count) {
             (Some([stream::DATA, data @ ..]), 0) if !data.is_empty() => {
@@ -323,6 +383,7 @@ impl Service {
                 return self.abort(slot);
             }
         }
+
         self.step_connection(slot, now);
     }
 
@@ -336,6 +397,7 @@ impl Service {
             // No RST: nothing can be sent.
             let _ = connection.tcp.abort(&mut self.segment);
             let phase = connection.phase;
+
             match phase {
                 Phase::Resolving | Phase::Connecting => self.fail_open(slot, status),
                 Phase::Open => {
@@ -374,6 +436,7 @@ impl Service {
                 self.stack
                     .send_ipv4(remote, ipv4::PROTOCOL_TCP, segment, now, &mut self.device);
         }
+
         if self.connections[slot].phase != Phase::Ending {
             let _ = user_runtime::close(self.connections[slot].channel);
         }
@@ -389,11 +452,13 @@ impl Service {
         if connection.phase == Phase::Ending {
             return;
         }
+
         let sent = user_runtime::send(connection.channel, &stream::close(status), &[]);
         if sent == Err(AxiomError::Busy) && !force {
             connection.blocked = true;
             return;
         }
+
         let _ = user_runtime::close(connection.channel);
         connection.phase = Phase::Ending;
         connection.blocked = false;
@@ -402,6 +467,7 @@ impl Service {
             Status::TimedOut => self.tcp_totals.timed_out += 1,
             _ => {}
         }
+
         if self.connections[slot].tcp.state() == tcp::State::Closed {
             self.free(slot);
         }
@@ -412,12 +478,14 @@ impl Service {
         let connection = &self.connections[slot];
         let owner = connection.owner;
         let _ = user_runtime::close(connection.channel);
+
         match status {
             Status::Refused => self.tcp_totals.refused += 1,
             Status::TimedOut => self.tcp_totals.timed_out += 1,
             Status::Reset => self.tcp_totals.reset += 1,
             _ => {}
         }
+
         self.free(slot);
         self.finish_open(owner, &OpenReply::failed(status));
     }
@@ -437,8 +505,10 @@ impl Service {
         if !connection.active {
             return;
         }
+
         connection.active = false;
         self.stack.unbind_tcp(connection.local_port);
+
         let counters = connection.tcp.counters();
         self.tcp_retired.retransmissions += counters.retransmissions;
         self.tcp_retired.segments_in += counters.segments_in;
@@ -452,11 +522,13 @@ impl Service {
         counters.segments_in = self.tcp_retired.segments_in;
         counters.segments_out = self.tcp_retired.segments_out;
         counters.invalid = self.tcp_retired.invalid;
+
         let mut connections = [None; MAX_CONNECTIONS];
         for (entry, slot) in connections.iter_mut().zip(&self.connections) {
             if !slot.active {
                 continue;
             }
+
             let live = slot.tcp.counters();
             counters.retransmissions += live.retransmissions;
             counters.segments_in += live.segments_in;
@@ -471,6 +543,7 @@ impl Service {
                 received: live.bytes_received,
             });
         }
+
         ConnectionsReply {
             counters,
             connections,
@@ -489,6 +562,7 @@ pub(crate) fn segment_arrives(
         .iter()
         .position(|slot| slot.active && slot.tcp.matches(from, segment))?;
     connections.get_mut(slot)?.tcp.receive(segment, now);
+
     Some(slot)
 }
 
