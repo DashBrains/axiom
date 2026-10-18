@@ -1,5 +1,4 @@
-//! Validation of static ELF64 x86_64 executables for the Axiom loader
-//! (ADR 0010).
+//! Validation of static ELF64 x86_64 executables for the Axiom loader.
 //!
 //! Every field of the image is untrusted. [`validate`] reads it only through
 //! bounds-checked accessors and returns a [`LoadPlan`] only when the whole
@@ -15,7 +14,8 @@
 //! - **Each `PT_LOAD`:**
 //!   - non-empty, with `filesz <= memsz`;
 //!   - its file bytes lie inside the image;
-//!   - `[vaddr, vaddr + memsz)` lies in the policy window, without overflow;
+//!   - `[vaddr, vaddr + memsz)` lies in the policy window, and the page-rounded
+//!     end does not overflow `u64`, whatever the window;
 //!   - it touches no reserved page;
 //!   - `p_offset ≡ p_vaddr (mod 4096)`;
 //!   - it is not both writable and executable.
@@ -132,16 +132,15 @@ pub struct Segment {
     pub file_offset: u64,
     pub filesz: u64,
     pub permissions: Permissions,
+    /// `vaddr + memsz` rounded up to a page boundary, checked when the
+    /// segment is validated.
+    page_end: u64,
 }
 
 impl Segment {
     /// First page (inclusive) and end page (exclusive) spanned.
     pub fn pages(&self) -> (u64, u64) {
-        // Cannot overflow: `validate` checked `vaddr + memsz` against the
-        // window, whose end is at most `u64::MAX`.
-        let start = self.vaddr - self.vaddr % PAGE_SIZE;
-        let end = (self.vaddr + self.memsz).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        (start, end)
+        (self.vaddr - self.vaddr % PAGE_SIZE, self.page_end)
     }
 }
 
@@ -158,8 +157,9 @@ impl LoadPlan {
     }
 }
 
-/// Validates `image` against `policy`.
-pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
+/// Checks the ELF header; returns the entry point and the program header
+/// table.
+fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
     let header = image.get(..HEADER_SIZE).ok_or(ElfError::TruncatedHeader)?;
     if header.get(..4) != Some(&MAGIC[..]) {
         return Err(ElfError::BadMagic);
@@ -179,15 +179,18 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
     if read_u16(header, 18) != Some(MACHINE_X86_64) {
         return Err(ElfError::WrongMachine);
     }
+
     let entry = read_u64(header, 24).ok_or(ElfError::TruncatedHeader)?;
     let table_offset = read_u64(header, 32).ok_or(ElfError::TruncatedHeader)?;
     if read_u16(header, 54) != Some(PROGRAM_HEADER_SIZE as u16) {
         return Err(ElfError::BadProgramHeaderSize);
     }
+
     let count = read_u16(header, 56).ok_or(ElfError::TruncatedHeader)?;
     if count == 0 || count > MAX_PROGRAM_HEADERS {
         return Err(ElfError::BadProgramHeaderCount);
     }
+
     let table = usize::try_from(table_offset)
         .ok()
         .and_then(|start| {
@@ -195,6 +198,13 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
             image.get(start..end)
         })
         .ok_or(ElfError::ProgramHeadersOutOfBounds)?;
+
+    Ok((entry, table))
+}
+
+/// Validates `image` against `policy`.
+pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
+    let (entry, table) = read_header(image)?;
 
     let mut plan = LoadPlan {
         entry,
@@ -213,6 +223,7 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
             PT_NULL => continue,
             _ => continue,
         }
+
         let segment = load_segment(image, header, policy)?;
         let (start, end) = segment.pages();
         total_pages = total_pages
@@ -221,12 +232,14 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
         if total_pages > policy.max_pages {
             return Err(ElfError::TooLarge);
         }
+
         for other in plan.segments() {
             let (other_start, other_end) = other.pages();
             if start < other_end && other_start < end {
                 return Err(ElfError::Overlapping);
             }
         }
+
         let slot = plan
             .segments
             .get_mut(loaded)
@@ -234,9 +247,11 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
         *slot = Some(segment);
         loaded += 1;
     }
+
     if loaded == 0 {
         return Err(ElfError::NoLoadableSegments);
     }
+
     let entry_is_executable = plan.segments().any(|segment| {
         segment.permissions == Permissions::ReadExecute
             && segment.vaddr <= entry
@@ -245,6 +260,7 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
     if !entry_is_executable {
         return Err(ElfError::EntryNotExecutable);
     }
+
     Ok(plan)
 }
 
@@ -262,19 +278,26 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
     if filesz > memsz {
         return Err(ElfError::FileSizeExceedsMemorySize);
     }
+
     let file_end = file_offset
         .checked_add(filesz)
         .ok_or(ElfError::AddressOverflow)?;
     if file_end > image.len() as u64 {
         return Err(ElfError::FileRangeOutOfBounds);
     }
+
     let end = vaddr.checked_add(memsz).ok_or(ElfError::AddressOverflow)?;
     if vaddr < policy.window_start || end > policy.window_end {
         return Err(ElfError::OutsideWindow);
     }
+    let page_end = end
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(ElfError::AddressOverflow)?;
+
     if file_offset % PAGE_SIZE != vaddr % PAGE_SIZE {
         return Err(ElfError::Misaligned);
     }
+
     let permissions = match (flags & PF_W != 0, flags & PF_X != 0) {
         (true, true) => return Err(ElfError::WritableAndExecutable),
         (false, true) => Permissions::ReadExecute,
@@ -283,21 +306,25 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
     };
     // Readability is implied for every mapped page on x86_64.
     let _ = PF_R;
+
     let segment = Segment {
         vaddr,
         memsz,
         file_offset,
         filesz,
         permissions,
+        page_end,
     };
-    let (page_start, page_end) = segment.pages();
+
+    let (first_page, end_page) = segment.pages();
     let touches_reserved = policy
         .reserved
         .iter()
-        .any(|&(start, reserved_end)| page_start < reserved_end && start < page_end);
+        .any(|&(start, reserved_end)| first_page < reserved_end && start < end_page);
     if touches_reserved {
         return Err(ElfError::OverlapsReserved);
     }
+
     Ok(segment)
 }
 

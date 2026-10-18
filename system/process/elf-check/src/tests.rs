@@ -121,8 +121,6 @@ fn replace(index: usize, ph: Ph) -> Result<LoadPlan, ElfError> {
     with_segments(segments)
 }
 
-// ---- Accepted images ----
-
 #[test]
 fn valid_image_yields_a_load_plan() {
     let plan = validate(&valid_image(), &POLICY).unwrap();
@@ -155,8 +153,6 @@ fn segment_may_end_exactly_at_the_window_end() {
     let plan = validate(&image(WINDOW_END - 0x1000, &[text]), &POLICY).unwrap();
     assert_eq!(plan.segments().count(), 1);
 }
-
-// ---- Header ----
 
 #[test]
 fn truncated_header_is_rejected() {
@@ -245,8 +241,6 @@ fn program_header_table_must_lie_inside_the_file() {
     );
 }
 
-// ---- Segment types and counts ----
-
 #[test]
 fn dynamic_linking_and_tls_are_rejected() {
     for kind in [PT_DYNAMIC, PT_INTERP, PT_SHLIB, PT_TLS] {
@@ -277,8 +271,6 @@ fn no_load_segments_is_rejected() {
         Err(ElfError::NoLoadableSegments)
     );
 }
-
-// ---- Segment sizes and file ranges ----
 
 #[test]
 fn empty_segment_is_rejected() {
@@ -326,7 +318,24 @@ fn address_overflow_is_rejected() {
     );
 }
 
-// ---- Placement ----
+#[test]
+fn a_segment_in_the_last_page_of_the_address_space_is_rejected() {
+    // The window allows the whole address space, so only the page-rounded
+    // end (which does not fit in a u64) can refuse the segment.
+    let policy = Policy {
+        window_start: 0,
+        window_end: u64::MAX,
+        reserved: &[],
+        max_pages: 64,
+    };
+    let vaddr = u64::MAX - 0xfff;
+    let text = load(RX, 0x1000, vaddr, 0x100, 0x800);
+
+    assert_eq!(
+        validate(&image(vaddr + 0x10, &[text]), &policy),
+        Err(ElfError::AddressOverflow)
+    );
+}
 
 #[test]
 fn segments_outside_the_window_are_rejected() {
@@ -375,8 +384,6 @@ fn misaligned_segments_are_rejected() {
     );
 }
 
-// ---- Permissions and overlap ----
-
 #[test]
 fn writable_and_executable_segments_are_rejected() {
     assert_eq!(
@@ -407,8 +414,6 @@ fn overlapping_segments_are_rejected() {
     assert_eq!(with_segments(segments), Err(ElfError::Overlapping));
 }
 
-// ---- Entry point ----
-
 #[test]
 fn entry_outside_any_segment_is_rejected() {
     let bytes = image(BASE + 0x10_0000, &valid_segments());
@@ -430,8 +435,6 @@ fn entry_just_past_the_executable_segment_is_rejected() {
     let bytes = image(BASE + 0xff, &valid_segments());
     assert!(validate(&bytes, &POLICY).is_ok());
 }
-
-// ---- Size budget ----
 
 #[test]
 fn images_over_the_page_budget_are_rejected() {
