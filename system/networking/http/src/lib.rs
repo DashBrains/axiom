@@ -1,6 +1,5 @@
-//! A bounded HTTP/1.1 client (RFC 9110, RFC 9112) for `fetch` (M23, ADR
-//! 0027): `http://` and `https://` URLs (M25, ADR 0029), the request, and an
-//! incremental response parser.
+//! A bounded HTTP/1.1 client (RFC 9110, RFC 9112) for `fetch`: `http://` and
+//! `https://` URLs, the request, and an incremental response parser.
 //! It runs in the program, not in the network service: the service carries
 //! bytes, and protocols above TCP live in user libraries.
 //!
@@ -14,6 +13,9 @@
 //! - **Strict:**
 //!   - the status line must be `HTTP/1.0` or `HTTP/1.1`, a 3-digit code
 //!     from 200 to 599, and a reason;
+//!   - the reason and the `Location` value, which the caller may print to
+//!     a terminal, are printable ASCII (the reason may also hold tabs), so
+//!     a server cannot smuggle escape sequences into the console;
 //!   - lines end in CRLF, header names are tokens, and folded lines are
 //!     refused;
 //!   - `Content-Length` must be digits, and several different values are
@@ -74,6 +76,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if text.len() > MAX_URL {
         return Err(UrlError::TooLong);
     }
+
     let (scheme, rest) = text.split_once("://").ok_or(UrlError::Malformed)?;
     let secure = if scheme.eq_ignore_ascii_case("http") {
         false
@@ -82,6 +85,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     } else {
         return Err(UrlError::UnsupportedScheme);
     };
+
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(at) => rest.split_at(at),
         None => (rest, "/"),
@@ -99,6 +103,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
         }
         None => (authority, if secure { 443 } else { 80 }),
     };
+
     let host_valid = !host.is_empty()
         && host
             .bytes()
@@ -106,11 +111,13 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if !host_valid {
         return Err(UrlError::Malformed);
     }
+
     // "http://host?q" has an empty path; the request adds the slash.
     let path = path.split('#').next().unwrap_or("/");
     if !path.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(UrlError::Malformed);
     }
+
     Ok(Url {
         secure,
         host,
@@ -151,6 +158,7 @@ pub fn write_request(out: &mut [u8], url: &Url<'_>) -> Option<usize> {
         len: 0,
         overflow: false,
     };
+
     let slash = if url.path.starts_with('/') { "" } else { "/" };
     let port = match (url.secure, url.port) {
         (false, 80) | (true, 443) => None,
@@ -172,13 +180,15 @@ pub fn write_request(out: &mut [u8], url: &Url<'_>) -> Option<usize> {
             ),
         )
     });
+
     (result.is_ok() && !writer.overflow).then_some(writer.len)
 }
 
 /// Why a response was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not a valid status line or header.
+    /// Not a valid status line or header, or a reason or `Location` that is
+    /// not printable ASCII.
     Malformed,
     /// The head is over [`MAX_HEAD`] bytes.
     HeadTooLarge,
@@ -224,17 +234,20 @@ impl Head {
         location_len: 0,
     };
 
+    /// The reason phrase: printable ASCII and tabs.
     pub fn reason(&self) -> &str {
         core::str::from_utf8(self.reason.get(..self.reason_len).unwrap_or(&[])).unwrap_or("")
     }
 
-    /// The `Location` header, if any (and short enough to keep).
+    /// The `Location` header, if any (and short enough to keep): printable
+    /// ASCII.
     pub fn location(&self) -> Option<&str> {
         (self.location_len > 0)
             .then(|| core::str::from_utf8(self.location.get(..self.location_len)?).ok())
             .flatten()
     }
 
+    /// Whether the status is 2xx.
     pub fn success(&self) -> bool {
         (200..300).contains(&self.status)
     }
@@ -320,6 +333,7 @@ impl Parser {
                     let n = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
                     let (data, rest) = input.split_at(n);
                     self.data(data, sink)?;
+
                     self.state = State::Length(left - n as u64);
                     if left == n as u64 {
                         self.end(sink)?;
@@ -335,6 +349,7 @@ impl Parser {
                     let n = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
                     let (data, rest) = input.split_at(n);
                     self.data(data, sink)?;
+
                     self.state = match left - n as u64 {
                         0 => State::ChunkEnd(0),
                         left => State::ChunkData(left),
@@ -346,6 +361,7 @@ impl Parser {
                     if input[0] != expected {
                         return Err(Error::BadChunk);
                     }
+
                     self.state = match seen {
                         0 => State::ChunkEnd(1),
                         _ => State::ChunkSize,
@@ -373,10 +389,12 @@ impl Parser {
         if data.is_empty() {
             return Ok(());
         }
+
         self.body += data.len() as u64;
         if self.body > self.max_body {
             return Err(Error::BodyTooLarge);
         }
+
         if !sink(Event::Data(data)) {
             return Err(Error::Stopped);
         }
@@ -408,6 +426,7 @@ impl Parser {
             };
             *slot = byte;
             self.len += 1;
+
             if self.buffer[..self.len].ends_with(terminator) {
                 return Ok((&input[i + 1..], true));
             }
@@ -425,17 +444,20 @@ impl Parser {
         if !complete {
             return Ok(rest);
         }
+
         self.head = parse_head(&self.buffer[..self.len])?;
         if let Some(length) = self.head.length
             && length > self.max_body
         {
             return Err(Error::BodyTooLarge);
         }
+
         self.len = 0;
         let head = self.head;
         if !sink(Event::Head(&head)) {
             return Err(Error::Stopped);
         }
+
         let no_body = matches!(head.status, 204 | 304);
         match (no_body, head.chunked, head.length) {
             (true, _, _) | (false, false, Some(0)) => self.end(sink)?,
@@ -455,6 +477,7 @@ impl Parser {
         if !complete {
             return Ok(rest);
         }
+
         let line = &self.buffer[..self.len - 2];
         let digits = line.split(|&b| b == b';').next().unwrap_or(&[]);
         let valid =
@@ -462,15 +485,18 @@ impl Parser {
         if !valid {
             return Err(Error::BadChunk);
         }
+
         let size = digits.iter().fold(0u64, |size, &b| {
             size * 16 + u64::from((b as char).to_digit(16).unwrap_or(0))
         });
+
         self.len = 0;
         self.state = match size {
             0 => State::Trailers,
             size => State::ChunkData(size),
         };
         let _ = sink;
+
         Ok(rest)
     }
 
@@ -484,6 +510,7 @@ impl Parser {
         if !complete {
             return Ok(rest);
         }
+
         let line_start = self.buffer[..self.len - 2]
             .windows(2)
             .rposition(|pair| pair == b"\r\n")
@@ -493,10 +520,12 @@ impl Parser {
             self.len = 0;
             return self.end(sink).map(|()| rest);
         }
+
         self.trailer_lines += 1;
         if self.trailer_lines > MAX_HEADERS {
             return Err(Error::TooManyHeaders);
         }
+
         parse_header(line)?;
         Ok(rest)
     }
@@ -508,6 +537,7 @@ fn parse_header(line: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         .iter()
         .position(|&b| b == b':')
         .ok_or(Error::Malformed)?;
+
     let (name, value) = (&line[..colon], &line[colon + 1..]);
     let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     if name.is_empty() || !name.iter().all(|&b| token(b)) {
@@ -516,8 +546,8 @@ fn parse_header(line: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     if value.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(Error::Malformed);
     }
-    let value = value.trim_ascii();
-    Ok((name, value))
+
+    Ok((name, value.trim_ascii()))
 }
 
 /// The lines of a head, split at each CRLF.
@@ -543,19 +573,25 @@ impl<'a> Iterator for CrlfLines<'a> {
     }
 }
 
-fn parse_head(head: &[u8]) -> Result<Head, Error> {
-    let body = head.strip_suffix(b"\r\n\r\n").ok_or(Error::Malformed)?;
-    let mut lines = CrlfLines { rest: Some(body) };
-    let status_line = lines.next().ok_or(Error::Malformed)?;
+/// Whether `byte` is printable ASCII. The C0 controls (ESC), DEL, and every
+/// byte above 0x7e (which includes the UTF-8 form of the C1 controls, such as
+/// the CSI introducer U+009B) can start a terminal escape sequence.
+fn is_printable_ascii(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7e)
+}
+
+/// Reads `HTTP/1.x DDD reason` into `head`. The reason is limited to
+/// printable ASCII and tabs (HTTP allows both) because `fetch` prints it;
+/// obs-text, which HTTP also allows, is refused for the same reason.
+fn parse_status_line(line: &[u8], head: &mut Head) -> Result<(), Error> {
     // Lines end in CRLF: a CR or LF left inside one is malformed.
-    if status_line.iter().any(|&b| b == b'\r' || b == b'\n') {
+    if line.iter().any(|&b| b == b'\r' || b == b'\n') {
         return Err(Error::Malformed);
     }
-    let mut parsed = Head::EMPTY;
-    // "HTTP/1.x DDD reason"
-    let rest = status_line
+
+    let rest = line
         .strip_prefix(b"HTTP/1.1 ")
-        .or_else(|| status_line.strip_prefix(b"HTTP/1.0 "))
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
         .ok_or(Error::Malformed)?;
     let (code, reason) = match rest {
         [a, b, c, b' ', reason @ ..] => ([*a, *b, *c], reason),
@@ -565,16 +601,46 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
     if !code.iter().all(u8::is_ascii_digit) {
         return Err(Error::Malformed);
     }
-    parsed.status = code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0'));
-    if !(200..=599).contains(&parsed.status) {
+
+    head.status = code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0'));
+    if !(200..=599).contains(&head.status) {
         return Err(Error::Malformed);
     }
-    if reason.iter().any(|&b| b < 0x20 && b != b'\t') {
+
+    if !reason.iter().all(|&b| b == b'\t' || is_printable_ascii(b)) {
         return Err(Error::Malformed);
     }
     let reason = &reason[..reason.len().min(MAX_REASON)];
-    parsed.reason[..reason.len()].copy_from_slice(reason);
-    parsed.reason_len = reason.len();
+    head.reason[..reason.len()].copy_from_slice(reason);
+    head.reason_len = reason.len();
+
+    Ok(())
+}
+
+/// Keeps a `Location` value that fits. `fetch` prints it, so a value that is
+/// not printable ASCII refuses the response, even when it is too long to
+/// keep.
+fn read_location(value: &[u8], head: &mut Head) -> Result<(), Error> {
+    if !value.iter().copied().all(is_printable_ascii) {
+        return Err(Error::Malformed);
+    }
+
+    if value.len() <= MAX_LOCATION {
+        head.location[..value.len()].copy_from_slice(value);
+        head.location_len = value.len();
+    }
+
+    Ok(())
+}
+
+fn parse_head(head: &[u8]) -> Result<Head, Error> {
+    let body = head.strip_suffix(b"\r\n\r\n").ok_or(Error::Malformed)?;
+    let mut lines = CrlfLines { rest: Some(body) };
+    let status_line = lines.next().ok_or(Error::Malformed)?;
+
+    let mut parsed = Head::EMPTY;
+    parse_status_line(status_line, &mut parsed)?;
+
     let mut count = 0;
     let mut transfer_encoding = false;
     for line in lines {
@@ -585,10 +651,12 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
             // Obsolete line folding.
             return Err(Error::Malformed);
         }
+
         count += 1;
         if count > MAX_HEADERS {
             return Err(Error::TooManyHeaders);
         }
+
         let (name, value) = parse_header(line)?;
         if name.eq_ignore_ascii_case(b"content-length") {
             let valid =
@@ -596,6 +664,7 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
             if !valid {
                 return Err(Error::Malformed);
             }
+
             let length = value
                 .iter()
                 .fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'));
@@ -609,14 +678,15 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
             }
             transfer_encoding = true;
             parsed.chunked = true;
-        } else if name.eq_ignore_ascii_case(b"location") && value.len() <= MAX_LOCATION {
-            parsed.location[..value.len()].copy_from_slice(value);
-            parsed.location_len = value.len();
+        } else if name.eq_ignore_ascii_case(b"location") {
+            read_location(value, &mut parsed)?;
         }
     }
+
     if parsed.chunked && parsed.length.is_some() {
         return Err(Error::ConflictingLength);
     }
+
     Ok(parsed)
 }
 

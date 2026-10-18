@@ -110,6 +110,7 @@ fn urls_are_parsed_strictly() {
     ] {
         assert_eq!(parse_url(bad), Err(UrlError::Malformed), "{bad}");
     }
+
     let long = format!("http://host/{}", "a".repeat(MAX_URL));
     assert_eq!(parse_url(&long), Err(UrlError::TooLong));
 }
@@ -123,6 +124,7 @@ fn requests_are_exact() {
         core::str::from_utf8(&out[..n]).unwrap(),
         "GET /small.txt HTTP/1.1\r\nHost: peer.axiom.test\r\nUser-Agent: axiom-fetch/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
+
     let n = write_request(&mut out, &parse_url("http://h:8080?q").unwrap()).unwrap();
     assert!(
         core::str::from_utf8(&out[..n])
@@ -130,6 +132,7 @@ fn requests_are_exact() {
             .starts_with("GET /?q HTTP/1.1\r\nHost: h:8080\r\n")
     );
     assert_eq!(write_request(&mut out[..40], &url), None);
+
     // The scheme's own port is left out of Host; another is kept.
     let request = |url: &str| {
         let mut out = [0u8; 512];
@@ -137,18 +140,21 @@ fn requests_are_exact() {
         String::from_utf8(out[..n].to_vec()).unwrap()
     };
     assert_eq!(request("https://h/"), request("http://h/"));
+
     let n = write_request(&mut out, &parse_url("https://h:4431/").unwrap()).unwrap();
     assert!(
         core::str::from_utf8(&out[..n])
             .unwrap()
             .contains("Host: h:4431\r\n")
     );
+
     let n = write_request(&mut out, &parse_url("https://h:80/").unwrap()).unwrap();
     assert!(
         core::str::from_utf8(&out[..n])
             .unwrap()
             .contains("Host: h:80\r\n")
     );
+
     let n = write_request(&mut out, &parse_url("http://h:443/").unwrap()).unwrap();
     assert!(
         core::str::from_utf8(&out[..n])
@@ -168,11 +174,13 @@ fn bodies_are_framed_by_length_chunks_or_close() {
         outcome(length, true),
         (200, b"hello".to_vec(), true, Ok(()))
     );
+
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\nwiki\r\n5;ext=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Trailer: yes\r\n\r\n";
     assert_eq!(
         outcome(chunked, false),
         (200, b"wikipedia in\r\n\r\nchunks.".to_vec(), true, Ok(()))
     );
+
     let close = b"HTTP/1.0 200 OK\r\n\r\nuntil the end";
     assert_eq!(
         outcome(close, false),
@@ -182,6 +190,7 @@ fn bodies_are_framed_by_length_chunks_or_close() {
         outcome(close, true),
         (200, b"until the end".to_vec(), true, Ok(()))
     );
+
     // No body for 204 and 304, or a zero length.
     for empty in [
         &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
@@ -191,6 +200,7 @@ fn bodies_are_framed_by_length_chunks_or_close() {
         let (_, body, ended, result) = outcome(empty, false);
         assert_eq!((body.len(), ended, result), (0, true, Ok(())));
     }
+
     // Repeated identical lengths are fine; the reason may be empty.
     assert_eq!(
         outcome(
@@ -238,6 +248,34 @@ fn the_head_reports_status_reason_and_location() {
 }
 
 #[test]
+fn printable_reasons_and_locations_are_kept() {
+    let mut parser = Parser::new(100);
+    let mut seen = None;
+    parser
+        .feed(
+            b"HTTP/1.1 302 Moved\tAway ~!\r\nLocation: /a b?c=~%1B\r\nContent-Length: 0\r\n\r\n",
+            &mut |event| {
+                if let Event::Head(head) = event {
+                    seen = Some((
+                        head.reason().to_string(),
+                        head.location().map(str::to_string),
+                    ));
+                }
+                true
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        seen,
+        Some((
+            "Moved\tAway ~!".to_string(),
+            Some("/a b?c=~%1B".to_string())
+        ))
+    );
+}
+
+#[test]
 fn bad_responses_are_refused_by_reason() {
     let big_header = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(MAX_HEAD));
     let many: String = (0..=MAX_HEADERS).map(|i| format!("X-{i}: v\r\n")).collect();
@@ -279,6 +317,50 @@ fn bad_responses_are_refused_by_reason() {
         (
             "a bare LF",
             b"HTTP/1.1 200 OK\nA: b\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a DEL in the reason",
+            b"HTTP/1.1 200 O\x7fK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a C1 control (CSI) in the reason",
+            "HTTP/1.1 200 O\u{9b}K\r\n\r\n".as_bytes().to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "an ESC in the reason",
+            b"HTTP/1.1 200 O\x1b[2JK\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "an escape sequence in Location",
+            b"HTTP/1.1 302 Found\r\nLocation: /a\x1b[2Jb\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a DEL in Location",
+            b"HTTP/1.1 302 Found\r\nLocation: /a\x7fb\r\n\r\n".to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a C1 control (CSI) in Location",
+            "HTTP/1.1 302 Found\r\nLocation: /a\u{9b}b\r\n\r\n"
+                .as_bytes()
+                .to_vec(),
+            false,
+            Error::Malformed,
+        ),
+        (
+            "a tab inside Location",
+            b"HTTP/1.1 302 Found\r\nLocation: /a\tb\r\n\r\n".to_vec(),
             false,
             Error::Malformed,
         ),
@@ -429,12 +511,14 @@ fn bad_responses_are_refused_by_reason() {
             );
         }
     }
+
     // A body until close over the limit.
     let mut parser = Parser::new(4);
     assert_eq!(
         parser.feed(b"HTTP/1.1 200 OK\r\n\r\n12345", &mut |_| true),
         Err(Error::BodyTooLarge)
     );
+
     // A sink that stops.
     let mut parser = Parser::new(100);
     assert_eq!(
@@ -456,8 +540,10 @@ fn reset_starts_over() {
         )
         .unwrap();
     assert!(parser.done());
+
     parser.reset(10);
     assert!(!parser.done());
+
     parser
         .feed(
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ny",
