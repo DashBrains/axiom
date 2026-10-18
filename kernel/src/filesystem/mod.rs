@@ -32,6 +32,12 @@ pub const LIMITS: Limits = Limits {
 /// The namespace: the RAM file system, with the disk at `/disk`.
 pub type Namespace = Mounted<RamFs, Fat32<BlockDisk>>;
 
+// Every pin on the disk volume belongs to an open `File` or `Directory`
+// object, so the volume's pin table can never fill. `vfs::open` pins after
+// it creates a file, and a pin refused then would leave the new file
+// behind (V4).
+const _: () = assert!(crate::objects::OBJECT_CAPACITY <= fat32::MAX_PINNED);
+
 /// The mount point's name in the RAM file system's root.
 pub const DISK_MOUNT: &str = "disk";
 
