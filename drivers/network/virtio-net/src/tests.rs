@@ -6,9 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use virtio_core::{
-    AVAIL, DESC, DESC_WRITE, STATUS_DRIVER_OK, STATUS_FEATURES_OK, USED, common as reg,
-};
+use virtio_core::{DESC_WRITE, STATUS_DRIVER_OK, STATUS_FEATURES_OK, common as reg};
 
 use super::*;
 
@@ -30,6 +28,9 @@ enum Misbehave {
     JumpIndex,
     /// Transmit chains are taken but never completed.
     HoldTransmits,
+    /// Every posted receive buffer is completed at once with a frame too
+    /// short to be valid, for as long as buffers are posted.
+    InvalidFlood,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -57,6 +58,8 @@ struct Device {
     incoming: VecDeque<Vec<u8>>,
     /// Frames the driver sent.
     sent: Vec<Vec<u8>>,
+    /// Receive buffers completed so far.
+    receive_completions: usize,
     misbehave: Misbehave,
     resets: usize,
 }
@@ -78,6 +81,7 @@ impl Device {
             memory: HashMap::new(),
             incoming: VecDeque::new(),
             sent: Vec::new(),
+            receive_completions: 0,
             misbehave: Misbehave::None,
             resets: 0,
         }
@@ -134,7 +138,9 @@ impl Device {
 
     /// Delivers waiting frames into posted receive buffers.
     fn deliver(&mut self) {
-        while self.running() && !self.incoming.is_empty() {
+        let flood = self.misbehave == Misbehave::InvalidFlood;
+
+        while self.running() && (flood || !self.incoming.is_empty()) {
             let Some((head, addr, len, flags)) = self.take(0) else {
                 return;
             };
@@ -142,7 +148,11 @@ impl Device {
                 flags & DESC_WRITE != 0,
                 "receive buffers are device-writable"
             );
-            let frame = self.incoming.pop_front().unwrap();
+            let frame = if flood {
+                vec![0; MIN_FRAME - 1]
+            } else {
+                self.incoming.pop_front().unwrap()
+            };
             assert!(HEADER_BYTES + frame.len() <= len as usize);
             let (gso, buffers) = match self.misbehave {
                 Misbehave::Gso(value) => (value, 1),
@@ -163,6 +173,7 @@ impl Device {
                 _ => (u32::from(head), used as u32, 1),
             };
             self.complete(0, id, len, step);
+            self.receive_completions += 1;
         }
     }
 
@@ -493,6 +504,36 @@ fn bad_metadata_drops_the_frame_and_keeps_the_buffer() {
 }
 
 #[test]
+fn a_device_that_completes_every_buffer_at_once_gets_one_batch_per_poll() {
+    let (rig, mut driver) = Rig::new();
+    rig.misbehave(Misbehave::InvalidFlood);
+    // The first batch: every initially posted buffer.
+    rig.arrive([]);
+    assert_eq!(rig.device.borrow().receive_completions, RX_BUFFERS);
+
+    // Each poll takes the batch that is there, drops it, and re-posts the
+    // buffers; the device completes them again, but only for the next poll.
+    for round in 1..=10 {
+        assert_eq!(driver.poll(), Ok(()));
+        assert_eq!(driver.stats().dropped, (round * RX_BUFFERS) as u64);
+        assert_eq!(
+            rig.device.borrow().receive_completions,
+            (round + 1) * RX_BUFFERS
+        );
+        assert_eq!(driver.pending(), 0);
+    }
+    assert_eq!(driver.stats().received, 0);
+
+    // No buffer was lost on the way: once the last batch is taken, all of
+    // them take frames again.
+    rig.misbehave(Misbehave::None);
+    assert_eq!(driver.poll(), Ok(()));
+    rig.arrive((0..RX_BUFFERS as u8).map(|seed| frame(seed, 60)));
+    assert_eq!(driver.poll(), Ok(()));
+    assert_eq!(driver.pending(), RX_BUFFERS);
+}
+
+#[test]
 fn ring_violations_reset_the_device_until_reinitialized() {
     for (how, expected) in [
         (Misbehave::WrongId, virtio_core::Malformed::UsedId),
@@ -582,5 +623,4 @@ fn a_device_without_a_mac_is_refused() {
     // SAFETY: as in `Rig::new`.
     let result = unsafe { VirtioNet::new(regions, pages) };
     assert_eq!(result.err(), Some(Error::NoMac));
-    let _ = (DESC, AVAIL, USED);
 }

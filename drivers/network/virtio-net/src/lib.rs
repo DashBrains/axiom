@@ -1,6 +1,6 @@
-//! VirtIO 1.x network driver core (M19; ADR 0022): one receive and one
-//! transmit queue over the shared transport and split virtqueue
-//! (`virtio-core`), with fixed buffer pools and validated frames.
+//! VirtIO 1.x network driver core: one receive and one transmit queue over
+//! the shared transport and split virtqueue (`virtio-core`), with fixed
+//! buffer pools and validated frames.
 //!
 //! - **Buffers:** [`RX_BUFFERS`] receive and [`TX_BUFFERS`] transmit
 //!   buffers of [`BUFFER_BYTES`], two per DMA page, owned by the driver for
@@ -11,10 +11,11 @@
 //!   takes completions; a frame with valid metadata waits in arrival order
 //!   until [`VirtioNet::receive`] copies it out and re-posts its buffer. A
 //!   frame with bad metadata (too short, too long, offloads the driver did
-//!   not negotiate, more than one buffer) is dropped and counted, and its
-//!   buffer re-posted at once. While every buffer holds an unread frame,
-//!   the device has nowhere to put new ones and drops them: that is the
-//!   receive backpressure.
+//!   not negotiate, more than one buffer) is dropped and counted. Its buffer
+//!   is re-posted once `poll` has taken every completion, so a device that
+//!   completes re-posted buffers at once cannot keep one `poll` running.
+//!   While every buffer holds an unread frame, the device has nowhere to put
+//!   new ones and drops them: that is the receive backpressure.
 //! - **Transmit:** [`VirtioNet::send`] copies a frame of [`MIN_FRAME`] to
 //!   [`MAX_FRAME`] bytes into a free buffer; with none free (all in
 //!   flight), it is `QueueFull` and the caller retries.
@@ -50,6 +51,7 @@ pub const TX_PAGES: usize = TX_BUFFERS / PER_PAGE;
 const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
 const _: () = assert!(HEADER_BYTES + MAX_FRAME <= BUFFER_BYTES);
+const _: () = assert!(RX_BUFFERS <= u32::BITS as usize && TX_BUFFERS <= u32::BITS as usize);
 
 /// The driver's DMA memory.
 pub struct Pages {
@@ -201,6 +203,7 @@ impl<R: Registers> VirtioNet<R> {
     fn initialize(&mut self) -> Result<(), Error> {
         self.state = State::Failed;
         self.transport.reset()?;
+
         let result = self.setup();
         if result.is_err() {
             self.transport.fail();
@@ -213,6 +216,7 @@ impl<R: Registers> VirtioNet<R> {
         if features & F_MAC == 0 {
             return Err(Error::NoMac);
         }
+
         let (rx_size, rx_notify) = self.transport.setup_queue(
             RX_QUEUE,
             RX_BUFFERS as u16,
@@ -228,18 +232,21 @@ impl<R: Registers> VirtioNet<R> {
         let mac = self
             .transport
             .read_config(|device| core::array::from_fn(|i| device.read8(i)))?;
+
         // SAFETY: `new`'s contract covers the queue pages; the device was
         // reset above and does not use the old queues.
         unsafe {
             self.rx = SplitQueue::new(self.pages.rx_queue, rx_size);
             self.tx = SplitQueue::new(self.pages.tx_queue, tx_size);
         }
+
         self.rx_notify = rx_notify;
         self.tx_notify = tx_notify;
         self.mac = mac;
         self.tx_free = (1u32 << TX_BUFFERS) - 1;
         self.ready_start = 0;
         self.ready_len = 0;
+
         for buffer in 0..RX_BUFFERS {
             self.post(buffer)
                 .map_err(|_| Error::Setup(SetupError::BadQueue))?;
@@ -285,42 +292,74 @@ impl<R: Registers> VirtioNet<R> {
         if self.state != State::Ready {
             return Err(Error::Failed);
         }
+
+        self.reclaim_transmitted()?;
+        self.take_received()
+    }
+
+    fn reclaim_transmitted(&mut self) -> Result<(), Error> {
         loop {
-            match self.tx.used() {
-                Ok(Some(used)) => {
-                    let buffer = self.tx_buffer_of[usize::from(used.head)];
-                    self.tx_free |= 1 << buffer;
-                }
-                Ok(None) => break,
+            let used = match self.tx.used() {
+                Ok(Some(used)) => used,
+                Ok(None) => return Ok(()),
                 Err(malformed) => return Err(self.violation(malformed)),
-            }
+            };
+
+            let buffer = self.tx_buffer_of[usize::from(used.head)];
+            self.tx_free |= 1 << buffer;
         }
-        let mut reposted = false;
+    }
+
+    /// Queues or drops every receive completion. The dropped frames' buffers
+    /// go back to the device only after the last completion, so the loop
+    /// takes at most the chains that were in flight when it started
+    /// (`RX_BUFFERS`), whatever the device does meanwhile.
+    fn take_received(&mut self) -> Result<(), Error> {
+        let mut dropped_buffers = 0u32;
+
         loop {
             let used = match self.rx.used() {
                 Ok(Some(used)) => used,
                 Ok(None) => break,
                 Err(malformed) => return Err(self.violation(malformed)),
             };
+
             let buffer = usize::from(self.rx_buffer_of[usize::from(used.head)]);
             match self.check_frame(buffer, used.len as usize) {
-                Some(length) if self.ready_len < RX_BUFFERS => {
-                    let slot = (self.ready_start + self.ready_len) % RX_BUFFERS;
-                    self.ready[slot] = (buffer as u8, length as u16);
-                    self.ready_len += 1;
-                    self.stats.received += 1;
-                }
-                _ => {
+                Some(length) => self.queue_frame(buffer, length),
+                None => {
                     self.stats.dropped += 1;
-                    let _ = self.post(buffer);
-                    reposted = true;
+                    dropped_buffers |= 1 << buffer;
                 }
             }
         }
-        if reposted {
-            self.transport.notify(self.rx_notify, RX_QUEUE);
+
+        if dropped_buffers != 0 {
+            self.repost(dropped_buffers);
         }
         Ok(())
+    }
+
+    /// Appends a received frame to the unread ones. There is always room:
+    /// a buffer holding an unread frame is not posted, so no more than
+    /// `RX_BUFFERS` frames can wait.
+    fn queue_frame(&mut self, buffer: usize, length: usize) {
+        let slot = (self.ready_start + self.ready_len) % RX_BUFFERS;
+        self.ready[slot] = (buffer as u8, length as u16);
+        self.ready_len += 1;
+        self.stats.received += 1;
+    }
+
+    /// Re-posts the receive buffers named by the bits of `buffers`, and
+    /// notifies the device once.
+    fn repost(&mut self, buffers: u32) {
+        for buffer in 0..RX_BUFFERS {
+            if buffers & (1 << buffer) != 0 {
+                // The buffer's own chain was just freed, so there is room.
+                let _ = self.post(buffer);
+            }
+        }
+        self.transport.notify(self.rx_notify, RX_QUEUE);
     }
 
     /// The frame length, if the device's metadata for `buffer` is valid.
@@ -329,6 +368,7 @@ impl<R: Registers> VirtioNet<R> {
         if !(MIN_FRAME..=MAX_FRAME).contains(&length) {
             return None;
         }
+
         let (page, offset) = self.rx_page(buffer);
         // SAFETY: `new`'s contract: the page is the driver's; the header is
         // inside the buffer, which is inside the page.
@@ -339,6 +379,7 @@ impl<R: Registers> VirtioNet<R> {
                 dma::read16(page, offset + 10),
             )
         };
+
         // No checksum or segmentation offload was negotiated, and without
         // mergeable buffers every frame is one buffer. Devices fill
         // `num_buffers` only with mergeable buffers (QEMU leaves it 0), so
@@ -353,6 +394,7 @@ impl<R: Registers> VirtioNet<R> {
         if self.ready_len == 0 {
             return Ok(None);
         }
+
         let (buffer, length) = self.ready[self.ready_start];
         let (buffer, length) = (usize::from(buffer), usize::from(length));
         let target = out.get_mut(..length).ok_or(Error::BufferTooSmall)?;
@@ -362,6 +404,7 @@ impl<R: Registers> VirtioNet<R> {
             // (its length was checked against it).
             *byte = unsafe { dma::read8(page, offset + HEADER_BYTES + index) };
         }
+
         self.ready_start = (self.ready_start + 1) % RX_BUFFERS;
         self.ready_len -= 1;
         if self.post(buffer).is_ok() {
@@ -379,6 +422,7 @@ impl<R: Registers> VirtioNet<R> {
         if self.tx_free == 0 {
             return Err(Error::QueueFull);
         }
+
         let buffer = self.tx_free.trailing_zeros() as usize;
         let (page, offset) = self.tx_page(buffer);
         // SAFETY: `new`'s contract; header and frame fit the buffer (checked
@@ -391,6 +435,7 @@ impl<R: Registers> VirtioNet<R> {
                 dma::write8(page, offset + HEADER_BYTES + index, byte);
             }
         }
+
         let head = self
             .tx
             .add(&[Buffer {
@@ -399,6 +444,7 @@ impl<R: Registers> VirtioNet<R> {
                 device_writes: false,
             }])
             .map_err(|_| Error::QueueFull)?;
+
         self.tx_free &= !(1 << buffer);
         self.tx_buffer_of[usize::from(head)] = buffer as u8;
         self.stats.sent += 1;
