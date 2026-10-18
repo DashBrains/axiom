@@ -16,6 +16,9 @@ claim that every component exists today. Use these terms consistently:
 - **Implemented** — present in code and verified by tests.
 - **Prototype** — temporary mechanism used to reach a testable vertical slice.
 
+Do not describe the prototype as a microkernel while the file systems and
+drivers remain kernel resident (§13, ADR 0013).
+
 Implementation status belongs in `status.md`. Near-term work, sequencing, and
 acceptance criteria belong in `BUILD_SPEC.md`. This separation lets the build
 plan evolve frequently without rewriting the architectural intent after every
@@ -339,7 +342,8 @@ docs/                  architecture, build plan, ADRs, invariants, status
 - **Directories appear with their code.** A directory listed above but not
   in the repository has no code yet. Adding a new directory at any listed
   level, or a new kernel subsystem, is an architecture change: update this
-  section and `tools/check-layout.sh` together.
+  section and `tools/check-layout.sh` together. There is no catch-all
+  `crates/` directory; never recreate one.
 - **Kernel subsystems are directories:** `kernel/src/<subsystem>/mod.rs`.
   Only `main.rs` sits directly in `kernel/src/`.
 - **Architecture-specific code** (inline assembly, the `x86_64` crate) stays
@@ -366,8 +370,10 @@ docs/                  architecture, build plan, ADRs, invariants, status
 
 Services communicate through documented protocols rather than private linking
 to kernel or peer internals. The kernel-resident libraries above are the
-recorded exception until IPC exists. Public ABI types do not contain implementation
-pointers or architecture-specific layout unless the contract requires it.
+recorded exception until IPC exists. Shared ABI and protocol types stay
+independent of private kernel structures. They do not contain implementation
+pointers or architecture-specific layout unless the contract requires it, and
+each has an explicit `#[repr(...)]`.
 
 Rust is preferred for new kernel and base-system code, with narrowly scoped
 assembly and unsafe Rust. A C ABI remains a first-class interoperability
