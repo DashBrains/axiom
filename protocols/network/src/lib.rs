@@ -1,13 +1,11 @@
-//! The network service's client protocol, version 1 (M20, ADR 0024;
-//! `CONFIG`, `RESOLVE`, and statuses 8–12 added in M21, ADR 0025; `OPEN`,
-//! `CONNECTIONS`, statuses 13–14, and the [`stream`] messages in M22, ADR
-//! 0026; `SEED` in M24, ADR 0028; none of them changes an earlier message).
+//! The network service's client protocol, version 1: the requests, their
+//! replies, the statuses, and the [`stream`] messages of a connection.
 //!
-//! - **Reaching the service:** as with every boot service (ADR 0021), a
-//!   client sends `[VERSION, CONNECT]` with one end of a fresh channel
-//!   (`READ` and `WRITE`) to the connect endpoint in
-//!   `abi::process::NETWORK_SLOT`, and is then served on that channel. A
-//!   refused connection is closed, which the client sees as `PeerClosed`.
+//! - **Reaching the service:** as with every boot service, a client sends
+//!   `[VERSION, CONNECT]` with one end of a fresh channel (`READ` and
+//!   `WRITE`) to the connect endpoint in `abi::process::NETWORK_SLOT`, and
+//!   is then served on that channel. A refused connection is closed, which
+//!   the client sees as `PeerClosed`.
 //! - **Requests:** one at a time per client. The service reads a client's
 //!   next request only after answering the last, so a client that sends
 //!   more waits in its channel's queue (4 messages), and then its `send`
@@ -28,8 +26,13 @@
 //! little-endian.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
+
+mod wire;
 
 use core::fmt;
+
+use wire::Reader;
 
 /// The protocol version every message starts with.
 pub const VERSION: u8 = 1;
@@ -124,6 +127,32 @@ impl Status {
     }
 }
 
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let description = match self {
+            Self::Ok => "ok",
+            Self::TimedOut => "timed out",
+            Self::Unreachable => "host unreachable",
+            Self::NoRoute => "no route to host",
+            Self::Busy => "busy",
+            Self::DeviceFailed => "network device failed",
+            Self::BadRequest => "bad request",
+            Self::Unsupported => "unsupported protocol version",
+            Self::NotConfigured => "interface not configured",
+            Self::NotFound => "name not found",
+            Self::ServerFailure => "dns server failure",
+            Self::BadResponse => "bad dns response",
+            Self::NoAddress => "name has no ipv4 address",
+            Self::Refused => "connection refused",
+            Self::Reset => "connection reset",
+        };
+
+        f.write_str(description)
+    }
+}
+
+impl core::error::Error for Status {}
+
 /// A request on a client's channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -161,9 +190,12 @@ pub enum Request<'a> {
 
 impl<'a> Request<'a> {
     /// Encodes into `out`; returns the length. Data beyond
-    /// [`MAX_PING_DATA`] is cut off.
+    /// [`MAX_PING_DATA`] and a name beyond [`MAX_NAME`] are cut off.
     pub fn encode(&self, out: &mut [u8; MAX_MESSAGE]) -> usize {
+        const { assert!(PING_HEADER + MAX_PING_DATA <= MAX_MESSAGE) };
+
         out[0] = VERSION;
+
         match *self {
             Self::Status => {
                 out[1] = STATUS;
@@ -179,8 +211,11 @@ impl<'a> Request<'a> {
                 out[2..6].copy_from_slice(&to);
                 out[6..8].copy_from_slice(&seq.to_le_bytes());
                 out[8..12].copy_from_slice(&timeout.to_le_bytes());
-                let data = &data[..data.len().min(MAX_PING_DATA)];
-                out[PING_HEADER..PING_HEADER + data.len()].copy_from_slice(data);
+
+                let data = data.get(..MAX_PING_DATA).unwrap_or(data);
+                let (_, body) = out.split_at_mut(PING_HEADER);
+                copy_prefix(body, data);
+
                 PING_HEADER + data.len()
             }
             Self::Config => {
@@ -205,59 +240,89 @@ impl<'a> Request<'a> {
             Self::Resolve { timeout, name } => {
                 out[1] = RESOLVE;
                 out[2..6].copy_from_slice(&timeout.to_le_bytes());
-                let name = &name[..name.len().min(MAX_NAME)];
-                out[RESOLVE_HEADER..RESOLVE_HEADER + name.len()].copy_from_slice(name);
+
+                let name = name.get(..MAX_NAME).unwrap_or(name);
+                let (_, body) = out.split_at_mut(RESOLVE_HEADER);
+                copy_prefix(body, name);
+
                 RESOLVE_HEADER + name.len()
             }
         }
     }
 
-    /// Decodes a request, or the status to refuse it with.
+    /// Decodes a request.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the message is of another protocol version;
+    /// `BadRequest` if it is too short, names an unknown operation, or has
+    /// a length or field the operation does not allow.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Status> {
-        match bytes {
-            [] | [_] => Err(Status::BadRequest),
-            [version, ..] if *version != VERSION => Err(Status::Unsupported),
-            [_, STATUS] => Ok(Self::Status),
-            [_, PING, ..] if bytes.len() >= PING_HEADER => {
-                let to: [u8; 4] = [bytes[2], bytes[3], bytes[4], bytes[5]];
-                let seq = u16::from_le_bytes([bytes[6], bytes[7]]);
-                let timeout = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-                let data = &bytes[PING_HEADER..];
-                if data.len() > MAX_PING_DATA || !(1..=MAX_PING_TIMEOUT).contains(&timeout) {
-                    return Err(Status::BadRequest);
+        let mut reader = Reader::new(bytes);
+        let [version, operation] = reader.take().ok_or(Status::BadRequest)?;
+        if version != VERSION {
+            return Err(Status::Unsupported);
+        }
+
+        Self::decode_operation(operation, reader).ok_or(Status::BadRequest)
+    }
+
+    fn decode_operation(operation: u8, mut reader: Reader<'a>) -> Option<Self> {
+        match operation {
+            STATUS => reader.finish().map(|()| Self::Status),
+            CONFIG => reader.finish().map(|()| Self::Config),
+            CONNECTIONS => reader.finish().map(|()| Self::Connections),
+            SEED => reader.finish().map(|()| Self::Seed),
+            PING => {
+                let to = reader.take()?;
+                let seq = reader.u16()?;
+                let timeout = reader.u32()?;
+                let data = reader.rest();
+                if data.len() > MAX_PING_DATA || !is_valid_timeout(timeout) {
+                    return None;
                 }
-                Ok(Self::Ping {
+
+                Some(Self::Ping {
                     to,
                     seq,
                     timeout,
                     data,
                 })
             }
-            [_, CONFIG] => Ok(Self::Config),
-            [_, CONNECTIONS] => Ok(Self::Connections),
-            [_, SEED] => Ok(Self::Seed),
-            [_, OPEN, a, b, c, d, p0, p1, t0, t1, t2, t3] => {
-                let port = u16::from_le_bytes([*p0, *p1]);
-                let timeout = u32::from_le_bytes([*t0, *t1, *t2, *t3]);
-                if port == 0 || !(1..=MAX_PING_TIMEOUT).contains(&timeout) {
-                    return Err(Status::BadRequest);
+            OPEN => {
+                let to = reader.take()?;
+                let port = reader.u16()?;
+                let timeout = reader.u32()?;
+                reader.finish()?;
+                if port == 0 || !is_valid_timeout(timeout) {
+                    return None;
                 }
-                Ok(Self::Open {
-                    to: [*a, *b, *c, *d],
-                    port,
-                    timeout,
-                })
+
+                Some(Self::Open { to, port, timeout })
             }
-            [_, RESOLVE, ..] if bytes.len() > RESOLVE_HEADER => {
-                let timeout = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-                let name = &bytes[RESOLVE_HEADER..];
-                if name.len() > MAX_NAME || !(1..=MAX_PING_TIMEOUT).contains(&timeout) {
-                    return Err(Status::BadRequest);
+            RESOLVE => {
+                let timeout = reader.u32()?;
+                let name = reader.rest();
+                if name.is_empty() || name.len() > MAX_NAME || !is_valid_timeout(timeout) {
+                    return None;
                 }
-                Ok(Self::Resolve { timeout, name })
+
+                Some(Self::Resolve { timeout, name })
             }
-            _ => Err(Status::BadRequest),
+            _ => None,
         }
+    }
+}
+
+/// Whether `timeout` is within 1 to [`MAX_PING_TIMEOUT`] ticks.
+const fn is_valid_timeout(timeout: u32) -> bool {
+    timeout >= 1 && timeout <= MAX_PING_TIMEOUT
+}
+
+/// Copies as much of `source` as fits at the start of `destination`.
+fn copy_prefix(destination: &mut [u8], source: &[u8]) {
+    for (slot, byte) in destination.iter_mut().zip(source) {
+        *slot = *byte;
     }
 }
 
@@ -317,22 +382,27 @@ impl PingReply {
         out[6..10].copy_from_slice(&self.rtt.to_le_bytes());
         out[10..12].copy_from_slice(&self.length.to_le_bytes());
         out[12] = u8::from(self.matched);
+
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
-        if bytes[..2] != [VERSION, PING] || bytes[12] > 1 {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, PING] {
             return None;
         }
-        Some(Self {
-            status: Status::from_code(bytes[2])?,
-            seq: u16::from_le_bytes([bytes[3], bytes[4]]),
-            ttl: bytes[5],
-            rtt: u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
-            length: u16::from_le_bytes([bytes[10], bytes[11]]),
-            matched: bytes[12] == 1,
-        })
+
+        let reply = Self {
+            status: Status::from_code(reader.u8()?)?,
+            seq: reader.u16()?,
+            ttl: reader.u8()?,
+            rtt: reader.u32()?,
+            length: reader.u16()?,
+            matched: reader.flag()?,
+        };
+        reader.finish()?;
+
+        Some(reply)
     }
 }
 
@@ -417,12 +487,14 @@ impl Counters {
             self.echo_replies,
         ]);
         words[7..].copy_from_slice(&self.dropped);
+
         words
     }
 
     fn from_words(words: [u32; Self::WORDS]) -> Self {
         let mut dropped = [0u32; DropReason::ALL.len()];
         dropped.copy_from_slice(&words[7..]);
+
         Self {
             received: words[0],
             sent: words[1],
@@ -446,12 +518,44 @@ pub enum ArpState {
     Failed = 3,
 }
 
+impl ArpState {
+    const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Reachable,
+            2 => Self::Incomplete,
+            3 => Self::Failed,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArpEntry {
     pub address: [u8; 4],
     /// Zero unless reachable.
     pub mac: [u8; 6],
     pub state: ArpState,
+}
+
+impl ArpEntry {
+    const SIZE: usize = 11;
+
+    fn encode(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0u8; Self::SIZE];
+        bytes[..4].copy_from_slice(&self.address);
+        bytes[4..10].copy_from_slice(&self.mac);
+        bytes[10] = self.state as u8;
+
+        bytes
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            address: reader.take()?,
+            mac: reader.take()?,
+            state: ArpState::from_code(reader.u8()?)?,
+        })
+    }
 }
 
 /// The reply to [`Request::Status`].
@@ -467,67 +571,62 @@ pub struct StatusReply {
 
 impl StatusReply {
     const FIXED: usize = 3 + 6 + 4 + 2 + Counters::WORDS * 4 + 1;
-    const ENTRY: usize = 11;
 
     /// Encodes into `out`; returns the length.
     pub fn encode(&self, out: &mut [u8; MAX_MESSAGE]) -> usize {
+        const { assert!(Self::FIXED + MAX_ARP * ArpEntry::SIZE <= MAX_MESSAGE) };
+
         out[..3].copy_from_slice(&[VERSION, STATUS, Status::Ok as u8]);
         out[3..9].copy_from_slice(&self.mac);
         out[9..13].copy_from_slice(&self.address);
         out[13] = self.prefix;
         out[14] = u8::from(self.device_ok);
+
         let (words, _) = out[15..15 + Counters::WORDS * 4].as_chunks_mut::<4>();
         for (slot, word) in words.iter_mut().zip(self.counters.words()) {
             *slot = word.to_le_bytes();
         }
-        let mut at = Self::FIXED;
+
+        let (_, entry_area) = out.split_at_mut(Self::FIXED);
+        let (slots, _) = entry_area.as_chunks_mut::<{ ArpEntry::SIZE }>();
         let mut count = 0u8;
-        for entry in self.arp.iter().flatten() {
-            out[at..at + 4].copy_from_slice(&entry.address);
-            out[at + 4..at + 10].copy_from_slice(&entry.mac);
-            out[at + 10] = entry.state as u8;
-            at += Self::ENTRY;
+        for (slot, entry) in slots.iter_mut().zip(self.arp.iter().flatten()) {
+            *slot = entry.encode();
             count += 1;
         }
         out[Self::FIXED - 1] = count;
-        at
+
+        Self::FIXED + usize::from(count) * ArpEntry::SIZE
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let fixed = bytes.get(..Self::FIXED)?;
-        if fixed[..3] != [VERSION, STATUS, Status::Ok as u8] || fixed[14] > 1 {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, STATUS, Status::Ok as u8] {
             return None;
         }
-        let count = usize::from(fixed[Self::FIXED - 1]);
-        if count > MAX_ARP || bytes.len() != Self::FIXED + count * Self::ENTRY {
+
+        let mac = reader.take()?;
+        let address = reader.take()?;
+        let prefix = reader.u8()?;
+        let device_ok = reader.flag()?;
+        let counters = Counters::from_words(reader.words()?);
+
+        let count = usize::from(reader.u8()?);
+        if count > MAX_ARP {
             return None;
-        }
-        let mut words = [0u32; Counters::WORDS];
-        let (chunks, _) = fixed[15..15 + Counters::WORDS * 4].as_chunks::<4>();
-        for (word, chunk) in words.iter_mut().zip(chunks) {
-            *word = u32::from_le_bytes(*chunk);
         }
         let mut arp = [None; MAX_ARP];
-        let (entries, _) = bytes[Self::FIXED..].as_chunks::<{ Self::ENTRY }>();
-        for (slot, entry) in arp.iter_mut().zip(entries) {
-            let state = match entry[10] {
-                1 => ArpState::Reachable,
-                2 => ArpState::Incomplete,
-                3 => ArpState::Failed,
-                _ => return None,
-            };
-            *slot = Some(ArpEntry {
-                address: [entry[0], entry[1], entry[2], entry[3]],
-                mac: [entry[4], entry[5], entry[6], entry[7], entry[8], entry[9]],
-                state,
-            });
+        for slot in arp.iter_mut().take(count) {
+            *slot = Some(ArpEntry::decode(&mut reader)?);
         }
+        reader.finish()?;
+
         Some(Self {
-            mac: [fixed[3], fixed[4], fixed[5], fixed[6], fixed[7], fixed[8]],
-            address: [fixed[9], fixed[10], fixed[11], fixed[12]],
-            prefix: fixed[13],
-            device_ok: fixed[14] == 1,
-            counters: Counters::from_words(words),
+            mac,
+            address,
+            prefix,
+            device_ok,
+            counters,
             arp,
         })
     }
@@ -590,21 +689,26 @@ impl ResolveReply {
         out[7..11].copy_from_slice(&self.ttl.to_le_bytes());
         out[11] = u8::from(self.cached);
         out[12] = self.problem as u8;
+
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
-        if bytes[..2] != [VERSION, RESOLVE] || bytes[11] > 1 {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, RESOLVE] {
             return None;
         }
-        Some(Self {
-            status: Status::from_code(bytes[2])?,
-            address: [bytes[3], bytes[4], bytes[5], bytes[6]],
-            ttl: u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
-            cached: bytes[11] == 1,
-            problem: Problem::from_code(bytes[12])?,
-        })
+
+        let reply = Self {
+            status: Status::from_code(reader.u8()?)?,
+            address: reader.take()?,
+            ttl: reader.u32()?,
+            cached: reader.flag()?,
+            problem: Problem::from_code(reader.u8()?)?,
+        };
+        reader.finish()?;
+
+        Some(reply)
     }
 }
 
@@ -634,25 +738,30 @@ impl OpenReply {
         out[..3].copy_from_slice(&[VERSION, OPEN, self.status as u8]);
         out[3..5].copy_from_slice(&self.local_port.to_le_bytes());
         out[5..7].copy_from_slice(&self.mss.to_le_bytes());
+
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
-        if bytes[..2] != [VERSION, OPEN] {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, OPEN] {
             return None;
         }
-        Some(Self {
-            status: Status::from_code(bytes[2])?,
-            local_port: u16::from_le_bytes([bytes[3], bytes[4]]),
-            mss: u16::from_le_bytes([bytes[5], bytes[6]]),
-        })
+
+        let reply = Self {
+            status: Status::from_code(reader.u8()?)?,
+            local_port: reader.u16()?,
+            mss: reader.u16()?,
+        };
+        reader.finish()?;
+
+        Some(reply)
     }
 }
 
 /// Where the service's identifiers come from: DHCP transaction IDs, DNS
-/// IDs and ports, and TCP initial sequence numbers and ports (M24, ADR
-/// 0028). They are drawn from a generator seeded once, at start.
+/// IDs and ports, and TCP initial sequence numbers and ports. They are
+/// drawn from a generator seeded once, at start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SeedSource {
@@ -682,6 +791,7 @@ impl SeedReply {
             [VERSION, SEED, status, 2] if *status == Status::Ok as u8 => SeedSource::Predictable,
             _ => return None,
         };
+
         Some(Self { source })
     }
 }
@@ -782,18 +892,18 @@ impl TcpCounters {
         ]
     }
 
-    fn from_words(w: [u32; Self::WORDS]) -> Self {
+    fn from_words(words: [u32; Self::WORDS]) -> Self {
         Self {
-            opened: w[0],
-            established: w[1],
-            refused: w[2],
-            reset: w[3],
-            timed_out: w[4],
-            aborted: w[5],
-            retransmissions: w[6],
-            segments_in: w[7],
-            segments_out: w[8],
-            invalid: w[9],
+            opened: words[0],
+            established: words[1],
+            refused: words[2],
+            reset: words[3],
+            timed_out: words[4],
+            aborted: words[5],
+            retransmissions: words[6],
+            segments_in: words[7],
+            segments_out: words[8],
+            invalid: words[9],
         }
     }
 }
@@ -810,6 +920,33 @@ pub struct ConnectionEntry {
     pub received: u32,
 }
 
+impl ConnectionEntry {
+    const SIZE: usize = 17;
+
+    fn encode(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0u8; Self::SIZE];
+        bytes[0] = self.state as u8;
+        bytes[1..3].copy_from_slice(&self.local_port.to_le_bytes());
+        bytes[3..7].copy_from_slice(&self.remote);
+        bytes[7..9].copy_from_slice(&self.remote_port.to_le_bytes());
+        bytes[9..13].copy_from_slice(&self.sent.to_le_bytes());
+        bytes[13..17].copy_from_slice(&self.received.to_le_bytes());
+
+        bytes
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+        Some(Self {
+            state: TcpState::from_code(reader.u8()?)?,
+            local_port: reader.u16()?,
+            remote: reader.take()?,
+            remote_port: reader.u16()?,
+            sent: reader.u32()?,
+            received: reader.u32()?,
+        })
+    }
+}
+
 /// The reply to [`Request::Connections`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionsReply {
@@ -819,59 +956,49 @@ pub struct ConnectionsReply {
 
 impl ConnectionsReply {
     const FIXED: usize = 3 + TcpCounters::WORDS * 4 + 1;
-    const ENTRY: usize = 17;
 
     pub fn encode(&self, out: &mut [u8; MAX_MESSAGE]) -> usize {
+        const { assert!(Self::FIXED + MAX_CONNECTIONS * ConnectionEntry::SIZE <= MAX_MESSAGE) };
+
         out[..3].copy_from_slice(&[VERSION, CONNECTIONS, Status::Ok as u8]);
+
         let (words, _) = out[3..3 + TcpCounters::WORDS * 4].as_chunks_mut::<4>();
         for (slot, word) in words.iter_mut().zip(self.counters.words()) {
             *slot = word.to_le_bytes();
         }
-        let mut at = Self::FIXED;
+
+        let (_, entry_area) = out.split_at_mut(Self::FIXED);
+        let (slots, _) = entry_area.as_chunks_mut::<{ ConnectionEntry::SIZE }>();
         let mut count = 0u8;
-        for entry in self.connections.iter().flatten() {
-            out[at] = entry.state as u8;
-            out[at + 1..at + 3].copy_from_slice(&entry.local_port.to_le_bytes());
-            out[at + 3..at + 7].copy_from_slice(&entry.remote);
-            out[at + 7..at + 9].copy_from_slice(&entry.remote_port.to_le_bytes());
-            out[at + 9..at + 13].copy_from_slice(&entry.sent.to_le_bytes());
-            out[at + 13..at + 17].copy_from_slice(&entry.received.to_le_bytes());
-            at += Self::ENTRY;
+        for (slot, entry) in slots.iter_mut().zip(self.connections.iter().flatten()) {
+            *slot = entry.encode();
             count += 1;
         }
         out[Self::FIXED - 1] = count;
-        at
+
+        Self::FIXED + usize::from(count) * ConnectionEntry::SIZE
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let fixed = bytes.get(..Self::FIXED)?;
-        if fixed[..3] != [VERSION, CONNECTIONS, Status::Ok as u8] {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, CONNECTIONS, Status::Ok as u8] {
             return None;
         }
-        let count = usize::from(fixed[Self::FIXED - 1]);
-        if count > MAX_CONNECTIONS || bytes.len() != Self::FIXED + count * Self::ENTRY {
+
+        let counters = TcpCounters::from_words(reader.words()?);
+
+        let count = usize::from(reader.u8()?);
+        if count > MAX_CONNECTIONS {
             return None;
-        }
-        let mut words = [0u32; TcpCounters::WORDS];
-        let (chunks, _) = fixed[3..3 + TcpCounters::WORDS * 4].as_chunks::<4>();
-        for (word, chunk) in words.iter_mut().zip(chunks) {
-            *word = u32::from_le_bytes(*chunk);
         }
         let mut connections = [None; MAX_CONNECTIONS];
-        let (entries, _) = bytes[Self::FIXED..].as_chunks::<{ Self::ENTRY }>();
-        for (slot, e) in connections.iter_mut().zip(entries) {
-            let long = |at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]);
-            *slot = Some(ConnectionEntry {
-                state: TcpState::from_code(e[0])?,
-                local_port: u16::from_le_bytes([e[1], e[2]]),
-                remote: [e[3], e[4], e[5], e[6]],
-                remote_port: u16::from_le_bytes([e[7], e[8]]),
-                sent: long(9),
-                received: long(13),
-            });
+        for slot in connections.iter_mut().take(count) {
+            *slot = Some(ConnectionEntry::decode(&mut reader)?);
         }
+        reader.finish()?;
+
         Some(Self {
-            counters: TcpCounters::from_words(words),
+            counters,
             connections,
         })
     }
@@ -942,15 +1069,15 @@ impl DhcpCounters {
         ]
     }
 
-    fn from_words(w: [u32; Self::WORDS]) -> Self {
+    fn from_words(words: [u32; Self::WORDS]) -> Self {
         Self {
-            discovers: w[0],
-            offers: w[1],
-            requests: w[2],
-            acks: w[3],
-            naks: w[4],
-            ignored: w[5],
-            renewals: w[6],
+            discovers: words[0],
+            offers: words[1],
+            requests: words[2],
+            acks: words[3],
+            naks: words[4],
+            ignored: words[5],
+            renewals: words[6],
         }
     }
 }
@@ -990,18 +1117,18 @@ impl DnsCounters {
         ]
     }
 
-    fn from_words(w: [u32; Self::WORDS]) -> Self {
+    fn from_words(words: [u32; Self::WORDS]) -> Self {
         Self {
-            queries: w[0],
-            answers: w[1],
-            cache_hits: w[2],
-            mismatched: w[3],
-            truncated: w[4],
-            oversized: w[5],
-            malformed: w[6],
-            not_found: w[7],
-            server_failure: w[8],
-            no_address: w[9],
+            queries: words[0],
+            answers: words[1],
+            cache_hits: words[2],
+            mismatched: words[3],
+            truncated: words[4],
+            oversized: words[5],
+            malformed: words[6],
+            not_found: words[7],
+            server_failure: words[8],
+            no_address: words[9],
         }
     }
 }
@@ -1035,45 +1162,42 @@ impl ConfigReply {
         out[9..13].copy_from_slice(&self.router);
         out[13..17].copy_from_slice(&self.dns);
         out[17..21].copy_from_slice(&self.server);
+
         let mut words = [0u32; Self::WORDS];
         words[0] = self.lease;
         words[1] = self.remaining;
         words[2..2 + DhcpCounters::WORDS].copy_from_slice(&self.dhcp.words());
         words[2 + DhcpCounters::WORDS..].copy_from_slice(&self.dns_counters.words());
+
         let (slots, _) = out[21..].as_chunks_mut::<4>();
         for (slot, word) in slots.iter_mut().zip(words) {
             *slot = word.to_le_bytes();
         }
+
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
-        if bytes[..3] != [VERSION, CONFIG, Status::Ok as u8] {
+        let mut reader = Reader::new(bytes);
+        if reader.take()? != [VERSION, CONFIG, Status::Ok as u8] {
             return None;
         }
-        let mut words = [0u32; Self::WORDS];
-        let (chunks, _) = bytes[21..].as_chunks::<4>();
-        for (word, chunk) in words.iter_mut().zip(chunks) {
-            *word = u32::from_le_bytes(*chunk);
-        }
-        let ip = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
-        let mut dhcp = [0u32; DhcpCounters::WORDS];
-        dhcp.copy_from_slice(&words[2..2 + DhcpCounters::WORDS]);
-        let mut dns = [0u32; DnsCounters::WORDS];
-        dns.copy_from_slice(&words[2 + DhcpCounters::WORDS..]);
-        Some(Self {
-            state: DhcpState::from_code(bytes[3])?,
-            address: ip(4),
-            prefix: bytes[8],
-            router: ip(9),
-            dns: ip(13),
-            server: ip(17),
-            lease: words[0],
-            remaining: words[1],
-            dhcp: DhcpCounters::from_words(dhcp),
-            dns_counters: DnsCounters::from_words(dns),
-        })
+
+        let reply = Self {
+            state: DhcpState::from_code(reader.u8()?)?,
+            address: reader.take()?,
+            prefix: reader.u8()?,
+            router: reader.take()?,
+            dns: reader.take()?,
+            server: reader.take()?,
+            lease: reader.u32()?,
+            remaining: reader.u32()?,
+            dhcp: DhcpCounters::from_words(reader.words()?),
+            dns_counters: DnsCounters::from_words(reader.words()?),
+        };
+        reader.finish()?;
+
+        Some(reply)
     }
 }
 
@@ -1082,6 +1206,7 @@ impl ConfigReply {
 pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut parts = text.split('.');
+
     for slot in &mut out {
         let part = parts.next()?;
         let valid = !part.is_empty()
@@ -1091,8 +1216,10 @@ pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
         if !valid {
             return None;
         }
+
         *slot = part.parse().ok()?;
     }
+
     parts.next().is_none().then_some(out)
 }
 
@@ -1102,6 +1229,7 @@ pub struct Ipv4(pub [u8; 4]);
 impl fmt::Display for Ipv4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [a, b, c, d] = self.0;
+
         write!(f, "{a}.{b}.{c}.{d}")
     }
 }
@@ -1112,6 +1240,7 @@ pub struct Mac(pub [u8; 6]);
 impl fmt::Display for Mac {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [a, b, c, d, e, g] = self.0;
+
         write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
     }
 }

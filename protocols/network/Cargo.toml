@@ -7,3 +7,6 @@ description = "The network service's client protocol (version 1): messages, stat
 
 [dependencies]
 abi = { path = "../kernel-abi" }
+
+[lints]
+workspace = true
