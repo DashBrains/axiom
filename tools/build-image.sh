@@ -2,7 +2,7 @@
 # Build the user programs and the kernel, and wrap them into a UEFI-bootable
 # disk image. The programs (static ELFs, always built with the release
 # profile to fit the RAM file system) are packed by `mkinitramfs` into the
-# initramfs archive that the bootloader delivers as the ramdisk (ADR 0014);
+# initramfs archive that the bootloader delivers as the ramdisk;
 # the kernel installs them in /bin.
 #
 # Usage: tools/build-image.sh [--release] [--test] [--test-case NAME]
@@ -54,8 +54,8 @@ for program in "${programs[@]}"; do
     pack_args+=("${program#user-}=target/x86_64-unknown-none/release/$program")
 done
 # Panic locations in registry crates (`fetch`'s TLS stack) carry this
-# machine's cargo home. Remap it so the archive is identical across hosts
-# (ADR 0029). The kernel gets the same flags, so the crates it shares with
+# machine's cargo home. Remap it so the archive is identical across
+# hosts. The kernel gets the same flags, so the crates it shares with
 # the programs are not rebuilt between the two builds.
 # rustc gets each crate's `-C metadata` from a host-independent hash
 # (`tools/rustc-stable-metadata.sh`), for the same reason.

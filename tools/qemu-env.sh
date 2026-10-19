@@ -47,7 +47,7 @@ find_ovmf_vars() {
 
 # Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`, and
 # `qemu_cpu_args`, or exits with an error. The CPU is QEMU's default model
-# with RDRAND added: the kernel's entropy source (ADR 0028), which TCG
+# with RDRAND added: the kernel's entropy source, which TCG
 # emulates from the host's random numbers.
 resolve_qemu_env() {
     qemu="${QEMU:-qemu-system-x86_64}"
@@ -79,47 +79,52 @@ resolve_qemu_env() {
         exit 1
     fi
 
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     qemu_machine_args=(
         -machine q35
         -m 256M
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
         -no-reboot
     )
-    qemu_cpu_args=(-cpu qemu64,+rdrand)
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    qemu_cpu_args=(-cpu "qemu64,+rdrand")
 }
 
 # Gives one boot a fresh copy of the firmware's variable store at $1: sets
 # `firmware_vars_args`. Without a variable store, OVMF keeps its variables
 # in an `NvVars` file on the first writable FAT volume it finds, which
-# would be the data disk (ADR 0018).
+# would be the data disk.
 prepare_firmware_vars() {
     cp "$ovmf_vars" "$1"
     chmod u+w "$1"
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     firmware_vars_args=(-drive "if=pflash,format=raw,file=$1")
 }
 
-# The test network (ADR 0023): sets `network_args`, a VirtIO NIC (MAC
+# The test network: sets `network_args`, a VirtIO NIC (MAC
 # 52:54:00:12:34:56) whose only neighbor is tools/netpeer, over QEMU's
 # dgram netdev on 127.0.0.1 (QEMU on UDP 47201, the peer on 47202).
 # `romfile=` removes the NIC's option ROM, so the firmware never tries
 # network boot. Firmware with a built-in VirtIO network driver (Ubuntu's
 # OVMF) still starts its IPv6 stack on some boots and sends a neighbor
 # solicitation or two before the kernel resets the device; netpeer logs
-# frames before the guest's first as the firmware's (M20).
+# frames before the guest's first as the firmware's.
 prepare_network_args() {
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     network_args=(
         -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=47201,remote.type=inet,remote.host=127.0.0.1,remote.port=47202"
         -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
     )
 }
 
-# The real Internet (ADR 0030), for interactive sessions only: sets
+# The real Internet, for interactive sessions only: sets
 # `network_args`, the same NIC on QEMU's user networking (slirp). QEMU
 # leases 10.0.2.15/24 with router 10.0.2.2 and DNS server 10.0.2.3, and
 # carries the guest's outbound TCP and UDP (and ping, where the host
 # allows unprivileged ICMP sockets) through the host's own sockets.
 # Nothing reaches the guest from outside. IPv6 is off: the guest has none.
 prepare_internet_args() {
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     network_args=(
         -netdev "user,id=net0,ipv6=off"
         -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
@@ -127,10 +132,10 @@ prepare_internet_args() {
 }
 
 # Builds the FAT32 volume at $1 with the release `hello` at bin/hello;
-# `--anchors` next adds the test PKI's trust anchors at etc/anchors (ADR
-# 0029), and `--public-anchors` Mozilla's store with them (ADR 0031,
-# written by netpeer from the pinned `webpki-roots`); further arguments go
-# to mkfatdisk first (`--nearly-full N`).
+# `--anchors` next adds the test PKI's trust anchors at etc/anchors, and
+# `--public-anchors` Mozilla's store with them (written by netpeer from the
+# pinned `webpki-roots`); further arguments go to mkfatdisk first
+# (`--nearly-full N`).
 build_fat_disk() {
     local disk=$1
     shift
@@ -146,7 +151,7 @@ build_fat_disk() {
     cargo run -q -p mkfatdisk -- "$@" "$disk" "${extras[@]}"
 }
 
-# Attaches a data disk: sets `data_disk_args` (ADR 0016, ADR 0017, ADR 0018).
+# Attaches a data disk: sets `data_disk_args`.
 #   $1 kind:
 #      fixture   a fresh, writable copy of the tools/mkdatadisk block
 #                fixture at $2
@@ -154,9 +159,9 @@ build_fat_disk() {
 #                attached read-only
 #      fat-rw    the same volume, built fresh at $2, writable
 #      fat-web   the same, with Mozilla's store and the test anchors at
-#                etc/anchors, for interactive sessions (ADR 0031)
+#                etc/anchors, for interactive sessions
 #      fat-tls   the same, with the TLS trust anchors at etc/anchors, for
-#                the sessions that use HTTPS (ADR 0029)
+#                the sessions that use HTTPS
 #      fat-full  the same, nearly full (`mkfatdisk --nearly-full 64`),
 #                built fresh at $2, writable
 #      keep      the image already at $2, writable: a later boot of the
@@ -193,6 +198,7 @@ prepare_data_disk() {
             exit 1
             ;;
     esac
+    # shellcheck disable=SC2034 # read by the scripts that source this file
     data_disk_args=(
         -drive "if=none,id=data,format=raw,file=$disk$readonly"
         -device "virtio-blk-pci,drive=data,serial=axiom-data,disable-legacy=on"

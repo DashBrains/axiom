@@ -727,7 +727,7 @@ expect_next() {
     local actual
     actual="$(clean_log | grep -a -A "$#" -E -- "$anchor" | head -n "$(($# + 1))" | tail -n "$#" || true)"
     if [[ "$actual" != "$expected" ]]; then
-        fail_case "after '$anchor': expected [$(echo $expected)], found [$(echo $actual)]"
+        fail_case "after '$anchor': expected [${expected//$'\n'/ }], found [${actual//$'\n'/ }]"
     fi
 }
 

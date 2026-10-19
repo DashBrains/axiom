@@ -3,9 +3,9 @@
 # complete. CI runs this script; it runs the same way locally.
 #
 # Usage: tools/ci.sh [checks|qemu|all]   (default: all)
-#   checks  source layout, formatting, workspace metadata, dependency policy
-#           (cargo-deny), clippy (normal image and every kernel test feature),
-#           host unit tests, release image build
+#   checks  source layout, formatting, shell scripts (shellcheck), workspace
+#           metadata, dependency policy (cargo-deny), clippy (normal image and
+#           every kernel test feature), host unit tests, release image build
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
 
@@ -36,6 +36,10 @@ run_checks() {
 
     step "cargo fmt --all --check"
     cargo fmt --all --check
+
+    step "shellcheck tools/*.sh"
+    require shellcheck "brew install shellcheck, or apt-get install shellcheck"
+    shellcheck tools/*.sh
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null

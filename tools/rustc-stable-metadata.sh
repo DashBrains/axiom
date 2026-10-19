@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RUSTC_WRAPPER for `tools/build-image.sh`: make `-C metadata` of the
-# x86_64-unknown-none crates the same on every host (ADR 0029).
+# x86_64-unknown-none crates the same on every host.
 #
 # Cargo mixes the host triple into the metadata of host units (build
 # scripts, proc macros), and from there into every crate that depends on

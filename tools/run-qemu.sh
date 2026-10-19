@@ -9,10 +9,10 @@
 #                wrote persists) instead of a fresh one
 #   --net        attach a VirtIO NIC whose only neighbor is tools/netpeer
 #                (10.0.2.2, started here, log target/netpeer.log), as in
-#                the network test cases (ADR 0023); `ping 10.0.2.2` works
+#                the network test cases; `ping 10.0.2.2` works
 #   --internet   attach the same NIC to QEMU's user networking instead: the
-#                real Internet, outbound only, through the host's sockets
-#                (ADR 0030); no test uses it
+#                real Internet, outbound only, through the host's sockets;
+#                no test uses it
 # Quit QEMU with Ctrl-A then X.
 #
 # Environment: QEMU, OVMF_CODE, OVMF_VARS (see tools/qemu-env.sh).
