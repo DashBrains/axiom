@@ -1,4 +1,4 @@
-//! `test-spawn`: user-space `spawn` and `wait` (M12), driven from ring 3 by
+//! `test-spawn`: user-space `spawn` and `wait`, driven from ring 3 by
 //! the syscall proxy acting as a user parent.
 //!
 //! - **Programs:** `/bin` programs run, report their status, and crash
@@ -18,14 +18,13 @@ use abi::process::{ExitStatus, MAX_ARGS, MAX_PROGRAM_BYTES};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use alloc::format;
 use alloc::vec::Vec;
-use core::fmt::Debug;
 
-use crate::console::println;
 use crate::console::shell::ShellTask;
 use crate::filesystem;
 use crate::process::loader;
 use crate::scheduler::clock;
 use crate::scheduler::task::Executor;
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, PATH_A, Proxy};
 use crate::{console, objects, scheduler};
@@ -34,18 +33,6 @@ const READ: u64 = Rights::READ.bits() as u64;
 const WRITE: u64 = Rights::WRITE.bits() as u64;
 /// `sh` commands for the scripted cycles.
 const SH_CYCLES: usize = 10;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("spawn: {name} ok");
-    }
-}
 
 fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
@@ -78,7 +65,7 @@ pub fn run() {
         (boot.root, Rights::READ | Rights::DUPLICATE),
     ]);
     let (console, root, read_only_root) = (handles[0], handles[1], handles[2]);
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("spawn");
 
     programs(&mut c, &mut p, console, root);
     grants(&mut c, &mut p, console, root, read_only_root);
@@ -87,23 +74,7 @@ pub fn run() {
     lifetimes(&mut c, &mut p, console, root);
 
     // Destroying the parent kills every child it still holds.
-    let mut children = 0;
-    let error = loop {
-        let file = p.open(root, "bin/sh", READ).expect("open sh");
-        let spawned = p.spawn(
-            file,
-            &[
-                (console, Rights::READ | Rights::WRITE),
-                (root, Rights::READ),
-            ],
-            b"",
-        );
-        p.close(file).expect("close");
-        match spawned {
-            Ok(_) => children += 1,
-            Err(error) => break error,
-        }
-    };
+    let (children, error) = spawn_until_refused(&mut p, console, root);
     c.expect(
         "spawning past the thread limit is OutOfMemory",
         error,
@@ -114,6 +85,7 @@ pub fn run() {
         children + 1,
         crate::process::usermode::KERNEL_STACK_SLOTS,
     );
+
     drop(p);
     c.expect(
         "destroying the parent killed its children; counts at baseline",
@@ -125,6 +97,7 @@ pub fn run() {
         scheduler::console_input_claimed(),
         false,
     );
+
     foreground(&mut c);
     c.expect(
         "after the kernel shell's session, counts at baseline",
@@ -132,7 +105,30 @@ pub fn run() {
         baseline,
     );
     filesystem::check().expect("consistent tree");
-    println!("test spawn: {} checks passed", c.passed);
+    c.finish();
+}
+
+/// Spawns `sh` children until the spawn is refused; returns how many were
+/// started and the refusal.
+fn spawn_until_refused(p: &mut Proxy, console: Handle, root: Handle) -> (usize, AxiomError) {
+    let mut children = 0;
+    loop {
+        let file = p.open(root, "bin/sh", READ).expect("open sh");
+        let spawned = p.spawn(
+            file,
+            &[
+                (console, Rights::READ | Rights::WRITE),
+                (root, Rights::READ),
+            ],
+            b"",
+        );
+        p.close(file).expect("close");
+
+        match spawned {
+            Ok(_) => children += 1,
+            Err(error) => return (children, error),
+        }
+    }
 }
 
 /// The kernel shell's foreground child owns the input from the moment it
@@ -140,6 +136,7 @@ pub fn run() {
 /// has not run (let alone blocked in `read`) when they arrive.
 fn foreground(c: &mut Checks) {
     let live = || objects::stats().live(ObjectKind::Process);
+
     console::inject_input(b"usermode sh\rhello\rexit\r");
     let mut shell = ShellTask::new();
     let mut executor: Executor<'_, 1> = Executor::new();
@@ -150,6 +147,7 @@ fn foreground(c: &mut Checks) {
         console::input_available(),
         true,
     );
+
     let deadline = clock::ticks() + 500;
     executor.run_until(|| live() == 0 || clock::ticks() > deadline);
     c.expect(
@@ -161,6 +159,7 @@ fn foreground(c: &mut Checks) {
 
 fn programs(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
     let write_console = [(console, Rights::WRITE)];
+
     c.expect(
         "hello exits 42",
         run_program(p, root, "bin/hello", &write_console, b""),
@@ -171,6 +170,7 @@ fn programs(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         run_program(p, root, "bin/crash", &write_console, b""),
         Ok(ExitStatus::Faulted(14)),
     );
+
     let both = [
         (console, Rights::READ | Rights::WRITE),
         (root, Rights::READ | Rights::WRITE),
@@ -185,6 +185,7 @@ fn programs(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         run_program(p, root, "bin/write", &both, b"/made/note.txt spawned text"),
         Ok(ExitStatus::Exited(0)),
     );
+
     let note = p.open(root, "made/note.txt", READ).expect("open the note");
     c.expect(
         "the note holds the arguments' text",
@@ -192,6 +193,7 @@ fn programs(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         b"spawned text\n".to_vec(),
     );
     p.close(note).expect("close");
+
     c.expect(
         "cat of a missing file exits 1",
         run_program(p, root, "bin/cat", &both, b"/missing"),
@@ -207,6 +209,7 @@ fn programs(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         run_program(p, root, "bin/hello", &write_console, &[b'a'; MAX_ARGS]),
         Ok(ExitStatus::Exited(42)),
     );
+
     p.unlink(root, "made/note.txt").expect("unlink");
     p.rmdir(root, "made").expect("rmdir");
 }
@@ -224,6 +227,7 @@ fn grants(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle, read_onl
         )
         .expect("spawn hello");
     p.close(file).expect("close");
+
     c.expect(
         "wait reports the exit",
         p.wait(child),
@@ -250,6 +254,7 @@ fn grants(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle, read_onl
         p.duplicate(child, Rights::READ),
         Err(AxiomError::AccessDenied),
     );
+
     p.close(child).expect("close child");
     c.expect(
         "a closed process handle is invalid",
@@ -274,6 +279,7 @@ fn grants(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle, read_onl
         Err(AxiomError::InvalidHandle),
     );
     p.close(hello).expect("close");
+
     c.expect(
         "a child without WRITE on the directory cannot write",
         run_program(
@@ -298,6 +304,7 @@ fn cycles(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         (console, Rights::READ | Rights::WRITE),
         (root, Rights::READ | Rights::WRITE),
     ];
+
     for _ in 0..10 {
         assert_eq!(
             run_program(p, root, "bin/hello", &both, b""),
@@ -333,12 +340,14 @@ fn cycles(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         )
         .expect("spawn sh");
     p.close(file).expect("close");
+
     console::inject_input(script.as_bytes());
     c.expect(
         "sh ran the script and exited 0",
         p.wait(sh),
         Ok(ExitStatus::Exited(0)),
     );
+
     p.close(sh).expect("close sh");
     c.expect(
         "20 programs run by sh left counts at baseline",
@@ -353,6 +362,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
     let call = |p: &mut Proxy, file: Handle, grants: u64, count: u64, args: u64, len: u64| {
         p.call(syscall::SPAWN, [raw(file), grants, count, args, len])
     };
+
     c.expect(
         "five grants is InvalidArgument",
         call(p, hello, PATH_A, 5, PATH_A, 0),
@@ -373,6 +383,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         call(p, hello, PATH_A, 0, 0xffff_8000_0000_0000, 4),
         Err(AxiomError::InvalidArgument),
     );
+
     let mut record = abi::process::Grant {
         handle: console,
         rights: Rights::READ,
@@ -395,6 +406,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         call(p, console, PATH_A, 0, PATH_A, 0),
         Err(AxiomError::WrongKind),
     );
+
     let write_only = p.open(root, "bin/hello", WRITE).expect("open write-only");
     c.expect(
         "spawning from a file without READ is AccessDenied",
@@ -402,6 +414,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         Err(AxiomError::AccessDenied),
     );
     p.close(write_only).expect("close");
+
     c.expect(
         "wait on a non-process handle is WrongKind",
         p.wait(console),
@@ -418,6 +431,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         ("bad-magic", corrupt),
         ("truncated", image[..100].to_vec()),
     ];
+
     p.mkdir(root, "junk").expect("mkdir junk");
     for (name, bytes) in &cases {
         let path = format!("junk/{name}");
@@ -428,6 +442,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
             p.write_file(file, DATA, chunk).expect("write");
         }
         p.seek(file, 0, SEEK_SET).expect("seek");
+
         c.expect(
             &format!("a {name} file is InvalidImage"),
             p.spawn(file, &[], b""),
@@ -436,10 +451,12 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         p.close(file).expect("close");
         p.unlink(root, &path).expect("unlink");
     }
+
     let big = p
         .open(root, "junk/big", CREATE | READ | WRITE)
         .expect("create big");
     p.truncate(big, MAX_PROGRAM_BYTES + 1).expect("extend");
+
     c.expect(
         "a file larger than any program is InvalidImage",
         p.spawn(big, &[], b""),
@@ -448,6 +465,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
     p.close(big).expect("close");
     p.unlink(root, "junk/big").expect("unlink");
     p.rmdir(root, "junk").expect("rmdir");
+
     let empty = p.open(root, "", READ).expect("open the base");
     c.expect(
         "an empty path names the base directory",
@@ -455,6 +473,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         Ok(abi::fs::NodeKind::Directory),
     );
     p.close(empty).expect("close");
+
     c.expect("refused spawns changed nothing", counts(), before);
 }
 
@@ -472,6 +491,7 @@ fn lifetimes(c: &mut Checks, p: &mut Proxy, console: Handle, root: Handle) {
         )
         .expect("spawn sh");
     p.close(file).expect("close");
+
     while !scheduler::console_input_claimed() {
         scheduler::kernel_yield();
     }

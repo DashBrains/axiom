@@ -1,4 +1,4 @@
-//! `test-edit`: the editor (M16), run as `/bin/edit` exactly as `sh` would
+//! `test-edit`: the editor, run as `/bin/edit` exactly as `sh` would
 //! run it (the console and the root directory), with its keystrokes injected
 //! into the console input ring. The kernel checks every result through
 //! file syscalls (the syscall proxy, holding a root handle).
@@ -25,16 +25,16 @@ use abi::fs::{CREATE, DIRECTORY, TRUNCATE};
 use abi::{AxiomError, Handle, Rights};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Debug;
 use fat32::Mode;
 
 use crate::arch::ring3::UserReturn;
-use crate::console::{self, println};
+use crate::console;
 use crate::devices::block;
 use crate::filesystem;
 use crate::objects;
 use crate::process::{self, loader};
 use crate::scheduler::{self, clock};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, Proxy};
 
@@ -51,29 +51,19 @@ const SAVE: &[u8] = b"\x13";
 const SAVE_AS: &[u8] = b"\x17";
 const QUIT: &[u8] = b"\x11";
 
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("edit: {name} ok");
-    }
-}
-
 /// Runs `edit <args>`, typing `keys`; returns its exit status.
 fn session(args: &str, keys: &[u8]) -> u64 {
     let child = loader::start_program("edit", args.as_bytes()).expect("start edit");
     let mut fed = 0;
     let deadline = clock::ticks() + SESSION_TICKS;
+
     let status = loop {
         if fed < keys.len() && !console::input_available() {
             let end = (fed + CHUNK).min(keys.len());
             console::inject_input(&keys[fed..end]);
             fed = end;
         }
+
         match process::try_wait(child).expect("try_wait") {
             Some(UserReturn::Exited(code)) => break code,
             Some(other) => panic!("edit {args}: {other:?}"),
@@ -83,8 +73,10 @@ fn session(args: &str, keys: &[u8]) -> u64 {
         scheduler::kernel_yield();
     };
     process::close(child).expect("close edit");
+
     // The editor's last frame ends without a newline.
     console::write_str("\n");
+
     assert_eq!(
         fed,
         keys.len(),
@@ -142,7 +134,7 @@ pub fn run() {
     let (mut p, handles) =
         Proxy::new(&[(boot.root, Rights::READ | Rights::WRITE | Rights::DUPLICATE)]);
     let root = handles[0];
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("edit");
 
     editing(&mut c, &mut p, root);
     quitting(&mut c, &mut p, root);
@@ -151,13 +143,14 @@ pub fn run() {
     storage_failures(&mut c, &mut p, root);
 
     drop(p);
+
     c.expect("every count is back at its baseline", counts(), baseline);
     filesystem::check().expect("consistent RAM tree");
     let report = filesystem::disk_check()
         .expect("mounted")
         .expect("the disk is consistent");
     c.expect("the disk is consistent", report.lost_clusters, 0);
-    println!("test edit: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn editing(c: &mut Checks, p: &mut Proxy, root: Handle) {
@@ -180,6 +173,7 @@ fn editing(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/todo.txt"),
         Ok(b"read the FAT twice\ndone".to_vec()),
     );
+
     // Down, Home, Delete, a capital, Up (to the goal column), End.
     session(
         "disk/notes/new.txt",
@@ -190,6 +184,7 @@ fn editing(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/new.txt"),
         Ok(b"hello!\nWorld".to_vec()),
     );
+
     // Save as: erase "new.txt" from the prompt, type a new name.
     session(
         "disk/notes/new.txt",
@@ -205,12 +200,14 @@ fn editing(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/new.txt"),
         Ok(b"hello!\nWorld".to_vec()),
     );
+
     session("scratch.txt", &keys(&[b"in RAM", SAVE, QUIT]));
     c.expect(
         "the editor works on the RAM file system too",
         read_all(p, root, "scratch.txt"),
         Ok(b"in RAM".to_vec()),
     );
+
     p.unlink(root, "scratch.txt").expect("unlink scratch");
     c.expect(
         "no temporary file is left",
@@ -230,6 +227,7 @@ fn quitting(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/new.txt"),
         Ok(b"hello!\nWorld".to_vec()),
     );
+
     session("disk/notes/new.txt", &keys(&[b"X", QUIT, b"Y", SAVE, QUIT]));
     c.expect(
         "a key after the warning keeps editing, and is kept",
@@ -251,6 +249,7 @@ fn temporary_names(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/.edit-0.tmp"),
         Ok(b"keep".to_vec()),
     );
+
     p.unlink(root, "disk/notes/.EDIT-0.TMP").expect("unlink");
     c.expect(
         "and no other temporary file is left",
@@ -266,11 +265,13 @@ fn limits(c: &mut Checks, p: &mut Proxy, root: Handle) {
         1,
     );
     c.expect("a directory is not opened", session("disk/notes", b""), 1);
+
     let full = alloc::vec![b'a'; MAX_BYTES - 3];
     put(p, root, "full.txt", &full);
     session("full.txt", &keys(&[b"0123456789", SAVE, QUIT]));
     let mut expected = b"012".to_vec();
     expected.extend_from_slice(&full);
+
     c.expect(
         "a full buffer takes only what fits",
         read_all(p, root, "full.txt").map(|bytes| bytes == expected),
@@ -281,17 +282,20 @@ fn limits(c: &mut Checks, p: &mut Proxy, root: Handle) {
         session("full.txt", QUIT),
         0,
     );
+
     let file = p
         .open(root, "full.txt", WRITE | abi::fs::APPEND)
         .expect("open");
     p.write_file(file, DATA, b"!").expect("append");
     p.close(file).expect("close");
+
     c.expect("one more byte and it does not", session("full.txt", b""), 1);
     p.unlink(root, "full.txt").expect("unlink full");
 }
 
 fn storage_failures(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let todo = read_all(p, root, "disk/notes/todo.txt").expect("todo");
+
     // Leave one free cluster: a 613-byte temporary file needs two.
     let free = filesystem::disk_free().expect("mounted").expect("free");
     put(
@@ -305,6 +309,7 @@ fn storage_failures(c: &mut Checks, p: &mut Proxy, root: Handle) {
         filesystem::disk_free(),
         Some(Ok(1)),
     );
+
     session(
         "disk/notes/todo.txt",
         &keys(&[&[b'z'; 600], SAVE, QUIT, QUIT]),
@@ -325,9 +330,11 @@ fn storage_failures(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let new = read_all(p, root, "disk/notes/new.txt").expect("new");
     let held = p.open(root, "disk/hello.txt", READ | WRITE).expect("open");
     p.write_file(held, DATA, b"h").expect("write");
+
     block::fail_writes(true);
     session("disk/notes/new.txt", &keys(&[b"Q", SAVE, QUIT, QUIT]));
     block::fail_writes(false);
+
     c.expect(
         "a save the device fails leaves the file unchanged",
         read_all(p, root, "disk/notes/new.txt"),
@@ -338,12 +345,14 @@ fn storage_failures(c: &mut Checks, p: &mut Proxy, root: Handle) {
         filesystem::disk_mode(),
         Some((Mode::ReadWrite, true)),
     );
+
     p.close(held).expect("close");
     c.expect(
         "the remounted disk is read-only",
         filesystem::remount_disk(),
         Ok(Mode::ReadOnlyUnclean),
     );
+
     session("disk/notes/new.txt", &keys(&[b"R", SAVE, QUIT, QUIT]));
     c.expect(
         "a save on a read-only disk leaves the file unchanged",

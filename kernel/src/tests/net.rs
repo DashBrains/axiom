@@ -1,6 +1,6 @@
-//! `test-net`: the network device (M19), from ring 3 through syscall
-//! proxies holding the kernel's `NetDevice` handle, against `netpeer` (the
-//! harness's controlled peer on QEMU's `dgram` netdev; ADR 0023).
+//! `test-net`: the network device, from ring 3 through syscall proxies
+//! holding the kernel's `NetDevice` handle, against `netpeer` (the harness's
+//! controlled peer on QEMU's `dgram` netdev).
 //!
 //! - **Frames:** the device reports the harness's MAC; echoes of a short, a
 //!   minimum, and a full-size frame come back exactly.
@@ -19,12 +19,11 @@ use abi::channel::FOREVER;
 use abi::net::{MAX_FRAME, MIN_FRAME};
 use abi::{AxiomError, Handle, Rights, syscall};
 use alloc::vec::Vec;
-use core::fmt::Debug;
 
-use crate::console::println;
 use crate::devices::net;
 use crate::objects;
 use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::Proxy;
 
@@ -34,18 +33,6 @@ const PEER: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 /// Ticks to wait for the peer.
 const PATIENCE: u64 = 300;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("net: {name} ok");
-    }
-}
 
 /// A frame to the peer carrying `payload`.
 fn frame(payload: &[u8]) -> Vec<u8> {
@@ -77,7 +64,8 @@ pub fn run() {
     let device = objects::net_device().expect("a network device is bound");
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("net");
+
     {
         let rights = Rights::READ | Rights::WRITE;
         let (mut p, handles) = Proxy::new(&[
@@ -87,15 +75,18 @@ pub fn run() {
             (device, Rights::WRITE),
         ]);
         let (dev, root) = (handles[0], handles[1]);
+
         frames(&mut c, &mut p, dev, root);
         rights_checks(&mut c, &mut p, handles[2], handles[3]);
         backpressure(&mut c, &mut p, dev);
         faults(&mut c, &mut p, dev);
+
         // Tell the peer it is done.
         p.net_send(dev, &frame(b"Q")).expect("quit");
     }
+
     c.expect("every count is back at its baseline", counts(), baseline);
-    println!("test net: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
@@ -104,6 +95,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.net_info(dev).map(|info| info.mac),
         Ok(MAC),
     );
+
     for (name, payload) in [
         ("a short frame is echoed exactly", {
             let mut payload = b"E".to_vec();
@@ -121,6 +113,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.net_send(dev, &sent).expect("send");
         c.expect(name, next_frame(p, dev), echo_of(&sent));
     }
+
     c.expect(
         "nothing waiting reads as 0",
         p.net_receive(dev, MAX_FRAME).map(|frame| frame.len()),
@@ -146,6 +139,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.net_send(root, &frame(b"E")),
         Err(AxiomError::WrongKind),
     );
+
     let read_only = p.duplicate(dev, Rights::READ);
     // The handle was granted without DUPLICATE: no reduced copy to make.
     c.expect(
@@ -153,6 +147,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         read_only.map(|_| ()),
         Err(AxiomError::AccessDenied),
     );
+
     let sent = frame(b"E-stays-queued-until-the-buffer-fits");
     p.net_send(dev, &sent).expect("send");
     assert_eq!(p.wait_any(&[dev], PATIENCE), Ok(0));
@@ -176,6 +171,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.wait_any(&[b, dev], PATIENCE),
         Ok(1),
     );
+
     p.net_receive(dev, MAX_FRAME).expect("drain");
     p.send(a, b"m", &[]).expect("message");
     c.expect(
@@ -183,6 +179,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.wait_any(&[b, dev], PATIENCE),
         Ok(0),
     );
+
     p.receive(b, 8, 0).expect("drain");
     c.expect(
         "with nothing ready it times out",
@@ -197,6 +194,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         objects::net_device().expect("device"),
         Rights::READ | Rights::WRITE,
     )]);
+
     let args = p.wait_any_args(&[dev], FOREVER);
     p.post(syscall::WAIT_ANY, args);
     let deadline = clock::ticks() + PATIENCE;
@@ -207,6 +205,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         assert!(clock::ticks() < deadline, "never blocked");
         scheduler::kernel_yield();
     }
+
     let sent = frame(b"E-from-another-process");
     p2.net_send(h2[0], &sent).expect("send");
     c.expect(
@@ -219,6 +218,7 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         p.net_receive(dev, MAX_FRAME),
         Ok(echo_of(&sent)),
     );
+
     drop(p2);
 }
 
@@ -248,6 +248,7 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, dev: Handle) {
     command.extend_from_slice(&40u16.to_le_bytes());
     command.extend_from_slice(&64u16.to_le_bytes());
     p.net_send(dev, &frame(&command)).expect("burst request");
+
     let deadline = clock::ticks() + PATIENCE;
     while net::pending() < virtio_net::RX_BUFFERS {
         assert!(
@@ -256,22 +257,26 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, dev: Handle) {
         );
         scheduler::kernel_yield();
     }
+
     // Give the peer time to send the rest; nothing is read meanwhile.
     let settle = clock::ticks() + 20;
     while clock::ticks() < settle {
         scheduler::kernel_yield();
     }
+
     c.expect(
         "an unread burst fills exactly the 16 receive buffers",
         net::pending(),
         virtio_net::RX_BUFFERS,
     );
+
     let mut order = Vec::new();
     for _ in 0..40 {
         let frame = next_frame(p, dev);
         assert_eq!((frame.len(), frame[14]), (64, b'b'));
         order.push(u16::from_le_bytes([frame[15], frame[16]]));
     }
+
     c.expect(
         "the device held the rest: all 40 arrive, in order",
         order,
@@ -286,6 +291,7 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, dev: Handle) {
 
 fn faults(c: &mut Checks, p: &mut Proxy, dev: Handle) {
     net::inject(virtio_net::Fault::BogusReceive);
+
     c.expect(
         "a malformed completion fails the device",
         p.net_receive(dev, MAX_FRAME).map(|_| ()),
@@ -301,6 +307,7 @@ fn faults(c: &mut Checks, p: &mut Proxy, dev: Handle) {
         net::info().map(|info| (info.failed, info.stats.malformed)),
         Some((true, 1)),
     );
+
     net::reinitialize().expect("reinitialize");
     let sent = frame(b"E-after-the-reset");
     p.net_send(dev, &sent).expect("send");

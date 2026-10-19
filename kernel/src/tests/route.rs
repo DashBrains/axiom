@@ -1,8 +1,8 @@
-//! `test-route`: routing (M26, ADR 0030). The network service sends
-//! everything off the local network to the router DHCP gave, on the
-//! hermetic network: `netpeer` is the router (`10.0.2.2`), with one host
-//! behind it (`192.0.2.80`), which is also the DNS server this session's
-//! lease names. Driven from ring 3 through a syscall proxy.
+//! `test-route`: routing. The network service sends everything off the
+//! local network to the router DHCP gave, on the hermetic network:
+//! `netpeer` is the router (`10.0.2.2`), with one host behind it
+//! (`192.0.2.80`), which is also the DNS server this session's lease names.
+//! Driven from ring 3 through a syscall proxy.
 //!
 //! - **Off the network, through the router:** the far host answers a
 //!   ping, a lookup (sent to it as the DNS server), and a TCP echo, while
@@ -21,12 +21,12 @@
 use abi::{AxiomError, Handle, Rights};
 use net_protocol::{ArpState, DhcpState, Status, stream};
 
-use crate::console::println;
 use crate::process::services::{self, Service};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    ADDRESS, Checks, PEER, PEER_MAC, open, ping, read_close, read_data, reply, resolve, send_data,
-    status, wait_configured,
+    ADDRESS, PEER, PEER_MAC, connected, open, ping, read_close, read_data, reply, resolve,
+    send_data, status, wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -37,10 +37,8 @@ const TIMEOUT: u32 = 500;
 
 pub fn run() {
     let baseline = counts();
-    let mut c = Checks {
-        case: "route",
-        passed: 0,
-    };
+    let mut c = Checks::new("route");
+
     c.expect(
         "the network service starts with the device",
         services::start(Service::Network).map_err(|_| ()),
@@ -49,16 +47,19 @@ pub fn run() {
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
-        let ch = crate::tests::netclient::connected(&mut p, handles[0]).expect("connect");
+        let ch = connected(&mut p, handles[0]).expect("connect");
         let lease = wait_configured(&mut p, ch);
+
         c.expect(
             "DHCP gives the router, and a DNS server off the local network",
             (lease.state, lease.address, lease.router, lease.dns),
             (DhcpState::Bound, ADDRESS, PEER, FAR),
         );
+
         off_link(&mut c, &mut p, ch);
         on_link(&mut c, &mut p, ch);
         no_route(&mut c, &mut p, ch);
+
         services::stop(Service::Network).expect("stop");
         c.expect(
             "stopping the service closes its clients' channels",
@@ -66,8 +67,9 @@ pub fn run() {
             Err(AxiomError::PeerClosed),
         );
     }
+
     c.expect("every count is back at its baseline", counts(), baseline);
-    println!("test route: {} checks passed", c.passed);
+    c.finish();
 }
 
 /// The ARP entries' addresses and states.
@@ -82,6 +84,7 @@ fn arp(p: &mut Proxy, ch: Handle) -> alloc::vec::Vec<([u8; 4], ArpState)> {
 
 fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let reply = ping(p, ch, FAR, 1, b"through the router");
+
     c.expect(
         "a ping to the far host is answered",
         (reply.status, reply.seq, reply.matched),
@@ -97,6 +100,7 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         ),
         (1, alloc::vec![(PEER, ArpState::Reachable)], Some(PEER_MAC)),
     );
+
     let far = resolve(p, ch, "far.axiom.test");
     let peer = resolve(p, ch, "peer.axiom.test");
     c.expect(
@@ -104,12 +108,14 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (far.status, far.address, peer.status, peer.address),
         (Status::Ok, FAR, Status::Ok, PEER),
     );
+
     let (opened, conn) = open(p, ch, FAR, ECHO, TIMEOUT);
     c.expect(
         "a TCP connection to the far host opens",
         opened.status,
         Status::Ok,
     );
+
     let data: alloc::vec::Vec<u8> = (0..2000).map(|i| (i % 253) as u8).collect();
     send_data(p, conn, &data);
     let (echoed, _) = read_data(p, conn, data.len());
@@ -118,6 +124,7 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         echoed == data,
         true,
     );
+
     p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
     c.expect(
         "and it closes cleanly",
@@ -125,6 +132,7 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         Some(Status::Ok),
     );
     p.close(conn).expect("close");
+
     let requests = status(p, ch).counters.arp_requests;
     c.expect(
         "an off-link address with nothing behind the router times out",
@@ -142,6 +150,7 @@ fn on_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let silent = [10, 0, 2, 3];
     let before = status(p, ch).counters.arp_requests;
     let reply = ping(p, ch, silent, 3, b"x");
+
     c.expect(
         "a silent on-link host is asked for, not routed: unreachable after 3 ARP requests",
         (
@@ -155,6 +164,7 @@ fn on_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
 fn no_route(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let sent = status(p, ch).counters.sent;
+
     c.expect(
         "our own address, the broadcast address, loopback, and multicast have no route",
         [
@@ -165,6 +175,7 @@ fn no_route(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         ],
         [Status::NoRoute; 4],
     );
+
     c.expect(
         "and nothing was sent for them",
         status(p, ch).counters.sent,

@@ -1,7 +1,7 @@
-//! `test-http`: the HTTP client (M23, ADR 0027). The `/bin/fetch`
-//! program runs exactly as `usermode` starts it (both boot services
-//! running, so it gets the network service in slot 3), against
-//! `netpeer`'s HTTP server (ADR 0023), on a writable FAT32 volume.
+//! `test-http`: the HTTP client. The `/bin/fetch` program runs exactly as
+//! `usermode` starts it (both boot services running, so it gets the network
+//! service in slot 3), against `netpeer`'s HTTP server, on a writable FAT32
+//! volume.
 //!
 //! - **Resources:** a small one to the console; 20,000 bytes (many
 //!   segments) and a chunked body saved to `/disk` and read back exactly;
@@ -23,13 +23,13 @@ use alloc::vec::Vec;
 
 use crate::arch::ring3::UserReturn;
 use crate::console;
-use crate::console::println;
 use crate::objects;
 use crate::process::services::{self, Service};
 use crate::process::{self, loader};
 use crate::scheduler::{self, clock};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::netclient::{Checks, connected, wait_configured};
+use crate::tests::netclient::{connected, wait_configured};
 use crate::tests::proxy::{DATA, Proxy};
 
 const READ: u64 = Rights::READ.bits() as u64;
@@ -54,6 +54,7 @@ pub(super) fn fetch(args: &str) -> (UserReturn, u64) {
         scheduler::kernel_yield();
     };
     process::close(child).expect("close fetch");
+
     // Its last line may not end the line.
     console::write_str("\n");
     (status, clock::ticks() - started)
@@ -91,10 +92,8 @@ pub(super) fn exists(p: &mut Proxy, root: Handle, path: &str) -> bool {
 pub fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
-    let mut c = Checks {
-        case: "http",
-        passed: 0,
-    };
+    let mut c = Checks::new("http");
+
     c.expect(
         "the boot services start (fetch gets the network service in slot 3)",
         (
@@ -103,6 +102,7 @@ pub fn run() {
         ),
         (Ok(true), Ok(true)),
     );
+
     {
         let entry = services::connect(Service::Network).expect("connect endpoint");
         let (mut net, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
@@ -110,16 +110,18 @@ pub fn run() {
         wait_configured(&mut net, ch);
         net.close(ch).expect("close");
     }
+
     let (mut p, handles) = Proxy::new(&[(boot.root, RWD)]);
     let root = handles[0];
     p.mkdir(root, "disk/http").expect("mkdir");
     resources(&mut c, &mut p, root);
     refusals(&mut c, &mut p, root);
     drop(p);
+
     services::stop(Service::Network).expect("stop");
     services::stop(Service::Counting).expect("stop");
     c.expect("every count is back at its baseline", counts(), baseline);
-    println!("test http: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn resources(c: &mut Checks, p: &mut Proxy, root: Handle) {
@@ -208,11 +210,13 @@ fn refusals(c: &mut Checks, p: &mut Proxy, root: Handle) {
         (UserReturn::Exited(1), Ok(SMALL.to_vec()), false),
     );
     let (status, ticks) = fetch("http://peer.axiom.test/silent");
+
     c.expect(
         "a server that never answers times out (500 ticks without data)",
         (status, ticks >= 500),
         (UserReturn::Exited(1), true),
     );
+
     c.expect(
         "another scheme, a malformed URL, and an unknown host fail; no arguments is usage",
         [

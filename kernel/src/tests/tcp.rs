@@ -1,7 +1,7 @@
-//! `test-tcp`: the network service's TCP client (M22, ADR 0026), driven
-//! from ring 3 through a syscall proxy: connections opened with `OPEN`,
-//! each carried on its own channel (`net_protocol::stream`), against
-//! `netpeer`'s scripted TCP endpoint (ADR 0023).
+//! `test-tcp`: the network service's TCP client, driven from ring 3 through
+//! a syscall proxy: connections opened with `OPEN`, each carried on its own
+//! channel (`net_protocol::stream`), against `netpeer`'s scripted TCP
+//! endpoint.
 //!
 //! - **Exchange:** 3,000 bytes (several segments) echoed back exactly,
 //!   and a clean close both ways.
@@ -26,13 +26,13 @@ use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{Status, stream};
 
-use crate::console::println;
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    Checks, PATIENCE, PEER, connected, connections, idle, open, read_close, read_data, reply,
-    send_data, wait_configured,
+    PATIENCE, PEER, connected, connections, idle, open, read_close, read_data, reply, send_data,
+    wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -47,10 +47,8 @@ const TIMEOUT: u32 = 500;
 
 pub fn run() {
     let baseline = counts();
-    let mut c = Checks {
-        case: "tcp",
-        passed: 0,
-    };
+    let mut c = Checks::new("tcp");
+
     c.expect(
         "the network service starts with the device",
         services::start(Service::Network).map_err(|_| ()),
@@ -61,12 +59,14 @@ pub fn run() {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
         let ch = connected(&mut p, handles[0]).expect("connect");
         wait_configured(&mut p, ch);
+
         exchange(&mut c, &mut p, ch);
         loss(&mut c, &mut p, ch);
         backpressure(&mut c, &mut p, ch);
         failures(&mut c, &mut p, ch);
         limits(&mut c, &mut p, ch);
         zero_window(&mut c, &mut p, ch);
+
         services::stop(Service::Network).expect("stop");
         c.expect(
             "stopping the service closes its clients' channels",
@@ -74,8 +74,9 @@ pub fn run() {
             Err(AxiomError::PeerClosed),
         );
     }
+
     c.expect("every count is back at its baseline", counts(), baseline);
-    println!("test tcp: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -98,6 +99,7 @@ fn exchange(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (opened.status, opened.mss, opened.local_port >= 49152),
         (Status::Ok, 1460, true),
     );
+
     let data = pattern(3000);
     send_data(p, conn, &data);
     let (echoed, _) = read_data(p, conn, data.len());
@@ -106,6 +108,7 @@ fn exchange(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         echoed == data,
         true,
     );
+
     p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
     c.expect(
         "after our FIN, the peer's: CLOSE Ok, and the channel closes",
@@ -113,6 +116,7 @@ fn exchange(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (Some(Status::Ok), Err(AxiomError::PeerClosed)),
     );
     p.close(conn).expect("close");
+
     wait_idle(p, ch);
     let counters = connections(p, ch).counters;
     c.expect(
@@ -137,6 +141,7 @@ fn loss(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (&echoed[..], connections(p, ch).counters.retransmissions),
         (&b"lost once, sent twice"[..], 1),
     );
+
     p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
     assert_eq!(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");
@@ -145,6 +150,7 @@ fn loss(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 fn backpressure(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (opened, conn) = open(p, ch, PEER, BULK, TIMEOUT);
     assert_eq!(opened.status, Status::Ok);
+
     // Not reading: the channel fills, then the receive buffer.
     idle(100);
     let received = connections(p, ch)
@@ -158,6 +164,7 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         received,
         Some(4 * stream::MAX_DATA as u32 + 4096),
     );
+
     let (data, close) = read_data(p, conn, 10_000);
     let expected: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
     c.expect(
@@ -180,6 +187,7 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (opened.status, reply_closed(p, conn)),
         (Status::Refused, true),
     );
+
     let start = clock::ticks();
     let (opened, conn) = open(p, ch, PEER, SILENT, 300);
     c.expect(
@@ -191,6 +199,7 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         ),
         (Status::TimedOut, true, true),
     );
+
     let (opened, conn) = open(p, ch, PEER, RESET, TIMEOUT);
     assert_eq!(opened.status, Status::Ok);
     send_data(p, conn, b"x");
@@ -200,6 +209,7 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         Some(Status::Reset),
     );
     p.close(conn).expect("close");
+
     let before = connections(p, ch).counters.invalid;
     let (opened, conn) = open(p, ch, PEER, INVALID, TIMEOUT);
     assert_eq!(opened.status, Status::Ok);
@@ -215,6 +225,7 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (&b"ok\n"[..], 4, Some(Status::Ok)),
     );
     p.close(conn).expect("close");
+
     wait_idle(p, ch);
     let counters = connections(p, ch).counters;
     c.expect(
@@ -235,6 +246,7 @@ fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (first, a) = open(p, ch, PEER, ECHO, TIMEOUT);
     let (second, b) = open(p, ch, PEER, ECHO, TIMEOUT);
     let (third, extra) = open(p, ch, PEER, ECHO, TIMEOUT);
+
     c.expect(
         "two connections at once; a third is Busy",
         (
@@ -245,6 +257,7 @@ fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         ),
         (Status::Ok, Status::Ok, Status::Busy, true),
     );
+
     // Both still carry data independently.
     send_data(p, a, b"first");
     send_data(p, b, b"second");
@@ -253,6 +266,7 @@ fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (read_data(p, a, 5).0, read_data(p, b, 6).0),
         (b"first".to_vec(), b"second".to_vec()),
     );
+
     let aborted = connections(p, ch).counters.aborted;
     p.close(a).expect("close");
     p.close(b).expect("close");
@@ -270,8 +284,10 @@ fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     // channel, and the client's send is Busy.
     let (opened, conn) = open(p, ch, PEER, ZERO_WINDOW, TIMEOUT);
     assert_eq!(opened.status, Status::Ok);
+
     let mut message = alloc::vec![stream::DATA];
     message.extend_from_slice(&[b'z'; 250]);
+
     let mut accepted = 0;
     let busy = loop {
         match p.send(conn, &message, &[]) {
@@ -281,11 +297,13 @@ fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         idle(2);
         assert!(accepted < 100, "never Busy");
     };
+
     c.expect(
         "a closed window fills the 4,096-byte buffer and the channel: sends become Busy",
         (accepted, busy),
         (4096 / 250 + 4, AxiomError::Busy),
     );
+
     // The service cannot see this channel close while its send buffer is
     // full: the probes of the closed window end the connection (TimedOut)
     // in about 31 s, or the service stops first.

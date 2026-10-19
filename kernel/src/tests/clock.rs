@@ -1,7 +1,7 @@
-//! `test-clock`: wall-clock time and entropy (M24, ADR 0028), from ring 3
-//! through the syscall proxy. The harness pins QEMU's clock to
-//! 2024-02-29 12:00:00 UTC and boots this image twice: `clock` on a CPU
-//! with RDRAND, and `clock-2` on one without.
+//! `test-clock`: wall-clock time and entropy, from ring 3 through the
+//! syscall proxy. The harness pins QEMU's clock to 2024-02-29 12:00:00 UTC
+//! and boots this image twice: `clock` on a CPU with RDRAND, and `clock-2`
+//! on one without.
 //!
 //! - **Time:** `time` returns the kernel's clock, at or after the pinned
 //!   time, and advances with the ticks; a fresh CMOS reading agrees with
@@ -25,9 +25,9 @@ use crate::console::println;
 use crate::devices::{entropy, wall_clock};
 use crate::process::services::{self, Service};
 use crate::process::usermode;
-use crate::scheduler::{self, clock};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::netclient::{Checks, ask, connected};
+use crate::tests::netclient::{ask, connected, idle};
 use crate::tests::proxy::{DATA, MAILBOX, Proxy};
 
 /// The harness's `-rtc base=2024-02-29T12:00:00`.
@@ -43,11 +43,9 @@ const PATTERN: u8 = 0xA5;
 pub fn run() {
     let baseline = counts();
     let present = entropy::present();
-    let mut c = Checks {
-        case: "clock",
-        passed: 0,
-    };
+    let mut c = Checks::new("clock");
     let (mut p, _) = Proxy::new(&[]);
+
     time(&mut c, &mut p);
     if present {
         random(&mut c, &mut p);
@@ -57,24 +55,18 @@ pub fn run() {
     drop(p);
     seed(&mut c, present);
     c.expect("every count is back at its baseline", counts(), baseline);
+
     println!(
         "test clock: {} checks passed ({})",
-        c.passed,
+        c.passed(),
         if present { "RDRAND" } else { "no RDRAND" }
     );
-}
-
-/// Waits `ticks` timer ticks.
-fn wait(ticks: u64) {
-    let until = clock::ticks() + ticks;
-    while clock::ticks() < until {
-        scheduler::kernel_yield();
-    }
 }
 
 fn time(c: &mut Checks, p: &mut Proxy) {
     let seen = p.call(syscall::TIME, [0; 5]);
     let kernel = wall_clock::now();
+
     c.expect(
         "time from ring 3 is the kernel's clock, at or after the pinned time",
         seen.map(|seconds| {
@@ -83,19 +75,22 @@ fn time(c: &mut Checks, p: &mut Proxy) {
         }),
         Ok((true, true)),
     );
+
     let before = p.call(syscall::TIME, [0; 5]);
-    wait(300);
+    idle(300);
     let after = p.call(syscall::TIME, [0; 5]);
     c.expect(
         "after 300 ticks, time has advanced 3 seconds (4 if a tick passed between)",
         before.and_then(|before| after.map(|after| (3..=4).contains(&(after - before)))),
         Ok(true),
     );
+
     let fresh = cmos_rtc::read_settled(arch::cmos::read)
         .and_then(|reading| cmos_rtc::decode(&reading))
         .map(|(_, seconds)| seconds);
     let now = p.call(syscall::TIME, [0; 5]).unwrap_or(0);
     let drift = fresh.map(|fresh| now as i64 - fresh as i64);
+
     println!("clock: time() minus a fresh CMOS reading: {drift:?} s");
     c.expect(
         "a fresh CMOS reading agrees within 2 seconds",
@@ -129,6 +124,7 @@ fn random(c: &mut Checks, p: &mut Proxy) {
     mark(p, DATA, max);
     let first = call_random(p, DATA, syscall::MAX_RANDOM).map(|_| read(p, DATA, max));
     let second = call_random(p, DATA, syscall::MAX_RANDOM).map(|_| read(p, DATA, max));
+
     c.expect(
         "random fills 256 bytes, and two fills differ",
         first.and_then(|first| {
@@ -136,6 +132,7 @@ fn random(c: &mut Checks, p: &mut Proxy) {
         }),
         Ok(true),
     );
+
     c.expect(
         "a length of 0 is nothing, and over 256 is refused",
         (
@@ -144,9 +141,11 @@ fn random(c: &mut Checks, p: &mut Proxy) {
         ),
         (Ok(0), Err(AxiomError::InvalidArgument)),
     );
+
     // The partly mapped buffer: 8 mapped bytes, then the unmapped page.
     let partial = UNMAPPED - 8;
     mark(p, partial, 8);
+
     c.expect(
         "unmapped, read-only, kernel, and partly mapped buffers are refused, with nothing written",
         (
@@ -160,6 +159,7 @@ fn random(c: &mut Checks, p: &mut Proxy) {
         ),
         ([Err(AxiomError::InvalidArgument); 4], true),
     );
+
     mark(p, DATA, 16);
     entropy::fail_next(entropy::RETRIES);
     c.expect(
@@ -167,6 +167,7 @@ fn random(c: &mut Checks, p: &mut Proxy) {
         (call_random(p, DATA, 16), untouched(p, DATA, 16)),
         (Err(AxiomError::Busy), true),
     );
+
     entropy::fail_next(entropy::RETRIES - 1);
     c.expect(
         "9 failed attempts are retried, and the 10th fills the buffer",
@@ -200,11 +201,13 @@ fn no_random(c: &mut Checks, p: &mut Proxy) {
 /// The network service's identifiers come from `random` when it works.
 fn seed(c: &mut Checks, present: bool) {
     use net_protocol::{SEED, SeedReply, SeedSource, VERSION};
+
     c.expect(
         "the network service starts",
         services::start(Service::Network).map_err(|_| ()),
         Ok(true),
     );
+
     let entry = services::connect(Service::Network).expect("connect endpoint");
     let (mut net, handles) = Proxy::new(&[(entry, abi::Rights::WRITE)]);
     let channel = connected(&mut net, handles[0]).expect("connect");
@@ -214,11 +217,13 @@ fn seed(c: &mut Checks, present: bool) {
     } else {
         SeedSource::Predictable
     };
+
     c.expect(
         "the network service reports where its identifiers come from",
         SeedReply::decode(&reply).map(|reply| reply.source),
         Some(want),
     );
+
     net.close(channel).expect("close");
     drop(net);
     services::stop(Service::Network).expect("stop");

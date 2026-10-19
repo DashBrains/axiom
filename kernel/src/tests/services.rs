@@ -1,5 +1,5 @@
 //! `test-services`: waiting on several channels, endpoint transfer, and the
-//! boot service (M18), from ring 3 through syscall proxies.
+//! boot service, from ring 3 through syscall proxies.
 //!
 //! - **`wait_any`:** returns the first endpoint with a message or without a
 //!   peer, takes nothing, polls with a zero timeout, times out, refuses bad
@@ -22,15 +22,15 @@
 use abi::channel::{FOREVER, MAX_WAIT};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
-use core::fmt::Debug;
 
 use crate::arch::ring3::UserReturn;
-use crate::console::{self, println};
+use crate::console;
 use crate::ipc;
 use crate::objects;
 use crate::process::services::Service;
 use crate::process::{self, loader, services, usermode};
 use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, Proxy};
 
@@ -41,18 +41,6 @@ const RWD: Rights = RW.union(Rights::DUPLICATE);
 const QUIET_TICKS: u64 = 10;
 /// The service's connection limit (`wcd::MAX_CLIENTS`).
 const MAX_CLIENTS: usize = MAX_WAIT - 1;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("services: {name} ok");
-    }
-}
 
 fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
@@ -72,7 +60,8 @@ fn wait_blocked(slot: usize) {
 pub fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("services");
+
     wait_any(&mut c, boot);
     transfers(&mut c, boot);
     c.expect(
@@ -81,9 +70,10 @@ pub fn run() {
         Ok(true),
     );
     service(&mut c, boot);
+
     c.expect("every count is back at its baseline", counts(), baseline);
     crate::filesystem::check().expect("consistent RAM tree");
-    println!("test services: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
@@ -92,12 +82,14 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
     let (a1, b1) = p.channel().expect("channel");
     let (a2, b2) = p.channel().expect("channel");
     let (a3, b3) = p.channel().expect("channel");
+
     p.send(a2, b"two", &[]).expect("send");
     c.expect(
         "wait_any returns the endpoint with a message",
         p.wait_any(&[b1, b2, b3], FOREVER),
         Ok(1),
     );
+
     p.close(a3).expect("close");
     c.expect(
         "an endpoint whose peer is gone is ready too",
@@ -114,6 +106,7 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
         p.wait_any(&[b1, b2], 0),
         Err(AxiomError::TimedOut),
     );
+
     let start = clock::ticks();
     c.expect(
         "a timeout passes",
@@ -145,6 +138,7 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
         p.wait_any(&[b1, root], FOREVER),
         Err(AxiomError::WrongKind),
     );
+
     let write_only = p.duplicate(b1, Rights::WRITE).expect("duplicate");
     c.expect(
         "an endpoint without READ is refused",
@@ -156,6 +150,7 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
         p.wait_any(&[a3], FOREVER),
         Err(AxiomError::InvalidHandle),
     );
+
     for handle in [write_only, a1, b1, a2, b2, b3] {
         p.close(handle).expect("close");
     }
@@ -176,9 +171,11 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
     for handle in ends.into_iter().chain(peers) {
         objects::close_kernel_handle(handle).expect("close");
     }
+
     let args = p1.wait_any_args(&h1, FOREVER);
     p1.post(syscall::WAIT_ANY, args);
     wait_blocked(p1.slot());
+
     let before = scheduler::switch_ins(p1.slot());
     let end = clock::ticks() + QUIET_TICKS;
     while clock::ticks() < end {
@@ -189,12 +186,14 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
         scheduler::switch_ins(p1.slot()) - before,
         0,
     );
+
     p2.send(h2[2], b"third", &[]).expect("send");
     c.expect(
         "until another process sends on one of its endpoints",
         p1.finish(),
         Ok(2),
     );
+
     p1.receive(h1[2], 64, 0).expect("drain");
     let args = p1.wait_any_args(&h1[..2], FOREVER);
     p1.post(syscall::WAIT_ANY, args);
@@ -210,6 +209,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     let root = handles[0];
     let (a, b) = p.channel().expect("channel");
     let (cc, d) = p.channel().expect("channel");
+
     p.send(a, b"take d", &[(d, RW)]).expect("send an endpoint");
     let (_, received) = p.receive(b, 64, 4).expect("receive it");
     let d2 = received[0];
@@ -229,6 +229,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         p.send(a, b"", &[(b, RW)]),
         Err(AxiomError::InvalidArgument),
     );
+
     // d sits in b's queue: b holds an endpoint, d is in transit.
     p.send(a, b"d again", &[(d, RW)]).expect("send d");
     let (e, f) = p.channel().expect("channel");
@@ -243,12 +244,14 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         Err(AxiomError::Busy),
     );
     c.expect("plain messages still do", p.send(cc, b"plain", &[]), Ok(()));
+
     // The cycle the rules exist for: d in b's queue, and b in d's.
     c.expect(
         "the cycle they forbid is refused",
         p.send(cc, b"", &[(b, RW)]),
         Err(AxiomError::Busy),
     );
+
     // An allowed structure: d in b's queue, a in f's queue; then no handle
     // reaches any of them.
     p.send(e, b"a", &[(a, RW)]).expect("send a");
@@ -265,6 +268,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     let (g, h) = p.channel().expect("channel");
     let (i, j) = p.channel().expect("channel");
     let (k, l) = p.channel().expect("channel");
+
     p.send(g, b"j", &[(j, RW)]).expect("j into h");
     let (_, got) = p.receive(h, 64, 4).expect("receive j");
     p.close(got[0]).expect("close");
@@ -273,6 +277,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         p.send(k, b"h", &[(h, RW)]),
         Ok(()),
     );
+
     let (_, got) = p.receive(l, 64, 4).expect("receive h");
     p.close(got[0]).expect("close");
     c.expect(
@@ -280,6 +285,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         p.send(g, b"i", &[(i, RW)]),
         Ok(()),
     );
+
     let (_, got) = p.receive(h, 64, 4).expect("receive i");
     p.close(got[0]).expect("close");
     let (m, n) = p.channel().expect("channel");
@@ -292,6 +298,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         p.send(j, b"k", &[(k, RW)]),
         Ok(()),
     );
+
     for handle in [g, h, i, j, k, l] {
         p.close(handle).expect("close");
     }
@@ -314,6 +321,7 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
         objects::stats().live(ObjectKind::File),
         files + 1,
     );
+
     let _ = v;
     drop(p);
     c.expect(
@@ -347,6 +355,7 @@ fn count(p: &mut Proxy, root: Handle, channel: Handle, path: &str) -> Result<[u6
     if reply[1] != 0 {
         return Err(reply[1]);
     }
+
     let mut counts = [0u64; 3];
     let (words, _) = reply[2..].as_chunks::<8>();
     for (value, &word) in counts.iter_mut().zip(words.iter()) {
@@ -362,6 +371,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let (mut c2, root2, connect2) = client(boot, connect);
     let x1 = connected(&mut c1, connect1).expect("connect 1");
     let x2 = connected(&mut c2, connect2).expect("connect 2");
+
     c.expect(
         "a second client is served while the first is connected",
         count(&mut c2, root2, x2, "disk/notes/todo.txt"),
@@ -372,6 +382,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         count(&mut c1, root1, x1, "disk/notes/todo.txt"),
         Ok(todo),
     );
+
     // Killed mid-request: the request is queued, the client destroyed.
     let file = c1.open(root1, "disk/hello.txt", READ | DUP).expect("open");
     c1.send(x1, &[1, 1], &[(file, Rights::READ)])
@@ -395,6 +406,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         }
         assert!(sent < 100, "never disconnected");
     };
+
     c.expect(
         "a client that stops reading is disconnected",
         refused,
@@ -405,6 +417,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         count(&mut c2, root2, x2, "disk/notes/todo.txt"),
         Ok(todo),
     );
+
     let mut replies = 0;
     while c3.receive(x3, 64, 0).is_ok() {
         replies += 1;
@@ -423,6 +436,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         held.push(connected(&mut c4, connect4).expect("connect"));
     }
     let extra = connected(&mut c4, connect4).expect("send the connect");
+
     c.expect(
         "a connection past the limit is refused (closed)",
         c4.receive(extra, 64, 0).map(|_| ()),
@@ -441,6 +455,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     while usermode::kernel_stacks_in_use() < usermode::KERNEL_STACK_SLOTS as u32 - 1 {
         fillers.push(Proxy::new(&[]).0);
     }
+
     let wc = loader::start_program("wc", b"disk/notes/todo.txt").expect("start wc");
     let deadline = clock::ticks() + 1000;
     let status = loop {
@@ -452,6 +467,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     };
     process::close(wc).expect("close wc");
     console::write_str("\n");
+
     c.expect(
         "wc reaches the running service with no thread to start its own",
         status,
@@ -463,6 +479,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     c2.post(syscall::RECEIVE, Proxy::receive_args(x2, 64, 0));
     wait_blocked(c2.slot());
     services::stop(Service::Counting).expect("stop");
+
     c.expect(
         "stopping the service wakes its blocked client with PeerClosed",
         c2.finish(),

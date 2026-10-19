@@ -1,5 +1,4 @@
-//! `test-block`: the VirtIO block device against the fixture data disk
-//! (M13).
+//! `test-block`: the VirtIO block device against the fixture data disk.
 //!
 //! - **Binding:** only the virtio-blk function is bound; the boot disk's
 //!   AHCI controller is not, and writes are gated on the data disk's ID.
@@ -13,28 +12,15 @@
 //!   device works again after re-initialization.
 //! - **Memory:** no request allocates frames or heap.
 
-use core::fmt::Debug;
-
 use mkdatadisk::{SCRATCH_START, SECTOR_SIZE, SECTORS};
 use virtio_blk::{Error, Fault, MAX_SECTORS, Malformed};
 
 use crate::console::println;
+use crate::devices;
 use crate::devices::block::{self, BlockError};
-use crate::devices::{self};
 use crate::memory::{self, MemoryError, mmio};
 use crate::scheduler::clock;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("block: {name} ok");
-    }
-}
+use crate::tests::checks::Checks;
 
 fn expected(number: u64) -> [u8; SECTOR_SIZE] {
     let mut bytes = [0u8; SECTOR_SIZE];
@@ -53,18 +39,20 @@ fn usage() -> (u64, usize) {
 }
 
 pub fn run() {
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("block");
     binding(&mut c);
+
     let baseline = usage();
     reads(&mut c);
     writes(&mut c);
     refusals(&mut c);
     faults(&mut c);
     c.expect("no request allocated frames or heap", usage(), baseline);
+
     let info = block::info().expect("info");
     println!(
         "test block: {} checks passed, {} requests, device {}",
-        c.passed,
+        c.passed(),
         info.requests,
         if info.failed { "failed" } else { "healthy" }
     );
@@ -78,15 +66,14 @@ fn binding(c: &mut Checks) {
         .find(|f| (f.class, f.subclass) == (0x01, 0x06))
         .expect("the boot disk's AHCI controller");
     let info = block::info().expect("a bound block device");
+    let bound = functions
+        .iter()
+        .find(|f| f.address == info.address)
+        .expect("bound function");
+
     c.expect(
         "the bound device is the virtio-blk function",
-        {
-            let bound = functions
-                .iter()
-                .find(|f| f.address == info.address)
-                .expect("bound function");
-            (bound.vendor_id, bound.device_id)
-        },
+        (bound.vendor_id, bound.device_id),
         (block::VIRTIO_VENDOR, block::VIRTIO_BLK_MODERN),
     );
     c.expect(
@@ -110,6 +97,7 @@ fn binding(c: &mut Checks) {
         (true, false),
     );
     c.expect("its capacity is the fixture's", info.capacity, SECTORS);
+
     let mut other = [0u8; virtio_blk::ID_BYTES];
     other[..9].copy_from_slice(b"axiom-boo");
     c.expect(
@@ -119,6 +107,7 @@ fn binding(c: &mut Checks) {
     );
     other[..11].copy_from_slice(b"axiom-data2");
     c.expect("nor is a longer one", block::is_data_disk(&other), false);
+
     // The write gate, exercised by marking the device not the data disk.
     let requests = block::info().expect("info").requests;
     block::set_writable(false);
@@ -133,6 +122,7 @@ fn binding(c: &mut Checks) {
         requests,
     );
     block::set_writable(true);
+
     // Device memory is never RAM (D1).
     let regions = memory::regions().expect("memory map");
     let ram = regions
@@ -142,6 +132,7 @@ fn binding(c: &mut Checks) {
         })
         .expect("a usable region");
     let mmio_before = memory::stats().expect("stats").mmio_pages;
+
     c.expect(
         "mapping RAM as device memory is refused",
         mmio::map(ram.start.next_multiple_of(0x1000), 0x1000).map(|_| ()),
@@ -162,6 +153,7 @@ fn binding(c: &mut Checks) {
         memory::stats().expect("stats").mmio_pages,
         mmio_before,
     );
+
     let mut header = [0u8; SECTOR_SIZE];
     block::read(0, &mut header).expect("read the header");
     c.expect(
@@ -181,6 +173,7 @@ fn reads(c: &mut Checks) {
             expected(number),
         );
     }
+
     // The largest transfer: every bounce page.
     let start = 300;
     let mut many = alloc::vec![0u8; MAX_SECTORS as usize * SECTOR_SIZE];
@@ -194,6 +187,7 @@ fn reads(c: &mut Checks) {
         all_match,
         true,
     );
+
     // An odd length that ends mid-page.
     let mut odd = alloc::vec![0u8; 11 * SECTOR_SIZE];
     block::read(1500, &mut odd).expect("11-sector read");
@@ -213,6 +207,7 @@ fn writes(c: &mut Checks) {
         sector,
         [0u8; SECTOR_SIZE],
     );
+
     let pattern = scratch_pattern();
     block::write(target, &pattern).expect("write");
     block::flush().expect("flush");
@@ -222,18 +217,21 @@ fn writes(c: &mut Checks) {
         sector,
         pattern,
     );
+
     // Several sectors at once, then their neighbours are untouched.
     let span: alloc::vec::Vec<u8> = (0..4 * SECTOR_SIZE).map(|i| (i % 253) as u8).collect();
     block::write(SCRATCH_START + 2, &span).expect("multi-sector write");
     let mut back = alloc::vec![0u8; 4 * SECTOR_SIZE];
     block::read(SCRATCH_START + 2, &mut back).expect("reread");
     c.expect("a 4-sector write rereads identically", back, span);
+
     block::read(SCRATCH_START + 1, &mut sector).expect("neighbour");
     c.expect(
         "the sector before it is untouched",
         sector,
         [0u8; SECTOR_SIZE],
     );
+
     block::read(SCRATCH_START - 1, &mut sector).expect("data");
     c.expect(
         "fixture data before the scratch area is untouched",
@@ -246,6 +244,7 @@ fn refusals(c: &mut Checks) {
     let before = block::info().expect("info").requests;
     let mut sector = [0u8; SECTOR_SIZE];
     let driver = |error| Err(BlockError::Driver(error));
+
     c.expect(
         "reading at the capacity is OutOfRange",
         block::read(SECTORS, &mut sector),
@@ -282,6 +281,7 @@ fn refusals(c: &mut Checks) {
         block::write(0, &too_long),
         driver(Error::BadLength),
     );
+
     c.expect(
         "no refused request reached the device",
         block::info().expect("info").requests,
@@ -291,6 +291,7 @@ fn refusals(c: &mut Checks) {
 
 fn faults(c: &mut Checks) {
     let driver = |error| Err(BlockError::Driver(error));
+
     // The device's own errors, past the driver's checks.
     c.expect(
         "the device reports a read past its end as IoError",
@@ -313,16 +314,19 @@ fn faults(c: &mut Checks) {
         block::faulty_read(5, Fault::NoNotify),
         driver(Error::Timeout),
     );
+
     let waited = clock::ticks() - start;
     c.expect(
         "the timeout took the 100-tick budget, not forever",
         (block::TIMEOUT_TICKS..block::TIMEOUT_TICKS + 20).contains(&waited),
         true,
     );
+
     let later = clock::ticks();
     while clock::ticks() == later {
         core::hint::spin_loop();
     }
+
     c.expect(
         "the timer still runs after the timeout",
         clock::ticks() > later,
@@ -338,6 +342,7 @@ fn faults(c: &mut Checks) {
         block::info().map(|i| i.failed),
         Some(true),
     );
+
     block::reinitialize().expect("reinitialize after a timeout");
     block::read(6, &mut sector).expect("read after re-initialization");
     c.expect(
@@ -359,6 +364,7 @@ fn faults(c: &mut Checks) {
         sector,
         expected(7),
     );
+
     let last = SECTORS - 1;
     block::read(last, &mut sector).expect("scratch");
     c.expect(

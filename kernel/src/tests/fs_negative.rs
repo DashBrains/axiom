@@ -7,12 +7,11 @@ use abi::fs::{CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 use alloc::format;
 use alloc::vec::Vec;
-use core::fmt::Debug;
 use object_arena::ObjectId;
 
-use crate::console::println;
 use crate::filesystem;
 use crate::objects::{self, Object};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, PATH_A, Proxy, pattern};
 
@@ -21,18 +20,6 @@ const WRITE: u64 = Rights::WRITE.bits() as u64;
 const DUP: u64 = Rights::DUPLICATE.bits() as u64;
 const ADMIN: u64 = Rights::ADMIN.bits() as u64;
 const BLOCK: u64 = vfs::BLOCK_SIZE as u64;
-
-struct Checks {
-    passed: u32,
-}
-
-impl Checks {
-    fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("fs-negative: {name} ok");
-    }
-}
 
 pub fn run() {
     let boot = objects::boot_handles().expect("boot handles");
@@ -43,7 +30,7 @@ pub fn run() {
         (boot.console, Rights::WRITE),
     ]);
     let (rw, ro, console) = (handles[0], handles[1], handles[2]);
-    let mut c = Checks { passed: 0 };
+    let mut c = Checks::new("fs-negative");
 
     rights(&mut c, &mut p, rw, ro);
     misuse(&mut c, &mut p, rw, console);
@@ -54,8 +41,9 @@ pub fn run() {
     p.rmdir(rw, "d").expect("rmdir d");
     filesystem::check().expect("consistent tree");
     drop(p);
+
     assert_eq!(counts(), baseline, "every count back at baseline");
-    println!("test fs-negative: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
@@ -68,6 +56,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         .open(rw, "f", CREATE | READ | WRITE | DUP)
         .expect("create f");
     p.write_file(f, DATA, b"contents").expect("write f");
+
     c.expect(
         "opening with more rights than the directory handle is AccessDenied",
         p.open(ro, "f", READ | WRITE),
@@ -88,6 +77,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         p.rename(ro, "f", "g"),
         Err(AxiomError::AccessDenied),
     );
+
     let readable = p.open(ro, "f", READ).expect("read-only open");
     c.expect(
         "writing a read-only file handle is AccessDenied",
@@ -104,6 +94,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         p.duplicate(readable, Rights::READ),
         Err(AxiomError::AccessDenied),
     );
+
     let writable = p.open(rw, "f", WRITE).expect("write-only open");
     c.expect(
         "reading a write-only file handle is AccessDenied",
@@ -115,6 +106,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         p.stat(writable).map(|_| ()),
         Err(AxiomError::AccessDenied),
     );
+
     let reduced = p.duplicate(f, Rights::READ).expect("reduced duplicate");
     c.expect(
         "writing through a reduced duplicate is AccessDenied",
@@ -146,6 +138,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         p.open(rw, "f", READ | EXCLUSIVE),
         Err(AxiomError::InvalidArgument),
     );
+
     // The content survived every refused operation.
     p.seek(f, 0, abi::fs::SEEK_SET).expect("seek");
     c.expect(
@@ -153,6 +146,7 @@ fn rights(c: &mut Checks, p: &mut Proxy, rw: Handle, ro: Handle) {
         p.read_file(f, DATA, 64).expect("read"),
         b"contents".to_vec(),
     );
+
     for handle in [f, readable, writable, reduced] {
         p.close(handle).expect("close");
     }
@@ -162,6 +156,7 @@ fn misuse(c: &mut Checks, p: &mut Proxy, rw: Handle, console: Handle) {
     p.mkdir(rw, "d").expect("mkdir d");
     let d = p.open(rw, "d", READ | DIRECTORY).expect("open d");
     let f = p.open(rw, "f", READ | WRITE).expect("open f");
+
     c.expect(
         "write on a directory handle is WrongKind",
         p.write_file(d, DATA, b"x"),
@@ -236,6 +231,7 @@ fn misuse(c: &mut Checks, p: &mut Proxy, rw: Handle, console: Handle) {
         .open(rw, "d/inner", CREATE | READ)
         .expect("create d/inner");
     p.close(inner).expect("close inner");
+
     c.expect(
         "rmdir of a non-empty directory is NotEmpty",
         p.rmdir(rw, "d"),
@@ -251,6 +247,7 @@ fn misuse(c: &mut Checks, p: &mut Proxy, rw: Handle, console: Handle) {
         p.rename(rw, "d/inner", "d"),
         Err(AxiomError::IsDirectory),
     );
+
     p.unlink(rw, "d/inner").expect("unlink inner");
     p.close(d).expect("close d");
     p.close(f).expect("close f");
@@ -259,6 +256,7 @@ fn misuse(c: &mut Checks, p: &mut Proxy, rw: Handle, console: Handle) {
 
 fn paths(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     let before = filesystem::usage();
+
     let long_name = "n".repeat(abi::fs::MAX_NAME + 1);
     let deep = "d/".repeat(abi::fs::MAX_DEPTH + 1);
     let too_long = "a/".repeat(abi::fs::MAX_PATH / 2) + "b";
@@ -280,6 +278,7 @@ fn paths(c: &mut Checks, p: &mut Proxy, rw: Handle) {
             Err(AxiomError::InvalidPath),
         );
     }
+
     let (pointer, length) = p.path(PATH_A, b"../x");
     c.expect(
         "mkdir with an escaping path is InvalidPath",
@@ -294,6 +293,7 @@ fn paths(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         p.rename(rw, "f", "/"),
         Err(AxiomError::InvalidPath),
     );
+
     for (name, pointer, length) in [
         ("an unmapped path pointer", user::WINDOW_START, 4),
         ("an overflowing path range", u64::MAX - 1, 4),
@@ -308,6 +308,7 @@ fn paths(c: &mut Checks, p: &mut Proxy, rw: Handle) {
             Err(AxiomError::InvalidArgument),
         );
     }
+
     c.expect(
         "rejected paths changed nothing",
         filesystem::usage(),
@@ -328,6 +329,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
             .expect("create");
         p.close(file).expect("close");
     }
+
     c.expect(
         "a full directory refuses another entry with NoSpace",
         p.open(rw, "full/extra", CREATE | READ),
@@ -349,6 +351,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         }
         index += 1;
     };
+
     c.expect(
         "the node table fills with NoSpace",
         error,
@@ -359,6 +362,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         filesystem::usage().expect("usage").nodes,
         limits.nodes,
     );
+
     let full = filesystem::usage();
     c.expect(
         "mkdir with no nodes left is NoSpace",
@@ -367,6 +371,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     );
     c.expect("failed creates changed nothing", filesystem::usage(), full);
     filesystem::check().expect("consistent at the node limit");
+
     for name in 0..index {
         p.unlink(rw, &format!("more/n{name}")).expect("unlink");
     }
@@ -375,6 +380,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     }
     p.rmdir(rw, "more").expect("rmdir more");
     p.rmdir(rw, "full").expect("rmdir full");
+
     c.expect(
         "removing everything restored the usage",
         filesystem::usage(),
@@ -389,6 +395,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     p.write_file(big, DATA, &head).expect("write head");
     p.seek(big, limits.file_size as i64, abi::fs::SEEK_SET)
         .expect("seek");
+
     c.expect(
         "writing past the file-size limit is NoSpace",
         p.write_file(big, DATA, b"x"),
@@ -399,6 +406,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         p.truncate(big, limits.file_size + 1),
         Err(AxiomError::NoSpace),
     );
+
     // One byte per block (its last), across as many files as it takes,
     // fills whatever budget is left without touching the head.
     let mut fillers = alloc::vec::Vec::new();
@@ -420,11 +428,13 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
             p.write_file(file, DATA, b"b").expect("fill a block");
         }
     }
+
     c.expect(
         "the data budget is full",
         filesystem::usage().expect("usage").data_bytes,
         limits.data_bytes,
     );
+
     let third = p
         .open(rw, "big3", CREATE | READ | WRITE)
         .expect("create big3");
@@ -439,12 +449,14 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         (filesystem::usage(), p.stat(third).expect("stat").size),
         (at_limit, 0),
     );
+
     p.seek(big, 0, abi::fs::SEEK_SET).expect("seek");
     c.expect(
         "an existing file is intact",
         p.read_file(big, DATA, 512).expect("read"),
         head,
     );
+
     p.seek(big, 0, abi::fs::SEEK_SET).expect("seek");
     c.expect(
         "overwriting allocated blocks needs no space",
@@ -462,6 +474,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         }
     };
     let pins = filesystem::usage().expect("usage").pins;
+
     c.expect(
         "a full handle table is OutOfMemory",
         error,
@@ -497,6 +510,7 @@ fn capacity(c: &mut Checks, p: &mut Proxy, rw: Handle) {
         Err(AxiomError::NotFound),
     );
 
+    // Release everything the case holds.
     let (filler_handles, filler_names): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) =
         fillers.into_iter().unzip();
     for handle in opened.into_iter().chain([big, third]).chain(filler_handles) {

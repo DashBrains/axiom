@@ -4,6 +4,27 @@
 
 #[cfg(feature = "test-block")]
 mod block;
+#[cfg(any(
+    feature = "test-block",
+    feature = "test-clock",
+    feature = "test-dns",
+    feature = "test-edit",
+    feature = "test-fat",
+    feature = "test-fat-write",
+    feature = "test-fs-negative",
+    feature = "test-handles",
+    feature = "test-http",
+    feature = "test-https",
+    feature = "test-ipc",
+    feature = "test-net",
+    feature = "test-netd",
+    feature = "test-route",
+    feature = "test-services",
+    feature = "test-spawn",
+    feature = "test-tcp",
+    feature = "test-user-negative"
+))]
+mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
 #[cfg(feature = "test-dns")]
@@ -90,7 +111,7 @@ use crate::arch;
 #[cfg(feature = "test-breakpoint")]
 use crate::console::println;
 
-/// Everything a process can hold, for leak checks (M9–M14).
+/// Everything a process can hold, for leak checks.
 #[cfg(any(
     feature = "test-process",
     feature = "test-sched",

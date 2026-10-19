@@ -1,14 +1,12 @@
-//! A client of the network service for the `netd` and `dns` cases: a
-//! syscall proxy speaking `net-protocol` to `netd` (ADR 0024, ADR 0025).
+//! A client of the network service for the network cases: a syscall proxy
+//! speaking `net-protocol` to `netd`.
 
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
-use core::fmt::Debug;
 use net_protocol::{
     CONNECT, ConfigReply, MAX_MESSAGE, PingReply, Request, ResolveReply, StatusReply, VERSION,
 };
 
-use crate::console::println;
 use crate::scheduler::{self, clock};
 use crate::tests::proxy::Proxy;
 
@@ -23,20 +21,6 @@ pub const PATIENCE: u64 = 600;
 /// A request's timeout: longer than ARP's three tries (150 ticks) and
 /// than DNS's three sends (300).
 pub const TIMEOUT: u32 = 400;
-
-/// Checks, each printed as `CASE: NAME ok`.
-pub struct Checks {
-    pub case: &'static str,
-    pub passed: u32,
-}
-
-impl Checks {
-    pub fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.passed += 1;
-        println!("{}: {name} ok", self.case);
-    }
-}
 
 /// Connects through `entry`; returns the client's end of its channel.
 pub fn connected(p: &mut Proxy, entry: Handle) -> Result<Handle, AxiomError> {

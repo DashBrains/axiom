@@ -1,7 +1,6 @@
-//! `test-dns`: DHCP and DNS in the network service (M21, ADR 0025), driven
-//! from ring 3 through a syscall proxy speaking its protocol, against
-//! `netpeer`'s DHCP server (a 20 s lease for this case) and DNS server for
-//! `axiom.test` (ADR 0023).
+//! `test-dns`: DHCP and DNS in the network service, driven from ring 3
+//! through a syscall proxy speaking its protocol, against `netpeer`'s DHCP
+//! server (a 20 s lease for this case) and DNS server for `axiom.test`.
 //!
 //! - **DHCP:** the interface gets `10.0.2.15/24`, the router, DNS, and
 //!   DHCP servers, and the lease, in one exchange; pings work at that
@@ -23,10 +22,10 @@ use net_protocol::{DhcpCounters, DhcpState, DnsCounters, Problem, Request, Resol
 
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    ADDRESS, Checks, PATIENCE, PEER, config, connected, encode, idle, ping, reply, resolve,
-    wait_configured,
+    ADDRESS, PATIENCE, PEER, config, connected, encode, idle, ping, reply, resolve, wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -35,10 +34,8 @@ const LEASE: u32 = 20;
 
 pub fn run() {
     let baseline = counts();
-    let mut c = Checks {
-        case: "dns",
-        passed: 0,
-    };
+    let mut c = Checks::new("dns");
+
     c.expect(
         "the network service starts with the device",
         services::start(Service::Network).map_err(|_| ()),
@@ -49,12 +46,14 @@ pub fn run() {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
         let entry = handles[0];
         let ch = connected(&mut p, entry).expect("connect");
+
         dhcp(&mut c, &mut p, ch);
         lookups(&mut c, &mut p, ch);
         refusals(&mut c, &mut p, ch);
         clients(&mut c, &mut p, entry, ch);
         counters(&mut c, &mut p, ch);
         renewal(&mut c, &mut p, ch);
+
         services::stop(Service::Network).expect("stop");
         c.expect(
             "stopping the service closes its clients' channels",
@@ -62,12 +61,14 @@ pub fn run() {
             Err(AxiomError::PeerClosed),
         );
     }
+
     c.expect("every count is back at its baseline", counts(), baseline);
-    crate::console::println!("test dns: {} checks passed", c.passed);
+    c.finish();
 }
 
 fn dhcp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let reply = wait_configured(p, ch);
+
     c.expect(
         "DHCP gives the address, prefix, router, DNS and DHCP servers, and lease",
         (
@@ -106,6 +107,7 @@ fn found(reply: ResolveReply) -> (Status, [u8; 4], bool) {
 
 fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let first = resolve(p, ch, "peer.axiom.test");
+
     c.expect(
         "a name resolves, with its TTL",
         (found(first), first.ttl),
@@ -127,6 +129,7 @@ fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (Status::Ok, [10, 0, 2, 40], false),
     );
     let short = resolve(p, ch, "short.axiom.test");
+
     c.expect(
         "a 1-second answer",
         (found(short), short.ttl),
@@ -137,6 +140,7 @@ fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         found(resolve(p, ch, "short.axiom.test")),
         (Status::Ok, [10, 0, 2, 30], true),
     );
+
     idle(150);
     c.expect(
         "and asked for again once it expires",
@@ -147,6 +151,7 @@ fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
 fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let failure = |reply: ResolveReply| (reply.status, reply.problem);
+
     c.expect(
         "a name that does not exist, one without an address, and a failing server",
         [
@@ -173,6 +178,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             (Status::BadResponse, Problem::Malformed),
         ],
     );
+
     let start = clock::ticks();
     let silent = resolve(p, ch, "silent.axiom.test");
     c.expect(
@@ -180,6 +186,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         (silent.status, clock::ticks() - start >= 300),
         (Status::TimedOut, true),
     );
+
     c.expect(
         "invalid names are refused without a query",
         [
@@ -203,6 +210,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
         name: b"silent.axiom.test",
     };
     p.send(ch, &encode(&slow), &[]).expect("send");
+
     c.expect(
         "a lookup waiting on a silent server does not hold up another client's",
         (
@@ -211,6 +219,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
         ),
         ((Status::Ok, PEER, true), Err(AxiomError::TimedOut)),
     );
+
     c.expect(
         "and it times out on its own",
         reply(p, ch)
@@ -219,6 +228,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
             .map(|reply| reply.status),
         Some(Status::TimedOut),
     );
+
     p2.close(ch2).expect("close");
     drop(p2);
     let _ = entry;
@@ -256,6 +266,7 @@ fn renewal(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         }
         idle(50);
     };
+
     c.expect(
         "the lease is renewed at T1, and the address kept",
         (

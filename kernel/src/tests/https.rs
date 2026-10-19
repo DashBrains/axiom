@@ -1,8 +1,8 @@
-//! `test-https`: HTTPS in `fetch` (M25, ADR 0029; M27, ADR 0031), run as `usermode` runs
-//! it, against `netpeer`'s TLS server, on a writable FAT32 volume that
-//! holds the trust anchors (`/disk/etc/anchors`). The harness pins the
-//! clock to 2024-02-29 12:00:00 UTC and boots this image twice: `https`
-//! on a CPU with RDRAND, `https-2` on one without.
+//! `test-https`: HTTPS in `fetch`, run as `usermode` runs it, against
+//! `netpeer`'s TLS server, on a writable FAT32 volume that holds the trust
+//! anchors (`/disk/etc/anchors`). The harness pins the clock to
+//! 2024-02-29 12:00:00 UTC and boots this image twice: `https` on a CPU
+//! with RDRAND, `https-2` on one without.
 //!
 //! - **Boot 1:**
 //!   - a small resource; 20,000 bytes saved to `/disk` and read back
@@ -28,9 +28,10 @@ use crate::console::println;
 use crate::devices::{entropy, wall_clock};
 use crate::objects;
 use crate::process::services::{self, Service};
+use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::http::{SMALL, big, exists, exit, read_file};
-use crate::tests::netclient::{Checks, connected, wait_configured};
+use crate::tests::netclient::{connected, wait_configured};
 use crate::tests::proxy::Proxy;
 
 const RWD: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
@@ -41,10 +42,8 @@ pub fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let present = entropy::present();
-    let mut c = Checks {
-        case: "https",
-        passed: 0,
-    };
+    let mut c = Checks::new("https");
+
     c.expect(
         "the boot services start (fetch gets the network service in slot 3)",
         (
@@ -53,6 +52,7 @@ pub fn run() {
         ),
         (Ok(true), Ok(true)),
     );
+
     {
         let entry = services::connect(Service::Network).expect("connect endpoint");
         let (mut net, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
@@ -60,6 +60,7 @@ pub fn run() {
         wait_configured(&mut net, ch);
         net.close(ch).expect("close");
     }
+
     let (mut p, handles) = Proxy::new(&[(boot.root, RWD)]);
     let root = handles[0];
     if present {
@@ -78,12 +79,13 @@ pub fn run() {
         );
     }
     drop(p);
+
     services::stop(Service::Network).expect("stop");
     services::stop(Service::Counting).expect("stop");
     c.expect("every count is back at its baseline", counts(), baseline);
     println!(
         "test https: {} checks passed ({})",
-        c.passed,
+        c.passed(),
         if present { "RDRAND" } else { "no RDRAND" }
     );
 }
@@ -185,11 +187,13 @@ fn fail_closed(c: &mut Checks) {
         exit("http://peer.axiom.test/small.txt"),
     ];
     wall_clock::HIDDEN.store(false, core::sync::atomic::Ordering::Release);
+
     c.expect(
         "with the clock hidden, HTTPS refuses, and HTTP still works",
         without_clock,
         [FAILED, OK],
     );
+
     // Every attempt at fetch's first draw fails: `random` is Busy.
     entropy::fail_next(entropy::RETRIES);
     let without_random = exit("https://peer.axiom.test/small.txt");
