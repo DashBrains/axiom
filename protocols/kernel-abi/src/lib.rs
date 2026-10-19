@@ -7,6 +7,7 @@
 //! itself; the kernel validates every handle against its own table.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use core::fmt;
 use core::ops::BitOr;
@@ -33,11 +34,15 @@ impl Handle {
     }
 
     pub const fn index(self) -> u16 {
-        self.0 as u16
+        let [low, high, ..] = self.0.to_le_bytes();
+
+        u16::from_le_bytes([low, high])
     }
 
     pub const fn generation(self) -> u16 {
-        (self.0 >> 16) as u16
+        let [_, _, low, high] = self.0.to_le_bytes();
+
+        u16::from_le_bytes([low, high])
     }
 }
 
@@ -100,19 +105,23 @@ impl BitOr for Rights {
 impl fmt::Debug for Rights {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Rights(")?;
+
         let mut first = true;
         for (right, name) in Self::NAMES {
-            if self.contains(right) {
-                if !first {
-                    f.write_str(" | ")?;
-                }
-                f.write_str(name)?;
-                first = false;
+            if !self.contains(right) {
+                continue;
             }
+
+            if !first {
+                f.write_str(" | ")?;
+            }
+            f.write_str(name)?;
+            first = false;
         }
         if first {
             f.write_str("NONE")?;
         }
+
         f.write_str(")")
     }
 }
@@ -133,7 +142,7 @@ pub enum ObjectKind {
     File = 8,
     /// An open directory node, the base for path operations beneath it.
     Directory = 9,
-    /// The network device: raw Ethernet frames in and out (ADR 0022).
+    /// The network device: raw Ethernet frames in and out.
     NetDevice = 10,
 }
 
@@ -211,19 +220,18 @@ pub enum AxiomError {
     /// The file is not a program this kernel can load (it fails ELF
     /// validation or is too large).
     InvalidImage = 15,
-    /// The storage device failed or timed out (ADR 0017).
+    /// The storage device failed or timed out.
     Io = 16,
     /// On-disk metadata failed validation: the file system refuses to
-    /// interpret it (ADR 0017).
+    /// interpret it.
     Corrupted = 17,
     /// The other endpoint of the channel is gone, and nothing is left to
-    /// receive (ADR 0020).
+    /// receive.
     PeerClosed = 18,
-    /// A wait's deadline passed before anything it waited for happened
-    /// (ADR 0021).
+    /// A wait's deadline passed before anything it waited for happened.
     TimedOut = 19,
     /// This machine has no such facility: no valid wall-clock reading, or
-    /// no entropy source (ADR 0028).
+    /// no entropy source.
     Unavailable = 20,
 }
 
@@ -259,7 +267,38 @@ impl AxiomError {
     }
 }
 
-/// System-call interface: `int 0x80` with a register convention (ADR 0009).
+impl fmt::Display for AxiomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let description = match self {
+            Self::InvalidHandle => "invalid handle",
+            Self::AccessDenied => "access denied",
+            Self::OutOfMemory => "out of memory",
+            Self::Busy => "busy",
+            Self::InvalidArgument => "invalid argument",
+            Self::WrongKind => "wrong kind of object",
+            Self::NotFound => "not found",
+            Self::AlreadyExists => "already exists",
+            Self::NotDirectory => "not a directory",
+            Self::IsDirectory => "is a directory",
+            Self::NotEmpty => "directory not empty",
+            Self::NoSpace => "no space left",
+            Self::InvalidPath => "invalid path",
+            Self::Unsupported => "unsupported operation",
+            Self::InvalidImage => "invalid program image",
+            Self::Io => "input/output error",
+            Self::Corrupted => "corrupted metadata",
+            Self::PeerClosed => "peer closed",
+            Self::TimedOut => "timed out",
+            Self::Unavailable => "unavailable",
+        };
+
+        f.write_str(description)
+    }
+}
+
+impl core::error::Error for AxiomError {}
+
+/// System-call interface: `int 0x80` with a register convention.
 ///
 /// - `rax` holds the syscall number.
 /// - Arguments go in `rdi`, `rsi`, `rdx`, then `r10`, `r8`, `r9`.
@@ -318,7 +357,7 @@ pub mod syscall {
     pub const MKDIR: u64 = 13;
     /// `unlink(directory, path, path_length)`: removes a file's name (needs
     /// `READ` and `WRITE`); on the RAM file system the file lives on while
-    /// it is open, and on `/disk` an open file is `Busy` (ADR 0018).
+    /// it is open, and on `/disk` an open file is `Busy`.
     pub const UNLINK: u64 = 14;
     /// `rmdir(directory, path, path_length)`: removes an empty directory
     /// (needs `READ` and `WRITE`).
@@ -329,7 +368,7 @@ pub mod syscall {
     pub const RENAME: u64 = 16;
     /// `spawn(file, grants, grant_count, args, args_length)`: loads the
     /// program in a file handle (which needs `READ`) as a new process and
-    /// starts it (ADR 0015). `grants` points to `grant_count` (at most
+    /// starts it. `grants` points to `grant_count` (at most
     /// [`crate::process::MAX_GRANTS`]) [`crate::process::Grant`] records;
     /// each delegates one of the caller's handles (which needs `DUPLICATE`
     /// and every requested right) into the child. `args` is at most
@@ -343,15 +382,14 @@ pub mod syscall {
     /// returns the same status.
     pub const WAIT: u64 = 18;
     /// `sync(handle)`: makes every completed change on every mounted
-    /// volume durable and marks it cleanly unmounted until its next change
-    /// (ADR 0018). The handle, a file or directory handle with `WRITE`, is
+    /// volume durable and marks it cleanly unmounted until its next change.
+    /// The handle, a file or directory handle with `WRITE`, is
     /// the caller's authority. `Io` if the device failed, now or since the
     /// last sync.
     pub const SYNC: u64 = 19;
     /// `channel()`: creates a connected pair of channel endpoints and
     /// returns their handles in `rdx` (the first in the low 32 bits, the
-    /// second in the high 32), each with [`crate::channel::ENDPOINT_RIGHTS`]
-    /// (ADR 0020).
+    /// second in the high 32), each with [`crate::channel::ENDPOINT_RIGHTS`].
     pub const CHANNEL: u64 = 20;
     /// `send(endpoint, pointer, length, grants, grant_count)`: queues a
     /// message for the other endpoint (the handle needs `WRITE`): `length`
@@ -359,7 +397,7 @@ pub mod syscall {
     /// [`crate::channel::MAX_HANDLES`] handles, given as
     /// [`crate::process::Grant`] records like `spawn`'s (each source needs
     /// `DUPLICATE` and every right it passes on). A channel endpoint can be
-    /// sent (ADR 0021) unless it is the destination itself
+    /// sent unless it is the destination itself
     /// (`InvalidArgument`), its own queue holds endpoints, or the
     /// destination sits in a queue (`Busy`). Never blocks: a full queue is
     /// `Busy`, a closed peer `PeerClosed`. Nothing is queued unless
@@ -378,15 +416,15 @@ pub mod syscall {
     /// (1 to [`crate::channel::MAX_WAIT`]) handles, each holding `READ`, is
     /// ready, and returns the first such index in `rdx`: a channel endpoint
     /// with a message or without its peer, or the network device with a
-    /// received frame (M19). Takes nothing from any queue.
-    /// `timeout` is in timer ticks ([`crate::channel::FOREVER`] for none,
-    /// 0 to poll); once it passes, `TimedOut` (ADR 0021).
+    /// received frame. Takes nothing from any queue. `timeout` is in timer
+    /// ticks ([`crate::channel::FOREVER`] for none, 0 to poll); once it
+    /// passes, `TimedOut`.
     pub const WAIT_ANY: u64 = 23;
     /// `net_send(device, pointer, length)`: hands one Ethernet frame of
     /// [`crate::net::MIN_FRAME`] to [`crate::net::MAX_FRAME`] bytes
     /// (destination, source, type, payload; no FCS) to the network device
     /// (the handle needs `WRITE`). Never blocks: `Busy` while every
-    /// transmit buffer is in flight (ADR 0022).
+    /// transmit buffer is in flight.
     pub const NET_SEND: u64 = 24;
     /// `net_receive(device, pointer, length)`: copies the oldest received
     /// frame to user memory (the handle needs `READ`) and returns its length
@@ -398,20 +436,20 @@ pub mod syscall {
     /// (the handle needs `READ`).
     pub const NET_INFO: u64 = 26;
     /// `ticks()`: returns in `rdx` the timer ticks since boot (100 per
-    /// second), for a program's own deadlines (M20, ADR 0024). Timeouts
-    /// passed to the kernel stay relative.
+    /// second), for a program's own deadlines. Timeouts passed to the kernel
+    /// stay relative.
     pub const TICKS: u64 = 27;
     /// `time()`: returns in `rdx` the UTC time in whole seconds since the
     /// Unix epoch (see [`crate::time`]): the CMOS clock as read at boot,
-    /// plus the timer ticks since (M24, ADR 0028). `Unavailable` if the
-    /// clock's reading at boot was not a valid date and time.
+    /// plus the timer ticks since. `Unavailable` if the clock's reading at
+    /// boot was not a valid date and time.
     pub const TIME: u64 = 28;
     /// `random(pointer, length)`: fills `length` bytes of user memory (at
     /// most [`MAX_RANDOM`]; the buffer must be user-writable) from the
     /// kernel's entropy source, and returns `length` in `rdx`. All or
     /// nothing: `Unavailable` if the machine has no source, `Busy` if the
     /// source failed every bounded retry (try again later). There is no
-    /// fallback (M24, ADR 0028).
+    /// fallback.
     pub const RANDOM: u64 = 29;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
@@ -421,7 +459,7 @@ pub mod syscall {
     pub const STATUS_OK: u64 = 0;
 }
 
-/// Channels (ADR 0020): message limits and endpoint rights.
+/// Channels: message limits and endpoint rights.
 pub mod channel {
     use crate::Rights;
 
@@ -442,11 +480,16 @@ pub mod channel {
 
     /// Splits a two-handle or two-count return value (low 32 bits first).
     pub const fn split(value: u64) -> (u32, u32) {
-        (value as u32, (value >> 32) as u32)
+        let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+
+        (
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        )
     }
 }
 
-/// The network device (ADR 0022): frame limits and the `net_info` record.
+/// The network device: frame limits and the `net_info` record.
 pub mod net {
     /// An Ethernet II header: the shortest frame.
     pub const MIN_FRAME: usize = 14;
@@ -466,12 +509,14 @@ pub mod net {
         pub fn encode(&self) -> [u8; Self::SIZE] {
             let mut bytes = [0; Self::SIZE];
             bytes[..6].copy_from_slice(&self.mac);
+
             bytes
         }
 
         /// `None` if a reserved byte is set.
         pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
             let [a, b, c, d, e, f, r0, r1] = *bytes;
+
             (r0 == 0 && r1 == 0).then_some(Self {
                 mac: [a, b, c, d, e, f],
             })
@@ -479,7 +524,7 @@ pub mod net {
     }
 }
 
-/// Wall-clock time (M24, ADR 0028): what `time` returns, and the calendar
+/// Wall-clock time: what `time` returns, and the calendar
 /// it stands for. Seconds count from 1970-01-01 00:00:00 UTC in the
 /// proleptic Gregorian calendar with no leap seconds, as Unix time does.
 pub mod time {
@@ -488,6 +533,22 @@ pub mod time {
     /// The last year a [`Civil`] may hold.
     pub const MAX_YEAR: u16 = 9999;
     const SECONDS_PER_DAY: u64 = 86_400;
+
+    /// The low 16 bits of `value`, for a calendar field the caller has
+    /// already bounded.
+    const fn low_u16(value: u64) -> u16 {
+        let [low, high, ..] = value.to_le_bytes();
+
+        u16::from_le_bytes([low, high])
+    }
+
+    /// The low 8 bits of `value`, for a calendar field the caller has
+    /// already bounded.
+    const fn low_u8(value: u64) -> u8 {
+        let [low, ..] = value.to_le_bytes();
+
+        low
+    }
 
     /// A UTC date and time of day.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -536,6 +597,7 @@ pub mod time {
             if !valid {
                 return None;
             }
+
             // Days from 0000-03-01, counting years from March, so the
             // leap day ends each year (H. Hinnant's `days_from_civil`).
             let march_year = (self.year - (self.month <= 2) as u16) as u64;
@@ -545,6 +607,7 @@ pub mod time {
             let day_of_year = (153 * month_from_march + 2) / 5 + self.day as u64 - 1;
             let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
             let days = era * 146_097 + day_of_era - 719_468;
+
             Some(
                 days * SECONDS_PER_DAY
                     + self.hour as u64 * 3600
@@ -558,6 +621,7 @@ pub mod time {
         pub const fn from_unix(seconds: u64) -> Option<Self> {
             let days = seconds / SECONDS_PER_DAY;
             let in_day = seconds % SECONDS_PER_DAY;
+
             // The inverse of `to_unix` (H. Hinnant's `civil_from_days`).
             let shifted = days + 719_468;
             let era = shifted / 146_097;
@@ -577,13 +641,14 @@ pub mod time {
             if year > MAX_YEAR as u64 {
                 return None;
             }
+
             Some(Self {
-                year: year as u16,
-                month: month as u8,
-                day: day as u8,
-                hour: (in_day / 3600) as u8,
-                minute: (in_day / 60 % 60) as u8,
-                second: (in_day % 60) as u8,
+                year: low_u16(year),
+                month: low_u8(month),
+                day: low_u8(day),
+                hour: low_u8(in_day / 3600),
+                minute: low_u8(in_day / 60 % 60),
+                second: low_u8(in_day % 60),
             })
         }
     }
@@ -600,7 +665,7 @@ pub mod time {
     }
 }
 
-/// The user address window (ADR 0009): the only virtual range that is ever
+/// The user address window: the only virtual range that is ever
 /// mapped user-accessible.
 pub mod user {
     use crate::AxiomError;
@@ -609,11 +674,18 @@ pub mod user {
     pub const WINDOW_START: u64 = 0x0000_0080_0000_0000;
     /// End of the user window (exclusive): 1 GiB after the start.
     pub const WINDOW_END: u64 = 0x0000_0080_4000_0000;
+    /// The one authoritative page size, in bytes: everything that needs the
+    /// size of a page derives it from this constant.
     pub const PAGE_SIZE: u64 = 4096;
 
     /// Checks that `[start, start + len)` lies entirely inside the user
     /// window, without overflow, and returns its exclusive end. An empty
     /// range must still start inside the window (or exactly at its end).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the range overflows `u64`, starts below
+    /// [`WINDOW_START`], or ends past [`WINDOW_END`].
     pub const fn range(start: u64, len: u64) -> Result<u64, AxiomError> {
         let Some(end) = start.checked_add(len) else {
             return Err(AxiomError::InvalidArgument);
@@ -630,7 +702,7 @@ pub mod user {
     }
 }
 
-/// File-system contract (ADR 0013): open flags, limits, and the records
+/// File-system contract: open flags, limits, and the records
 /// `stat` and `readdir` write to user memory (little-endian).
 pub mod fs {
     use crate::Rights;
@@ -697,6 +769,7 @@ pub mod fs {
             let mut bytes = [0; Self::SIZE];
             bytes[..4].copy_from_slice(&(self.kind as u32).to_le_bytes());
             bytes[8..].copy_from_slice(&self.size.to_le_bytes());
+
             bytes
         }
 
@@ -705,6 +778,7 @@ pub mod fs {
             if u32::from_le_bytes([r0, r1, r2, r3]) != 0 {
                 return None;
             }
+
             Some(Self {
                 kind: NodeKind::from_u32(u32::from_le_bytes([k0, k1, k2, k3]))?,
                 size: u64::from_le_bytes(s),
@@ -727,11 +801,16 @@ pub mod fs {
         /// or `None` if `out` is too small.
         pub fn encode(kind: NodeKind, name: &[u8], out: &mut [u8]) -> Option<usize> {
             let total = Self::HEADER_SIZE.checked_add(name.len())?;
+            let name_len = u32::try_from(name.len()).ok()?;
+
             let record = out.get_mut(..total)?;
-            let (header, rest) = record.split_at_mut(Self::HEADER_SIZE);
-            header[..4].copy_from_slice(&(kind as u32).to_le_bytes());
-            header[4..].copy_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
-            rest.copy_from_slice(name);
+            let (kind_field, rest) = record.split_first_chunk_mut::<4>()?;
+            let (name_len_field, name_field) = rest.split_first_chunk_mut::<4>()?;
+
+            *kind_field = (kind as u32).to_le_bytes();
+            *name_len_field = name_len.to_le_bytes();
+            name_field.copy_from_slice(name);
+
             Some(total)
         }
 
@@ -744,6 +823,7 @@ pub mod fs {
             if bytes.len() < Self::HEADER_SIZE.checked_add(name_len)? {
                 return None;
             }
+
             Some(Self {
                 kind: NodeKind::from_u32(u32::from_le_bytes([k0, k1, k2, k3]))?,
                 name_len,
@@ -752,7 +832,7 @@ pub mod fs {
     }
 }
 
-/// Process contract (ADR 0015): the user memory layout, the entry
+/// Process contract: the user memory layout, the entry
 /// convention, and the records `spawn` and `wait` exchange (little-endian).
 ///
 /// A program starts at its ELF entry point in ring 3 with:
@@ -769,16 +849,15 @@ pub mod process {
     pub const STACK_TOP: u64 = user::WINDOW_START + 0x80_0000;
     /// Mapped stack pages below `STACK_TOP` (64 KiB); the page below them
     /// is an unmapped guard. HTTPS through RSA keys and three
-    /// intermediates needs 44–48 KiB (M27, ADR 0031: 44 failed, 48
-    /// passed); a P-256 handshake 20–24 KiB (M25). 8 pages before, 4 first.
+    /// intermediates needs 44–48 KiB (44 failed, 48 passed).
     pub const STACK_PAGES: u64 = 16;
     /// The guard page and the stack: no program segment may touch it.
     pub const STACK_REGION: (u64, u64) =
         (STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE, STACK_TOP);
     /// Most pages a program's segments may use in total: 480 KiB, room for
-    /// `fetch` with P-384, RSA, and the public trust anchors (114 pages;
-    /// M27, ADR 0031). 120, not 128, keeps the largest program file below
-    /// the RAM file system's 512 KiB per file. 96 before (M25), 48 first.
+    /// `fetch` with P-384, RSA, and the public trust anchors (114 pages).
+    /// 120, not 128, keeps the largest program file below the RAM file
+    /// system's 512 KiB per file.
     pub const MAX_PROGRAM_PAGES: u64 = 120;
     /// Largest program file `spawn` reads.
     pub const MAX_PROGRAM_BYTES: u64 = MAX_PROGRAM_PAGES * user::PAGE_SIZE;
@@ -794,13 +873,12 @@ pub mod process {
     pub const CONSOLE_SLOT: usize = 0;
     pub const DIRECTORY_SLOT: usize = 1;
     /// The connect endpoint of the services the kernel started at boot,
-    /// when there is one (ADR 0021): a client sends it a fresh endpoint of
+    /// when there is one: a client sends it a fresh endpoint of
     /// its own, and is served on that channel.
     pub const SERVICES_SLOT: usize = 2;
-    /// The network service's connect endpoint, when it runs (M20, ADR
-    /// 0024): the same connect protocol, with the network service behind
-    /// it. Grants are positional, so it is passed only after
-    /// [`SERVICES_SLOT`].
+    /// The network service's connect endpoint, when it runs: the same
+    /// connect protocol, with the network service behind it. Grants are
+    /// positional, so it is passed only after [`SERVICES_SLOT`].
     pub const NETWORK_SLOT: usize = 3;
 
     /// One handle to delegate: the caller's handle and the rights the child
@@ -819,6 +897,7 @@ pub mod process {
             let mut bytes = [0; Self::SIZE];
             bytes[..4].copy_from_slice(&self.handle.to_raw().to_le_bytes());
             bytes[4..].copy_from_slice(&u32::from(self.rights.bits()).to_le_bytes());
+
             bytes
         }
 
@@ -826,6 +905,7 @@ pub mod process {
         pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
             let [h0, h1, h2, h3, r0, r1, r2, r3] = *bytes;
             let rights = u16::try_from(u32::from_le_bytes([r0, r1, r2, r3])).ok()?;
+
             Some(Self {
                 handle: Handle::from_raw(u32::from_le_bytes([h0, h1, h2, h3])),
                 rights: Rights::from_bits(rights)?,
@@ -852,9 +932,11 @@ pub mod process {
                 Self::Exited(code) => (1u32, code),
                 Self::Faulted(vector) => (2, u64::from(vector)),
             };
+
             let mut bytes = [0; Self::SIZE];
             bytes[..4].copy_from_slice(&kind.to_le_bytes());
             bytes[8..].copy_from_slice(&value.to_le_bytes());
+
             bytes
         }
 
@@ -864,6 +946,7 @@ pub mod process {
                 return None;
             }
             let value = u64::from_le_bytes(v);
+
             match u32::from_le_bytes([k0, k1, k2, k3]) {
                 1 => Some(Self::Exited(value)),
                 2 => Some(Self::Faulted(u8::try_from(value).ok()?)),
@@ -910,6 +993,7 @@ mod tests {
             syscall::SLEEP,
         ];
         assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
+
         let file_numbers = [
             syscall::OPEN,
             syscall::SEEK,
@@ -922,6 +1006,7 @@ mod tests {
             syscall::RENAME,
         ];
         assert_eq!(file_numbers, [8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
         assert_eq!([syscall::SPAWN, syscall::WAIT], [17, 18]);
         assert_eq!(syscall::SYNC, 19);
         assert_eq!(
@@ -939,6 +1024,7 @@ mod tests {
         );
         assert_eq!(syscall::TICKS, 27);
         assert_eq!([syscall::TIME, syscall::RANDOM], [28, 29]);
+
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -950,6 +1036,7 @@ mod tests {
         assert_eq!(handle.to_raw(), 0xBEEF_1234);
         assert_eq!(handle.index(), 0x1234);
         assert_eq!(handle.generation(), 0xBEEF);
+
         assert_eq!(Handle::from_raw(handle.to_raw()), handle);
         assert_eq!(Handle::from_raw(0).generation(), 0);
     }
@@ -973,6 +1060,7 @@ mod tests {
             read_write.intersection(Rights::WRITE | Rights::ADMIN),
             Rights::WRITE
         );
+
         assert_eq!(format!("{read_write:?}"), "Rights(READ | WRITE)");
         assert_eq!(format!("{:?}", Rights::NONE), "Rights(NONE)");
     }
@@ -983,6 +1071,7 @@ mod tests {
             assert_eq!(ObjectKind::from_u8(kind as u8), Some(kind));
             assert_eq!(kind.index(), position);
         }
+
         assert_eq!(ObjectKind::from_u8(0), None);
         assert_eq!(ObjectKind::from_u8(11), None);
     }
@@ -995,11 +1084,32 @@ mod tests {
                 Some(code)
             );
         }
+
         assert_eq!(AxiomError::from_code(0), None);
         assert_eq!(AxiomError::from_code(21), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
         assert_eq!(AxiomError::Unavailable.code(), 20);
+    }
+
+    #[test]
+    fn errors_have_distinct_lowercase_descriptions() {
+        fn is_error<E: core::error::Error>(_: &E) {}
+
+        let mut seen = Vec::new();
+        for code in 1..=20 {
+            let error = AxiomError::from_code(code).unwrap();
+            is_error(&error);
+
+            let text = error.to_string();
+            assert!(!text.is_empty(), "{error:?}");
+            assert_eq!(text, text.to_lowercase(), "{error:?}");
+            assert!(!seen.contains(&text), "{text} repeats");
+            seen.push(text);
+        }
+
+        assert_eq!(AxiomError::InvalidHandle.to_string(), "invalid handle");
+        assert_eq!(AxiomError::TimedOut.to_string(), "timed out");
     }
 
     fn civil(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> time::Civil {
@@ -1030,6 +1140,7 @@ mod tests {
             assert_eq!(date.to_unix(), Some(seconds), "{date}");
             assert_eq!(time::Civil::from_unix(seconds), Some(date), "{seconds}");
         }
+
         assert_eq!(time::Civil::from_unix(253_402_300_800), None);
         assert_eq!(time::Civil::from_unix(u64::MAX), None);
         assert_eq!(
@@ -1041,6 +1152,7 @@ mod tests {
     #[test]
     fn every_day_from_1970_to_2200_round_trips() {
         let mut expected = 0u64;
+
         for year in 1970..=2200u16 {
             for month in 1..=12u8 {
                 for day in 1..=time::days_in_month(year, month) {
@@ -1090,20 +1202,25 @@ mod tests {
         let bytes = info.encode();
         assert_eq!(bytes, [0x52, 0x54, 0, 0x12, 0x34, 0x56, 0, 0]);
         assert_eq!(net::Info::decode(&bytes), Some(info));
+
         let mut reserved = bytes;
         reserved[7] = 1;
         assert_eq!(net::Info::decode(&reserved), None);
+
         const { assert!(net::MIN_FRAME < net::MAX_FRAME) };
     }
 
     #[test]
     fn channel_limits_are_consistent() {
         assert_eq!(channel::split(0x0000_0007_0000_0003), (3, 7));
+        assert_eq!(channel::split(u64::MAX), (u32::MAX, u32::MAX));
+
         const { assert!(channel::MAX_HANDLES <= process::MAX_GRANTS) };
         const { assert!(channel::MAX_BYTES as u64 <= syscall::MAX_WRITE_LEN) };
         const { assert!(channel::MAX_WAIT * 4 <= channel::MAX_BYTES) };
         const { assert!(process::SERVICES_SLOT < process::NETWORK_SLOT) };
         const { assert!(process::NETWORK_SLOT < process::MAX_GRANTS) };
+
         assert!(channel::ENDPOINT_RIGHTS.contains(Rights::DUPLICATE));
         assert!(!channel::ENDPOINT_RIGHTS.contains(Rights::ADMIN));
     }
@@ -1117,9 +1234,11 @@ mod tests {
         let bytes = grant.encode();
         assert_eq!(bytes, [3, 0, 9, 0, 3, 0, 0, 0]);
         assert_eq!(process::Grant::decode(&bytes), Some(grant));
+
         let mut unknown = bytes;
         unknown[4] = 0x10;
         assert_eq!(process::Grant::decode(&unknown), None);
+
         let mut high = bytes;
         high[6] = 1;
         assert_eq!(process::Grant::decode(&high), None);
@@ -1134,14 +1253,17 @@ mod tests {
         ] {
             assert_eq!(process::ExitStatus::decode(&status.encode()), Some(status));
         }
+
         let mut bytes = process::ExitStatus::Faulted(14).encode();
         assert_eq!(bytes[..4], [2, 0, 0, 0]);
         bytes[8] = 0;
         bytes[9] = 1; // vector 256
         assert_eq!(process::ExitStatus::decode(&bytes), None);
+
         let mut kind = process::ExitStatus::Exited(1).encode();
         kind[0] = 3;
         assert_eq!(process::ExitStatus::decode(&kind), None);
+
         let mut reserved = process::ExitStatus::Exited(1).encode();
         reserved[5] = 1;
         assert_eq!(process::ExitStatus::decode(&reserved), None);
@@ -1171,9 +1293,11 @@ mod tests {
         let bytes = stat.encode();
         assert_eq!(bytes[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(fs::Stat::decode(&bytes), Some(stat));
+
         let mut bad_kind = bytes;
         bad_kind[0] = 3;
         assert_eq!(fs::Stat::decode(&bad_kind), None);
+
         let mut reserved = bytes;
         reserved[4] = 1;
         assert_eq!(fs::Stat::decode(&reserved), None);
@@ -1182,6 +1306,7 @@ mod tests {
     #[test]
     fn dir_entry_records_round_trip() {
         let mut out = [0u8; 16];
+
         assert_eq!(
             fs::DirEntry::encode(fs::NodeKind::Directory, b"docs", &mut out),
             Some(12)
@@ -1194,6 +1319,7 @@ mod tests {
                 name_len: 4
             })
         );
+
         // Too small to hold the record, or a name longer than the bytes.
         assert_eq!(
             fs::DirEntry::encode(fs::NodeKind::File, b"long-name", &mut out),
@@ -1216,7 +1342,9 @@ mod tests {
     #[test]
     fn user_range_accepts_the_whole_window_and_its_edges() {
         use user::*;
+
         let size = WINDOW_END - WINDOW_START;
+
         assert_eq!(range(WINDOW_START, size), Ok(WINDOW_END));
         assert_eq!(range(WINDOW_START, 1), Ok(WINDOW_START + 1));
         assert_eq!(range(WINDOW_END - 1, 1), Ok(WINDOW_END));
@@ -1228,6 +1356,7 @@ mod tests {
     fn user_range_rejects_anything_outside() {
         use user::*;
         let bad = Err(AxiomError::InvalidArgument);
+
         assert_eq!(range(WINDOW_START - 1, 1), bad, "one byte below");
         assert_eq!(range(WINDOW_START - 1, 2), bad, "straddles the start");
         assert_eq!(range(WINDOW_END, 1), bad, "one byte past the end");
@@ -1245,6 +1374,7 @@ mod tests {
     fn user_range_rejects_overflow() {
         use user::*;
         let bad = Err(AxiomError::InvalidArgument);
+
         assert_eq!(range(u64::MAX, 1), bad);
         assert_eq!(range(WINDOW_START, u64::MAX), bad);
         assert_eq!(range(u64::MAX - 10, 100), bad);
@@ -1253,6 +1383,7 @@ mod tests {
     #[test]
     fn user_pages_must_be_aligned_and_inside() {
         use user::*;
+
         assert!(is_page(WINDOW_START));
         assert!(is_page(WINDOW_END - PAGE_SIZE));
         assert!(!is_page(WINDOW_END));
@@ -1263,9 +1394,11 @@ mod tests {
     #[test]
     fn user_window_is_one_level_4_entry_above_the_identity_mappings() {
         use user::*;
+
         // Level-4 entry 0 covers [0, 512 GiB), where the bootloader's
         // identity mappings live; the window must not touch it.
         const LEVEL_4_SPAN: u64 = 1 << 39;
+
         assert_eq!(WINDOW_START / LEVEL_4_SPAN, 1);
         assert_eq!((WINDOW_END - 1) / LEVEL_4_SPAN, 1);
     }

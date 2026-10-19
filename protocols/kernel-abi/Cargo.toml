@@ -6,3 +6,6 @@ publish.workspace = true
 description = "Stable, no_std types shared across Axiom's kernel boundary"
 
 [dependencies]
+
+[lints]
+workspace = true
