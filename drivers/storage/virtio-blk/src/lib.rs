@@ -1,5 +1,5 @@
-//! VirtIO 1.x block driver core (M13; ADR 0016): one request at a time over
-//! the shared modern PCI transport and split virtqueue (`virtio-core`, M19).
+//! VirtIO 1.x block driver core: one request at a time over the shared
+//! modern PCI transport and split virtqueue (`virtio-core`).
 //!
 //! - **Transport:** the platform maps the device's capability regions and
 //!   hands them over as [`Registers`] (volatile MMIO in the kernel, a
@@ -19,27 +19,45 @@
 //!   requests (`Failed`) until [`VirtioBlk::reinitialize`] succeeds.
 
 #![cfg_attr(not(test), no_std)]
+#![expect(unsafe_code, reason = "volatile access to the driver's DMA pages")]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+use core::fmt;
 pub use virtio_core::{
     AVAIL, CAP_COMMON, CAP_DEVICE, CAP_ISR, CAP_NOTIFY, Capability, DESC, DESC_NEXT, DESC_WRITE,
     Deadline, DmaPage, F_VERSION_1, PAGE_SIZE, Regions, Registers, STATUS_ACKNOWLEDGE,
     STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED, STATUS_FEATURES_OK, STATUS_NEEDS_RESET, USED,
     common,
 };
-use virtio_core::{Buffer, SetupError, SplitQueue, Transport, dma};
 
+use virtio_core::{Buffer, QueueSetup, SetupError, SplitQueue, Transport, dma};
+
+/// A sector as a descriptor length.
+const SECTOR_LEN: u32 = 512;
 /// Bytes per sector (the unit of `capacity` and of request offsets).
-pub const SECTOR_SIZE: usize = 512;
+pub const SECTOR_SIZE: usize = SECTOR_LEN as usize;
 /// Bounce pages for request data.
 pub const DATA_PAGES: usize = 8;
 /// Largest request, in sectors.
 pub const MAX_SECTORS: u64 = (DATA_PAGES * PAGE_SIZE / SECTOR_SIZE) as u64;
 /// Queue entries the driver asks for (at most).
 pub const QUEUE_SIZE: u16 = 64;
-/// Descriptors in the longest request chain.
+/// Descriptors in the longest request chain: header, data pages, status.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a const initializer cannot use TryFrom; DATA_PAGES is 8"
+)]
 const CHAIN: u16 = 2 + DATA_PAGES as u16;
+/// The bounce page size as a descriptor length.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a const initializer cannot use TryFrom; PAGE_SIZE is 4096"
+)]
+const PAGE_BYTES: u32 = PAGE_SIZE as u32;
+/// Bytes of the device ID string, as a descriptor length.
+const ID_LEN: u32 = 20;
 /// Bytes of the device ID string.
-pub const ID_BYTES: usize = 20;
+pub const ID_BYTES: usize = ID_LEN as usize;
 
 /// Feature bits.
 pub const F_RO: u64 = 1 << 5;
@@ -112,6 +130,31 @@ pub enum Error {
     Failed,
 }
 
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRegion => f.write_str("a device region is too small"),
+            Self::ResetTimeout => f.write_str("the device did not finish a reset"),
+            Self::NotModern => f.write_str("the device lacks VIRTIO_F_VERSION_1"),
+            Self::FeaturesRejected => f.write_str("the device refused the negotiated features"),
+            Self::BadQueue => f.write_str("queue 0 is missing or too small"),
+            Self::UnstableConfig => f.write_str("the device configuration kept changing"),
+            Self::DeviceFailed => f.write_str("the device reported NEEDS_RESET or FAILED"),
+            Self::OutOfRange => f.write_str("the sector range is outside the device"),
+            Self::BadLength => f.write_str("the buffer length is not a valid request size"),
+            Self::ReadOnly => f.write_str("the device is read-only"),
+            Self::Unsupported => f.write_str("the device does not support this request"),
+            Self::Timeout => f.write_str("the device did not complete the request in time"),
+            Self::IoError => f.write_str("the device reported an I/O error"),
+            Self::DeviceUnsupported => f.write_str("the device rejected the request type"),
+            Self::Malformed(malformed) => write!(f, "malformed completion: {malformed}"),
+            Self::Failed => f.write_str("the device was reset and must be reinitialized"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
 impl From<SetupError> for Error {
     fn from(error: SetupError) -> Self {
         match error {
@@ -139,6 +182,20 @@ pub enum Malformed {
     /// The status byte is not `S_OK`, `S_IOERR`, or `S_UNSUPP`.
     Status,
 }
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::UsedIndex => "the used index advanced by more than one",
+            Self::UsedId => "the used element names another descriptor chain",
+            Self::UsedLength => "the used length is not what the request allows",
+            Self::Status => "the status byte is not a known value",
+        };
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for Malformed {}
 
 impl From<virtio_core::Malformed> for Malformed {
     fn from(malformed: virtio_core::Malformed) -> Self {
@@ -171,14 +228,40 @@ enum State {
 enum Direction {
     None,
     /// Device reads `len` bytes from the bounce pages.
-    ToDevice(usize),
+    ToDevice(u32),
     /// Device writes `len` bytes into the bounce pages.
-    FromDevice(usize),
+    FromDevice(u32),
+}
+
+impl Direction {
+    fn data_len(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::ToDevice(len) | Self::FromDevice(len) => len,
+        }
+    }
+
+    fn device_writes(self) -> bool {
+        match self {
+            Self::None | Self::ToDevice(_) => false,
+            Self::FromDevice(_) => true,
+        }
+    }
+}
+
+/// A request to the device: its type, its first sector, and its data.
+#[derive(Clone, Copy)]
+struct Request {
+    kind: u32,
+    sector: u64,
+    direction: Direction,
 }
 
 /// The driver.
-pub struct VirtioBlk<R: Registers> {
+pub struct VirtioBlk<R: Registers, D: Deadline> {
     transport: Transport<R>,
+    /// Starts the time limit of one request.
+    deadline: fn() -> D,
     pages: Pages,
     queue: SplitQueue,
     notify_offset: usize,
@@ -188,20 +271,32 @@ pub struct VirtioBlk<R: Registers> {
     requests: u64,
 }
 
-impl<R: Registers> VirtioBlk<R> {
-    /// Resets and initializes the device.
+impl<R: Registers, D: Deadline> VirtioBlk<R, D> {
+    /// Resets and initializes the device. Each request then polls until it
+    /// completes or a deadline from `deadline` expires.
     ///
     /// # Safety
     ///
     /// Every page in `pages` must be a distinct, mapped, 4 KiB-aligned page
     /// that the driver owns exclusively for its whole lifetime, and its
     /// `phys` must be the address the device uses to reach the same memory.
-    pub unsafe fn new(regions: Regions<R>, pages: Pages) -> Result<Self, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`] from setup: a region too small, a reset that does not
+    /// finish, a legacy-only device, rejected features, or a missing or
+    /// too small queue.
+    pub unsafe fn new(
+        regions: Regions<R>,
+        pages: Pages,
+        deadline: fn() -> D,
+    ) -> Result<Self, Error> {
         let transport = Transport::new(regions, 8)?;
         // SAFETY: the caller's contract covers the queue page.
         let queue = unsafe { SplitQueue::new(pages.queue, 1) };
         let mut driver = Self {
             transport,
+            deadline,
             pages,
             queue,
             notify_offset: 0,
@@ -241,103 +336,133 @@ impl<R: Registers> VirtioBlk<R> {
     }
 
     /// Resets the device and sets it up again (after `Failed`).
+    ///
+    /// # Errors
+    ///
+    /// The same setup errors as [`VirtioBlk::new`].
     pub fn reinitialize(&mut self) -> Result<(), Error> {
         self.initialize()
     }
 
     /// Reads whole sectors starting at `sector` into `buffer`.
-    pub fn read(
-        &mut self,
-        sector: u64,
-        buffer: &mut [u8],
-        deadline: &mut impl Deadline,
-    ) -> Result<(), Error> {
-        self.check_range(sector, buffer.len())?;
-        self.request(T_IN, sector, Direction::FromDevice(buffer.len()), deadline)?;
+    ///
+    /// # Errors
+    ///
+    /// `BadLength` if `buffer` is empty, not a whole number of sectors, or
+    /// longer than [`MAX_SECTORS`]; `OutOfRange` past the device's end;
+    /// `Failed` after an earlier reset; otherwise the request errors
+    /// (`Timeout`, `IoError`, `DeviceUnsupported`, `Malformed`).
+    pub fn read(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), Error> {
+        let len = self.check_range(sector, buffer.len())?;
+        self.request(Request {
+            kind: T_IN,
+            sector,
+            direction: Direction::FromDevice(len),
+        })?;
+
         self.copy_out(buffer);
         Ok(())
     }
 
     /// Writes whole sectors from `buffer` starting at `sector`.
-    pub fn write(
-        &mut self,
-        sector: u64,
-        buffer: &[u8],
-        deadline: &mut impl Deadline,
-    ) -> Result<(), Error> {
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if the device is read-only; otherwise the errors of
+    /// [`VirtioBlk::read`].
+    pub fn write(&mut self, sector: u64, buffer: &[u8]) -> Result<(), Error> {
         if self.read_only() {
             return Err(Error::ReadOnly);
         }
-        self.check_range(sector, buffer.len())?;
+        let len = self.check_range(sector, buffer.len())?;
+
         self.copy_in(buffer);
-        self.request(T_OUT, sector, Direction::ToDevice(buffer.len()), deadline)
+        self.request(Request {
+            kind: T_OUT,
+            sector,
+            direction: Direction::ToDevice(len),
+        })
     }
 
     /// Asks the device to make completed writes durable.
-    pub fn flush(&mut self, deadline: &mut impl Deadline) -> Result<(), Error> {
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the device does not offer flush; otherwise the
+    /// request errors of [`VirtioBlk::read`].
+    pub fn flush(&mut self) -> Result<(), Error> {
         if !self.supports_flush() {
             return Err(Error::Unsupported);
         }
-        self.request(T_FLUSH, 0, Direction::None, deadline)
+        self.request(Request {
+            kind: T_FLUSH,
+            sector: 0,
+            direction: Direction::None,
+        })
     }
 
     /// The device's ID string (up to 20 bytes, NUL-padded).
-    pub fn device_id(&mut self, deadline: &mut impl Deadline) -> Result<[u8; ID_BYTES], Error> {
-        self.request(T_GET_ID, 0, Direction::FromDevice(ID_BYTES), deadline)?;
+    ///
+    /// # Errors
+    ///
+    /// The request errors of [`VirtioBlk::read`].
+    pub fn device_id(&mut self) -> Result<[u8; ID_BYTES], Error> {
+        self.request(Request {
+            kind: T_GET_ID,
+            sector: 0,
+            direction: Direction::FromDevice(ID_LEN),
+        })?;
+
         let mut id = [0u8; ID_BYTES];
         self.copy_out(&mut id);
         Ok(id)
     }
 
-    /// A request of any type, without the range check (kernel tests: makes
-    /// the device itself report errors).
+    /// A one-sector request of any type, without the range check (kernel
+    /// tests: makes the device itself report errors).
+    ///
+    /// # Errors
+    ///
+    /// The request errors of [`VirtioBlk::read`].
     #[cfg(any(test, feature = "testing"))]
-    pub fn raw_read(
-        &mut self,
-        kind: u32,
-        sector: u64,
-        sectors: usize,
-        deadline: &mut impl Deadline,
-    ) -> Result<(), Error> {
-        let len = sectors * SECTOR_SIZE;
-        if len == 0 || len > DATA_PAGES * PAGE_SIZE {
-            return Err(Error::BadLength);
-        }
-        self.request(kind, sector, Direction::FromDevice(len), deadline)
+    pub fn raw_read(&mut self, kind: u32, sector: u64) -> Result<(), Error> {
+        self.request(Request {
+            kind,
+            sector,
+            direction: Direction::FromDevice(SECTOR_LEN),
+        })
     }
 
     /// A one-sector read at `sector` with a fault injected.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfRange` past the device's end; otherwise the request errors of
+    /// [`VirtioBlk::read`].
     #[cfg(any(test, feature = "testing"))]
-    pub fn faulty_read(
-        &mut self,
-        sector: u64,
-        fault: Fault,
-        deadline: &mut impl Deadline,
-    ) -> Result<(), Error> {
-        self.check_range(sector, SECTOR_SIZE)?;
-        self.request_with(
-            T_IN,
+    pub fn faulty_read(&mut self, sector: u64, fault: Fault) -> Result<(), Error> {
+        let len = self.check_range(sector, SECTOR_SIZE)?;
+        let request = Request {
+            kind: T_IN,
             sector,
-            Direction::FromDevice(SECTOR_SIZE),
-            deadline,
-            Some(fault),
-        )
+            direction: Direction::FromDevice(len),
+        };
+
+        self.request_with(request, Some(fault))
     }
 
-    fn check_range(&self, sector: u64, len: usize) -> Result<(), Error> {
-        if len == 0 || !len.is_multiple_of(SECTOR_SIZE) || len > DATA_PAGES * PAGE_SIZE {
-            return Err(Error::BadLength);
-        }
-        let end = sector
-            .checked_add((len / SECTOR_SIZE) as u64)
-            .ok_or(Error::OutOfRange)?;
+    /// The request length in bytes, if `len` bytes at `sector` are a valid
+    /// request on this device.
+    fn check_range(&self, sector: u64, len: usize) -> Result<u32, Error> {
+        let bytes = data_length(len)?;
+        let sectors = (len / SECTOR_SIZE) as u64;
+        let end = sector.checked_add(sectors).ok_or(Error::OutOfRange)?;
         if end > self.capacity {
             return Err(Error::OutOfRange);
         }
-        Ok(())
-    }
 
-    // --- device setup --------------------------------------------------
+        Ok(bytes)
+    }
 
     fn reset(&mut self) -> Result<(), Error> {
         self.state = State::Failed;
@@ -346,6 +471,7 @@ impl<R: Registers> VirtioBlk<R> {
 
     fn initialize(&mut self) -> Result<(), Error> {
         self.reset()?;
+
         let result = self.setup();
         if result.is_err() {
             self.transport.fail();
@@ -355,16 +481,21 @@ impl<R: Registers> VirtioBlk<R> {
 
     fn setup(&mut self) -> Result<(), Error> {
         let features = self.transport.negotiate(SUPPORTED)?;
-        let (size, notify) = self
-            .transport
-            .setup_queue(0, QUEUE_SIZE, CHAIN, self.pages.queue)?;
+        let (size, notify) = self.transport.setup_queue(&QueueSetup {
+            index: 0,
+            limit: QUEUE_SIZE,
+            minimum: CHAIN,
+            page: self.pages.queue,
+        })?;
         let capacity = self.transport.read_config(|device| {
             (u64::from(device.read32(4)) << 32) | u64::from(device.read32(0))
         })?;
+
         // SAFETY: `new`'s contract covers the queue page; the device was
         // reset above and does not use the old queue.
         self.queue = unsafe { SplitQueue::new(self.pages.queue, size) };
         self.transport.ready()?;
+
         self.notify_offset = notify;
         self.features = features;
         self.capacity = capacity;
@@ -372,29 +503,22 @@ impl<R: Registers> VirtioBlk<R> {
         Ok(())
     }
 
-    // --- requests ------------------------------------------------------
-
-    fn request(
-        &mut self,
-        kind: u32,
-        sector: u64,
-        direction: Direction,
-        deadline: &mut impl Deadline,
-    ) -> Result<(), Error> {
-        self.request_with(kind, sector, direction, deadline, None)
+    fn request(&mut self, request: Request) -> Result<(), Error> {
+        self.request_with(request, None)
     }
 
-    fn request_with(
-        &mut self,
-        kind: u32,
-        sector: u64,
-        direction: Direction,
-        deadline: &mut impl Deadline,
-        fault: Option<Fault>,
-    ) -> Result<(), Error> {
+    fn request_with(&mut self, request: Request, fault: Option<Fault>) -> Result<(), Error> {
         if self.state != State::Ready {
             return Err(Error::Failed);
         }
+
+        let Request {
+            kind,
+            sector,
+            direction,
+        } = request;
+        let mut deadline = (self.deadline)();
+
         let header = self.pages.header;
         put32(header, HEADER, kind);
         put32(header, HEADER + 4, 0);
@@ -402,49 +526,18 @@ impl<R: Registers> VirtioBlk<R> {
         // A value the device never writes, so an untouched byte is caught.
         put8(header, STATUS, 0xff);
 
-        let (data_len, device_writes) = match direction {
-            Direction::None => (0, false),
-            Direction::ToDevice(len) => (len, false),
-            Direction::FromDevice(len) => (len, true),
-        };
-        let mut chain = [Buffer {
-            addr: 0,
-            len: 0,
-            device_writes: false,
-        }; CHAIN as usize];
-        chain[0] = Buffer {
-            addr: header.phys + HEADER as u64,
-            len: 16,
-            device_writes: false,
-        };
-        let mut count = 1;
-        let mut remaining = data_len;
-        for page in self.pages.data {
-            if remaining == 0 {
-                break;
-            }
-            let chunk = remaining.min(PAGE_SIZE);
-            chain[count] = Buffer {
-                addr: page.phys,
-                len: chunk as u32,
-                device_writes,
-            };
-            count += 1;
-            remaining -= chunk;
-        }
-        chain[count] = Buffer {
-            addr: header.phys + STATUS as u64,
-            len: 1,
-            device_writes: true,
-        };
-        count += 1;
-        let expected_len = if device_writes { data_len + 1 } else { 1 };
-        let head = self
-            .queue
-            .add(&chain[..count])
-            .map_err(|_| Error::BadQueue)?;
+        let chain = self.request_chain(direction);
+        let buffers = chain
+            .get(..chain_len(direction.data_len()))
+            .ok_or(Error::BadQueue)?;
+        let head = self.queue.add(buffers).map_err(|_| Error::BadQueue)?;
         self.requests += 1;
 
+        let expected_len = if direction.device_writes() {
+            direction.data_len() + 1
+        } else {
+            1
+        };
         match fault {
             None => self.transport.notify(self.notify_offset, 0),
             Some(Fault::NoNotify) => {}
@@ -452,7 +545,7 @@ impl<R: Registers> VirtioBlk<R> {
             Some(Fault::BogusCompletion) => {
                 // Play a broken device: complete a chain that does not exist.
                 let bogus = u32::from(self.queue.size()) + 7;
-                self.queue.forge_used(bogus, expected_len as u32);
+                self.queue.forge_used(bogus, expected_len);
             }
             #[cfg(not(any(test, feature = "testing")))]
             Some(Fault::BogusCompletion) => {}
@@ -465,7 +558,7 @@ impl<R: Registers> VirtioBlk<R> {
                 Err(malformed) => return Err(self.malformed(malformed.into())),
             }
             if deadline.expired() {
-                let _ = self.reset();
+                self.reset_and_ignore_failure();
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
@@ -473,14 +566,14 @@ impl<R: Registers> VirtioBlk<R> {
         if used.head != head {
             return Err(self.malformed(Malformed::UsedId));
         }
-        let len = used.len as usize;
+
         // At least the status byte. A failed request may report fewer bytes
         // (devices differ); a successful one must report all of them.
-        if len == 0 {
+        if used.len == 0 {
             return Err(self.malformed(Malformed::UsedLength));
         }
         match get8(header, STATUS) {
-            S_OK if len == expected_len => Ok(()),
+            S_OK if used.len == expected_len => Ok(()),
             S_OK => Err(self.malformed(Malformed::UsedLength)),
             S_IOERR => Err(Error::IoError),
             S_UNSUPP => Err(Error::DeviceUnsupported),
@@ -488,9 +581,61 @@ impl<R: Registers> VirtioBlk<R> {
         }
     }
 
+    /// The request's descriptors: header, one buffer per data page, status.
+    /// Only the first [`chain_len`] entries are meaningful.
+    fn request_chain(&self, direction: Direction) -> [Buffer; CHAIN as usize] {
+        let header = self.pages.header;
+        let status = Buffer {
+            addr: header.phys + STATUS as u64,
+            len: 1,
+            device_writes: true,
+        };
+        let header_buffer = Buffer {
+            addr: header.phys + HEADER as u64,
+            len: 16,
+            device_writes: false,
+        };
+
+        let device_writes = direction.device_writes();
+        let mut remaining = direction.data_len();
+        let data = self.pages.data.iter().map_while(|page| {
+            if remaining == 0 {
+                return None;
+            }
+            let len = remaining.min(PAGE_BYTES);
+            remaining -= len;
+            Some(Buffer {
+                addr: page.phys,
+                len,
+                device_writes,
+            })
+        });
+
+        let mut chain = [status; CHAIN as usize];
+        let buffers = core::iter::once(header_buffer)
+            .chain(data)
+            .chain(core::iter::once(status));
+        for (slot, buffer) in chain.iter_mut().zip(buffers) {
+            *slot = buffer;
+        }
+
+        chain
+    }
+
     fn malformed(&mut self, kind: Malformed) -> Error {
-        let _ = self.reset();
+        self.reset_and_ignore_failure();
         Error::Malformed(kind)
+    }
+
+    /// Resets the device after a violation. A reset that does not finish
+    /// changes nothing: `reset` already marked the driver `Failed`, and
+    /// `reinitialize` resets again.
+    fn reset_and_ignore_failure(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the driver is already Failed; reinitialize resets again"
+        )]
+        let _ = self.reset();
     }
 
     fn copy_in(&self, buffer: &[u8]) {
@@ -510,27 +655,43 @@ impl<R: Registers> VirtioBlk<R> {
     }
 }
 
+/// `len` as a request size, if it is a whole number of sectors that fit the
+/// bounce pages.
+fn data_length(len: usize) -> Result<u32, Error> {
+    if len == 0 || !len.is_multiple_of(SECTOR_SIZE) || len > DATA_PAGES * PAGE_SIZE {
+        return Err(Error::BadLength);
+    }
+
+    u32::try_from(len).map_err(|_| Error::BadLength)
+}
+
+/// Descriptors in the chain of a request moving `data_len` bytes.
+fn chain_len(data_len: u32) -> usize {
+    2 + data_len.div_ceil(PAGE_BYTES) as usize
+}
+
 // Safe wrappers over the DMA accessors: every page passed here is one of
 // the driver's pages, which `new`'s contract makes mapped and owned, and
-// every offset is a constant or a page-local index that stays inside it.
+// every offset is a layout constant or a page-local index that stays inside
+// it.
 
 fn get8(page: DmaPage, offset: usize) -> u8 {
-    // SAFETY: see above.
+    // SAFETY: a driver page at an in-bounds offset; see above.
     unsafe { dma::read8(page, offset) }
 }
 
 fn put8(page: DmaPage, offset: usize, value: u8) {
-    // SAFETY: see above.
+    // SAFETY: a driver page at an in-bounds offset; see above.
     unsafe { dma::write8(page, offset, value) }
 }
 
 fn put32(page: DmaPage, offset: usize, value: u32) {
-    // SAFETY: see above.
+    // SAFETY: a driver page at an in-bounds offset; see above.
     unsafe { dma::write32(page, offset, value) }
 }
 
 fn put64(page: DmaPage, offset: usize, value: u64) {
-    // SAFETY: see above.
+    // SAFETY: a driver page at an in-bounds offset; see above.
     unsafe { dma::write64(page, offset, value) }
 }
 

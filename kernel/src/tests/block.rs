@@ -295,12 +295,12 @@ fn faults(c: &mut Checks) {
     // The device's own errors, past the driver's checks.
     c.expect(
         "the device reports a read past its end as IoError",
-        block::raw_read(virtio_blk::T_IN, SECTORS, 1),
+        block::raw_read(virtio_blk::T_IN, SECTORS),
         driver(Error::IoError),
     );
     c.expect(
         "the device reports an unknown request as DeviceUnsupported",
-        block::raw_read(0x7777, 0, 1),
+        block::raw_read(0x7777, 0),
         driver(Error::DeviceUnsupported),
     );
     let mut sector = [0u8; SECTOR_SIZE];

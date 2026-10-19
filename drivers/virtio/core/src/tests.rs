@@ -42,6 +42,26 @@ impl Rig {
         unsafe { dma::read16(self.page, offset) }
     }
 
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: the rig's page, in bounds.
+        unsafe { dma::read32(self.page, offset) }
+    }
+
+    fn read64(&self, offset: usize) -> u64 {
+        // SAFETY: the rig's page, in bounds.
+        unsafe { dma::read64(self.page, offset) }
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        // SAFETY: the rig's page, in bounds.
+        unsafe { dma::write16(self.page, offset, value) }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: the rig's page, in bounds.
+        unsafe { dma::write32(self.page, offset, value) }
+    }
+
     /// Takes the next published chain: its head and its (addr, len, flags).
     fn take(&mut self) -> Option<(u16, Vec<Descriptor>)> {
         if self.read16(AVAIL + 2) == self.last_avail {
@@ -54,15 +74,10 @@ impl Rig {
         let mut index = head;
         for _ in 0..size {
             let at = DESC + 16 * usize::from(index);
-            // SAFETY: the rig's page, in bounds.
-            let (addr, len, flags, next) = unsafe {
-                (
-                    dma::read64(self.page, at),
-                    dma::read32(self.page, at + 8),
-                    dma::read16(self.page, at + 12),
-                    dma::read16(self.page, at + 14),
-                )
-            };
+            let addr = self.read64(at);
+            let len = self.read32(at + 8);
+            let flags = self.read16(at + 12);
+            let next = self.read16(at + 14);
             chain.push((addr, len, flags));
             if flags & DESC_NEXT == 0 {
                 break;
@@ -72,18 +87,24 @@ impl Rig {
         Some((head, chain))
     }
 
-    /// Completes `id` with `len`, advancing the used index by `step`.
-    fn complete(&mut self, id: u32, len: u32, step: u16) {
+    /// Completes `id` with `len`.
+    fn complete(&mut self, id: u32, len: u32) {
+        self.write_used(id, len);
+        self.advance_used(1);
+    }
+
+    /// Writes the next used element, naming `id` with `len`, unpublished.
+    fn write_used(&mut self, id: u32, len: u32) {
         let size = self.queue.size();
         let element = USED + 4 + 8 * usize::from(self.used_idx % size);
-        // SAFETY: the rig's page, in bounds.
-        unsafe {
-            dma::write32(self.page, element, id);
-            dma::write32(self.page, element + 4, len);
-        }
+        self.write32(element, id);
+        self.write32(element + 4, len);
+    }
+
+    /// Advances the used index by `step` and publishes it.
+    fn advance_used(&mut self, step: u16) {
         self.used_idx = self.used_idx.wrapping_add(step);
-        // SAFETY: as above.
-        unsafe { dma::write16(self.page, USED + 2, self.used_idx) };
+        self.write16(USED + 2, self.used_idx);
     }
 }
 
@@ -134,9 +155,9 @@ fn chains_complete_out_of_order_and_free_their_descriptors() {
     assert_eq!(rig.take().unwrap().0, c);
     assert_eq!(rig.queue.used(), Ok(None));
     // Completed in another order than submitted.
-    rig.complete(u32::from(b), 60, 1);
-    rig.complete(u32::from(c), 4, 1);
-    rig.complete(u32::from(a), 513, 1);
+    rig.complete(u32::from(b), 60);
+    rig.complete(u32::from(c), 4);
+    rig.complete(u32::from(a), 513);
     assert_eq!(rig.queue.used(), Ok(Some(Used { head: b, len: 60 })));
     assert_eq!(rig.queue.used(), Ok(Some(Used { head: c, len: 4 })));
     assert_eq!(rig.queue.used(), Ok(Some(Used { head: a, len: 513 })));
@@ -167,14 +188,15 @@ fn malformed_completions_are_refused() {
     // Index advanced past the chains in flight.
     let mut rig = Rig::new(8);
     let head = rig.queue.add(&[write(0x1000, 64)]).unwrap();
-    rig.complete(u32::from(head), 64, 2);
+    rig.write_used(u32::from(head), 64);
+    rig.advance_used(2);
     assert_eq!(rig.queue.used(), Err(Malformed::UsedIndex));
 
     // A head that is not in flight, or out of range.
     for id in [3u32, 8, 0xffff_ffff] {
         let mut rig = Rig::new(8);
         rig.queue.add(&[write(0x1000, 64)]).unwrap();
-        rig.complete(id, 1, 1);
+        rig.complete(id, 1);
         assert_eq!(rig.queue.used(), Err(Malformed::UsedId), "id {id}");
     }
 
@@ -184,19 +206,19 @@ fn malformed_completions_are_refused() {
         .queue
         .add(&[read(0x1000, 64), write(0x2000, 10)])
         .unwrap();
-    rig.complete(u32::from(head), 11, 1);
+    rig.complete(u32::from(head), 11);
     assert_eq!(rig.queue.used(), Err(Malformed::UsedLength));
     let mut rig = Rig::new(8);
     let head = rig.queue.add(&[read(0x1000, 64)]).unwrap();
-    rig.complete(u32::from(head), 1, 1);
+    rig.complete(u32::from(head), 1);
     assert_eq!(rig.queue.used(), Err(Malformed::UsedLength));
 
     // The same chain completed twice.
     let mut rig = Rig::new(8);
     let head = rig.queue.add(&[write(0x1000, 64)]).unwrap();
     let other = rig.queue.add(&[write(0x2000, 64)]).unwrap();
-    rig.complete(u32::from(head), 1, 1);
-    rig.complete(u32::from(head), 1, 1);
+    rig.complete(u32::from(head), 1);
+    rig.complete(u32::from(head), 1);
     assert_eq!(rig.queue.used(), Ok(Some(Used { head, len: 1 })));
     assert_eq!(rig.queue.used(), Err(Malformed::UsedId));
     let _ = other;
@@ -220,7 +242,7 @@ fn indices_wrap_and_descriptors_recycle() {
             .unwrap();
         let (taken, _) = rig.take().unwrap();
         assert_eq!(taken, head);
-        rig.complete(u32::from(head), round % 100 + 1, 1);
+        rig.complete(u32::from(head), round % 100 + 1);
         assert_eq!(
             rig.queue.used(),
             Ok(Some(Used {

@@ -1,4 +1,4 @@
-//! The block device (M13; ADR 0016): binds the first modern VirtIO block
+//! The block device: binds the first modern VirtIO block
 //! PCI function and serves polled, bounded requests from kernel code.
 //!
 //! - **Binding:** only vendor `0x1af4`, device `0x1042` (modern
@@ -121,7 +121,7 @@ impl fmt::Display for Info {
 
 struct Block {
     address: pci::Address,
-    driver: VirtioBlk<Region>,
+    driver: VirtioBlk<Region, TickDeadline>,
     id: [u8; virtio_blk::ID_BYTES],
     writable: bool,
 }
@@ -164,10 +164,9 @@ pub(super) fn probe() -> Result<Info, BlockError> {
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into
     // the DMA window), permanent and owned by this driver alone; `phys` is
     // the address the device uses (no IOMMU).
-    let mut driver = unsafe { VirtioBlk::new(regions, pages) }.map_err(BlockError::Driver)?;
-    let id = driver
-        .device_id(&mut TickDeadline::new())
-        .map_err(BlockError::Driver)?;
+    let mut driver =
+        unsafe { VirtioBlk::new(regions, pages, TickDeadline::new) }.map_err(BlockError::Driver)?;
+    let id = driver.device_id().map_err(BlockError::Driver)?;
     let block = Block {
         address: function.address,
         writable: is_data_disk(&id),
@@ -223,7 +222,7 @@ pub fn read(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
     with_block(|block| {
         block
             .driver
-            .read(sector, buffer, &mut TickDeadline::new())
+            .read(sector, buffer)
             .map_err(BlockError::Driver)
     })
 }
@@ -240,19 +239,14 @@ pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
         }
         block
             .driver
-            .write(sector, buffer, &mut TickDeadline::new())
+            .write(sector, buffer)
             .map_err(BlockError::Driver)
     })
 }
 
 /// Makes completed writes durable.
 pub fn flush() -> Result<(), BlockError> {
-    with_block(|block| {
-        block
-            .driver
-            .flush(&mut TickDeadline::new())
-            .map_err(BlockError::Driver)
-    })
+    with_block(|block| block.driver.flush().map_err(BlockError::Driver))
 }
 
 /// Resets and re-initializes the device after a failure.
@@ -276,13 +270,13 @@ pub fn fail_writes(fail: bool) {
     FAIL_WRITES.store(fail, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// A request of any type without the range check (test kernels).
+/// A one-sector request of any type without the range check (test kernels).
 #[cfg(feature = "test-block")]
-pub fn raw_read(kind: u32, sector: u64, sectors: usize) -> Result<(), BlockError> {
+pub fn raw_read(kind: u32, sector: u64) -> Result<(), BlockError> {
     with_block(|block| {
         block
             .driver
-            .raw_read(kind, sector, sectors, &mut TickDeadline::new())
+            .raw_read(kind, sector)
             .map_err(BlockError::Driver)
     })
 }
@@ -293,7 +287,7 @@ pub fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), BlockErr
     with_block(|block| {
         block
             .driver
-            .faulty_read(sector, fault, &mut TickDeadline::new())
+            .faulty_read(sector, fault)
             .map_err(BlockError::Driver)
     })
 }

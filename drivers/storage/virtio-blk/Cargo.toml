@@ -14,3 +14,6 @@ virtio-core = { path = "../../virtio/core" }
 
 [dev-dependencies]
 virtio-core = { path = "../../virtio/core", features = ["testing"] }
+
+[lints]
+workspace = true

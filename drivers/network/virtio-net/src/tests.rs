@@ -17,7 +17,7 @@ struct Page([u8; PAGE_SIZE]);
 enum Misbehave {
     None,
     /// Receive completions report this many extra bytes.
-    LengthOff(i64),
+    LengthOff(i32),
     /// Receive headers carry this GSO type.
     Gso(u8),
     /// Receive headers carry this `num_buffers`.
@@ -44,6 +44,25 @@ struct Queue {
     used_idx: u16,
 }
 
+/// A used element the device writes, and how far it moves the used index.
+#[derive(Clone, Copy)]
+struct Completion {
+    id: u32,
+    len: u32,
+    step: u16,
+}
+
+impl Completion {
+    /// A well-formed completion of the chain `head` with `len` bytes.
+    fn of(head: u16, len: u32) -> Self {
+        Self {
+            id: u32::from(head),
+            len,
+            step: 1,
+        }
+    }
+}
+
 struct Device {
     status: u8,
     feature_select: u32,
@@ -62,6 +81,15 @@ struct Device {
     receive_completions: usize,
     misbehave: Misbehave,
     resets: usize,
+}
+
+/// `value` converted to a narrower type the test knows it fits.
+fn narrow<T, U>(value: U) -> T
+where
+    T: TryFrom<U>,
+    T::Error: fmt::Debug,
+{
+    T::try_from(value).unwrap()
 }
 
 const NOTIFY_MULTIPLIER: u32 = 4;
@@ -127,12 +155,12 @@ impl Device {
         Some((head, self.read(at), self.read(at + 8), self.read(at + 12)))
     }
 
-    fn complete(&mut self, q: usize, id: u32, len: u32, step: u16) {
+    fn complete(&mut self, q: usize, completion: Completion) {
         let queue = self.queues[q];
         let element = queue.device + 4 + 8 * u64::from(queue.used_idx % queue.size);
-        self.write(element, id);
-        self.write(element + 4, len);
-        self.queues[q].used_idx = queue.used_idx.wrapping_add(step);
+        self.write(element, completion.id);
+        self.write(element + 4, completion.len);
+        self.queues[q].used_idx = queue.used_idx.wrapping_add(completion.step);
         self.write(queue.device + 2, self.queues[q].used_idx);
     }
 
@@ -157,7 +185,12 @@ impl Device {
             let (gso, buffers) = match self.misbehave {
                 Misbehave::Gso(value) => (value, 1),
                 Misbehave::Buffers(value) => (0, value),
-                _ => (0, 1),
+                Misbehave::None
+                | Misbehave::LengthOff(_)
+                | Misbehave::WrongId
+                | Misbehave::JumpIndex
+                | Misbehave::HoldTransmits
+                | Misbehave::InvalidFlood => (0, 1),
             };
             self.write(addr, 0u8);
             self.write(addr + 1, gso);
@@ -165,14 +198,25 @@ impl Device {
             for (index, &byte) in frame.iter().enumerate() {
                 self.write(addr + (HEADER_BYTES + index) as u64, byte);
             }
-            let used = (HEADER_BYTES + frame.len()) as i64;
-            let (id, len, step) = match self.misbehave {
-                Misbehave::LengthOff(delta) => (u32::from(head), (used + delta) as u32, 1),
-                Misbehave::WrongId => (u32::from(head) + 1000, used as u32, 1),
-                Misbehave::JumpIndex => (u32::from(head), used as u32, 40),
-                _ => (u32::from(head), used as u32, 1),
+            let used: u32 = narrow(HEADER_BYTES + frame.len());
+            let normal = Completion::of(head, used);
+            let completion = match self.misbehave {
+                Misbehave::LengthOff(delta) => Completion {
+                    len: used.wrapping_add_signed(delta),
+                    ..normal
+                },
+                Misbehave::WrongId => Completion {
+                    id: u32::from(head) + 1000,
+                    ..normal
+                },
+                Misbehave::JumpIndex => Completion { step: 40, ..normal },
+                Misbehave::None
+                | Misbehave::Gso(_)
+                | Misbehave::Buffers(_)
+                | Misbehave::HoldTransmits
+                | Misbehave::InvalidFlood => normal,
             };
-            self.complete(0, id, len, step);
+            self.complete(0, completion);
             self.receive_completions += 1;
         }
     }
@@ -186,12 +230,12 @@ impl Device {
             );
             let header: [u8; HEADER_BYTES] = core::array::from_fn(|i| self.read(addr + i as u64));
             assert_eq!(header, [0; HEADER_BYTES], "no offloads requested");
-            let frame = (HEADER_BYTES as u32..len)
+            let frame = (narrow::<u32, _>(HEADER_BYTES)..len)
                 .map(|offset| self.read(addr + u64::from(offset)))
                 .collect();
             self.sent.push(frame);
             if self.misbehave != Misbehave::HoldTransmits {
-                self.complete(1, u32::from(head), 0, 1);
+                self.complete(1, Completion::of(head, 0));
             }
         }
     }
@@ -234,7 +278,7 @@ impl Registers for Region {
         let device = self.device.borrow();
         match (self.kind, offset) {
             (Kind::Common, reg::DEVICE_FEATURE) => {
-                (device.offered >> (32 * device.feature_select)) as u32
+                narrow::<u32, _>((device.offered >> (32 * device.feature_select)) & 0xffff_ffff)
             }
             _ => 0,
         }
@@ -367,14 +411,16 @@ impl Rig {
 }
 
 fn frame(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    (0..len)
+        .map(|i| seed.wrapping_add(narrow::<u8, _>(i % 256)))
+        .collect()
 }
 
 #[test]
 fn initialization_negotiates_and_posts_every_receive_buffer() {
     let (rig, driver) = Rig::new();
     assert_eq!(driver.mac(), MAC);
-    assert_eq!(driver.free_transmit_buffers(), TX_BUFFERS as u32);
+    assert_eq!(driver.free_transmit_buffers(), narrow::<u32, _>(TX_BUFFERS));
     let device = rig.device.borrow();
     assert_eq!(
         device.accepted,
@@ -431,14 +477,14 @@ fn transmit_buffers_run_out_and_come_back() {
     let (rig, mut driver) = Rig::new();
     rig.misbehave(Misbehave::HoldTransmits);
     for index in 0..TX_BUFFERS {
-        driver.send(&frame(index as u8, 64)).unwrap();
+        driver.send(&frame(narrow(index), 64)).unwrap();
     }
     assert_eq!(driver.send(&frame(0, 64)), Err(Error::QueueFull));
     // The device completes every held chain.
     {
         let mut device = rig.device.borrow_mut();
         device.misbehave = Misbehave::None;
-        let pending: Vec<u16> = (0..TX_BUFFERS as u16).collect();
+        let pending: Vec<u16> = (0..narrow::<u16, _>(TX_BUFFERS)).collect();
         let mut heads = Vec::new();
         let queue = device.queues[1];
         for slot in &pending {
@@ -446,11 +492,14 @@ fn transmit_buffers_run_out_and_come_back() {
             heads.push(head);
         }
         for head in heads {
-            device.complete(1, u32::from(head), 0, 1);
+            device.complete(1, Completion::of(head, 0));
         }
     }
     driver.send(&frame(9, 64)).unwrap();
-    assert_eq!(driver.free_transmit_buffers(), TX_BUFFERS as u32 - 1);
+    assert_eq!(
+        driver.free_transmit_buffers(),
+        narrow::<u32, _>(TX_BUFFERS) - 1
+    );
 }
 
 #[test]
@@ -472,8 +521,8 @@ fn unread_frames_fill_the_buffers_and_the_device_holds_the_rest() {
 #[test]
 fn bad_metadata_drops_the_frame_and_keeps_the_buffer() {
     for how in [
-        Misbehave::LengthOff(-((HEADER_BYTES + 60 - MIN_FRAME + 1) as i64)),
-        Misbehave::LengthOff(-((HEADER_BYTES + 60) as i64)),
+        Misbehave::LengthOff(-narrow::<i32, _>(HEADER_BYTES + 60 - MIN_FRAME + 1)),
+        Misbehave::LengthOff(-narrow::<i32, _>(HEADER_BYTES + 60)),
         Misbehave::Gso(1),
         Misbehave::Buffers(2),
         Misbehave::Buffers(u16::MAX),
@@ -485,7 +534,7 @@ fn bad_metadata_drops_the_frame_and_keeps_the_buffer() {
         assert_eq!(driver.receive(&mut out), Ok(None), "{how:?}");
         assert_eq!(driver.stats().dropped, 1, "{how:?}");
         rig.misbehave(Misbehave::None);
-        rig.arrive((0..RX_BUFFERS as u8).map(|seed| frame(seed, 60)));
+        rig.arrive((0..narrow::<u8, _>(RX_BUFFERS)).map(|seed| frame(seed, 60)));
         // All 16 at once: reading would return buffers and hide a lost one.
         assert_eq!(driver.poll(), Ok(()), "{how:?}");
         assert_eq!(
@@ -528,7 +577,7 @@ fn a_device_that_completes_every_buffer_at_once_gets_one_batch_per_poll() {
     // them take frames again.
     rig.misbehave(Misbehave::None);
     assert_eq!(driver.poll(), Ok(()));
-    rig.arrive((0..RX_BUFFERS as u8).map(|seed| frame(seed, 60)));
+    rig.arrive((0..narrow::<u8, _>(RX_BUFFERS)).map(|seed| frame(seed, 60)));
     assert_eq!(driver.poll(), Ok(()));
     assert_eq!(driver.pending(), RX_BUFFERS);
 }
@@ -536,11 +585,11 @@ fn a_device_that_completes_every_buffer_at_once_gets_one_batch_per_poll() {
 #[test]
 fn ring_violations_reset_the_device_until_reinitialized() {
     for (how, expected) in [
-        (Misbehave::WrongId, virtio_core::Malformed::UsedId),
-        (Misbehave::JumpIndex, virtio_core::Malformed::UsedIndex),
+        (Misbehave::WrongId, Malformed::UsedId),
+        (Misbehave::JumpIndex, Malformed::UsedIndex),
         (
-            Misbehave::LengthOff((BUFFER_BYTES - HEADER_BYTES - 60 + 1) as i64),
-            virtio_core::Malformed::UsedLength,
+            Misbehave::LengthOff(narrow::<i32, _>(BUFFER_BYTES - HEADER_BYTES - 60 + 1)),
+            Malformed::UsedLength,
         ),
     ] {
         let (rig, mut driver) = Rig::new();
@@ -578,10 +627,7 @@ fn an_unset_buffer_count_means_one_buffer() {
 fn injected_faults_take_the_same_path() {
     let (_rig, mut driver) = Rig::new();
     driver.inject(Fault::BogusReceive);
-    assert_eq!(
-        driver.poll(),
-        Err(Error::Malformed(virtio_core::Malformed::UsedId))
-    );
+    assert_eq!(driver.poll(), Err(Error::Malformed(Malformed::UsedId)));
     driver.reinitialize().unwrap();
     assert_eq!(driver.poll(), Ok(()));
 }

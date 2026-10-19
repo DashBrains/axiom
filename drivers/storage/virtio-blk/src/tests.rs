@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
@@ -16,7 +17,7 @@ enum Misbehave {
     None,
     NoCompletion,
     WrongId,
-    LengthOff(i64),
+    LengthOff(i32),
     DoubleIndex,
     Status(u8),
     NoStatusWrite,
@@ -52,13 +53,27 @@ struct Device {
     handled: usize,
 }
 
+fn to_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap()
+}
+
+/// The low 32 bits of `value`.
+fn low32(value: u64) -> u32 {
+    u32::try_from(value & 0xffff_ffff).unwrap()
+}
+
+/// The low 8 bits of `value`.
+fn low_byte(value: usize) -> u8 {
+    value.to_le_bytes()[0]
+}
+
 const NOTIFY_OFF: u16 = 3;
 const MULTIPLIER: u32 = 4;
 
 impl Device {
     fn new(capacity: u64) -> Self {
-        let disk = (0..capacity as usize * SECTOR_SIZE)
-            .map(|i| (i / SECTOR_SIZE) as u8 ^ (i as u8).wrapping_mul(7))
+        let disk = (0..to_usize(capacity) * SECTOR_SIZE)
+            .map(|i| low_byte(i / SECTOR_SIZE) ^ low_byte(i).wrapping_mul(7))
             .collect();
         let mut id = [0u8; ID_BYTES];
         id[..10].copy_from_slice(b"axiom-data");
@@ -162,10 +177,10 @@ impl Device {
                 }
                 T_IN | T_OUT if !in_range => S_IOERR,
                 T_IN => {
-                    let mut position = sector as usize * SECTOR_SIZE;
+                    let mut position = to_usize(sector) * SECTOR_SIZE;
                     for &(addr, len, flags) in data {
                         assert!(flags & DESC_WRITE != 0, "read data must be device-writable");
-                        for offset in 0..len as u64 {
+                        for offset in 0..u64::from(len) {
                             self.write(addr + offset, self.disk[position]);
                             position += 1;
                         }
@@ -174,13 +189,13 @@ impl Device {
                     S_OK
                 }
                 T_OUT => {
-                    let mut position = sector as usize * SECTOR_SIZE;
+                    let mut position = to_usize(sector) * SECTOR_SIZE;
                     for &(addr, len, flags) in data {
                         assert!(
                             flags & DESC_WRITE == 0,
                             "write data must be device-readable"
                         );
-                        for offset in 0..len as u64 {
+                        for offset in 0..u64::from(len) {
                             self.disk[position] = self.read(addr + offset);
                             position += 1;
                         }
@@ -200,7 +215,13 @@ impl Device {
             match self.misbehave {
                 Misbehave::Status(value) => self.write(status_addr, value),
                 Misbehave::NoStatusWrite => {}
-                _ => self.write(status_addr, status),
+                Misbehave::None
+                | Misbehave::NoCompletion
+                | Misbehave::WrongId
+                | Misbehave::LengthOff(_)
+                | Misbehave::DoubleIndex
+                | Misbehave::IoError
+                | Misbehave::IoErrorOverlong => self.write(status_addr, status),
             }
             written += 1;
             let id = if self.misbehave == Misbehave::WrongId {
@@ -209,9 +230,17 @@ impl Device {
                 u32::from(head)
             };
             let len = match self.misbehave {
-                Misbehave::LengthOff(delta) => (written as i64 + delta) as u32,
-                Misbehave::IoErrorOverlong => (data_len + 2) as u32,
-                _ => written as u32,
+                Misbehave::LengthOff(delta) => {
+                    u32::try_from(written).unwrap().wrapping_add_signed(delta)
+                }
+                Misbehave::IoErrorOverlong => u32::try_from(data_len + 2).unwrap(),
+                Misbehave::None
+                | Misbehave::NoCompletion
+                | Misbehave::WrongId
+                | Misbehave::DoubleIndex
+                | Misbehave::Status(_)
+                | Misbehave::NoStatusWrite
+                | Misbehave::IoError => u32::try_from(written).unwrap(),
             };
             let element = self.device_area + 4 + 8 * u64::from(self.used_idx % size);
             self.write(element, id);
@@ -275,9 +304,9 @@ impl Registers for Region {
     fn read32(&self, offset: usize) -> u32 {
         let d = self.device.borrow();
         match (self.kind, offset) {
-            (Kind::Common, common::DEVICE_FEATURE) => (d.offered >> (32 * d.feature_select)) as u32,
-            (Kind::DeviceConfig, 0) => d.capacity as u32,
-            (Kind::DeviceConfig, 4) => (d.capacity >> 32) as u32,
+            (Kind::Common, common::DEVICE_FEATURE) => low32(d.offered >> (32 * d.feature_select)),
+            (Kind::DeviceConfig, 0) => low32(d.capacity),
+            (Kind::DeviceConfig, 4) => low32(d.capacity >> 32),
             _ => panic!("read32 {offset}"),
         }
     }
@@ -323,8 +352,8 @@ impl Registers for Region {
         let mut d = self.device.borrow_mut();
         let value = u64::from(value);
         match offset {
-            common::DEVICE_FEATURE_SELECT => d.feature_select = value as u32,
-            common::DRIVER_FEATURE_SELECT => d.driver_feature_select = value as u32,
+            common::DEVICE_FEATURE_SELECT => d.feature_select = low32(value),
+            common::DRIVER_FEATURE_SELECT => d.driver_feature_select = low32(value),
             common::DRIVER_FEATURE => {
                 let shift = 32 * d.driver_feature_select;
                 d.accepted = (d.accepted & !(0xffff_ffff << shift)) | (value << shift);
@@ -389,11 +418,18 @@ impl Rig {
         }
     }
 
-    fn driver(&mut self) -> Result<VirtioBlk<Region>, Error> {
+    fn driver(&mut self) -> Result<VirtioBlk<Region, Budget>, Error> {
+        self.driver_with(budget)
+    }
+
+    fn driver_with<D: Deadline>(
+        &mut self,
+        deadline: fn() -> D,
+    ) -> Result<VirtioBlk<Region, D>, Error> {
         let regions = self.regions(64, 4096);
         // SAFETY: the pages are boxed and owned by the rig, which outlives
         // the driver in every test; the device maps the same memory.
-        unsafe { VirtioBlk::new(regions, self.pages.take().unwrap()) }
+        unsafe { VirtioBlk::new(regions, self.pages.take().unwrap(), deadline) }
     }
 
     fn misbehave(&self, how: Misbehave) {
@@ -401,7 +437,7 @@ impl Rig {
     }
 
     fn disk(&self, sector: u64, len: usize) -> Vec<u8> {
-        let start = sector as usize * SECTOR_SIZE;
+        let start = to_usize(sector) * SECTOR_SIZE;
         self.device.borrow().disk[start..start + len].to_vec()
     }
 }
@@ -418,6 +454,19 @@ impl Deadline for Budget {
 
 fn budget() -> Budget {
     Budget(1000)
+}
+
+/// Polls made by `a_silent_device_times_out_and_is_reset`, its only user.
+static SILENT_POLLS: AtomicU32 = AtomicU32::new(0);
+
+/// A 50-poll budget that counts its polls in [`SILENT_POLLS`].
+struct Counted(Budget);
+
+impl Deadline for Counted {
+    fn expired(&mut self) -> bool {
+        SILENT_POLLS.fetch_add(1, Ordering::Relaxed);
+        self.0.expired()
+    }
 }
 
 #[test]
@@ -446,28 +495,23 @@ fn reads_writes_and_flushes_round_trip() {
     let mut rig = Rig::new(2048);
     let mut driver = rig.driver().unwrap();
     let mut buffer = vec![0u8; 3 * SECTOR_SIZE];
-    driver.read(10, &mut buffer, &mut budget()).unwrap();
+    driver.read(10, &mut buffer).unwrap();
     assert_eq!(buffer, rig.disk(10, buffer.len()));
 
     // The largest transfer, spanning every bounce page.
-    let pattern: Vec<u8> = (0..MAX_SECTORS as usize * SECTOR_SIZE)
-        .map(|i| (i * 13 % 251) as u8)
+    let pattern: Vec<u8> = (0..to_usize(MAX_SECTORS) * SECTOR_SIZE)
+        .map(|i| u8::try_from(i * 13 % 251).unwrap())
         .collect();
-    driver.write(100, &pattern, &mut budget()).unwrap();
+    driver.write(100, &pattern).unwrap();
     assert_eq!(rig.disk(100, pattern.len()), pattern);
-    driver.flush(&mut budget()).unwrap();
+    driver.flush().unwrap();
     let mut back = vec![0u8; pattern.len()];
-    driver.read(100, &mut back, &mut budget()).unwrap();
+    driver.read(100, &mut back).unwrap();
     assert_eq!(back, pattern);
     // The last sector.
-    driver
-        .write(2047, &pattern[..SECTOR_SIZE], &mut budget())
-        .unwrap();
+    driver.write(2047, &pattern[..SECTOR_SIZE]).unwrap();
     assert_eq!(rig.disk(2047, SECTOR_SIZE), pattern[..SECTOR_SIZE]);
-    assert_eq!(
-        &driver.device_id(&mut budget()).unwrap()[..11],
-        b"axiom-data\0"
-    );
+    assert_eq!(&driver.device_id().unwrap()[..11], b"axiom-data\0");
 }
 
 #[test]
@@ -476,35 +520,20 @@ fn ranges_and_lengths_are_checked_before_the_device_sees_anything() {
     let mut driver = rig.driver().unwrap();
     let mut sector = [0u8; SECTOR_SIZE];
     let before = driver.requests();
+    assert_eq!(driver.read(2048, &mut sector), Err(Error::OutOfRange));
     assert_eq!(
-        driver.read(2048, &mut sector, &mut budget()),
+        driver.read(2047, &mut [0u8; 2 * SECTOR_SIZE]),
         Err(Error::OutOfRange)
     );
+    assert_eq!(driver.read(u64::MAX, &mut sector), Err(Error::OutOfRange));
     assert_eq!(
-        driver.read(2047, &mut [0u8; 2 * SECTOR_SIZE], &mut budget()),
+        driver.write(u64::MAX - 1, &[0u8; 4 * SECTOR_SIZE]),
         Err(Error::OutOfRange)
     );
-    assert_eq!(
-        driver.read(u64::MAX, &mut sector, &mut budget()),
-        Err(Error::OutOfRange)
-    );
-    assert_eq!(
-        driver.write(u64::MAX - 1, &[0u8; 4 * SECTOR_SIZE], &mut budget()),
-        Err(Error::OutOfRange)
-    );
-    assert_eq!(
-        driver.read(0, &mut [], &mut budget()),
-        Err(Error::BadLength)
-    );
-    assert_eq!(
-        driver.read(0, &mut [0u8; 513], &mut budget()),
-        Err(Error::BadLength)
-    );
-    let too_long = vec![0u8; (MAX_SECTORS as usize + 1) * SECTOR_SIZE];
-    assert_eq!(
-        driver.write(0, &too_long, &mut budget()),
-        Err(Error::BadLength)
-    );
+    assert_eq!(driver.read(0, &mut []), Err(Error::BadLength));
+    assert_eq!(driver.read(0, &mut [0u8; 513]), Err(Error::BadLength));
+    let too_long = vec![0u8; (to_usize(MAX_SECTORS) + 1) * SECTOR_SIZE];
+    assert_eq!(driver.write(0, &too_long), Err(Error::BadLength));
     assert_eq!(driver.requests(), before, "nothing reached the device");
     assert_eq!(rig.device.borrow().handled, 0);
 }
@@ -515,13 +544,10 @@ fn read_only_and_flushless_devices_refuse_writes_and_flushes() {
     rig.device.borrow_mut().offered = F_VERSION_1 | F_RO;
     let mut driver = rig.driver().unwrap();
     assert!(driver.read_only());
-    assert_eq!(
-        driver.write(0, &[0u8; SECTOR_SIZE], &mut budget()),
-        Err(Error::ReadOnly)
-    );
-    assert_eq!(driver.flush(&mut budget()), Err(Error::Unsupported));
+    assert_eq!(driver.write(0, &[0u8; SECTOR_SIZE]), Err(Error::ReadOnly));
+    assert_eq!(driver.flush(), Err(Error::Unsupported));
     let mut sector = [0u8; SECTOR_SIZE];
-    driver.read(1, &mut sector, &mut budget()).unwrap();
+    driver.read(1, &mut sector).unwrap();
 }
 
 #[test]
@@ -530,23 +556,14 @@ fn device_errors_fail_the_request_but_not_the_driver() {
     let mut driver = rig.driver().unwrap();
     let mut sector = [0u8; SECTOR_SIZE];
     rig.misbehave(Misbehave::IoError);
-    assert_eq!(
-        driver.read(1, &mut sector, &mut budget()),
-        Err(Error::IoError)
-    );
+    assert_eq!(driver.read(1, &mut sector), Err(Error::IoError));
     rig.misbehave(Misbehave::None);
     assert!(!driver.failed());
-    driver.read(1, &mut sector, &mut budget()).unwrap();
+    driver.read(1, &mut sector).unwrap();
     // The device's own range check and unknown types, past the driver's.
-    assert_eq!(
-        driver.raw_read(T_IN, 64, 1, &mut budget()),
-        Err(Error::IoError)
-    );
-    assert_eq!(
-        driver.raw_read(99, 0, 1, &mut budget()),
-        Err(Error::DeviceUnsupported)
-    );
-    driver.read(2, &mut sector, &mut budget()).unwrap();
+    assert_eq!(driver.raw_read(T_IN, 64), Err(Error::IoError));
+    assert_eq!(driver.raw_read(99, 0), Err(Error::DeviceUnsupported));
+    driver.read(2, &mut sector).unwrap();
     assert_eq!(sector.to_vec(), rig.disk(2, SECTOR_SIZE));
 }
 
@@ -568,7 +585,7 @@ fn malformed_completions_reset_the_device_until_reinitialized() {
         rig.misbehave(how);
         let mut sector = [0u8; SECTOR_SIZE];
         assert_eq!(
-            driver.read(3, &mut sector, &mut budget()),
+            driver.read(3, &mut sector),
             Err(Error::Malformed(expected)),
             "{how:?}"
         );
@@ -578,13 +595,10 @@ fn malformed_completions_reset_the_device_until_reinitialized() {
             resets + 1,
             "{how:?}: the device was reset"
         );
-        assert_eq!(
-            driver.read(3, &mut sector, &mut budget()),
-            Err(Error::Failed)
-        );
+        assert_eq!(driver.read(3, &mut sector), Err(Error::Failed));
         rig.misbehave(Misbehave::None);
         driver.reinitialize().unwrap();
-        driver.read(3, &mut sector, &mut budget()).unwrap();
+        driver.read(3, &mut sector).unwrap();
         assert_eq!(sector.to_vec(), rig.disk(3, SECTOR_SIZE), "{how:?}");
     }
 }
@@ -592,38 +606,35 @@ fn malformed_completions_reset_the_device_until_reinitialized() {
 #[test]
 fn a_silent_device_times_out_and_is_reset() {
     let mut rig = Rig::new(64);
-    let mut driver = rig.driver().unwrap();
+    let mut driver = rig.driver_with(|| Counted(Budget(50))).unwrap();
     rig.misbehave(Misbehave::NoCompletion);
-    let mut deadline = Budget(50);
     let mut sector = [0u8; SECTOR_SIZE];
+    assert_eq!(driver.read(0, &mut sector), Err(Error::Timeout));
     assert_eq!(
-        driver.read(0, &mut sector, &mut deadline),
-        Err(Error::Timeout)
+        SILENT_POLLS.load(Ordering::Relaxed),
+        50,
+        "polled until the deadline"
     );
-    assert_eq!(deadline.0, 0, "polled until the deadline");
     assert!(driver.failed());
     assert_eq!(rig.device.borrow().status, 0, "reset");
     rig.misbehave(Misbehave::None);
     driver.reinitialize().unwrap();
-    driver.read(0, &mut sector, &mut budget()).unwrap();
+    driver.read(0, &mut sector).unwrap();
 }
 
 #[test]
 fn injected_faults_take_the_same_paths() {
     let mut rig = Rig::new(64);
     let mut driver = rig.driver().unwrap();
-    assert_eq!(
-        driver.faulty_read(1, Fault::NoNotify, &mut Budget(20)),
-        Err(Error::Timeout)
-    );
+    assert_eq!(driver.faulty_read(1, Fault::NoNotify), Err(Error::Timeout));
     driver.reinitialize().unwrap();
     assert_eq!(
-        driver.faulty_read(1, Fault::BogusCompletion, &mut budget()),
+        driver.faulty_read(1, Fault::BogusCompletion),
         Err(Error::Malformed(Malformed::UsedId))
     );
     driver.reinitialize().unwrap();
     assert_eq!(
-        driver.faulty_read(64, Fault::NoNotify, &mut budget()),
+        driver.faulty_read(64, Fault::NoNotify),
         Err(Error::OutOfRange)
     );
 }
@@ -633,10 +644,10 @@ fn ring_indices_wrap_around() {
     let mut rig = Rig::new(64);
     let mut driver = rig.driver().unwrap();
     for _ in 0..(u32::from(u16::MAX) + 300) {
-        driver.flush(&mut budget()).unwrap();
+        driver.flush().unwrap();
     }
     let mut sector = [0u8; SECTOR_SIZE];
-    driver.read(5, &mut sector, &mut budget()).unwrap();
+    driver.read(5, &mut sector).unwrap();
     assert_eq!(sector.to_vec(), rig.disk(5, SECTOR_SIZE));
 }
 
@@ -689,12 +700,12 @@ fn bad_regions_are_refused() {
     let mut rig = Rig::new(64);
     let regions = rig.regions(32, 4096);
     // SAFETY: as in `Rig::driver`.
-    let short_common = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap()) };
+    let short_common = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), budget) };
     assert_eq!(short_common.err(), Some(Error::BadRegion));
     let mut rig = Rig::new(64);
     let regions = rig.regions(64, 12); // the notify slot is at 12..14
     // SAFETY: as above.
-    let short_notify = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap()) };
+    let short_notify = unsafe { VirtioBlk::new(regions, rig.pages.take().unwrap(), budget) };
     assert_eq!(short_notify.err(), Some(Error::BadRegion));
 }
 

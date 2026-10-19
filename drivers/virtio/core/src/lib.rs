@@ -1,6 +1,6 @@
-//! The parts of a VirtIO 1.x driver that do not depend on the device (M19;
-//! ADR 0016, ADR 0022): the modern PCI transport and the split virtqueue,
-//! shared by `virtio-blk` and `virtio-net`.
+//! The parts of a VirtIO 1.x driver that do not depend on the device: the
+//! modern PCI transport and the split virtqueue, shared by `virtio-blk` and
+//! `virtio-net`.
 //!
 //! - **Transport:** the platform maps the device's capability regions and
 //!   hands them over as [`Registers`] (volatile MMIO in the kernel, a
@@ -19,7 +19,11 @@
 //!   [`dma`] are `unsafe` and require that contract.
 
 #![cfg_attr(not(test), no_std)]
+#![expect(unsafe_code, reason = "volatile access to driver-owned DMA pages")]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+use core::fmt;
+use core::num::NonZeroU64;
 use core::sync::atomic::{Ordering, fence};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -115,10 +119,8 @@ impl Capability {
     /// one, or a BAR index above 5.
     pub fn parse(dwords: [u32; 5]) -> Option<Self> {
         let [first, second, offset, length, multiplier] = dwords;
-        let vendor = first as u8;
-        let cap_len = (first >> 16) as u8;
-        let cfg_type = (first >> 24) as u8;
-        let bar = second as u8;
+        let [vendor, _, cap_len, cfg_type] = first.to_le_bytes();
+        let [bar, ..] = second.to_le_bytes();
         if vendor != 0x09 || cap_len < 16 || bar > 5 {
             return None;
         }
@@ -142,10 +144,12 @@ impl Capability {
     /// `bar_size` bytes and is at least `minimum` bytes long.
     pub fn region_in(&self, bar_size: u64, minimum: usize) -> Option<(u64, usize)> {
         let end = u64::from(self.offset).checked_add(u64::from(self.length))?;
-        if end > bar_size || (self.length as usize) < minimum {
+        let length = usize::try_from(self.length).ok()?;
+        if end > bar_size || length < minimum {
             return None;
         }
-        Some((u64::from(self.offset), self.length as usize))
+
+        Some((u64::from(self.offset), length))
     }
 }
 
@@ -181,6 +185,23 @@ pub enum SetupError {
     DeviceFailed,
 }
 
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::BadRegion => "a device region is too small or the notify location is outside it",
+            Self::ResetTimeout => "the device did not finish a reset",
+            Self::NotModern => "the device lacks VIRTIO_F_VERSION_1",
+            Self::FeaturesRejected => "the device refused the negotiated features",
+            Self::BadQueue => "a queue is missing or too small",
+            Self::UnstableConfig => "the device configuration kept changing while being read",
+            Self::DeviceFailed => "the device reported NEEDS_RESET or FAILED during setup",
+        };
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for SetupError {}
+
 /// The modern PCI transport over a device's mapped regions.
 pub struct Transport<R: Registers> {
     regions: Regions<R>,
@@ -188,6 +209,10 @@ pub struct Transport<R: Registers> {
 
 impl<R: Registers> Transport<R> {
     /// Checks the regions' sizes (`device_config` bytes of device config).
+    ///
+    /// # Errors
+    ///
+    /// `BadRegion` if the common region or the device region is too small.
     pub fn new(regions: Regions<R>, device_config: usize) -> Result<Self, SetupError> {
         if regions.common.size() < common::LENGTH || regions.device.size() < device_config {
             return Err(SetupError::BadRegion);
@@ -209,6 +234,10 @@ impl<R: Registers> Transport<R> {
 
     /// Writes 0 to the status and waits for the device to finish its
     /// reset; after this the device no longer touches the queues.
+    ///
+    /// # Errors
+    ///
+    /// `ResetTimeout` if the status does not read 0 within the poll bound.
     pub fn reset(&self) -> Result<(), SetupError> {
         self.set_status(0);
         for _ in 0..RESET_POLLS {
@@ -227,6 +256,11 @@ impl<R: Registers> Transport<R> {
 
     /// Acknowledges the device and negotiates the `supported` features it
     /// offers (`VIRTIO_F_VERSION_1` is required). Returns the accepted set.
+    ///
+    /// # Errors
+    ///
+    /// `NotModern` if the device does not offer `VIRTIO_F_VERSION_1`;
+    /// `FeaturesRejected` if it clears `FEATURES_OK`.
     pub fn negotiate(&self, supported: u64) -> Result<u64, SetupError> {
         let common = &self.regions.common;
         self.set_status(STATUS_ACKNOWLEDGE);
@@ -240,10 +274,11 @@ impl<R: Registers> Transport<R> {
             return Err(SetupError::NotModern);
         }
         let features = offered & (supported | F_VERSION_1);
+        let (features_low, features_high) = halves(features);
         common.write32(common::DRIVER_FEATURE_SELECT, 0);
-        common.write32(common::DRIVER_FEATURE, features as u32);
+        common.write32(common::DRIVER_FEATURE, features_low);
         common.write32(common::DRIVER_FEATURE_SELECT, 1);
-        common.write32(common::DRIVER_FEATURE, (features >> 32) as u32);
+        common.write32(common::DRIVER_FEATURE, features_high);
         self.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
         if self.status() & STATUS_FEATURES_OK == 0 {
             return Err(SetupError::FeaturesRejected);
@@ -251,16 +286,23 @@ impl<R: Registers> Transport<R> {
         Ok(features)
     }
 
-    /// Sets queue `index` up in `page` with the largest power-of-two size
-    /// within the device's maximum and `limit`, at least `minimum`.
+    /// Sets queue `queue.index` up in `queue.page` with the largest
+    /// power-of-two size within the device's maximum and `queue.limit`, at
+    /// least `queue.minimum`.
     /// Returns the size and the queue's notify offset.
-    pub fn setup_queue(
-        &self,
-        index: u16,
-        limit: u16,
-        minimum: u16,
-        page: DmaPage,
-    ) -> Result<(u16, usize), SetupError> {
+    ///
+    /// # Errors
+    ///
+    /// `BadQueue` if the device has no such queue or offers one smaller than
+    /// `minimum`; `BadRegion` if the queue's notify location falls outside
+    /// the notify region.
+    pub fn setup_queue(&self, queue: &QueueSetup) -> Result<(u16, usize), SetupError> {
+        let QueueSetup {
+            index,
+            limit,
+            minimum,
+            page,
+        } = *queue;
         let common = &self.regions.common;
         if common.read16(common::NUM_QUEUES) <= index {
             return Err(SetupError::BadQueue);
@@ -274,8 +316,10 @@ impl<R: Registers> Transport<R> {
         if size < minimum {
             return Err(SetupError::BadQueue);
         }
+        let multiplier =
+            usize::try_from(self.regions.notify_multiplier).map_err(|_| SetupError::BadRegion)?;
         let notify = usize::from(common.read16(common::QUEUE_NOTIFY_OFF))
-            .checked_mul(self.regions.notify_multiplier as usize)
+            .checked_mul(multiplier)
             .filter(|&offset| {
                 offset
                     .checked_add(2)
@@ -291,6 +335,10 @@ impl<R: Registers> Transport<R> {
     }
 
     /// Marks the driver ready (`DRIVER_OK`), and checks the device agrees.
+    ///
+    /// # Errors
+    ///
+    /// `DeviceFailed` if the device reports `NEEDS_RESET` or `FAILED`.
     pub fn ready(&self) -> Result<(), SetupError> {
         let status = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
         self.set_status(status | STATUS_DRIVER_OK);
@@ -302,6 +350,10 @@ impl<R: Registers> Transport<R> {
 
     /// Reads device configuration with `read`, retrying while the config
     /// generation changes underneath.
+    ///
+    /// # Errors
+    ///
+    /// `UnstableConfig` if the generation changed on every attempt.
     pub fn read_config<T>(&self, read: impl Fn(&R) -> T) -> Result<T, SetupError> {
         let common = &self.regions.common;
         for _ in 0..CONFIG_RETRIES {
@@ -321,9 +373,20 @@ impl<R: Registers> Transport<R> {
     }
 }
 
+/// The low and high 32 bits of `value`.
+fn halves(value: u64) -> (u32, u32) {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+
+    (
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    )
+}
+
 fn write64(registers: &impl Registers, offset: usize, value: u64) {
-    registers.write32(offset, value as u32);
-    registers.write32(offset + 4, (value >> 32) as u32);
+    let (low, high) = halves(value);
+    registers.write32(offset, low);
+    registers.write32(offset + 4, high);
 }
 
 /// One buffer of a descriptor chain.
@@ -333,6 +396,19 @@ pub struct Buffer {
     pub len: u32,
     /// The device writes it (otherwise it reads it).
     pub device_writes: bool,
+}
+
+/// The queue [`Transport::setup_queue`] sets up.
+#[derive(Clone, Copy)]
+pub struct QueueSetup {
+    /// The queue's number on the device.
+    pub index: u16,
+    /// The most entries the driver wants.
+    pub limit: u16,
+    /// The fewest entries the driver can work with.
+    pub minimum: u16,
+    /// The page that holds the queue's rings.
+    pub page: DmaPage,
 }
 
 /// A completed chain: its head, and the bytes the device says it wrote.
@@ -346,6 +422,14 @@ pub struct Used {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
+impl fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no free descriptors for the chain")
+    }
+}
+
+impl core::error::Error for QueueFull {}
+
 /// How a used element broke the protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
@@ -357,6 +441,38 @@ pub enum Malformed {
     UsedLength,
 }
 
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::UsedIndex => "the used index advanced past the chains in flight",
+            Self::UsedId => "the used element names no chain in flight",
+            Self::UsedLength => "the used length exceeds what the device may write",
+        };
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for Malformed {}
+
+/// One descriptor-table entry, as the device reads it.
+struct Descriptor {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+/// A chain handed to the device and not yet completed.
+#[derive(Clone, Copy)]
+struct Chain {
+    /// How many bytes the device may write.
+    writable: u32,
+    /// The chain's descriptors (bit per index). Never empty, which lets
+    /// `Option<Chain>` use the zero niche and keeps a queue small enough
+    /// to build on a kernel stack.
+    descriptors: NonZeroU64,
+}
+
 /// A split virtqueue with several chains in flight.
 pub struct SplitQueue {
     page: DmaPage,
@@ -365,12 +481,9 @@ pub struct SplitQueue {
     last_used: u16,
     /// Free descriptors (bit per index; `size <= 64`).
     free: u64,
-    /// Driver-side copy of each descriptor's `next`.
-    next: [u16; MAX_QUEUE as usize],
-    /// For each chain head in flight: how many bytes the device may write.
-    writable: [Option<u32>; MAX_QUEUE as usize],
-    /// For each chain head in flight: its descriptor count.
-    lengths: [u16; MAX_QUEUE as usize],
+    /// For each chain head in flight: the chain. Kept in driver memory, so
+    /// the device-visible descriptor table is never read back.
+    chains: [Option<Chain>; MAX_QUEUE as usize],
     in_flight: u16,
 }
 
@@ -397,9 +510,7 @@ impl SplitQueue {
             } else {
                 (1u64 << size) - 1
             },
-            next: [0; MAX_QUEUE as usize],
-            writable: [None; MAX_QUEUE as usize],
-            lengths: [0; MAX_QUEUE as usize],
+            chains: [None; MAX_QUEUE as usize],
             in_flight: 0,
         }
     }
@@ -419,60 +530,79 @@ impl SplitQueue {
 
     /// Publishes a chain of `buffers` (not empty) to the device and returns
     /// its head. The caller notifies.
+    ///
+    /// # Errors
+    ///
+    /// `QueueFull` if `buffers` is empty or longer than the free descriptors.
     pub fn add(&mut self, buffers: &[Buffer]) -> Result<u16, QueueFull> {
-        if buffers.is_empty() || buffers.len() > self.free.count_ones() as usize {
+        if buffers.len() > self.free.count_ones() as usize {
             return Err(QueueFull);
         }
-        let mut indices = [0u16; MAX_QUEUE as usize];
-        let mut free = self.free;
-        for slot in indices.iter_mut().take(buffers.len()) {
-            let index = free.trailing_zeros() as u16;
-            free &= !(1u64 << index);
-            *slot = index;
-        }
-        self.free = free;
+
+        // No descriptors taken means `buffers` is empty.
+        let Some(descriptors) = NonZeroU64::new(self.take_descriptors(buffers.len())) else {
+            return Err(QueueFull);
+        };
+        let head = lowest_index(descriptors.get());
+        let mut pending = descriptors.get();
         let mut writable = 0u32;
-        for (position, buffer) in buffers.iter().enumerate() {
-            let index = indices[position];
-            let last = position + 1 == buffers.len();
-            let next = if last { 0 } else { indices[position + 1] };
-            let mut flags = if last { 0 } else { DESC_NEXT };
+        for buffer in buffers {
+            let index = lowest_index(pending);
+            pending &= pending - 1;
+
+            let mut flags = 0;
+            let mut next = 0;
+            if pending != 0 {
+                flags |= DESC_NEXT;
+                next = lowest_index(pending);
+            }
             if buffer.device_writes {
                 flags |= DESC_WRITE;
                 writable = writable.saturating_add(buffer.len);
             }
-            self.next[usize::from(index)] = next;
-            let at = DESC + 16 * usize::from(index);
-            // SAFETY: `new`'s contract; `at` stays inside the descriptor
-            // table, which holds `MAX_QUEUE` entries.
-            unsafe {
-                dma::write64(self.page, at, buffer.addr);
-                dma::write32(self.page, at + 8, buffer.len);
-                dma::write16(self.page, at + 12, flags);
-                dma::write16(self.page, at + 14, next);
-            }
+            self.write_descriptor(
+                index,
+                &Descriptor {
+                    addr: buffer.addr,
+                    len: buffer.len,
+                    flags,
+                    next,
+                },
+            );
         }
-        let head = indices[0];
-        self.writable[usize::from(head)] = Some(writable);
-        self.lengths[usize::from(head)] = buffers.len() as u16;
+
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`head` is a bit index of the 64-bit free mask, below MAX_QUEUE"
+        )]
+        {
+            self.chains[usize::from(head)] = Some(Chain {
+                writable,
+                descriptors,
+            });
+        }
         self.in_flight += 1;
+
         // Publish the head, then the index.
         let slot = AVAIL + 4 + 2 * usize::from(self.avail_idx % self.size);
-        // SAFETY: as above; the slot is inside the available ring.
-        unsafe { dma::write16(self.page, slot, head) };
+        self.write16(slot, head);
         fence(Ordering::SeqCst);
         self.avail_idx = self.avail_idx.wrapping_add(1);
-        // SAFETY: as above.
-        unsafe { dma::write16(self.page, AVAIL + 2, self.avail_idx) };
+        self.write16(AVAIL + 2, self.avail_idx);
         fence(Ordering::SeqCst);
         Ok(head)
     }
 
     /// The next completed chain, validated, with its descriptors freed;
     /// `None` if the device completed nothing new.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed` if the used index advanced past the chains in flight, the
+    /// element names no chain in flight, or its length exceeds what the
+    /// device may write. The queue is then unusable until re-created.
     pub fn used(&mut self) -> Result<Option<Used>, Malformed> {
-        // SAFETY: `new`'s contract.
-        let used_idx = unsafe { dma::read16(self.page, USED + 2) };
+        let used_idx = self.read16(USED + 2);
         if used_idx == self.last_used {
             return Ok(None);
         }
@@ -480,33 +610,24 @@ impl SplitQueue {
         if used_idx.wrapping_sub(self.last_used) > self.in_flight {
             return Err(Malformed::UsedIndex);
         }
+
         let element = USED + 4 + 8 * usize::from(self.last_used % self.size);
-        // SAFETY: as above; the element is inside the used ring.
-        let (id, len) = unsafe {
-            (
-                dma::read32(self.page, element),
-                dma::read32(self.page, element + 4),
-            )
-        };
-        let head = u16::try_from(id)
-            .ok()
-            .filter(|&head| head < self.size)
+        let id = self.read32(element);
+        let len = self.read32(element + 4);
+        let head = u16::try_from(id).map_err(|_| Malformed::UsedId)?;
+        let slot = self
+            .chains
+            .get_mut(usize::from(head))
             .ok_or(Malformed::UsedId)?;
-        let writable = self.writable[usize::from(head)].ok_or(Malformed::UsedId)?;
-        if len > writable {
+        let chain = (*slot).ok_or(Malformed::UsedId)?;
+        if len > chain.writable {
             return Err(Malformed::UsedLength);
         }
+
+        *slot = None;
         self.last_used = self.last_used.wrapping_add(1);
-        self.writable[usize::from(head)] = None;
         self.in_flight -= 1;
-        // Free the chain, following the driver's own copy of the links (the
-        // device-visible table is never read back).
-        let mut index = head;
-        for _ in 0..self.lengths[usize::from(head)] {
-            self.free |= 1u64 << index;
-            index = self.next[usize::from(index)];
-        }
-        self.lengths[usize::from(head)] = 0;
+        self.free |= chain.descriptors.get();
         Ok(Some(Used { head, len }))
     }
 
@@ -515,15 +636,69 @@ impl SplitQueue {
     #[cfg(any(test, feature = "testing"))]
     pub fn forge_used(&mut self, id: u32, len: u32) {
         let element = USED + 4 + 8 * usize::from(self.last_used % self.size);
-        // SAFETY: `new`'s contract; the element is inside the used ring.
-        unsafe {
-            dma::write32(self.page, element, id);
-            dma::write32(self.page, element + 4, len);
-        }
+        self.write32(element, id);
+        self.write32(element + 4, len);
         fence(Ordering::SeqCst);
-        // SAFETY: as above.
-        unsafe { dma::write16(self.page, USED + 2, self.last_used.wrapping_add(1)) };
+        self.write16(USED + 2, self.last_used.wrapping_add(1));
     }
+
+    /// Takes the `count` lowest free descriptors (at most the free ones).
+    fn take_descriptors(&mut self, count: usize) -> u64 {
+        let mut taken = 0;
+        for _ in 0..count {
+            let lowest = self.free & self.free.wrapping_neg();
+            self.free &= !lowest;
+            taken |= lowest;
+        }
+
+        taken
+    }
+
+    fn write_descriptor(&self, index: u16, descriptor: &Descriptor) {
+        let at = DESC + 16 * usize::from(index);
+        self.write64(at, descriptor.addr);
+        self.write32(at + 8, descriptor.len);
+        self.write16(at + 12, descriptor.flags);
+        self.write16(at + 14, descriptor.next);
+    }
+
+    // The accessors below are safe because `new`'s contract makes
+    // `self.page` a mapped page the queue owns exclusively, and every
+    // caller passes an aligned offset inside the descriptor table or a ring,
+    // which fit the page for every size up to `MAX_QUEUE`.
+
+    fn read16(&self, offset: usize) -> u16 {
+        // SAFETY: the queue's page, device-shared and volatile; see above.
+        unsafe { dma::read16(self.page, offset) }
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: the queue's page, device-shared and volatile; see above.
+        unsafe { dma::read32(self.page, offset) }
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        // SAFETY: the queue's page, device-shared and volatile; see above.
+        unsafe { dma::write16(self.page, offset, value) }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: the queue's page, device-shared and volatile; see above.
+        unsafe { dma::write32(self.page, offset, value) }
+    }
+
+    fn write64(&self, offset: usize, value: u64) {
+        // SAFETY: the queue's page, device-shared and volatile; see above.
+        unsafe { dma::write64(self.page, offset, value) }
+    }
+}
+
+/// The index of the lowest set bit of a descriptor mask, which is below 64
+/// when the mask is not empty.
+fn lowest_index(mask: u64) -> u16 {
+    let [index, ..] = mask.trailing_zeros().to_le_bytes();
+
+    u16::from(index)
 }
 
 /// Volatile access to driver-owned DMA pages.
@@ -537,8 +712,8 @@ pub mod dma {
     use super::{DmaPage, PAGE_SIZE};
 
     fn at<T>(page: DmaPage, offset: usize) -> *mut T {
-        debug_assert!(offset + core::mem::size_of::<T>() <= PAGE_SIZE);
-        debug_assert!(offset.is_multiple_of(core::mem::align_of::<T>()));
+        debug_assert!(offset + size_of::<T>() <= PAGE_SIZE);
+        debug_assert!(offset.is_multiple_of(align_of::<T>()));
         page.virt.wrapping_add(offset).cast()
     }
 

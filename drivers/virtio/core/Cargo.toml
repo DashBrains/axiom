@@ -10,3 +10,6 @@ description = "VirtIO 1.x modern PCI transport and split virtqueue shared by Axi
 testing = []
 
 [dependencies]
+
+[lints]
+workspace = true
