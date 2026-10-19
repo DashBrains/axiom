@@ -7,3 +7,6 @@ description = "no_std VFS protocol, path normalization, and bounded RAM file sys
 
 [dependencies]
 abi = { path = "../../../protocols/kernel-abi" }
+
+[lints]
+workspace = true

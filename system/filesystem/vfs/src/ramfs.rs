@@ -1,5 +1,5 @@
 //! A bounded in-memory file system: prototype scaffolding behind the
-//! [`FileSystem`] protocol (ADR 0013).
+//! [`FileSystem`] protocol.
 //!
 //! - **Nodes:** a fixed-capacity table of generation-checked slots. A slot
 //!   whose generation would wrap is retired.
@@ -18,7 +18,7 @@ use abi::AxiomError;
 use abi::fs::MAX_NAME;
 
 use crate::path::is_valid_name;
-use crate::{FileSystem, NodeId, NodeKind, Stat};
+use crate::{EntryName, FileSystem, NodeId, NodeKind, Position, Stat};
 
 /// Bytes per file data block.
 pub const BLOCK_SIZE: usize = 4096;
@@ -128,26 +128,45 @@ fn id(index: usize, generation: u16) -> NodeId {
 }
 
 fn split(id: NodeId) -> (usize, u16) {
-    let raw = id.to_raw();
-    if raw >> 32 != 0 {
+    let [index0, index1, generation0, generation1, 0, 0, 0, 0] = id.to_raw().to_le_bytes() else {
         // Not an id this file system made: no slot matches generation 0.
         return (usize::MAX, 0);
-    }
-    ((raw & 0xffff) as usize, (raw >> 16) as u16)
+    };
+    (
+        usize::from(u16::from_le_bytes([index0, index1])),
+        u16::from_le_bytes([generation0, generation1]),
+    )
 }
 
 fn search(entries: &[Entry], name: &str) -> Result<usize, usize> {
     entries.binary_search_by(|entry| entry.name.as_bytes().cmp(name.as_bytes()))
 }
 
-/// Block index range `[first, last]` covering `[offset, end)`, `end > offset`.
-fn block_range(offset: u64, end: u64) -> (usize, usize) {
+/// A byte count or position within one block, or a block index, as a
+/// `usize`. Only a target with smaller pointers than the file-size limit
+/// could fail.
+fn to_usize(value: u64) -> Result<usize, AxiomError> {
+    usize::try_from(value).map_err(|_| AxiomError::NoSpace)
+}
+
+/// The block holding byte `position` and the byte's offset within it.
+fn locate(position: u64) -> Result<(usize, usize), AxiomError> {
     let block = BLOCK_SIZE as u64;
-    ((offset / block) as usize, ((end - 1) / block) as usize)
+    Ok((to_usize(position / block)?, to_usize(position % block)?))
+}
+
+/// Block index range `[first, last]` covering `[offset, end)`, `end > offset`.
+fn block_range(offset: u64, end: u64) -> Result<(usize, usize), AxiomError> {
+    Ok((locate(offset)?.0, locate(end - 1)?.0))
 }
 
 impl RamFs {
     /// An empty file system: just the root directory.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if `limits.nodes` is 0 or more than `u16::MAX`, and
+    /// `OutOfMemory` if the node table cannot be reserved.
     pub fn new(limits: Limits) -> Result<Self, AxiomError> {
         if limits.nodes == 0 || limits.nodes > usize::from(u16::MAX) {
             return Err(AxiomError::InvalidArgument);
@@ -328,12 +347,8 @@ impl RamFs {
         Ok(position)
     }
 
-    fn create_node(
-        &mut self,
-        dir: NodeId,
-        name: &str,
-        kind: NodeKind,
-    ) -> Result<NodeId, AxiomError> {
+    fn create_node(&mut self, at: EntryName<'_>, kind: NodeKind) -> Result<NodeId, AxiomError> {
+        let EntryName { dir, name } = at;
         let entry_name = Name::new(name).ok_or(AxiomError::InvalidPath)?;
         let position = self.prepare_insert(dir, name)?;
         let body = match kind {
@@ -359,7 +374,8 @@ impl RamFs {
     }
 
     /// Removes the entry `name` from `dir` if its node has `kind`.
-    fn remove(&mut self, dir: NodeId, name: &str, kind: NodeKind) -> Result<(), AxiomError> {
+    fn remove(&mut self, at: EntryName<'_>, kind: NodeKind) -> Result<(), AxiomError> {
+        let EntryName { dir, name } = at;
         if !is_valid_name(name) {
             return Err(AxiomError::InvalidPath);
         }
@@ -402,6 +418,10 @@ impl RamFs {
     /// Verifies the whole structure: usage counts, sorted unique entries,
     /// one entry per linked node, parent pointers, and zeroed bytes past
     /// every file's end. For tests and diagnostics; allocates.
+    ///
+    /// # Errors
+    ///
+    /// A description of the first inconsistency found.
     pub fn check(&self) -> Result<(), &'static str> {
         let mut named = vec![0u32; self.slots.len()];
         let mut usage = Usage::default();
@@ -430,11 +450,12 @@ impl RamFs {
                             return Err("a block has the wrong length");
                         }
                         let start = (number * BLOCK_SIZE) as u64;
-                        let live = size.saturating_sub(start).min(BLOCK_SIZE as u64) as usize;
-                        if block
-                            .get(live..)
-                            .is_some_and(|tail| tail.iter().any(|&b| b != 0))
-                        {
+                        let positions = start..;
+                        let past_end = block
+                            .iter()
+                            .zip(positions)
+                            .any(|(&byte, position)| position >= *size && byte != 0);
+                        if past_end {
                             return Err("bytes past the end of a file are not zero");
                         }
                     }
@@ -444,10 +465,10 @@ impl RamFs {
                     if entries.len() > self.limits.entries_per_directory {
                         return Err("a directory exceeds the entry limit");
                     }
-                    if entries
-                        .windows(2)
-                        .any(|pair| pair[0].name.as_bytes() >= pair[1].name.as_bytes())
-                    {
+                    let sorted_and_unique = entries.is_sorted_by(|before, after| {
+                        before.name.as_bytes() < after.name.as_bytes()
+                    });
+                    if !sorted_and_unique {
                         return Err("directory entries are not sorted and unique");
                     }
                     if this != self.root && node.linked {
@@ -538,17 +559,16 @@ impl FileSystem for RamFs {
         })
     }
 
-    fn read(&self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, AxiomError> {
-        let Body::File { size, blocks } = &self.node(node)?.body else {
+    fn read(&self, at: Position, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+        let Body::File { size, blocks } = &self.node(at.node)?.body else {
             return Err(AxiomError::IsDirectory);
         };
-        let available = size.saturating_sub(offset);
-        let count = (buffer.len() as u64).min(available) as usize;
+
+        let available = usize::try_from(size.saturating_sub(at.offset)).unwrap_or(usize::MAX);
+        let count = buffer.len().min(available);
         let mut done = 0;
         while done < count {
-            let position = offset + done as u64;
-            let block = (position / BLOCK_SIZE as u64) as usize;
-            let within = (position % BLOCK_SIZE as u64) as usize;
+            let (block, within) = locate(at.offset + done as u64)?;
             let take = (BLOCK_SIZE - within).min(count - done);
             let out = buffer
                 .get_mut(done..done + take)
@@ -569,18 +589,21 @@ impl FileSystem for RamFs {
 
     fn readdir(
         &self,
-        dir: NodeId,
-        index: usize,
+        at: Position,
         name: &mut [u8],
     ) -> Result<Option<(NodeKind, usize)>, AxiomError> {
-        let entries = match self.node(dir)? {
+        let entries = match self.node(at.node)? {
             Node {
                 body: Body::Directory { entries, .. },
                 ..
             } => entries,
             _ => return Err(AxiomError::NotDirectory),
         };
-        let Some(entry) = entries.get(index) else {
+
+        let Some(entry) = usize::try_from(at.offset)
+            .ok()
+            .and_then(|index| entries.get(index))
+        else {
             return Ok(None);
         };
         let bytes = entry.name.as_bytes();
@@ -591,14 +614,15 @@ impl FileSystem for RamFs {
     }
 
     fn create(&mut self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
-        self.create_node(dir, name, NodeKind::File)
+        self.create_node(EntryName::new(dir, name), NodeKind::File)
     }
 
     fn mkdir(&mut self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
-        self.create_node(dir, name, NodeKind::Directory)
+        self.create_node(EntryName::new(dir, name), NodeKind::Directory)
     }
 
-    fn write(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, AxiomError> {
+    fn write(&mut self, at: Position, data: &[u8]) -> Result<usize, AxiomError> {
+        let Position { node, offset } = at;
         let limits = self.limits;
         let used = self.usage.data_bytes;
         let Body::File { size, blocks } = &mut self.node_mut(node)?.body else {
@@ -607,11 +631,12 @@ impl FileSystem for RamFs {
         if data.is_empty() {
             return Ok(0);
         }
+
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|&end| end <= limits.file_size)
             .ok_or(AxiomError::NoSpace)?;
-        let (first, last) = block_range(offset, end);
+        let (first, last) = block_range(offset, end)?;
         let missing = (first..=last)
             .filter(|&block| blocks.get(block).is_none_or(Option::is_none))
             .count();
@@ -619,6 +644,7 @@ impl FileSystem for RamFs {
         if used + added > limits.data_bytes {
             return Err(AxiomError::NoSpace);
         }
+
         // Allocate everything before changing anything.
         let mut fresh: Vec<Vec<u8>> = Vec::new();
         fresh
@@ -638,6 +664,7 @@ impl FileSystem for RamFs {
                 .map_err(|_| AxiomError::OutOfMemory)?;
             blocks.resize_with(last + 1, || None);
         }
+
         let mut copied = 0;
         for block in first..=last {
             let slot = blocks.get_mut(block).ok_or(AxiomError::InvalidArgument)?;
@@ -647,12 +674,13 @@ impl FileSystem for RamFs {
             let Some(target) = slot else {
                 return Err(AxiomError::OutOfMemory);
             };
+
             let block_start = (block * BLOCK_SIZE) as u64;
-            let from = offset.max(block_start) - block_start;
-            let to = end.min(block_start + BLOCK_SIZE as u64) - block_start;
-            let take = (to - from) as usize;
+            let from = to_usize(offset.max(block_start) - block_start)?;
+            let to = to_usize(end.min(block_start + BLOCK_SIZE as u64) - block_start)?;
+            let take = to - from;
             target
-                .get_mut(from as usize..to as usize)
+                .get_mut(from..to)
                 .ok_or(AxiomError::InvalidArgument)?
                 .copy_from_slice(
                     data.get(copied..copied + take)
@@ -673,10 +701,10 @@ impl FileSystem for RamFs {
             return Err(AxiomError::IsDirectory);
         };
         if new_size < *size {
-            let keep = new_size.div_ceil(BLOCK_SIZE as u64) as usize;
+            let (whole_blocks, within) = locate(new_size)?;
+            let keep = whole_blocks + usize::from(within != 0);
             let freed = blocks.iter().skip(keep).flatten().count() as u64;
             blocks.truncate(keep);
-            let within = (new_size % BLOCK_SIZE as u64) as usize;
             if within != 0
                 && let Some(Some(last)) = blocks.last_mut()
                 && let Some(tail) = last.get_mut(within..)
@@ -693,20 +721,23 @@ impl FileSystem for RamFs {
     }
 
     fn unlink(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
-        self.remove(dir, name, NodeKind::File)
+        self.remove(EntryName::new(dir, name), NodeKind::File)
     }
 
     fn rmdir(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
-        self.remove(dir, name, NodeKind::Directory)
+        self.remove(EntryName::new(dir, name), NodeKind::Directory)
     }
 
-    fn rename(
-        &mut self,
-        from_dir: NodeId,
-        from_name: &str,
-        to_dir: NodeId,
-        to_name: &str,
-    ) -> Result<(), AxiomError> {
+    fn rename(&mut self, from: EntryName<'_>, to: EntryName<'_>) -> Result<(), AxiomError> {
+        let EntryName {
+            dir: from_dir,
+            name: from_name,
+        } = from;
+        let EntryName {
+            dir: to_dir,
+            name: to_name,
+        } = to;
+
         let to_entry_name = Name::new(to_name).ok_or(AxiomError::InvalidPath)?;
         if !is_valid_name(from_name) {
             return Err(AxiomError::InvalidPath);

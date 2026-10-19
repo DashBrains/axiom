@@ -28,7 +28,7 @@ impl Disk for MemDisk {
             buffer.len() / SECTOR_SIZE <= MAX_READ_SECTORS,
             "request too long"
         );
-        let start = first as usize * SECTOR_SIZE;
+        let start = byte_offset(first);
         let end = start + buffer.len();
         assert!(
             end <= self.image.len(),
@@ -50,9 +50,14 @@ impl Disk for MemDisk {
     }
 }
 
+/// The byte offset of `sector` in an image.
+fn byte_offset(sector: u64) -> usize {
+    usize::try_from(sector).unwrap() * SECTOR_SIZE
+}
+
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 9) as u8)
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(seed) ^ (i >> 9).to_le_bytes()[0])
         .collect()
 }
 
@@ -112,10 +117,10 @@ fn image() -> Vec<u8> {
             .write_all(b"deep")
             .unwrap();
         let many = root.create_dir("many").unwrap();
-        for index in 0..40 {
+        for index in 0..40u8 {
             many.create_file(&format!("file-{index:02}.txt"))
                 .unwrap()
-                .write_all(&[index as u8])
+                .write_all(&[index])
                 .unwrap();
         }
     }
@@ -145,9 +150,9 @@ fn walk(fs: &Fat32<MemDisk>, path: &str) -> Result<NodeId, AxiomError> {
 fn read_all(fs: &mut Fat32<MemDisk>, path: &str) -> Result<Vec<u8>, AxiomError> {
     let node = walk(fs, path)?;
     fs.open(node)?;
-    let size = fs.stat(node)?.size as usize;
+    let size = usize::try_from(fs.stat(node)?.size).unwrap();
     let mut out = vec![0u8; size];
-    let result = fs.read(node, 0, &mut out);
+    let result = fs.read(Position::new(node, 0), &mut out);
     fs.close(node);
     assert_eq!(result?, size);
     Ok(out)
@@ -158,7 +163,7 @@ fn list(fs: &Fat32<MemDisk>, path: &str) -> Result<Vec<(String, NodeKind)>, Axio
     let mut out = Vec::new();
     let mut name = [0u8; MAX_NAME];
     for index in 0.. {
-        match fs.readdir(dir, index, &mut name)? {
+        match fs.readdir(Position::new(dir, index), &mut name)? {
             Some((kind, len)) => out.push((String::from_utf8(name[..len].to_vec()).unwrap(), kind)),
             None => break,
         }
@@ -170,6 +175,10 @@ fn list(fs: &Fat32<MemDisk>, path: &str) -> Result<Vec<(String, NodeKind)>, Axio
 fn entry_offset(fs: &Fat32<MemDisk>, path: &str) -> usize {
     let raw = walk(fs, path).unwrap().to_raw();
     (raw >> 4) as usize * SECTOR_SIZE + (raw & 0xf) as usize * 32
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
 fn first_cluster(image: &[u8], entry: usize) -> u32 {
@@ -276,15 +285,15 @@ fn reads_spanning_clusters_and_fragments_are_exact() {
         (u64::MAX - 5, 4),
     ] {
         let mut buffer = vec![0u8; len];
-        let count = fs.read(big, offset, &mut buffer).unwrap();
-        let start = (offset as usize).min(all.len());
+        let count = fs.read(Position::new(big, offset), &mut buffer).unwrap();
+        let start = usize::try_from(offset).unwrap().min(all.len());
         let end = (start + len).min(all.len());
         assert_eq!(&buffer[..count], &all[start..end], "{offset}+{len}");
     }
     // Backwards reads restart the cursor and stay exact.
     let mut buffer = [0u8; 8];
-    fs.read(big, 50_000, &mut buffer).unwrap();
-    fs.read(big, 100, &mut buffer).unwrap();
+    fs.read(Position::new(big, 50_000), &mut buffer).unwrap();
+    fs.read(Position::new(big, 100), &mut buffer).unwrap();
     assert_eq!(buffer, all[100..108]);
     fs.close(big);
 }
@@ -340,25 +349,28 @@ fn stat_and_mutations() {
     );
     assert_eq!(fs.stat(fs.root()).unwrap().kind, NodeKind::Directory);
     assert_eq!(
-        fs.read(fs.root(), 0, &mut [0; 4]),
+        fs.read(Position::new(fs.root(), 0), &mut [0; 4]),
         Err(AxiomError::IsDirectory)
     );
     assert_eq!(
-        fs.read(walk(&fs, "notes").unwrap(), 0, &mut [0; 4]),
+        fs.read(Position::new(walk(&fs, "notes").unwrap(), 0), &mut [0; 4]),
         Err(AxiomError::IsDirectory)
     );
     assert_eq!(
-        fs.readdir(hello, 0, &mut [0; 64]),
+        fs.readdir(Position::new(hello, 0), &mut [0; 64]),
         Err(AxiomError::NotDirectory)
     );
     let root = fs.root();
     assert_eq!(fs.create(root, "new"), Err(AxiomError::Unsupported));
     assert_eq!(fs.mkdir(root, "new"), Err(AxiomError::Unsupported));
-    assert_eq!(fs.write(hello, 0, b"x"), Err(AxiomError::Unsupported));
+    assert_eq!(
+        fs.write(Position::new(hello, 0), b"x"),
+        Err(AxiomError::Unsupported)
+    );
     assert_eq!(fs.truncate(hello, 0), Err(AxiomError::Unsupported));
     assert_eq!(fs.unlink(root, "hello.txt"), Err(AxiomError::Unsupported));
     assert_eq!(
-        fs.rename(root, "hello.txt", root, "x"),
+        fs.rename(EntryName::new(root, "hello.txt"), EntryName::new(root, "x")),
         Err(AxiomError::Unsupported)
     );
     // Pins count up and down; ids outside the data area are not nodes.
@@ -523,7 +535,7 @@ fn corrupt_chains_are_rejected() {
     );
     let big = walk(&truncated, "big.bin").unwrap();
     assert_eq!(
-        truncated.read(big, 0, &mut [0u8; 16]),
+        truncated.read(Position::new(big, 0), &mut [0u8; 16]),
         Err(AxiomError::Corrupted),
         "even the first bytes"
     );
@@ -570,7 +582,7 @@ fn oversized_and_inconsistent_metadata_is_rejected() {
     set_u32(&mut image, fat_offset(&fs, last), many);
     // Remove the end-of-directory marker, so the scan never stops early.
     let looping = mount(image.clone());
-    let end_sector = looping.geometry().cluster_sector(last) as usize * SECTOR_SIZE;
+    let end_sector = byte_offset(looping.geometry().cluster_sector(last));
     for slot in image[end_sector..end_sector + SECTOR_SIZE].chunks_mut(32) {
         if slot[0] == 0 {
             slot[0] = 0xe5;
@@ -615,7 +627,7 @@ fn single_byte_corruption_never_panics_or_reads_out_of_bounds() {
     let good = image();
     let fs = mount(good.clone());
     let g = *fs.geometry();
-    let root_dir = g.cluster_sector(g.root_cluster) as usize * SECTOR_SIZE;
+    let root_dir = byte_offset(g.cluster_sector(g.root_cluster));
     let fat = g.fat_start as usize * SECTOR_SIZE;
     let mut seed = 0x2545_f491u32;
     let mut next = || {
@@ -641,9 +653,9 @@ fn single_byte_corruption_never_panics_or_reads_out_of_bounds() {
         if let Ok(entries) = list(&fs, "/") {
             for (name, kind) in entries {
                 if kind == NodeKind::File {
-                    let _ = read_all(&mut fs, &name);
+                    read_all(&mut fs, &name).ok();
                 } else {
-                    let _ = list(&fs, &name);
+                    list(&fs, &name).ok();
                 }
             }
         }

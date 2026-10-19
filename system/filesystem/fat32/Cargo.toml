@@ -12,3 +12,6 @@ vfs = { path = "../vfs" }
 [dev-dependencies]
 # An independent FAT implementation builds the test images.
 fatfs = { version = "=0.3.6", default-features = false, features = ["std", "alloc"] }
+
+[lints]
+workspace = true

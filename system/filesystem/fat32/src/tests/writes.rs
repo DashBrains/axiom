@@ -34,7 +34,7 @@ impl Disk for RwDisk {
             return Err(AxiomError::Io);
         }
         let image = self.image.borrow();
-        let start = first as usize * SECTOR_SIZE;
+        let start = byte_offset(first);
         assert!(start + buffer.len() <= image.len(), "read past the end");
         assert!(buffer.len() / SECTOR_SIZE <= MAX_READ_SECTORS);
         buffer.copy_from_slice(&image[start..start + buffer.len()]);
@@ -52,7 +52,7 @@ impl Disk for RwDisk {
             buffer.len() / SECTOR_SIZE <= MAX_READ_SECTORS,
             "request too long"
         );
-        let start = first as usize * SECTOR_SIZE;
+        let start = byte_offset(first);
         let mut image = self.image.borrow_mut();
         assert!(start + buffer.len() <= image.len(), "write past the end");
         if self
@@ -97,10 +97,10 @@ impl Rig {
         }
     }
 
-    fn disk(&self, writable: bool) -> RwDisk {
+    fn disk(&self) -> RwDisk {
         RwDisk {
             image: Rc::clone(&self.image),
-            writable,
+            writable: true,
             fail_writes_after: None,
             fail_flush: false,
             writes: Rc::clone(&self.writes),
@@ -109,8 +109,15 @@ impl Rig {
         }
     }
 
+    fn read_only_disk(&self) -> RwDisk {
+        RwDisk {
+            writable: false,
+            ..self.disk()
+        }
+    }
+
     fn mount(&self) -> Fat32<RwDisk> {
-        Fat32::mount(self.disk(true)).unwrap()
+        Fat32::mount(self.disk()).unwrap()
     }
 
     /// The image as `fatfs` (an independent implementation) sees it.
@@ -148,9 +155,9 @@ fn node(fs: &Fat32<RwDisk>, path: &str) -> Result<NodeId, AxiomError> {
 
 fn contents(fs: &Fat32<RwDisk>, path: &str) -> Result<Vec<u8>, AxiomError> {
     let file = node(fs, path)?;
-    let size = fs.stat(file)?.size as usize;
+    let size = usize::try_from(fs.stat(file)?.size).unwrap();
     let mut out = vec![0u8; size];
-    assert_eq!(fs.read(file, 0, &mut out)?, size);
+    assert_eq!(fs.read(Position::new(file, 0), &mut out)?, size);
     Ok(out)
 }
 
@@ -158,7 +165,10 @@ fn names(fs: &Fat32<RwDisk>, path: &str) -> Vec<String> {
     let dir = node(fs, path).unwrap();
     let mut out = Vec::new();
     let mut name = [0u8; 64];
-    while let Some((_, len)) = fs.readdir(dir, out.len(), &mut name).unwrap() {
+    while let Some((_, len)) = fs
+        .readdir(Position::new(dir, out.len() as u64), &mut name)
+        .unwrap()
+    {
         out.push(String::from_utf8(name[..len].to_vec()).unwrap());
     }
     out
@@ -177,7 +187,7 @@ fn put(fs: &mut Fat32<RwDisk>, path: &str, data: &[u8]) -> Result<(), AxiomError
         Err(error) => return Err(error),
     };
     for (index, chunk) in data.chunks(1000).enumerate() {
-        fs.write(file, index as u64 * 1000, chunk)?;
+        fs.write(Position::new(file, index as u64 * 1000), chunk)?;
     }
     Ok(())
 }
@@ -197,10 +207,10 @@ fn healthy(fs: &Fat32<RwDisk>) -> Report {
 fn modes_follow_the_disk_and_the_clean_flag() {
     let rig = Rig::new(image());
     assert_eq!(
-        Fat32::mount(rig.disk(false)).unwrap().mode(),
+        Fat32::mount(rig.read_only_disk()).unwrap().mode(),
         Mode::ReadOnlyDevice
     );
-    let mut read_only = Fat32::mount(rig.disk(false)).unwrap();
+    let mut read_only = Fat32::mount(rig.read_only_disk()).unwrap();
     let root = read_only.root();
     assert_eq!(read_only.create(root, "x"), Err(AxiomError::Unsupported));
     let fs = rig.mount();
@@ -240,7 +250,7 @@ fn overwrite_extend_and_sync_round_trip_through_fatfs() {
     let mut fs = rig.mount();
     let hello = node(&fs, "hello.txt").unwrap();
     // 1. Overwrite in place.
-    fs.write(hello, 0, b"HELLO").unwrap();
+    fs.write(Position::new(hello, 0), b"HELLO").unwrap();
     assert_eq!(
         contents(&fs, "hello.txt").unwrap(),
         b"HELLO from the data disk\n"
@@ -252,7 +262,7 @@ fn overwrite_extend_and_sync_round_trip_through_fatfs() {
     );
     // 2. Extend across many clusters.
     let tail = pattern(5000, 9);
-    fs.write(hello, 25, &tail).unwrap();
+    fs.write(Position::new(hello, 25), &tail).unwrap();
     let mut expected = b"HELLO from the data disk\n".to_vec();
     expected.extend(&tail);
     assert_eq!(contents(&fs, "hello.txt").unwrap(), expected);
@@ -283,7 +293,7 @@ fn gaps_read_as_zero_even_over_old_bytes() {
     // Shrink to 100 bytes: the rest of that cluster still holds old data.
     fs.truncate(big, 100).unwrap();
     healthy(&fs);
-    fs.write(big, 3000, b"end").unwrap();
+    fs.write(Position::new(big, 3000), b"end").unwrap();
     let bytes = contents(&fs, "big.bin").unwrap();
     assert_eq!(bytes.len(), 3003);
     assert_eq!(bytes[..100], pattern(100_000, 1)[..100]);
@@ -312,7 +322,7 @@ fn gaps_read_as_zero_even_over_old_bytes() {
     assert_eq!(fs.free_clusters().unwrap(), free + 2);
     assert_eq!(contents(&fs, "big.bin").unwrap(), b"");
     healthy(&fs);
-    fs.write(big, 0, b"again").unwrap();
+    fs.write(Position::new(big, 0), b"again").unwrap();
     assert_eq!(contents(&fs, "big.bin").unwrap(), b"again");
     healthy(&fs);
 }
@@ -326,11 +336,11 @@ fn created_names_keep_their_case_and_get_unique_aliases() {
     put(&mut fs, "notes/hello.txt", b"hello\n").unwrap();
     put(&mut fs, "notes/UPPER.TXT", b"upper\n").unwrap();
     put(&mut fs, "notes/A Long Name With Spaces.md", b"long\n").unwrap();
-    for index in 1..=12 {
+    for index in 1..=12u8 {
         put(
             &mut fs,
             &format!("notes/longfilename-{index}.txt"),
-            &[index as u8],
+            &[index],
         )
         .unwrap();
     }
@@ -387,11 +397,11 @@ fn directories_grow_and_unlink_frees_space() {
     // 5. A directory, filled past one cluster (16 slots).
     fs.mkdir(root, "many").err(); // exists already in the fixture
     fs.mkdir(root, "grown").unwrap();
-    for index in 0..30 {
+    for index in 0..30u8 {
         put(
             &mut fs,
             &format!("grown/file number {index:02}.txt"),
-            &pattern(700, index as u8),
+            &pattern(700, index),
         )
         .unwrap();
     }
@@ -409,9 +419,9 @@ fn directories_grow_and_unlink_frees_space() {
     let at = entry_offset_rw(&fs, "grown");
     let first = {
         let image = rig.image.borrow();
-        (u32::from(u16_at(&image, at + 20)) << 16) | u32::from(u16_at(&image, at + 26))
+        first_cluster(&image, at)
     };
-    let sector = fs.geometry().cluster_sector(first) as usize * SECTOR_SIZE;
+    let sector = byte_offset(fs.geometry().cluster_sector(first));
     for slot in rig.image.borrow()[sector..sector + SECTOR_SIZE].chunks(32) {
         assert!(
             matches!(slot[0], 0 | 0xe5 | b'.'),
@@ -445,7 +455,10 @@ fn nested_directories_and_removal_rules() {
     let b = node(&fs, "a/b").unwrap();
     fs.open(leaf).unwrap();
     assert_eq!(fs.unlink(b, "leaf.txt"), Err(AxiomError::Busy));
-    assert_eq!(fs.rename(b, "leaf.txt", b, "other"), Err(AxiomError::Busy));
+    assert_eq!(
+        fs.rename(EntryName::new(b, "leaf.txt"), EntryName::new(b, "other")),
+        Err(AxiomError::Busy)
+    );
     fs.close(leaf);
     fs.unlink(b, "leaf.txt").unwrap();
     fs.open(b).unwrap();
@@ -465,49 +478,76 @@ fn renames_move_replace_and_refuse_cycles() {
     put(&mut fs, "draft.txt", b"new contents").unwrap();
     put(&mut fs, "target.txt", &pattern(3000, 5)).unwrap();
     // Replace: the target gets the new contents; its old clusters are freed.
-    fs.rename(root, "draft.txt", root, "target.txt").unwrap();
+    fs.rename(
+        EntryName::new(root, "draft.txt"),
+        EntryName::new(root, "target.txt"),
+    )
+    .unwrap();
     assert_eq!(contents(&fs, "target.txt").unwrap(), b"new contents");
     assert_eq!(node(&fs, "draft.txt"), Err(AxiomError::NotFound));
     healthy(&fs);
     assert_eq!(fs.free_clusters().unwrap(), free - 1);
     // Move across directories, and change only the case.
     let notes = node(&fs, "notes").unwrap();
-    fs.rename(root, "target.txt", notes, "moved.txt").unwrap();
-    fs.rename(notes, "moved.txt", notes, "MOVED.txt").unwrap();
+    fs.rename(
+        EntryName::new(root, "target.txt"),
+        EntryName::new(notes, "moved.txt"),
+    )
+    .unwrap();
+    fs.rename(
+        EntryName::new(notes, "moved.txt"),
+        EntryName::new(notes, "MOVED.txt"),
+    )
+    .unwrap();
     assert!(names(&fs, "notes").contains(&"MOVED.txt".into()));
     assert_eq!(contents(&fs, "notes/moved.txt").unwrap(), b"new contents");
-    fs.rename(notes, "MOVED.txt", notes, "MOVED.txt").unwrap(); // no-op
+    fs.rename(
+        EntryName::new(notes, "MOVED.txt"),
+        EntryName::new(notes, "MOVED.txt"),
+    )
+    .unwrap(); // no-op
     // Directories move, updating `..`, but never beneath themselves.
     fs.mkdir(root, "outer").unwrap();
     let outer = node(&fs, "outer").unwrap();
     fs.mkdir(outer, "inner").unwrap();
     let inner = node(&fs, "outer/inner").unwrap();
     assert_eq!(
-        fs.rename(root, "outer", inner, "loop"),
+        fs.rename(EntryName::new(root, "outer"), EntryName::new(inner, "loop")),
         Err(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        fs.rename(root, "outer", outer, "self"),
+        fs.rename(EntryName::new(root, "outer"), EntryName::new(outer, "self")),
         Err(AxiomError::InvalidArgument)
     );
-    fs.rename(outer, "inner", notes, "inner").unwrap();
+    fs.rename(
+        EntryName::new(outer, "inner"),
+        EntryName::new(notes, "inner"),
+    )
+    .unwrap();
     healthy(&fs); // `..` of the moved directory now points at notes
     // `fatfs` writes long-name entries before `.` and `..`: still found.
-    fs.rename(root, "docs", notes, "docs").unwrap();
+    fs.rename(EntryName::new(root, "docs"), EntryName::new(notes, "docs"))
+        .unwrap();
     healthy(&fs);
     let docs = names(&fs, "notes/docs");
     assert!(!docs.is_empty(), "{docs:?}");
     // Type conflicts.
     assert_eq!(
-        fs.rename(root, "hello.txt", root, "notes"),
+        fs.rename(
+            EntryName::new(root, "hello.txt"),
+            EntryName::new(root, "notes")
+        ),
         Err(AxiomError::IsDirectory)
     );
     assert_eq!(
-        fs.rename(root, "outer", root, "hello.txt"),
+        fs.rename(
+            EntryName::new(root, "outer"),
+            EntryName::new(root, "hello.txt")
+        ),
         Err(AxiomError::AlreadyExists)
     );
     assert_eq!(
-        fs.rename(root, "missing", root, "x"),
+        fs.rename(EntryName::new(root, "missing"), EntryName::new(root, "x")),
         Err(AxiomError::NotFound)
     );
     fs.sync().unwrap();
@@ -526,8 +566,8 @@ fn nearly_full(free: u32) -> Vec<u8> {
     {
         let host = fatfs::FileSystem::new(&mut cursor, FsOptions::new()).unwrap();
         let mut filler = host.root_dir().create_file("filler.bin").unwrap();
-        let bytes = vec![0x5au8; (available - free) as usize * 512];
-        std::io::Write::write_all(&mut filler, &bytes).unwrap();
+        let bytes = vec![0x5au8; usize::try_from(available - free).unwrap() * 512];
+        filler.write_all(&bytes).unwrap();
     }
     cursor.into_inner()
 }
@@ -541,7 +581,7 @@ fn a_full_disk_refuses_without_changing_anything() {
     let small = node(&fs, "small.bin").unwrap();
     // 5 more clusters needed, 4 free: refused, and nothing changed.
     assert_eq!(
-        fs.write(small, 2000, &pattern(2400, 4)),
+        fs.write(Position::new(small, 2000), &pattern(2400, 4)),
         Err(AxiomError::NoSpace)
     );
     assert_eq!(contents(&fs, "small.bin").unwrap(), pattern(2000, 3));
@@ -549,7 +589,8 @@ fn a_full_disk_refuses_without_changing_anything() {
     assert_eq!(fs.truncate(small, 10_000), Err(AxiomError::NoSpace));
     healthy(&fs);
     // Exactly what is left still fits.
-    fs.write(small, 2000, &pattern(2048, 6)).unwrap();
+    fs.write(Position::new(small, 2000), &pattern(2048, 6))
+        .unwrap();
     assert_eq!(fs.free_clusters().unwrap(), 0);
     let root = fs.root();
     assert_eq!(fs.mkdir(root, "nospace"), Err(AxiomError::NoSpace));
@@ -564,12 +605,15 @@ fn a_full_disk_refuses_without_changing_anything() {
 #[test]
 fn a_failed_write_degrades_and_the_next_mount_is_read_only() {
     let rig = Rig::new(image());
-    let mut disk = rig.disk(true);
+    let mut disk = rig.disk();
     // Allow the clean-flag update, then fail.
     disk.fail_writes_after = Some(3);
     let mut fs = Fat32::mount(disk).unwrap();
     let hello = node(&fs, "hello.txt").unwrap();
-    assert_eq!(fs.write(hello, 0, &pattern(4000, 1)), Err(AxiomError::Io));
+    assert_eq!(
+        fs.write(Position::new(hello, 0), &pattern(4000, 1)),
+        Err(AxiomError::Io)
+    );
     assert!(fs.degraded());
     let root = fs.root();
     assert_eq!(
@@ -584,7 +628,7 @@ fn a_failed_write_degrades_and_the_next_mount_is_read_only() {
     );
     // Reads still work, and a fresh mount is read-only (unclean).
     assert!(contents(&fs, "notes/todo.txt").is_ok());
-    let again = Fat32::mount(rig.disk(true)).unwrap();
+    let again = Fat32::mount(rig.disk()).unwrap();
     assert_eq!(again.mode(), Mode::ReadOnlyUnclean);
     assert!(contents(&again, "notes/todo.txt").is_ok());
 }
@@ -592,12 +636,12 @@ fn a_failed_write_degrades_and_the_next_mount_is_read_only() {
 #[test]
 fn a_failed_flush_degrades() {
     let rig = Rig::new(image());
-    let mut disk = rig.disk(true);
+    let mut disk = rig.disk();
     disk.fail_flush = true;
     let mut fs = Fat32::mount(disk).unwrap();
     let hello = node(&fs, "hello.txt").unwrap();
     // `begin` flushes the unclean mark first: that flush fails.
-    assert_eq!(fs.write(hello, 0, b"x"), Err(AxiomError::Io));
+    assert_eq!(fs.write(Position::new(hello, 0), b"x"), Err(AxiomError::Io));
     assert!(fs.degraded());
     assert_eq!(fs.sync(), Err(AxiomError::Io));
 }
@@ -607,8 +651,7 @@ fn corrupt_chains_are_refused_not_repaired() {
     let rig = Rig::new(image());
     let fs = rig.mount();
     let entry = entry_offset_rw(&fs, "big.bin");
-    let first = (u32::from(u16_at(&rig.image.borrow(), entry + 20)) << 16)
-        | u32::from(u16_at(&rig.image.borrow(), entry + 26));
+    let first = first_cluster(&rig.image.borrow(), entry);
     let fat = fs.geometry().reserved as usize * SECTOR_SIZE + (first as usize + 9) * 4;
     drop(fs);
     rig.image.borrow_mut()[fat..fat + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -616,7 +659,10 @@ fn corrupt_chains_are_refused_not_repaired() {
     let free = fs.free_clusters().unwrap();
     let root = fs.root();
     let big = node(&fs, "big.bin").unwrap();
-    assert_eq!(fs.write(big, 0, b"x"), Err(AxiomError::Corrupted));
+    assert_eq!(
+        fs.write(Position::new(big, 0), b"x"),
+        Err(AxiomError::Corrupted)
+    );
     assert_eq!(fs.truncate(big, 1), Err(AxiomError::Corrupted));
     assert_eq!(fs.unlink(root, "big.bin"), Err(AxiomError::Corrupted));
     assert_eq!(fs.free_clusters().unwrap(), free, "nothing was freed");
@@ -645,7 +691,7 @@ fn random_operations_match_a_model() {
         seed ^= seed << 5;
         seed
     };
-    for step in 0..300 {
+    for step in 0..300u32 {
         let name = format!("f{}.dat", next() % 12);
         match next() % 4 {
             0 if !model.contains_key(&name) => {
@@ -655,8 +701,8 @@ fn random_operations_match_a_model() {
             1 if model.contains_key(&name) => {
                 let file = fs.lookup(dir, &name).unwrap();
                 let offset = (next() % 3000) as usize;
-                let data = pattern((next() % 1500) as usize + 1, step as u8);
-                fs.write(file, offset as u64, &data).unwrap();
+                let data = pattern((next() % 1500) as usize + 1, step.to_le_bytes()[0]);
+                fs.write(Position::new(file, offset as u64), &data).unwrap();
                 let bytes = model.get_mut(&name).unwrap();
                 if bytes.len() < offset + data.len() {
                     bytes.resize(offset + data.len(), 0);
@@ -702,26 +748,32 @@ fn a_read_failure_degrades_only_after_the_operation_changed_something() {
     let rig = Rig::new(image());
     let mut fs = rig.mount();
     let hello = node(&fs, "hello.txt").unwrap();
-    fs.write(hello, 0, b"H").unwrap(); // the volume is marked unclean now
+    fs.write(Position::new(hello, 0), b"H").unwrap(); // the volume is marked unclean now
     // Before any change: reading big.bin's chain fails, nothing is written.
     let big = node(&fs, "big.bin").unwrap();
     rig.fail_reads_from.set(Some(rig.writes.get()));
-    assert_eq!(fs.write(big, 90_000, b"x"), Err(AxiomError::Io));
+    assert_eq!(
+        fs.write(Position::new(big, 90_000), b"x"),
+        Err(AxiomError::Io)
+    );
     assert!(
         !fs.degraded(),
         "a failure before any change leaves it usable"
     );
     rig.fail_reads_from.set(None);
-    fs.write(big, 90_000, b"x").unwrap();
+    fs.write(Position::new(big, 90_000), b"x").unwrap();
     // After a change: extending by 300 clusters reads FAT sectors beyond
     // the first one it wrote.
     let writes = rig.writes.get();
     rig.fail_reads_from.set(Some(writes + 1));
-    assert_eq!(fs.write(hello, 200_000, b"x"), Err(AxiomError::Io));
+    assert_eq!(
+        fs.write(Position::new(hello, 200_000), b"x"),
+        Err(AxiomError::Io)
+    );
     assert!(rig.writes.get() > writes, "it changed something first");
     assert!(fs.degraded(), "a half-done operation degrades the volume");
     rig.fail_reads_from.set(None);
-    assert_eq!(fs.write(hello, 0, b"h"), Err(AxiomError::Io));
+    assert_eq!(fs.write(Position::new(hello, 0), b"h"), Err(AxiomError::Io));
     assert_eq!(fs.sync(), Err(AxiomError::Io));
     assert_eq!(rig.mount().mode(), Mode::ReadOnlyUnclean);
 }

@@ -21,7 +21,7 @@ use bootloader_api::BootInfo;
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use initramfs::{Archive, ArchiveError};
 use spin::Once;
-use vfs::{FileSystem, NodeId, NodeKind, OpenOptions};
+use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 
 use crate::arch::paging::UserPage;
 #[cfg(feature = "qemu-test")]
@@ -132,7 +132,7 @@ pub fn install(archive: &[u8], directory: &[u8]) -> Result<Installed, InstallErr
             directory: true,
             ..OpenOptions::default()
         };
-        let (dir, _) = vfs::open(fs, root, directory, options)?;
+        let (dir, _) = vfs::open(fs, Location::new(root, directory), options)?;
         let mut installed = Installed {
             programs: 0,
             rejected: 0,
@@ -167,8 +167,8 @@ fn create_file(
         exclusive: true,
         ..OpenOptions::default()
     };
-    let (file, _) = vfs::open(fs, dir, name.as_bytes(), options)?;
-    let written = fs.write(file, 0, data).map(|_| ());
+    let (file, _) = vfs::open(fs, Location::new(dir, name.as_bytes()), options)?;
+    let written = fs.write(Position::new(file, 0), data).map(|_| ());
     fs.close(file);
     written
 }
@@ -206,7 +206,7 @@ pub fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
             .try_reserve_exact(size)
             .map_err(|_| AxiomError::OutOfMemory)?;
         image.resize(size, 0);
-        if fs.read(node, 0, &mut image)? != size {
+        if fs.read(Position::new(node, 0), &mut image)? != size {
             return Err(AxiomError::InvalidImage);
         }
         Ok(image)
@@ -224,12 +224,17 @@ fn find_program(name: &str) -> Result<Vec<u8>, LoadError> {
         return Err(LoadError::NotFound);
     }
     let node = filesystem::with_fs(|fs| {
-        let (bin, _) = match vfs::open(fs, fs.root(), b"bin", OpenOptions::default()) {
+        let (bin, _) = match vfs::open(fs, Location::new(fs.root(), b"bin"), OpenOptions::default())
+        {
             Ok(found) => found,
             Err(AxiomError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let found = vfs::open(fs, bin, name.as_bytes(), OpenOptions::default());
+        let found = vfs::open(
+            fs,
+            Location::new(bin, name.as_bytes()),
+            OpenOptions::default(),
+        );
         fs.close(bin);
         match found {
             Ok((node, NodeKind::File)) => Ok(Some(node)),

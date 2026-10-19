@@ -23,9 +23,9 @@ fn create(fs: &mut RamFs, path: &str) -> OpenFile {
         ..OpenOptions::default()
     };
     let root = fs.root();
-    let (node, kind) = open(fs, root, path.as_bytes(), options).unwrap();
+    let (node, kind) = open(fs, Location::new(root, path.as_bytes()), options).unwrap();
     assert_eq!(kind, NodeKind::File);
-    OpenFile::new(node, false)
+    OpenFile::new(node, OpenOptions::default())
 }
 
 fn open_path(
@@ -34,14 +34,14 @@ fn open_path(
     options: OpenOptions,
 ) -> Result<(NodeId, NodeKind), AxiomError> {
     let root = fs.root();
-    open(fs, root, path.as_bytes(), options)
+    open(fs, Location::new(root, path.as_bytes()), options)
 }
 
 fn names(fs: &RamFs, dir: NodeId) -> Vec<(String, NodeKind)> {
     let mut out = Vec::new();
     let mut name = [0u8; path::MAX_NAME];
     for index in 0.. {
-        match fs.readdir(dir, index, &mut name).unwrap() {
+        match fs.readdir(Position::new(dir, index), &mut name).unwrap() {
             Some((kind, len)) => out.push((String::from_utf8(name[..len].to_vec()).unwrap(), kind)),
             None => break,
         }
@@ -51,14 +51,14 @@ fn names(fs: &RamFs, dir: NodeId) -> Vec<(String, NodeKind)> {
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(seed))
         .collect()
 }
 
 fn read_all(fs: &RamFs, node: NodeId) -> Vec<u8> {
-    let size = fs.stat(node).unwrap().size as usize;
+    let size = usize::try_from(fs.stat(node).unwrap().size).unwrap();
     let mut buffer = vec![0xaa; size + 7];
-    assert_eq!(fs.read(node, 0, &mut buffer).unwrap(), size);
+    assert_eq!(fs.read(Position::new(node, 0), &mut buffer).unwrap(), size);
     buffer.truncate(size);
     buffer
 }
@@ -127,16 +127,28 @@ fn writes_across_block_boundaries_read_back_identically() {
     // Reads straddling a boundary, and at and past the end.
     let mut small = [0u8; 12];
     assert_eq!(
-        fs.read(file.node(), BLOCK_SIZE as u64 - 6, &mut small),
+        fs.read(
+            Position::new(file.node(), BLOCK_SIZE as u64 - 6),
+            &mut small
+        ),
         Ok(12)
     );
     assert_eq!(small[..], data[BLOCK_SIZE - 6..BLOCK_SIZE + 6]);
     assert_eq!(
-        fs.read(file.node(), data.len() as u64 - 2, &mut small),
+        fs.read(
+            Position::new(file.node(), data.len() as u64 - 2),
+            &mut small
+        ),
         Ok(2)
     );
-    assert_eq!(fs.read(file.node(), data.len() as u64, &mut small), Ok(0));
-    assert_eq!(fs.read(file.node(), u64::MAX, &mut small), Ok(0));
+    assert_eq!(
+        fs.read(Position::new(file.node(), data.len() as u64), &mut small),
+        Ok(0)
+    );
+    assert_eq!(
+        fs.read(Position::new(file.node(), u64::MAX), &mut small),
+        Ok(0)
+    );
     checked(&fs);
 }
 
@@ -145,12 +157,13 @@ fn holes_read_as_zero_and_use_no_blocks() {
     let mut fs = fs();
     let file = create(&mut fs, "sparse");
     let offset = 3 * BLOCK_SIZE as u64 + 10;
-    assert_eq!(fs.write(file.node(), offset, b"end"), Ok(3));
+    assert_eq!(fs.write(Position::new(file.node(), offset), b"end"), Ok(3));
     assert_eq!(fs.usage().data_bytes, BLOCK_SIZE as u64);
     let contents = read_all(&fs, file.node());
+    let (hole, tail) = contents.split_at(usize::try_from(offset).unwrap());
     assert_eq!(contents.len() as u64, offset + 3);
-    assert!(contents[..offset as usize].iter().all(|&b| b == 0));
-    assert_eq!(&contents[offset as usize..], b"end");
+    assert!(hole.iter().all(|&b| b == 0));
+    assert_eq!(tail, b"end");
     checked(&fs);
 }
 
@@ -159,7 +172,7 @@ fn truncate_shrinks_extends_and_zeroes() {
     let mut fs = fs();
     let file = create(&mut fs, "t");
     let data = pattern(2 * BLOCK_SIZE + 50, 1);
-    fs.write(file.node(), 0, &data).unwrap();
+    fs.write(Position::new(file.node(), 0), &data).unwrap();
     fs.truncate(file.node(), 100).unwrap();
     assert_eq!(fs.usage().data_bytes, BLOCK_SIZE as u64);
     assert_eq!(read_all(&fs, file.node()), data[..100]);
@@ -184,24 +197,83 @@ fn open_file_descriptions_seek_and_append() {
     let mut file = create(&mut fs, "f");
     file.write(&mut fs, b"hello world").unwrap();
     assert_eq!(file.offset(), 11);
-    assert_eq!(file.seek(&fs, 6, SEEK_SET), Ok(6));
+    assert_eq!(
+        file.seek(
+            &fs,
+            Seek {
+                whence: Whence::Set,
+                delta: 6
+            }
+        ),
+        Ok(6)
+    );
     let mut word = [0u8; 5];
     assert_eq!(file.read(&fs, &mut word), Ok(5));
     assert_eq!(&word, b"world");
-    assert_eq!(file.seek(&fs, -5, SEEK_CURRENT), Ok(6));
-    assert_eq!(file.seek(&fs, -1, SEEK_END), Ok(10));
     assert_eq!(
-        file.seek(&fs, -11, SEEK_CURRENT),
+        file.seek(
+            &fs,
+            Seek {
+                whence: Whence::Current,
+                delta: -5
+            }
+        ),
+        Ok(6)
+    );
+    assert_eq!(
+        file.seek(
+            &fs,
+            Seek {
+                whence: Whence::End,
+                delta: -1
+            }
+        ),
+        Ok(10)
+    );
+    assert_eq!(
+        file.seek(
+            &fs,
+            Seek {
+                whence: Whence::Current,
+                delta: -11
+            }
+        ),
         Err(AxiomError::InvalidArgument)
     );
-    assert_eq!(file.seek(&fs, 0, 3), Err(AxiomError::InvalidArgument));
+    assert_eq!(Whence::try_from(SEEK_SET), Ok(Whence::Set));
+    assert_eq!(Whence::try_from(SEEK_CURRENT), Ok(Whence::Current));
+    assert_eq!(Whence::try_from(SEEK_END), Ok(Whence::End));
+    assert_eq!(Whence::try_from(3), Err(AxiomError::InvalidArgument));
     assert_eq!(file.offset(), 10, "a failed seek leaves the offset");
     // Seeking past the end is allowed; a read there returns 0.
-    assert_eq!(file.seek(&fs, 100, SEEK_END), Ok(111));
+    assert_eq!(
+        file.seek(
+            &fs,
+            Seek {
+                whence: Whence::End,
+                delta: 100
+            }
+        ),
+        Ok(111)
+    );
     assert_eq!(file.read(&fs, &mut word), Ok(0));
 
-    let mut appender = OpenFile::new(file.node(), true);
-    appender.seek(&fs, 0, SEEK_SET).unwrap();
+    let mut appender = OpenFile::new(
+        file.node(),
+        OpenOptions {
+            append: true,
+            ..OpenOptions::default()
+        },
+    );
+    appender
+        .seek(
+            &fs,
+            Seek {
+                whence: Whence::Set,
+                delta: 0,
+            },
+        )
+        .unwrap();
     appender.write(&mut fs, b"!").unwrap();
     assert_eq!(appender.offset(), 12);
     assert_eq!(read_all(&fs, file.node()), b"hello world!");
@@ -297,11 +369,17 @@ fn open_options_and_type_mismatches() {
         Ok(NodeKind::Directory)
     );
     // Directory-only operations on files, and the reverse.
-    assert_eq!(fs.read(root, 0, &mut [0; 4]), Err(AxiomError::IsDirectory));
-    assert_eq!(fs.write(root, 0, b"x"), Err(AxiomError::IsDirectory));
+    assert_eq!(
+        fs.read(Position::new(root, 0), &mut [0; 4]),
+        Err(AxiomError::IsDirectory)
+    );
+    assert_eq!(
+        fs.write(Position::new(root, 0), b"x"),
+        Err(AxiomError::IsDirectory)
+    );
     assert_eq!(fs.truncate(root, 0), Err(AxiomError::IsDirectory));
     assert_eq!(
-        fs.readdir(file.node(), 0, &mut [0; 8]),
+        fs.readdir(Position::new(file.node(), 0), &mut [0; 8]),
         Err(AxiomError::NotDirectory)
     );
     assert_eq!(unlink(&mut fs, root, b"dir"), Err(AxiomError::IsDirectory));
@@ -317,7 +395,8 @@ fn open_options_and_type_mismatches() {
 fn open_with_truncate_empties_the_file() {
     let mut fs = fs();
     let file = create(&mut fs, "f");
-    fs.write(file.node(), 0, b"contents").unwrap();
+    fs.write(Position::new(file.node(), 0), b"contents")
+        .unwrap();
     let (node, _) = open_path(
         &mut fs,
         "f",
@@ -374,7 +453,7 @@ fn a_removed_directory_that_is_open_accepts_no_entries() {
     let (dir, _) = open_path(&mut fs, "gone", OpenOptions::default()).unwrap();
     rmdir(&mut fs, root, b"gone").unwrap();
     assert_eq!(fs.create(dir, "x"), Err(AxiomError::NotFound));
-    assert_eq!(fs.readdir(dir, 0, &mut [0; 8]), Ok(None));
+    assert_eq!(fs.readdir(Position::new(dir, 0), &mut [0; 8]), Ok(None));
     fs.close(dir);
     assert_eq!(fs.usage().nodes, 1);
     checked(&fs);
@@ -387,13 +466,21 @@ fn rename_moves_replaces_and_refuses_cycles() {
     mkdir(&mut fs, root, b"a").unwrap();
     mkdir(&mut fs, root, b"a/b").unwrap();
     let one = create(&mut fs, "a/one");
-    fs.write(one.node(), 0, b"1").unwrap();
+    fs.write(Position::new(one.node(), 0), b"1").unwrap();
     fs.close(one.node());
     let two = create(&mut fs, "two");
-    fs.write(two.node(), 0, b"22").unwrap();
+    fs.write(Position::new(two.node(), 0), b"22").unwrap();
     fs.close(two.node());
 
-    rename(&mut fs, root, b"a/one", b"a/b/moved").unwrap();
+    rename(
+        &mut fs,
+        Rename {
+            base: root,
+            from: b"a/one",
+            to: b"a/b/moved",
+        },
+    )
+    .unwrap();
     assert_eq!(
         open_path(&mut fs, "a/one", OpenOptions::default()),
         Err(AxiomError::NotFound)
@@ -404,7 +491,15 @@ fn rename_moves_replaces_and_refuses_cycles() {
 
     // A file replaces a file; the replaced one is freed.
     let before = fs.usage().nodes;
-    rename(&mut fs, root, b"two", b"a/b/moved").unwrap();
+    rename(
+        &mut fs,
+        Rename {
+            base: root,
+            from: b"two",
+            to: b"a/b/moved",
+        },
+    )
+    .unwrap();
     let (moved, _) = open_path(&mut fs, "a/b/moved", OpenOptions::default()).unwrap();
     assert_eq!(read_all(&fs, moved), b"22");
     fs.close(moved);
@@ -412,15 +507,37 @@ fn rename_moves_replaces_and_refuses_cycles() {
 
     // Directories move, but never beneath themselves.
     assert_eq!(
-        rename(&mut fs, root, b"a", b"a/b/c"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"a",
+                to: b"a/b/c"
+            }
+        ),
         Err(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        rename(&mut fs, root, b"a", b"a/x"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"a",
+                to: b"a/x"
+            }
+        ),
         Err(AxiomError::InvalidArgument)
     );
     mkdir(&mut fs, root, b"z").unwrap();
-    rename(&mut fs, root, b"a/b", b"z/b").unwrap();
+    rename(
+        &mut fs,
+        Rename {
+            base: root,
+            from: b"a/b",
+            to: b"z/b",
+        },
+    )
+    .unwrap();
     let (z, _) = open_path(&mut fs, "z", OpenOptions::default()).unwrap();
     assert_eq!(names(&fs, z), [("b".into(), NodeKind::Directory)]);
     fs.close(z);
@@ -430,20 +547,58 @@ fn rename_moves_replaces_and_refuses_cycles() {
     let file = create(&mut fs, "f");
     fs.close(file.node());
     assert_eq!(
-        rename(&mut fs, root, b"f", b"z"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"f",
+                to: b"z"
+            }
+        ),
         Err(AxiomError::IsDirectory)
     );
     assert_eq!(
-        rename(&mut fs, root, b"z", b"f"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"z",
+                to: b"f"
+            }
+        ),
         Err(AxiomError::AlreadyExists)
     );
     assert_eq!(
-        rename(&mut fs, root, b"nope", b"f2"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"nope",
+                to: b"f2"
+            }
+        ),
         Err(AxiomError::NotFound)
     );
-    assert_eq!(rename(&mut fs, root, b"f", b"f"), Ok(()));
     assert_eq!(
-        rename(&mut fs, root, b"f", b"/"),
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"f",
+                to: b"f"
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        rename(
+            &mut fs,
+            Rename {
+                base: root,
+                from: b"f",
+                to: b"/"
+            }
+        ),
         Err(AxiomError::InvalidPath)
     );
     checked(&fs);
@@ -454,11 +609,19 @@ fn an_open_replaced_file_survives_until_closed() {
     let mut fs = fs();
     let root = fs.root();
     let old = create(&mut fs, "target");
-    fs.write(old.node(), 0, b"old").unwrap();
+    fs.write(Position::new(old.node(), 0), b"old").unwrap();
     let new = create(&mut fs, "temp");
-    fs.write(new.node(), 0, b"new").unwrap();
+    fs.write(Position::new(new.node(), 0), b"new").unwrap();
     fs.close(new.node());
-    rename(&mut fs, root, b"temp", b"target").unwrap();
+    rename(
+        &mut fs,
+        Rename {
+            base: root,
+            from: b"temp",
+            to: b"target",
+        },
+    )
+    .unwrap();
     assert_eq!(read_all(&fs, old.node()), b"old");
     checked(&fs);
     fs.close(old.node());
@@ -512,29 +675,34 @@ fn data_and_file_size_limits_fail_without_partial_writes() {
     let first = create(&mut fs, "first");
     let second = create(&mut fs, "second");
     let full = pattern(5 * BLOCK_SIZE, 3);
-    fs.write(first.node(), 0, &full).unwrap();
+    fs.write(Position::new(first.node(), 0), &full).unwrap();
     // Past the file-size limit.
     assert_eq!(
-        fs.write(first.node(), full.len() as u64, b"x"),
+        fs.write(Position::new(first.node(), full.len() as u64), b"x"),
         Err(AxiomError::NoSpace)
     );
     assert_eq!(
-        fs.write(first.node(), u64::MAX, b"x"),
+        fs.write(Position::new(first.node(), u64::MAX), b"x"),
         Err(AxiomError::NoSpace)
     );
     // Three more blocks fit in the data budget; a four-block write does not,
     // and writes nothing.
     let big = pattern(4 * BLOCK_SIZE, 9);
-    assert_eq!(fs.write(second.node(), 0, &big), Err(AxiomError::NoSpace));
+    assert_eq!(
+        fs.write(Position::new(second.node(), 0), &big),
+        Err(AxiomError::NoSpace)
+    );
     assert_eq!(fs.stat(second.node()).unwrap().size, 0);
     assert_eq!(fs.usage().data_bytes, 5 * BLOCK_SIZE as u64);
-    fs.write(second.node(), 0, &big[..3 * BLOCK_SIZE]).unwrap();
+    fs.write(Position::new(second.node(), 0), &big[..3 * BLOCK_SIZE])
+        .unwrap();
     assert_eq!(
-        fs.write(second.node(), 3 * BLOCK_SIZE as u64, b"y"),
+        fs.write(Position::new(second.node(), 3 * BLOCK_SIZE as u64), b"y"),
         Err(AxiomError::NoSpace)
     );
     // Overwriting allocated blocks needs no space.
-    fs.write(second.node(), 10, b"overwrite").unwrap();
+    fs.write(Position::new(second.node(), 10), b"overwrite")
+        .unwrap();
     assert_eq!(read_all(&fs, first.node()), full);
     checked(&fs);
 }
@@ -576,13 +744,12 @@ fn backends_may_leave_operations_unsupported() {
                 size: 0,
             })
         }
-        fn read(&self, _: NodeId, _: u64, _: &mut [u8]) -> Result<usize, AxiomError> {
+        fn read(&self, _: Position, _: &mut [u8]) -> Result<usize, AxiomError> {
             Ok(0)
         }
         fn readdir(
             &self,
-            _: NodeId,
-            _: usize,
+            _: Position,
             _: &mut [u8],
         ) -> Result<Option<(NodeKind, usize)>, AxiomError> {
             Ok(None)
@@ -595,8 +762,7 @@ fn backends_may_leave_operations_unsupported() {
     assert_eq!(
         open(
             &mut fs,
-            root,
-            b"x",
+            Location::new(root, b"x"),
             OpenOptions {
                 create: true,
                 ..OpenOptions::default()
@@ -604,5 +770,8 @@ fn backends_may_leave_operations_unsupported() {
         ),
         Err(AxiomError::Unsupported)
     );
-    assert_eq!(fs.write(root, 0, b"x"), Err(AxiomError::Unsupported));
+    assert_eq!(
+        fs.write(Position::new(root, 0), b"x"),
+        Err(AxiomError::Unsupported)
+    );
 }

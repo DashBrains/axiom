@@ -1,5 +1,5 @@
-//! One file system mounted at a directory of another (M14; ADR 0017): the
-//! smallest step toward a namespace with more than one volume.
+//! One file system mounted at a directory of another: the smallest step
+//! toward a namespace with more than one volume.
 //!
 //! [`Mounted`] is itself a [`FileSystem`]. It tags every node id with its
 //! volume in the top byte, so open-file descriptions and directory handles
@@ -11,7 +11,7 @@
 
 use abi::AxiomError;
 
-use crate::{FileSystem, NodeId, NodeKind, Stat};
+use crate::{EntryName, FileSystem, NodeId, NodeKind, Position, Stat};
 
 const TAG_SHIFT: u32 = 56;
 const FIRST: u64 = 0;
@@ -68,6 +68,12 @@ impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
     /// Mounts `second` at the directory `name` in the first file system's
     /// root. The directory must exist and be empty, and nothing may be
     /// mounted yet. The mount point stays pinned while mounted.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` if a file system is already mounted, `NotFound` for a missing
+    /// mount point, `NotDirectory` if it is a file, and `NotEmpty` if it
+    /// has entries.
     pub fn mount(&mut self, second: B, name: &str) -> Result<(), AxiomError> {
         if self.second.is_some() {
             return Err(AxiomError::Busy);
@@ -96,6 +102,10 @@ impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
 
     /// Takes the second file system out again. Refused (`Busy`) while
     /// anything still has a node of it pinned (`pins` says how many).
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if nothing is mounted, and `Busy` while nodes are pinned.
     pub fn unmount(&mut self, pins: impl FnOnce(&B) -> usize) -> Result<B, AxiomError> {
         let (second, point) = self.second.take().ok_or(AxiomError::NotFound)?;
         if pins(&second) != 0 {
@@ -172,22 +182,25 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
         }
     }
 
-    fn read(&self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, AxiomError> {
-        match self.volume(node)? {
-            Volume::First(node) => self.first.read(node, offset, buffer),
-            Volume::Second(node) => self.second_ref()?.read(node, offset, buffer),
+    fn read(&self, at: Position, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+        match self.volume(at.node)? {
+            Volume::First(node) => self.first.read(Position::new(node, at.offset), buffer),
+            Volume::Second(node) => self
+                .second_ref()?
+                .read(Position::new(node, at.offset), buffer),
         }
     }
 
     fn readdir(
         &self,
-        dir: NodeId,
-        index: usize,
+        at: Position,
         name: &mut [u8],
     ) -> Result<Option<(NodeKind, usize)>, AxiomError> {
-        match self.volume(dir)? {
-            Volume::First(dir) => self.first.readdir(dir, index, name),
-            Volume::Second(dir) => self.second_ref()?.readdir(dir, index, name),
+        match self.volume(at.node)? {
+            Volume::First(dir) => self.first.readdir(Position::new(dir, at.offset), name),
+            Volume::Second(dir) => self
+                .second_ref()?
+                .readdir(Position::new(dir, at.offset), name),
         }
     }
 
@@ -205,10 +218,12 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
         }
     }
 
-    fn write(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, AxiomError> {
-        match self.volume(node)? {
-            Volume::First(node) => self.first.write(node, offset, data),
-            Volume::Second(node) => self.second_mut()?.write(node, offset, data),
+    fn write(&mut self, at: Position, data: &[u8]) -> Result<usize, AxiomError> {
+        match self.volume(at.node)? {
+            Volume::First(node) => self.first.write(Position::new(node, at.offset), data),
+            Volume::Second(node) => self
+                .second_mut()?
+                .write(Position::new(node, at.offset), data),
         }
     }
 
@@ -242,25 +257,26 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
         }
     }
 
-    fn rename(
-        &mut self,
-        from_dir: NodeId,
-        from_name: &str,
-        to_dir: NodeId,
-        to_name: &str,
-    ) -> Result<(), AxiomError> {
-        match (self.volume(from_dir)?, self.volume(to_dir)?) {
-            (Volume::First(from), Volume::First(to)) => {
-                if self.is_mount_point(from, from_name) || self.is_mount_point(to, to_name) {
+    fn rename(&mut self, from: EntryName<'_>, to: EntryName<'_>) -> Result<(), AxiomError> {
+        match (self.volume(from.dir)?, self.volume(to.dir)?) {
+            (Volume::First(from_dir), Volume::First(to_dir)) => {
+                if self.is_mount_point(from_dir, from.name) || self.is_mount_point(to_dir, to.name)
+                {
                     return Err(AxiomError::Busy);
                 }
-                self.first.rename(from, from_name, to, to_name)
+                self.first.rename(
+                    EntryName::new(from_dir, from.name),
+                    EntryName::new(to_dir, to.name),
+                )
             }
-            (Volume::Second(from), Volume::Second(to)) => {
-                self.second_mut()?.rename(from, from_name, to, to_name)
-            }
+            (Volume::Second(from_dir), Volume::Second(to_dir)) => self.second_mut()?.rename(
+                EntryName::new(from_dir, from.name),
+                EntryName::new(to_dir, to.name),
+            ),
             // Nothing moves between volumes.
-            _ => Err(AxiomError::Unsupported),
+            (Volume::First(_), Volume::Second(_)) | (Volume::Second(_), Volume::First(_)) => {
+                Err(AxiomError::Unsupported)
+            }
         }
     }
 }
@@ -268,7 +284,10 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BLOCK_SIZE, Limits, OpenOptions, RamFs, mkdir, open, rename, rmdir, unlink};
+    use crate::{
+        BLOCK_SIZE, Limits, Location, OpenOptions, RamFs, Rename, mkdir, open, rename, rmdir,
+        unlink,
+    };
 
     const LIMITS: Limits = Limits {
         nodes: 32,
@@ -284,8 +303,8 @@ mod tests {
             create: true,
             ..OpenOptions::default()
         };
-        let (node, _) = open(&mut fs, root, file.as_bytes(), options).unwrap();
-        fs.write(node, 0, contents).unwrap();
+        let (node, _) = open(&mut fs, Location::new(root, file.as_bytes()), options).unwrap();
+        fs.write(Position::new(node, 0), contents).unwrap();
         fs.close(node);
         fs
     }
@@ -304,9 +323,13 @@ mod tests {
 
     fn read_path(ns: &mut Mounted<RamFs, RamFs>, path: &str) -> Result<Vec<u8>, AxiomError> {
         let root = ns.root();
-        let (node, _) = open(ns, root, path.as_bytes(), OpenOptions::default())?;
+        let (node, _) = open(
+            ns,
+            Location::new(root, path.as_bytes()),
+            OpenOptions::default(),
+        )?;
         let mut buffer = [0u8; 64];
-        let count = ns.read(node, 0, &mut buffer);
+        let count = ns.read(Position::new(node, 0), &mut buffer);
         ns.close(node);
         Ok(buffer[..count?].to_vec())
     }
@@ -337,7 +360,7 @@ mod tests {
         let mut name = [0u8; 64];
         let listed: Vec<_> = (0..)
             .map_while(|i| {
-                ns.readdir(root, i, &mut name)
+                ns.readdir(Position::new(root, i), &mut name)
                     .unwrap()
                     .map(|(kind, len)| (String::from_utf8(name[..len].to_vec()).unwrap(), kind))
             })
@@ -355,8 +378,18 @@ mod tests {
     fn ids_are_distinct_across_volumes_and_unknown_tags_are_not_found() {
         let mut ns = mounted();
         let root = ns.root();
-        let (local, _) = open(&mut ns, root, b"local.txt", OpenOptions::default()).unwrap();
-        let (remote, _) = open(&mut ns, root, b"mnt/remote.txt", OpenOptions::default()).unwrap();
+        let (local, _) = open(
+            &mut ns,
+            Location::new(root, b"local.txt"),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        let (remote, _) = open(
+            &mut ns,
+            Location::new(root, b"mnt/remote.txt"),
+            OpenOptions::default(),
+        )
+        .unwrap();
         assert_ne!(local, remote);
         assert_eq!(
             untag(local).1,
@@ -385,25 +418,69 @@ mod tests {
         assert_eq!(rmdir(&mut ns, root, b"mnt"), Err(AxiomError::Busy));
         assert_eq!(unlink(&mut ns, root, b"mnt"), Err(AxiomError::IsDirectory));
         assert_eq!(
-            rename(&mut ns, root, b"mnt", b"other"),
+            rename(
+                &mut ns,
+                Rename {
+                    base: root,
+                    from: b"mnt",
+                    to: b"other"
+                }
+            ),
             Err(AxiomError::Busy)
         );
         assert_eq!(
-            rename(&mut ns, root, b"local.txt", b"mnt"),
+            rename(
+                &mut ns,
+                Rename {
+                    base: root,
+                    from: b"local.txt",
+                    to: b"mnt"
+                }
+            ),
             Err(AxiomError::Busy)
         );
         assert_eq!(
-            rename(&mut ns, root, b"local.txt", b"mnt/moved"),
+            rename(
+                &mut ns,
+                Rename {
+                    base: root,
+                    from: b"local.txt",
+                    to: b"mnt/moved"
+                }
+            ),
             Err(AxiomError::Unsupported)
         );
         assert_eq!(
-            rename(&mut ns, root, b"mnt/remote.txt", b"moved"),
+            rename(
+                &mut ns,
+                Rename {
+                    base: root,
+                    from: b"mnt/remote.txt",
+                    to: b"moved"
+                }
+            ),
             Err(AxiomError::Unsupported)
         );
         // Within each volume, everything works as usual.
-        rename(&mut ns, root, b"mnt/remote.txt", b"mnt/sub/remote.txt").unwrap();
+        rename(
+            &mut ns,
+            Rename {
+                base: root,
+                from: b"mnt/remote.txt",
+                to: b"mnt/sub/remote.txt",
+            },
+        )
+        .unwrap();
         assert_eq!(read_path(&mut ns, "mnt/sub/remote.txt").unwrap(), b"second");
-        rename(&mut ns, root, b"local.txt", b"renamed.txt").unwrap();
+        rename(
+            &mut ns,
+            Rename {
+                base: root,
+                from: b"local.txt",
+                to: b"renamed.txt",
+            },
+        )
+        .unwrap();
         mkdir(&mut ns, root, b"mnt/new").unwrap();
         assert_eq!(ns.second().unwrap().usage().directories, 3);
         ns.first().check().unwrap();
@@ -433,7 +510,12 @@ mod tests {
     fn unmount_refuses_while_pinned_and_releases_the_point() {
         let mut ns = mounted();
         let root = ns.root();
-        let (remote, _) = open(&mut ns, root, b"mnt/remote.txt", OpenOptions::default()).unwrap();
+        let (remote, _) = open(
+            &mut ns,
+            Location::new(root, b"mnt/remote.txt"),
+            OpenOptions::default(),
+        )
+        .unwrap();
         assert_eq!(ns.unmount(|b| b.usage().pins).err(), Some(AxiomError::Busy));
         assert!(ns.second().is_some(), "still mounted");
         ns.close(remote);

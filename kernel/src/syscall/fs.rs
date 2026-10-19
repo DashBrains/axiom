@@ -10,7 +10,7 @@
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use object_arena::ObjectId;
-use vfs::{FileSystem, NodeId, OpenFile, OpenOptions};
+use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
 use super::{check_user_range, user_handle, with_own_handles};
 use crate::arch::ring3;
@@ -203,12 +203,12 @@ pub(crate) fn open(
             return Err(AxiomError::OutOfMemory);
         }
 
-        let (node, kind) = with_fs(|fs| vfs::open(fs, base, path, options))?;
+        let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base, path), options))?;
 
         // The node is pinned; every failure below must unpin it.
         let (object, kind) = match kind {
             vfs::NodeKind::File => {
-                let mut file = OpenFile::new(node, options.append);
+                let mut file = OpenFile::new(node, options);
                 // The last close syncs a volume this description changed.
                 if changes_volume {
                     file.mark_written();
@@ -267,7 +267,11 @@ pub(crate) fn seek(
 ) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
     with_file(process, handle, Rights::NONE, |file, fs| {
-        file.seek(fs, offset as i64, whence)
+        let seek = Seek {
+            whence: Whence::try_from(whence)?,
+            delta: offset as i64,
+        };
+        file.seek(fs, seek)
     })
 }
 
@@ -317,10 +321,10 @@ pub(crate) fn readdir(
         return Err(AxiomError::InvalidArgument);
     }
     check_user_range(pointer, length, true)?;
-    let index = usize::try_from(index).unwrap_or(usize::MAX);
 
     let mut name = [0u8; MAX_NAME];
-    let Some((kind, name_len)) = with_fs(|fs| fs.readdir(node, index, &mut name))? else {
+    let Some((kind, name_len)) = with_fs(|fs| fs.readdir(Position::new(node, index), &mut name))?
+    else {
         return Ok(0);
     };
     let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
@@ -395,5 +399,5 @@ pub(crate) fn rename(
 
     let mut to_buffer = [0u8; MAX_PATH];
     let to = copy_path(to, to_length, &mut to_buffer)?;
-    synced(with_fs(|fs| vfs::rename(fs, base, from, to)))
+    synced(with_fs(|fs| vfs::rename(fs, Rename { base, from, to })))
 }

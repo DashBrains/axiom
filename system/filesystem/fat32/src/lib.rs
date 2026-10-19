@@ -1,5 +1,5 @@
-//! A FAT32 backend for the VFS (M14, M15; ADR 0017, ADR 0018): read-only
-//! by default, and writable on a writable disk that was cleanly unmounted.
+//! A FAT32 backend for the VFS: read-only by default, and writable on a
+//! writable disk that was cleanly unmounted.
 //!
 //! The volume is a whole disk of 512-byte sectors (no partition table). The
 //! boot sector, every FAT entry, every directory entry, and every file size
@@ -28,6 +28,7 @@
 //!   repaired.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 extern crate alloc;
 
@@ -36,7 +37,26 @@ use core::cell::RefCell;
 
 use abi::AxiomError;
 use abi::fs::MAX_NAME;
-use vfs::{FileSystem, NodeId, NodeKind, Stat};
+use vfs::{EntryName, FileSystem, NodeId, NodeKind, Position, Stat};
+
+/// A little-endian `u16` at a literal offset of a fixed-size array.
+macro_rules! le16 {
+    ($bytes:expr, $at:literal) => {
+        u16::from_le_bytes([$bytes[$at], $bytes[$at + 1]])
+    };
+}
+
+/// A little-endian `u32` at a literal offset of a fixed-size array.
+macro_rules! le32 {
+    ($bytes:expr, $at:literal) => {
+        u32::from_le_bytes([
+            $bytes[$at],
+            $bytes[$at + 1],
+            $bytes[$at + 2],
+            $bytes[$at + 3],
+        ])
+    };
+}
 
 pub const SECTOR_SIZE: usize = 512;
 /// The most sectors one `Disk::read` may ask for.
@@ -56,18 +76,35 @@ pub const MAX_CLUSTERS: u32 = 0x0fff_fff4;
 pub trait Disk {
     /// Reads `buffer.len() / SECTOR_SIZE` whole sectors starting at
     /// `first`. Callers keep the request inside `sectors()` and at most
-    /// `MAX_READ_SECTORS` long. Fails with `Io`.
+    /// `MAX_READ_SECTORS` long.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the device fails.
     fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), AxiomError>;
+
+    /// The disk's size in sectors.
     fn sectors(&self) -> u64;
-    /// Writes whole sectors, under the same limits as `read`. Fails with
-    /// `Io`. A disk that is not `writable` never sees a write.
+
+    /// Writes whole sectors, under the same limits as `read`. A disk that is
+    /// not `writable` never sees a write.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the device fails; `Unsupported` by default.
     fn write(&mut self, _first: u64, _buffer: &[u8]) -> Result<(), AxiomError> {
         Err(AxiomError::Unsupported)
     }
+
     /// Makes completed writes durable.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the device fails.
     fn flush(&mut self) -> Result<(), AxiomError> {
         Ok(())
     }
+
     /// Whether the volume may be modified at all.
     fn writable(&self) -> bool {
         false
@@ -107,7 +144,13 @@ impl From<MountError> for AxiomError {
             MountError::Io => Self::Io,
             MountError::SectorSize | MountError::Unsupported => Self::Unsupported,
             MountError::OutOfMemory => Self::OutOfMemory,
-            _ => Self::Corrupted,
+            MountError::NotBootSector
+            | MountError::ClusterSize
+            | MountError::Layout
+            | MountError::NotFat32
+            | MountError::Truncated
+            | MountError::FatTooSmall
+            | MountError::RootCluster => Self::Corrupted,
         }
     }
 }
@@ -148,56 +191,56 @@ impl Geometry {
     }
 }
 
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
 /// Validates a boot sector against a disk of `disk_sectors` sectors.
+///
+/// # Errors
+///
+/// The [`MountError`] naming the first field that is not a FAT32 volume's.
 pub fn parse_boot_sector(
     sector: &[u8; SECTOR_SIZE],
     disk_sectors: u64,
 ) -> Result<Geometry, MountError> {
-    if sector[510..] != [0x55, 0xaa]
-        || !((sector[0] == 0xeb && sector[2] == 0x90) || sector[0] == 0xe9)
-    {
+    let has_signature = sector[510..] == [0x55, 0xaa];
+    let has_jump = (sector[0] == 0xeb && sector[2] == 0x90) || sector[0] == 0xe9;
+    if !has_signature || !has_jump {
         return Err(MountError::NotBootSector);
     }
-    if u16_at(sector, 11) != SECTOR_SIZE as u16 {
+    if usize::from(le16!(sector, 11)) != SECTOR_SIZE {
         return Err(MountError::SectorSize);
     }
+
     let sectors_per_cluster = u32::from(sector[13]);
-    if !sectors_per_cluster.is_power_of_two() || sectors_per_cluster > MAX_READ_SECTORS as u32 {
+    if !sectors_per_cluster.is_power_of_two() || usize::from(sector[13]) > MAX_READ_SECTORS {
         return Err(MountError::ClusterSize);
     }
-    let reserved = u32::from(u16_at(sector, 14));
+    let reserved = u32::from(le16!(sector, 14));
     let fats = u32::from(sector[16]);
     if reserved == 0 || !(1..=2).contains(&fats) {
         return Err(MountError::Layout);
     }
-    if u16_at(sector, 17) != 0 || u16_at(sector, 19) != 0 || u16_at(sector, 22) != 0 {
+    if le16!(sector, 17) != 0 || le16!(sector, 19) != 0 || le16!(sector, 22) != 0 {
         return Err(MountError::NotFat32);
     }
-    let total_sectors = u32_at(sector, 32);
-    let fat_sectors = u32_at(sector, 36);
+
+    let total_sectors = le32!(sector, 32);
+    let fat_sectors = le32!(sector, 36);
     if total_sectors == 0 || fat_sectors == 0 {
         return Err(MountError::NotFat32);
     }
     if u64::from(total_sectors) > disk_sectors {
         return Err(MountError::Truncated);
     }
-    let flags = u16_at(sector, 40);
+
+    let flags = le16!(sector, 40);
     let active = if flags & 0x80 != 0 {
         u32::from(flags & 0xf)
     } else {
         0
     };
-    if u16_at(sector, 42) != 0 || active >= fats {
+    if le16!(sector, 42) != 0 || active >= fats {
         return Err(MountError::Unsupported);
     }
+
     let data_start = fats
         .checked_mul(fat_sectors)
         .and_then(|fat_region| fat_region.checked_add(reserved))
@@ -210,7 +253,8 @@ pub fn parse_boot_sector(
     if u64::from(fat_sectors) * (SECTOR_SIZE as u64 / 4) < u64::from(clusters) + 2 {
         return Err(MountError::FatTooSmall);
     }
-    let root_cluster = u32_at(sector, 44);
+
+    let root_cluster = le32!(sector, 44);
     let mut label = [0u8; 11];
     label.copy_from_slice(&sector[71..82]);
     let geometry = Geometry {
@@ -221,12 +265,12 @@ pub fn parse_boot_sector(
         data_start,
         clusters,
         root_cluster,
-        volume_id: u32_at(sector, 67),
+        volume_id: le32!(sector, 67),
         label,
         reserved,
         fats,
         mirrored: flags & 0x80 == 0,
-        fsinfo: match u32::from(u16_at(sector, 48)) {
+        fsinfo: match u32::from(le16!(sector, 48)) {
             fsinfo if fsinfo > 0 && fsinfo < reserved => Some(fsinfo),
             _ => None,
         },
@@ -235,6 +279,172 @@ pub fn parse_boot_sector(
         return Err(MountError::RootCluster);
     }
     Ok(geometry)
+}
+
+/// `value` as a `usize`, for sizes bounded by a cluster, a sector, or a
+/// buffer.
+fn to_usize(value: u64) -> Result<usize, AxiomError> {
+    usize::try_from(value).map_err(|_| AxiomError::Corrupted)
+}
+
+/// FAT32 entries (4 bytes each) in one sector.
+const FAT_ENTRIES_PER_SECTOR: u32 = 128;
+
+/// Where a cluster's FAT entry lives: the sector within a FAT, and the
+/// entry's index in that sector.
+fn fat_slot(cluster: u32) -> (u64, usize) {
+    let sector = u64::from(cluster / FAT_ENTRIES_PER_SECTOR);
+    (sector, (cluster % FAT_ENTRIES_PER_SECTOR) as usize)
+}
+
+/// The FAT entry `index` of a FAT sector.
+fn fat_word(sector: &[u8; SECTOR_SIZE], index: usize) -> Option<u32> {
+    let (words, _) = sector.as_chunks::<4>();
+    words.get(index).map(|word| u32::from_le_bytes(*word))
+}
+
+/// The bytes of FAT entry `index` of a FAT sector.
+fn fat_word_mut(sector: &mut [u8; SECTOR_SIZE], index: usize) -> Option<&mut [u8; 4]> {
+    sector.as_chunks_mut::<4>().0.get_mut(index)
+}
+
+const ENTRY_SIZE: usize = 32;
+const SLOTS_PER_SECTOR: usize = SECTOR_SIZE / ENTRY_SIZE;
+
+/// A directory slot's location, which is also its node id: the sector
+/// number in the high bits, the slot in the low four.
+fn slot_location(sector: u64, slot: usize) -> u64 {
+    (sector << 4) | slot as u64
+}
+
+/// The sector and slot of a location made by [`slot_location`].
+fn split_location(location: u64) -> (u64, usize) {
+    let slot = location.to_le_bytes()[0] & 0xf;
+    (location >> 4, usize::from(slot))
+}
+
+const ATTR_LONG_NAME: u8 = 0x0f;
+const ATTR_VOLUME_ID: u8 = 0x08;
+const ATTR_DIRECTORY: u8 = 0x10;
+const LFN_UNITS: usize = 13;
+const LFN_MAX_ENTRIES: usize = 20;
+/// Set in the ordinal of the long-name entry that holds the name's end.
+const LFN_LAST: u8 = 0x40;
+const DELETED: u8 = 0xe5;
+
+/// A 32-byte directory slot, as stored.
+#[derive(Clone, Copy)]
+struct RawEntry([u8; ENTRY_SIZE]);
+
+impl RawEntry {
+    /// Slot `slot` of a directory sector.
+    fn in_sector(sector: &[u8; SECTOR_SIZE], slot: usize) -> Option<Self> {
+        let (slots, _) = sector.as_chunks::<ENTRY_SIZE>();
+        slots.get(slot).copied().map(Self)
+    }
+
+    /// The first byte: 0 ends the directory, [`DELETED`] marks a free slot,
+    /// and in a short entry it starts the name.
+    fn first_byte(&self) -> u8 {
+        self.0[0]
+    }
+
+    fn attr(&self) -> u8 {
+        self.0[11]
+    }
+
+    /// Byte 12: the NT case flags of a short entry, the type (0) of a
+    /// long-name entry.
+    fn case_flags(&self) -> u8 {
+        self.0[12]
+    }
+
+    /// The checksum of the short name that a long-name entry belongs to.
+    fn lfn_checksum(&self) -> u8 {
+        self.0[13]
+    }
+
+    fn short_name(&self) -> [u8; 11] {
+        let mut name = [0; 11];
+        name.copy_from_slice(&self.0[..11]);
+        name
+    }
+
+    fn cluster_low(&self) -> u16 {
+        le16!(self.0, 26)
+    }
+
+    fn first_cluster(&self) -> u32 {
+        (u32::from(le16!(self.0, 20)) << 16) | u32::from(self.cluster_low())
+    }
+
+    fn size(&self) -> u32 {
+        le32!(self.0, 28)
+    }
+
+    fn is_long_name(&self) -> bool {
+        self.attr() & 0x3f == ATTR_LONG_NAME
+    }
+
+    fn is_volume_label(&self) -> bool {
+        self.attr() & ATTR_VOLUME_ID != 0
+    }
+
+    fn kind(&self) -> NodeKind {
+        if self.attr() & ATTR_DIRECTORY != 0 {
+            NodeKind::Directory
+        } else {
+            NodeKind::File
+        }
+    }
+
+    /// The 13 UTF-16 units a long-name entry holds, in three runs.
+    fn name_units(&self) -> [u16; LFN_UNITS] {
+        let runs = [&self.0[1..11], &self.0[14..26], &self.0[28..32]];
+        let pairs = runs.into_iter().flat_map(|run| run.as_chunks::<2>().0);
+        let mut units = [0; LFN_UNITS];
+        for (unit, pair) in units.iter_mut().zip(pairs) {
+            *unit = u16::from_le_bytes(*pair);
+        }
+        units
+    }
+
+    fn set_name_units(&mut self, units: [u16; LFN_UNITS]) {
+        let mut units = units.into_iter();
+        store_units(&mut self.0[1..11], &mut units);
+        store_units(&mut self.0[14..26], &mut units);
+        store_units(&mut self.0[28..32], &mut units);
+    }
+
+    fn set_first_cluster(&mut self, cluster: u32) {
+        let [low0, low1, high0, high1] = cluster.to_le_bytes();
+        self.0[20] = high0;
+        self.0[21] = high1;
+        self.0[26] = low0;
+        self.0[27] = low1;
+    }
+
+    fn set_size(&mut self, size: u32) {
+        self.0[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn mark_deleted(&mut self) {
+        self.0[0] = DELETED;
+    }
+}
+
+/// Fills `run` with the next units of `units`, as little-endian pairs.
+fn store_units(run: &mut [u8], units: &mut impl Iterator<Item = u16>) {
+    for (pair, unit) in run.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *pair = unit.to_le_bytes();
+    }
+}
+
+/// Where a file's data starts and how long it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Contents {
+    first_cluster: u32,
+    size: u32,
 }
 
 /// What a FAT entry says about the next cluster.
@@ -261,17 +471,32 @@ struct Entry {
 }
 
 impl Entry {
+    /// The entry in a short slot, without a name or long-name entries.
+    fn from_raw(raw: &RawEntry, location: u64) -> Self {
+        Self {
+            name: [0; MAX_NAME],
+            name_len: 0,
+            attr: raw.attr(),
+            lfn: [0; LFN_MAX_ENTRIES],
+            lfn_count: 0,
+            kind: raw.kind(),
+            first_cluster: raw.first_cluster(),
+            size: raw.size(),
+            location,
+        }
+    }
+
     fn name(&self) -> &[u8] {
-        &self.name[..self.name_len]
+        self.name.get(..self.name_len).unwrap_or(&[])
+    }
+
+    fn contents(&self) -> Contents {
+        Contents {
+            first_cluster: self.first_cluster,
+            size: self.size,
+        }
     }
 }
-
-const SLOTS_PER_SECTOR: u64 = (SECTOR_SIZE / 32) as u64;
-const ATTR_LONG_NAME: u8 = 0x0f;
-const ATTR_VOLUME_ID: u8 = 0x08;
-const ATTR_DIRECTORY: u8 = 0x10;
-const LFN_UNITS: usize = 13;
-const LFN_MAX_ENTRIES: usize = 20;
 
 /// Accumulates a long name across its entries (stored last part first).
 struct LongName {
@@ -299,28 +524,34 @@ impl LongName {
         self.complete = false;
     }
 
-    fn feed(&mut self, raw: &[u8]) {
-        let ordinal = raw[0];
+    fn feed(&mut self, raw: &RawEntry) {
+        let ordinal = raw.first_byte();
         let number = ordinal & 0x1f;
-        let valid_shape =
-            raw[12] == 0 && u16_at(raw, 26) == 0 && (1..=LFN_MAX_ENTRIES as u8).contains(&number);
+        let valid_number = (1..=LFN_MAX_ENTRIES).contains(&usize::from(number));
+        let valid_shape = raw.case_flags() == 0 && raw.cluster_low() == 0 && valid_number;
         if !valid_shape {
             self.reset();
             return;
         }
-        if ordinal & 0x40 != 0 {
+
+        if ordinal & LFN_LAST != 0 {
             self.count = number;
-            self.checksum = raw[13];
+            self.checksum = raw.lfn_checksum();
             self.complete = false;
-        } else if self.expected == 0 || number != self.expected || raw[13] != self.checksum {
+        } else if self.expected == 0
+            || number != self.expected
+            || raw.lfn_checksum() != self.checksum
+        {
             self.reset();
             return;
         }
+
         let base = usize::from(number - 1) * LFN_UNITS;
-        let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-        for (index, offset) in offsets.iter().enumerate() {
-            self.units[base + index] = u16_at(raw, *offset);
-        }
+        let Some(target) = self.units.get_mut(base..base + LFN_UNITS) else {
+            self.reset();
+            return;
+        };
+        target.copy_from_slice(&raw.name_units());
         if number == 1 {
             self.complete = true;
             self.expected = 0;
@@ -337,17 +568,18 @@ impl LongName {
         if !complete {
             return None;
         }
-        let units = &self.units[..usize::from(self.count) * LFN_UNITS];
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+
+        let units = self.units.get(..usize::from(self.count) * LFN_UNITS)?;
+        let name_units = units.iter().copied().take_while(|&unit| unit != 0);
         let mut len = 0;
-        for decoded in char::decode_utf16(units[..end].iter().copied()) {
+        for decoded in char::decode_utf16(name_units) {
             let c = decoded.ok()?;
             let mut buffer = [0u8; 4];
             let bytes = c.encode_utf8(&mut buffer).as_bytes();
             out.get_mut(len..len + bytes.len())?.copy_from_slice(bytes);
             len += bytes.len();
         }
-        let name = core::str::from_utf8(&out[..len]).ok()?;
+        let name = core::str::from_utf8(out.get(..len)?).ok()?;
         vfs::path::is_valid_name(name).then_some(len)
     }
 }
@@ -361,51 +593,62 @@ fn checksum(short: &[u8]) -> u8 {
 
 /// The 8.3 name, lowercased per the NT flags, if every byte is printable
 /// ASCII allowed in a VFS name.
-fn short_name(raw: &[u8], out: &mut [u8; MAX_NAME]) -> Option<usize> {
-    let flags = raw[12];
+fn short_name(raw: &RawEntry, out: &mut [u8; MAX_NAME]) -> Option<usize> {
+    let flags = raw.case_flags();
+    let name = raw.short_name();
+    let (base_field, ext_field) = name.split_at(8);
+    let base = base_field
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |i| i + 1);
+    let ext = ext_field
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(0, |i| i + 1);
+    let printable = name.iter().all(|&b| (0x21..0x7f).contains(&b) || b == b' ');
+    if base == 0 || !printable {
+        return None;
+    }
+
     let mut len = 0;
-    let mut push = |byte: u8, lower: bool| {
-        out[len] = if lower {
+    let mut push = |byte: u8, lower: bool| -> Option<()> {
+        *out.get_mut(len)? = if lower {
             byte.to_ascii_lowercase()
         } else {
             byte
         };
         len += 1;
+        Some(())
     };
-    let base = raw[..8]
-        .iter()
-        .rposition(|&b| b != b' ')
-        .map_or(0, |i| i + 1);
-    let ext = raw[8..11]
-        .iter()
-        .rposition(|&b| b != b' ')
-        .map_or(0, |i| i + 1);
-    if base == 0
-        || raw[..11]
-            .iter()
-            .any(|&b| !(0x21..0x7f).contains(&b) && b != b' ')
-    {
-        return None;
-    }
-    for &byte in &raw[..base] {
-        push(byte, flags & 0x08 != 0);
+    for &byte in base_field.iter().take(base) {
+        push(byte, flags & 0x08 != 0)?;
     }
     if ext > 0 {
-        push(b'.', false);
-        for &byte in &raw[8..8 + ext] {
-            push(byte, flags & 0x10 != 0);
+        push(b'.', false)?;
+        for &byte in ext_field.iter().take(ext) {
+            push(byte, flags & 0x10 != 0)?;
         }
     }
-    let name = core::str::from_utf8(&out[..len]).ok()?;
+
+    let name = core::str::from_utf8(out.get(..len)?).ok()?;
     (vfs::path::is_valid_name(name) && !name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']))
         .then_some(len)
 }
 
+/// One cached sector.
+#[derive(Clone)]
+struct CacheLine {
+    /// The sector held, or `u64::MAX` for none.
+    sector: u64,
+    /// The cache clock at the last use, for least-recently-used eviction.
+    stamp: u64,
+    data: [u8; SECTOR_SIZE],
+}
+
 struct Cache {
-    sectors: [u64; CACHE_SECTORS],
-    /// Exactly `CACHE_SECTORS` sectors, on the heap.
-    data: Vec<[u8; SECTOR_SIZE]>,
-    stamps: [u64; CACHE_SECTORS],
+    /// Exactly `CACHE_SECTORS` lines, on the heap (8 KiB is too much for a
+    /// kernel stack).
+    lines: Vec<CacheLine>,
     clock: u64,
 }
 
@@ -417,13 +660,13 @@ struct Inner<D> {
     cache: Cache,
     /// Last position found in a chain: (start cluster, index, cluster).
     cursor: Option<(u32, u64, u32)>,
+    /// The most recent files whose chains were checked, oldest first.
     validated: [u64; VALIDATED],
-    next_validated: usize,
     /// Open nodes and their pin counts (at most `MAX_PINNED` nodes).
     pins: Vec<(u64, u32)>,
     requests: u64,
     mode: Mode,
-    /// A write failed: refuse further writes until remounted (V13).
+    /// A write failed: refuse further writes until remounted (V14).
     degraded: bool,
     /// The on-disk clean flag is clear: changes are not yet synced.
     dirty: bool,
@@ -448,7 +691,7 @@ pub enum Mode {
     /// The disk refuses writes (attached read-only, or not the data disk).
     ReadOnlyDevice,
     /// The volume was not cleanly unmounted: its FAT clean flag is clear.
-    /// Writes stay refused until a host tool repairs it (ADR 0018).
+    /// Writes stay refused until a host tool repairs it.
     ReadOnlyUnclean,
 }
 
@@ -462,7 +705,7 @@ const ROOT: u64 = 0;
 /// FAT entry 1's clean-shutdown bit (clear while changes are unsynced).
 const CLEAN_SHUTDOWN: u32 = 1 << 27;
 
-/// The cache slot holding `sector`, reading it if needed.
+/// The cache line holding `sector`, reading it if needed.
 fn load<D: Disk>(inner: &mut Inner<D>, sector: u64) -> Result<usize, AxiomError> {
     let Inner {
         disk,
@@ -471,22 +714,31 @@ fn load<D: Disk>(inner: &mut Inner<D>, sector: u64) -> Result<usize, AxiomError>
         ..
     } = inner;
     cache.clock += 1;
-    let slot = match cache.sectors.iter().position(|&s| s == sector) {
+    let clock = cache.clock;
+
+    let hit = cache.lines.iter().position(|line| line.sector == sector);
+    let slot = match hit {
         Some(slot) => slot,
         None => {
-            let slot = (0..CACHE_SECTORS)
-                .min_by_key(|&i| cache.stamps[i])
-                .unwrap_or(0);
-            // Forget the slot first, so a failed read leaves no stale data.
-            cache.sectors[slot] = u64::MAX;
+            let (slot, _) = cache
+                .lines
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, line)| line.stamp)
+                .ok_or(AxiomError::OutOfMemory)?;
+            let line = cache.lines.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
+
+            // Forget the line first, so a failed read leaves no stale data.
+            line.sector = u64::MAX;
             *requests += 1;
-            let buffer = cache.data.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
-            disk.read(sector, buffer)?;
-            cache.sectors[slot] = sector;
+            disk.read(sector, &mut line.data)?;
+            line.sector = sector;
             slot
         }
     };
-    cache.stamps[slot] = cache.clock;
+
+    let line = cache.lines.get_mut(slot).ok_or(AxiomError::OutOfMemory)?;
+    line.stamp = clock;
     Ok(slot)
 }
 
@@ -500,30 +752,39 @@ pub struct Usage {
 
 impl<D: Disk> Fat32<D> {
     /// Reads and validates the boot sector.
+    ///
+    /// # Errors
+    ///
+    /// The [`MountError`] for a boot sector that is unreadable or not a
+    /// FAT32 volume's, or for memory that cannot be reserved.
     pub fn mount(mut disk: D) -> Result<Self, MountError> {
         let mut sector = [0u8; SECTOR_SIZE];
         disk.read(0, &mut sector).map_err(|_| MountError::Io)?;
         let geometry = parse_boot_sector(&sector, disk.sectors())?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(CACHE_SECTORS)
+
+        let mut lines = Vec::new();
+        lines
+            .try_reserve_exact(CACHE_SECTORS)
             .map_err(|_| MountError::OutOfMemory)?;
-        data.resize(CACHE_SECTORS, [0; SECTOR_SIZE]);
+        lines.resize(
+            CACHE_SECTORS,
+            CacheLine {
+                sector: u64::MAX,
+                stamp: 0,
+                data: [0; SECTOR_SIZE],
+            },
+        );
         let mut pins = Vec::new();
         pins.try_reserve_exact(MAX_PINNED)
             .map_err(|_| MountError::OutOfMemory)?;
+
         let volume = Self {
             geometry,
             inner: RefCell::new(Inner {
                 disk,
-                cache: Cache {
-                    sectors: [u64::MAX; CACHE_SECTORS],
-                    data,
-                    stamps: [0; CACHE_SECTORS],
-                    clock: 0,
-                },
+                cache: Cache { lines, clock: 0 },
                 cursor: None,
                 validated: [u64::MAX; VALIDATED],
-                next_validated: 0,
                 pins,
                 requests: 1,
                 mode: Mode::ReadOnlyDevice,
@@ -590,17 +851,20 @@ impl<D: Disk> Fat32<D> {
         let slot = load(&mut inner, sector)?;
         inner
             .cache
-            .data
+            .lines
             .get(slot)
-            .map(f)
+            .map(|line| f(&line.data))
             .ok_or(AxiomError::OutOfMemory)
     }
 
+    /// The raw directory slot `slot` of `sector`.
+    fn read_slot(&self, sector: u64, slot: usize) -> Result<RawEntry, AxiomError> {
+        self.with_sector(sector, |bytes| RawEntry::in_sector(bytes, slot))?
+            .ok_or(AxiomError::Corrupted)
+    }
+
     fn fat_entry(&self, cluster: u32) -> Result<Next, AxiomError> {
-        let offset = u64::from(cluster) * 4;
-        let sector = u64::from(self.geometry.fat_start) + offset / SECTOR_SIZE as u64;
-        let within = (offset % SECTOR_SIZE as u64) as usize;
-        let value = self.with_sector(sector, |bytes| u32_at(bytes, within) & 0x0fff_ffff)?;
+        let value = self.raw_fat(cluster)? & 0x0fff_ffff;
         match value {
             0x0fff_fff8..=0x0fff_ffff => Ok(Next::End),
             next if self.geometry.is_cluster(next) => Ok(Next::Cluster(next)),
@@ -641,9 +905,9 @@ impl<D: Disk> Fat32<D> {
         if needed > u64::from(self.geometry.clusters) {
             return Err(AxiomError::Corrupted);
         }
-        if needed == 0 {
-            // An empty file owns no clusters (its first cluster is ignored).
-        } else {
+
+        // An empty file owns no clusters (its first cluster is ignored).
+        if needed > 0 {
             if !self.geometry.is_cluster(entry.first_cluster) {
                 return Err(AxiomError::Corrupted);
             }
@@ -658,10 +922,11 @@ impl<D: Disk> Fat32<D> {
                 return Err(AxiomError::Corrupted);
             }
         }
+
         let mut inner = self.inner.borrow_mut();
-        let slot = inner.next_validated;
-        inner.validated[slot] = node;
-        inner.next_validated = (slot + 1) % VALIDATED;
+        inner.validated.rotate_left(1);
+        let [.., newest] = &mut inner.validated;
+        *newest = node;
         Ok(())
     }
 
@@ -678,27 +943,26 @@ impl<D: Disk> Fat32<D> {
         let mut lfn = [0u64; LFN_MAX_ENTRIES];
         let mut lfn_count = 0;
         let mut cluster = start;
+
         for _ in 0..max_clusters {
             let first = self.geometry.cluster_sector(cluster);
             for sector in first..first + per_cluster {
                 for slot in 0..SLOTS_PER_SECTOR {
-                    let mut raw = [0u8; 32];
-                    let at = slot as usize * 32;
-                    self.with_sector(sector, |bytes| raw.copy_from_slice(&bytes[at..at + 32]))?;
-                    match raw[0] {
+                    let raw = self.read_slot(sector, slot)?;
+                    match raw.first_byte() {
                         0x00 => return Ok(()),
-                        0xe5 => {
+                        DELETED => {
                             long.reset();
                             lfn_count = 0;
                             continue;
                         }
                         _ => {}
                     }
-                    let attr = raw[11];
-                    let location = (sector << 4) | slot;
-                    if attr & 0x3f == ATTR_LONG_NAME {
+
+                    let location = slot_location(sector, slot);
+                    if raw.is_long_name() {
                         long.feed(&raw);
-                        if raw[0] & 0x40 != 0 {
+                        if raw.first_byte() & LFN_LAST != 0 {
                             lfn_count = 0;
                         }
                         if let Some(entry) = lfn.get_mut(lfn_count) {
@@ -707,28 +971,15 @@ impl<D: Disk> Fat32<D> {
                         }
                         continue;
                     }
-                    if attr & ATTR_VOLUME_ID != 0 || raw[0] == b'.' {
+                    if raw.is_volume_label() || raw.first_byte() == b'.' {
                         long.reset();
                         lfn_count = 0;
                         continue;
                     }
-                    let mut entry = Entry {
-                        name: [0; MAX_NAME],
-                        name_len: 0,
-                        attr,
-                        lfn,
-                        lfn_count: 0,
-                        kind: if attr & ATTR_DIRECTORY != 0 {
-                            NodeKind::Directory
-                        } else {
-                            NodeKind::File
-                        },
-                        first_cluster: (u32::from(u16_at(&raw, 20)) << 16)
-                            | u32::from(u16_at(&raw, 26)),
-                        size: u32_at(&raw, 28),
-                        location,
-                    };
-                    let name_len = match long.take(&raw[..11], &mut entry.name) {
+
+                    let mut entry = Entry::from_raw(&raw, location);
+                    entry.lfn = lfn;
+                    let name_len = match long.take(&raw.short_name(), &mut entry.name) {
                         Some(len) => {
                             entry.lfn_count = lfn_count;
                             Some(len)
@@ -756,39 +1007,18 @@ impl<D: Disk> Fat32<D> {
 
     /// The entry at a node id (not the root).
     fn entry(&self, node: u64) -> Result<Entry, AxiomError> {
-        let sector = node >> 4;
-        let slot = (node & 0xf) as usize;
+        let (sector, slot) = split_location(node);
         let data_end = u64::from(self.geometry.total_sectors);
         if sector < u64::from(self.geometry.data_start) || sector >= data_end {
             return Err(AxiomError::NotFound);
         }
-        let mut raw = [0u8; 32];
-        self.with_sector(sector, |bytes| {
-            raw.copy_from_slice(&bytes[slot * 32..slot * 32 + 32])
-        })?;
-        let attr = raw[11];
-        if raw[0] == 0
-            || raw[0] == 0xe5
-            || attr & 0x3f == ATTR_LONG_NAME
-            || attr & ATTR_VOLUME_ID != 0
-        {
+
+        let raw = self.read_slot(sector, slot)?;
+        let unused = matches!(raw.first_byte(), 0 | DELETED);
+        if unused || raw.is_long_name() || raw.is_volume_label() {
             return Err(AxiomError::NotFound);
         }
-        Ok(Entry {
-            name: [0; MAX_NAME],
-            name_len: 0,
-            attr,
-            lfn: [0; LFN_MAX_ENTRIES],
-            lfn_count: 0,
-            kind: if attr & ATTR_DIRECTORY != 0 {
-                NodeKind::Directory
-            } else {
-                NodeKind::File
-            },
-            first_cluster: (u32::from(u16_at(&raw, 20)) << 16) | u32::from(u16_at(&raw, 26)),
-            size: u32_at(&raw, 28),
-            location: node,
-        })
+        Ok(Entry::from_raw(&raw, node))
     }
 
     /// The first cluster of a directory node.
@@ -806,37 +1036,49 @@ impl<D: Disk> Fat32<D> {
         Ok(entry.first_cluster)
     }
 
-    fn read_file(&self, node: u64, offset: u64, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+    fn read_file(&self, at: Position, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+        let node = at.node.to_raw();
         let entry = self.entry(node)?;
         if entry.kind != NodeKind::File {
             return Err(AxiomError::IsDirectory);
         }
         self.validate_chain(node, &entry)?;
+
         let size = u64::from(entry.size);
-        let count = (buffer.len() as u64).min(size.saturating_sub(offset)) as usize;
+        let available = usize::try_from(size.saturating_sub(at.offset)).unwrap_or(usize::MAX);
+        let count = buffer.len().min(available);
         let cluster_bytes = self.geometry.cluster_bytes();
         let mut done = 0;
         while done < count {
-            let position = offset + done as u64;
+            let position = at.offset + done as u64;
             let cluster = self.cluster_at(entry.first_cluster, position / cluster_bytes)?;
             let within = position % cluster_bytes;
-            let take = (cluster_bytes - within).min((count - done) as u64) as usize;
+            let take = to_usize(cluster_bytes - within)?.min(count - done);
             let sector = self.geometry.cluster_sector(cluster) + within / SECTOR_SIZE as u64;
-            let skip = (within % SECTOR_SIZE as u64) as usize;
-            let out = &mut buffer[done..done + take];
+            let skip = to_usize(within % SECTOR_SIZE as u64)?;
+            let out = buffer
+                .get_mut(done..done + take)
+                .ok_or(AxiomError::InvalidArgument)?;
+
             let mut inner = self.inner.borrow_mut();
             if skip == 0 && take >= SECTOR_SIZE {
                 // Whole sectors straight into the caller's buffer.
                 let whole = take / SECTOR_SIZE * SECTOR_SIZE;
+                let direct = out.get_mut(..whole).ok_or(AxiomError::InvalidArgument)?;
                 inner.requests += 1;
-                inner.disk.read(sector, &mut out[..whole])?;
+                inner.disk.read(sector, direct)?;
                 done += whole;
             } else {
                 let mut bounce = [0u8; SECTOR_SIZE];
                 inner.requests += 1;
                 inner.disk.read(sector, &mut bounce)?;
                 let piece = take.min(SECTOR_SIZE - skip);
-                out[..piece].copy_from_slice(&bounce[skip..skip + piece]);
+                let source = bounce
+                    .get(skip..skip + piece)
+                    .ok_or(AxiomError::InvalidArgument)?;
+                out.get_mut(..piece)
+                    .ok_or(AxiomError::InvalidArgument)?
+                    .copy_from_slice(source);
                 done += piece;
             }
         }
@@ -873,6 +1115,7 @@ impl<D: Disk> FileSystem for Fat32<D> {
                 }
             }
         }
+
         let mut inner = self.inner.borrow_mut();
         if let Some(pin) = inner.pins.iter_mut().find(|(pinned, _)| *pinned == raw) {
             pin.1 = pin.1.checked_add(1).ok_or(AxiomError::Busy)?;
@@ -888,12 +1131,16 @@ impl<D: Disk> FileSystem for Fat32<D> {
     fn close(&mut self, node: NodeId) {
         let raw = node.to_raw();
         let mut inner = self.inner.borrow_mut();
-        if let Some(index) = inner.pins.iter().position(|(pinned, _)| *pinned == raw) {
-            let pin = &mut inner.pins[index];
-            pin.1 -= 1;
-            if pin.1 == 0 {
-                inner.pins.swap_remove(index);
-            }
+        let Some(index) = inner.pins.iter().position(|(pinned, _)| *pinned == raw) else {
+            return;
+        };
+        let Some(pin) = inner.pins.get_mut(index) else {
+            return;
+        };
+
+        pin.1 -= 1;
+        if pin.1 == 0 {
+            inner.pins.swap_remove(index);
         }
     }
 
@@ -929,11 +1176,11 @@ impl<D: Disk> FileSystem for Fat32<D> {
         }
     }
 
-    fn read(&self, node: NodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, AxiomError> {
-        if node.to_raw() == ROOT {
+    fn read(&self, at: Position, buffer: &mut [u8]) -> Result<usize, AxiomError> {
+        if at.node.to_raw() == ROOT {
             return Err(AxiomError::IsDirectory);
         }
-        self.read_file(node.to_raw(), offset, buffer)
+        self.read_file(at, buffer)
     }
 
     fn create(&mut self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
@@ -946,8 +1193,8 @@ impl<D: Disk> FileSystem for Fat32<D> {
             .map(NodeId::from_raw)
     }
 
-    fn write(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, AxiomError> {
-        self.mutate(|fs| fs.write_file(node.to_raw(), offset, data))
+    fn write(&mut self, at: Position, data: &[u8]) -> Result<usize, AxiomError> {
+        self.mutate(|fs| fs.write_file(at, data))
     }
 
     fn truncate(&mut self, node: NodeId, size: u64) -> Result<(), AxiomError> {
@@ -955,21 +1202,15 @@ impl<D: Disk> FileSystem for Fat32<D> {
     }
 
     fn unlink(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
-        self.mutate(|fs| fs.remove(dir.to_raw(), name, NodeKind::File))
+        self.mutate(|fs| fs.remove(EntryName::new(dir, name), NodeKind::File))
     }
 
     fn rmdir(&mut self, dir: NodeId, name: &str) -> Result<(), AxiomError> {
-        self.mutate(|fs| fs.remove(dir.to_raw(), name, NodeKind::Directory))
+        self.mutate(|fs| fs.remove(EntryName::new(dir, name), NodeKind::Directory))
     }
 
-    fn rename(
-        &mut self,
-        from_dir: NodeId,
-        from_name: &str,
-        to_dir: NodeId,
-        to_name: &str,
-    ) -> Result<(), AxiomError> {
-        self.mutate(|fs| fs.move_entry(from_dir.to_raw(), from_name, to_dir.to_raw(), to_name))
+    fn rename(&mut self, from: EntryName<'_>, to: EntryName<'_>) -> Result<(), AxiomError> {
+        self.mutate(|fs| fs.move_entry(from, to))
     }
 
     fn sync(&mut self, _node: NodeId) -> Result<(), AxiomError> {
@@ -978,21 +1219,21 @@ impl<D: Disk> FileSystem for Fat32<D> {
 
     fn readdir(
         &self,
-        dir: NodeId,
-        index: usize,
+        at: Position,
         name: &mut [u8],
     ) -> Result<Option<(NodeKind, usize)>, AxiomError> {
-        let start = self.directory(dir.to_raw())?;
+        let start = self.directory(at.node.to_raw())?;
         let mut seen = 0;
         let mut found = None;
         self.scan(start, |entry| {
-            if seen == index {
+            if seen == at.offset {
                 found = Some(*entry);
                 return true;
             }
             seen += 1;
             false
         })?;
+
         let Some(entry) = found else {
             return Ok(None);
         };

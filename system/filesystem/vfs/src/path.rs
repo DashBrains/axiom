@@ -1,4 +1,4 @@
-//! Path validation and lexical normalization (ADR 0013).
+//! Path validation and lexical normalization.
 //!
 //! A path names a node beneath a base directory, which acts as its root:
 //! - leading, repeated, and trailing `/` are ignored, as are `.` components;
@@ -37,6 +37,12 @@ impl<'a> NormalPath<'a> {
 }
 
 /// Validates and normalizes `bytes` as a path.
+///
+/// # Errors
+///
+/// `InvalidPath` if the path is too long, not UTF-8, contains a control
+/// character, has a name or depth over the limits, or `..` would leave the
+/// base.
 pub fn normalize(bytes: &[u8]) -> Result<NormalPath<'_>, AxiomError> {
     if bytes.len() > MAX_PATH {
         return Err(AxiomError::InvalidPath);

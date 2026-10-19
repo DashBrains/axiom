@@ -287,7 +287,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use vfs::FileSystem;
+    use vfs::{FileSystem, Position};
 
     use super::*;
 
@@ -360,7 +360,10 @@ mod tests {
         let mut names = Vec::new();
         let mut name = [0u8; 64];
         let root = fs.root();
-        while let Some((_, len)) = fs.readdir(root, names.len(), &mut name).unwrap() {
+        while let Some((_, len)) = fs
+            .readdir(Position::new(root, names.len() as u64), &mut name)
+            .unwrap()
+        {
             names.push(String::from_utf8(name[..len].to_vec()).unwrap());
         }
         assert_eq!(names, fat::ROOT);
@@ -371,7 +374,7 @@ mod tests {
             }
             let size = fs.stat(node).unwrap().size as usize;
             let mut out = vec![0u8; size];
-            assert_eq!(fs.read(node, 0, &mut out).unwrap(), size);
+            assert_eq!(fs.read(Position::new(node, 0), &mut out).unwrap(), size);
             out
         };
         assert_eq!(read("hello.txt"), fat::HELLO);
