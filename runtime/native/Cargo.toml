@@ -17,3 +17,6 @@ bench = false
 
 [dependencies]
 abi = { path = "../../protocols/kernel-abi" }
+
+[lints]
+workspace = true
