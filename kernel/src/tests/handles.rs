@@ -22,7 +22,7 @@ fn run(program: Program, rights: Rights, second: u64) -> Result<UserReturn, Axio
     context.run(program, [u64::from(console.to_raw()), second, 0, 0])
 }
 
-pub fn run_all() {
+pub(super) fn run_all() {
     let console = objects::boot_handles().expect("boot handles").console;
     let references = objects::references(console).expect("references");
     let mut c = Checks::new("handles");

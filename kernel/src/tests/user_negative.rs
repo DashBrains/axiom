@@ -22,7 +22,7 @@ static KERNEL_DATA: u64 = 0;
 
 const STACK_PAGE: u64 = STACK_TOP - user::PAGE_SIZE;
 
-pub fn run() {
+pub(super) fn run() {
     let mut c = Checks::new("user-negative");
 
     // The probe program itself works: a valid write succeeds.

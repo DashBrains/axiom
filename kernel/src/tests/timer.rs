@@ -38,7 +38,7 @@ impl Task for Finite {
     }
 }
 
-pub fn run() {
+pub(super) fn run() {
     let start = clock::uptime();
     let mut first = Counter::default();
     let mut second = Counter::default();

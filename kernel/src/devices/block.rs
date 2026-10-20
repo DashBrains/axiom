@@ -18,16 +18,16 @@ use spin::Mutex;
 use virtio_blk::{DATA_PAGES, Deadline, Pages, VirtioBlk};
 
 use super::virtio::{Region, dma_page, regions};
-pub use super::virtio::{SetupError, VIRTIO_VENDOR};
+pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
 use crate::memory::MemoryError;
 use crate::scheduler::clock;
 
 /// Device ID of a modern (non-transitional) virtio-blk device.
-pub const VIRTIO_BLK_MODERN: u16 = 0x1042;
+pub(crate) const VIRTIO_BLK_MODERN: u16 = 0x1042;
 /// The ID that marks a disposable data disk (the write gate, D5).
-pub const DATA_DISK_ID: &[u8] = b"axiom-data";
+pub(crate) const DATA_DISK_ID: &[u8] = b"axiom-data";
 /// How long one request may take: 1 s at 100 Hz.
-pub const TIMEOUT_TICKS: u64 = 100;
+pub(crate) const TIMEOUT_TICKS: u64 = 100;
 /// Polls before giving up even if ticks do not advance.
 const MAX_POLLS: u64 = 1 << 28;
 
@@ -55,7 +55,7 @@ impl Deadline for TickDeadline {
 
 /// Why the block layer refused or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockError {
+pub(crate) enum BlockError {
     /// No device was bound.
     NoDevice,
     /// A device was found but could not be set up.
@@ -71,7 +71,7 @@ pub enum BlockError {
 
 /// What `info` reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Info {
+pub(crate) struct Info {
     pub address: pci::Address,
     pub capacity: u64,
     pub id: [u8; virtio_blk::ID_BYTES],
@@ -140,7 +140,7 @@ static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
 static FAIL_WRITES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether `id` (NUL-padded) is exactly the data disk's.
-pub fn is_data_disk(id: &[u8; virtio_blk::ID_BYTES]) -> bool {
+pub(crate) fn is_data_disk(id: &[u8; virtio_blk::ID_BYTES]) -> bool {
     id.starts_with(DATA_DISK_ID)
         && id
             .get(DATA_DISK_ID.len()..)
@@ -208,7 +208,7 @@ fn describe(block: &Block) -> Info {
 }
 
 /// The bound device, if any.
-pub fn info() -> Option<Info> {
+pub(crate) fn info() -> Option<Info> {
     BLOCK.lock().as_ref().map(describe)
 }
 
@@ -218,7 +218,7 @@ fn with_block<R>(f: impl FnOnce(&mut Block) -> Result<R, BlockError>) -> Result<
 }
 
 /// Reads whole sectors (at most `virtio_blk::MAX_SECTORS`).
-pub fn read(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+pub(crate) fn read(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
     with_block(|block| {
         block
             .driver
@@ -228,7 +228,7 @@ pub fn read(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
 }
 
 /// Writes whole sectors; only to the data disk (D5).
-pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
+pub(crate) fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
     with_block(|block| {
         if !block.writable {
             return Err(BlockError::NotWritable);
@@ -245,20 +245,20 @@ pub fn write(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
 }
 
 /// Makes completed writes durable.
-pub fn flush() -> Result<(), BlockError> {
+pub(crate) fn flush() -> Result<(), BlockError> {
     with_block(|block| block.driver.flush().map_err(BlockError::Driver))
 }
 
 /// Resets and re-initializes the device after a failure.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn reinitialize() -> Result<(), BlockError> {
+pub(crate) fn reinitialize() -> Result<(), BlockError> {
     with_block(|block| block.driver.reinitialize().map_err(BlockError::Driver))
 }
 
 /// Overrides the data-disk decision (test kernels: exercises the write
 /// gate with the one device QEMU has).
 #[cfg(feature = "test-block")]
-pub fn set_writable(writable: bool) {
+pub(crate) fn set_writable(writable: bool) {
     if let Some(block) = BLOCK.lock().as_mut() {
         block.writable = writable;
     }
@@ -266,13 +266,13 @@ pub fn set_writable(writable: bool) {
 
 /// Makes every write fail, or work again (test kernels).
 #[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
-pub fn fail_writes(fail: bool) {
+pub(crate) fn fail_writes(fail: bool) {
     FAIL_WRITES.store(fail, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// A one-sector request of any type without the range check (test kernels).
 #[cfg(feature = "test-block")]
-pub fn raw_read(kind: u32, sector: u64) -> Result<(), BlockError> {
+pub(crate) fn raw_read(kind: u32, sector: u64) -> Result<(), BlockError> {
     with_block(|block| {
         block
             .driver
@@ -283,7 +283,7 @@ pub fn raw_read(kind: u32, sector: u64) -> Result<(), BlockError> {
 
 /// A one-sector read with a fault injected (test kernels).
 #[cfg(any(feature = "test-block", feature = "test-fat"))]
-pub fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), BlockError> {
+pub(crate) fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), BlockError> {
     with_block(|block| {
         block
             .driver

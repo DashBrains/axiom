@@ -13,14 +13,14 @@ use spin::Mutex;
 use crate::arch::PciConfig;
 use crate::console::println;
 
-pub mod block;
-pub mod entropy;
-pub mod net;
-pub mod virtio;
-pub mod wall_clock;
+pub(crate) mod block;
+pub(crate) mod entropy;
+pub(crate) mod net;
+pub(crate) mod virtio;
+pub(crate) mod wall_clock;
 
 /// Most PCI functions recorded.
-pub const MAX_FUNCTIONS: usize = 32;
+pub(crate) const MAX_FUNCTIONS: usize = 32;
 
 struct Discovered {
     functions: [Option<pci::Function>; MAX_FUNCTIONS],
@@ -35,7 +35,7 @@ static PCI: Mutex<Option<(PciConfig, Discovered)>> = Mutex::new(None);
 /// the wall clock and looks for the entropy source. Runs once, at boot,
 /// after the timer starts (requests are polled against ticks, and the
 /// clock counts from its reading's tick).
-pub fn init() {
+pub(crate) fn init() {
     let mut config = PciConfig;
     let mut found = [pci::Function {
         address: pci::Address {
@@ -92,7 +92,7 @@ fn with_config<R>(f: impl FnOnce(&mut PciConfig) -> R) -> Option<R> {
 }
 
 /// The functions found at boot.
-pub fn functions() -> ([Option<pci::Function>; MAX_FUNCTIONS], usize) {
+pub(crate) fn functions() -> ([Option<pci::Function>; MAX_FUNCTIONS], usize) {
     PCI.lock()
         .as_ref()
         .map_or(([None; MAX_FUNCTIONS], 0), |(_, found)| {

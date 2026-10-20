@@ -7,7 +7,7 @@
 //! concurrently (the shell task and `read` syscalls, which are never
 //! preempted), so atomics suffice (C1).
 
-pub mod shell;
+pub(crate) mod shell;
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -19,7 +19,7 @@ use crate::arch::serial::SerialPort;
 static CONSOLE: Mutex<Option<SerialPort>> = Mutex::new(None);
 
 /// Initializes COM1. Later calls do nothing.
-pub fn init() {
+pub(crate) fn init() {
     let mut console = CONSOLE.lock();
     if console.is_none() {
         // SAFETY: the lock is held and the console is uninitialized, so this
@@ -29,14 +29,14 @@ pub fn init() {
 }
 
 /// Writes `text` to the console. Output is dropped before [`init`].
-pub fn write_str(text: &str) {
+pub(crate) fn write_str(text: &str) {
     if let Some(port) = CONSOLE.lock().as_mut() {
         port.write_str(text);
     }
 }
 
 /// Writes raw bytes (for example, user program output) to the console.
-pub fn write_bytes(bytes: &[u8]) {
+pub(crate) fn write_bytes(bytes: &[u8]) {
     if let Some(port) = CONSOLE.lock().as_mut() {
         port.write_bytes(bytes);
     }
@@ -55,7 +55,7 @@ const BYTES_PER_INTERRUPT: usize = 32;
 
 /// Called only by the COM1 receive interrupt handler: moves received bytes
 /// into the input ring. Lock-free and allocation-free (I1).
-pub fn receive_interrupt() {
+pub(crate) fn receive_interrupt() {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.
     let mut port = unsafe { SerialPort::com1_emergency() };
@@ -86,7 +86,7 @@ fn push_input(byte: u8) {
 /// kernels with no serial input). Interrupts are disabled meanwhile, so the
 /// receive handler cannot produce at the same time.
 #[cfg(any(feature = "test-sched", feature = "test-spawn", feature = "test-edit"))]
-pub fn inject_input(bytes: &[u8]) {
+pub(crate) fn inject_input(bytes: &[u8]) {
     crate::arch::disable_interrupts();
     for &byte in bytes {
         push_input(byte);
@@ -95,12 +95,12 @@ pub fn inject_input(bytes: &[u8]) {
 }
 
 /// Whether input is waiting in the ring.
-pub fn input_available() -> bool {
+pub(crate) fn input_available() -> bool {
     INPUT_HEAD.load(Ordering::Acquire) != INPUT_TAIL.load(Ordering::Acquire)
 }
 
 /// Takes one input byte, if any. Task or syscall context only.
-pub fn try_read_byte() -> Option<u8> {
+pub(crate) fn try_read_byte() -> Option<u8> {
     let tail = INPUT_TAIL.load(Ordering::Relaxed);
     if tail == INPUT_HEAD.load(Ordering::Acquire) {
         return None;
@@ -111,7 +111,7 @@ pub fn try_read_byte() -> Option<u8> {
 }
 
 /// Writes formatted output to the console. Output is dropped before [`init`].
-pub fn write_fmt(args: fmt::Arguments<'_>) {
+pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
     if let Some(port) = CONSOLE.lock().as_mut() {
         // SerialPort's fmt::Write implementation never fails.
         let _ = port.write_fmt(args);
@@ -121,7 +121,7 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
 /// Writes formatted output without waiting for the console lock. For
 /// exception and panic paths only: output may interleave with a writer that
 /// was interrupted mid-line.
-pub fn force_write_fmt(args: fmt::Arguments<'_>) {
+pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
     if let Some(mut console) = CONSOLE.try_lock()
         && let Some(port) = console.as_mut()
     {

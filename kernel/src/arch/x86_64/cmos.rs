@@ -13,7 +13,7 @@ const DATA: u16 = 0x71;
 const REGISTER_MASK: u8 = 0x7F;
 
 /// Reads CMOS register `register` (0–0x7F).
-pub fn read(register: u8) -> u8 {
+pub(crate) fn read(register: u8) -> u8 {
     interrupts::without_interrupts(|| {
         // SAFETY: ports 0x70 and 0x71 belong to the CMOS chip, and only
         // this function drives them. Selecting a register and reading it

@@ -25,11 +25,11 @@ use crate::process::usermode;
 use crate::{console, memory, scheduler};
 
 /// Handle slots in the kernel's own table.
-pub const CAPACITY: usize = 64;
+pub(crate) const CAPACITY: usize = 64;
 /// Live objects at once.
-pub const OBJECT_CAPACITY: usize = 64;
+pub(crate) const OBJECT_CAPACITY: usize = 64;
 /// Handle slots in each process's table.
-pub const PROCESS_HANDLES: usize = 16;
+pub(crate) const PROCESS_HANDLES: usize = 16;
 /// References one release chain can be holding at once: a process's
 /// handles, address space, and thread, a child process's, and (M18) an
 /// endpoint's queued handles plus those of an endpoint queued in it
@@ -38,7 +38,7 @@ const RELEASE_BATCH: usize =
     2 * PROCESS_HANDLES + 8 + 2 * abi::channel::QUEUE_MESSAGES * abi::channel::MAX_HANDLES;
 
 /// A kernel object.
-pub enum Object {
+pub(crate) enum Object {
     Console,
     /// The kernel shell task.
     KernelTask,
@@ -59,7 +59,7 @@ pub enum Object {
 }
 
 impl Object {
-    pub fn kind(&self) -> ObjectKind {
+    pub(crate) fn kind(&self) -> ObjectKind {
         match self {
             Self::Console => ObjectKind::Console,
             Self::KernelTask => ObjectKind::Task,
@@ -77,7 +77,7 @@ impl Object {
 
 /// A user process: its own handle table, and one reference each to its
 /// address space and thread.
-pub struct Process {
+pub(crate) struct Process {
     pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
     pub address_space: ObjectId,
     pub thread: ObjectId,
@@ -87,7 +87,7 @@ pub struct Process {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessState {
+pub(crate) enum ProcessState {
     /// Created, not yet run.
     Ready,
     /// Its thread was handed to the scheduler and has not been reaped.
@@ -98,7 +98,7 @@ pub enum ProcessState {
 
 /// A thread's entry state and ring-0 stack slot. Once started, its saved
 /// kernel context lives on that stack and in the scheduler (ADR 0012).
-pub struct Thread {
+pub(crate) struct Thread {
     pub entry: u64,
     pub stack_top: u64,
     /// Initial `rdi`..`rcx` (granted handles), `r8`/`r9` (arguments).
@@ -108,7 +108,7 @@ pub struct Thread {
 }
 
 /// A user address space: its level-4 table.
-pub struct AddressSpace {
+pub(crate) struct AddressSpace {
     pub root: u64,
 }
 
@@ -127,7 +127,7 @@ static OBJECTS: Mutex<Objects> = Mutex::new(Objects {
     dead_code,
     reason = "only the console is delegated so far; tests read the others"
 )]
-pub struct BootHandles {
+pub(crate) struct BootHandles {
     pub console: Handle,
     pub shell: Handle,
     pub heap: Handle,
@@ -143,7 +143,7 @@ static NET_DEVICE: Once<Handle> = Once::new();
 
 /// Registers the network device object, once, after `devices::init` bound
 /// a device.
-pub fn register_net_device() -> Result<Handle, AxiomError> {
+pub(crate) fn register_net_device() -> Result<Handle, AxiomError> {
     if let Some(handle) = NET_DEVICE.get() {
         return Ok(*handle);
     }
@@ -157,11 +157,11 @@ pub fn register_net_device() -> Result<Handle, AxiomError> {
 
 /// The kernel's handle to the network device, if one is bound.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn net_device() -> Option<Handle> {
+pub(crate) fn net_device() -> Option<Handle> {
     NET_DEVICE.get().copied()
 }
 
-pub fn arena_error(error: ArenaError) -> AxiomError {
+pub(crate) fn arena_error(error: ArenaError) -> AxiomError {
     match error {
         ArenaError::Stale => AxiomError::InvalidHandle,
         ArenaError::Full | ArenaError::TooManyReferences => AxiomError::OutOfMemory,
@@ -171,7 +171,7 @@ pub fn arena_error(error: ArenaError) -> AxiomError {
 /// Registers the boot objects (the console, the shell task, the heap, and
 /// the file system's root directory). Runs once, after memory and
 /// `filesystem::init`, and before the shell.
-pub fn init() -> Result<(), AxiomError> {
+pub(crate) fn init() -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
     if BOOT_HANDLES.get().is_some() {
         return Err(AxiomError::Busy);
@@ -215,12 +215,12 @@ fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Han
 
 /// The kernel's bootstrap handles, once `init` has run.
 #[allow(dead_code, reason = "read by the user-negative test")]
-pub fn boot_handles() -> Option<&'static BootHandles> {
+pub(crate) fn boot_handles() -> Option<&'static BootHandles> {
     BOOT_HANDLES.get()
 }
 
 /// Kernel handle-table statistics and live objects per kind.
-pub struct Stats {
+pub(crate) struct Stats {
     pub handles: TableStats,
     pub live_objects: usize,
     #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
@@ -229,21 +229,21 @@ pub struct Stats {
 
 impl Stats {
     #[cfg(feature = "qemu-test")]
-    pub fn live(&self, kind: ObjectKind) -> usize {
+    pub(crate) fn live(&self, kind: ObjectKind) -> usize {
         self.live_by_kind[kind.index()]
     }
 }
 
 /// References held on the object behind a kernel handle (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn references(handle: Handle) -> Result<u32, AxiomError> {
+pub(crate) fn references(handle: Handle) -> Result<u32, AxiomError> {
     let objects = OBJECTS.lock();
     let (_, _, id) = objects.kernel.resolve(handle)?;
     objects.arena.references(id).map_err(arena_error)
 }
 
 /// Statistics (no indices, generations, or addresses).
-pub fn stats() -> Stats {
+pub(crate) fn stats() -> Stats {
     let objects = OBJECTS.lock();
     let mut live_by_kind = [0; ObjectKind::ALL.len()];
     for (_, object) in objects.arena.iter() {
@@ -287,7 +287,7 @@ pub(crate) fn delegate<const N: usize, const M: usize>(
 }
 
 /// Closes a handle in the kernel's table and releases its reference.
-pub fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
+pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
     let id = OBJECTS.lock().kernel.close(handle)?;
     release(&[id]);
     Ok(())
@@ -297,7 +297,7 @@ pub fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
 /// goes, and following their references in turn (a process releases its
 /// handles, address space, and thread). Runs without holding `OBJECTS`
 /// across destruction work (O3).
-pub fn release(ids: &[ObjectId]) {
+pub(crate) fn release(ids: &[ObjectId]) {
     let mut pending = [None; RELEASE_BATCH];
     let mut count = 0;
     let push =

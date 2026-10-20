@@ -22,7 +22,7 @@ use crate::devices::block::{self, BlockError};
 /// The RAM file system's enforced limits: 2 MiB of file data in total, well
 /// inside the 4 MiB heap and enough for the programs in `/bin`, 512 KiB per
 /// file, 128 nodes, and 64 entries per directory.
-pub const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     nodes: 128,
     data_bytes: 2 * 1024 * 1024,
     file_size: 512 * 1024,
@@ -30,7 +30,7 @@ pub const LIMITS: Limits = Limits {
 };
 
 /// The namespace: the RAM file system, with the disk at `/disk`.
-pub type Namespace = Mounted<RamFs, Fat32<BlockDisk>>;
+pub(crate) type Namespace = Mounted<RamFs, Fat32<BlockDisk>>;
 
 // Every pin on the disk volume belongs to an open `File` or `Directory`
 // object, so the volume's pin table can never fill. `vfs::open` pins after
@@ -39,12 +39,12 @@ pub type Namespace = Mounted<RamFs, Fat32<BlockDisk>>;
 const _: () = assert!(crate::objects::OBJECT_CAPACITY <= fat32::MAX_PINNED);
 
 /// The mount point's name in the RAM file system's root.
-pub const DISK_MOUNT: &str = "disk";
+pub(crate) const DISK_MOUNT: &str = "disk";
 
 static FS: Mutex<Option<Namespace>> = Mutex::new(None);
 
 /// The data disk, as FAT32 sees it: whole sectors through the block layer.
-pub struct BlockDisk {
+pub(crate) struct BlockDisk {
     sectors: u64,
     /// The bound device is the data disk (D5) and accepts writes.
     writable: bool,
@@ -91,7 +91,7 @@ fn block_disk() -> Result<BlockDisk, DiskError> {
 
 /// Creates the empty file system. Runs once, after the heap and before
 /// `objects::init`.
-pub fn init() -> Result<(), AxiomError> {
+pub(crate) fn init() -> Result<(), AxiomError> {
     let mut fs = FS.lock();
     if fs.is_some() {
         return Err(AxiomError::Busy);
@@ -102,7 +102,7 @@ pub fn init() -> Result<(), AxiomError> {
 
 /// Why the disk was not mounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiskError {
+pub(crate) enum DiskError {
     /// No block device is bound.
     NoDevice,
     /// The volume is not a valid FAT32 volume (or could not be read).
@@ -115,7 +115,7 @@ pub enum DiskError {
 /// read-only if the device is not writable or the volume was not cleanly
 /// unmounted. Runs once, at boot, after `devices::init`. The mount point is
 /// created only if the volume is valid.
-pub fn mount_disk() -> Result<(Geometry, Mode), DiskError> {
+pub(crate) fn mount_disk() -> Result<(Geometry, Mode), DiskError> {
     let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
     let mounted = (*volume.geometry(), volume.mode());
     with_fs(|fs| {
@@ -128,7 +128,7 @@ pub fn mount_disk() -> Result<(Geometry, Mode), DiskError> {
 }
 
 /// How a mount mode reads in boot and shell messages.
-pub fn mode_name(mode: Mode) -> &'static str {
+pub(crate) fn mode_name(mode: Mode) -> &'static str {
     match mode {
         Mode::ReadWrite => "read-write",
         Mode::ReadOnlyDevice => "read-only (device)",
@@ -139,7 +139,7 @@ pub fn mode_name(mode: Mode) -> &'static str {
 /// Unmounts the disk and mounts it again (test kernels): what a reboot
 /// does to the volume, without one. `Busy` while anything on it is open.
 #[cfg(feature = "qemu-test")]
-pub fn remount_disk() -> Result<Mode, DiskError> {
+pub(crate) fn remount_disk() -> Result<Mode, DiskError> {
     with_fs(|fs| fs.unmount(|volume| volume.usage().pins).map(drop))
         .map_err(DiskError::Namespace)?;
     let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
@@ -157,7 +157,7 @@ pub(crate) fn with_fs<R>(
 }
 
 /// Pins the root directory for the kernel's boot handle.
-pub fn open_root() -> Result<NodeId, AxiomError> {
+pub(crate) fn open_root() -> Result<NodeId, AxiomError> {
     with_fs(|fs| {
         let root = fs.root();
         fs.open(root)?;
@@ -166,7 +166,7 @@ pub fn open_root() -> Result<NodeId, AxiomError> {
 }
 
 /// Drops the pin of a destroyed `File` or `Directory` object (O3).
-pub fn close(node: NodeId) {
+pub(crate) fn close(node: NodeId) {
     if let Some(fs) = FS.lock().as_mut() {
         fs.close(node);
     }
@@ -174,7 +174,7 @@ pub fn close(node: NodeId) {
 
 /// Drops the pin of a destroyed open-file description. If anything was
 /// written through it, syncs the volume holding the file.
-pub fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
+pub(crate) fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
     let mut fs = FS.lock();
     let Some(fs) = fs.as_mut() else {
         return Ok(());
@@ -186,7 +186,7 @@ pub fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
 /// Makes every completed change on the disk durable and marks it clean.
 /// `Io` if the device failed now or since the last sync: the volume then
 /// stays marked unclean.
-pub fn sync() -> Result<(), AxiomError> {
+pub(crate) fn sync() -> Result<(), AxiomError> {
     match FS.lock().as_ref().and_then(Namespace::second) {
         Some(volume) => volume.sync(),
         None => Ok(()),
@@ -195,7 +195,7 @@ pub fn sync() -> Result<(), AxiomError> {
 
 /// The mounted disk's mode and whether a write failed, if mounted.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn disk_mode() -> Option<(Mode, bool)> {
+pub(crate) fn disk_mode() -> Option<(Mode, bool)> {
     let fs = FS.lock();
     let volume = fs.as_ref()?.second()?;
     Some((volume.mode(), volume.degraded()))
@@ -203,30 +203,30 @@ pub fn disk_mode() -> Option<(Mode, bool)> {
 
 /// The mounted disk's free clusters.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn disk_free() -> Option<Result<u32, AxiomError>> {
+pub(crate) fn disk_free() -> Option<Result<u32, AxiomError>> {
     FS.lock().as_ref()?.second().map(Fat32::free_clusters)
 }
 
 /// Verifies the mounted disk's whole structure (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn disk_check() -> Option<Result<fat32::Report, fat32::CheckError>> {
+pub(crate) fn disk_check() -> Option<Result<fat32::Report, fat32::CheckError>> {
     FS.lock().as_ref()?.second().map(Fat32::check)
 }
 
 /// The RAM file system's consumption.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn usage() -> Option<Usage> {
+pub(crate) fn usage() -> Option<Usage> {
     FS.lock().as_ref().map(|fs| fs.first().usage())
 }
 
 /// The mounted disk's pins and request count, if mounted.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn disk_usage() -> Option<fat32::Usage> {
+pub(crate) fn disk_usage() -> Option<fat32::Usage> {
     FS.lock().as_ref()?.second().map(Fat32::usage)
 }
 
 /// Verifies the RAM file system's whole tree (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn check() -> Result<(), &'static str> {
+pub(crate) fn check() -> Result<(), &'static str> {
     FS.lock().as_ref().ok_or("no file system")?.first().check()
 }

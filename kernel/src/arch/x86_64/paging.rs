@@ -32,7 +32,7 @@ const ENTRIES: usize = 512;
 
 /// Permissions of a page mapped into the user window (invariant U2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserPage {
+pub(crate) enum UserPage {
     /// Read and execute; never writable.
     Code,
     /// Read and write; never executable.
@@ -44,14 +44,14 @@ pub enum UserPage {
 /// Effective access to a user page: the permissions granted at all four
 /// levels of the page-table walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserAccess {
+pub(crate) struct UserAccess {
     pub writable: bool,
     pub executable: bool,
 }
 
 /// What destroying an address space gave back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Reclaimed {
+pub(crate) struct Reclaimed {
     /// User pages unmapped and freed.
     pub pages: u64,
     /// Page-table frames freed, including the level-4 table.
@@ -92,7 +92,7 @@ fn map_to_error(error: MapToError<Size4KiB>) -> MapError {
 
 /// The kernel's page-table hierarchy and access to address spaces. At most
 /// one exists.
-pub struct KernelPageTable {
+pub(crate) struct KernelPageTable {
     mapper: OffsetPageTable<'static>,
     /// Physical address of the kernel's own level-4 table (the boot CR3).
     kernel_root: u64,
@@ -105,7 +105,7 @@ impl KernelPageTable {
     /// All physical memory must be mapped at `physical_memory_offset`, and no
     /// other `KernelPageTable` or reference to the active level-4 table may
     /// exist.
-    pub unsafe fn active(physical_memory_offset: u64) -> Result<Self, MapError> {
+    pub(crate) unsafe fn active(physical_memory_offset: u64) -> Result<Self, MapError> {
         let offset =
             VirtAddr::try_new(physical_memory_offset).map_err(|_| MapError::InvalidOffset)?;
         let (root, _) = Cr3::read();
@@ -126,12 +126,12 @@ impl KernelPageTable {
     }
 
     /// Physical address of the kernel's own level-4 table.
-    pub fn kernel_root(&self) -> u64 {
+    pub(crate) fn kernel_root(&self) -> u64 {
         self.kernel_root
     }
 
     /// Physical address backing `virt` in the kernel's own tables, if mapped.
-    pub fn translate(&self, virt: u64) -> Option<u64> {
+    pub(crate) fn translate(&self, virt: u64) -> Option<u64> {
         let virt = VirtAddr::try_new(virt).ok()?;
         self.mapper.translate_addr(virt).map(PhysAddr::as_u64)
     }
@@ -143,7 +143,7 @@ impl KernelPageTable {
     ///
     /// On success the mapping owns `frame`; on error `frame` goes back to
     /// `frames`, so a refused mapping never leaks it (F2).
-    pub fn map_data_page(
+    pub(crate) fn map_data_page(
         &mut self,
         virt: u64,
         frame: Frame,
@@ -192,7 +192,7 @@ impl KernelPageTable {
     /// UC with the default PAT). `phys` is not RAM: the caller checks it
     /// against the memory map, and no `Frame` token exists for it (D1).
     /// Same refusals as `map_data_page`.
-    pub fn map_mmio_page(
+    pub(crate) fn map_mmio_page(
         &mut self,
         virt: u64,
         phys: u64,
@@ -237,7 +237,7 @@ impl KernelPageTable {
     }
 
     /// Whether level-4 entry `index` of the kernel's own table is present.
-    pub fn level_4_entry_present(&self, index: u16) -> bool {
+    pub(crate) fn level_4_entry_present(&self, index: u16) -> bool {
         self.mapper
             .level_4_table()
             .iter()
@@ -247,7 +247,7 @@ impl KernelPageTable {
 
     /// Runs `fill` on the contents of `frame` through the physical-memory
     /// alias, before the frame is mapped anywhere (invariant U3).
-    pub fn fill_frame(&mut self, frame: &Frame, fill: impl FnOnce(&mut [u8; PAGE_SIZE])) {
+    pub(crate) fn fill_frame(&mut self, frame: &Frame, fill: impl FnOnce(&mut [u8; PAGE_SIZE])) {
         let alias = self.mapper.phys_offset() + frame.start_address();
         // SAFETY: the physical alias maps all RAM, so `alias` is the frame's
         // 4 KiB. The caller holds the frame's token and has not mapped it yet,
@@ -260,7 +260,10 @@ impl KernelPageTable {
     /// Creates an address space: a fresh level-4 table whose kernel half
     /// copies the kernel's entries and whose user half is empty. Freezes the
     /// kernel half (P6). Returns the table's physical address.
-    pub fn create_address_space(&mut self, frames: &mut FrameAllocator) -> Result<u64, MapError> {
+    pub(crate) fn create_address_space(
+        &mut self,
+        frames: &mut FrameAllocator,
+    ) -> Result<u64, MapError> {
         let frame = frames.allocate().ok_or(MapError::OutOfFrames)?;
         let root = frame.start_address();
         let offset = self.mapper.phys_offset();
@@ -289,7 +292,7 @@ impl KernelPageTable {
     ///
     /// On success the mapping owns `frame`; on error `frame` goes back to
     /// `frames`, so a refused mapping never leaks it (F2).
-    pub fn map_user_page(
+    pub(crate) fn map_user_page(
         &mut self,
         root: u64,
         virt: u64,
@@ -365,7 +368,7 @@ impl KernelPageTable {
     /// Effective user access to the page containing `virt` in the address
     /// space `root`. `None` unless every level of the walk is present and
     /// user-accessible and the leaf is a 4 KiB page (U6).
-    pub fn user_access(&self, root: u64, virt: u64) -> Option<UserAccess> {
+    pub(crate) fn user_access(&self, root: u64, virt: u64) -> Option<UserAccess> {
         let virt = VirtAddr::try_new(virt).ok()?;
         let offset = self.mapper.phys_offset();
         let indices = [
@@ -405,7 +408,7 @@ impl KernelPageTable {
     /// user-accessible (test kernels: shows address spaces don't share
     /// user frames).
     #[cfg(feature = "qemu-test")]
-    pub fn user_frame(&self, root: u64, virt: u64) -> Option<u64> {
+    pub(crate) fn user_frame(&self, root: u64, virt: u64) -> Option<u64> {
         self.user_access(root, virt)?;
         let offset = self.mapper.phys_offset();
         let virt = VirtAddr::try_new(virt).ok()?;
@@ -428,7 +431,7 @@ impl KernelPageTable {
     /// the physical alias (test kernels: the syscall proxy's mailbox).
     /// Returns `None` if the page is not mapped user-accessible.
     #[cfg(feature = "qemu-test")]
-    pub fn with_user_page(
+    pub(crate) fn with_user_page(
         &mut self,
         root: u64,
         virt: u64,
@@ -447,7 +450,7 @@ impl KernelPageTable {
 
     /// Whether `root`'s kernel half is identical to the kernel's (P6).
     #[cfg(feature = "qemu-test")]
-    pub fn kernel_half_matches(&self, root: u64) -> bool {
+    pub(crate) fn kernel_half_matches(&self, root: u64) -> bool {
         let offset = self.mapper.phys_offset();
         // SAFETY: `root` is an address-space level-4 table reached through
         // the physical alias; the shared borrow of `self` keeps it unchanged.
@@ -463,7 +466,7 @@ impl KernelPageTable {
     /// Destroys the inactive address space `root`: frees every user page,
     /// every user-half page table, and the level-4 table (F2).
     /// The shared kernel half is never touched.
-    pub fn destroy_address_space(
+    pub(crate) fn destroy_address_space(
         &mut self,
         root: u64,
         frames: &mut FrameAllocator,
@@ -506,7 +509,7 @@ impl KernelPageTable {
 /// `create_address_space` or is the kernel's own (P7), so this means the
 /// scheduler's state is corrupt; carrying on would validate user pointers
 /// against an address space that is not the active one.
-pub unsafe fn switch_root(root: u64) {
+pub(crate) unsafe fn switch_root(root: u64) {
     let frame = PhysAddr::try_new(root)
         .ok()
         .and_then(|phys| PhysFrame::from_start_address(phys).ok());

@@ -10,7 +10,7 @@ use crate::memory;
 use crate::process::loader;
 use crate::scheduler::clock;
 
-pub fn run() {
+pub(super) fn run() {
     let image = loader::boot_program("hello").expect("hello in the boot archive");
     let plan = elf_check::validate(image, &loader::policy()).expect("valid user-hello");
     let kernel_root = memory::kernel_root().expect("kernel root");

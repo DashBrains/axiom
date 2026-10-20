@@ -128,7 +128,7 @@ fn temp_left(p: &mut Proxy, root: Handle, path: &str) -> bool {
         .any(|name| name.to_ascii_lowercase().starts_with(".edit-"))
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let (mut p, handles) =

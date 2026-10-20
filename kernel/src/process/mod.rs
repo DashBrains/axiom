@@ -22,19 +22,19 @@ use crate::objects::{self, AddressSpace, Object, Process, ProcessState, Thread, 
 use crate::{memory, scheduler};
 use loader::LoadError;
 
-pub mod loader;
-pub mod services;
-pub mod usermode;
+pub(crate) mod loader;
+pub(crate) mod services;
+pub(crate) mod usermode;
 
 /// Rights on the kernel's handle to a spawned process: what a parent gets,
 /// plus ADMIN to configure the process and delegate into it.
-pub const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
+pub(crate) const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
 /// Rights on a kernel handle to a process's thread.
-pub const THREAD_RIGHTS: Rights = Rights::READ;
+pub(crate) const THREAD_RIGHTS: Rights = Rights::READ;
 
 /// What to load into a new process.
 #[derive(Clone, Copy)]
-pub enum ProgramImage<'a> {
+pub(crate) enum ProgramImage<'a> {
     /// A static ELF, validated before anything is allocated (U11).
     Elf(&'a [u8]),
     /// The embedded test programs (test kernels only).
@@ -75,12 +75,15 @@ pub(crate) enum GrantSource {
 /// argument register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run
 /// until `start` (or `wait`).
 #[cfg(feature = "qemu-test")]
-pub fn spawn(image: ProgramImage<'_>, grants: &[(Handle, Rights)]) -> Result<Handle, LoadError> {
+pub(crate) fn spawn(
+    image: ProgramImage<'_>,
+    grants: &[(Handle, Rights)],
+) -> Result<Handle, LoadError> {
     spawn_with_args(image, grants, &[])
 }
 
 /// `spawn`, with argument bytes for the program (`r8`, `r9`).
-pub fn spawn_with_args(
+pub(crate) fn spawn_with_args(
     image: ProgramImage<'_>,
     grants: &[(Handle, Rights)],
     args: &[u8],
@@ -245,7 +248,7 @@ impl Undo<'_> {
 
 /// Makes a process that has not run yet runnable. Needs READ on the process
 /// handle. Starting a process that already started is `Busy`.
-pub fn start(process: Handle) -> Result<(), AxiomError> {
+pub(crate) fn start(process: Handle) -> Result<(), AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, Access::new(ObjectKind::Process, Rights::READ))?;
         start_locked(arena, id)
@@ -315,7 +318,7 @@ pub(crate) fn poll(
 
 /// The exit status if the process has finished, without blocking; starts
 /// it first if it has not run yet. Needs READ on the process handle.
-pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
+pub(crate) fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, Access::new(ObjectKind::Process, Rights::READ))?;
         Ok(match poll(arena, id)? {
@@ -330,7 +333,7 @@ pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
 /// only; no lock is held while other threads run (S2). Test kernels only:
 /// the shell polls `try_wait`, and user programs use the `wait` syscall.
 #[cfg(feature = "qemu-test")]
-pub fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
+pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
     loop {
         if let Some(result) = try_wait(process)? {
             return Ok(result);
@@ -342,7 +345,7 @@ pub fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
 /// The ring-0 stack slot (and scheduler slot) of the process's thread (test
 /// kernels).
 #[cfg(feature = "qemu-test")]
-pub fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
+pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
         match arena.get(id).map_err(arena_error)? {
             Object::Process(process) => Ok(process.kernel_stack),
@@ -367,7 +370,7 @@ fn set_state(
 
 /// Closes the kernel's handle to a process; the last reference destroys it
 /// and everything it owns.
-pub fn close(process: Handle) -> Result<(), AxiomError> {
+pub(crate) fn close(process: Handle) -> Result<(), AxiomError> {
     objects::close_kernel_handle(process)
 }
 
@@ -389,7 +392,7 @@ fn with_process<R>(
 
 /// Sets where a not-yet-run process starts and its initial `rdi`..`rcx`.
 #[cfg(feature = "qemu-test")]
-pub fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
+pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
     let [a0, a1, a2, a3] = args;
     with_process(process, Rights::ADMIN, |arena, _, id| {
         let (thread, state) = match arena.get(id).map_err(arena_error)? {
@@ -412,7 +415,7 @@ pub fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), Axio
 
 /// Delegates the kernel handle `source` into the process's table.
 #[cfg(feature = "qemu-test")]
-pub fn delegate_into(
+pub(crate) fn delegate_into(
     process: Handle,
     source: Handle,
     rights: Rights,
@@ -436,7 +439,7 @@ pub fn delegate_into(
 /// its entry registers, and how many handles its table holds (test
 /// kernels). `child` is a handle in `parent`'s own table.
 #[cfg(feature = "test-spawn")]
-pub fn child_grants(
+pub(crate) fn child_grants(
     parent: Handle,
     child: Handle,
 ) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
@@ -468,7 +471,7 @@ pub fn child_grants(
 
 /// Physical root of the process's address space.
 #[cfg(feature = "qemu-test")]
-pub fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
+pub(crate) fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
         let space = match arena.get(id).map_err(arena_error)? {
             Object::Process(process) => process.address_space,
@@ -483,7 +486,7 @@ pub fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
 
 /// A new kernel handle to the process's thread (READ only).
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
+pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
     with_process(process, Rights::READ, |arena, kernel, id| {
         let thread = match arena.get(id).map_err(arena_error)? {
             Object::Process(process) => process.thread,
@@ -500,19 +503,19 @@ pub fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
 
 /// The arena id behind a kernel handle (test kernels, for stale-id checks).
 #[cfg(feature = "qemu-test")]
-pub fn object_id(handle: Handle) -> Result<ObjectId, AxiomError> {
+pub(crate) fn object_id(handle: Handle) -> Result<ObjectId, AxiomError> {
     objects::with_objects(|_, kernel| Ok(kernel.resolve(handle)?.2))
 }
 
 /// Whether the arena id still names a live object (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn is_live(id: ObjectId) -> bool {
+pub(crate) fn is_live(id: ObjectId) -> bool {
     objects::with_objects(|arena, _| arena.get(id).is_ok())
 }
 
 /// Closes a handle in the process's own table (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
+pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
     let id = with_process(process, Rights::ADMIN, |arena, _, pid| {
         match arena.get_mut(pid).map_err(arena_error)? {
             Object::Process(process) => process.handles.close(handle),
@@ -527,7 +530,7 @@ pub fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
 /// kernel handle `source` into the process's table (test kernels: builds
 /// wrong-kind handles).
 #[cfg(feature = "qemu-test")]
-pub fn grant_in(
+pub(crate) fn grant_in(
     process: Handle,
     kind: ObjectKind,
     rights: Rights,

@@ -9,14 +9,14 @@ use core::arch::x86_64::__cpuid;
 const CPUID_RDRAND: u32 = 1 << 30;
 
 /// Whether the CPU implements RDRAND.
-pub fn present() -> bool {
+pub(crate) fn present() -> bool {
     __cpuid(1).ecx & CPUID_RDRAND != 0
 }
 
 /// One RDRAND: a random value, or `None` if the CPU had none ready (the
 /// carry flag clear). Call only when [`present`] is true: without RDRAND
 /// the instruction raises #UD.
-pub fn attempt() -> Option<u64> {
+pub(crate) fn attempt() -> Option<u64> {
     let value: u64;
     let ready: u8;
     // SAFETY: the caller checked `present`, so the instruction exists. It

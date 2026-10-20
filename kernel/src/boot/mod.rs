@@ -15,7 +15,7 @@ use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
 /// chooses (kernel image, stack, boot info, framebuffer, physical alias) in
 /// the upper half below level-4 entry 510. The lower half is left for the user
 /// window, and entry 510 for kernel-managed mappings (ADR 0009).
-pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+pub(crate) static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
     config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
@@ -24,7 +24,7 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 /// The kernel entry point, called once by the bootloader.
-pub fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+pub(crate) fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let boot_info: &'static BootInfo = boot_info;
     console::init();
     arch::init();

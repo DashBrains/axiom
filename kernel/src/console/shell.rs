@@ -23,14 +23,14 @@ use crate::scheduler::clock;
 use crate::{arch, console, devices, filesystem, memory, objects, process, scheduler};
 
 /// Maximum characters per input line.
-pub const LINE_CAPACITY: usize = 128;
+pub(crate) const LINE_CAPACITY: usize = 128;
 /// Input bytes handled per poll, so one poll stays short even under a flood
 /// of input.
 const MAX_BYTES_PER_POLL: usize = 64;
 
 /// Handler context: kernel services are global; this holds the kernel's
 /// handle to the child started by `usermode`, until it is reaped.
-pub struct Kernel {
+pub(crate) struct Kernel {
     child: Option<Handle>,
 }
 
@@ -257,13 +257,13 @@ impl Console for SerialConsole {
 const PROMPT: &str = "axiom> ";
 
 /// Polls serial input and runs commands.
-pub struct ShellTask {
+pub(crate) struct ShellTask {
     shell: Shell<Kernel, LINE_CAPACITY>,
     kernel: Kernel,
 }
 
 impl ShellTask {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             shell: Shell::new(
                 concat!("Axiom ", env!("CARGO_PKG_VERSION")),
@@ -296,7 +296,7 @@ impl Task for ShellTask {
 }
 
 /// Runs the shell in a fresh executor, forever.
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     // The shell's session begins with the boot services (ADR 0021, ADR
     // 0024); the network service only if there is a network device.
     for service in process::services::Service::ALL {

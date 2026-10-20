@@ -25,13 +25,13 @@ use super::virtio::{Region, SetupError, VIRTIO_VENDOR, dma_page, regions};
 use crate::memory::MemoryError;
 
 /// Device ID of a modern (non-transitional) virtio-net device.
-pub const VIRTIO_NET_MODERN: u16 = 0x1041;
+pub(crate) const VIRTIO_NET_MODERN: u16 = 0x1041;
 /// Ticks between polls while a thread waits on the device.
-pub const POLL_TICKS: u64 = 1;
+pub(crate) const POLL_TICKS: u64 = 1;
 
 /// Why the network layer refused or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NetError {
+pub(crate) enum NetError {
     /// No device was bound.
     NoDevice,
     /// A device was found but could not be set up.
@@ -41,7 +41,7 @@ pub enum NetError {
 
 /// What `info` reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Info {
+pub(crate) struct Info {
     pub address: pci::Address,
     pub mac: [u8; 6],
     pub stats: Stats,
@@ -146,28 +146,28 @@ fn with_net<R>(f: impl FnOnce(&mut Net) -> Result<R, NetError>) -> Result<R, Net
 }
 
 /// The bound device, if any.
-pub fn info() -> Option<Info> {
+pub(crate) fn info() -> Option<Info> {
     NET.lock().as_ref().map(describe)
 }
 
 /// Whether a device is bound.
-pub fn present() -> bool {
+pub(crate) fn present() -> bool {
     NET.lock().is_some()
 }
 
 /// Hands one frame to the device.
-pub fn send(frame: &[u8]) -> Result<(), NetError> {
+pub(crate) fn send(frame: &[u8]) -> Result<(), NetError> {
     with_net(|net| net.driver.send(frame).map_err(NetError::Driver))
 }
 
 /// Copies the oldest received frame into `out`; `None` if none.
-pub fn receive(out: &mut [u8]) -> Result<Option<usize>, NetError> {
+pub(crate) fn receive(out: &mut [u8]) -> Result<Option<usize>, NetError> {
     with_net(|net| net.driver.receive(out).map_err(NetError::Driver))
 }
 
 /// Polls, and says whether a waiter should return: a frame is waiting, or
 /// the device has failed (so `net_receive` reports it).
-pub fn ready() -> bool {
+pub(crate) fn ready() -> bool {
     with_net(|net| {
         let polled = net.driver.poll();
         Ok(polled.is_err() || net.driver.pending() > 0)
@@ -177,7 +177,7 @@ pub fn ready() -> bool {
 
 /// Received frames waiting to be read (test kernels).
 #[cfg(any(feature = "test-net", feature = "test-netd"))]
-pub fn pending() -> usize {
+pub(crate) fn pending() -> usize {
     with_net(|net| {
         let _ = net.driver.poll();
         Ok(net.driver.pending())
@@ -187,7 +187,7 @@ pub fn pending() -> usize {
 
 /// Injects a fault into the driver (test kernels).
 #[cfg(any(feature = "test-net", feature = "test-netd"))]
-pub fn inject(fault: virtio_net::Fault) {
+pub(crate) fn inject(fault: virtio_net::Fault) {
     let _ = with_net(|net| {
         net.driver.inject(fault);
         Ok(())
@@ -196,6 +196,6 @@ pub fn inject(fault: virtio_net::Fault) {
 
 /// Resets the device and sets it up again (test kernels).
 #[cfg(any(feature = "test-net", feature = "test-netd"))]
-pub fn reinitialize() -> Result<(), NetError> {
+pub(crate) fn reinitialize() -> Result<(), NetError> {
     with_net(|net| net.driver.reinitialize().map_err(NetError::Driver))
 }

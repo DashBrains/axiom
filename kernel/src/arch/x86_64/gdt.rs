@@ -18,7 +18,7 @@ use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector
 use x86_64::structures::tss::TaskStateSegment;
 
 /// IST slot used by the double-fault handler.
-pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+pub(super) const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 5 * 4096;
 
@@ -58,7 +58,7 @@ struct Selectors {
 
 static GDT: Once<(GlobalDescriptorTable, Selectors)> = Once::new();
 
-pub fn init() {
+pub(super) fn init() {
     let tss = TSS.0.get();
     let stack_start = VirtAddr::from_ptr(&raw const DOUBLE_FAULT_STACK);
     // SAFETY: `init` runs once, before the TSS is loaded, so nothing reads it
@@ -109,14 +109,14 @@ pub fn init() {
 }
 
 /// Ring-3 code and stack selectors (RPL 3), for building an `iretq` frame.
-pub fn user_selectors() -> Option<(u16, u16)> {
+pub(super) fn user_selectors() -> Option<(u16, u16)> {
     let (_, selectors) = GDT.get()?;
     Some((selectors.user_code.0, selectors.user_data.0))
 }
 
 /// Selector (RPL 3) of the not-present ring-3 data segment.
 #[cfg(feature = "test-user-negative")]
-pub fn not_present_user_data() -> Option<u16> {
+pub(super) fn not_present_user_data() -> Option<u16> {
     Some(GDT.get()?.1.not_present_user_data.0)
 }
 
@@ -126,7 +126,7 @@ pub fn not_present_user_data() -> Option<u16> {
 ///
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack that is
 /// used for nothing else, and no ring-3 code may be running.
-pub unsafe fn set_kernel_entry_stack(top: u64) {
+pub(super) unsafe fn set_kernel_entry_stack(top: u64) {
     // SAFETY: the caller guarantees no user code runs, so the CPU is not
     // reading `RSP0`; no Rust reference to the TSS exists (see `TssCell`).
     unsafe { (*TSS.0.get()).privilege_stack_table[0] = VirtAddr::new(top) };

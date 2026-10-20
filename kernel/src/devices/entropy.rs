@@ -11,12 +11,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch;
 
 /// Attempts per 64-bit value: Intel's guidance for RDRAND.
-pub const RETRIES: u32 = 10;
+pub(crate) const RETRIES: u32 = 10;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntropyError {
+pub(crate) enum EntropyError {
     /// No source on this machine.
     Unavailable,
     /// The source had nothing ready for [`RETRIES`] attempts.
@@ -24,19 +24,19 @@ pub enum EntropyError {
 }
 
 /// Looks for the source; returns whether there is one. Runs once at boot.
-pub fn init() -> bool {
+pub(crate) fn init() -> bool {
     let present = arch::rdrand::present();
     PRESENT.store(present, Ordering::Release);
     present
 }
 
-pub fn present() -> bool {
+pub(crate) fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
 /// Fills `buffer` from the source. On failure its contents are
 /// unspecified, so callers copy it out only on success.
-pub fn fill(buffer: &mut [u8]) -> Result<(), EntropyError> {
+pub(crate) fn fill(buffer: &mut [u8]) -> Result<(), EntropyError> {
     if !present() {
         return Err(EntropyError::Unavailable);
     }
@@ -66,7 +66,7 @@ static FAIL_NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// Test kernels only: the next `attempts` attempts fail as if the CPU had
 /// no value ready.
 #[cfg(feature = "qemu-test")]
-pub fn fail_next(attempts: u32) {
+pub(crate) fn fail_next(attempts: u32) {
     FAIL_NEXT.store(attempts, Ordering::Release);
 }
 

@@ -33,7 +33,7 @@ const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TX_EMPTY: u8 = 1 << 5;
 
 /// Handle to a UART's registers.
-pub struct SerialPort {
+pub(crate) struct SerialPort {
     base: u16,
 }
 
@@ -46,7 +46,7 @@ impl SerialPort {
     ///
     /// Call at most once, before any other COM1 access. No other code may use
     /// COM1 while it is being reprogrammed.
-    pub unsafe fn com1() -> Self {
+    pub(crate) unsafe fn com1() -> Self {
         let port = Self { base: COM1_BASE };
         let [divisor_low, divisor_high] = BAUD_DIVISOR.to_le_bytes();
         // SAFETY: the caller guarantees nothing else uses COM1 during
@@ -73,18 +73,18 @@ impl SerialPort {
     /// COM1 port I/O cannot violate memory safety, but the caller accepts
     /// that output may interleave with another handle's, or be garbled if
     /// COM1 is still being initialized.
-    pub unsafe fn com1_emergency() -> Self {
+    pub(crate) unsafe fn com1_emergency() -> Self {
         Self { base: COM1_BASE }
     }
 
     /// Writes `text`, translating `\n` to `\r\n` for serial terminals.
-    pub fn write_str(&mut self, text: &str) {
+    pub(crate) fn write_str(&mut self, text: &str) {
         self.write_bytes(text.as_bytes());
     }
 
     /// Writes raw bytes (for example, user output), translating `\n` to
     /// `\r\n`.
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             if byte == b'\n' {
                 self.write_byte(b'\r');
@@ -95,7 +95,7 @@ impl SerialPort {
 
     /// Reads one received byte, if any. A missing UART reads as 0xFF (always
     /// "ready"), so callers must bound how many bytes they take per poll.
-    pub fn try_read_byte(&mut self) -> Option<u8> {
+    pub(crate) fn try_read_byte(&mut self) -> Option<u8> {
         // SAFETY: COM1 has been initialized (see the constructors). Reading
         // the line status and the receive register touches no memory.
         unsafe {

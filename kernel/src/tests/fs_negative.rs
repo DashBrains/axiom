@@ -21,7 +21,7 @@ const DUP: u64 = Rights::DUPLICATE.bits() as u64;
 const ADMIN: u64 = Rights::ADMIN.bits() as u64;
 const BLOCK: u64 = vfs::BLOCK_SIZE as u64;
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let (mut p, handles) = Proxy::new(&[

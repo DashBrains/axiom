@@ -18,12 +18,12 @@ use crate::arch::paging::KernelPageTable;
 /// Virtual base of the heap: the start of the kernel-managed region
 /// (level-4 entry 510), which the bootloader is configured never to use. A
 /// collision would still fail with `AlreadyMapped` instead of replacing.
-pub const HEAP_START: u64 = super::KERNEL_MANAGED_START;
+pub(crate) const HEAP_START: u64 = super::KERNEL_MANAGED_START;
 /// 4 MiB, mapped once at boot. Sized for the RAM file system's data budget
 /// (`filesystem::LIMITS`, 2 MiB) plus everything else, such as a program's
 /// image while it loads; the file system enforces its own limits well below
 /// it.
-pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
+pub(crate) const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
 struct KernelHeap(Mutex<Heap>);
 

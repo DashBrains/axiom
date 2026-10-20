@@ -35,7 +35,7 @@ const FAR: [u8; 4] = [192, 0, 2, 80];
 const ECHO: u16 = 7;
 const TIMEOUT: u32 = 500;
 
-pub fn run() {
+pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("route");
 

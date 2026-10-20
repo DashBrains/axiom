@@ -10,12 +10,12 @@ use crate::memory::mmio::{self, MmioRange, MmioRegion};
 use crate::memory::{MemoryError, dma};
 
 /// The VirtIO PCI vendor ID.
-pub const VIRTIO_VENDOR: u16 = 0x1af4;
+pub(crate) const VIRTIO_VENDOR: u16 = 0x1af4;
 /// PCI vendor-specific capability ID (VirtIO structures).
 const CAP_VENDOR: u8 = 0x09;
 
 /// The kernel's view of the device-register regions.
-pub struct Region(MmioRegion);
+pub(crate) struct Region(MmioRegion);
 
 impl Registers for Region {
     fn read8(&self, offset: usize) -> u8 {
@@ -43,7 +43,7 @@ impl Registers for Region {
 
 /// Why binding failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetupError {
+pub(crate) enum SetupError {
     /// A required VirtIO capability is missing or malformed.
     Capability,
     /// A BAR could not be decoded, is not memory, or a region lies outside
@@ -54,7 +54,7 @@ pub enum SetupError {
 
 /// Enables the function and maps the regions its VirtIO capabilities name;
 /// the device-specific region must hold `device_config` bytes.
-pub fn regions(
+pub(crate) fn regions(
     config: &mut crate::arch::PciConfig,
     address: pci::Address,
     device_config: usize,
@@ -116,7 +116,7 @@ pub fn regions(
 }
 
 /// A permanent DMA page for a driver.
-pub fn dma_page() -> Result<DmaPage, MemoryError> {
+pub(crate) fn dma_page() -> Result<DmaPage, MemoryError> {
     dma::allocate().map(|page| DmaPage {
         virt: core::ptr::with_exposed_provenance_mut(page.virt as usize),
         phys: page.phys,

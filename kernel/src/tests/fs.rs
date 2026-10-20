@@ -42,7 +42,7 @@ fn entries(list: &[(String, NodeKind)]) -> Vec<(&str, NodeKind)> {
         .collect()
 }
 
-pub fn run() {
+pub(super) fn run() {
     let root = objects::boot_handles().expect("boot handles").root;
     let baseline = counts();
     let data_at_start = filesystem::usage().expect("fs usage").data_bytes;

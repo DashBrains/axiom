@@ -32,7 +32,7 @@ use crate::tests::proxy::Proxy;
 /// The lease the harness gives `netpeer` for this case (`--lease 20`).
 const LEASE: u32 = 20;
 
-pub fn run() {
+pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("dns");
 

@@ -22,7 +22,7 @@ static DATA_PROBE: u64 = 0xA710;
 /// The HPET's registers on the q35 machine the cases run on.
 const HPET_BASE: u64 = 0xfed0_0000;
 
-pub fn run() {
+pub(super) fn run() {
     heap();
     refused_mappings();
     device_memory();

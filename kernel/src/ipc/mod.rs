@@ -35,7 +35,7 @@ use crate::scheduler;
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
 #[derive(Clone, Copy, Debug)]
-pub struct Transfer {
+pub(crate) struct Transfer {
     pub id: ObjectId,
     pub kind: ObjectKind,
     pub rights: Rights,
@@ -51,8 +51,8 @@ impl Default for Transfer {
     }
 }
 
-pub type MessageQueue = Queue<Transfer, MAX_BYTES, MAX_HANDLES>;
-pub type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLES>;
+pub(crate) type MessageQueue = Queue<Transfer, MAX_BYTES, MAX_HANDLES>;
+pub(crate) type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLES>;
 
 // A destroyed endpoint hands every queued handle to the release chain, which
 // takes at most `PROCESS_HANDLES + 2` children per object.
@@ -61,7 +61,7 @@ const _: () = assert!(QUEUE_MESSAGES * MAX_HANDLES <= PROCESS_HANDLES + 2);
 const _: () = assert!(KERNEL_STACK_SLOTS <= u16::BITS as usize);
 
 /// One end of a channel.
-pub struct Endpoint {
+pub(crate) struct Endpoint {
     /// The other end; stale once it is destroyed.
     peer: ObjectId,
     /// Messages sent to this end, oldest first.
@@ -75,27 +75,27 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub const fn peer(&self) -> ObjectId {
+    pub(crate) const fn peer(&self) -> ObjectId {
         self.peer
     }
 
-    pub fn queue(&self) -> &MessageQueue {
+    pub(crate) fn queue(&self) -> &MessageQueue {
         &self.queue
     }
 
-    pub fn queue_mut(&mut self) -> &mut MessageQueue {
+    pub(crate) fn queue_mut(&mut self) -> &mut MessageQueue {
         &mut self.queue
     }
 
     /// Registers the running thread as a waiter.
-    pub fn add_waiter(&mut self, slot: usize) {
+    pub(crate) fn add_waiter(&mut self, slot: usize) {
         if slot < KERNEL_STACK_SLOTS {
             self.waiters |= 1 << slot;
         }
     }
 
     /// Withdraws a waiter that stopped waiting here (`wait_any`).
-    pub fn remove_waiter(&mut self, slot: usize) {
+    pub(crate) fn remove_waiter(&mut self, slot: usize) {
         if slot < KERNEL_STACK_SLOTS {
             self.waiters &= !(1 << slot);
         }
@@ -103,21 +103,21 @@ impl Endpoint {
 
     /// Whether a wait on this end would return now: a message is queued, or
     /// the peer is gone (which the caller checks).
-    pub fn has_message(&self) -> bool {
+    pub(crate) fn has_message(&self) -> bool {
         !self.queue.is_empty()
     }
 
-    pub const fn holds(&self) -> u16 {
+    pub(crate) const fn holds(&self) -> u16 {
         self.holds
     }
 
-    pub const fn queued_in(&self) -> u16 {
+    pub(crate) const fn queued_in(&self) -> u16 {
         self.queued_in
     }
 
     /// Records `count` endpoints added to (or, negative, taken from) this
     /// end's queue.
-    pub fn adjust_holds(&mut self, added: bool, count: u16) {
+    pub(crate) fn adjust_holds(&mut self, added: bool, count: u16) {
         self.holds = if added {
             self.holds.saturating_add(count)
         } else {
@@ -126,7 +126,7 @@ impl Endpoint {
     }
 
     /// Records this endpoint entering (or leaving) a queue.
-    pub fn adjust_queued_in(&mut self, entered: bool) {
+    pub(crate) fn adjust_queued_in(&mut self, entered: bool) {
         self.queued_in = if entered {
             self.queued_in.saturating_add(1)
         } else {
@@ -135,7 +135,7 @@ impl Endpoint {
     }
 
     /// Wakes every waiter (each re-checks and re-registers if needed).
-    pub fn wake(&mut self) {
+    pub(crate) fn wake(&mut self) {
         scheduler::wake_message_waiters(self.waiters);
         self.waiters = 0;
     }
@@ -143,7 +143,7 @@ impl Endpoint {
 
 /// Creates a connected pair in `arena`, one reference each. Fails with
 /// nothing created.
-pub fn create_pair(
+pub(crate) fn create_pair(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
     let queue = || MessageQueue::new(QUEUE_MESSAGES).map_err(|_| AxiomError::OutOfMemory);
@@ -178,7 +178,7 @@ pub fn create_pair(
 }
 
 /// Whether `id` is a live endpoint (the peer of some endpoint).
-pub fn is_live(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> bool {
+pub(crate) fn is_live(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> bool {
     matches!(arena.get(id), Ok(Object::Channel(_)))
 }
 
@@ -186,7 +186,7 @@ pub fn is_live(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> bool {
 /// `OBJECTS` lock): hands its queued handles to `release`, marks the
 /// endpoints among them as out of its queue, then wakes the peer's
 /// waiters, which now see `PeerClosed` once their queue is empty.
-pub fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
+pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
     let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
     let mut count = 0;
     endpoint.queue.drain(|transfer| {
@@ -213,7 +213,7 @@ pub fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
 
 /// A pair in the kernel's own handle table, to hand to user contexts by
 /// delegation (boot services; test kernels).
-pub fn kernel_pair() -> Result<(abi::Handle, abi::Handle), AxiomError> {
+pub(crate) fn kernel_pair() -> Result<(abi::Handle, abi::Handle), AxiomError> {
     use abi::channel::ENDPOINT_RIGHTS;
     crate::objects::with_objects(|arena, kernel| {
         let (first, second) = create_pair(arena)?;

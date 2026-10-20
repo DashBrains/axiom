@@ -28,7 +28,7 @@ const CASCADE_IRQ: u8 = 2;
 
 static IDT: Once<InterruptDescriptorTable> = Once::new();
 
-pub fn init() {
+pub(super) fn init() {
     let idt = IDT.call_once(|| {
         let mut idt = InterruptDescriptorTable::new();
         idt.breakpoint.set_handler_fn(breakpoint_handler);

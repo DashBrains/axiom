@@ -19,7 +19,7 @@ use crate::scheduler::{self, Block, ThreadState};
 /// Quiet ticks during which the blocked reader must not run.
 const QUIET_TICKS: u64 = 20;
 
-pub fn run() -> ! {
+pub(super) fn run() -> ! {
     let mut reader = UserContext::new().expect("context");
     let console = reader
         .delegate_console(Rights::READ | Rights::WRITE)

@@ -57,7 +57,7 @@ fn wait_blocked(slot: usize) {
     }
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let mut c = Checks::new("services");

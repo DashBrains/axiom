@@ -44,7 +44,7 @@ fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let mut c = Checks::new("ipc");

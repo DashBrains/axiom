@@ -51,7 +51,7 @@ fn answered(reply: PingReply) -> (Status, u16, u8, u16, bool) {
     )
 }
 
-pub fn run() {
+pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("netd");
 

@@ -13,7 +13,7 @@ const ENABLE: u32 = 1 << 31;
 /// Configuration-space access. The address/data pair is not atomic, so
 /// callers serialize it: only `devices` uses it, under its lock, and no
 /// interrupt handler touches configuration space.
-pub struct PciConfig;
+pub(crate) struct PciConfig;
 
 fn select(register: Register) {
     let Register { address, offset } = register;

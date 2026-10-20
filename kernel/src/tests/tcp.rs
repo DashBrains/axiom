@@ -45,7 +45,7 @@ const INVALID: u16 = 2003;
 const ZERO_WINDOW: u16 = 2004;
 const TIMEOUT: u32 = 500;
 
-pub fn run() {
+pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("tcp");
 

@@ -15,13 +15,13 @@ use crate::process::usermode::UserContext;
 use crate::scheduler;
 
 /// The mailbox page.
-pub const MAILBOX: u64 = user::WINDOW_START + 0x60_0000;
+pub(super) const MAILBOX: u64 = user::WINDOW_START + 0x60_0000;
 /// Scratch data: 3 pages, so buffers can cross page boundaries.
-pub const DATA: u64 = MAILBOX + user::PAGE_SIZE;
-pub const DATA_PAGES: u64 = 3;
+pub(super) const DATA: u64 = MAILBOX + user::PAGE_SIZE;
+pub(super) const DATA_PAGES: u64 = 3;
 /// Two path slots on the page after the data.
-pub const PATH_A: u64 = DATA + DATA_PAGES * user::PAGE_SIZE;
-pub const PATH_B: u64 = PATH_A + 2048;
+pub(super) const PATH_A: u64 = DATA + DATA_PAGES * user::PAGE_SIZE;
+pub(super) const PATH_B: u64 = PATH_A + 2048;
 
 const REQUEST: usize = 0;
 const DONE: usize = 1;
@@ -30,7 +30,7 @@ const ARGS: usize = 3;
 const RAX: usize = 8;
 const RDX: usize = 9;
 
-pub struct Proxy {
+pub(super) struct Proxy {
     context: UserContext,
     root: u64,
     sequence: u64,
@@ -39,7 +39,7 @@ pub struct Proxy {
 impl Proxy {
     /// Starts a proxy holding `grants` (kernel handles delegated with the
     /// given rights); returns the handles in its table.
-    pub fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
+    pub(super) fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
         let mut context = UserContext::new().expect("proxy process");
         let handles = grants
             .iter()
@@ -79,14 +79,14 @@ impl Proxy {
     }
 
     /// Makes syscall `number` with up to five arguments from ring 3.
-    pub fn call(&mut self, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+    pub(super) fn call(&mut self, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
         self.post(number, args);
         self.finish()
     }
 
     /// Posts syscall `number` without waiting for it (it may block); the
     /// next `finish` waits for its result.
-    pub fn post(&mut self, number: u64, args: [u64; 5]) {
+    pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
         self.sequence += 1;
         self.set_word(NUMBER, number);
         for (index, arg) in args.into_iter().enumerate() {
@@ -97,24 +97,24 @@ impl Proxy {
 
     /// Whether the posted syscall has returned.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.word(DONE) == self.sequence
     }
 
     /// The proxy process's scheduler slot.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn slot(&self) -> usize {
+    pub(super) fn slot(&self) -> usize {
         self.context.slot().expect("proxy slot")
     }
 
     /// The kernel's handle to the proxy process.
     #[cfg(any(feature = "test-ipc", feature = "test-services"))]
-    pub fn process(&self) -> Handle {
+    pub(super) fn process(&self) -> Handle {
         self.context.handle()
     }
 
     /// Waits for the posted syscall's result.
-    pub fn finish(&mut self) -> Result<u64, AxiomError> {
+    pub(super) fn finish(&mut self) -> Result<u64, AxiomError> {
         while self.word(DONE) != self.sequence {
             if let Ok(Some(result)) = self.context.try_wait() {
                 panic!("the syscall proxy stopped: {result:?}");
@@ -131,7 +131,7 @@ impl Proxy {
     }
 
     /// Copies `bytes` into the proxy's memory at `virt` (any page span).
-    pub fn write(&mut self, mut virt: u64, mut bytes: &[u8]) {
+    pub(super) fn write(&mut self, mut virt: u64, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let within = (virt % user::PAGE_SIZE) as usize;
             let take = bytes.len().min(user::PAGE_SIZE as usize - within);
@@ -146,7 +146,7 @@ impl Proxy {
     }
 
     /// Copies the proxy's memory at `virt` into `out`.
-    pub fn read(&self, mut virt: u64, mut out: &mut [u8]) {
+    pub(super) fn read(&self, mut virt: u64, mut out: &mut [u8]) {
         while !out.is_empty() {
             let within = (virt % user::PAGE_SIZE) as usize;
             let take = out.len().min(user::PAGE_SIZE as usize - within);
@@ -161,13 +161,13 @@ impl Proxy {
     }
 
     /// Stores `path` in slot `at` and returns its pointer and length.
-    pub fn path(&mut self, at: u64, path: &[u8]) -> (u64, u64) {
+    pub(super) fn path(&mut self, at: u64, path: &[u8]) -> (u64, u64) {
         self.write(at, path);
         (at, path.len() as u64)
     }
 
     /// Starts the program in `file` with `grants` and `args` (ADR 0015).
-    pub fn spawn(
+    pub(super) fn spawn(
         &mut self,
         file: Handle,
         grants: &[(Handle, Rights)],
@@ -195,7 +195,7 @@ impl Proxy {
     }
 
     /// Blocks in `wait` until the process ends.
-    pub fn wait(&mut self, process: Handle) -> Result<abi::process::ExitStatus, AxiomError> {
+    pub(super) fn wait(&mut self, process: Handle) -> Result<abi::process::ExitStatus, AxiomError> {
         self.call(syscall::WAIT, [raw(process), DATA, 0, 0, 0])?;
         let mut record = [0u8; abi::process::ExitStatus::SIZE];
         self.read(DATA, &mut record);
@@ -205,7 +205,7 @@ impl Proxy {
     /// The kind and rights of each handle a child of the proxy was started
     /// with, and its handle count.
     #[cfg(feature = "test-spawn")]
-    pub fn child_grants(
+    pub(super) fn child_grants(
         &self,
         child: Handle,
     ) -> Result<(alloc::vec::Vec<(abi::ObjectKind, Rights)>, usize), AxiomError> {
@@ -214,11 +214,16 @@ impl Proxy {
 
     // Typed wrappers for the file syscalls.
 
-    pub fn open(&mut self, dir: Handle, path: &str, flags: u64) -> Result<Handle, AxiomError> {
+    pub(super) fn open(
+        &mut self,
+        dir: Handle,
+        path: &str,
+        flags: u64,
+    ) -> Result<Handle, AxiomError> {
         self.open_bytes(dir, path.as_bytes(), flags)
     }
 
-    pub fn open_bytes(
+    pub(super) fn open_bytes(
         &mut self,
         dir: Handle,
         path: &[u8],
@@ -229,12 +234,16 @@ impl Proxy {
         Ok(Handle::from_raw(u32::try_from(raw).expect("32-bit handle")))
     }
 
-    pub fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
+    pub(super) fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
         self.call(syscall::CLOSE, [raw(handle), 0, 0, 0, 0])
             .map(|_| ())
     }
 
-    pub fn duplicate(&mut self, handle: Handle, rights: Rights) -> Result<Handle, AxiomError> {
+    pub(super) fn duplicate(
+        &mut self,
+        handle: Handle,
+        rights: Rights,
+    ) -> Result<Handle, AxiomError> {
         let raw_handle = self.call(
             syscall::DUPLICATE,
             [raw(handle), u64::from(rights.bits()), 0, 0, 0],
@@ -243,13 +252,18 @@ impl Proxy {
     }
 
     /// Writes `bytes` from user memory at `at`.
-    pub fn write_file(&mut self, file: Handle, at: u64, bytes: &[u8]) -> Result<u64, AxiomError> {
+    pub(super) fn write_file(
+        &mut self,
+        file: Handle,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<u64, AxiomError> {
         self.write(at, bytes);
         self.call(syscall::WRITE, [raw(file), at, bytes.len() as u64, 0, 0])
     }
 
     /// Reads up to `length` bytes into user memory at `at`, and returns them.
-    pub fn read_file(
+    pub(super) fn read_file(
         &mut self,
         file: Handle,
         at: u64,
@@ -261,16 +275,21 @@ impl Proxy {
         Ok(bytes)
     }
 
-    pub fn seek(&mut self, file: Handle, offset: i64, whence: u64) -> Result<u64, AxiomError> {
+    pub(super) fn seek(
+        &mut self,
+        file: Handle,
+        offset: i64,
+        whence: u64,
+    ) -> Result<u64, AxiomError> {
         self.call(syscall::SEEK, [raw(file), offset as u64, whence, 0, 0])
     }
 
-    pub fn truncate(&mut self, file: Handle, length: u64) -> Result<(), AxiomError> {
+    pub(super) fn truncate(&mut self, file: Handle, length: u64) -> Result<(), AxiomError> {
         self.call(syscall::TRUNCATE, [raw(file), length, 0, 0, 0])
             .map(|_| ())
     }
 
-    pub fn stat(&mut self, handle: Handle) -> Result<abi::fs::Stat, AxiomError> {
+    pub(super) fn stat(&mut self, handle: Handle) -> Result<abi::fs::Stat, AxiomError> {
         self.call(syscall::STAT, [raw(handle), DATA, 0, 0, 0])?;
         let mut record = [0u8; abi::fs::Stat::SIZE];
         self.read(DATA, &mut record);
@@ -278,7 +297,7 @@ impl Proxy {
     }
 
     /// Every entry of a directory, in order.
-    pub fn list(
+    pub(super) fn list(
         &mut self,
         dir: Handle,
     ) -> Result<alloc::vec::Vec<(alloc::string::String, abi::fs::NodeKind)>, AxiomError> {
@@ -306,33 +325,33 @@ impl Proxy {
             .map(|_| ())
     }
 
-    pub fn mkdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+    pub(super) fn mkdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
         self.path_call(syscall::MKDIR, dir, path.as_bytes())
     }
 
-    pub fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+    pub(super) fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
         self.path_call(syscall::UNLINK, dir, path.as_bytes())
     }
 
-    pub fn rmdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
+    pub(super) fn rmdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
         self.path_call(syscall::RMDIR, dir, path.as_bytes())
     }
 
-    pub fn sync(&mut self, handle: Handle) -> Result<(), AxiomError> {
+    pub(super) fn sync(&mut self, handle: Handle) -> Result<(), AxiomError> {
         self.call(syscall::SYNC, [raw(handle), 0, 0, 0, 0])
             .map(|_| ())
     }
 
     /// Creates a channel; returns both endpoints.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn channel(&mut self) -> Result<(Handle, Handle), AxiomError> {
+    pub(super) fn channel(&mut self) -> Result<(Handle, Handle), AxiomError> {
         let (first, second) = abi::channel::split(self.call(syscall::CHANNEL, [0; 5])?);
         Ok((Handle::from_raw(first), Handle::from_raw(second)))
     }
 
     /// Sends `bytes` (from `DATA`) and `grants` (records at `PATH_B`).
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn send(
+    pub(super) fn send(
         &mut self,
         endpoint: Handle,
         bytes: &[u8],
@@ -360,13 +379,13 @@ impl Proxy {
     /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
     /// (handles), for `post`.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn receive_args(endpoint: Handle, length: usize, handles: usize) -> [u64; 5] {
+    pub(super) fn receive_args(endpoint: Handle, length: usize, handles: usize) -> [u64; 5] {
         [raw(endpoint), DATA, length as u64, PATH_B, handles as u64]
     }
 
     /// Decodes a `receive` result: the bytes and the new handles.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn received(&self, value: u64) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>) {
+    pub(super) fn received(&self, value: u64) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>) {
         let (length, count) = abi::channel::split(value);
         let mut bytes = alloc::vec![0u8; length as usize];
         self.read(DATA, &mut bytes);
@@ -382,7 +401,7 @@ impl Proxy {
 
     /// Receives a message of at most `length` bytes and `handles` handles.
     #[allow(dead_code, reason = "used by some test cases only")]
-    pub fn receive(
+    pub(super) fn receive(
         &mut self,
         endpoint: Handle,
         length: usize,
@@ -408,7 +427,7 @@ impl Proxy {
         feature = "test-https",
         feature = "test-route"
     ))]
-    pub fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
+    pub(super) fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
         let mut words = alloc::vec::Vec::new();
         for handle in endpoints {
             words.extend_from_slice(&handle.to_raw().to_le_bytes());
@@ -429,7 +448,11 @@ impl Proxy {
         feature = "test-https",
         feature = "test-route"
     ))]
-    pub fn wait_any(&mut self, endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError> {
+    pub(super) fn wait_any(
+        &mut self,
+        endpoints: &[Handle],
+        timeout: u64,
+    ) -> Result<usize, AxiomError> {
         let args = self.wait_any_args(endpoints, timeout);
         self.call(syscall::WAIT_ANY, args)
             .map(|index| index as usize)
@@ -437,7 +460,7 @@ impl Proxy {
 
     /// Sends `frame` (from `DATA`) to the network device.
     #[cfg(feature = "test-net")]
-    pub fn net_send(&mut self, device: Handle, frame: &[u8]) -> Result<(), AxiomError> {
+    pub(super) fn net_send(&mut self, device: Handle, frame: &[u8]) -> Result<(), AxiomError> {
         self.write(DATA, frame);
         self.call(
             syscall::NET_SEND,
@@ -448,7 +471,7 @@ impl Proxy {
 
     /// Receives a frame of at most `length` bytes into `DATA`.
     #[cfg(feature = "test-net")]
-    pub fn net_receive(
+    pub(super) fn net_receive(
         &mut self,
         device: Handle,
         length: usize,
@@ -464,14 +487,14 @@ impl Proxy {
 
     /// The device's `net_info` record.
     #[cfg(feature = "test-net")]
-    pub fn net_info(&mut self, device: Handle) -> Result<abi::net::Info, AxiomError> {
+    pub(super) fn net_info(&mut self, device: Handle) -> Result<abi::net::Info, AxiomError> {
         self.call(syscall::NET_INFO, [raw(device), DATA, 0, 0, 0])?;
         let mut record = [0u8; abi::net::Info::SIZE];
         self.read(DATA, &mut record);
         Ok(abi::net::Info::decode(&record).expect("a valid record"))
     }
 
-    pub fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
+    pub(super) fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
         let (from_pointer, from_length) = self.path(PATH_A, from.as_bytes());
         let (to_pointer, to_length) = self.path(PATH_B, to.as_bytes());
         self.call(
@@ -487,7 +510,7 @@ fn raw(handle: Handle) -> u64 {
 }
 
 /// A deterministic byte pattern.
-pub fn pattern(length: usize, seed: u8) -> alloc::vec::Vec<u8> {
+pub(super) fn pattern(length: usize, seed: u8) -> alloc::vec::Vec<u8> {
     (0..length)
         .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed) ^ (index >> 8) as u8)
         .collect()

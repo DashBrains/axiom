@@ -60,7 +60,7 @@ fn next_frame(p: &mut Proxy, device: Handle) -> Vec<u8> {
     p.net_receive(device, MAX_FRAME).expect("receive")
 }
 
-pub fn run() {
+pub(super) fn run() {
     let device = objects::net_device().expect("a network device is bound");
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();

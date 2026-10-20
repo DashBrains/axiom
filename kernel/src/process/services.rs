@@ -32,7 +32,7 @@ use crate::process::{self, ProgramImage};
 
 /// The boot services, in the order they start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Service {
+pub(crate) enum Service {
     /// `wcd`, the counting service (M18), reached through
     /// `abi::process::SERVICES_SLOT`.
     Counting,
@@ -43,10 +43,10 @@ pub enum Service {
 }
 
 impl Service {
-    pub const ALL: [Self; 2] = [Self::Counting, Self::Network];
+    pub(crate) const ALL: [Self; 2] = [Self::Counting, Self::Network];
 
     /// The `/bin` program.
-    pub const fn program(self) -> &'static str {
+    pub(crate) const fn program(self) -> &'static str {
         match self {
             Self::Counting => "wcd",
             Self::Network => "netd",
@@ -59,7 +59,7 @@ impl Service {
 
     /// Whether what the service needs is there (the network service needs
     /// a network device).
-    pub fn available(self) -> bool {
+    pub(crate) fn available(self) -> bool {
         match self {
             Self::Counting => true,
             Self::Network => objects::net_device().is_some(),
@@ -79,7 +79,7 @@ static RUNNING: Mutex<[Option<Running>; Service::ALL.len()]> = Mutex::new([None,
 /// Its grants: slot 0, its end of the connect channel (`READ` and
 /// `WRITE`); for the network service, slot 1, the network device (`READ`
 /// and `WRITE`, without `DUPLICATE`, so it cannot pass the device on).
-pub fn start(service: Service) -> Result<bool, LoadError> {
+pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
     if RUNNING.lock()[service.index()].is_some() {
         return Ok(false);
     }
@@ -127,7 +127,7 @@ pub fn start(service: Service) -> Result<bool, LoadError> {
 }
 
 /// The service's connect endpoint, while it runs.
-pub fn connect(service: Service) -> Option<Handle> {
+pub(crate) fn connect(service: Service) -> Option<Handle> {
     RUNNING.lock()[service.index()]
         .as_ref()
         .map(|running| running.connect)
@@ -135,7 +135,7 @@ pub fn connect(service: Service) -> Option<Handle> {
 
 /// Reports and closes every service that has ended.
 /// Lock order: `RUNNING`, then `OBJECTS` (inside `try_wait`).
-pub fn reap() {
+pub(crate) fn reap() {
     for service in Service::ALL {
         let (running, ended) = {
             let mut guard = RUNNING.lock();
@@ -172,7 +172,7 @@ fn report_end(service: Service, running: Running, ended: UserReturn) {
 /// Stops a service (test kernels): closing its process handle destroys
 /// it, and its endpoints with it.
 #[cfg(feature = "qemu-test")]
-pub fn stop(service: Service) -> Result<(), AxiomError> {
+pub(crate) fn stop(service: Service) -> Result<(), AxiomError> {
     let running = RUNNING.lock()[service.index()]
         .take()
         .ok_or(AxiomError::NotFound)?;
@@ -182,7 +182,7 @@ pub fn stop(service: Service) -> Result<(), AxiomError> {
 
 /// The service's process handle (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn process(service: Service) -> Option<Handle> {
+pub(crate) fn process(service: Service) -> Option<Handle> {
     RUNNING.lock()[service.index()]
         .as_ref()
         .map(|running| running.process)

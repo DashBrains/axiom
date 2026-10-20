@@ -21,7 +21,7 @@ static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Reads the clock and keeps the reading. Runs once at boot, after the
 /// timer starts.
-pub fn init() -> Result<Civil, cmos_rtc::Error> {
+pub(crate) fn init() -> Result<Civil, cmos_rtc::Error> {
     let reading = cmos_rtc::read_settled(arch::cmos::read)?;
     let (civil, seconds) = cmos_rtc::decode(&reading)?;
     BOOT_TICKS.store(clock::ticks(), Ordering::Relaxed);
@@ -33,10 +33,11 @@ pub fn init() -> Result<Civil, cmos_rtc::Error> {
 /// always holds a valid date, so this is how a case shows what happens
 /// without one).
 #[cfg(feature = "qemu-test")]
-pub static HIDDEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) static HIDDEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// UTC seconds since the Unix epoch, or `None` without a valid reading.
-pub fn now() -> Option<u64> {
+pub(crate) fn now() -> Option<u64> {
     #[cfg(feature = "qemu-test")]
     if HIDDEN.load(Ordering::Acquire) {
         return None;

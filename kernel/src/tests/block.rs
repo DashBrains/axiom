@@ -38,7 +38,7 @@ fn usage() -> (u64, usize) {
     (stats.frames_in_use, stats.heap_used)
 }
 
-pub fn run() {
+pub(super) fn run() {
     let mut c = Checks::new("block");
     binding(&mut c);
 

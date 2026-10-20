@@ -3,14 +3,14 @@
 
 /// Executes `int3`; the breakpoint handler reports it and returns here.
 #[cfg(feature = "test-breakpoint")]
-pub fn breakpoint() {
+pub(crate) fn breakpoint() {
     x86_64::instructions::interrupts::int3();
 }
 
 /// Reads from an unmapped virtual address. Never returns: the page-fault
 /// handler is fatal.
 #[cfg(feature = "test-page-fault")]
-pub fn page_fault(addr: u64) -> ! {
+pub(crate) fn page_fault(addr: u64) -> ! {
     // SAFETY: the load targets an unmapped page, so it faults before any
     // memory is read; the page-fault handler never returns, so execution does
     // not continue past this point with an undefined destination register.
@@ -29,7 +29,7 @@ pub fn page_fault(addr: u64) -> ! {
 /// push the page-fault frame on the exhausted stack, so this raises a double
 /// fault, which runs on its IST stack.
 #[cfg(feature = "test-double-fault")]
-pub fn overflow_stack() -> ! {
+pub(crate) fn overflow_stack() -> ! {
     #[allow(unconditional_recursion)]
     fn recurse(depth: u64) -> u64 {
         let frame = core::hint::black_box([depth; 32]);

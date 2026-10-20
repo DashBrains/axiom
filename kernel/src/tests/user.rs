@@ -13,7 +13,7 @@ use crate::scheduler::clock;
 /// Loop iterations for the ring-3 spin; long enough to span timer ticks.
 const SPIN_ITERATIONS: u64 = 50_000_000;
 
-pub fn run() {
+pub(super) fn run() {
     assert_eq!(usermode::run_hello(), Ok(UserReturn::Exited(7)));
     println!("test user: hello exited with 7");
 

@@ -13,21 +13,21 @@ use crate::scheduler::clock;
 use crate::{arch, scheduler};
 
 /// A unit of cooperative kernel work.
-pub trait Task {
+pub(crate) trait Task {
     /// Does a bounded amount of work, then returns. Returns `true` only when
     /// the task is permanently complete; it is then never polled again.
     fn poll(&mut self, cx: &mut TaskContext) -> bool;
 }
 
 /// Information handed to a task on each poll.
-pub struct TaskContext {
+pub(crate) struct TaskContext {
     ticks: u64,
 }
 
 impl TaskContext {
     /// Clock ticks when this poll started.
     #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
-    pub fn ticks(&self) -> u64 {
+    pub(crate) fn ticks(&self) -> u64 {
         self.ticks
     }
 }
@@ -51,12 +51,12 @@ impl From<SpawnError> for abi::AxiomError {
 static WAKE: AtomicBool = AtomicBool::new(false);
 
 /// Requests another executor round. Interrupt-safe: one atomic store.
-pub fn wake() {
+pub(crate) fn wake() {
     WAKE.store(true, Ordering::Release);
 }
 
 /// Runs up to `N` borrowed tasks.
-pub struct Executor<'a, const N: usize> {
+pub(crate) struct Executor<'a, const N: usize> {
     tasks: [Option<&'a mut dyn Task>; N],
 }
 
@@ -67,14 +67,14 @@ impl<const N: usize> Default for Executor<'_, N> {
 }
 
 impl<'a, const N: usize> Executor<'a, N> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             tasks: [const { None }; N],
         }
     }
 
     /// Adds `task` to the first free slot.
-    pub fn spawn(&mut self, task: &'a mut dyn Task) -> Result<(), SpawnError> {
+    pub(crate) fn spawn(&mut self, task: &'a mut dyn Task) -> Result<(), SpawnError> {
         let slot = self
             .tasks
             .iter_mut()
@@ -86,13 +86,13 @@ impl<'a, const N: usize> Executor<'a, N> {
 
     /// Tasks that have not completed.
     #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
-    pub fn live_tasks(&self) -> usize {
+    pub(crate) fn live_tasks(&self) -> usize {
         self.tasks.iter().filter(|slot| slot.is_some()).count()
     }
 
     /// Runs rounds, sleeping between them, until `done` returns `true` after
     /// a round.
-    pub fn run_until(&mut self, mut done: impl FnMut() -> bool) {
+    pub(crate) fn run_until(&mut self, mut done: impl FnMut() -> bool) {
         loop {
             self.poll_round();
             if done() {
@@ -103,7 +103,7 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 
     /// Runs forever.
-    pub fn run(&mut self) -> ! {
+    pub(crate) fn run(&mut self) -> ! {
         loop {
             self.run_until(|| false);
         }

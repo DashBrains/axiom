@@ -133,7 +133,7 @@ use crate::console::println;
     feature = "test-route"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Counts {
+pub(crate) struct Counts {
     frames_in_use: u64,
     user_pages: u64,
     address_spaces: usize,
@@ -170,7 +170,7 @@ pub struct Counts {
     feature = "test-https",
     feature = "test-route"
 ))]
-pub fn counts() -> Counts {
+pub(crate) fn counts() -> Counts {
     use abi::ObjectKind;
 
     let memory = crate::memory::stats().expect("memory stats");
@@ -235,7 +235,7 @@ const _: () = match SELECTED_CASES {
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
-pub fn run() -> ! {
+pub(crate) fn run() -> ! {
     #[cfg(feature = "test-breakpoint")]
     {
         arch::testing::breakpoint();

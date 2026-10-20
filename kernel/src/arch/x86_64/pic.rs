@@ -17,9 +17,9 @@ const SLAVE_DATA: u16 = 0xA1;
 const IO_WAIT_PORT: u16 = 0x80;
 
 /// First vector of the master PIC (IRQ 0–7 → 32–39).
-pub const MASTER_OFFSET: u8 = 32;
+pub(super) const MASTER_OFFSET: u8 = 32;
 /// First vector of the slave PIC (IRQ 8–15 → 40–47).
-pub const SLAVE_OFFSET: u8 = 40;
+pub(super) const SLAVE_OFFSET: u8 = 40;
 
 const ICW1_INIT_WITH_ICW4: u8 = 0x11;
 const ICW4_8086_MODE: u8 = 0x01;
@@ -37,7 +37,7 @@ const SLAVE_MASK: u8 = 0xFF;
 ///
 /// Interrupts must be disabled, and nothing else may program the PICs
 /// concurrently.
-pub unsafe fn init() {
+pub(super) unsafe fn init() {
     let steps = [
         (MASTER_COMMAND, ICW1_INIT_WITH_ICW4),
         (SLAVE_COMMAND, ICW1_INIT_WITH_ICW4),
@@ -68,7 +68,7 @@ pub unsafe fn init() {
 ///
 /// Call only from an IRQ handler, for an `irq` the PIC has in service. The
 /// handler of a spurious IRQ 15 acknowledges only the cascade line (IRQ 2).
-pub unsafe fn end_of_interrupt(irq: u8) {
+pub(super) unsafe fn end_of_interrupt(irq: u8) {
     // SAFETY: the caller is `irq`'s handler, which runs with interrupts
     // disabled, so no other PIC access interleaves.
     unsafe {
@@ -85,7 +85,7 @@ pub unsafe fn end_of_interrupt(irq: u8) {
 /// # Safety
 ///
 /// Call only from an IRQ handler (interrupts disabled).
-pub unsafe fn in_service(irq: u8) -> bool {
+pub(super) unsafe fn in_service(irq: u8) -> bool {
     let (command, bit) = if irq < 8 {
         (MASTER_COMMAND, irq)
     } else {

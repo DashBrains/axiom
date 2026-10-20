@@ -13,7 +13,7 @@ const ISA_DEBUG_EXIT_PORT: u16 = 0xF4;
 /// `(value << 1) | 1`.
 #[derive(Clone, Copy)]
 #[repr(u32)]
-pub enum ExitCode {
+pub(crate) enum ExitCode {
     /// Host status 33.
     Success = 0x10,
     /// Host status 35.
@@ -22,7 +22,7 @@ pub enum ExitCode {
 
 /// Terminates QEMU with `code`. If the device is absent, the write is
 /// ignored and the CPU halts instead.
-pub fn exit(code: ExitCode) -> ! {
+pub(crate) fn exit(code: ExitCode) -> ! {
     // SAFETY: test images run only under tools/test-serial.sh, which maps
     // isa-debug-exit at this port; the write terminates the VM and touches no
     // guest memory. Without the device, x86 ignores writes to unused ports.

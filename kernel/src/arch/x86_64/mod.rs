@@ -2,25 +2,25 @@
 //! and IRQ handlers, the PIC/PIT timer, paging, interrupt control, halting,
 //! the CMOS registers and RDRAND, and QEMU test exit.
 
-pub mod cmos;
+pub(crate) mod cmos;
 mod gdt;
 mod interrupts;
-pub mod paging;
-pub mod pci_config;
+pub(crate) mod paging;
+pub(super) mod pci_config;
 mod pic;
 mod pit;
 mod port;
 #[cfg(feature = "qemu-test")]
-pub mod qemu;
-pub mod rdrand;
-pub mod ring3;
-pub mod serial;
+pub(crate) mod qemu;
+pub(crate) mod rdrand;
+pub(crate) mod ring3;
+pub(crate) mod serial;
 #[cfg(any(
     feature = "test-breakpoint",
     feature = "test-page-fault",
     feature = "test-double-fault"
 ))]
-pub mod testing;
+pub(crate) mod testing;
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +30,11 @@ use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::instructions::tables::lidt;
 use x86_64::structures::DescriptorTablePointer;
 
-pub use pit::TICK_HZ;
+pub(crate) use pit::TICK_HZ;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
 /// interrupts disabled, and disables x87/SIMD. Call once, early in boot.
-pub fn init() {
+pub(crate) fn init() {
     cpu_interrupts::disable();
     gdt::init();
     interrupts::init();
@@ -66,7 +66,7 @@ fn disable_simd() {
 ///
 /// `root` must be the kernel's own table or a live address space whose
 /// kernel half matches the kernel's.
-pub unsafe fn switch_address_space(root: u64) {
+pub(crate) unsafe fn switch_address_space(root: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { paging::switch_root(root) };
 }
@@ -75,7 +75,7 @@ static TIMER_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Remaps and masks the PICs, starts the PIT, and enables interrupts. Call
 /// after [`init`]; later calls do nothing.
-pub fn start_timer() {
+pub(crate) fn start_timer() {
     if TIMER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -94,25 +94,25 @@ pub fn start_timer() {
 ///
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack used for
 /// nothing else, and no ring-3 code may be running.
-pub unsafe fn set_kernel_entry_stack(top: u64) {
+pub(crate) unsafe fn set_kernel_entry_stack(top: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { gdt::set_kernel_entry_stack(top) };
 }
 
 /// Masks maskable interrupts.
-pub fn disable_interrupts() {
+pub(crate) fn disable_interrupts() {
     cpu_interrupts::disable();
 }
 
 /// Unmasks maskable interrupts.
-pub fn enable_interrupts() {
+pub(crate) fn enable_interrupts() {
     cpu_interrupts::enable();
 }
 
 /// Enables interrupts and halts until the next one, atomically: `sti` takes
 /// effect only after the following `hlt` begins, so an interrupt that is
 /// already pending still wakes the CPU.
-pub fn enable_interrupts_and_wait() {
+pub(crate) fn enable_interrupts_and_wait() {
     cpu_interrupts::enable_and_hlt();
 }
 
@@ -123,7 +123,7 @@ const I8042_PULSE_RESET: u8 = 0xFE;
 /// Resets the machine: pulses the 8042 reset line, then falls back to a
 /// deliberate triple fault. Under QEMU's `-no-reboot`, either makes QEMU exit
 /// with status 0.
-pub fn reboot() -> ! {
+pub(crate) fn reboot() -> ! {
     cpu_interrupts::disable();
     // SAFETY: nothing else in the kernel drives the 8042 controller. Polling
     // its status and writing the reset command touch no memory; the wait is
@@ -155,7 +155,7 @@ pub fn reboot() -> ! {
 }
 
 /// Stops the CPU permanently.
-pub fn halt_forever() -> ! {
+pub(crate) fn halt_forever() -> ! {
     loop {
         // SAFETY: `cli; hlt` only masks maskable interrupts and idles the CPU;
         // it touches no memory. Keeping interrupts off means timer IRQs can

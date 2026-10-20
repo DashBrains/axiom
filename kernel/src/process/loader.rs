@@ -36,11 +36,11 @@ use crate::process::{self, ProgramImage};
 use crate::{memory, objects};
 
 /// Largest number of pages a program's segments may use.
-pub const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
+pub(crate) const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
 
 /// Why a program could not be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadError {
+pub(crate) enum LoadError {
     /// No program by that name.
     NotFound,
     /// The image failed validation; nothing was mapped.
@@ -60,7 +60,7 @@ impl From<AxiomError> for LoadError {
 static RAMDISK: Once<&'static [u8]> = Once::new();
 
 /// Records the boot ramdisk, if any. Runs once, at boot.
-pub fn init(boot_info: &'static BootInfo) {
+pub(crate) fn init(boot_info: &'static BootInfo) {
     let (Some(address), length) = (boot_info.ramdisk_addr.into_option(), boot_info.ramdisk_len)
     else {
         return;
@@ -79,19 +79,19 @@ pub fn init(boot_info: &'static BootInfo) {
 }
 
 /// The boot ramdisk: the initramfs archive.
-pub fn ramdisk() -> Option<&'static [u8]> {
+pub(crate) fn ramdisk() -> Option<&'static [u8]> {
     RAMDISK.get().copied()
 }
 
 /// A program in the boot archive, by name (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn boot_program(name: &str) -> Option<&'static [u8]> {
+pub(crate) fn boot_program(name: &str) -> Option<&'static [u8]> {
     Archive::parse(ramdisk()?).ok()?.get(name)
 }
 
 /// Where programs may be loaded: the user window, except the stack and its
 /// guard page. The host packer (`mkinitramfs`) applies the same policy.
-pub fn policy() -> Policy<'static> {
+pub(crate) fn policy() -> Policy<'static> {
     static RESERVED: [(u64, u64); 1] = [usermode::STACK_REGION];
     Policy {
         window_start: user::WINDOW_START,
@@ -103,7 +103,7 @@ pub fn policy() -> Policy<'static> {
 
 /// What `install` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Installed {
+pub(crate) struct Installed {
     pub programs: usize,
     /// Entries that failed `elf-check` and were skipped.
     pub rejected: usize,
@@ -111,7 +111,7 @@ pub struct Installed {
 
 /// Why `install` did nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallError {
+pub(crate) enum InstallError {
     /// The archive itself is malformed.
     Archive(ArchiveError),
     /// The file system refused (for example, the directory exists or the
@@ -123,7 +123,7 @@ pub enum InstallError {
 /// directory `directory` (beneath the root). The archive is parsed
 /// completely before anything is created, so a malformed archive changes
 /// nothing (R2).
-pub fn install(archive: &[u8], directory: &[u8]) -> Result<Installed, InstallError> {
+pub(crate) fn install(archive: &[u8], directory: &[u8]) -> Result<Installed, InstallError> {
     let archive = Archive::parse(archive).map_err(InstallError::Archive)?;
     filesystem::with_fs(|fs| {
         let root = fs.root();
@@ -175,7 +175,7 @@ fn create_file(
 
 /// Installs the boot archive in `/bin` and reports the result. A missing or
 /// malformed archive leaves the system running without programs.
-pub fn install_boot_programs() {
+pub(crate) fn install_boot_programs() {
     let Some(archive) = ramdisk() else {
         println!("Axiom: no initramfs; /bin is empty");
         return;
@@ -191,7 +191,7 @@ pub fn install_boot_programs() {
 
 /// Copies a program file into a heap buffer. Files larger than any valid
 /// program are refused before anything is allocated (`InvalidImage`).
-pub fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
+pub(crate) fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
     filesystem::with_fs(|fs| {
         let stat = fs.stat(node)?;
         if stat.kind != NodeKind::File {
@@ -215,7 +215,7 @@ pub fn read_program(node: NodeId) -> Result<Vec<u8>, AxiomError> {
 
 /// Reads `/bin/<name>`.
 /// The image of `/bin/<name>`, read whole.
-pub fn program_image(name: &str) -> Result<Vec<u8>, LoadError> {
+pub(crate) fn program_image(name: &str) -> Result<Vec<u8>, LoadError> {
     find_program(name)
 }
 
@@ -255,7 +255,7 @@ fn find_program(name: &str) -> Result<Vec<u8>, LoadError> {
 /// Starts `/bin/<name>` with `args`, the console, and the root directory
 /// (each with READ, WRITE, and DUPLICATE, so a shell can pass them on).
 /// Returns the kernel's process handle; the caller reaps and closes it.
-pub fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
+pub(crate) fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
     let image = find_program(name)?;
     let boot = objects::boot_handles().ok_or(LoadError::Map(AxiomError::Busy))?;
     let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
@@ -294,14 +294,14 @@ pub fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
 /// Validates `image` and spawns it as a process (not yet run). Returns the
 /// process and its entry point (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn load(image: &[u8]) -> Result<(UserContext, u64), LoadError> {
+pub(crate) fn load(image: &[u8]) -> Result<(UserContext, u64), LoadError> {
     let plan = elf_check::validate(image, &policy()).map_err(LoadError::Invalid)?;
     let process = process::spawn(ProgramImage::Elf(image), &[])?;
     Ok((UserContext::from_process(process), plan.entry))
 }
 
 /// Maps every segment of a validated `plan` into the address space `root`.
-pub fn map_segments(root: u64, image: &[u8], plan: &LoadPlan) -> Result<(), LoadError> {
+pub(crate) fn map_segments(root: u64, image: &[u8], plan: &LoadPlan) -> Result<(), LoadError> {
     for segment in plan.segments() {
         map_segment(root, image, segment)?;
     }
@@ -342,14 +342,14 @@ fn map_segment(root: u64, image: &[u8], segment: &Segment) -> Result<(), LoadErr
 /// Runs the boot archive's `hello` with a WRITE-only console handle (test
 /// kernels).
 #[cfg(feature = "qemu-test")]
-pub fn run_boot_hello() -> Result<UserReturn, LoadError> {
+pub(crate) fn run_boot_hello() -> Result<UserReturn, LoadError> {
     run_image(boot_program("hello").ok_or(LoadError::NotFound)?)
 }
 
 /// Spawns `image` with a WRITE-only console handle, waits for it, and
 /// destroys it (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn run_image(image: &[u8]) -> Result<UserReturn, LoadError> {
+pub(crate) fn run_image(image: &[u8]) -> Result<UserReturn, LoadError> {
     let console = objects::boot_handles()
         .ok_or(LoadError::Map(AxiomError::Busy))?
         .console;

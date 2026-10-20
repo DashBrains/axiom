@@ -2,7 +2,7 @@
 
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 
-pub const FRAME_SIZE: u64 = 4096;
+pub(crate) const FRAME_SIZE: u64 = 4096;
 /// Freed frames kept for reuse. A free beyond this is refused (the frame
 /// leaks), which the statistics report; it never corrupts ownership.
 const FREE_CAPACITY: usize = 1024;
@@ -15,12 +15,12 @@ const FREE_CAPACITY: usize = 1024;
 /// mapping. It is neither `Copy` nor `Clone`. Give it back with
 /// [`FrameAllocator::free`]; dropping it leaks the frame.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Frame {
+pub(crate) struct Frame {
     start: u64,
 }
 
 impl Frame {
-    pub fn start_address(&self) -> u64 {
+    pub(crate) fn start_address(&self) -> u64 {
         self.start
     }
 
@@ -31,14 +31,14 @@ impl Frame {
     /// `start` must be a frame this allocator handed out, now referenced by
     /// no mapping (and invalidated from the TLB), with no other `Frame`
     /// token for it in existence (invariant F4).
-    pub unsafe fn reclaim(start: u64) -> Self {
+    pub(crate) unsafe fn reclaim(start: u64) -> Self {
         Self { start }
     }
 }
 
 /// Why [`FrameAllocator::free`] refused a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FreeError {
+pub(crate) enum FreeError {
     /// Not a whole frame inside a usable region, or frame 0.
     NotUsable,
     /// Already on the free list (a double free).
@@ -51,7 +51,7 @@ pub enum FreeError {
 /// freed (most recent first), then fresh ones in memory-map order. Never
 /// returns physical frame 0 or a frame that overlaps any non-usable region,
 /// even if the map's regions overlap.
-pub struct FrameAllocator {
+pub(crate) struct FrameAllocator {
     regions: &'static [MemoryRegion],
     /// Index of the region currently being consumed.
     region: usize,
@@ -72,7 +72,7 @@ impl FrameAllocator {
     ///
     /// Memory in `Usable` regions must be unused by anything else, and at
     /// most one `FrameAllocator` may exist for this memory map.
-    pub unsafe fn new(regions: &'static [MemoryRegion]) -> Self {
+    pub(crate) unsafe fn new(regions: &'static [MemoryRegion]) -> Self {
         Self {
             regions,
             region: 0,
@@ -85,7 +85,7 @@ impl FrameAllocator {
         }
     }
 
-    pub fn allocate(&mut self) -> Option<Frame> {
+    pub(crate) fn allocate(&mut self) -> Option<Frame> {
         if let Some(index) = self.free_len.checked_sub(1)
             && let Some(&start) = self.free_list.get(index)
         {
@@ -98,7 +98,7 @@ impl FrameAllocator {
 
     /// Takes a frame back (invariants F2, F6). The token proves ownership;
     /// the checks below catch a misused `Frame::reclaim`.
-    pub fn free(&mut self, frame: Frame) -> Result<(), FreeError> {
+    pub(crate) fn free(&mut self, frame: Frame) -> Result<(), FreeError> {
         let start = frame.start;
         if start == 0 || !start.is_multiple_of(FRAME_SIZE) || !self.is_usable(start) {
             return Err(FreeError::NotUsable);
@@ -118,12 +118,12 @@ impl FrameAllocator {
     }
 
     /// Frames currently handed out and not given back.
-    pub fn frames_in_use(&self) -> u64 {
+    pub(crate) fn frames_in_use(&self) -> u64 {
         self.allocated - self.freed
     }
 
     /// Frames waiting on the free list.
-    pub fn free_listed(&self) -> usize {
+    pub(crate) fn free_listed(&self) -> usize {
         self.free_len
     }
 
@@ -157,7 +157,7 @@ impl FrameAllocator {
     }
 
     /// Whole frames in `Usable` regions, excluding physical frame 0.
-    pub fn usable_frames(&self) -> u64 {
+    pub(crate) fn usable_frames(&self) -> u64 {
         self.regions
             .iter()
             .filter(|region| region.kind == MemoryRegionKind::Usable)
@@ -169,7 +169,7 @@ impl FrameAllocator {
             .sum()
     }
 
-    pub fn allocated_frames(&self) -> u64 {
+    pub(crate) fn allocated_frames(&self) -> u64 {
         self.allocated
     }
 

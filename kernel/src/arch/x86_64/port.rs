@@ -8,7 +8,7 @@ use core::arch::asm;
 ///
 /// The caller must own `port`, and writing `value` to it must not break
 /// memory safety (for example, by starting DMA into memory in use).
-pub unsafe fn outb(port: u16, value: u8) {
+pub(super) unsafe fn outb(port: u16, value: u8) {
     // SAFETY: the caller upholds the contract above; `out` touches no memory.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
@@ -20,7 +20,7 @@ pub unsafe fn outb(port: u16, value: u8) {
 /// # Safety
 ///
 /// Same contract as [`outb`].
-pub unsafe fn outl(port: u16, value: u32) {
+pub(super) unsafe fn outl(port: u16, value: u32) {
     // SAFETY: the caller upholds the contract above; `out` touches no memory.
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
@@ -33,7 +33,7 @@ pub unsafe fn outl(port: u16, value: u32) {
 ///
 /// The caller must own `port`, and reading it must have no side effect that
 /// breaks another driver's assumptions.
-pub unsafe fn inb(port: u16) -> u8 {
+pub(super) unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     // SAFETY: the caller upholds the contract above; `in` touches no memory.
     unsafe {
@@ -47,7 +47,7 @@ pub unsafe fn inb(port: u16) -> u8 {
 /// # Safety
 ///
 /// Same contract as [`inb`].
-pub unsafe fn inl(port: u16) -> u32 {
+pub(super) unsafe fn inl(port: u16) -> u32 {
     let value: u32;
     // SAFETY: the caller upholds the contract above; `in` touches no memory.
     unsafe {

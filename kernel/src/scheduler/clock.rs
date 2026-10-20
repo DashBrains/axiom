@@ -14,23 +14,23 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Advances the clock by one tick. Called only by the timer interrupt
 /// handler; interrupt-safe (one atomic add).
-pub fn tick() {
+pub(crate) fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Ticks since the timer started.
-pub fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
 /// Time since the timer started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Uptime {
+pub(crate) struct Uptime {
     pub ticks: u64,
     pub millis: u64,
 }
 
-pub fn uptime() -> Uptime {
+pub(crate) fn uptime() -> Uptime {
     let ticks = ticks();
     Uptime {
         ticks,

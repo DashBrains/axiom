@@ -24,8 +24,8 @@ use spin::Mutex;
 
 use crate::arch::ring3::{self, UserEntry, UserReturn};
 
-pub mod clock;
-pub mod task;
+pub(crate) mod clock;
+pub(crate) mod task;
 use crate::process::usermode;
 use crate::{arch, console};
 
@@ -35,7 +35,7 @@ const THREADS: usize = USER_THREADS + 1;
 
 /// Why a thread is blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Block {
+pub(crate) enum Block {
     /// Until console input is available.
     Input,
     /// Until the tick count reaches this value.
@@ -50,7 +50,7 @@ pub enum Block {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadState {
+pub(crate) enum ThreadState {
     Free,
     Runnable,
     Running,
@@ -104,7 +104,7 @@ static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS]
 static MESSAGE_WAKE: [AtomicBool; THREADS] = [const { AtomicBool::new(false) }; THREADS];
 
 /// Registers the running boot context as the kernel thread.
-pub fn init(kernel_root: u64) {
+pub(crate) fn init(kernel_root: u64) {
     let mut scheduler = SCHEDULER.lock();
     if let Some(slot) = scheduler.slots.get_mut(KERNEL_THREAD) {
         *slot = Slot {
@@ -118,7 +118,7 @@ pub fn init(kernel_root: u64) {
 
 /// Makes the user thread in `slot` runnable, entering `entry` on its first
 /// switch-in.
-pub fn start(
+pub(crate) fn start(
     slot: usize,
     process: ObjectId,
     root: u64,
@@ -168,7 +168,7 @@ fn load(cells: &[AtomicU64; THREADS], index: usize) -> u64 {
 
 /// State of a user thread slot.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn state(slot: usize) -> ThreadState {
+pub(crate) fn state(slot: usize) -> ThreadState {
     SCHEDULER
         .lock()
         .slots
@@ -177,7 +177,7 @@ pub fn state(slot: usize) -> ThreadState {
 }
 
 /// Takes a finished thread's result and frees its scheduler slot.
-pub fn reap(slot: usize) -> Option<UserReturn> {
+pub(crate) fn reap(slot: usize) -> Option<UserReturn> {
     let mut scheduler = SCHEDULER.lock();
     let target = scheduler.slots.get_mut(slot)?;
     match target.state {
@@ -191,7 +191,7 @@ pub fn reap(slot: usize) -> Option<UserReturn> {
 
 /// Removes a thread that is not running (its process is being destroyed),
 /// so it is never switched in again (S5).
-pub fn remove(slot: usize) {
+pub(crate) fn remove(slot: usize) {
     let mut scheduler = SCHEDULER.lock();
     let current = scheduler.current;
     if slot < USER_THREADS
@@ -206,7 +206,7 @@ pub fn remove(slot: usize) {
 /// console `read` and has not been reaped or killed yet. Between its reads
 /// it may be runnable, running, or blocked on something else, and the input
 /// is still its own, so the kernel shell leaves input alone throughout.
-pub fn console_input_claimed() -> bool {
+pub(crate) fn console_input_claimed() -> bool {
     SCHEDULER
         .lock()
         .slots
@@ -216,7 +216,7 @@ pub fn console_input_claimed() -> bool {
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
 /// the timer interrupt handler.
-pub fn charge_tick() {
+pub(crate) fn charge_tick() {
     let current = CURRENT.load(Ordering::Acquire);
     if current < USER_THREADS
         && let Some(cell) = TICKS_CHARGED.get(current)
@@ -227,24 +227,24 @@ pub fn charge_tick() {
 
 /// Timer ticks the user thread in `slot` has used since it started.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn ticks_charged(slot: usize) -> u64 {
+pub(crate) fn ticks_charged(slot: usize) -> u64 {
     load(&TICKS_CHARGED, slot)
 }
 
 /// How many times the thread in `slot` was switched in since it started.
 #[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub fn switch_ins(slot: usize) -> u64 {
+pub(crate) fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
 }
 
 /// The running thread's slot (a user thread's, in syscall context).
-pub fn current_slot() -> usize {
+pub(crate) fn current_slot() -> usize {
     CURRENT.load(Ordering::Acquire)
 }
 
 /// Clears the running thread's channel wake flag before it registers as a
 /// waiter and blocks (`Block::Message`); a wake after this is kept.
-pub fn prepare_message_wait() {
+pub(crate) fn prepare_message_wait() {
     if let Some(flag) = MESSAGE_WAKE.get(current_slot()) {
         flag.store(false, Ordering::Release);
     }
@@ -253,7 +253,7 @@ pub fn prepare_message_wait() {
 /// Wakes the threads whose slots are set in `waiters` from a channel wait.
 /// A slot that is not waiting just keeps the flag, which its next wait
 /// clears first.
-pub fn wake_message_waiters(waiters: u16) {
+pub(crate) fn wake_message_waiters(waiters: u16) {
     for (index, flag) in MESSAGE_WAKE.iter().enumerate().take(USER_THREADS) {
         if waiters & (1 << index) != 0 {
             flag.store(true, Ordering::Release);
@@ -263,19 +263,19 @@ pub fn wake_message_waiters(waiters: u16) {
 
 /// Timer preemption of a user thread that was interrupted in ring 3 (S1).
 /// Called with interrupts disabled from the timer entry.
-pub fn preempt() {
+pub(crate) fn preempt() {
     switch_to_next();
 }
 
 /// Gives up the CPU (the `yield` syscall); returns when scheduled again.
-pub fn yield_now() {
+pub(crate) fn yield_now() {
     arch::disable_interrupts();
     switch_to_next();
 }
 
 /// Blocks the running user thread until `block` is satisfied; returns when
 /// it has been switched back in. Holds no lock (S2).
-pub fn block_current(block: Block) {
+pub(crate) fn block_current(block: Block) {
     arch::disable_interrupts();
     set_current_state(ThreadState::Blocked(block));
     switch_to_next();
@@ -283,7 +283,7 @@ pub fn block_current(block: Block) {
 
 /// Ends the running user thread with `result` and switches away for good.
 /// Its stack is reclaimed later, from another thread (S4).
-pub fn finish_current(result: UserReturn) -> ! {
+pub(crate) fn finish_current(result: UserReturn) -> ! {
     arch::disable_interrupts();
     if CURRENT.load(Ordering::Acquire) >= USER_THREADS {
         panic!("the kernel thread cannot finish");
@@ -296,7 +296,7 @@ pub fn finish_current(result: UserReturn) -> ! {
 /// For the kernel thread, with interrupts disabled: runs the next runnable
 /// user thread, if there is one, and returns `true` once the kernel thread is
 /// scheduled again. Returns `false` if no user thread can run.
-pub fn run_user_threads() -> bool {
+pub(crate) fn run_user_threads() -> bool {
     if CURRENT.load(Ordering::Acquire) != KERNEL_THREAD {
         return false;
     }
@@ -306,7 +306,7 @@ pub fn run_user_threads() -> bool {
 /// For the kernel thread: lets user threads run, or halts until the next
 /// interrupt if none can. Used by blocking kernel waits (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn kernel_yield() {
+pub(crate) fn kernel_yield() {
     arch::disable_interrupts();
     if run_user_threads() {
         arch::enable_interrupts();

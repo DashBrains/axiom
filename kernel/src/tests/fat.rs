@@ -66,7 +66,7 @@ fn read_file(p: &mut Proxy, dir: Handle, path: &str) -> Result<(Vec<u8>, u64), A
     Ok((bytes, most))
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let usage = filesystem::disk_usage().expect("the disk is mounted");
     assert_eq!(usage.pins, 0);

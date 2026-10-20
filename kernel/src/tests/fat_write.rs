@@ -95,7 +95,7 @@ fn consistent() -> bool {
     report.clean
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let (mut p, handles) =

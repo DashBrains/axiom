@@ -20,7 +20,7 @@ const PROGRAM_HEADERS_OFFSET: usize = 32;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const PT_LOAD: u32 = 1;
 
-pub fn run() {
+pub(super) fn run() {
     let image = loader::boot_program("hello").expect("hello in the boot archive");
     let first_load = first_load_header(image);
     let rodata_vaddr = nth_load_vaddr(image, 1);

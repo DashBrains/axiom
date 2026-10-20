@@ -22,7 +22,7 @@ const USER_RFLAGS: u64 = 0x202;
 
 /// Register state for entering user code.
 #[derive(Debug, Clone, Copy)]
-pub struct UserEntry {
+pub(crate) struct UserEntry {
     pub rip: u64,
     pub rsp: u64,
     /// Initial `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` (ADR 0015); every
@@ -32,7 +32,7 @@ pub struct UserEntry {
 
 /// A CPU exception taken while running user code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FaultKind {
+pub(crate) enum FaultKind {
     DivideError,
     Debug,
     Overflow,
@@ -51,7 +51,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// The exception's vector number.
-    pub const fn vector(self) -> u8 {
+    pub(crate) const fn vector(self) -> u8 {
         match self {
             Self::DivideError => 0,
             Self::Debug => 1,
@@ -73,7 +73,7 @@ impl FaultKind {
 
 /// How a user program left ring 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserReturn {
+pub(crate) enum UserReturn {
     /// The program called `exit(code)`.
     Exited(u64),
     /// The program raised a CPU exception and was terminated.
@@ -88,7 +88,7 @@ pub enum UserReturn {
 
 impl UserReturn {
     /// The ABI record `wait` reports (ADR 0015).
-    pub const fn status(self) -> abi::process::ExitStatus {
+    pub(crate) const fn status(self) -> abi::process::ExitStatus {
         match self {
             Self::Exited(code) => abi::process::ExitStatus::Exited(code),
             Self::Faulted { kind, .. } => abi::process::ExitStatus::Faulted(kind.vector()),
@@ -99,7 +99,7 @@ impl UserReturn {
 /// Registers saved by `syscall_entry`, followed by the CPU's interrupt frame.
 #[repr(C)]
 #[derive(Debug)]
-pub struct SyscallFrame {
+pub(crate) struct SyscallFrame {
     pub r15: u64,
     pub r14: u64,
     pub r13: u64,
@@ -124,7 +124,7 @@ pub struct SyscallFrame {
 
 impl SyscallFrame {
     /// Whether the syscall came from ring 3.
-    pub fn is_from_user(&self) -> bool {
+    pub(crate) fn is_from_user(&self) -> bool {
         self.cs & 3 == 3
     }
 }
@@ -141,7 +141,10 @@ const INITIAL_FRAME_WORDS: usize = 19;
 ///
 /// `stack_top` must be the 16-byte-aligned top of a mapped ring-0 stack that
 /// belongs to the new thread and is not in use.
-pub unsafe fn prepare_user_stack(stack_top: u64, entry: &UserEntry) -> Result<u64, AxiomError> {
+pub(crate) unsafe fn prepare_user_stack(
+    stack_top: u64,
+    entry: &UserEntry,
+) -> Result<u64, AxiomError> {
     let (code_selector, data_selector) = gdt::user_selectors().ok_or(AxiomError::Busy)?;
     user::range(entry.rip, 1)?;
     user::range(entry.rsp.wrapping_sub(8), 8)?;
@@ -185,14 +188,14 @@ pub unsafe fn prepare_user_stack(stack_top: u64, entry: &UserEntry) -> Result<u6
 }
 
 /// Ends the running user thread with `code`. Called by the `exit` syscall.
-pub fn exit_to_kernel(code: u64) -> ! {
+pub(crate) fn exit_to_kernel(code: u64) -> ! {
     crate::scheduler::finish_current(UserReturn::Exited(code))
 }
 
 /// Terminates the running user thread after a CPU exception taken at CPL 3.
 /// No kernel code can hold a lock while ring 3 runs, so the scheduler lock is
 /// free here (invariant S2); nothing is allocated (U8).
-pub fn contain_fault(kind: FaultKind, rip: u64, address: u64, error: u64) -> ! {
+pub(crate) fn contain_fault(kind: FaultKind, rip: u64, address: u64, error: u64) -> ! {
     crate::scheduler::finish_current(UserReturn::Faulted {
         kind,
         rip,
@@ -226,7 +229,7 @@ fn smap_enabled() -> bool {
 /// `[source, source + destination.len())` must lie in the user window and be
 /// mapped user-readable in the active address space, and stay mapped for the
 /// duration (U6, U7).
-pub unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
+pub(crate) unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
     user_access_window(smap_enabled(), || {
         // SAFETY: the caller validated the source range; the destination is
         // a disjoint kernel buffer.
@@ -247,7 +250,7 @@ pub unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
 /// `[destination, destination + source.len())` must lie in the user window
 /// and be mapped user-writable in the active address space, and stay mapped
 /// for the duration (U6, U7).
-pub unsafe fn copy_to_user(destination: u64, source: &[u8]) {
+pub(crate) unsafe fn copy_to_user(destination: u64, source: &[u8]) {
     user_access_window(smap_enabled(), || {
         // SAFETY: the caller validated the destination range; the source is
         // a disjoint kernel buffer.
@@ -263,12 +266,12 @@ pub unsafe fn copy_to_user(destination: u64, source: &[u8]) {
 
 /// Selector of the not-present ring-3 data segment (see `gdt`).
 #[cfg(feature = "test-user-negative")]
-pub fn not_present_user_data() -> Option<u16> {
+pub(crate) fn not_present_user_data() -> Option<u16> {
     gdt::not_present_user_data()
 }
 
 /// Address of the `int 0x80` entry stub, for the IDT.
-pub fn syscall_entry_address() -> u64 {
+pub(crate) fn syscall_entry_address() -> u64 {
     syscall_entry as unsafe extern "sysv64" fn() as usize as u64
 }
 
@@ -286,7 +289,7 @@ extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
 /// `switch_context` or produced by `prepare_user_stack` for a thread that is
 /// not running. `RSP0` and CR3 must already be set for the next thread.
 #[unsafe(naked)]
-pub unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
+pub(crate) unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
     naked_asm!(
         "push rbp",
         "push rbx",
@@ -381,7 +384,7 @@ unsafe extern "sysv64" fn syscall_entry() {
 /// code page. Real programs are ELF images loaded from the ramdisk (M8).
 /// Position-independent; each entry is a symbol.
 #[cfg(feature = "qemu-test")]
-pub mod programs {
+pub(crate) mod programs {
     use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE, YIELD};
 
     core::arch::global_asm!(
@@ -648,7 +651,7 @@ pub mod programs {
 
     /// An entry point in the program image.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Program {
+    pub(crate) enum Program {
         /// `hello(console)`: writes "hello from ring 3", exits 7.
         Hello,
         /// `probe(number, a0, a1, a2)`: one syscall, exits with its status.
@@ -688,7 +691,7 @@ pub mod programs {
     }
 
     /// The whole program image.
-    pub fn image() -> &'static [u8] {
+    pub(crate) fn image() -> &'static [u8] {
         let start = &raw const axiom_user_start;
         let end = &raw const axiom_user_end;
         // SAFETY: the two symbols delimit the bytes emitted by the
@@ -697,7 +700,7 @@ pub mod programs {
     }
 
     /// Offset of `program`'s entry point from the start of the image.
-    pub fn offset(program: Program) -> u64 {
+    pub(crate) fn offset(program: Program) -> u64 {
         let symbol = match program {
             Program::Hello => &raw const axiom_user_hello,
             Program::Probe => &raw const axiom_user_probe,

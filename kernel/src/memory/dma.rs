@@ -8,19 +8,19 @@
 use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
 
 /// The DMA window: level-4 entry 510, 3 GiB in.
-pub const DMA_BASE: u64 = KERNEL_MANAGED_START + 0xc000_0000;
+pub(crate) const DMA_BASE: u64 = KERNEL_MANAGED_START + 0xc000_0000;
 /// 1 MiB at most.
-pub const DMA_PAGES: u64 = 256;
+pub(crate) const DMA_PAGES: u64 = 256;
 
 /// A DMA page: where the kernel reaches it, and where the device does.
 #[derive(Clone, Copy, Debug)]
-pub struct DmaPage {
+pub(crate) struct DmaPage {
     pub virt: u64,
     pub phys: u64,
 }
 
 /// Allocates, zeroes, and maps one DMA page.
-pub fn allocate() -> Result<DmaPage, MemoryError> {
+pub(crate) fn allocate() -> Result<DmaPage, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     if memory.dma_pages >= DMA_PAGES {

@@ -89,7 +89,7 @@ pub(super) fn exists(p: &mut Proxy, root: Handle, path: &str) -> bool {
     }
 }
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let mut c = Checks::new("http");

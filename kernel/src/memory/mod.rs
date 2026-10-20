@@ -3,10 +3,10 @@
 //! The frame-ownership, mapping-lifetime, and initialization invariants that
 //! this module maintains are documented in `docs/invariants.md`.
 
-pub mod dma;
-pub mod frame;
-pub mod heap;
-pub mod mmio;
+pub(crate) mod dma;
+pub(crate) mod frame;
+pub(crate) mod heap;
+pub(crate) mod mmio;
 
 use bootloader_api::BootInfo;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
@@ -14,11 +14,11 @@ use spin::Mutex;
 
 use crate::arch::paging::{KernelPageTable, MapError, Reclaimed, UserAccess, UserPage};
 use frame::FRAME_SIZE;
-pub use frame::{Frame, FrameAllocator};
+pub(crate) use frame::{Frame, FrameAllocator};
 
 /// Start of the kernel-managed region: level-4 entry 510. The bootloader's
 /// dynamic range ends just below it.
-pub const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
+pub(crate) const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
 /// Errors reported across the memory subsystem boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ impl From<MapError> for MemoryError {
 /// Snapshot of memory statistics (the data source for the future `mem`
 /// shell command).
 #[derive(Debug, Clone, Copy)]
-pub struct MemoryStats {
+pub(crate) struct MemoryStats {
     /// Regions in the bootloader memory map.
     pub regions: usize,
     /// Bytes in `Usable` regions.
@@ -127,7 +127,7 @@ impl core::fmt::Display for MemoryStats {
 }
 
 /// Most address spaces alive at once.
-pub const MAX_ADDRESS_SPACES: usize = 16;
+pub(crate) const MAX_ADDRESS_SPACES: usize = 16;
 
 struct Memory {
     regions: &'static [MemoryRegion],
@@ -155,7 +155,7 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// Builds the frame allocator from the boot memory map, takes over the
 /// active page table, and maps and initializes the heap. Runs once, before
 /// any heap allocation.
-pub fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
+pub(crate) fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
     let mut memory = MEMORY.lock();
     if memory.is_some() {
         return Err(MemoryError::AlreadyInitialized);
@@ -190,7 +190,7 @@ pub fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
 }
 
 /// Current memory statistics.
-pub fn stats() -> Result<MemoryStats, MemoryError> {
+pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
     let usable_bytes = memory
@@ -222,7 +222,7 @@ pub fn stats() -> Result<MemoryStats, MemoryError> {
     dead_code,
     reason = "memory API; only the test-memory case uses it so far"
 )]
-pub fn allocate_frame() -> Result<Frame, MemoryError> {
+pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     memory.frames.allocate().ok_or(MemoryError::OutOfFrames)
@@ -233,7 +233,7 @@ pub fn allocate_frame() -> Result<Frame, MemoryError> {
     dead_code,
     reason = "memory API; only the test-memory case uses it so far"
 )]
-pub fn translate(virt: u64) -> Option<u64> {
+pub(crate) fn translate(virt: u64) -> Option<u64> {
     MEMORY.lock().as_ref()?.page_table.translate(virt)
 }
 
@@ -242,13 +242,13 @@ pub fn translate(virt: u64) -> Option<u64> {
     dead_code,
     reason = "memory API; only the test-memory case uses it so far"
 )]
-pub fn regions() -> Result<&'static [MemoryRegion], MemoryError> {
+pub(crate) fn regions() -> Result<&'static [MemoryRegion], MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory.as_ref().ok_or(MemoryError::NotInitialized)?.regions)
 }
 
 /// Whether level-4 entry `index` is present in the active page table.
-pub fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
+pub(crate) fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
     Ok(memory.page_table.level_4_entry_present(index))
@@ -260,7 +260,7 @@ pub fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
 /// A failure part-way leaves the pages mapped so far in place: kernel
 /// mappings are never removed (P3). The frame being mapped when it fails
 /// goes back to the allocator.
-pub fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
+pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
 
@@ -275,7 +275,7 @@ pub fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError> {
 }
 
 /// Creates an address space and returns its root.
-pub fn create_address_space() -> Result<u64, MemoryError> {
+pub(crate) fn create_address_space() -> Result<u64, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     if memory.space_count >= MAX_ADDRESS_SPACES {
@@ -291,7 +291,7 @@ pub fn create_address_space() -> Result<u64, MemoryError> {
 }
 
 /// Destroys an inactive address space, returning every frame it used.
-pub fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
+pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let count = memory.space_count;
@@ -311,7 +311,7 @@ pub fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
 }
 
 /// Physical address of the kernel's own level-4 table.
-pub fn kernel_root() -> Result<u64, MemoryError> {
+pub(crate) fn kernel_root() -> Result<u64, MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory
         .as_ref()
@@ -322,7 +322,7 @@ pub fn kernel_root() -> Result<u64, MemoryError> {
 
 /// Physical frame of the user page at `virt` in `root` (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn user_frame(root: u64, virt: u64) -> Option<u64> {
+pub(crate) fn user_frame(root: u64, virt: u64) -> Option<u64> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     memory.is_space(root).then_some(())?;
@@ -332,7 +332,7 @@ pub fn user_frame(root: u64, virt: u64) -> Option<u64> {
 /// Runs `f` on the user page at `virt` in the live address space `root`
 /// (test kernels).
 #[cfg(feature = "qemu-test")]
-pub fn with_user_page(root: u64, virt: u64, f: impl FnOnce(&mut [u8; 4096])) -> Option<()> {
+pub(crate) fn with_user_page(root: u64, virt: u64, f: impl FnOnce(&mut [u8; 4096])) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
     memory.is_space(root).then_some(())?;
@@ -341,7 +341,7 @@ pub fn with_user_page(root: u64, virt: u64, f: impl FnOnce(&mut [u8; 4096])) -> 
 
 /// Whether the live address space `root` shares the kernel's kernel half.
 #[cfg(feature = "qemu-test")]
-pub fn kernel_half_matches(root: u64) -> bool {
+pub(crate) fn kernel_half_matches(root: u64) -> bool {
     let memory = MEMORY.lock();
     memory
         .as_ref()
@@ -350,7 +350,7 @@ pub fn kernel_half_matches(root: u64) -> bool {
 
 /// Allocates a frame, zeroes it, initializes it with `fill` through the
 /// physical alias, and maps it at `virt` in the address space `root` (U3).
-pub fn map_user_page(
+pub(crate) fn map_user_page(
     root: u64,
     virt: u64,
     kind: UserPage,
@@ -377,7 +377,7 @@ pub fn map_user_page(
 
 /// Effective user access to the page containing `virt` in the address
 /// space (or kernel table) `root`.
-pub fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
+pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
     if root != memory.page_table.kernel_root() && !memory.is_space(root) {

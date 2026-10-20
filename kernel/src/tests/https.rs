@@ -38,7 +38,7 @@ const RWD: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
 const OK: UserReturn = UserReturn::Exited(0);
 const FAILED: UserReturn = UserReturn::Exited(1);
 
-pub fn run() {
+pub(super) fn run() {
     let boot = objects::boot_handles().expect("boot handles");
     let baseline = counts();
     let present = entropy::present();

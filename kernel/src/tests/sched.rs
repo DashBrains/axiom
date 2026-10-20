@@ -40,7 +40,7 @@ impl Task for Counter {
     }
 }
 
-pub fn run() {
+pub(super) fn run() {
     // Warm up once, so page-table frames for the window are counted the same
     // way every time, then take the baseline.
     assert_eq!(usermode::run_hello(), Ok(UserReturn::Exited(7)));

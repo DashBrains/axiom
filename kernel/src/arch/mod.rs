@@ -4,17 +4,17 @@
 mod x86_64;
 
 #[cfg(not(feature = "qemu-test"))]
-pub use self::x86_64::halt_forever;
-pub use self::x86_64::pci_config::PciConfig;
+pub(crate) use self::x86_64::halt_forever;
+pub(crate) use self::x86_64::pci_config::PciConfig;
 #[cfg(feature = "qemu-test")]
-pub use self::x86_64::qemu;
+pub(crate) use self::x86_64::qemu;
 #[cfg(any(
     feature = "test-breakpoint",
     feature = "test-page-fault",
     feature = "test-double-fault"
 ))]
-pub use self::x86_64::testing;
-pub use self::x86_64::{
+pub(crate) use self::x86_64::testing;
+pub(crate) use self::x86_64::{
     TICK_HZ, cmos, disable_interrupts, enable_interrupts, enable_interrupts_and_wait, init, paging,
     rdrand, reboot, ring3, serial, set_kernel_entry_stack, start_timer, switch_address_space,
 };

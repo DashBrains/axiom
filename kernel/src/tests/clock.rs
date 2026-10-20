@@ -40,7 +40,7 @@ const UNMAPPED: u64 = MAILBOX + 5 * user::PAGE_SIZE;
 const KERNEL_ADDRESS: u64 = 0xffff_8000_0000_0000;
 const PATTERN: u8 = 0xA5;
 
-pub fn run() {
+pub(super) fn run() {
     let baseline = counts();
     let present = entropy::present();
     let mut c = Checks::new("clock");

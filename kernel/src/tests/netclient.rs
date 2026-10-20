@@ -10,20 +10,20 @@ use net_protocol::{
 use crate::scheduler::{self, clock};
 use crate::tests::proxy::Proxy;
 
-pub const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
-pub const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+pub(super) const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+pub(super) const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 /// What `netpeer`'s DHCP server leases.
-pub const ADDRESS: [u8; 4] = [10, 0, 2, 15];
-pub const PEER: [u8; 4] = [10, 0, 2, 2];
-pub const RW: Rights = Rights::READ.union(Rights::WRITE);
+pub(super) const ADDRESS: [u8; 4] = [10, 0, 2, 15];
+pub(super) const PEER: [u8; 4] = [10, 0, 2, 2];
+pub(super) const RW: Rights = Rights::READ.union(Rights::WRITE);
 /// Ticks to wait for any answer.
-pub const PATIENCE: u64 = 600;
+pub(super) const PATIENCE: u64 = 600;
 /// A request's timeout: longer than ARP's three tries (150 ticks) and
 /// than DNS's three sends (300).
-pub const TIMEOUT: u32 = 400;
+pub(super) const TIMEOUT: u32 = 400;
 
 /// Connects through `entry`; returns the client's end of its channel.
-pub fn connected(p: &mut Proxy, entry: Handle) -> Result<Handle, AxiomError> {
+pub(super) fn connected(p: &mut Proxy, entry: Handle) -> Result<Handle, AxiomError> {
     let (mine, theirs) = p.channel()?;
     let sent = p.send(entry, &[VERSION, CONNECT], &[(theirs, RW)]);
     p.close(theirs)?;
@@ -31,33 +31,39 @@ pub fn connected(p: &mut Proxy, entry: Handle) -> Result<Handle, AxiomError> {
 }
 
 /// Sends `request` and returns the reply's bytes.
-pub fn ask(p: &mut Proxy, channel: Handle, request: &[u8]) -> Result<Vec<u8>, AxiomError> {
+pub(super) fn ask(p: &mut Proxy, channel: Handle, request: &[u8]) -> Result<Vec<u8>, AxiomError> {
     p.send(channel, request, &[])?;
     reply(p, channel)
 }
 
-pub fn reply(p: &mut Proxy, channel: Handle) -> Result<Vec<u8>, AxiomError> {
+pub(super) fn reply(p: &mut Proxy, channel: Handle) -> Result<Vec<u8>, AxiomError> {
     p.wait_any(&[channel], PATIENCE)?;
     p.receive(channel, MAX_MESSAGE, 0).map(|(bytes, _)| bytes)
 }
 
-pub fn encode(request: &Request<'_>) -> Vec<u8> {
+pub(super) fn encode(request: &Request<'_>) -> Vec<u8> {
     let mut out = [0u8; MAX_MESSAGE];
     let length = request.encode(&mut out);
     out[..length].to_vec()
 }
 
-pub fn status(p: &mut Proxy, channel: Handle) -> StatusReply {
+pub(super) fn status(p: &mut Proxy, channel: Handle) -> StatusReply {
     let bytes = ask(p, channel, &encode(&Request::Status)).expect("status");
     StatusReply::decode(&bytes).expect("a status reply")
 }
 
-pub fn config(p: &mut Proxy, channel: Handle) -> ConfigReply {
+pub(super) fn config(p: &mut Proxy, channel: Handle) -> ConfigReply {
     let bytes = ask(p, channel, &encode(&Request::Config)).expect("config");
     ConfigReply::decode(&bytes).expect("a config reply")
 }
 
-pub fn ping(p: &mut Proxy, channel: Handle, to: [u8; 4], seq: u16, data: &[u8]) -> PingReply {
+pub(super) fn ping(
+    p: &mut Proxy,
+    channel: Handle,
+    to: [u8; 4],
+    seq: u16,
+    data: &[u8],
+) -> PingReply {
     let request = Request::Ping {
         to,
         seq,
@@ -68,7 +74,7 @@ pub fn ping(p: &mut Proxy, channel: Handle, to: [u8; 4], seq: u16, data: &[u8]) 
     PingReply::decode(&bytes).expect("a ping reply")
 }
 
-pub fn resolve(p: &mut Proxy, channel: Handle, name: &str) -> ResolveReply {
+pub(super) fn resolve(p: &mut Proxy, channel: Handle, name: &str) -> ResolveReply {
     let request = Request::Resolve {
         timeout: TIMEOUT,
         name: name.as_bytes(),
@@ -83,7 +89,7 @@ pub fn resolve(p: &mut Proxy, channel: Handle, name: &str) -> ResolveReply {
 }
 
 /// Waits (up to `PATIENCE`) until DHCP has given the interface an address.
-pub fn wait_configured(p: &mut Proxy, channel: Handle) -> ConfigReply {
+pub(super) fn wait_configured(p: &mut Proxy, channel: Handle) -> ConfigReply {
     let deadline = clock::ticks() + PATIENCE;
     loop {
         let reply = config(p, channel);
@@ -98,7 +104,7 @@ pub fn wait_configured(p: &mut Proxy, channel: Handle) -> ConfigReply {
     }
 }
 
-pub fn idle(ticks: u64) {
+pub(super) fn idle(ticks: u64) {
     let until = clock::ticks() + ticks;
     while clock::ticks() < until {
         scheduler::kernel_yield();
@@ -108,7 +114,7 @@ pub fn idle(ticks: u64) {
 /// Opens a connection to `to:port` through `channel`: the status, and the
 /// client's end of the connection's channel (closed unless `Ok`).
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
-pub fn open(
+pub(super) fn open(
     p: &mut Proxy,
     channel: Handle,
     to: [u8; 4],
@@ -130,7 +136,7 @@ pub fn open(
 /// Sends `data` on a connection in `stream` messages, waiting while the
 /// service has no room.
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
-pub fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
+pub(super) fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
     for chunk in data.chunks(250) {
         let mut message = alloc::vec![net_protocol::stream::DATA];
         message.extend_from_slice(chunk);
@@ -148,7 +154,7 @@ pub fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
 /// Reads a connection until `length` bytes have come, or it ends.
 /// Returns the bytes and the `CLOSE` status, if one came.
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
-pub fn read_data(
+pub(super) fn read_data(
     p: &mut Proxy,
     connection: Handle,
     length: usize,
@@ -171,12 +177,12 @@ pub fn read_data(
 
 /// The next message after the data: the `CLOSE` status.
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
-pub fn read_close(p: &mut Proxy, connection: Handle) -> Option<net_protocol::Status> {
+pub(super) fn read_close(p: &mut Proxy, connection: Handle) -> Option<net_protocol::Status> {
     read_data(p, connection, usize::MAX).1
 }
 
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
-pub fn connections(p: &mut Proxy, channel: Handle) -> net_protocol::ConnectionsReply {
+pub(super) fn connections(p: &mut Proxy, channel: Handle) -> net_protocol::ConnectionsReply {
     let bytes = ask(p, channel, &encode(&Request::Connections)).expect("connections");
     net_protocol::ConnectionsReply::decode(&bytes).expect("a connections reply")
 }

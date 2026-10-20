@@ -23,7 +23,7 @@ use crate::{memory, objects};
 
 const CYCLES: u32 = 50;
 
-pub fn run() {
+pub(super) fn run() {
     let image = loader::boot_program("hello").expect("hello in the boot archive");
     let console = objects::boot_handles().expect("boot handles").console;
     let mut corrupt = image.to_vec();
