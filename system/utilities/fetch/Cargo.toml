@@ -22,3 +22,6 @@ net-protocol = { path = "../../../protocols/network" }
 user-runtime = { path = "../../../runtime/native" }
 tls-client = { path = "../../networking/tls" }
 rand_core = { version = "=0.6.4", default-features = false }
+
+[lints]
+workspace = true
