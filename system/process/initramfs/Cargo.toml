@@ -6,3 +6,6 @@ publish.workspace = true
 description = "no_std parser and builder for Axiom's deterministic initramfs archive"
 
 [dependencies]
+
+[lints]
+workspace = true

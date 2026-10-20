@@ -104,7 +104,7 @@ fn header_corruption_is_rejected() {
         Some(ArchiveError::BadReserved)
     );
     let mut count = good.clone();
-    count[10] = (MAX_ENTRIES + 1) as u8;
+    count[10] = u8::try_from(MAX_ENTRIES + 1).unwrap();
     assert_eq!(
         Archive::parse(&count).err(),
         Some(ArchiveError::TooManyEntries)
@@ -256,4 +256,10 @@ fn every_single_byte_corruption_is_either_rejected_or_harmless() {
             }
         }
     }
+}
+
+#[test]
+fn errors_describe_themselves() {
+    let error: &dyn core::error::Error = &ArchiveError::TrailingBytes;
+    assert_eq!(error.to_string(), "bytes follow the last file");
 }

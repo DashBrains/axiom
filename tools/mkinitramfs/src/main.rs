@@ -1,4 +1,4 @@
-//! Packs user programs into Axiom's initramfs archive (ADR 0014).
+//! Packs user programs into Axiom's initramfs archive.
 //!
 //! Usage: `mkinitramfs <output> <name>=<elf> ...`
 //!
@@ -27,36 +27,48 @@ fn policy() -> Policy<'static> {
     }
 }
 
+/// Refuses a program the kernel would not load.
+fn check_program(name: &str, bytes: &[u8]) -> Result<(), String> {
+    elf_check::validate(bytes, &policy())
+        .map_err(|error| format!("{name}: not a loadable program: {error}"))?;
+    if bytes.len() as u64 > process::MAX_PROGRAM_BYTES {
+        return Err(format!(
+            "{name}: larger than {} bytes",
+            process::MAX_PROGRAM_BYTES
+        ));
+    }
+
+    Ok(())
+}
+
 /// Validates every program and builds the archive.
 fn pack(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     for (name, bytes) in files {
-        elf_check::validate(bytes, &policy())
-            .map_err(|error| format!("{name}: not a loadable program: {error:?}"))?;
-        if bytes.len() as u64 > process::MAX_PROGRAM_BYTES {
-            return Err(format!(
-                "{name}: larger than {} bytes",
-                process::MAX_PROGRAM_BYTES
-            ));
-        }
+        check_program(name, bytes)?;
     }
+
     let refs: Vec<(&str, &[u8])> = files
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    let archive = initramfs::build(&refs).map_err(|error| format!("archive: {error:?}"))?;
+    let archive = initramfs::build(&refs).map_err(|error| format!("archive: {error}"))?;
+
     // Check the result the way the kernel will.
-    initramfs::Archive::parse(&archive).map_err(|error| format!("archive: {error:?}"))?;
+    initramfs::Archive::parse(&archive).map_err(|error| format!("archive: {error}"))?;
+
     Ok(archive)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     let (output, specs) = args.split_first().ok_or(USAGE)?;
+
     let mut files = Vec::new();
     for spec in specs {
         let (name, path) = spec.split_once('=').ok_or(USAGE)?;
         let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
         files.push((name.to_owned(), bytes));
     }
+
     let archive = pack(&files)?;
     std::fs::write(Path::new(output), &archive).map_err(|error| format!("{output}: {error}"))?;
     eprintln!(
@@ -64,6 +76,7 @@ fn run(args: &[String]) -> Result<(), String> {
         files.len(),
         archive.len()
     );
+
     Ok(())
 }
 

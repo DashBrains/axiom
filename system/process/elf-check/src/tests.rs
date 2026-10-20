@@ -12,6 +12,9 @@ const POLICY: Policy<'static> = Policy {
     max_pages: 64,
 };
 
+const PT_NULL: u32 = 0;
+const PF_R: u32 = 4;
+
 const RX: u32 = PF_R | PF_X;
 const R: u32 = PF_R;
 const RW: u32 = PF_R | PF_W;
@@ -26,14 +29,25 @@ struct Ph {
     memsz: u64,
 }
 
-fn load(flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> Ph {
+/// A `PT_LOAD` header of 0x40 file bytes and 0x40 memory bytes.
+fn load(flags: u32, offset: u64, vaddr: u64) -> Ph {
     Ph {
         kind: PT_LOAD,
         flags,
         offset,
         vaddr,
-        filesz,
-        memsz,
+        filesz: 0x40,
+        memsz: 0x40,
+    }
+}
+
+impl Ph {
+    fn sized(self, filesz: u64, memsz: u64) -> Self {
+        Self {
+            filesz,
+            memsz,
+            ..self
+        }
     }
 }
 
@@ -51,9 +65,9 @@ fn other(kind: u32) -> Ph {
 /// Text (RX), rodata (R), and data + BSS (RW), each on its own pages.
 fn valid_segments() -> Vec<Ph> {
     vec![
-        load(RX, 0x1000, BASE, 0x100, 0x100),
-        load(R, 0x2000, BASE + 0x1000, 0x40, 0x40),
-        load(RW, 0x3000, BASE + 0x2000, 0x30, 0x2000),
+        load(RX, 0x1000, BASE).sized(0x100, 0x100),
+        load(R, 0x2000, BASE + 0x1000),
+        load(RW, 0x3000, BASE + 0x2000).sized(0x30, 0x2000),
     ]
 }
 
@@ -67,8 +81,8 @@ fn image(entry: u64, headers: &[Ph]) -> Vec<u8> {
         .filter(|&end| end < 0x10_0000)
         .max()
         .unwrap_or(0)
-        .max((HEADER_SIZE + headers.len() * PROGRAM_HEADER_SIZE) as u64);
-    let mut bytes = vec![0u8; file_len as usize];
+        .max(to_u64(HEADER_SIZE + headers.len() * PROGRAM_HEADER_SIZE));
+    let mut bytes = vec![0u8; usize::try_from(file_len).unwrap()];
     bytes[..4].copy_from_slice(&MAGIC);
     bytes[4] = CLASS_64;
     bytes[5] = DATA_LITTLE_ENDIAN;
@@ -77,10 +91,10 @@ fn image(entry: u64, headers: &[Ph]) -> Vec<u8> {
     put16(&mut bytes, 18, MACHINE_X86_64);
     put32(&mut bytes, 20, 1);
     put64(&mut bytes, 24, entry);
-    put64(&mut bytes, 32, HEADER_SIZE as u64);
-    put16(&mut bytes, 52, HEADER_SIZE as u16);
-    put16(&mut bytes, 54, PROGRAM_HEADER_SIZE as u16);
-    put16(&mut bytes, 56, headers.len() as u16);
+    put64(&mut bytes, 32, to_u64(HEADER_SIZE));
+    put16(&mut bytes, 52, to_u16(HEADER_SIZE));
+    put16(&mut bytes, 54, to_u16(PROGRAM_HEADER_SIZE));
+    put16(&mut bytes, 56, to_u16(headers.len()));
     for (index, ph) in headers.iter().enumerate() {
         let at = HEADER_SIZE + index * PROGRAM_HEADER_SIZE;
         put32(&mut bytes, at, ph.kind);
@@ -93,6 +107,14 @@ fn image(entry: u64, headers: &[Ph]) -> Vec<u8> {
         put64(&mut bytes, at + 48, PAGE_SIZE);
     }
     bytes
+}
+
+fn to_u16(value: usize) -> u16 {
+    u16::try_from(value).unwrap()
+}
+
+fn to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap()
 }
 
 fn valid_image() -> Vec<u8> {
@@ -149,7 +171,7 @@ fn non_load_headers_are_ignored() {
 
 #[test]
 fn segment_may_end_exactly_at_the_window_end() {
-    let text = load(RX, 0x1000, WINDOW_END - 0x1000, 0x100, 0x1000);
+    let text = load(RX, 0x1000, WINDOW_END - 0x1000).sized(0x100, 0x1000);
     let plan = validate(&image(WINDOW_END - 0x1000, &[text]), &POLICY).unwrap();
     assert_eq!(plan.segments().count(), 1);
 }
@@ -226,7 +248,7 @@ fn program_header_table_must_lie_inside_the_file() {
     );
 
     let mut bytes = valid_image();
-    let len = bytes.len() as u64;
+    let len = to_u64(bytes.len());
     put64(&mut bytes, 32, len);
     assert_eq!(
         validate(&bytes, &POLICY),
@@ -256,9 +278,9 @@ fn dynamic_linking_and_tls_are_rejected() {
 #[test]
 fn too_many_load_segments_are_rejected() {
     let mut segments = valid_segments();
-    for index in 0..(MAX_SEGMENTS as u64) {
+    for index in 0..to_u64(MAX_SEGMENTS) {
         let page = 0x10 + index;
-        segments.push(load(R, page * PAGE_SIZE, BASE + page * PAGE_SIZE, 8, 8));
+        segments.push(load(R, page * PAGE_SIZE, BASE + page * PAGE_SIZE).sized(8, 8));
     }
     assert_eq!(with_segments(segments), Err(ElfError::TooManySegments));
 }
@@ -275,7 +297,7 @@ fn no_load_segments_is_rejected() {
 #[test]
 fn empty_segment_is_rejected() {
     assert_eq!(
-        replace(1, load(R, 0x2000, BASE + 0x1000, 0, 0)),
+        replace(1, load(R, 0x2000, BASE + 0x1000).sized(0, 0)),
         Err(ElfError::EmptySegment)
     );
 }
@@ -283,7 +305,7 @@ fn empty_segment_is_rejected() {
 #[test]
 fn file_size_larger_than_memory_size_is_rejected() {
     assert_eq!(
-        replace(1, load(R, 0x2000, BASE + 0x1000, 0x80, 0x40)),
+        replace(1, load(R, 0x2000, BASE + 0x1000).sized(0x80, 0x40)),
         Err(ElfError::FileSizeExceedsMemorySize)
     );
 }
@@ -291,7 +313,7 @@ fn file_size_larger_than_memory_size_is_rejected() {
 #[test]
 fn file_bytes_outside_the_image_are_rejected() {
     let mut bytes = valid_image();
-    let len = bytes.len() as u64;
+    let len = to_u64(bytes.len());
     // Segment 1's file bytes point past the end of the file.
     let at = HEADER_SIZE + PROGRAM_HEADER_SIZE;
     put64(&mut bytes, at + 8, len - 0x10);
@@ -313,7 +335,7 @@ fn file_bytes_outside_the_image_are_rejected() {
 #[test]
 fn address_overflow_is_rejected() {
     assert_eq!(
-        replace(1, load(R, 0x2000, u64::MAX - 0xfff, 0x40, 0x2000)),
+        replace(1, load(R, 0x2000, u64::MAX - 0xfff).sized(0x40, 0x2000)),
         Err(ElfError::AddressOverflow)
     );
 }
@@ -329,7 +351,7 @@ fn a_segment_in_the_last_page_of_the_address_space_is_rejected() {
         max_pages: 64,
     };
     let vaddr = u64::MAX - 0xfff;
-    let text = load(RX, 0x1000, vaddr, 0x100, 0x800);
+    let text = load(RX, 0x1000, vaddr).sized(0x100, 0x800);
 
     assert_eq!(
         validate(&image(vaddr + 0x10, &[text]), &policy),
@@ -347,14 +369,14 @@ fn segments_outside_the_window_are_rejected() {
     ];
     for vaddr in cases {
         assert_eq!(
-            replace(1, load(R, 0x2000, vaddr, 0x40, 0x40)),
+            replace(1, load(R, 0x2000, vaddr)),
             Err(ElfError::OutsideWindow),
             "{vaddr:#x}"
         );
     }
     // Straddling the end of the window.
     assert_eq!(
-        replace(1, load(R, 0x2000, WINDOW_END - 0x1000, 0x40, 0x2000)),
+        replace(1, load(R, 0x2000, WINDOW_END - 0x1000).sized(0x40, 0x2000)),
         Err(ElfError::OutsideWindow)
     );
 }
@@ -363,14 +385,14 @@ fn segments_outside_the_window_are_rejected() {
 fn segments_touching_reserved_pages_are_rejected() {
     let (stack_guard, _) = RESERVED[0];
     assert_eq!(
-        replace(1, load(R, 0x2000, stack_guard, 0x40, 0x40)),
+        replace(1, load(R, 0x2000, stack_guard)),
         Err(ElfError::OverlapsReserved)
     );
     // Ends inside the reserved range.
     assert_eq!(
         replace(
             1,
-            load(R, 0x2000, stack_guard - PAGE_SIZE, 0x40, PAGE_SIZE + 8)
+            load(R, 0x2000, stack_guard - PAGE_SIZE).sized(0x40, PAGE_SIZE + 8)
         ),
         Err(ElfError::OverlapsReserved)
     );
@@ -379,7 +401,7 @@ fn segments_touching_reserved_pages_are_rejected() {
 #[test]
 fn misaligned_segments_are_rejected() {
     assert_eq!(
-        replace(1, load(R, 0x2000, BASE + 0x1010, 0x40, 0x40)),
+        replace(1, load(R, 0x2000, BASE + 0x1010)),
         Err(ElfError::Misaligned)
     );
 }
@@ -387,7 +409,10 @@ fn misaligned_segments_are_rejected() {
 #[test]
 fn writable_and_executable_segments_are_rejected() {
     assert_eq!(
-        replace(0, load(PF_R | PF_W | PF_X, 0x1000, BASE, 0x100, 0x100)),
+        replace(
+            0,
+            load(PF_R | PF_W | PF_X, 0x1000, BASE).sized(0x100, 0x100)
+        ),
         Err(ElfError::WritableAndExecutable)
     );
 }
@@ -396,20 +421,20 @@ fn writable_and_executable_segments_are_rejected() {
 fn overlapping_segments_are_rejected() {
     // Byte overlap.
     assert_eq!(
-        replace(1, load(R, 0x1080, BASE + 0x80, 0x40, 0x40)),
+        replace(1, load(R, 0x1080, BASE + 0x80)),
         Err(ElfError::Overlapping)
     );
     // No byte overlap, but the same page: text ends at +0x100, this starts at
     // +0x800 in the same page, with different permissions.
     assert_eq!(
-        replace(1, load(R, 0x1800, BASE + 0x800, 0x40, 0x40)),
+        replace(1, load(R, 0x1800, BASE + 0x800)),
         Err(ElfError::Overlapping)
     );
     // BSS running into the next segment's page.
     let segments = vec![
-        load(RX, 0x1000, BASE, 0x100, 0x100),
-        load(RW, 0x2000, BASE + 0x1000, 0x30, 0x1001),
-        load(R, 0x3000, BASE + 0x2000, 0x40, 0x40),
+        load(RX, 0x1000, BASE).sized(0x100, 0x100),
+        load(RW, 0x2000, BASE + 0x1000).sized(0x30, 0x1001),
+        load(R, 0x3000, BASE + 0x2000),
     ];
     assert_eq!(with_segments(segments), Err(ElfError::Overlapping));
 }
@@ -449,4 +474,14 @@ fn images_over_the_page_budget_are_rejected() {
         ..POLICY
     };
     assert!(validate(&valid_image(), &policy).is_ok());
+}
+
+#[test]
+fn errors_describe_themselves() {
+    assert_eq!(
+        ElfError::UnsupportedSegment(PT_TLS).to_string(),
+        "unsupported segment type 0x7"
+    );
+    let error: &dyn core::error::Error = &ElfError::BadMagic;
+    assert_eq!(error.to_string(), "not an ELF image");
 }

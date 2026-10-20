@@ -1,5 +1,5 @@
-//! Axiom's initramfs archive (ADR 0014): a flat, canonical list of named
-//! files, delivered as the bootloader ramdisk.
+//! Axiom's initramfs archive: a flat, canonical list of named files,
+//! delivered as the bootloader ramdisk.
 //!
 //! Layout (little-endian):
 //!
@@ -21,10 +21,12 @@
 //! is used; parsing never panics.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::fmt;
 
 pub const MAGIC: [u8; 8] = *b"AXINITRD";
 pub const VERSION: u16 = 1;
@@ -68,6 +70,28 @@ pub enum ArchiveError {
     TrailingBytes,
 }
 
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedHeader => f.write_str("archive is shorter than its header"),
+            Self::BadMagic => f.write_str("not an initramfs archive"),
+            Self::BadVersion => f.write_str("unsupported archive version"),
+            Self::BadReserved => f.write_str("a reserved field is not zero"),
+            Self::TooManyEntries => f.write_str("too many files in the archive"),
+            Self::TableOutOfBounds => f.write_str("entry table lies outside the archive"),
+            Self::BadName => f.write_str("invalid file name"),
+            Self::NamesNotSorted => f.write_str("file names are not strictly ascending"),
+            Self::FileTooLarge => f.write_str("file is too large"),
+            Self::BadOffset => f.write_str("file is not at its canonical offset"),
+            Self::DataOutOfBounds => f.write_str("file data lies outside the archive"),
+            Self::BadPadding => f.write_str("padding is not zero"),
+            Self::TrailingBytes => f.write_str("bytes follow the last file"),
+        }
+    }
+}
+
+impl core::error::Error for ArchiveError {}
+
 /// One file in a parsed archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -79,19 +103,61 @@ pub struct Entry<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Archive<'a> {
     bytes: &'a [u8],
-    count: usize,
+    /// The entry table: a whole number of [`ENTRY_SIZE`] entries.
+    table: &'a [u8],
+}
+
+/// The header fields.
+struct Header {
+    magic: [u8; 8],
+    version: u16,
+    count: u16,
+    reserved: u32,
+}
+
+impl Header {
+    fn parse(bytes: &[u8]) -> Result<Self, ArchiveError> {
+        let truncated = ArchiveError::TruncatedHeader;
+        let (magic, rest) = bytes.split_first_chunk().ok_or(truncated)?;
+        let (version, rest) = rest.split_first_chunk().ok_or(truncated)?;
+        let (count, rest) = rest.split_first_chunk().ok_or(truncated)?;
+        let (reserved, _) = rest.split_first_chunk().ok_or(truncated)?;
+
+        Ok(Self {
+            magic: *magic,
+            version: u16::from_le_bytes(*version),
+            count: u16::from_le_bytes(*count),
+            reserved: u32::from_le_bytes(*reserved),
+        })
+    }
+}
+
+/// The fields of one table entry, as stored.
+struct TableEntry<'a> {
+    name: &'a [u8],
+    offset: usize,
+    length: usize,
+    reserved: &'a [u8],
+}
+
+impl<'a> TableEntry<'a> {
+    /// `None` if `raw` is shorter than an entry.
+    fn parse(raw: &'a [u8]) -> Option<Self> {
+        let (name, rest) = raw.split_at_checked(NAME_SIZE)?;
+        let (offset, rest) = rest.split_first_chunk()?;
+        let (length, reserved) = rest.split_first_chunk()?;
+
+        Some(Self {
+            name,
+            offset: usize::try_from(u32::from_le_bytes(*offset)).ok()?,
+            length: usize::try_from(u32::from_le_bytes(*length)).ok()?,
+            reserved,
+        })
+    }
 }
 
 fn align(offset: usize) -> Option<usize> {
     offset.checked_next_multiple_of(ALIGN)
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// Whether `name` is a valid archive name.
@@ -112,72 +178,77 @@ fn name_field(field: &[u8]) -> Result<&str, ArchiveError> {
     if padding.iter().any(|&b| b != 0) {
         return Err(ArchiveError::BadName);
     }
+
     let name = core::str::from_utf8(name).map_err(|_| ArchiveError::BadName)?;
-    if is_valid_name(name) {
-        Ok(name)
-    } else {
-        Err(ArchiveError::BadName)
+    if !is_valid_name(name) {
+        return Err(ArchiveError::BadName);
     }
+
+    Ok(name)
 }
 
 impl<'a> Archive<'a> {
     /// Validates the whole archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ArchiveError`] for the first field that is not the
+    /// canonical encoding: the header, the entry table, a name, a file's
+    /// offset or length, padding, or bytes after the last file.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ArchiveError> {
-        let header = bytes
-            .get(..HEADER_SIZE)
-            .ok_or(ArchiveError::TruncatedHeader)?;
-        if header.get(..8) != Some(&MAGIC[..]) {
+        let header = Header::parse(bytes)?;
+        if header.magic != MAGIC {
             return Err(ArchiveError::BadMagic);
         }
-        if u16_at(header, 8) != Some(VERSION) {
+        if header.version != VERSION {
             return Err(ArchiveError::BadVersion);
         }
-        let count = usize::from(u16_at(header, 10).ok_or(ArchiveError::TruncatedHeader)?);
-        if u32_at(header, 12) != Some(0) {
+        if header.reserved != 0 {
             return Err(ArchiveError::BadReserved);
         }
+
+        let count = usize::from(header.count);
         if count > MAX_ENTRIES {
             return Err(ArchiveError::TooManyEntries);
         }
-        // Both products are small: count <= 32.
+
+        // Cannot overflow: count <= MAX_ENTRIES.
         let table_end = HEADER_SIZE + count * ENTRY_SIZE;
-        if table_end > bytes.len() {
-            return Err(ArchiveError::TableOutOfBounds);
-        }
+        let table = bytes
+            .get(HEADER_SIZE..table_end)
+            .ok_or(ArchiveError::TableOutOfBounds)?;
+
         let mut cursor = table_end;
         let mut previous: Option<&str> = None;
-        for index in 0..count {
-            let at = HEADER_SIZE + index * ENTRY_SIZE;
-            let entry = bytes
-                .get(at..at + ENTRY_SIZE)
-                .ok_or(ArchiveError::TableOutOfBounds)?;
-            let name = name_field(entry.get(..NAME_SIZE).ok_or(ArchiveError::BadName)?)?;
+        let (raw_entries, _) = table.as_chunks::<ENTRY_SIZE>();
+        for raw in raw_entries {
+            let entry = TableEntry::parse(raw).ok_or(ArchiveError::TableOutOfBounds)?;
+
+            let name = name_field(entry.name)?;
             if previous.is_some_and(|previous| previous.as_bytes() >= name.as_bytes()) {
                 return Err(ArchiveError::NamesNotSorted);
             }
             previous = Some(name);
-            let offset = u32_at(entry, 32).ok_or(ArchiveError::TableOutOfBounds)? as usize;
-            let length = u32_at(entry, 36).ok_or(ArchiveError::TableOutOfBounds)? as usize;
-            if entry
-                .get(40..)
-                .is_none_or(|reserved| reserved.iter().any(|&b| b != 0))
-            {
+
+            if entry.reserved.iter().any(|&b| b != 0) {
                 return Err(ArchiveError::BadReserved);
             }
-            if length > MAX_FILE_BYTES {
+            if entry.length > MAX_FILE_BYTES {
                 return Err(ArchiveError::FileTooLarge);
             }
+
             let start = align(cursor).ok_or(ArchiveError::BadOffset)?;
-            if offset != start {
+            if entry.offset != start {
                 return Err(ArchiveError::BadOffset);
             }
             check_padding(bytes, cursor, start)?;
-            let end = start
-                .checked_add(length)
+
+            cursor = start
+                .checked_add(entry.length)
                 .filter(|&end| end <= bytes.len())
                 .ok_or(ArchiveError::DataOutOfBounds)?;
-            cursor = end;
         }
+
         let end = align(cursor).ok_or(ArchiveError::TrailingBytes)?;
         if bytes.len() > end {
             return Err(ArchiveError::TrailingBytes);
@@ -187,30 +258,33 @@ impl<'a> Archive<'a> {
             return Err(ArchiveError::DataOutOfBounds);
         }
         check_padding(bytes, cursor, end)?;
-        Ok(Self { bytes, count })
+
+        Ok(Self { bytes, table })
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.table.len() / ENTRY_SIZE
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.table.is_empty()
     }
 
     /// The files, in name order.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'a>> + 'a {
         let bytes = self.bytes;
-        (0..self.count).filter_map(move |index| {
+
+        let (raw_entries, _) = self.table.as_chunks::<ENTRY_SIZE>();
+
+        raw_entries.iter().filter_map(move |raw| {
             // `parse` validated every field, so none of these fail.
-            let at = HEADER_SIZE + index * ENTRY_SIZE;
-            let entry = bytes.get(at..at + ENTRY_SIZE)?;
-            let name = name_field(entry.get(..NAME_SIZE)?).ok()?;
-            let offset = u32_at(entry, 32)? as usize;
-            let length = u32_at(entry, 36)? as usize;
+            let entry = TableEntry::parse(raw)?;
+            let name = name_field(entry.name).ok()?;
+            let end = entry.offset.checked_add(entry.length)?;
+
             Some(Entry {
                 name,
-                data: bytes.get(offset..offset.checked_add(length)?)?,
+                data: bytes.get(entry.offset..end)?,
             })
         })
     }
@@ -231,24 +305,44 @@ fn check_padding(bytes: &[u8], from: usize, to: usize) -> Result<(), ArchiveErro
     }
 }
 
-/// Builds the canonical archive for `files` (in any order). Fails on the
-/// same conditions `parse` rejects.
+/// Builds the canonical archive for `files` (in any order).
+///
+/// # Errors
+///
+/// Fails on the same conditions [`Archive::parse`] rejects: more than
+/// [`MAX_ENTRIES`] files, a duplicate or invalid name, or a file larger than
+/// [`MAX_FILE_BYTES`].
 pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, ArchiveError> {
-    if files.len() > MAX_ENTRIES {
-        return Err(ArchiveError::TooManyEntries);
-    }
+    let count = u16::try_from(files.len())
+        .ok()
+        .filter(|&count| usize::from(count) <= MAX_ENTRIES)
+        .ok_or(ArchiveError::TooManyEntries)?;
+
     let mut sorted: Vec<(&str, &[u8])> = files.to_vec();
     sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    let has_duplicate = sorted
+        .windows(2)
+        .any(|pair| matches!(pair, [first, second] if first.0 == second.0));
+    if has_duplicate {
         return Err(ArchiveError::NamesNotSorted);
     }
+
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&(sorted.len() as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    let mut offset = HEADER_SIZE + sorted.len() * ENTRY_SIZE;
-    for (name, data) in &sorted {
+
+    write_table(&mut out, &sorted)?;
+    write_data(&mut out, &sorted)?;
+
+    Ok(out)
+}
+
+/// Appends one table entry per file, giving each its canonical offset.
+fn write_table(out: &mut Vec<u8>, files: &[(&str, &[u8])]) -> Result<(), ArchiveError> {
+    let mut offset = HEADER_SIZE + files.len() * ENTRY_SIZE;
+    for (name, data) in files {
         if !is_valid_name(name) {
             return Err(ArchiveError::BadName);
         }
@@ -256,22 +350,37 @@ pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, ArchiveError> {
             return Err(ArchiveError::FileTooLarge);
         }
         offset = align(offset).ok_or(ArchiveError::BadOffset)?;
+
         let mut field = [0u8; NAME_SIZE];
-        field[..name.len()].copy_from_slice(name.as_bytes());
+        for (slot, byte) in field.iter_mut().zip(name.bytes()) {
+            *slot = byte;
+        }
+        let stored_offset = u32::try_from(offset).map_err(|_| ArchiveError::BadOffset)?;
+        let stored_length = u32::try_from(data.len()).map_err(|_| ArchiveError::FileTooLarge)?;
+
         out.extend_from_slice(&field);
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&stored_offset.to_le_bytes());
+        out.extend_from_slice(&stored_length.to_le_bytes());
         out.extend_from_slice(&[0; 8]);
+
         offset += data.len();
     }
-    for (_, data) in &sorted {
+
+    Ok(())
+}
+
+/// Appends each file at the next aligned offset, then pads to the boundary.
+fn write_data(out: &mut Vec<u8>, files: &[(&str, &[u8])]) -> Result<(), ArchiveError> {
+    for (_, data) in files {
         let start = align(out.len()).ok_or(ArchiveError::BadOffset)?;
         out.resize(start, 0);
         out.extend_from_slice(data);
     }
+
     let end = align(out.len()).ok_or(ArchiveError::BadOffset)?;
     out.resize(end, 0);
-    Ok(out)
+
+    Ok(())
 }
 
 #[cfg(test)]

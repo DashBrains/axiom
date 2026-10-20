@@ -26,7 +26,11 @@
 //! No `unsafe`, no allocation.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+use core::fmt;
+
+/// The page size segments are mapped in.
 pub const PAGE_SIZE: u64 = 4096;
 /// Largest number of `PT_LOAD` segments accepted.
 pub const MAX_SEGMENTS: usize = 8;
@@ -42,7 +46,6 @@ const VERSION_CURRENT: u8 = 1;
 const TYPE_EXECUTABLE: u16 = 2;
 const MACHINE_X86_64: u16 = 62;
 
-const PT_NULL: u32 = 0;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
@@ -51,7 +54,6 @@ const PT_TLS: u32 = 7;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
-const PF_R: u32 = 4;
 
 /// Why an image was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,41 @@ pub enum ElfError {
     TooLarge,
 }
 
+impl fmt::Display for ElfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedHeader => f.write_str("image is shorter than the ELF header"),
+            Self::BadMagic => f.write_str("not an ELF image"),
+            Self::BadClass => f.write_str("not a 64-bit ELF image"),
+            Self::BadEndianness => f.write_str("not a little-endian ELF image"),
+            Self::BadVersion => f.write_str("unsupported ELF version"),
+            Self::NotExecutable => f.write_str("not a static executable"),
+            Self::WrongMachine => f.write_str("not an x86_64 image"),
+            Self::BadProgramHeaderSize => f.write_str("unexpected program header size"),
+            Self::BadProgramHeaderCount => f.write_str("bad program header count"),
+            Self::ProgramHeadersOutOfBounds => f.write_str("program headers lie outside the image"),
+            Self::UnsupportedSegment(kind) => write!(f, "unsupported segment type {kind:#x}"),
+            Self::TooManySegments => f.write_str("too many loadable segments"),
+            Self::EmptySegment => f.write_str("empty loadable segment"),
+            Self::FileRangeOutOfBounds => f.write_str("segment file bytes lie outside the image"),
+            Self::FileSizeExceedsMemorySize => {
+                f.write_str("segment file size exceeds its memory size")
+            }
+            Self::AddressOverflow => f.write_str("segment address computation overflowed"),
+            Self::OutsideWindow => f.write_str("segment lies outside the user window"),
+            Self::OverlapsReserved => f.write_str("segment touches a reserved page"),
+            Self::Misaligned => f.write_str("segment offset and address are misaligned"),
+            Self::WritableAndExecutable => f.write_str("segment is writable and executable"),
+            Self::Overlapping => f.write_str("segments share a page"),
+            Self::EntryNotExecutable => f.write_str("entry point is not in executable code"),
+            Self::NoLoadableSegments => f.write_str("no loadable segments"),
+            Self::TooLarge => f.write_str("image needs more pages than allowed"),
+        }
+    }
+}
+
+impl core::error::Error for ElfError {}
+
 /// Where a program may be loaded.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy<'a> {
@@ -124,6 +161,22 @@ pub enum Permissions {
     ReadWrite,
 }
 
+impl Permissions {
+    /// Readability is implied for every mapped page on x86_64, so only the
+    /// write and execute flags matter.
+    fn from_flags(flags: u32) -> Result<Self, ElfError> {
+        let writable = flags & PF_W != 0;
+        let executable = flags & PF_X != 0;
+
+        match (writable, executable) {
+            (true, true) => Err(ElfError::WritableAndExecutable),
+            (false, true) => Ok(Self::ReadExecute),
+            (true, false) => Ok(Self::ReadWrite),
+            (false, false) => Ok(Self::Read),
+        }
+    }
+}
+
 /// One validated loadable segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {
@@ -142,6 +195,10 @@ impl Segment {
     pub fn pages(&self) -> (u64, u64) {
         (self.vaddr - self.vaddr % PAGE_SIZE, self.page_end)
     }
+
+    fn contains(&self, address: u64) -> bool {
+        self.vaddr <= address && address - self.vaddr < self.memsz
+    }
 }
 
 /// Everything the loader needs, all validated.
@@ -155,6 +212,56 @@ impl LoadPlan {
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
         self.segments.iter().flatten()
     }
+
+    /// Adds `segment` unless it shares a page with one already in the plan
+    /// or the plan is full.
+    fn push(&mut self, segment: Segment) -> Result<(), ElfError> {
+        let (start, end) = segment.pages();
+        for other in self.segments() {
+            let (other_start, other_end) = other.pages();
+            if start < other_end && other_start < end {
+                return Err(ElfError::Overlapping);
+            }
+        }
+
+        let loaded = self.segments().count();
+        let slot = self
+            .segments
+            .get_mut(loaded)
+            .ok_or(ElfError::TooManySegments)?;
+        *slot = Some(segment);
+
+        Ok(())
+    }
+
+    fn entry_is_executable(&self) -> bool {
+        self.segments().any(|segment| {
+            segment.permissions == Permissions::ReadExecute && segment.contains(self.entry)
+        })
+    }
+}
+
+/// The fields of a `PT_LOAD` program header.
+struct LoadHeader {
+    flags: u32,
+    file_offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+impl LoadHeader {
+    fn parse(header: &[u8]) -> Result<Self, ElfError> {
+        let field = |offset| read_u64(header, offset).ok_or(ElfError::ProgramHeadersOutOfBounds);
+
+        Ok(Self {
+            flags: read_u32(header, 4).ok_or(ElfError::ProgramHeadersOutOfBounds)?,
+            file_offset: field(8)?,
+            vaddr: field(16)?,
+            filesz: field(32)?,
+            memsz: field(40)?,
+        })
+    }
 }
 
 /// Checks the ELF header; returns the entry point and the program header
@@ -164,13 +271,13 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
     if header.get(..4) != Some(&MAGIC[..]) {
         return Err(ElfError::BadMagic);
     }
-    if byte(header, 4) != Some(CLASS_64) {
+    if header.get(4) != Some(&CLASS_64) {
         return Err(ElfError::BadClass);
     }
-    if byte(header, 5) != Some(DATA_LITTLE_ENDIAN) {
+    if header.get(5) != Some(&DATA_LITTLE_ENDIAN) {
         return Err(ElfError::BadEndianness);
     }
-    if byte(header, 6) != Some(VERSION_CURRENT) || read_u32(header, 20) != Some(1) {
+    if header.get(6) != Some(&VERSION_CURRENT) || read_u32(header, 20) != Some(1) {
         return Err(ElfError::BadVersion);
     }
     if read_u16(header, 16) != Some(TYPE_EXECUTABLE) {
@@ -182,7 +289,8 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
 
     let entry = read_u64(header, 24).ok_or(ElfError::TruncatedHeader)?;
     let table_offset = read_u64(header, 32).ok_or(ElfError::TruncatedHeader)?;
-    if read_u16(header, 54) != Some(PROGRAM_HEADER_SIZE as u16) {
+    let header_size = read_u16(header, 54).map(usize::from);
+    if header_size != Some(PROGRAM_HEADER_SIZE) {
         return Err(ElfError::BadProgramHeaderSize);
     }
 
@@ -203,6 +311,14 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
 }
 
 /// Validates `image` against `policy`.
+///
+/// # Errors
+///
+/// Returns the first [`ElfError`] found, in the order the module
+/// documentation lists the checks: a malformed header or program header
+/// table, an unsupported segment type, a loadable segment that violates the
+/// policy, segments that overlap or exceed the page budget, or an entry point
+/// outside executable code.
 pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
     let (entry, table) = read_header(image)?;
 
@@ -210,8 +326,8 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
         entry,
         segments: [None; MAX_SEGMENTS],
     };
-    let mut loaded = 0;
     let mut total_pages: u64 = 0;
+
     let (headers, _) = table.as_chunks::<PROGRAM_HEADER_SIZE>();
     for header in headers {
         let kind = read_u32(header, 0).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
@@ -220,57 +336,46 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
             PT_DYNAMIC | PT_INTERP | PT_SHLIB | PT_TLS => {
                 return Err(ElfError::UnsupportedSegment(kind));
             }
-            PT_NULL => continue,
+            // PT_NULL, notes, PT_GNU_STACK, PT_GNU_RELRO, PT_PHDR, ...
             _ => continue,
         }
 
         let segment = load_segment(image, header, policy)?;
-        let (start, end) = segment.pages();
-        total_pages = total_pages
-            .checked_add((end - start) / PAGE_SIZE)
-            .ok_or(ElfError::TooLarge)?;
-        if total_pages > policy.max_pages {
-            return Err(ElfError::TooLarge);
-        }
-
-        for other in plan.segments() {
-            let (other_start, other_end) = other.pages();
-            if start < other_end && other_start < end {
-                return Err(ElfError::Overlapping);
-            }
-        }
-
-        let slot = plan
-            .segments
-            .get_mut(loaded)
-            .ok_or(ElfError::TooManySegments)?;
-        *slot = Some(segment);
-        loaded += 1;
+        total_pages = add_pages(total_pages, &segment, policy.max_pages)?;
+        plan.push(segment)?;
     }
 
-    if loaded == 0 {
+    if plan.segments().next().is_none() {
         return Err(ElfError::NoLoadableSegments);
     }
-
-    let entry_is_executable = plan.segments().any(|segment| {
-        segment.permissions == Permissions::ReadExecute
-            && segment.vaddr <= entry
-            && entry - segment.vaddr < segment.memsz
-    });
-    if !entry_is_executable {
+    if !plan.entry_is_executable() {
         return Err(ElfError::EntryNotExecutable);
     }
 
     Ok(plan)
 }
 
+/// `total` plus the pages of `segment`, if that stays within `max_pages`.
+fn add_pages(total: u64, segment: &Segment, max_pages: u64) -> Result<u64, ElfError> {
+    let (start, end) = segment.pages();
+    let total = total
+        .checked_add((end - start) / PAGE_SIZE)
+        .ok_or(ElfError::TooLarge)?;
+    if total > max_pages {
+        return Err(ElfError::TooLarge);
+    }
+
+    Ok(total)
+}
+
 fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segment, ElfError> {
-    let field = |offset| read_u64(header, offset).ok_or(ElfError::ProgramHeadersOutOfBounds);
-    let flags = read_u32(header, 4).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
-    let file_offset = field(8)?;
-    let vaddr = field(16)?;
-    let filesz = field(32)?;
-    let memsz = field(40)?;
+    let LoadHeader {
+        flags,
+        file_offset,
+        vaddr,
+        filesz,
+        memsz,
+    } = LoadHeader::parse(header)?;
 
     if memsz == 0 {
         return Err(ElfError::EmptySegment);
@@ -298,21 +403,12 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
         return Err(ElfError::Misaligned);
     }
 
-    let permissions = match (flags & PF_W != 0, flags & PF_X != 0) {
-        (true, true) => return Err(ElfError::WritableAndExecutable),
-        (false, true) => Permissions::ReadExecute,
-        (true, false) => Permissions::ReadWrite,
-        (false, false) => Permissions::Read,
-    };
-    // Readability is implied for every mapped page on x86_64.
-    let _ = PF_R;
-
     let segment = Segment {
         vaddr,
         memsz,
         file_offset,
         filesz,
-        permissions,
+        permissions: Permissions::from_flags(flags)?,
         page_end,
     };
 
@@ -328,26 +424,20 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
     Ok(segment)
 }
 
-fn byte(bytes: &[u8], offset: usize) -> Option<u8> {
-    bytes.get(offset).copied()
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+    bytes.get(offset..)?.first_chunk::<N>().copied()
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(
-        bytes.get(offset..offset + 2)?.try_into().ok()?,
-    ))
+    read_array(bytes, offset).map(u16::from_le_bytes)
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    read_array(bytes, offset).map(u32::from_le_bytes)
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        bytes.get(offset..offset + 8)?.try_into().ok()?,
-    ))
+    read_array(bytes, offset).map(u64::from_le_bytes)
 }
 
 #[cfg(test)]

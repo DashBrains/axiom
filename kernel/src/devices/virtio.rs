@@ -74,8 +74,9 @@ pub fn regions(
         if usize::from(capability.offset) + 20 > 256 {
             continue;
         }
-        let dwords: [u32; 5] =
-            core::array::from_fn(|i| config.read32(address, capability.offset + 4 * i as u8));
+        let dwords: [u32; 5] = core::array::from_fn(|i| {
+            config.read32(address.register(capability.offset + 4 * i as u8))
+        });
         if let Some(parsed) = Capability::parse(dwords)
             && let Some(slot) = found.get_mut(usize::from(parsed.cfg_type))
             && slot.is_none()

@@ -9,3 +9,6 @@ description = "Host tool: packs validated user programs into Axiom's initramfs a
 abi = { path = "../../protocols/kernel-abi" }
 elf-check = { path = "../../system/process/elf-check" }
 initramfs = { path = "../../system/process/initramfs" }
+
+[lints]
+workspace = true

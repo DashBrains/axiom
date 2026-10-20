@@ -6,3 +6,6 @@ publish.workspace = true
 description = "no_std validation of static ELF64 x86_64 executables for the Axiom loader"
 
 [dependencies]
+
+[lints]
+workspace = true

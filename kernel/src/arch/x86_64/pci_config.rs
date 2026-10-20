@@ -2,7 +2,7 @@
 //! `0xCF8` (address) and `0xCFC` (data). Reaches the first 256 bytes of
 //! every function, which is all the PCI layer reads (ADR 0016).
 
-use pci::{Address, ConfigSpace};
+use pci::{ConfigSpace, Register};
 
 use super::port;
 
@@ -15,7 +15,8 @@ const ENABLE: u32 = 1 << 31;
 /// interrupt handler touches configuration space.
 pub struct PciConfig;
 
-fn select(address: Address, offset: u8) {
+fn select(register: Register) {
+    let Register { address, offset } = register;
     let value = ENABLE
         | (u32::from(address.bus) << 16)
         | (u32::from(address.device & 0x1f) << 11)
@@ -27,14 +28,14 @@ fn select(address: Address, offset: u8) {
 }
 
 impl ConfigSpace for PciConfig {
-    fn read32(&mut self, address: Address, offset: u8) -> u32 {
-        select(address, offset);
+    fn read32(&mut self, register: Register) -> u32 {
+        select(register);
         // SAFETY: as above; an absent function reads as all-ones.
         unsafe { port::inl(DATA_PORT) }
     }
 
-    fn write32(&mut self, address: Address, offset: u8, value: u32) {
-        select(address, offset);
+    fn write32(&mut self, register: Register, value: u32) {
+        select(register);
         // SAFETY: as above. Writes go only to registers the PCI layer
         // documents (command, BARs during sizing), which cannot reach
         // memory the kernel uses: bus mastering is enabled only for the
