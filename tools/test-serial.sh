@@ -386,8 +386,12 @@ run_qemu() {
     qemu_pid=""
     stop_background
     if [[ -n "$peer_pid" ]]; then
-        # It exits on the guest's quit frame; otherwise end it now.
-        kill "$peer_pid" 2>/dev/null || true
+        # Frames QEMU sent just before exiting may still be queued: a quit
+        # frame behind them lets the peer handle them and log its totals. A
+        # peer that already quit on the guest's own frame ignores this one.
+        if ! target/debug/netpeer --quit "127.0.0.1:$peer_port"; then
+            kill "$peer_pid" 2>/dev/null || true
+        fi
         wait "$peer_pid" 2>/dev/null || true
     fi
     if interactive; then

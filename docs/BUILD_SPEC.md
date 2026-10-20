@@ -555,7 +555,10 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
     `tools/test-serial.sh` attaches them to the sessions `needs_network`
     lists (every case with a NIC), builds `netpeer`, starts it before
     QEMU with the case's time limit (and `--lease` or `--dns` where a
-    case needs them), and kills it afterwards.
+    case needs them), and afterwards sends it a quit frame
+    (`netpeer --quit`) behind any frames still queued, so the peer
+    handles them and logs its totals; it kills the peer only if that send
+    fails.
   - The peer's log (`target/test-netpeer-<session>.log`) is checked with
     `expect_peer_lines`, and `expect_clean_peer` fails on any `bad`,
     `unexpected`, or `other` line.
