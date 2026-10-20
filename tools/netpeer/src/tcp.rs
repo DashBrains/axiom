@@ -1,11 +1,12 @@
-//! The peer's TCP endpoint (M22; ADR 0023, ADR 0026): `10.0.2.2` accepts
-//! connections from the guest on scripted ports, and so does the far host
-//! behind its router (M26, [`crate::ip::FAR_IP`]), whose log lines name
-//! it (`tcp syn to 192.0.2.80:80 …`, `http GET /p to 192.0.2.80 -> …`). It never retransmits (the
-//! guest drops nothing it should take: the peer respects its window), and
-//! it checks every guest segment (checksum, flags, sequence numbers). A
-//! closed guest window that data waits on is probed every [`PERSIST_MS`]
-//! ([`Endpoint::persist`]), since the guest's update may be lost.
+//! The peer's TCP endpoint: `10.0.2.2` accepts connections from the guest
+//! on scripted ports, and so does the far host behind its router
+//! ([`crate::ip::FAR_IP`]), whose log lines name it (`tcp syn to
+//! 192.0.2.80:80 …`, `http GET /p to 192.0.2.80 -> …`). It never
+//! retransmits (the guest drops nothing it should take: the peer respects
+//! its window), and it checks every guest segment (checksum, flags,
+//! sequence numbers). A closed guest window that data waits on is probed
+//! every [`PERSIST_MS`] ([`Endpoint::persist`]), since the guest's update
+//! may be lost.
 //!
 //! | port | behavior |
 //! |---|---|
@@ -33,19 +34,26 @@
 //! `bad tcp …`.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use crate::ip::{GUEST_IP, Response, TYPE_IPV4, checksum, ethernet, ipv4, serves, to};
+use crate::http::{self, Served};
+use crate::ip::{
+    Addresses, GUEST_IP, Ipv4, PEER_IP, PROTOCOL_TCP, Response, TYPE_IPV4, bad_line, ethernet,
+    ip_text, ipv4, serves, to,
+};
+use crate::tls;
+use crate::wire::{Reader, wire_u32};
 
-pub const ECHO: u16 = 7;
-pub const BULK: u16 = 19;
-pub const LOSSY: u16 = 2000;
-pub const RESET: u16 = 2001;
-pub const SILENT: u16 = 2002;
-pub const INVALID: u16 = 2003;
-pub const ZERO_WINDOW: u16 = 2004;
-pub const HTTP: u16 = 80;
+const ECHO: u16 = 7;
+const BULK: u16 = 19;
+const LOSSY: u16 = 2000;
+const RESET: u16 = 2001;
+const SILENT: u16 = 2002;
+const INVALID: u16 = 2003;
+const ZERO_WINDOW: u16 = 2004;
+const HTTP: u16 = 80;
 /// Bytes the bulk port sends.
-pub const BULK_BYTES: usize = 10_000;
+const BULK_BYTES: usize = 10_000;
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
@@ -53,20 +61,92 @@ const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 const OUR_WINDOW: u16 = 8192;
 /// Milliseconds between probes of a closed guest window.
-pub const PERSIST_MS: u64 = 1000;
+const PERSIST_MS: u64 = 1000;
 const OUR_MSS: u16 = 1460;
+/// The guest's MSS when its SYN carries no option (RFC 9293 3.7.1).
+const DEFAULT_MSS: u16 = 536;
+const HEADER_LEN: usize = 20;
+/// The data offset byte of a header without options, and with the MSS.
+const OFFSET_PLAIN: u8 = 0x50;
+const OFFSET_WITH_MSS: u8 = 0x60;
+const MSS_OPTION: [u8; 2] = [2, 4];
 
 /// A port as log lines show it: alone for the peer, with the far host's
 /// address for it.
 fn at(host: [u8; 4], port: u16) -> String {
-    match host == crate::ip::PEER_IP {
+    match host == PEER_IP {
         true => port.to_string(),
-        false => format!("{}:{port}", crate::ip::ip(&host)),
+        false => format!("{}:{port}", ip_text(host)),
     }
 }
 
-/// A guest segment, parsed and checked.
+/// Whether the endpoint accepts connections on `port`.
+fn is_served(port: u16) -> bool {
+    let scripted = matches!(
+        port,
+        ECHO | BULK | LOSSY | RESET | INVALID | ZERO_WINDOW | HTTP
+    );
+
+    scripted || tls::PORTS.contains(&port)
+}
+
+/// Why a guest's segment failed a check.
+enum SegmentError {
+    Short,
+    DataOffset,
+    Checksum,
+    Flags(u8),
+    Options,
+    Addresses,
+}
+
+impl fmt::Display for SegmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Short => f.write_str("short"),
+            Self::DataOffset => f.write_str("data offset"),
+            Self::Checksum => f.write_str("checksum"),
+            Self::Flags(flags) => write!(f, "flags {flags:#x}"),
+            Self::Options => f.write_str("options"),
+            Self::Addresses => f.write_str("addresses"),
+        }
+    }
+}
+
+/// The fixed fields of a TCP header.
+struct Header {
+    source_port: u16,
+    port: u16,
+    seq: u32,
+    ack: u32,
+    offset: u8,
+    flags: u8,
+    window: u16,
+}
+
+impl Header {
+    fn read(reader: &mut Reader<'_>) -> Option<Self> {
+        let header = Self {
+            source_port: reader.u16()?,
+            port: reader.u16()?,
+            seq: reader.u32()?,
+            ack: reader.u32()?,
+            offset: reader.u8()?,
+            flags: reader.u8()?,
+            window: reader.u16()?,
+        };
+        // The checksum and the urgent pointer.
+        reader.take(4)?;
+
+        Some(header)
+    }
+}
+
+/// A guest segment, parsed and checked, with where it came from and went.
 struct Segment<'a> {
+    guest_mac: [u8; 6],
+    /// The address the guest connected to: the peer or the far host.
+    host: [u8; 4],
     source_port: u16,
     port: u16,
     seq: u32,
@@ -77,85 +157,126 @@ struct Segment<'a> {
     payload: &'a [u8],
 }
 
-fn parse(packet: &[u8]) -> Result<Segment<'_>, String> {
-    let segment = &packet[20..];
-    if segment.len() < 20 {
-        return Err("short".into());
+impl<'a> Segment<'a> {
+    fn parse(guest_mac: [u8; 6], packet: &Ipv4<'a>) -> Result<Self, SegmentError> {
+        let mut reader = Reader::new(packet.payload);
+        let header = Header::read(&mut reader).ok_or(SegmentError::Short)?;
+
+        let header_len = usize::from(header.offset >> 4) * 4;
+        let option_len = header_len
+            .checked_sub(HEADER_LEN)
+            .ok_or(SegmentError::DataOffset)?;
+        let options = reader.take(option_len).ok_or(SegmentError::DataOffset)?;
+
+        let checksum = packet
+            .addresses
+            .transport_checksum(PROTOCOL_TCP, packet.payload);
+        if checksum != 0 {
+            return Err(SegmentError::Checksum);
+        }
+
+        let flags = header.flags;
+        if flags & (SYN | FIN) == SYN | FIN || flags & !(FIN | SYN | RST | PSH | ACK) != 0 {
+            return Err(SegmentError::Flags(flags));
+        }
+
+        let mss = match *options {
+            [] => None,
+            [2, 4, high, low, ..] => Some(u16::from_be_bytes([high, low])),
+            _ => return Err(SegmentError::Options),
+        };
+
+        let host = packet.addresses.destination;
+        if packet.addresses.source != GUEST_IP || !serves(host) {
+            return Err(SegmentError::Addresses);
+        }
+
+        Ok(Self {
+            guest_mac,
+            host,
+            source_port: header.source_port,
+            port: header.port,
+            seq: header.seq,
+            ack: header.ack,
+            flags,
+            window: header.window,
+            mss,
+            payload: reader.rest(),
+        })
     }
-    let offset = usize::from(segment[12] >> 4) * 4;
-    if offset < 20 || offset > segment.len() {
-        return Err("data offset".into());
-    }
-    let mut pseudo = packet[12..20].to_vec();
-    pseudo.extend_from_slice(&[0, 6]);
-    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(segment);
-    if checksum(&pseudo) != 0 {
-        return Err("checksum".into());
-    }
-    let flags = segment[13];
-    if flags & (SYN | FIN) == SYN | FIN || flags & !(FIN | SYN | RST | PSH | ACK) != 0 {
-        return Err(format!("flags {flags:#x}"));
-    }
-    let mss = match &segment[20..offset] {
-        [] => None,
-        [2, 4, high, low, ..] => Some(u16::from_be_bytes([*high, *low])),
-        _ => return Err("options".into()),
-    };
-    let word = |at: usize| u16::from_be_bytes([segment[at], segment[at + 1]]);
-    let long = |at: usize| u32::from_be_bytes(segment[at..at + 4].try_into().unwrap_or_default());
-    Ok(Segment {
-        source_port: word(0),
-        port: word(2),
-        seq: long(4),
-        ack: long(8),
-        flags,
-        window: word(14),
-        mss,
-        payload: &segment[offset..],
-    })
 }
 
-/// A segment from `host` (the peer or the far host) to the guest, as a
-/// frame.
-#[allow(clippy::too_many_arguments)]
-fn frame(
+/// A segment from `host` (the peer or the far host) to the guest.
+struct Outgoing<'a> {
     guest_mac: [u8; 6],
     host: [u8; 4],
+    /// The host's port, then the guest's.
     ports: (u16, u16),
-    (seq, ack): (u32, u32),
+    seq: u32,
+    ack: u32,
     flags: u8,
     window: u16,
     mss: Option<u16>,
-    payload: &[u8],
-) -> Vec<u8> {
-    let mut segment = ports.0.to_be_bytes().to_vec();
-    segment.extend_from_slice(&ports.1.to_be_bytes());
-    segment.extend_from_slice(&seq.to_be_bytes());
-    segment.extend_from_slice(&ack.to_be_bytes());
-    let header = if mss.is_some() { 24 } else { 20 };
-    segment.push((header / 4) << 4);
-    segment.push(flags);
-    segment.extend_from_slice(&window.to_be_bytes());
-    segment.extend_from_slice(&[0, 0, 0, 0]);
-    if let Some(mss) = mss {
-        segment.extend_from_slice(&[2, 4]);
-        segment.extend_from_slice(&mss.to_be_bytes());
+    payload: &'a [u8],
+}
+
+impl Outgoing<'_> {
+    /// The segment as a frame, with its checksums.
+    fn to_frame(&self) -> Vec<u8> {
+        let offset = match self.mss {
+            Some(_) => OFFSET_WITH_MSS,
+            None => OFFSET_PLAIN,
+        };
+
+        let mut segment = self.ports.0.to_be_bytes().to_vec();
+        segment.extend_from_slice(&self.ports.1.to_be_bytes());
+        segment.extend_from_slice(&self.seq.to_be_bytes());
+        segment.extend_from_slice(&self.ack.to_be_bytes());
+        segment.extend_from_slice(&[offset, self.flags]);
+        segment.extend_from_slice(&self.window.to_be_bytes());
+        segment.extend_from_slice(&[0, 0, 0, 0]);
+        if let Some(mss) = self.mss {
+            segment.extend_from_slice(&MSS_OPTION);
+            segment.extend_from_slice(&mss.to_be_bytes());
+        }
+        segment.extend_from_slice(self.payload);
+
+        let addresses = Addresses::to_guest(self.host);
+        let sum = addresses.transport_checksum(PROTOCOL_TCP, &segment);
+        segment[16..18].copy_from_slice(&sum.to_be_bytes());
+
+        let packet = ipv4(addresses, PROTOCOL_TCP, &segment);
+
+        ethernet(self.guest_mac, TYPE_IPV4, &packet)
     }
-    segment.extend_from_slice(payload);
-    let mut pseudo = host.to_vec();
-    pseudo.extend_from_slice(&GUEST_IP);
-    pseudo.extend_from_slice(&[0, 6]);
-    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(&segment);
-    let sum = checksum(&pseudo);
-    segment[16..18].copy_from_slice(&sum.to_be_bytes());
-    ethernet(guest_mac, TYPE_IPV4, &ipv4(host, GUEST_IP, 6, &segment))
+}
+
+/// The first sequence number the peer uses on `port`.
+fn initial_sequence(port: u16) -> u32 {
+    0x1000_0000u32.wrapping_add(u32::from(port) << 16)
+}
+
+/// What a segment did to its connection.
+#[derive(PartialEq, Eq)]
+enum Outcome {
+    Open,
+    Closed,
+}
+
+/// What became of a segment's data.
+enum Delivery {
+    /// Taken, or already had: acknowledge what we have.
+    Acknowledge,
+    /// Dropped without an acknowledgement.
+    Dropped,
+    /// Answered with a reset: the connection is gone.
+    Reset,
 }
 
 /// One connection, keyed by the guest's port.
 struct Connection {
     port: u16,
+    guest_port: u16,
     guest_mac: [u8; 6],
     /// The address the guest connected to: the peer or the far host.
     host: [u8; 4],
@@ -163,7 +284,7 @@ struct Connection {
     guest_next: u32,
     our_next: u32,
     our_una: u32,
-    guest_window: u32,
+    guest_window: usize,
     guest_mss: usize,
     outbox: Vec<u8>,
     fin_queued: bool,
@@ -177,7 +298,7 @@ struct Connection {
     request: Vec<u8>,
     answered: bool,
     /// The TLS ports' server.
-    tls: Option<crate::tls::Server>,
+    tls: Option<tls::Server>,
     bytes_in: usize,
     bytes_out: usize,
     /// When to probe the guest's closed window next ([`Endpoint::persist`]).
@@ -185,33 +306,397 @@ struct Connection {
 }
 
 impl Connection {
-    fn ports(&self, guest_port: u16) -> (u16, u16) {
-        (self.port, guest_port)
+    fn new(syn: &Segment<'_>) -> Self {
+        let port = syn.port;
+        let iss = initial_sequence(port);
+        let outbox = match port {
+            BULK => http::pattern(BULK_BYTES),
+            _ => vec![],
+        };
+
+        Self {
+            port,
+            guest_port: syn.source_port,
+            guest_mac: syn.guest_mac,
+            host: syn.host,
+            guest_next: syn.seq.wrapping_add(1),
+            our_next: iss.wrapping_add(1),
+            our_una: iss,
+            guest_window: usize::from(syn.window),
+            guest_mss: usize::from(syn.mss.unwrap_or(DEFAULT_MSS)),
+            outbox,
+            fin_queued: port == BULK,
+            fin_sent: false,
+            guest_fin: false,
+            dropped: None,
+            watching: false,
+            request: vec![],
+            answered: false,
+            tls: tls::PORTS.contains(&port).then(|| tls::Server::new(port)),
+            bytes_in: 0,
+            bytes_out: 0,
+            probe_at: None,
+        }
+    }
+
+    /// A bare ACK of what the guest sent; callers change what differs.
+    fn outgoing<'a>(&self) -> Outgoing<'a> {
+        Outgoing {
+            guest_mac: self.guest_mac,
+            host: self.host,
+            ports: (self.port, self.guest_port),
+            seq: self.our_next,
+            ack: self.guest_next,
+            flags: ACK,
+            window: OUR_WINDOW,
+            mss: None,
+            payload: &[],
+        }
+    }
+
+    /// Handles a segment for this connection that is not a SYN.
+    fn receive(&mut self, segment: &Segment<'_>, response: &mut Response) -> Outcome {
+        if segment.flags & RST != 0 {
+            response
+                .lines
+                .push(format!("tcp rst from guest (port {})", self.port));
+
+            return Outcome::Closed;
+        }
+        if self.watching {
+            response.lines.push(format!(
+                "tcp ack from guest (port {}) seq {} ack {} flags {:#x}",
+                self.port,
+                segment.seq.wrapping_sub(self.guest_next),
+                segment.ack.wrapping_sub(self.our_una),
+                segment.flags
+            ));
+        }
+        if segment.flags & ACK == 0 {
+            response.lines.push(bad_line("tcp", "no ACK"));
+
+            return Outcome::Open;
+        }
+
+        self.take_ack_and_window(segment, response);
+
+        let mut acknowledge = false;
+        if !segment.payload.is_empty() {
+            if self.port == ZERO_WINDOW {
+                self.refuse_probe(segment, response);
+
+                return Outcome::Open;
+            }
+            match self.take_payload(segment, response) {
+                Delivery::Acknowledge => acknowledge = true,
+                Delivery::Dropped => return Outcome::Open,
+                Delivery::Reset => return Outcome::Closed,
+            }
+        }
+        acknowledge |= self.take_fin(segment, response);
+
+        let sent = self.flush(response);
+        if acknowledge && !sent {
+            response.replies.push(self.outgoing().to_frame());
+        }
+
+        // Both FINs sent and ours acknowledged: done.
+        if self.guest_fin && self.fin_sent && self.our_una == self.our_next {
+            response.lines.push(format!(
+                "tcp closed (port {}, {} bytes in, {} out)",
+                self.port, self.bytes_in, self.bytes_out
+            ));
+
+            return Outcome::Closed;
+        }
+
+        Outcome::Open
+    }
+
+    /// The guest's acknowledgement and window.
+    fn take_ack_and_window(&mut self, segment: &Segment<'_>, response: &mut Response) {
+        let acknowledged = segment.ack.wrapping_sub(self.our_una);
+        if acknowledged <= self.our_next.wrapping_sub(self.our_una) {
+            self.our_una = segment.ack;
+        } else {
+            response
+                .lines
+                .push(bad_line("tcp", "acknowledges unsent data"));
+        }
+
+        let window = usize::from(segment.window);
+        if window == 0 && self.guest_window != 0 {
+            response.lines.push("tcp window 0 from guest".to_string());
+        } else if window != 0 && self.guest_window == 0 && self.bytes_out > 0 {
+            response
+                .lines
+                .push("tcp window open from guest".to_string());
+        }
+        self.guest_window = window;
+    }
+
+    /// A probe of the zero-window port's closed window: refused, the window
+    /// still 0.
+    fn refuse_probe(&self, segment: &Segment<'_>, response: &mut Response) {
+        response.lines.push(format!(
+            "tcp zero-window: probe of {} refused",
+            segment.payload.len()
+        ));
+        response.replies.push(
+            Outgoing {
+                window: 0,
+                ..self.outgoing()
+            }
+            .to_frame(),
+        );
+    }
+
+    fn take_payload(&mut self, segment: &Segment<'_>, response: &mut Response) -> Delivery {
+        // Already had it (or a gap): acknowledge what we have.
+        if segment.seq != self.guest_next {
+            return Delivery::Acknowledge;
+        }
+
+        let payload = segment.payload;
+        if self.port == LOSSY && self.dropped.is_none() {
+            self.dropped = Some(segment.seq);
+            response
+                .lines
+                .push(format!("tcp lossy: dropped seq 0 len {}", payload.len()));
+
+            return Delivery::Dropped;
+        }
+        if self.dropped == Some(segment.seq) {
+            response.lines.push(format!(
+                "tcp lossy: retransmission seq 0 len {}",
+                payload.len()
+            ));
+        }
+        self.guest_next = self.guest_next.wrapping_add(wire_u32(payload.len()));
+        self.bytes_in += payload.len();
+
+        match self.port {
+            ECHO | LOSSY => self.outbox.extend_from_slice(payload),
+            HTTP if !self.answered => self.take_http(payload, response),
+            port if tls::PORTS.contains(&port) => self.take_tls(payload, response),
+            RESET => {
+                response.replies.push(
+                    Outgoing {
+                        ack: 0,
+                        flags: RST,
+                        window: 0,
+                        ..self.outgoing()
+                    }
+                    .to_frame(),
+                );
+                response.lines.push("tcp reset: sent rst".to_string());
+
+                return Delivery::Reset;
+            }
+            INVALID if !self.watching => self.send_invalid(response),
+            _ => {}
+        }
+
+        Delivery::Acknowledge
+    }
+
+    fn take_http(&mut self, payload: &[u8], response: &mut Response) {
+        self.request.extend_from_slice(payload);
+        let Some(head) = http::request_head(&self.request) else {
+            return;
+        };
+        self.answered = true;
+
+        match http::serve(head) {
+            Served::Answered(answer) => {
+                response.lines.push(format!(
+                    "http GET {}{} -> {} ({} bytes)",
+                    answer.path,
+                    to(self.host),
+                    answer.status(),
+                    answer.bytes.len()
+                ));
+                self.outbox.extend_from_slice(&answer.bytes);
+                self.fin_queued = true;
+            }
+            Served::Silent { path } => response.lines.push(format!("http GET {path} -> no answer")),
+            Served::Refused(error) => response
+                .lines
+                .push(format!("bad http from the guest: {error}")),
+        }
+    }
+
+    fn take_tls(&mut self, payload: &[u8], response: &mut Response) {
+        let Some(server) = self.tls.as_mut() else {
+            return;
+        };
+        let output = server.receive(payload);
+        response.lines.extend(output.lines);
+        self.outbox.extend_from_slice(&output.bytes);
+        self.fin_queued |= output.close;
+    }
+
+    /// The invalid port's four segments the guest must drop: data far
+    /// outside its window, a RST outside it, an ACK of data never sent, and
+    /// a RST in the window but not at its edge. Then a valid `ok` and FIN.
+    fn send_invalid(&mut self, response: &mut Response) {
+        let our_next = self.our_next;
+        response.replies.extend(
+            [
+                Outgoing {
+                    seq: our_next.wrapping_add(100_000),
+                    payload: b"bogus",
+                    ..self.outgoing()
+                },
+                Outgoing {
+                    seq: our_next.wrapping_add(50_000),
+                    ack: 0,
+                    flags: RST,
+                    window: 0,
+                    ..self.outgoing()
+                },
+                Outgoing {
+                    ack: self.guest_next.wrapping_add(1),
+                    ..self.outgoing()
+                },
+                Outgoing {
+                    seq: our_next.wrapping_add(10),
+                    ack: 0,
+                    flags: RST,
+                    window: 0,
+                    ..self.outgoing()
+                },
+            ]
+            .map(|segment| segment.to_frame()),
+        );
+        response
+            .lines
+            .push("tcp invalid: sent 4 invalid segments".to_string());
+        self.watching = true;
+        self.outbox.extend_from_slice(b"ok\n");
+        self.fin_queued = true;
+    }
+
+    /// Takes the guest's FIN if it follows its data; true if it did, and
+    /// so needs an acknowledgement.
+    fn take_fin(&mut self, segment: &Segment<'_>, response: &mut Response) -> bool {
+        let fin_seq = segment.seq.wrapping_add(wire_u32(segment.payload.len()));
+        if segment.flags & FIN == 0 || fin_seq != self.guest_next || self.guest_fin {
+            return false;
+        }
+
+        self.guest_next = self.guest_next.wrapping_add(1);
+        self.guest_fin = true;
+        response
+            .lines
+            .push(format!("tcp fin from guest (port {})", self.port));
+        if matches!(self.port, ECHO | LOSSY) {
+            self.fin_queued = true;
+        }
+        // A guest that refuses a certificate just closes.
+        if let Some(line) = self.tls.as_ref().and_then(tls::Server::closed) {
+            response.lines.push(line);
+            self.fin_queued = true;
+        }
+
+        true
+    }
+
+    /// Probes the guest's closed window if data has waited on it for
+    /// [`PERSIST_MS`].
+    fn probe(&mut self, now: u64, response: &mut Response) {
+        let waiting =
+            self.guest_window == 0 && !self.outbox.is_empty() && self.our_next == self.our_una;
+
+        match self.probe_at {
+            _ if !waiting => self.probe_at = None,
+            None => self.probe_at = Some(now + PERSIST_MS),
+            Some(at) if now >= at => {
+                response.replies.push(
+                    Outgoing {
+                        seq: self.our_next.wrapping_sub(1),
+                        ..self.outgoing()
+                    }
+                    .to_frame(),
+                );
+                response.lines.push(format!(
+                    "tcp zero-window: probed the guest (port {})",
+                    self.port
+                ));
+                self.probe_at = Some(now + PERSIST_MS);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Sends what the guest's window allows; true if it sent anything.
+    fn flush(&mut self, response: &mut Response) -> bool {
+        let mut sent = false;
+
+        loop {
+            let in_flight =
+                usize::try_from(self.our_next.wrapping_sub(self.our_una)).unwrap_or(usize::MAX);
+            let room = self.guest_window.saturating_sub(in_flight);
+            let length = self.outbox.len().min(room).min(self.guest_mss);
+            if length == 0 {
+                break;
+            }
+
+            let data: Vec<u8> = self.outbox.drain(..length).collect();
+            response.replies.push(
+                Outgoing {
+                    flags: ACK | PSH,
+                    payload: &data,
+                    ..self.outgoing()
+                }
+                .to_frame(),
+            );
+            self.our_next = self.our_next.wrapping_add(wire_u32(length));
+            self.bytes_out += length;
+            sent = true;
+        }
+
+        let drained = self.outbox.is_empty() && self.fin_queued && !self.fin_sent;
+        if self.port == BULK && drained {
+            response
+                .lines
+                .push(format!("tcp bulk: {} bytes sent", self.bytes_out));
+        }
+        if drained {
+            response.replies.push(
+                Outgoing {
+                    flags: FIN | ACK,
+                    ..self.outgoing()
+                }
+                .to_frame(),
+            );
+            self.our_next = self.our_next.wrapping_add(1);
+            self.fin_sent = true;
+            sent = true;
+        }
+
+        sent
     }
 }
 
 #[derive(Default)]
-pub struct Endpoint {
+pub(crate) struct Endpoint {
     connections: HashMap<u16, Connection>,
 }
 
 impl Endpoint {
     /// Handles a TCP packet from the guest (its IPv4 header checked).
-    pub fn respond(&mut self, guest_mac: [u8; 6], packet: &[u8]) -> Response {
-        let segment = match parse(packet) {
+    pub(crate) fn respond(&mut self, guest_mac: [u8; 6], packet: &Ipv4<'_>) -> Response {
+        let segment = match Segment::parse(guest_mac, packet) {
             Ok(segment) => segment,
-            Err(what) => return Response::line(format!("bad tcp from the guest: {what}")),
+            Err(error) => return Response::bad("tcp", error),
         };
-        let host: [u8; 4] = packet[16..20].try_into().unwrap_or_default();
-        if packet[12..16] != GUEST_IP || !serves(&host) {
-            return Response::line("bad tcp from the guest: addresses".to_string());
-        }
-        let mut response = Response::default();
-        let guest_port = segment.source_port;
         if segment.flags & SYN != 0 {
-            self.syn(guest_mac, host, &segment, &mut response);
-            return response;
+            return self.syn(&segment);
         }
+
+        let guest_port = segment.source_port;
+        let mut response = Response::default();
         let Some(connection) = self.connections.get_mut(&guest_port) else {
             // A late segment for a closed connection: a final ACK, a RST,
             // or data the guest sent before the peer's RST reached it.
@@ -221,336 +706,83 @@ impl Endpoint {
                     "tcp late data for a closed connection (port {guest_port})"
                 ));
             }
+
             return response;
         };
-        if segment.flags & RST != 0 {
-            response
-                .lines
-                .push(format!("tcp rst from guest (port {})", connection.port));
-            self.connections.remove(&guest_port);
-            return response;
-        }
-        if connection.watching {
-            response.lines.push(format!(
-                "tcp ack from guest (port {}) seq {} ack {} flags {:#x}",
-                connection.port,
-                segment.seq.wrapping_sub(connection.guest_next),
-                segment.ack.wrapping_sub(connection.our_una),
-                segment.flags
-            ));
-        }
-        if segment.flags & ACK == 0 {
-            response
-                .lines
-                .push("bad tcp from the guest: no ACK".to_string());
-            return response;
-        }
-        // The guest's acknowledgement and window.
-        if segment.ack.wrapping_sub(connection.our_una)
-            <= connection.our_next.wrapping_sub(connection.our_una)
-        {
-            connection.our_una = segment.ack;
-        } else {
-            response
-                .lines
-                .push("bad tcp from the guest: acknowledges unsent data".to_string());
-        }
-        let window = u32::from(segment.window);
-        if window == 0 && connection.guest_window != 0 {
-            response.lines.push("tcp window 0 from guest".to_string());
-        } else if window != 0 && connection.guest_window == 0 && connection.bytes_out > 0 {
-            response
-                .lines
-                .push("tcp window open from guest".to_string());
-        }
-        connection.guest_window = window;
-        let mut acknowledge = false;
-        if !segment.payload.is_empty() && connection.port == ZERO_WINDOW {
-            // A probe of the closed window: refused, the window still 0.
-            response.lines.push(format!(
-                "tcp zero-window: probe of {} refused",
-                segment.payload.len()
-            ));
-            response.replies.push(frame(
-                connection.guest_mac,
-                connection.host,
-                connection.ports(guest_port),
-                (connection.our_next, connection.guest_next),
-                ACK,
-                0,
-                None,
-                b"",
-            ));
-            return response;
-        }
-        if !segment.payload.is_empty() {
-            if segment.seq == connection.guest_next {
-                if connection.port == LOSSY && connection.dropped.is_none() {
-                    connection.dropped = Some(segment.seq);
-                    response.lines.push(format!(
-                        "tcp lossy: dropped seq {} len {}",
-                        segment.seq.wrapping_sub(connection.guest_next),
-                        segment.payload.len()
-                    ));
-                    return response;
-                }
-                if connection.dropped == Some(segment.seq) {
-                    response.lines.push(format!(
-                        "tcp lossy: retransmission seq 0 len {}",
-                        segment.payload.len()
-                    ));
-                }
-                connection.guest_next = connection
-                    .guest_next
-                    .wrapping_add(segment.payload.len() as u32);
-                connection.bytes_in += segment.payload.len();
-                acknowledge = true;
-                match connection.port {
-                    ECHO | LOSSY => connection.outbox.extend_from_slice(segment.payload),
-                    HTTP if !connection.answered => {
-                        connection.request.extend_from_slice(segment.payload);
-                        if let Some(end) =
-                            connection.request.windows(4).position(|w| w == b"\r\n\r\n")
-                        {
-                            connection.answered = true;
-                            let request = connection.request[..end + 4].to_vec();
-                            match crate::http::check(&request) {
-                                Ok(path) => match crate::http::answer(&path) {
-                                    Some(answer) => {
-                                        let status =
-                                            String::from_utf8_lossy(&answer[9..12]).to_string();
-                                        response.lines.push(format!(
-                                            "http GET {path}{} -> {status} ({} bytes)",
-                                            to(&connection.host),
-                                            answer.len()
-                                        ));
-                                        connection.outbox.extend_from_slice(&answer);
-                                        connection.fin_queued = true;
-                                    }
-                                    None => {
-                                        response.lines.push(format!("http GET {path} -> no answer"))
-                                    }
-                                },
-                                Err(why) => response
-                                    .lines
-                                    .push(format!("bad http from the guest: {why}")),
-                            }
-                        }
-                    }
-                    port if crate::tls::PORTS.contains(&port) => {
-                        if let Some(server) = connection.tls.as_mut() {
-                            let output = server.receive(segment.payload);
-                            response.lines.extend(output.lines);
-                            connection.outbox.extend_from_slice(&output.bytes);
-                            connection.fin_queued |= output.close;
-                        }
-                    }
-                    RESET => {
-                        response.replies.push(frame(
-                            connection.guest_mac,
-                            connection.host,
-                            connection.ports(guest_port),
-                            (connection.our_next, 0),
-                            RST,
-                            0,
-                            None,
-                            b"",
-                        ));
-                        response.lines.push("tcp reset: sent rst".to_string());
-                        self.connections.remove(&guest_port);
-                        return response;
-                    }
-                    INVALID if !connection.watching => {
-                        let c = &*connection;
-                        let ports = c.ports(guest_port);
-                        let mac = c.guest_mac;
-                        let host = c.host;
-                        response.replies.extend([
-                            frame(
-                                mac,
-                                host,
-                                ports,
-                                (c.our_next.wrapping_add(100_000), c.guest_next),
-                                ACK,
-                                OUR_WINDOW,
-                                None,
-                                b"bogus",
-                            ),
-                            frame(
-                                mac,
-                                host,
-                                ports,
-                                (c.our_next.wrapping_add(50_000), 0),
-                                RST,
-                                0,
-                                None,
-                                b"",
-                            ),
-                            frame(
-                                mac,
-                                host,
-                                ports,
-                                (c.our_next, c.guest_next.wrapping_add(1)),
-                                ACK,
-                                OUR_WINDOW,
-                                None,
-                                b"",
-                            ),
-                            frame(
-                                mac,
-                                host,
-                                ports,
-                                (c.our_next.wrapping_add(10), 0),
-                                RST,
-                                0,
-                                None,
-                                b"",
-                            ),
-                        ]);
-                        response
-                            .lines
-                            .push("tcp invalid: sent 4 invalid segments".to_string());
-                        connection.watching = true;
-                        connection.outbox.extend_from_slice(b"ok\n");
-                        connection.fin_queued = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                // Already had it (or a gap): acknowledge what we have.
-                acknowledge = true;
-            }
-        }
-        if segment.flags & FIN != 0
-            && segment.seq.wrapping_add(segment.payload.len() as u32) == connection.guest_next
-            && !connection.guest_fin
-        {
-            connection.guest_next = connection.guest_next.wrapping_add(1);
-            connection.guest_fin = true;
-            acknowledge = true;
-            response
-                .lines
-                .push(format!("tcp fin from guest (port {})", connection.port));
-            if matches!(connection.port, ECHO | LOSSY) {
-                connection.fin_queued = true;
-            }
-            // A guest that refuses a certificate just closes.
-            if let Some(line) = connection.tls.as_ref().and_then(crate::tls::Server::closed) {
-                response.lines.push(line);
-                connection.fin_queued = true;
-            }
-        }
-        let sent = Self::flush(connection, guest_port, &mut response);
-        if acknowledge && !sent {
-            response.replies.push(frame(
-                connection.guest_mac,
-                connection.host,
-                connection.ports(guest_port),
-                (connection.our_next, connection.guest_next),
-                ACK,
-                OUR_WINDOW,
-                None,
-                b"",
-            ));
-        }
-        // Both FINs sent and ours acknowledged: done.
-        if connection.guest_fin && connection.fin_sent && connection.our_una == connection.our_next
-        {
-            response.lines.push(format!(
-                "tcp closed (port {}, {} bytes in, {} out)",
-                connection.port, connection.bytes_in, connection.bytes_out
-            ));
+
+        if connection.receive(&segment, &mut response) == Outcome::Closed {
             self.connections.remove(&guest_port);
         }
+
         response
     }
 
-    fn syn(
-        &mut self,
-        guest_mac: [u8; 6],
-        host: [u8; 4],
-        segment: &Segment<'_>,
-        response: &mut Response,
-    ) {
+    fn syn(&mut self, segment: &Segment<'_>) -> Response {
         let port = segment.port;
         let guest_port = segment.source_port;
+        let host = segment.host;
         if segment.flags & ACK != 0 {
-            response
-                .lines
-                .push("bad tcp from the guest: SYN with ACK".to_string());
-            return;
+            return Response::bad("tcp", "SYN with ACK");
         }
-        match port {
-            SILENT => {
-                response.lines.push(format!("tcp syn to {port}: ignored"));
-                return;
-            }
-            ECHO | BULK | LOSSY | RESET | INVALID | ZERO_WINDOW | HTTP => {}
-            port if crate::tls::PORTS.contains(&port) => {}
-            _ => {
-                response.replies.push(frame(
-                    guest_mac,
-                    host,
-                    (port, guest_port),
-                    (0, segment.seq.wrapping_add(1)),
-                    RST | ACK,
-                    0,
-                    None,
-                    b"",
-                ));
-                response
-                    .lines
-                    .push(format!("tcp syn to {}: refused", at(host, port)));
-                return;
-            }
+        if port == SILENT {
+            return Response::line(format!("tcp syn to {port}: ignored"));
         }
-        let iss = 0x1000_0000u32.wrapping_add(u32::from(port) << 16);
-        let mss = segment.mss.unwrap_or(536);
-        let window = if port == ZERO_WINDOW { 0 } else { OUR_WINDOW };
+        if !is_served(port) {
+            return Self::refuse(segment);
+        }
+
         let retransmitted = self.connections.contains_key(&guest_port);
-        let connection = self.connections.entry(guest_port).or_insert(Connection {
-            port,
-            guest_mac,
+        let connection = self
+            .connections
+            .entry(guest_port)
+            .or_insert_with(|| Connection::new(segment));
+        let window = match port {
+            ZERO_WINDOW => 0,
+            _ => OUR_WINDOW,
+        };
+        let syn_ack = Outgoing {
+            guest_mac: segment.guest_mac,
             host,
-            guest_next: segment.seq.wrapping_add(1),
-            our_next: iss.wrapping_add(1),
-            our_una: iss,
-            guest_window: u32::from(segment.window),
-            guest_mss: usize::from(mss),
-            outbox: if port == BULK {
-                (0..BULK_BYTES).map(|i| (i % 251) as u8).collect()
-            } else {
-                vec![]
-            },
-            fin_queued: port == BULK,
-            fin_sent: false,
-            guest_fin: false,
-            dropped: None,
-            watching: false,
-            request: vec![],
-            answered: false,
-            tls: crate::tls::PORTS
-                .contains(&port)
-                .then(|| crate::tls::Server::new(port)),
-            bytes_in: 0,
-            bytes_out: 0,
-            probe_at: None,
-        });
-        response.replies.push(frame(
-            guest_mac,
-            host,
-            (port, guest_port),
-            (iss, connection.guest_next),
-            SYN | ACK,
+            ports: (port, guest_port),
+            seq: initial_sequence(port),
+            ack: connection.guest_next,
+            flags: SYN | ACK,
             window,
-            Some(OUR_MSS),
-            b"",
-        ));
-        response.lines.push(format!(
-            "tcp syn to {} from {guest_port} -> syn-ack (guest mss {mss}){}",
-            at(host, port),
-            if retransmitted { ", again" } else { "" }
-        ));
+            mss: Some(OUR_MSS),
+            payload: &[],
+        };
+        let again = if retransmitted { ", again" } else { "" };
+        let guest_mss = segment.mss.unwrap_or(DEFAULT_MSS);
+
+        Response {
+            replies: vec![syn_ack.to_frame()],
+            lines: vec![format!(
+                "tcp syn to {} from {guest_port} -> syn-ack (guest mss {guest_mss}){again}",
+                at(host, port)
+            )],
+            ..Response::default()
+        }
+    }
+
+    /// The reset for a SYN to a port nothing listens on.
+    fn refuse(syn: &Segment<'_>) -> Response {
+        let refusal = Outgoing {
+            guest_mac: syn.guest_mac,
+            host: syn.host,
+            ports: (syn.port, syn.source_port),
+            seq: 0,
+            ack: syn.seq.wrapping_add(1),
+            flags: RST | ACK,
+            window: 0,
+            mss: None,
+            payload: &[],
+        };
+
+        Response {
+            replies: vec![refusal.to_frame()],
+            lines: vec![format!("tcp syn to {}: refused", at(syn.host, syn.port))],
+            ..Response::default()
+        }
     }
 
     /// Probes every closed guest window that data waits on, each
@@ -558,89 +790,13 @@ impl Endpoint {
     /// have been lost. The probe is empty and one below the window, so the
     /// guest drops it and answers with an ACK carrying its window. `now`
     /// is in milliseconds.
-    pub fn persist(&mut self, now: u64) -> Response {
+    pub(crate) fn persist(&mut self, now: u64) -> Response {
         let mut response = Response::default();
-        for (&guest_port, connection) in &mut self.connections {
-            let waiting = connection.guest_window == 0
-                && !connection.outbox.is_empty()
-                && connection.our_next == connection.our_una;
-            match connection.probe_at {
-                _ if !waiting => connection.probe_at = None,
-                None => connection.probe_at = Some(now + PERSIST_MS),
-                Some(at) if now >= at => {
-                    response.replies.push(frame(
-                        connection.guest_mac,
-                        connection.host,
-                        connection.ports(guest_port),
-                        (connection.our_next.wrapping_sub(1), connection.guest_next),
-                        ACK,
-                        OUR_WINDOW,
-                        None,
-                        b"",
-                    ));
-                    response.lines.push(format!(
-                        "tcp zero-window: probed the guest (port {})",
-                        connection.port
-                    ));
-                    connection.probe_at = Some(now + PERSIST_MS);
-                }
-                Some(_) => {}
-            }
+        for connection in self.connections.values_mut() {
+            connection.probe(now, &mut response);
         }
-        response
-    }
 
-    /// Sends what the guest's window allows; true if it sent anything.
-    fn flush(connection: &mut Connection, guest_port: u16, response: &mut Response) -> bool {
-        let mut sent = false;
-        // The handshake's ACK (our SYN acknowledged) starts nothing more.
-        loop {
-            let in_flight = connection.our_next.wrapping_sub(connection.our_una) as usize;
-            let room = (connection.guest_window as usize).saturating_sub(in_flight);
-            let n = connection.outbox.len().min(room).min(connection.guest_mss);
-            if n == 0 {
-                break;
-            }
-            let data: Vec<u8> = connection.outbox.drain(..n).collect();
-            response.replies.push(frame(
-                connection.guest_mac,
-                connection.host,
-                connection.ports(guest_port),
-                (connection.our_next, connection.guest_next),
-                ACK | PSH,
-                OUR_WINDOW,
-                None,
-                &data,
-            ));
-            connection.our_next = connection.our_next.wrapping_add(n as u32);
-            connection.bytes_out += n;
-            sent = true;
-        }
-        if connection.port == BULK
-            && connection.outbox.is_empty()
-            && !connection.fin_sent
-            && connection.fin_queued
-        {
-            response
-                .lines
-                .push(format!("tcp bulk: {} bytes sent", connection.bytes_out));
-        }
-        if connection.outbox.is_empty() && connection.fin_queued && !connection.fin_sent {
-            response.replies.push(frame(
-                connection.guest_mac,
-                connection.host,
-                connection.ports(guest_port),
-                (connection.our_next, connection.guest_next),
-                FIN | ACK,
-                OUR_WINDOW,
-                None,
-                b"",
-            ));
-            connection.our_next = connection.our_next.wrapping_add(1);
-            connection.fin_sent = true;
-            sent = true;
-        }
-        sent
+        response
     }
 }
 
@@ -649,7 +805,7 @@ mod tests {
     use net_stack::tcp::{self, Connection as Guest, State};
 
     use super::*;
-    use crate::ip::{FAR_IP, PEER_IP};
+    use crate::ip::{FAR_IP, guest_ipv4};
 
     const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 
@@ -698,7 +854,12 @@ mod tests {
                 let mut quiet = true;
                 while let Some(length) = self.guest.poll(self.now, &mut out) {
                     quiet = false;
-                    let packet = ipv4(GUEST_IP, self.host, 6, &out[..length]);
+                    let addresses = Addresses {
+                        source: GUEST_IP,
+                        destination: self.host,
+                    };
+                    let packet = guest_ipv4(addresses, PROTOCOL_TCP, &out[..length]);
+                    let packet = Ipv4::from_guest(&packet).unwrap();
                     let response = self.endpoint.respond(GUEST_MAC, &packet);
                     self.log.extend(response.lines);
                     for reply in response.replies {
@@ -740,7 +901,7 @@ mod tests {
         let mut link = Link::new(ECHO);
         link.settle();
         assert_eq!(link.guest.state(), State::Established);
-        let data: Vec<u8> = (0..3000).map(|i| (i % 7) as u8).collect();
+        let data: Vec<u8> = (0..7).cycle().take(3000).collect();
         assert_eq!(link.guest.send(&data), 3000);
         link.guest.shutdown();
         link.settle();
@@ -800,7 +961,7 @@ mod tests {
                 break;
             }
         }
-        let expected: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+        let expected = http::pattern(BULK_BYTES);
         assert_eq!(link.received, expected);
         assert!(link.log.contains(&"tcp window open from guest".to_string()));
         assert!(link.log.contains(&"tcp bulk: 10000 bytes sent".to_string()));
@@ -835,7 +996,7 @@ mod tests {
         // The guest's answer reopens the window, and the transfer ends.
         link.read = true;
         link.settle();
-        let expected: Vec<u8> = (0..BULK_BYTES).map(|i| (i % 251) as u8).collect();
+        let expected = http::pattern(BULK_BYTES);
         assert_eq!(link.received, expected);
         assert!(link.log.contains(&"tcp window open from guest".to_string()));
         assert!(link.endpoint.persist(10 * PERSIST_MS).replies.is_empty());
@@ -889,7 +1050,7 @@ mod tests {
             .iter()
             .filter(|line| line.starts_with("tcp zero-window: probe"))
             .count();
-        assert_eq!(probes, 1 + tcp::MAX_RETRIES as usize);
+        assert_eq!(probes, 1 + usize::try_from(tcp::MAX_RETRIES).unwrap());
     }
 
     #[test]
@@ -940,7 +1101,7 @@ mod tests {
         };
         parser.feed(&link.received, &mut sink).unwrap();
         parser.finish(&mut sink).unwrap();
-        assert_eq!(body, crate::http::big());
+        assert_eq!(body, http::big());
         assert!(
             link.log
                 .contains(&format!("http GET {what} -> 200 (20061 bytes)")),
@@ -957,7 +1118,12 @@ mod tests {
             0xc3, 0x50, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, SYN, 0x10, 0, 0, 0, 0, 0,
         ];
         segment[16] = 0x12;
-        let response = endpoint.respond(GUEST_MAC, &ipv4(GUEST_IP, PEER_IP, 6, &segment));
+        let addresses = Addresses {
+            source: GUEST_IP,
+            destination: PEER_IP,
+        };
+        let packet = guest_ipv4(addresses, PROTOCOL_TCP, &segment);
+        let response = endpoint.respond(GUEST_MAC, &Ipv4::from_guest(&packet).unwrap());
         assert_eq!(response.lines, ["bad tcp from the guest: checksum"]);
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the test PKI that netpeer serves (M25, ADR 0029; M27, ADR 0031):
+# Makes the test PKI that netpeer serves:
 # keys and certificates in DER. Key generation is random, so this runs only
 # to add or replace them deliberately, never in CI; the results are
 # committed. Every private key here is public and test-only.
@@ -57,7 +57,7 @@ rsa_peer="${peer/digitalSignature/digitalSignature,keyEncipherment}"
 from=20240101000000Z
 until=20360101000000Z
 
-# M25: P-256.
+# P-256.
 for name in ca intermediate other-ca valid via-intermediate wrong-name expired not-yet-valid unknown-issuer not-a-ca; do
     key "$name"
 done
@@ -74,7 +74,7 @@ cert unknown-issuer "peer.axiom.test" other-ca $from $until "$peer"
 # stops it.
 cert not-a-ca "peer.axiom.test" valid $from $until "$peer"
 
-# M27: an RSA chain (PKCS#1 v1.5 with SHA-256), a P-384 chain (SHA-384),
+# An RSA chain (PKCS#1 v1.5 with SHA-256), a P-384 chain (SHA-384),
 # and a deep chain that mixes them: a P-256 leaf under a P-384
 # intermediate under two RSA intermediates under the RSA root.
 key rsa-ca rsa:4096

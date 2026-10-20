@@ -151,15 +151,15 @@ fn tls_lines(tls: TlsConnection<'_, Link, tls_client::Suite>) -> Vec<String> {
 }
 
 fn response(path: &str) -> Vec<u8> {
-    crate::http::answer(path).unwrap()
+    http::answer(path).unwrap()
 }
 
 #[test]
 fn the_committed_anchors_are_made_from_the_roots() {
-    assert_eq!(anchors_file(false).unwrap(), certs::ANCHORS);
+    assert_eq!(anchors_file(Anchors::TestRoots).unwrap(), certs::ANCHORS);
 
     // The public file: Mozilla's store, then the same three roots.
-    let public = anchors_file(true).unwrap();
+    let public = anchors_file(Anchors::WithPublicRoots).unwrap();
     let mut anchors = [tls_client::NO_ANCHOR; tls_client::MAX_ANCHORS];
     let count = parse_anchors(&public, &mut anchors).unwrap();
     let store = webpki_roots::TLS_SERVER_ROOTS;
@@ -304,14 +304,12 @@ fn certificate_of<'a>(chain: &[&'a [u8]]) -> CertificateRef<'a> {
     certificate
 }
 
-/// The verifier's decision on `chain` for `name` at `now`, with `anchors`.
+/// `verifier`'s decision on `chain` for `name`.
 fn check_with(
-    anchors: &[TrustAnchor<'_>],
+    mut verifier: Verifier<'_>,
     chain: &[&[u8]],
     name: &str,
-    now: u64,
 ) -> Result<(), Option<Refusal>> {
-    let mut verifier = Verifier::new(anchors, now);
     assert!(verifier.expect_name(name));
 
     verifier
@@ -329,7 +327,7 @@ fn test_anchors() -> Vec<TrustAnchor<'static>> {
 /// The verifier's decision on `chain` for `name` at `now`, with the test
 /// roots.
 fn check(chain: &[&[u8]], name: &str, now: u64) -> Result<(), Option<Refusal>> {
-    check_with(&test_anchors(), chain, name, now)
+    check_with(Verifier::new(&test_anchors(), now), chain, name)
 }
 
 /// Chains public sites sent on 2026-10-17, checked against Mozilla's
@@ -374,7 +372,7 @@ fn public_chains_verify_against_the_public_store() {
         let chain = split_der(bytes);
 
         assert_eq!(
-            check_with(&public, &chain, name, CAPTURED),
+            check_with(Verifier::new(&public, CAPTURED), &chain, name),
             Ok(()),
             "{name}"
         );

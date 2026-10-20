@@ -1,9 +1,8 @@
-//! The guest's RSA (`tls_client::rsa`, ADR 0031) against an independent
-//! one: `ring` signs with the test PKI's committed keys (2,048, 3,072, and
+//! The guest's RSA (`tls_client::rsa`) against an independent one: `ring` signs with the test PKI's committed keys (2,048, 3,072, and
 //! 4,096 bits), and malformed encodings, written here from RFC 8017 again,
 //! are signed with the raw private key (`crypto-bigint`). Hashes come from
 //! `tls_client::sha2`, the guest's own build of the crate: a second build
-//! of it here would break per-package feature resolution (ADR 0031).
+//! of it here would break per-package feature resolution.
 
 use crypto_bigint::modular::runtime_mod::{DynResidue, DynResidueParams};
 use crypto_bigint::{Encoding, U4096};
@@ -52,7 +51,10 @@ fn digest_info(hash: Hash) -> Vec<u8> {
 /// MGF1 (RFC 8017 B.2.1).
 fn mgf1(hash: Hash, seed: &[u8], out: &mut [u8]) {
     for (counter, chunk) in out.chunks_mut(hash.digest_len()).enumerate() {
-        let mask = digest(hash, &[seed, &(counter as u32).to_be_bytes()]);
+        let mask = digest(
+            hash,
+            &[seed, &u32::try_from(counter).unwrap().to_be_bytes()],
+        );
         chunk.copy_from_slice(&mask[..chunk.len()]);
     }
 }
@@ -108,10 +110,11 @@ fn private(pkcs8: &[u8]) -> Private {
 }
 
 fn push_length(out: &mut Vec<u8>, length: usize) {
+    let [_, _, _, _, _, _, high, low] = length.to_be_bytes();
     match length {
-        0..=0x7f => out.push(length as u8),
-        0x80..=0xff => out.extend_from_slice(&[0x81, length as u8]),
-        _ => out.extend_from_slice(&[0x82, (length >> 8) as u8, length as u8]),
+        0..=0x7f => out.push(low),
+        0x80..=0xff => out.extend_from_slice(&[0x81, low]),
+        _ => out.extend_from_slice(&[0x82, high, low]),
     }
 }
 
@@ -250,36 +253,65 @@ fn any_change_is_refused() {
 }
 
 /// A PSS encoding built by hand (RFC 8017 §9.1.1) from `db` before the
-/// mask; `trailer` and `top` let a case break them.
-fn pss_encoding(bits: usize, hash: Hash, db: &[u8], h: &[u8], trailer: u8, top: bool) -> Vec<u8> {
-    let em_len = (bits - 1).div_ceil(8);
-    let mut masked = vec![0u8; db.len()];
-    mgf1(hash, h, &mut masked);
-    for (byte, plain) in masked.iter_mut().zip(db) {
-        *byte ^= plain;
-    }
-    let unused = 8 * em_len - (bits - 1);
-    masked[0] &= 0xff >> unused;
-    if top {
-        masked[0] |= 0x80;
-    }
-    let mut em = masked;
-    em.extend_from_slice(h);
-    em.push(trailer);
-    assert_eq!(em.len(), em_len);
-    em
+/// mask; a case breaks the `trailer` or the `top_bit` above emBits.
+struct PssEncoding<'a> {
+    bits: usize,
+    hash: Hash,
+    db: &'a [u8],
+    h: &'a [u8],
+    trailer: u8,
+    top_bit: bool,
 }
 
-/// A valid PSS signature on `message` with a salt of `salt`, built by hand.
-fn pss_by_hand(raw: &Private, hash: Hash, message: &[u8], salt: &[u8]) -> Vec<u8> {
+impl PssEncoding<'_> {
+    fn encode(&self) -> Vec<u8> {
+        let em_len = (self.bits - 1).div_ceil(8);
+        let mut masked = vec![0u8; self.db.len()];
+        mgf1(self.hash, self.h, &mut masked);
+        for (byte, plain) in masked.iter_mut().zip(self.db) {
+            *byte ^= plain;
+        }
+        let unused = 8 * em_len - (self.bits - 1);
+        masked[0] &= 0xff >> unused;
+        if self.top_bit {
+            masked[0] |= 0x80;
+        }
+
+        let mut em = masked;
+        em.extend_from_slice(self.h);
+        em.push(self.trailer);
+        assert_eq!(em.len(), em_len);
+
+        em
+    }
+}
+
+/// What a PSS signature is over: the message and the salt.
+struct Salted<'a> {
+    message: &'a [u8],
+    salt: &'a [u8],
+}
+
+/// A valid PSS signature on `salted.message` with a salt of `salted.salt`,
+/// built by hand.
+fn pss_by_hand(raw: &Private, hash: Hash, salted: &Salted<'_>) -> Vec<u8> {
+    let Salted { message, salt } = *salted;
     let bits = ours(raw).bits();
     let em_len = (bits - 1).div_ceil(8);
     let h = digest(hash, &[&[0u8; 8], &digest(hash, &[message]), salt]);
     let mut db = vec![0u8; em_len - hash.digest_len() - salt.len() - 2];
     db.push(0x01);
     db.extend_from_slice(salt);
-    let em = pss_encoding(bits, hash, &db, &h, 0xbc, false);
-    raw_sign(raw, &em)
+    let encoding = PssEncoding {
+        bits,
+        hash,
+        db: &db,
+        h: &h,
+        trailer: 0xbc,
+        top_bit: false,
+    };
+
+    raw_sign(raw, &encoding.encode())
 }
 
 #[test]
@@ -287,7 +319,14 @@ fn pss_takes_only_a_salt_as_long_as_the_hash() {
     let raw = private(KEYS[1]);
     let key = ours(&raw);
     for hash in HASHES {
-        let good = pss_by_hand(&raw, hash, b"m", &vec![0x33; hash.digest_len()]);
+        let good = pss_by_hand(
+            &raw,
+            hash,
+            &Salted {
+                message: b"m",
+                salt: &vec![0x33; hash.digest_len()],
+            },
+        );
         assert!(
             verify_pss(
                 &key,
@@ -303,7 +342,14 @@ fn pss_takes_only_a_salt_as_long_as_the_hash() {
             if salt == hash.digest_len() {
                 continue;
             }
-            let signature = pss_by_hand(&raw, hash, b"m", &vec![0x33; salt]);
+            let signature = pss_by_hand(
+                &raw,
+                hash,
+                &Salted {
+                    message: b"m",
+                    salt: &vec![0x33; salt],
+                },
+            );
             assert!(
                 !verify_pss(
                     &key,
@@ -407,14 +453,18 @@ fn malformed_pss_encodings_are_refused() {
         full.extend_from_slice(em);
         raw_sign(&raw, &full)
     };
-    let good = pss_encoding(
-        bits,
-        hash,
-        &db(None, 0x01, &salt),
-        &h_of(&salt),
-        0xbc,
-        false,
-    );
+    let encode = |db: Vec<u8>, h: Vec<u8>, trailer: u8, top_bit: bool| {
+        PssEncoding {
+            bits,
+            hash,
+            db: &db,
+            h: &h,
+            trailer,
+            top_bit,
+        }
+        .encode()
+    };
+    let good = encode(db(None, 0x01, &salt), h_of(&salt), 0xbc, false);
     assert!(
         verify_pss(
             &key,
@@ -430,51 +480,23 @@ fn malformed_pss_encodings_are_refused() {
     for (what, em) in [
         (
             "a non-zero padding byte",
-            pss_encoding(
-                bits,
-                hash,
-                &db(Some((3, 0x01)), 0x01, &salt),
-                &h_of(&salt),
-                0xbc,
-                false,
-            ),
+            encode(db(Some((3, 0x01)), 0x01, &salt), h_of(&salt), 0xbc, false),
         ),
         (
             "no 0x01 separator",
-            pss_encoding(
-                bits,
-                hash,
-                &db(None, 0x02, &salt),
-                &h_of(&salt),
-                0xbc,
-                false,
-            ),
+            encode(db(None, 0x02, &salt), h_of(&salt), 0xbc, false),
         ),
         (
             "a wrong trailer",
-            pss_encoding(
-                bits,
-                hash,
-                &db(None, 0x01, &salt),
-                &h_of(&salt),
-                0xbb,
-                false,
-            ),
+            encode(db(None, 0x01, &salt), h_of(&salt), 0xbb, false),
         ),
         (
             "a bit set above emBits",
-            pss_encoding(bits, hash, &db(None, 0x01, &salt), &h_of(&salt), 0xbc, true),
+            encode(db(None, 0x01, &salt), h_of(&salt), 0xbc, true),
         ),
         (
             "a shorter salt",
-            pss_encoding(
-                bits,
-                hash,
-                &db(None, 0x01, &short_salt),
-                &h_of(&short_salt),
-                0xbc,
-                false,
-            ),
+            encode(db(None, 0x01, &short_salt), h_of(&short_salt), 0xbc, false),
         ),
     ] {
         assert!(
@@ -619,7 +641,14 @@ fn pss_with_a_modulus_of_8n_plus_1_bits() {
     assert_eq!((key.bits(), key.bytes()), (2049, 257));
     for hash in HASHES {
         let salt = vec![0x42; hash.digest_len()];
-        let signature = pss_by_hand(&raw, hash, b"odd", &salt);
+        let signature = pss_by_hand(
+            &raw,
+            hash,
+            &Salted {
+                message: b"odd",
+                salt: &salt,
+            },
+        );
         assert!(
             verify_pss(
                 &key,
