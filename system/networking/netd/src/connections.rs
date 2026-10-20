@@ -18,9 +18,17 @@
 //!   that closes its end aborts the connection (a RST). The slot is freed
 //!   when TCP reaches `CLOSED` (after `TIME-WAIT`).
 
-use net_protocol::stream;
+use core::ops::{Index, IndexMut};
 
-use super::*;
+use net_protocol::{
+    ConnectionEntry, ConnectionsReply, MAX_CONNECTIONS, MAX_MESSAGE, OpenReply, Status, TcpState,
+    stream,
+};
+use net_stack::{SendError, Sent, Stack, tcp};
+use user_runtime::abi::channel::MAX_HANDLES;
+use user_runtime::abi::{AxiomError, Handle};
+
+use super::{Activity, Service, close_all, ignore_failure};
 
 /// First port of the range local ports are drawn from.
 const EPHEMERAL_BASE: u16 = 49152;
@@ -28,13 +36,42 @@ const EPHEMERAL_BASE: u16 = 49152;
 const EPHEMERAL_PORTS: u16 = 16384;
 /// Random ports tried before an open gives up as `Busy`.
 const PORT_ATTEMPTS: usize = 8;
+/// Segments sent for one connection per pass, at most.
+const SEGMENTS_PER_PASS: usize = 8;
 
 // A free connection slot must imply a free stack port, so that only a
 // collision with a port in use can make a draw fail.
 const _: () = assert!(MAX_CONNECTIONS <= net_stack::TCP_PORTS);
 
+/// A xorshift64 generator for initial sequence numbers and local ports.
+pub(super) struct Xorshift(u64);
+
+impl Xorshift {
+    /// A generator from `seed` (its low bit is forced on: zero is a fixed
+    /// point).
+    pub(super) const fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn draw(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+
+        self.0
+    }
+
+    /// The low 32 bits of a draw.
+    fn draw_u32(&mut self) -> u32 {
+        let [a, b, c, d, ..] = self.draw().to_le_bytes();
+
+        u32::from_le_bytes([a, b, c, d])
+    }
+}
+
+/// The phase of a connection, from the open to the end.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+enum Phase {
     /// Waiting for ARP before the SYN.
     Resolving,
     /// SYN sent; the client's `OPEN` is not answered yet.
@@ -45,24 +82,25 @@ pub(crate) enum Phase {
     Ending,
 }
 
-pub(crate) struct Slot {
-    pub(crate) active: bool,
-    pub(crate) tcp: tcp::Connection,
-    pub(crate) channel: Handle,
-    pub(crate) owner: usize,
-    pub(crate) phase: Phase,
-    pub(crate) deadline: u64,
-    pub(crate) remote: [u8; 4],
-    pub(crate) port: u16,
-    pub(crate) local_port: u16,
+pub(super) struct Slot {
+    active: bool,
+    tcp: tcp::Connection,
+    pub(super) channel: Handle,
+    /// The client whose `OPEN` made the connection.
+    owner: usize,
+    phase: Phase,
+    deadline: u64,
+    remote: [u8; 4],
+    port: u16,
+    local_port: u16,
     /// The client sent `SHUTDOWN`.
-    pub(crate) shut: bool,
+    shut: bool,
     /// Data waits for room in the client's queue.
-    pub(crate) blocked: bool,
+    blocked: bool,
 }
 
 impl Slot {
-    pub(crate) const EMPTY: Self = Self {
+    const EMPTY: Self = Self {
         active: false,
         tcp: tcp::Connection::new(),
         channel: Handle::from_raw(0),
@@ -76,22 +114,36 @@ impl Slot {
         blocked: false,
     };
 
+    /// Takes the slot for the connection `open` asks for, on `local_port`.
+    fn begin(&mut self, open: &OpenRequest, local_port: u16) {
+        self.active = true;
+        self.channel = open.channel;
+        self.owner = open.client;
+        self.phase = Phase::Resolving;
+        self.deadline = open.now + u64::from(open.timeout);
+        self.remote = open.to;
+        self.port = open.port;
+        self.local_port = local_port;
+        self.shut = false;
+        self.blocked = false;
+    }
+
     /// Whether the service waits for the client's data on the channel.
-    pub(crate) fn readable(&self) -> bool {
+    pub(super) fn readable(&self) -> bool {
         self.active
             && self.phase == Phase::Open
             && !self.shut
             && self.tcp.send_space() >= stream::MAX_DATA
     }
 
-    pub(crate) fn next_deadline(&self) -> Option<u64> {
+    pub(super) fn next_deadline(&self) -> Option<u64> {
         if !self.active {
             return None;
         }
 
         let phase = match self.phase {
             Phase::Resolving | Phase::Connecting => Some(self.deadline),
-            _ => None,
+            Phase::Open | Phase::Ending => None,
         };
         // A blocked delivery is retried each tick.
         let blocked = self.blocked.then(|| user_runtime::ticks() + 1);
@@ -101,6 +153,89 @@ impl Slot {
             .flatten()
             .min()
     }
+}
+
+/// A connection slot that exists: its index is below [`MAX_CONNECTIONS`]
+/// by construction, so [`Connections`] can be indexed with it.
+#[derive(Clone, Copy)]
+pub(super) struct SlotId(usize);
+
+/// The connection slots.
+pub(super) struct Connections([Slot; MAX_CONNECTIONS]);
+
+impl Connections {
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "a constant that initializes the service's static; it is never built on the stack"
+    )]
+    pub(super) const EMPTY: Self = Self([Slot::EMPTY; MAX_CONNECTIONS]);
+
+    /// Every slot.
+    pub(super) fn ids() -> impl Iterator<Item = SlotId> {
+        (0..MAX_CONNECTIONS).map(SlotId)
+    }
+
+    pub(super) fn iter(&self) -> core::slice::Iter<'_, Slot> {
+        self.0.iter()
+    }
+
+    /// A slot no connection uses.
+    fn free_slot(&self) -> Option<SlotId> {
+        self.0.iter().position(|slot| !slot.active).map(SlotId)
+    }
+
+    /// Gives a segment to its connection; returns which, to move it on.
+    pub(super) fn segment_arrives(&mut self, arrival: &Arrival<'_>) -> Option<SlotId> {
+        for (index, slot) in self.0.iter_mut().enumerate() {
+            if slot.active && slot.tcp.matches(arrival.from, &arrival.segment) {
+                slot.tcp.receive(&arrival.segment, arrival.now);
+
+                return Some(SlotId(index));
+            }
+        }
+
+        None
+    }
+}
+
+impl Index<SlotId> for Connections {
+    type Output = Slot;
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a SlotId is below MAX_CONNECTIONS by construction"
+    )]
+    fn index(&self, id: SlotId) -> &Slot {
+        &self.0[id.0]
+    }
+}
+
+impl IndexMut<SlotId> for Connections {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a SlotId is below MAX_CONNECTIONS by construction"
+    )]
+    fn index_mut(&mut self, id: SlotId) -> &mut Slot {
+        &mut self.0[id.0]
+    }
+}
+
+/// A segment taken off the wire at tick `now`.
+pub(super) struct Arrival<'a> {
+    pub(super) from: [u8; 4],
+    pub(super) segment: tcp::Segment<'a>,
+    pub(super) now: u64,
+}
+
+/// An `OPEN` from client `client`, taken at tick `now`, with `channel` as
+/// the connection's channel.
+pub(super) struct OpenRequest {
+    pub(super) client: usize,
+    pub(super) channel: Handle,
+    pub(super) to: [u8; 4],
+    pub(super) port: u16,
+    pub(super) timeout: u32,
+    pub(super) now: u64,
 }
 
 fn state_code(state: tcp::State) -> TcpState {
@@ -117,94 +252,74 @@ fn state_code(state: tcp::State) -> TcpState {
     }
 }
 
-impl Service {
-    fn random(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+fn tcp_status(error: tcp::Error) -> Status {
+    match error {
+        tcp::Error::Refused => Status::Refused,
+        tcp::Error::Reset => Status::Reset,
+        tcp::Error::TimedOut => Status::TimedOut,
     }
+}
 
-    /// Binds a random local port in the ephemeral range; `None` when
-    /// [`PORT_ATTEMPTS`] draws all collide with ports in use.
-    fn bind_local_port(&mut self) -> Option<u16> {
-        for _ in 0..PORT_ATTEMPTS {
-            let draw = self.random() % u64::from(EPHEMERAL_PORTS);
-            let port = EPHEMERAL_BASE + u16::try_from(draw).ok()?;
-            if self.stack.bind_tcp(port) {
-                return Some(port);
-            }
+/// Binds a random local port in the ephemeral range; `None` when
+/// [`PORT_ATTEMPTS`] draws all collide with ports in use.
+fn bind_local_port(rng: &mut Xorshift, stack: &mut Stack) -> Option<u16> {
+    for _ in 0..PORT_ATTEMPTS {
+        let draw = rng.draw() % u64::from(EPHEMERAL_PORTS);
+        let port = EPHEMERAL_BASE + u16::try_from(draw).ok()?;
+        if stack.bind_tcp(port) {
+            return Some(port);
         }
-
-        None
     }
 
-    /// Starts an `OPEN` for client `index`, with `channel` as the
-    /// connection's channel; the reply now if it fails at once.
-    pub(crate) fn start_open(
-        &mut self,
-        index: usize,
-        channel: Handle,
-        to: [u8; 4],
-        port: u16,
-        timeout: u32,
-        now: u64,
-    ) -> Option<OpenReply> {
+    None
+}
+
+impl Service {
+    /// Starts an `OPEN`; the reply now if it fails at once.
+    pub(super) fn start_open(&mut self, open: &OpenRequest) -> Option<OpenReply> {
         let refuse = |status| {
-            let _ = user_runtime::close(channel);
+            user_runtime::close_quietly(open.channel);
             Some(OpenReply::failed(status))
         };
 
-        if self.device.failed {
+        if self.device.is_failed() {
             return refuse(Status::DeviceFailed);
         }
         if !self.stack.is_configured() {
             return refuse(Status::NotConfigured);
         }
-        if self.stack.next_hop(to).is_none() {
+        if self.stack.next_hop(open.to).is_none() {
             return refuse(Status::NoRoute);
         }
 
-        let Some(slot) = self.connections.iter().position(|slot| !slot.active) else {
+        let Some(id) = self.connections.free_slot() else {
+            return refuse(Status::Busy);
+        };
+        let Some(local_port) = bind_local_port(&mut self.rng, &mut self.stack) else {
             return refuse(Status::Busy);
         };
 
-        let Some(local_port) = self.bind_local_port() else {
-            return refuse(Status::Busy);
-        };
-
-        let connection = &mut self.connections[slot];
-        connection.active = true;
-        connection.channel = channel;
-        connection.owner = index;
-        connection.phase = Phase::Resolving;
-        connection.deadline = now + u64::from(timeout);
-        connection.remote = to;
-        connection.port = port;
-        connection.local_port = local_port;
-        connection.shut = false;
-        connection.blocked = false;
-
-        self.tcp_totals.opened += 1;
-        if let Some(Some(client)) = self.clients.get_mut(index) {
-            client.opening = true;
+        self.connections[id].begin(open, local_port);
+        self.tcp_totals.opened = self.tcp_totals.opened.wrapping_add(1);
+        if let Some(Some(client)) = self.clients.get_mut(open.client) {
+            client.activity = Activity::Opening;
         }
-        self.step_connection(slot, now);
+        self.step_connection(id, open.now);
 
         None
     }
 
     /// Moves every connection on.
-    pub(crate) fn run_connections(&mut self, now: u64) {
-        for slot in 0..MAX_CONNECTIONS {
-            self.step_connection(slot, now);
+    pub(super) fn run_connections(&mut self, now: u64) {
+        for id in Connections::ids() {
+            self.step_connection(id, now);
         }
     }
 
     /// Sends what TCP has to send.
-    fn pump(&mut self, slot: usize, now: u64) {
-        for _ in 0..8 {
-            let connection = &mut self.connections[slot];
+    fn pump(&mut self, id: SlotId, now: u64) {
+        for _ in 0..SEGMENTS_PER_PASS {
+            let connection = &mut self.connections[id];
             let Some(length) = connection.tcp.poll(now, &mut self.segment) else {
                 return;
             };
@@ -219,7 +334,7 @@ impl Service {
                 .session(now, &mut self.device)
                 .send_tcp(remote, segment);
             if sent != Ok(Sent::Now) {
-                self.connections[slot].tcp.not_sent();
+                connection.tcp.not_sent();
                 return;
             }
         }
@@ -228,33 +343,30 @@ impl Service {
     /// Sends the SYN once the remote's address is resolved. Returns whether
     /// the connection can go on now: false while ARP is pending, and after
     /// the open failed.
-    fn connect_when_resolved(&mut self, slot: usize, now: u64) -> bool {
-        let remote = self.connections[slot].remote;
+    fn connect_when_resolved(&mut self, id: SlotId, now: u64) -> bool {
+        let connection = &self.connections[id];
+        let remote = connection.remote;
+        let deadline = connection.deadline;
 
-        match self.stack.session(now, &mut self.device).resolve(remote) {
-            Ok(Some(_)) => {}
-            Ok(None) if now >= self.connections[slot].deadline => {
-                self.fail_open(slot, Status::TimedOut);
-                return false;
-            }
+        let resolved = self.stack.session(now, &mut self.device).resolve(remote);
+        let failure = match resolved {
+            Ok(Some(_)) => None,
+            Ok(None) if now >= deadline => Some(Status::TimedOut),
             Ok(None) => return false,
-            Err(SendError::Unreachable) => {
-                self.fail_open(slot, Status::Unreachable);
-                return false;
+            Err(SendError::Unreachable) => Some(Status::Unreachable),
+            Err(SendError::Busy) => Some(Status::Busy),
+            Err(SendError::NotConfigured | SendError::NoRoute | SendError::SendFailed) => {
+                Some(Status::NoRoute)
             }
-            Err(SendError::Busy) => {
-                self.fail_open(slot, Status::Busy);
-                return false;
-            }
-            Err(_) => {
-                self.fail_open(slot, Status::NoRoute);
-                return false;
-            }
+        };
+        if let Some(status) = failure {
+            self.fail_open(id, status);
+            return false;
         }
 
-        let iss = self.random() as u32;
+        let iss = self.rng.draw_u32();
         let local = self.stack.config().address;
-        let connection = &mut self.connections[slot];
+        let connection = &mut self.connections[id];
         let endpoints = tcp::Endpoints {
             local: (local, connection.local_port),
             remote: (remote, connection.port),
@@ -265,85 +377,105 @@ impl Service {
         true
     }
 
-    pub(crate) fn step_connection(&mut self, slot: usize, now: u64) {
-        if !self.connections[slot].active || self.device.failed {
+    /// Moves a connection on: opens it, sends and delivers what is due, and
+    /// ends it when TCP has.
+    pub(super) fn step_connection(&mut self, id: SlotId, now: u64) {
+        if !self.connections[id].active || self.device.is_failed() {
             return;
         }
 
-        if self.connections[slot].phase == Phase::Resolving
-            && !self.connect_when_resolved(slot, now)
-        {
+        if self.connections[id].phase == Phase::Resolving && !self.connect_when_resolved(id, now) {
             return;
         }
 
-        self.pump(slot, now);
-        let connection = &self.connections[slot];
-        let error = connection.tcp.error();
-        match connection.phase {
+        self.pump(id, now);
+        match self.connections[id].phase {
             Phase::Connecting => {
-                if connection.tcp.state() != tcp::State::SynSent
-                    && connection.tcp.state() != tcp::State::Closed
-                {
-                    let reply = OpenReply {
-                        status: Status::Ok,
-                        local_port: connection.local_port,
-                        mss: connection.tcp.mss(),
-                    };
-                    let owner = connection.owner;
-                    self.connections[slot].phase = Phase::Open;
-                    self.tcp_totals.established += 1;
-                    self.finish_open(owner, &reply);
-                } else if let Some(error) = error {
-                    return self.fail_open(slot, tcp_status(error));
-                } else if now >= connection.deadline {
-                    let _ = self.connections[slot].tcp.abort(&mut self.segment);
-                    return self.fail_open(slot, Status::TimedOut);
-                } else {
+                if !self.finish_connecting(id, now) {
                     return;
                 }
             }
             Phase::Ending => {
-                if connection.tcp.state() == tcp::State::Closed {
-                    self.free(slot);
+                if self.connections[id].tcp.state() == tcp::State::Closed {
+                    self.free(id);
                 }
                 return;
             }
             Phase::Open | Phase::Resolving => {}
         }
 
-        self.deliver(slot);
-        self.pump(slot, now);
+        self.deliver(id);
+        self.pump(id, now);
+        self.end_if_done(id, now);
+    }
 
-        let connection = &self.connections[slot];
+    /// Answers the client's `OPEN` once the handshake is done, or fails it.
+    /// Returns whether the connection is open.
+    fn finish_connecting(&mut self, id: SlotId, now: u64) -> bool {
+        let connection = &self.connections[id];
+        let state = connection.tcp.state();
+
+        if state != tcp::State::SynSent && state != tcp::State::Closed {
+            let reply = OpenReply {
+                status: Status::Ok,
+                local_port: connection.local_port,
+                mss: connection.tcp.mss(),
+            };
+            let owner = connection.owner;
+
+            self.connections[id].phase = Phase::Open;
+            self.tcp_totals.established = self.tcp_totals.established.wrapping_add(1);
+            self.finish_open(owner, &reply);
+            return true;
+        }
+
+        if let Some(error) = connection.tcp.error() {
+            self.fail_open(id, tcp_status(error));
+        } else if now >= connection.deadline {
+            self.connections[id].tcp.abort(&mut self.segment);
+            self.fail_open(id, Status::TimedOut);
+        }
+
+        false
+    }
+
+    /// Ends an open connection that TCP has finished with.
+    fn end_if_done(&mut self, id: SlotId, now: u64) {
+        let connection = &self.connections[id];
         if !connection.active || connection.phase != Phase::Open {
             return;
         }
+
         if let Some(error) = connection.tcp.error() {
-            self.end(slot, tcp_status(error), false);
+            self.end(id, tcp_status(error));
         } else if connection.tcp.at_end() {
             // Everything delivered and the peer closed: close our side too.
-            self.connections[slot].tcp.shutdown();
-            self.end(slot, Status::Ok, false);
-            self.pump(slot, now);
+            self.connections[id].tcp.shutdown();
+            self.end(id, Status::Ok);
+            self.pump(id, now);
         } else if connection.tcp.state() == tcp::State::Closed {
-            self.end(slot, Status::Ok, false);
+            self.end(id, Status::Ok);
         }
     }
 
     /// Delivers received data while the client's queue has room.
-    fn deliver(&mut self, slot: usize) {
+    fn deliver(&mut self, id: SlotId) {
         let mut message = [0u8; MAX_MESSAGE];
-        message[0] = stream::DATA;
+        if let Some(kind) = message.first_mut() {
+            *kind = stream::DATA;
+        }
 
         loop {
-            let connection = &mut self.connections[slot];
+            let connection = &mut self.connections[id];
             connection.blocked = false;
 
             let n = connection.tcp.peek(message.split_at_mut(1).1);
             if n == 0 {
                 return;
             }
-            match user_runtime::send(connection.channel, message.get(..1 + n).unwrap_or(&[]), &[]) {
+
+            let data = message.get(..1 + n).unwrap_or(&[]);
+            match user_runtime::send(connection.channel, data, &[]) {
                 Ok(()) => connection.tcp.consume(n),
                 Err(AxiomError::Busy) => {
                     connection.blocked = true;
@@ -351,7 +483,7 @@ impl Service {
                 }
                 // The client is gone: cancel.
                 Err(_) => {
-                    self.abort(slot);
+                    self.abort(id);
                     return;
                 }
             }
@@ -359,18 +491,18 @@ impl Service {
     }
 
     /// Reads one message the client sent on the connection's channel.
-    pub(crate) fn read_connection(&mut self, slot: usize, now: u64) {
+    pub(super) fn read_connection(&mut self, id: SlotId, now: u64) {
         let mut message = [0u8; MAX_MESSAGE];
         let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let channel = self.connections[slot].channel;
-        let (length, count) = match user_runtime::receive(channel, &mut message, &mut handles) {
-            Ok(received) => received,
+        let channel = self.connections[id].channel;
+        let Ok((length, count)) = user_runtime::receive(channel, &mut message, &mut handles) else {
             // The client closed its end: cancel.
-            Err(_) => return self.abort(slot),
+            self.abort(id);
+            return;
         };
         close_all(handles.get(..count).unwrap_or(&[]));
 
-        let connection = &mut self.connections[slot];
+        let connection = &mut self.connections[id];
         match (message.get(..length), count) {
             (Some([stream::DATA, data @ ..]), 0) if !data.is_empty() => {
                 connection.tcp.send(data);
@@ -380,130 +512,166 @@ impl Service {
                 connection.shut = true;
             }
             _ => {
-                let _ = user_runtime::send(channel, &stream::close(Status::BadRequest), &[]);
-                return self.abort(slot);
+                ignore_failure(user_runtime::send(
+                    channel,
+                    &stream::close(Status::BadRequest),
+                    &[],
+                ));
+                self.abort(id);
+                return;
             }
         }
 
-        self.step_connection(slot, now);
+        self.step_connection(id, now);
     }
 
     /// Ends every connection (a failed device, a lost address).
-    pub(crate) fn end_connections(&mut self, status: Status) {
-        for slot in 0..MAX_CONNECTIONS {
-            let connection = &mut self.connections[slot];
+    pub(super) fn end_connections(&mut self, status: Status) {
+        for id in Connections::ids() {
+            let connection = &mut self.connections[id];
             if !connection.active {
                 continue;
             }
-            // No RST: nothing can be sent.
-            let _ = connection.tcp.abort(&mut self.segment);
-            let phase = connection.phase;
 
-            match phase {
-                Phase::Resolving | Phase::Connecting => self.fail_open(slot, status),
+            // No RST: nothing can be sent.
+            connection.tcp.abort(&mut self.segment);
+
+            match connection.phase {
+                Phase::Resolving | Phase::Connecting => self.fail_open(id, status),
                 Phase::Open => {
-                    self.end(slot, status, true);
-                    self.free(slot);
+                    self.end_now(id, status);
+                    self.free(id);
                 }
-                Phase::Ending => self.free(slot),
+                Phase::Ending => self.free(id),
             }
         }
     }
 
-    /// Cancels the open in progress for client `index` (it disconnected).
-    pub(crate) fn cancel_opens(&mut self, index: usize) {
-        for slot in 0..MAX_CONNECTIONS {
-            let connection = &mut self.connections[slot];
-            if connection.active
-                && connection.owner == index
-                && matches!(connection.phase, Phase::Resolving | Phase::Connecting)
-            {
-                let _ = connection.tcp.abort(&mut self.segment);
-                let _ = user_runtime::close(connection.channel);
-                self.tcp_totals.aborted += 1;
-                self.free(slot);
+    /// Cancels the open in progress for client `client` (it disconnected).
+    pub(super) fn cancel_opens(&mut self, client: usize) {
+        for id in Connections::ids() {
+            let connection = &mut self.connections[id];
+            let opening = matches!(connection.phase, Phase::Resolving | Phase::Connecting);
+            if !connection.active || connection.owner != client || !opening {
+                continue;
             }
+
+            connection.tcp.abort(&mut self.segment);
+            user_runtime::close_quietly(connection.channel);
+            self.tcp_totals.aborted = self.tcp_totals.aborted.wrapping_add(1);
+            self.free(id);
         }
     }
 
     /// The client cancelled: a RST, and the slot freed.
-    fn abort(&mut self, slot: usize) {
-        let connection = &mut self.connections[slot];
+    fn abort(&mut self, id: SlotId) {
+        let connection = &mut self.connections[id];
         if let Some(length) = connection.tcp.abort(&mut self.segment) {
             let remote = connection.remote;
             let segment = self.segment.get(..length).unwrap_or(&[]);
             let now = user_runtime::ticks();
-            let _ = self
-                .stack
-                .session(now, &mut self.device)
-                .send_tcp(remote, segment);
+            ignore_failure(
+                self.stack
+                    .session(now, &mut self.device)
+                    .send_tcp(remote, segment),
+            );
         }
 
-        if self.connections[slot].phase != Phase::Ending {
-            let _ = user_runtime::close(self.connections[slot].channel);
+        let connection = &self.connections[id];
+        if connection.phase != Phase::Ending {
+            user_runtime::close_quietly(connection.channel);
         }
-        self.tcp_totals.aborted += 1;
-        self.free(slot);
+        self.tcp_totals.aborted = self.tcp_totals.aborted.wrapping_add(1);
+        self.free(id);
     }
 
-    /// Sends `CLOSE status` and closes the channel; TCP finishes alone.
-    /// Unless `force`, it waits (retrying every tick) until the client's
-    /// queue has room for the `CLOSE`, so the client always gets it.
-    fn end(&mut self, slot: usize, status: Status, force: bool) {
-        let connection = &mut self.connections[slot];
+    /// Sends `CLOSE status` and closes the channel; TCP finishes alone. If
+    /// the client's queue is full it waits (retrying every tick) for room
+    /// for the `CLOSE`, so the client always gets it.
+    fn end(&mut self, id: SlotId, status: Status) {
+        let connection = &mut self.connections[id];
         if connection.phase == Phase::Ending {
             return;
         }
 
         let sent = user_runtime::send(connection.channel, &stream::close(status), &[]);
-        if sent == Err(AxiomError::Busy) && !force {
+        if sent == Err(AxiomError::Busy) {
             connection.blocked = true;
             return;
         }
 
-        let _ = user_runtime::close(connection.channel);
-        connection.phase = Phase::Ending;
-        connection.blocked = false;
-        match status {
-            Status::Reset => self.tcp_totals.reset += 1,
-            Status::TimedOut => self.tcp_totals.timed_out += 1,
-            _ => {}
+        self.close_channel(id, status);
+    }
+
+    /// Like [`Service::end`], but does not wait for room: the `CLOSE` is
+    /// lost if the client's queue is full.
+    fn end_now(&mut self, id: SlotId, status: Status) {
+        let connection = &self.connections[id];
+        if connection.phase == Phase::Ending {
+            return;
         }
 
-        if self.connections[slot].tcp.state() == tcp::State::Closed {
-            self.free(slot);
+        ignore_failure(user_runtime::send(
+            connection.channel,
+            &stream::close(status),
+            &[],
+        ));
+        self.close_channel(id, status);
+    }
+
+    /// Closes the channel after its `CLOSE`, and frees the slot if TCP is
+    /// done.
+    fn close_channel(&mut self, id: SlotId, status: Status) {
+        let connection = &mut self.connections[id];
+        user_runtime::close_quietly(connection.channel);
+        connection.phase = Phase::Ending;
+        connection.blocked = false;
+
+        if status == Status::Reset {
+            self.tcp_totals.reset = self.tcp_totals.reset.wrapping_add(1);
+        } else if status == Status::TimedOut {
+            self.tcp_totals.timed_out = self.tcp_totals.timed_out.wrapping_add(1);
+        }
+
+        if self.connections[id].tcp.state() == tcp::State::Closed {
+            self.free(id);
         }
     }
 
     /// Answers the client's `OPEN` with a failure and drops the slot.
-    fn fail_open(&mut self, slot: usize, status: Status) {
-        let connection = &self.connections[slot];
+    fn fail_open(&mut self, id: SlotId, status: Status) {
+        let connection = &self.connections[id];
         let owner = connection.owner;
-        let _ = user_runtime::close(connection.channel);
+        user_runtime::close_quietly(connection.channel);
 
-        match status {
-            Status::Refused => self.tcp_totals.refused += 1,
-            Status::TimedOut => self.tcp_totals.timed_out += 1,
-            Status::Reset => self.tcp_totals.reset += 1,
-            _ => {}
+        if status == Status::Refused {
+            self.tcp_totals.refused = self.tcp_totals.refused.wrapping_add(1);
+        } else if status == Status::TimedOut {
+            self.tcp_totals.timed_out = self.tcp_totals.timed_out.wrapping_add(1);
+        } else if status == Status::Reset {
+            self.tcp_totals.reset = self.tcp_totals.reset.wrapping_add(1);
         }
 
-        self.free(slot);
+        self.free(id);
         self.finish_open(owner, &OpenReply::failed(status));
     }
 
+    /// Answers client `owner`'s `OPEN`, if it is still waiting.
     fn finish_open(&mut self, owner: usize, reply: &OpenReply) {
-        if let Some(Some(client)) = self.clients.get_mut(owner)
-            && client.opening
-        {
-            client.opening = false;
-            self.reply(owner, &reply.encode());
+        let Some(Some(client)) = self.clients.get_mut(owner) else {
+            return;
+        };
+        if !matches!(client.activity, Activity::Opening) {
+            return;
         }
+
+        client.activity = Activity::Idle;
+        self.reply(owner, &reply.encode());
     }
 
     /// Frees a slot: its port, and its counters into the totals.
-    fn free(&mut self, slot: usize) {
-        let connection = &mut self.connections[slot];
+    fn free(&mut self, id: SlotId) {
+        let connection = &mut self.connections[id];
         if !connection.active {
             return;
         }
@@ -512,13 +680,22 @@ impl Service {
         self.stack.unbind_tcp(connection.local_port);
 
         let counters = connection.tcp.counters();
-        self.tcp_retired.retransmissions += counters.retransmissions;
-        self.tcp_retired.segments_in += counters.segments_in;
-        self.tcp_retired.segments_out += counters.segments_out;
-        self.tcp_retired.invalid += counters.invalid;
+        self.tcp_retired.retransmissions = self
+            .tcp_retired
+            .retransmissions
+            .wrapping_add(counters.retransmissions);
+        self.tcp_retired.segments_in = self
+            .tcp_retired
+            .segments_in
+            .wrapping_add(counters.segments_in);
+        self.tcp_retired.segments_out = self
+            .tcp_retired
+            .segments_out
+            .wrapping_add(counters.segments_out);
+        self.tcp_retired.invalid = self.tcp_retired.invalid.wrapping_add(counters.invalid);
     }
 
-    pub(crate) fn connections_reply(&self) -> ConnectionsReply {
+    pub(super) fn connections_reply(&self) -> ConnectionsReply {
         let mut counters = self.tcp_totals;
         counters.retransmissions = self.tcp_retired.retransmissions;
         counters.segments_in = self.tcp_retired.segments_in;
@@ -526,16 +703,16 @@ impl Service {
         counters.invalid = self.tcp_retired.invalid;
 
         let mut connections = [None; MAX_CONNECTIONS];
-        for (entry, slot) in connections.iter_mut().zip(&self.connections) {
+        for (entry, slot) in connections.iter_mut().zip(self.connections.iter()) {
             if !slot.active {
                 continue;
             }
 
             let live = slot.tcp.counters();
-            counters.retransmissions += live.retransmissions;
-            counters.segments_in += live.segments_in;
-            counters.segments_out += live.segments_out;
-            counters.invalid += live.invalid;
+            counters.retransmissions = counters.retransmissions.wrapping_add(live.retransmissions);
+            counters.segments_in = counters.segments_in.wrapping_add(live.segments_in);
+            counters.segments_out = counters.segments_out.wrapping_add(live.segments_out);
+            counters.invalid = counters.invalid.wrapping_add(live.invalid);
             *entry = Some(ConnectionEntry {
                 state: state_code(slot.tcp.state()),
                 local_port: slot.local_port,
@@ -550,28 +727,5 @@ impl Service {
             counters,
             connections,
         }
-    }
-}
-
-/// Gives a segment to its connection; returns which, to move it on.
-pub(crate) fn segment_arrives(
-    connections: &mut [Slot; MAX_CONNECTIONS],
-    from: [u8; 4],
-    segment: &tcp::Segment<'_>,
-    now: u64,
-) -> Option<usize> {
-    let slot = connections
-        .iter()
-        .position(|slot| slot.active && slot.tcp.matches(from, segment))?;
-    connections.get_mut(slot)?.tcp.receive(segment, now);
-
-    Some(slot)
-}
-
-fn tcp_status(error: tcp::Error) -> Status {
-    match error {
-        tcp::Error::Refused => Status::Refused,
-        tcp::Error::Reset => Status::Reset,
-        tcp::Error::TimedOut => Status::TimedOut,
     }
 }

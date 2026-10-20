@@ -1,7 +1,7 @@
-//! `netd`: the network service (M20–M21; ADR 0024, ADR 0025). It holds the
-//! kernel's frame handle and runs the protocol layers in user space
-//! (`net-stack`: Ethernet, ARP, IPv4, ICMP, UDP, and the DHCP and DNS
-//! clients), serving clients over channels (`net-protocol`, version 1).
+//! `netd`: the network service. It holds the kernel's frame handle and runs
+//! the protocol layers in user space (`net-stack`: Ethernet, ARP, IPv4,
+//! ICMP, UDP, TCP, and the DHCP and DNS clients), serving clients over
+//! channels (`net-protocol`, version 1).
 //!
 //! - **Grants:** slot 0 is its end of the connect channel (`READ` and
 //!   `WRITE`), slot 1 the `NetDevice` handle (`READ` and `WRITE`, no
@@ -10,8 +10,7 @@
 //! - **Address:** from DHCP. The interface starts unconfigured and takes
 //!   the lease's address, prefix, router, and DNS server; it loses them
 //!   if the lease ends. Until then, pings and lookups are `NotConfigured`.
-//!   Destinations off the local network go through the router (M26, ADR
-//!   0030).
+//!   Destinations off the local network go through the router.
 //! - **Waiting:** one `wait_any` over the device, the connect endpoint, and
 //!   every client without a request in progress, with a timeout at the
 //!   next deadline (DHCP, an ARP or DNS retry, a request's timeout, or a
@@ -26,8 +25,8 @@
 //!   in progress with `DeviceFailed`; the device then leaves the wait set
 //!   (where it would always be ready) and is probed every [`PROBE_TICKS`],
 //!   so a failed device costs no busy loop. Nothing here resets it.
-//! - **TCP** (M22, ADR 0026): up to [`MAX_CONNECTIONS`] connections, each
-//!   on its own channel (see [`connections`]).
+//! - **TCP:** up to [`MAX_CONNECTIONS`] connections, each on its own
+//!   channel (see [`connections`]).
 //! - **Memory:** the service's state is a [`Static`], built constant and
 //!   filled in place: built by value it would take half the 64 KiB stack,
 //!   twice over while copied (there is no heap).
@@ -37,11 +36,12 @@
 
 #![no_std]
 #![no_main]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use net_protocol::{
-    ArpEntry, CONNECT, ConfigReply, ConnectionEntry, ConnectionsReply, MAX_ARP, MAX_CONNECTIONS,
-    MAX_MESSAGE, MAX_PING_DATA, OpenReply, PingReply, Problem, Request, ResolveReply, SeedReply,
-    SeedSource, Status, StatusReply, TcpCounters, TcpState, VERSION,
+    ArpEntry, CONNECT, ConfigReply, MAX_ARP, MAX_CONNECTIONS, MAX_MESSAGE, MAX_PING_DATA,
+    PingReply, Problem, Request, ResolveReply, SeedReply, SeedSource, Status, StatusReply,
+    TcpCounters, VERSION,
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
@@ -52,15 +52,17 @@ use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{Start, Static};
 
+use connections::{Connections, SlotId, Xorshift};
+
 mod connections;
 
 user_runtime::main!(run);
 
 /// Clients served at once: the wait set also holds the device, the
 /// connect endpoint, and the connections' channels.
-pub const MAX_CLIENTS: usize = MAX_WAIT - 2 - MAX_CONNECTIONS;
+const MAX_CLIENTS: usize = MAX_WAIT - 2 - MAX_CONNECTIONS;
 /// Ticks between probes of a failed device.
-pub const PROBE_TICKS: u64 = 100;
+const PROBE_TICKS: u64 = 100;
 /// Tries for a send the device refuses as `Busy`, a tick apart.
 const SEND_ATTEMPTS: u32 = 4;
 /// Frames read per wake, at most: the device's receive buffers.
@@ -70,27 +72,44 @@ const IDENT_BASE: u16 = 0x4e00;
 
 // One query slot per client.
 const _: () = assert!(dns::QUERIES >= MAX_CLIENTS);
+// Every client's slot fits an echo identifier.
+const _: () = assert!(MAX_CLIENTS < 0x100);
+// The wait set has room for every source: the device, the connect endpoint,
+// the clients, and the connections.
+const _: () = assert!(2 + MAX_CLIENTS + MAX_CONNECTIONS <= MAX_WAIT);
+
+/// Whether the device works; a failed one is probed from `probe_at` on.
+#[derive(Clone, Copy)]
+enum Health {
+    Working,
+    Failed { probe_at: u64 },
+}
 
 struct Device {
     handle: Handle,
-    failed: bool,
-    probe_at: u64,
+    health: Health,
 }
 
 impl Device {
+    fn is_failed(&self) -> bool {
+        matches!(self.health, Health::Failed { .. })
+    }
+
     fn fail(&mut self) {
-        if !self.failed {
-            self.failed = true;
-            self.probe_at = user_runtime::ticks() + PROBE_TICKS;
+        if !self.is_failed() {
+            self.health = Health::Failed {
+                probe_at: user_runtime::ticks() + PROBE_TICKS,
+            };
         }
     }
 }
 
 impl Link for Device {
     fn send(&mut self, frame: &[u8]) -> bool {
-        if self.failed {
+        if self.is_failed() {
             return false;
         }
+
         for _ in 0..SEND_ATTEMPTS {
             match user_runtime::net_send(self.handle, frame) {
                 Ok(()) => return true,
@@ -101,6 +120,7 @@ impl Link for Device {
                 }
             }
         }
+
         false
     }
 }
@@ -117,28 +137,91 @@ struct Ping {
     length: usize,
 }
 
+/// The request a client waits on; a client with one is not read again until
+/// it is answered.
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "clients live in a fixed array in a static; there is no heap to box a ping in"
+)]
+enum Activity {
+    Idle,
+    Pinging(Ping),
+    /// A lookup in progress (its query is the resolver's, in the client's
+    /// slot).
+    Resolving,
+    /// An `OPEN` waiting for its connection.
+    Opening,
+}
+
 #[derive(Clone, Copy)]
 struct Client {
     endpoint: Handle,
-    ping: Option<Ping>,
-    /// A lookup in progress (its query is the resolver's, in this slot).
-    resolving: bool,
-    /// An `OPEN` waiting for its connection.
-    opening: bool,
+    activity: Activity,
 }
 
 impl Client {
-    fn busy(&self) -> bool {
-        self.ping.is_some() || self.resolving || self.opening
+    fn is_busy(&self) -> bool {
+        !matches!(self.activity, Activity::Idle)
     }
 }
 
+/// What a wait on the wait set can be ready for.
 #[derive(Clone, Copy)]
 enum Owner {
     Device,
     Entry,
     Client(usize),
-    Connection(usize),
+    Connection(SlotId),
+}
+
+/// The handles one `wait_any` waits on, and what each is for.
+struct WaitSet {
+    handles: [Handle; MAX_WAIT],
+    owners: [Owner; MAX_WAIT],
+    length: usize,
+}
+
+impl WaitSet {
+    fn new() -> Self {
+        Self {
+            handles: [Handle::from_raw(0); MAX_WAIT],
+            owners: [Owner::Entry; MAX_WAIT],
+            length: 0,
+        }
+    }
+
+    /// Adds a source. The sources never exceed [`MAX_WAIT`] (asserted
+    /// above), so none is dropped.
+    fn push(&mut self, handle: Handle, owner: Owner) {
+        let (Some(handle_slot), Some(owner_slot)) = (
+            self.handles.get_mut(self.length),
+            self.owners.get_mut(self.length),
+        ) else {
+            return;
+        };
+
+        *handle_slot = handle;
+        *owner_slot = owner;
+        self.length += 1;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    fn handles(&self) -> &[Handle] {
+        self.handles.get(..self.length).unwrap_or(&[])
+    }
+
+    /// What the source at `index` in [`WaitSet::handles`] is for.
+    fn owner(&self, index: usize) -> Option<Owner> {
+        if index >= self.length {
+            return None;
+        }
+
+        self.owners.get(index).copied()
+    }
 }
 
 struct Service {
@@ -151,13 +234,13 @@ struct Service {
     resolver: Resolver,
     clients: [Option<Client>; MAX_CLIENTS],
     frame: [u8; MAX_FRAME],
-    connections: [connections::Slot; MAX_CONNECTIONS],
+    connections: Connections,
     segment: [u8; tcp::MAX_SEGMENT],
     /// TCP counters kept by the service, and those of freed connections.
     tcp_totals: TcpCounters,
     tcp_retired: TcpCounters,
     /// For TCP's initial sequence numbers and ports.
-    rng: u64,
+    rng: Xorshift,
     /// Where every generator's seed came from (`SEED`).
     seed_source: SeedSource,
 }
@@ -182,36 +265,62 @@ impl Service {
         stack: Stack::unconfigured([0; 6]),
         device: Device {
             handle: Handle::from_raw(0),
-            failed: false,
-            probe_at: 0,
+            health: Health::Working,
         },
         dhcp: dhcp::Client::new([0; 6], 1),
         dhcp_unsent: None,
         resolver: Resolver::new(1),
         clients: [None; MAX_CLIENTS],
         frame: [0; MAX_FRAME],
-        connections: [connections::Slot::EMPTY, connections::Slot::EMPTY],
+        connections: Connections::EMPTY,
         segment: [0; tcp::MAX_SEGMENT],
         tcp_totals: NO_COUNTS,
         tcp_retired: NO_COUNTS,
-        rng: 1,
+        rng: Xorshift::new(1),
         seed_source: SeedSource::Predictable,
     };
 }
 
 static SERVICE: Static<Service> = Static::new(Service::EMPTY);
 
-/// The seed for transaction IDs, ports, and sequence numbers (M24, ADR
-/// 0028): from the kernel's entropy source, or, without one, from the MAC
-/// and the start time, which an observer can predict.
+/// A message from a client, taken at tick `now`: its bytes and the handles
+/// it carried.
+struct Message<'a> {
+    bytes: &'a [u8],
+    handles: &'a [Handle],
+    now: u64,
+}
+
+/// A `RESOLVE` from client `client`, taken at tick `now`.
+struct LookupRequest<'a> {
+    client: usize,
+    name: &'a [u8],
+    timeout: u32,
+    now: u64,
+}
+
+/// An echo reply taken off the wire.
+struct Echo<'a> {
+    from: [u8; 4],
+    ident: u16,
+    seq: u16,
+    ttl: u8,
+    data: &'a [u8],
+}
+
+/// The seed for transaction IDs, ports, and sequence numbers: from the
+/// kernel's entropy source, or, without one, from the MAC and the start
+/// time, which an observer can predict.
 fn seed(mac: [u8; 6]) -> (u64, SeedSource) {
     let mut random = [0u8; 8];
     if user_runtime::random(&mut random).is_ok() {
         return (u64::from_le_bytes(random), SeedSource::Entropy);
     }
-    let mut seed = [0u8; 8];
-    seed[..6].copy_from_slice(&mac);
-    let seed = u64::from_le_bytes(seed) ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+    let [a, b, c, d, e, f] = mac;
+    let from_mac = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+    let seed = from_mac ^ user_runtime::ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
     (seed, SeedSource::Predictable)
 }
 
@@ -225,99 +334,136 @@ fn run(start: &Start) -> u64 {
     let Some(service) = SERVICE.take() else {
         return 4;
     };
-    let (seed, source) = seed(info.mac);
-    // Filled in place: a new `Service` would not fit on the stack.
-    service.seed_source = source;
-    service.device.handle = handle;
-    service.stack.set_mac(info.mac);
-    service.dhcp = dhcp::Client::new(info.mac, seed);
-    service.resolver.reseed(seed.rotate_left(17));
-    service.rng = seed.rotate_left(41) | 1;
-    service.stack.bind(dhcp::CLIENT_PORT);
-    let mut entry_open = true;
-    loop {
-        let now = user_runtime::ticks();
-        if service.device.failed && now >= service.device.probe_at {
-            service.probe();
-        }
-        if !service.device.failed {
-            service.stack.session(now, &mut service.device).poll();
-            let step = service.dhcp.poll(now);
-            service.apply(step);
-            service.flush_dhcp(now);
-            service.send_queries(now);
-            service.run_connections(now);
-        }
-        service.advance(now);
-        if !entry_open && service.clients.iter().all(Option::is_none) {
-            return 0;
-        }
-        // The wait set: the device (unless failed), the connect endpoint,
-        // and every client without a request in progress.
-        let mut set = [Handle::from_raw(0); MAX_WAIT];
-        let mut owners = [Owner::Entry; MAX_WAIT];
-        let mut size = 0;
-        let mut add = |handle: Handle, owner: Owner| {
-            set[size] = handle;
-            owners[size] = owner;
-            size += 1;
-        };
-        if !service.device.failed {
-            add(service.device.handle, Owner::Device);
-        }
-        if entry_open {
-            add(entry, Owner::Entry);
-        }
-        for (index, client) in service.clients.iter().enumerate() {
-            if let Some(client) = client
-                && !client.busy()
-            {
-                add(client.endpoint, Owner::Client(index));
-            }
-        }
-        for (slot, connection) in service.connections.iter().enumerate() {
-            if connection.readable() {
-                add(connection.channel, Owner::Connection(slot));
-            }
-        }
-        let timeout = match service.next_deadline() {
-            Some(deadline) => deadline.saturating_sub(user_runtime::ticks()),
-            None => FOREVER,
-        };
-        if size == 0 {
-            // Only deadlines are left (every client waits, and the device
-            // failed): sleep until the next.
-            user_runtime::sleep(timeout.min(PROBE_TICKS));
-            continue;
-        }
-        let ready = match user_runtime::wait_any(&set[..size], timeout) {
-            Ok(ready) => ready,
-            Err(AxiomError::TimedOut) => continue,
-            Err(_) => return 1,
-        };
-        match owners[ready] {
-            Owner::Device => service.receive_frames(),
-            Owner::Entry => {
-                if !service.accept(entry) {
-                    entry_open = false;
-                }
-            }
-            Owner::Client(index) => service.serve(index),
-            Owner::Connection(slot) => service.read_connection(slot, user_runtime::ticks()),
-        }
-    }
+
+    service.initialize(handle, info.mac);
+
+    service.main_loop(entry)
 }
 
 impl Service {
+    /// Fills the service in place: a new `Service` would not fit on the
+    /// stack.
+    fn initialize(&mut self, handle: Handle, mac: [u8; 6]) {
+        let (seed, source) = seed(mac);
+
+        self.seed_source = source;
+        self.device.handle = handle;
+        self.stack.set_mac(mac);
+        self.dhcp = dhcp::Client::new(mac, seed);
+        self.resolver.reseed(seed.rotate_left(17));
+        self.rng = Xorshift::new(seed.rotate_left(41));
+        self.stack.bind(dhcp::CLIENT_PORT);
+    }
+
+    /// Serves until the connect endpoint's peer is gone and no client is
+    /// left; returns the exit status.
+    fn main_loop(&mut self, entry: Handle) -> u64 {
+        let mut entry = Some(entry);
+
+        loop {
+            self.work(user_runtime::ticks());
+            if entry.is_none() && self.clients.iter().all(Option::is_none) {
+                return 0;
+            }
+
+            let wait = self.wait_set(entry);
+            let timeout = match self.next_deadline() {
+                Some(deadline) => deadline.saturating_sub(user_runtime::ticks()),
+                None => FOREVER,
+            };
+            if wait.is_empty() {
+                // Only deadlines are left (every client waits, and the
+                // device failed): sleep until the next.
+                user_runtime::sleep(timeout.min(PROBE_TICKS));
+                continue;
+            }
+
+            let ready = match user_runtime::wait_any(wait.handles(), timeout) {
+                Ok(ready) => ready,
+                Err(AxiomError::TimedOut) => continue,
+                Err(_) => return 1,
+            };
+            let Some(owner) = wait.owner(ready) else {
+                return 1;
+            };
+
+            match owner {
+                Owner::Device => self.receive_frames(),
+                Owner::Entry => {
+                    if let Some(handle) = entry
+                        && !self.accept(handle)
+                    {
+                        entry = None;
+                    }
+                }
+                Owner::Client(index) => self.serve(index),
+                Owner::Connection(id) => self.read_connection(id, user_runtime::ticks()),
+            }
+        }
+    }
+
+    /// Moves everything that depends on time on: the device probe, ARP,
+    /// DHCP, lookups, connections, and pings.
+    fn work(&mut self, now: u64) {
+        if let Health::Failed { probe_at } = self.device.health
+            && now >= probe_at
+        {
+            self.probe();
+        }
+
+        if !self.device.is_failed() {
+            self.stack.session(now, &mut self.device).poll();
+            let step = self.dhcp.poll(now);
+            self.apply(step);
+            self.flush_dhcp(now);
+            self.send_queries(now);
+            self.run_connections(now);
+        }
+
+        self.advance(now);
+    }
+
+    /// The wait set: the device (unless failed), the connect endpoint (until
+    /// its peer is gone), and every client without a request in progress.
+    fn wait_set(&self, entry: Option<Handle>) -> WaitSet {
+        let mut wait = WaitSet::new();
+
+        if !self.device.is_failed() {
+            wait.push(self.device.handle, Owner::Device);
+        }
+        if let Some(entry) = entry {
+            wait.push(entry, Owner::Entry);
+        }
+
+        for (index, client) in self.clients.iter().enumerate() {
+            if let Some(client) = client
+                && !client.is_busy()
+            {
+                wait.push(client.endpoint, Owner::Client(index));
+            }
+        }
+
+        for id in Connections::ids() {
+            let connection = &self.connections[id];
+            if connection.readable() {
+                wait.push(connection.channel, Owner::Connection(id));
+            }
+        }
+
+        wait
+    }
+
     fn next_deadline(&self) -> Option<u64> {
-        let pings = self
-            .clients
-            .iter()
-            .flatten()
-            .filter_map(|client| client.ping.map(|ping| ping.deadline));
-        let others = match self.device.failed {
-            true => [Some(self.device.probe_at), None, None],
-            false => [
+        let pings = self.clients.iter().flatten().filter_map(|client| {
+            let Activity::Pinging(ping) = client.activity else {
+                return None;
+            };
+
+            Some(ping.deadline)
+        });
+        let others = match self.device.health {
+            Health::Failed { probe_at } => [Some(probe_at), None, None],
+            Health::Working => [
                 self.stack.next_deadline(),
                 Some(self.dhcp.next_deadline()),
                 self.resolver.next_deadline(),
@@ -327,7 +473,8 @@ impl Service {
             .connections
             .iter()
             .filter_map(connections::Slot::next_deadline)
-            .filter(|_| !self.device.failed);
+            .filter(|_| !self.device.is_failed());
+
         pings
             .chain(others.into_iter().flatten())
             .chain(connections)
@@ -353,6 +500,7 @@ impl Service {
     fn handle_frame(&mut self, length: usize) {
         let now = user_runtime::ticks();
         let frame = self.frame.get(..length).unwrap_or(&[]);
+
         match self.stack.session(now, &mut self.device).receive(frame) {
             Event::EchoReply {
                 from,
@@ -361,8 +509,14 @@ impl Service {
                 ttl,
                 data,
             } => {
-                let answered = match_ping(&mut self.clients, from, ident, seq, ttl, data, now);
-                if let Some((index, reply)) = answered {
+                let echo = Echo {
+                    from,
+                    ident,
+                    seq,
+                    ttl,
+                    data,
+                };
+                if let Some((index, reply)) = match_ping(&mut self.clients, &echo, now) {
                     self.reply(index, &reply.encode());
                 }
             }
@@ -377,15 +531,16 @@ impl Service {
                     let step = self.dhcp.receive(data, now);
                     self.apply(step);
                     self.flush_dhcp(now);
-                } else if let Some((slot, outcome)) = self.resolver.receive(
-                    &dns::Received {
-                        from,
-                        source_port,
-                        port: destination_port,
-                        data,
-                    },
-                    now,
-                ) {
+                    return;
+                }
+
+                let received = dns::Received {
+                    from,
+                    source_port,
+                    port: destination_port,
+                    data,
+                };
+                if let Some((slot, outcome)) = self.resolver.receive(&received, now) {
                     self.stack.unbind(destination_port);
                     self.finish_lookup(slot, resolve_reply(outcome));
                 }
@@ -393,9 +548,9 @@ impl Service {
             Event::Segment { from, segment } => {
                 // The segment borrows the frame: hand it over here, and
                 // move the connection on below.
-                let slot = connections::segment_arrives(&mut self.connections, from, &segment, now);
-                if let Some(slot) = slot {
-                    self.step_connection(slot, now);
+                let arrival = connections::Arrival { from, segment, now };
+                if let Some(id) = self.connections.segment_arrives(&arrival) {
+                    self.step_connection(id, now);
                 }
             }
             Event::Handled | Event::Dropped(_) => {}
@@ -424,6 +579,7 @@ impl Service {
             }
             None => {}
         }
+
         if let Some(send) = step.send {
             self.dhcp_unsent = Some(send);
         }
@@ -435,6 +591,7 @@ impl Service {
         let Some(send) = self.dhcp_unsent else {
             return;
         };
+
         let to = match send.to {
             Destination::Broadcast => ipv4::BROADCAST,
             Destination::Server(server) => server,
@@ -444,13 +601,14 @@ impl Service {
             destination_port: dhcp::SERVER_PORT,
             data: send.bytes(),
         };
-        match self
+        let sent = self
             .stack
             .session(now, &mut self.device)
-            .send_udp(to, &datagram)
-        {
+            .send_udp(to, &datagram);
+
+        match sent {
             Ok(Sent::AwaitingArp) => {}
-            _ => self.dhcp_unsent = None,
+            Ok(Sent::Now) | Err(_) => self.dhcp_unsent = None,
         }
     }
 
@@ -461,27 +619,30 @@ impl Service {
             let Some(query) = self.resolver.due(slot, now) else {
                 continue;
             };
+
             let datagram = udp::Datagram {
                 source_port: query.port,
                 destination_port: dns::PORT,
                 data: query.bytes(),
             };
-            match self
+            let sent = self
                 .stack
                 .session(now, &mut self.device)
-                .send_udp(query.server, &datagram)
-            {
+                .send_udp(query.server, &datagram);
+
+            match sent {
                 Ok(Sent::Now) => self.resolver.sent(slot, now),
                 Ok(Sent::AwaitingArp) => {}
                 Err(SendError::NotConfigured) => self.fail_lookup(slot, Status::NotConfigured),
                 // No route to the server, or no ARP answer for it.
                 Err(SendError::NoRoute | SendError::Unreachable) => {
-                    self.fail_lookup(slot, Status::ServerFailure)
+                    self.fail_lookup(slot, Status::ServerFailure);
                 }
                 // Busy or refused: counted as sent, and retried.
                 Err(SendError::Busy | SendError::SendFailed) => self.resolver.sent(slot, now),
             }
         }
+
         while let Some((slot, port)) = self.resolver.expired(now) {
             self.stack.unbind(port);
             self.finish_lookup(slot, ResolveReply::failed(Status::TimedOut, Problem::None));
@@ -496,14 +657,17 @@ impl Service {
         }
     }
 
+    /// Answers the lookup of client `slot`, if it is still waiting.
     fn finish_lookup(&mut self, slot: usize, reply: ResolveReply) {
         let Some(Some(client)) = self.clients.get_mut(slot) else {
             return;
         };
-        if client.resolving {
-            client.resolving = false;
-            self.reply(slot, &reply.encode());
+        if !matches!(client.activity, Activity::Resolving) {
+            return;
         }
+
+        client.activity = Activity::Idle;
+        self.reply(slot, &reply.encode());
     }
 
     /// Takes a connect request on the connect endpoint. False once its
@@ -511,24 +675,24 @@ impl Service {
     fn accept(&mut self, entry: Handle) -> bool {
         let mut message = [0u8; MAX_MESSAGE];
         let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let (length, count) = match user_runtime::receive(entry, &mut message, &mut handles) {
-            Ok(received) => received,
-            Err(_) => return false,
+        let Ok((length, count)) = user_runtime::receive(entry, &mut message, &mut handles) else {
+            return false;
         };
+
         let received = handles.get(..count).unwrap_or(&[]);
-        let free = self.clients.iter().position(Option::is_none);
+        let free = self.clients.iter_mut().find(|slot| slot.is_none());
+
         match (message.get(..length), received, free) {
             (Some([VERSION, CONNECT]), &[endpoint], Some(slot)) => {
-                self.clients[slot] = Some(Client {
+                *slot = Some(Client {
                     endpoint,
-                    ping: None,
-                    resolving: false,
-                    opening: false,
+                    activity: Activity::Idle,
                 });
             }
             // Closing it is the refusal: the client sees PeerClosed.
             _ => close_all(received),
         }
+
         true
     }
 
@@ -537,38 +701,59 @@ impl Service {
         let Some(Some(client)) = self.clients.get(index) else {
             return;
         };
-        let mut message = [0u8; MAX_MESSAGE];
+
+        let mut bytes = [0u8; MAX_MESSAGE];
         let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let (length, count) =
-            match user_runtime::receive(client.endpoint, &mut message, &mut handles) {
-                Ok(received) => received,
-                Err(_) => {
-                    self.disconnect(index);
-                    return;
-                }
-            };
-        let bytes = message.get(..length).unwrap_or(&[]);
-        let now = user_runtime::ticks();
+        let Ok((length, count)) = user_runtime::receive(client.endpoint, &mut bytes, &mut handles)
+        else {
+            self.disconnect(index);
+            return;
+        };
+
+        let message = Message {
+            bytes: bytes.get(..length).unwrap_or(&[]),
+            handles: handles.get(..count).unwrap_or(&[]),
+            now: user_runtime::ticks(),
+        };
+        self.answer(index, &message);
+    }
+
+    /// Answers a client's message, or starts its request.
+    fn answer(&mut self, index: usize, message: &Message<'_>) {
+        let decoded = Request::decode(message.bytes);
+
         // `OPEN` carries exactly one handle: the connection's channel. No
         // other request carries any.
-        if let (Ok(Request::Open { to, port, timeout }), 1) = (Request::decode(bytes), count) {
-            if let Some(reply) = self.start_open(index, handles[0], to, port, timeout, now) {
+        if let (Ok(Request::Open { to, port, timeout }), &[channel]) = (decoded, message.handles) {
+            let open = connections::OpenRequest {
+                client: index,
+                channel,
+                to,
+                port,
+                timeout,
+                now: message.now,
+            };
+            if let Some(reply) = self.start_open(&open) {
                 self.reply(index, &reply.encode());
             }
             return;
         }
-        close_all(handles.get(..count).unwrap_or(&[]));
-        let request = match Request::decode(bytes) {
-            Ok(request) if count == 0 && !matches!(request, Request::Open { .. }) => request,
+
+        close_all(message.handles);
+        let request = match decoded {
+            Ok(request)
+                if message.handles.is_empty() && !matches!(request, Request::Open { .. }) =>
+            {
+                request
+            }
             decoded => {
                 let status = decoded.err().unwrap_or(Status::BadRequest);
-                self.reply(
-                    index,
-                    &net_protocol::refusal(net_protocol::op_of(bytes), status),
-                );
+                let operation = net_protocol::op_of(message.bytes);
+                self.reply(index, &net_protocol::refusal(operation, status));
                 return;
             }
         };
+
         match request {
             Request::Status => {
                 let mut out = [0u8; MAX_MESSAGE];
@@ -576,7 +761,7 @@ impl Service {
                 self.reply(index, out.get(..length).unwrap_or(&[]));
             }
             Request::Config => {
-                let reply = self.config(now);
+                let reply = self.config(message.now);
                 self.reply(index, &reply.encode());
             }
             Request::Ping {
@@ -585,24 +770,34 @@ impl Service {
                 timeout,
                 data,
             } => {
+                let length = data.len().min(MAX_PING_DATA);
                 let mut ping = Ping {
                     to,
                     seq,
-                    deadline: now + u64::from(timeout),
+                    deadline: message.now + u64::from(timeout),
                     sent_at: None,
                     data: [0; MAX_PING_DATA],
-                    length: data.len().min(MAX_PING_DATA),
+                    length,
                 };
-                if let Some(slot) = ping.data.get_mut(..ping.length) {
-                    slot.copy_from_slice(data.get(..ping.length).unwrap_or(&[]));
+                if let (Some(copy), Some(source)) =
+                    (ping.data.get_mut(..length), data.get(..length))
+                {
+                    copy.copy_from_slice(source);
                 }
+
                 if let Some(Some(client)) = self.clients.get_mut(index) {
-                    client.ping = Some(ping);
+                    client.activity = Activity::Pinging(ping);
                 }
-                self.try_ping(index, now);
+                self.try_ping(index, message.now);
             }
             Request::Resolve { timeout, name } => {
-                if let Some(reply) = self.start_lookup(index, name, timeout, now) {
+                let lookup = LookupRequest {
+                    client: index,
+                    name,
+                    timeout,
+                    now: message.now,
+                };
+                if let Some(reply) = self.start_lookup(&lookup) {
                     self.reply(index, &reply.encode());
                 }
             }
@@ -623,48 +818,46 @@ impl Service {
     }
 
     /// Starts a lookup; the reply now if it is answered or refused at once.
-    fn start_lookup(
-        &mut self,
-        index: usize,
-        name: &[u8],
-        timeout: u32,
-        now: u64,
-    ) -> Option<ResolveReply> {
+    fn start_lookup(&mut self, lookup: &LookupRequest<'_>) -> Option<ResolveReply> {
         let failed = |status| Some(ResolveReply::failed(status, Problem::None));
-        let Some(name) = Name::parse(name) else {
+
+        let Some(name) = Name::parse(lookup.name) else {
             return failed(Status::BadRequest);
         };
-        if self.device.failed {
+        if self.device.is_failed() {
             return failed(Status::DeviceFailed);
         }
         if !self.stack.is_configured() {
             return failed(Status::NotConfigured);
         }
+
         let request = dns::Request {
-            slot: index,
+            slot: lookup.client,
             name,
-            timeout: u64::from(timeout),
+            timeout: u64::from(lookup.timeout),
         };
-        match self.resolver.start(&request, now) {
-            Ok(Some(outcome)) => Some(resolve_reply(outcome)),
-            Ok(None) => {
-                let bound = self
-                    .resolver
-                    .port(index)
-                    .is_some_and(|port| self.stack.bind(port));
-                if !bound {
-                    let _ = self.resolver.cancel(index);
-                    return failed(Status::Busy);
-                }
-                if let Some(Some(client)) = self.clients.get_mut(index) {
-                    client.resolving = true;
-                }
-                // Sent on this pass if the server's address is known.
-                self.send_queries(now);
-                None
-            }
-            Err(failure) => Some(resolve_reply(Outcome::Failed(failure))),
+        match self.resolver.start(&request, lookup.now) {
+            Err(failure) => return Some(resolve_reply(Outcome::Failed(failure))),
+            Ok(Some(outcome)) => return Some(resolve_reply(outcome)),
+            Ok(None) => {}
         }
+
+        let bound = self
+            .resolver
+            .port(lookup.client)
+            .is_some_and(|port| self.stack.bind(port));
+        if !bound {
+            self.resolver.cancel(lookup.client);
+            return failed(Status::Busy);
+        }
+
+        if let Some(Some(client)) = self.clients.get_mut(lookup.client) {
+            client.activity = Activity::Resolving;
+        }
+        // Sent on this pass if the server's address is known.
+        self.send_queries(lookup.now);
+
+        None
     }
 
     /// Moves a client's ping on: sends it once its address resolves, or
@@ -673,75 +866,81 @@ impl Service {
         let Some(Some(client)) = self.clients.get_mut(index) else {
             return;
         };
-        let Some(ping) = client.ping.as_mut() else {
+        let Activity::Pinging(ping) = &mut client.activity else {
             return;
         };
         if ping.sent_at.is_some() {
             return;
         }
-        let failure = if self.device.failed {
+
+        let failure = if self.device.is_failed() {
             Some(Status::DeviceFailed)
         } else {
-            let data = ping.data.get(..ping.length).unwrap_or(&[]);
-            let ident = IDENT_BASE + index as u16;
             let echo = PingRequest {
                 to: ping.to,
-                ident,
+                ident: echo_ident(index),
                 seq: ping.seq,
-                data,
+                data: ping.data.get(..ping.length).unwrap_or(&[]),
             };
-            match self.stack.session(now, &mut self.device).ping(&echo) {
+            let sent = self.stack.session(now, &mut self.device).ping(&echo);
+
+            match sent {
                 Ok(Sent::Now) => {
                     ping.sent_at = Some(now);
                     None
                 }
                 Ok(Sent::AwaitingArp) => None,
-                Err(SendError::NotConfigured) => Some(Status::NotConfigured),
-                Err(SendError::NoRoute) => Some(Status::NoRoute),
-                Err(SendError::Unreachable) => Some(Status::Unreachable),
-                Err(SendError::Busy) => Some(Status::Busy),
-                Err(SendError::SendFailed) if self.device.failed => Some(Status::DeviceFailed),
-                Err(SendError::SendFailed) => Some(Status::Busy),
+                Err(error) => Some(ping_status(error, &self.device)),
             }
         };
-        if let Some(status) = failure {
-            let seq = ping.seq;
-            client.ping = None;
-            self.reply(index, &PingReply::failed(status, seq).encode());
-        }
+        let Some(status) = failure else {
+            return;
+        };
+
+        let seq = ping.seq;
+        client.activity = Activity::Idle;
+        self.reply(index, &PingReply::failed(status, seq).encode());
     }
 
     /// Time and device state move every request on: timeouts, a failed
     /// device, addresses resolved or failed.
     fn advance(&mut self, now: u64) {
-        if self.device.failed {
+        if self.device.is_failed() {
             self.end_connections(Status::DeviceFailed);
         }
+
         for index in 0..MAX_CLIENTS {
-            if self.device.failed {
+            if self.device.is_failed() {
                 self.fail_lookup(index, Status::DeviceFailed);
             }
-            let Some(Some(client)) = self.clients.get_mut(index) else {
-                continue;
-            };
-            let Some(ping) = client.ping else {
-                continue;
-            };
-            let status = if self.device.failed {
-                Some(Status::DeviceFailed)
-            } else if now >= ping.deadline {
-                Some(Status::TimedOut)
-            } else {
-                None
-            };
-            match status {
-                Some(status) => {
-                    client.ping = None;
-                    self.reply(index, &PingReply::failed(status, ping.seq).encode());
-                }
-                None => self.try_ping(index, now),
-            }
+            self.advance_ping(index, now);
         }
+    }
+
+    /// Answers client `index`'s ping if it timed out or the device failed;
+    /// otherwise moves it on.
+    fn advance_ping(&mut self, index: usize, now: u64) {
+        let Some(Some(client)) = self.clients.get_mut(index) else {
+            return;
+        };
+        let Activity::Pinging(ping) = client.activity else {
+            return;
+        };
+
+        let failure = if self.device.is_failed() {
+            Some(Status::DeviceFailed)
+        } else if now >= ping.deadline {
+            Some(Status::TimedOut)
+        } else {
+            None
+        };
+        let Some(status) = failure else {
+            self.try_ping(index, now);
+            return;
+        };
+
+        client.activity = Activity::Idle;
+        self.reply(index, &PingReply::failed(status, ping.seq).encode());
     }
 
     /// Checks whether a failed device works again (after a reset by the
@@ -749,29 +948,32 @@ impl Service {
     fn probe(&mut self) {
         match user_runtime::net_receive(self.device.handle, &mut self.frame) {
             Ok(received) => {
-                self.device.failed = false;
+                self.device.health = Health::Working;
                 if let Some(length) = received {
                     self.handle_frame(length);
                 }
             }
-            Err(_) => self.device.probe_at = user_runtime::ticks() + PROBE_TICKS,
+            Err(_) => {
+                self.device.health = Health::Failed {
+                    probe_at: user_runtime::ticks() + PROBE_TICKS,
+                };
+            }
         }
     }
 
     fn status(&self) -> StatusReply {
         let config = self.stack.config();
         let mut arp: [Option<ArpEntry>; MAX_ARP] = [None; MAX_ARP];
-        for (slot, entry) in arp
-            .iter_mut()
-            .zip(self.stack.arp().entries(user_runtime::ticks()))
-        {
+        let entries = self.stack.arp().entries(user_runtime::ticks());
+        for (slot, entry) in arp.iter_mut().zip(entries) {
             *slot = Some(entry);
         }
+
         StatusReply {
             mac: config.mac,
             address: config.address,
             prefix: config.prefix,
-            device_ok: !self.device.failed,
+            device_ok: !self.device.is_failed(),
             counters: self.stack.counters(),
             arp,
         }
@@ -780,6 +982,7 @@ impl Service {
     fn config(&self, now: u64) -> ConfigReply {
         let lease = self.dhcp.lease();
         let none = [0u8; 4];
+
         ConfigReply {
             state: self.dhcp.state(),
             address: self.stack.config().address,
@@ -800,6 +1003,7 @@ impl Service {
         let Some(Some(client)) = self.clients.get(index) else {
             return;
         };
+
         if user_runtime::send(client.endpoint, bytes, &[]).is_err() {
             self.disconnect(index);
         }
@@ -807,76 +1011,108 @@ impl Service {
 
     /// Closes a client's channel and cancels its request.
     fn disconnect(&mut self, index: usize) {
-        if let Some(slot) = self.clients.get_mut(index)
-            && let Some(client) = slot.take()
-        {
-            let _ = user_runtime::close(client.endpoint);
-            if let Some(port) = self.resolver.cancel(index) {
-                self.stack.unbind(port);
-            }
-            self.cancel_opens(index);
+        let Some(slot) = self.clients.get_mut(index) else {
+            return;
+        };
+        let Some(client) = slot.take() else {
+            return;
+        };
+
+        user_runtime::close_quietly(client.endpoint);
+        if let Some(port) = self.resolver.cancel(index) {
+            self.stack.unbind(port);
         }
+        self.cancel_opens(index);
+    }
+}
+
+/// The echo identifier of client `index`'s pings.
+fn echo_ident(index: usize) -> u16 {
+    let offset = u16::try_from(index).unwrap_or(u16::MAX);
+
+    IDENT_BASE.saturating_add(offset)
+}
+
+/// Why a ping could not be sent.
+fn ping_status(error: SendError, device: &Device) -> Status {
+    match error {
+        SendError::NotConfigured => Status::NotConfigured,
+        SendError::NoRoute => Status::NoRoute,
+        SendError::Unreachable => Status::Unreachable,
+        SendError::Busy => Status::Busy,
+        SendError::SendFailed if device.is_failed() => Status::DeviceFailed,
+        SendError::SendFailed => Status::Busy,
     }
 }
 
 /// The client whose ping an echo reply answers, and its reply.
 fn match_ping(
     clients: &mut [Option<Client>; MAX_CLIENTS],
-    from: [u8; 4],
-    ident: u16,
-    seq: u16,
-    ttl: u8,
-    data: &[u8],
+    echo: &Echo<'_>,
     now: u64,
 ) -> Option<(usize, PingReply)> {
-    let index = usize::from(ident.checked_sub(IDENT_BASE)?);
+    let index = usize::from(echo.ident.checked_sub(IDENT_BASE)?);
     let client = clients.get_mut(index)?.as_mut()?;
-    let ping = client.ping?;
+    let Activity::Pinging(ping) = client.activity else {
+        return None;
+    };
     let sent_at = ping.sent_at?;
-    if ping.to != from || ping.seq != seq {
+    if ping.to != echo.from || ping.seq != echo.seq {
         return None;
     }
-    client.ping = None;
-    Some((
-        index,
-        PingReply {
-            status: Status::Ok,
-            seq,
-            ttl,
-            rtt: u32::try_from(now.saturating_sub(sent_at)).unwrap_or(u32::MAX),
-            length: u16::try_from(data.len()).unwrap_or(u16::MAX),
-            matched: ping.data.get(..ping.length) == Some(data),
-        },
-    ))
+
+    client.activity = Activity::Idle;
+    let reply = PingReply {
+        status: Status::Ok,
+        seq: echo.seq,
+        ttl: echo.ttl,
+        rtt: u32::try_from(now.saturating_sub(sent_at)).unwrap_or(u32::MAX),
+        length: u16::try_from(echo.data.len()).unwrap_or(u16::MAX),
+        matched: ping.data.get(..ping.length) == Some(echo.data),
+    };
+
+    Some((index, reply))
 }
 
 fn resolve_reply(outcome: Outcome) -> ResolveReply {
-    match outcome {
-        Outcome::Answered { answer, cached } => ResolveReply {
-            status: Status::Ok,
-            address: answer.address,
-            ttl: answer.ttl,
-            cached,
-            problem: Problem::None,
-        },
-        Outcome::Failed(failure) => {
-            let (status, problem) = match failure {
-                Failure::NotFound => (Status::NotFound, Problem::None),
-                Failure::ServerFailure => (Status::ServerFailure, Problem::None),
-                Failure::NoAddress => (Status::NoAddress, Problem::None),
-                Failure::Truncated => (Status::BadResponse, Problem::Truncated),
-                Failure::Oversized => (Status::BadResponse, Problem::Oversized),
-                Failure::Malformed | Failure::Mismatched => {
-                    (Status::BadResponse, Problem::Malformed)
-                }
+    let failure = match outcome {
+        Outcome::Answered { answer, cached } => {
+            return ResolveReply {
+                status: Status::Ok,
+                address: answer.address,
+                ttl: answer.ttl,
+                cached,
+                problem: Problem::None,
             };
-            ResolveReply::failed(status, problem)
         }
+        Outcome::Failed(failure) => failure,
+    };
+
+    let (status, problem) = match failure {
+        Failure::NotFound => (Status::NotFound, Problem::None),
+        Failure::ServerFailure => (Status::ServerFailure, Problem::None),
+        Failure::NoAddress => (Status::NoAddress, Problem::None),
+        Failure::Truncated => (Status::BadResponse, Problem::Truncated),
+        Failure::Oversized => (Status::BadResponse, Problem::Oversized),
+        Failure::Malformed | Failure::Mismatched => (Status::BadResponse, Problem::Malformed),
+    };
+
+    ResolveReply::failed(status, problem)
+}
+
+/// Closes handles a message carried that nothing will use.
+fn close_all(handles: &[Handle]) {
+    for &handle in handles {
+        user_runtime::close_quietly(handle);
     }
 }
 
-fn close_all(handles: &[Handle]) {
-    for &handle in handles {
-        let _ = user_runtime::close(handle);
-    }
+/// Drops a result whose failure nothing can act on: a send to a peer that
+/// may be gone, a RST for a connection that is ending anyway.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the single, deliberate discard of a failure no caller can act on"
+)]
+fn ignore_failure<T, E>(result: Result<T, E>) {
+    let _ = result;
 }

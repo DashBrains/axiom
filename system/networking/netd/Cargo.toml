@@ -20,3 +20,6 @@ bench = false
 net-protocol = { path = "../../../protocols/network" }
 net-stack = { path = "../stack" }
 user-runtime = { path = "../../../runtime/native" }
+
+[lints]
+workspace = true
