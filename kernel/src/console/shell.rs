@@ -11,7 +11,7 @@
 //! other user thread that has blocked in `read`, until it is reaped or
 //! killed.
 
-use shell_core::{Command, Console, Invocation, Shell};
+use shell_core::{Command, Console, Host, Invocation, Shell};
 
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use abi::{Handle, ObjectKind};
@@ -286,8 +286,11 @@ impl Task for ShellTask {
         } else {
             MAX_BYTES_PER_POLL
         };
-        self.shell
-            .poll(&mut SerialConsole, &mut self.kernel, budget);
+        let mut host = Host {
+            io: &mut SerialConsole,
+            ctx: &mut self.kernel,
+        };
+        self.shell.poll(&mut host, budget);
         false
     }
 }

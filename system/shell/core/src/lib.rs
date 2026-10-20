@@ -12,7 +12,7 @@ mod editor;
 mod session;
 
 pub use command::{
-    Command, Dispatch, Fallback, Invocation, clear, dispatch, dispatch_or, echo, help, split,
+    Command, CommandTable, Dispatch, Fallback, Host, Invocation, clear, echo, help, split,
 };
 pub use editor::{Input, LineEditor};
 pub use session::{Console, Shell};

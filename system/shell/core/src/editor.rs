@@ -12,6 +12,8 @@
 
 use core::fmt::Write;
 
+use crate::command::emit;
+
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7F;
 const ESCAPE: u8 = 0x1B;
@@ -34,7 +36,7 @@ enum State {
     AfterCarriageReturn,
     /// After `ESC`.
     Escape,
-    /// Inside `ESC [`, until a final byte (0x40–0x7E).
+    /// Inside `ESC [`, until a final byte (0x40-0x7E).
     ControlSequence,
     /// After `ESC O`; the next byte ends the sequence.
     SingleShift,
@@ -55,6 +57,7 @@ impl<const N: usize> Default for LineEditor<N> {
 }
 
 impl<const N: usize> LineEditor<N> {
+    /// An editor with an empty line.
     pub const fn new() -> Self {
         Self {
             buffer: [0; N],
@@ -71,8 +74,8 @@ impl<const N: usize> LineEditor<N> {
 
     /// Processes one input byte, writing any echo to `echo`.
     pub fn feed(&mut self, byte: u8, echo: &mut dyn Write) -> Input<'_> {
-        let state = self.state;
-        self.state = State::Normal;
+        let state = core::mem::replace(&mut self.state, State::Normal);
+
         match state {
             State::Escape => {
                 self.state = match byte {
@@ -80,58 +83,75 @@ impl<const N: usize> LineEditor<N> {
                     b'O' => State::SingleShift,
                     _ => State::Normal,
                 };
-                return Input::Pending;
+                Input::Pending
             }
             State::ControlSequence => {
-                if !(0x40..=0x7E).contains(&byte) {
+                let is_final_byte = (0x40..=0x7E).contains(&byte);
+                if !is_final_byte {
                     self.state = State::ControlSequence;
                 }
-                return Input::Pending;
+                Input::Pending
             }
-            State::SingleShift => return Input::Pending,
-            State::AfterCarriageReturn if byte == b'\n' => return Input::Pending,
-            State::AfterCarriageReturn | State::Normal => {}
+            State::SingleShift => Input::Pending,
+            State::AfterCarriageReturn if byte == b'\n' => Input::Pending,
+            State::AfterCarriageReturn | State::Normal => self.edit(byte, echo),
         }
+    }
 
+    /// Applies a byte outside any escape sequence.
+    fn edit(&mut self, byte: u8, echo: &mut dyn Write) -> Input<'_> {
         match byte {
             b'\r' | b'\n' => {
                 if byte == b'\r' {
                     self.state = State::AfterCarriageReturn;
                 }
-                // Echo failures only lose output; editing state stays correct.
-                let _ = echo.write_str("\n");
+                emit(echo, format_args!("\n"));
+
                 return self.submit();
             }
             BACKSPACE | DELETE => {
                 if self.len > 0 {
                     self.len -= 1;
-                    let _ = echo.write_str("\x08 \x08");
+                    emit(echo, format_args!("\x08 \x08"));
                 }
             }
             ESCAPE => self.state = State::Escape,
-            0x20..=0x7E => match self.buffer.get_mut(self.len) {
-                Some(slot) => {
-                    *slot = byte;
-                    self.len += 1;
-                    let _ = echo.write_char(char::from(byte));
-                }
-                None => self.overflowed = true,
-            },
+            0x20..=0x7E => self.insert(byte, echo),
             _ => {}
         }
+
         Input::Pending
     }
 
+    /// Stores a printable byte and echoes it, or marks the line overflowed
+    /// when the buffer is full.
+    fn insert(&mut self, byte: u8, echo: &mut dyn Write) {
+        let Some(slot) = self.buffer.get_mut(self.len) else {
+            self.overflowed = true;
+            return;
+        };
+
+        *slot = byte;
+        self.len += 1;
+        emit(echo, format_args!("{}", char::from(byte)));
+    }
+
+    /// Ends the line: hands it out, or reports that it overflowed, and
+    /// starts an empty one.
     fn submit(&mut self) -> Input<'_> {
         let len = self.len;
         let overflowed = self.overflowed;
         self.len = 0;
         self.overflowed = false;
+
         if overflowed {
             return Input::TooLong;
         }
+
         // Only printable ASCII is ever stored, so this is always valid UTF-8.
-        core::str::from_utf8(&self.buffer[..len]).map_or(Input::Line(""), Input::Line)
+        let line = self.buffer.get(..len).unwrap_or(&[]);
+
+        core::str::from_utf8(line).map_or(Input::Line(""), Input::Line)
     }
 }
 

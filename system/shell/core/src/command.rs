@@ -1,21 +1,34 @@
-//! Static command table and dispatch, plus the generic built-in commands.
+//! Command table and dispatch, plus the generic built-in commands.
 
-use core::fmt::Write;
+use core::fmt::{self, Write};
 
 /// One shell command. `C` is the context handed to handlers (kernel services
 /// in the kernel, a fake in tests).
 pub struct Command<C: 'static> {
+    /// The word that selects the command.
     pub name: &'static str,
     /// One-line description shown by `help <name>`.
     pub summary: &'static str,
+    /// The handler, called with the text after the name.
     pub run: fn(&mut Invocation<'_, C>),
+}
+
+/// What a line runs against: where output goes (or, for a session, the
+/// console it reads and writes) and the context the commands act on.
+pub struct Host<'a, W: ?Sized, C> {
+    /// The output sink or console.
+    pub io: &'a mut W,
+    /// The context handed to command handlers.
+    pub ctx: &'a mut C,
 }
 
 /// Everything a handler may use.
 pub struct Invocation<'a, C: 'static> {
     /// Text after the command name, with leading spaces removed.
     pub args: &'a str,
+    /// Where the command writes; prefer [`Invocation::print`].
     pub out: &'a mut dyn Write,
+    /// The context the session was started with.
     pub ctx: &'a mut C,
     /// The full command table (used by `help`).
     pub commands: &'static [Command<C>],
@@ -28,6 +41,12 @@ impl<C> Invocation<'_, C> {
     pub fn quit(&mut self) {
         self.quit = true;
     }
+
+    /// Writes formatted text to the session's output. A failed write loses
+    /// only text and leaves nothing to recover, so it is ignored.
+    pub fn print(&mut self, args: fmt::Arguments<'_>) {
+        emit(self.out, args);
+    }
 }
 
 /// Runs a line whose name matches no command (for example, by starting a
@@ -35,7 +54,7 @@ impl<C> Invocation<'_, C> {
 /// either, so the shell reports an unknown command.
 pub type Fallback<C> = fn(&mut Invocation<'_, C>, &str) -> bool;
 
-/// Outcome of [`dispatch`].
+/// Outcome of [`CommandTable::dispatch`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dispatch<'a> {
     /// The line was empty or only spaces.
@@ -48,6 +67,66 @@ pub enum Dispatch<'a> {
     Unknown(&'a str),
 }
 
+/// The commands a session runs, and what takes names that match none.
+pub struct CommandTable<C: 'static> {
+    commands: &'static [Command<C>],
+    fallback: Option<Fallback<C>>,
+}
+
+impl<C> CommandTable<C> {
+    /// A table of `commands` with no fallback.
+    pub const fn new(commands: &'static [Command<C>]) -> Self {
+        Self {
+            commands,
+            fallback: None,
+        }
+    }
+
+    /// Sends names that match no command to `fallback` first.
+    pub const fn with_fallback(mut self, fallback: Fallback<C>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// Runs the command named on `line`, if any. Commands take precedence
+    /// over the fallback.
+    pub fn dispatch<'a, 'l>(
+        &self,
+        line: &'l str,
+        host: &mut Host<'a, dyn Write + 'a, C>,
+    ) -> Dispatch<'l> {
+        let Some((name, args)) = split(line) else {
+            return Dispatch::Empty;
+        };
+
+        let mut invocation = Invocation {
+            args,
+            out: &mut *host.io,
+            ctx: &mut *host.ctx,
+            commands: self.commands,
+            quit: false,
+        };
+        let known = match self.commands.iter().find(|command| command.name == name) {
+            Some(command) => {
+                (command.run)(&mut invocation);
+                true
+            }
+            None => self
+                .fallback
+                .is_some_and(|fallback| fallback(&mut invocation, name)),
+        };
+
+        if !known {
+            return Dispatch::Unknown(name);
+        }
+        if invocation.quit {
+            return Dispatch::Quit;
+        }
+
+        Dispatch::Ran
+    }
+}
+
 /// Splits a line into a command name and its arguments. Surrounding spaces
 /// are ignored; spacing inside the arguments is kept.
 pub fn split(line: &str) -> Option<(&str, &str)> {
@@ -55,84 +134,50 @@ pub fn split(line: &str) -> Option<(&str, &str)> {
     if line.is_empty() {
         return None;
     }
+
     Some(match line.split_once(' ') {
         Some((name, args)) => (name, args.trim_start_matches(' ')),
         None => (line, ""),
     })
 }
 
-/// Runs the command named on `line`, if any.
-pub fn dispatch<'l, C>(
-    commands: &'static [Command<C>],
-    line: &'l str,
-    out: &mut dyn Write,
-    ctx: &mut C,
-) -> Dispatch<'l> {
-    dispatch_or(commands, line, out, ctx, None)
-}
-
-/// Runs the command named on `line`; a name that matches no command goes
-/// to `fallback`, if any.
-pub fn dispatch_or<'l, C>(
-    commands: &'static [Command<C>],
-    line: &'l str,
-    out: &mut dyn Write,
-    ctx: &mut C,
-    fallback: Option<Fallback<C>>,
-) -> Dispatch<'l> {
-    let Some((name, args)) = split(line) else {
-        return Dispatch::Empty;
-    };
-    let mut invocation = Invocation {
-        args,
-        out,
-        ctx,
-        commands,
-        quit: false,
-    };
-    match commands.iter().find(|command| command.name == name) {
-        Some(command) => (command.run)(&mut invocation),
-        None => match fallback {
-            Some(fallback) if fallback(&mut invocation, name) => {}
-            _ => return Dispatch::Unknown(name),
-        },
-    }
-    if invocation.quit {
-        Dispatch::Quit
-    } else {
-        Dispatch::Ran
-    }
+/// Writes `args` to `out`, ignoring a failed write: output only loses text
+/// and nothing can recover it.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the single, deliberate discard of an output failure nothing can act on"
+)]
+pub(crate) fn emit(out: &mut dyn Write, args: fmt::Arguments<'_>) {
+    let _ = out.write_fmt(args);
 }
 
 /// `help`: lists command names; `help <name>` describes one command.
 pub fn help<C>(inv: &mut Invocation<'_, C>) {
-    // Output errors only lose text; there is nothing to recover.
     if inv.args.is_empty() {
         for (index, command) in inv.commands.iter().enumerate() {
             let separator = if index == 0 { "" } else { "  " };
-            let _ = write!(inv.out, "{separator}{}", command.name);
+            inv.print(format_args!("{separator}{}", command.name));
         }
-        let _ = writeln!(inv.out);
+        inv.print(format_args!("\n"));
         return;
     }
-    match inv.commands.iter().find(|command| command.name == inv.args) {
-        Some(command) => {
-            let _ = writeln!(inv.out, "{}: {}", command.name, command.summary);
-        }
-        None => {
-            let _ = writeln!(inv.out, "help: no command named {}", inv.args);
-        }
+
+    let name = inv.args;
+    match inv.commands.iter().find(|command| command.name == name) {
+        Some(command) => inv.print(format_args!("{}: {}\n", command.name, command.summary)),
+        None => inv.print(format_args!("help: no command named {name}\n")),
     }
 }
 
 /// `echo <text>`: prints its arguments.
 pub fn echo<C>(inv: &mut Invocation<'_, C>) {
-    let _ = writeln!(inv.out, "{}", inv.args);
+    let text = inv.args;
+    inv.print(format_args!("{text}\n"));
 }
 
 /// `clear`: clears an ANSI terminal and homes the cursor.
 pub fn clear<C>(inv: &mut Invocation<'_, C>) {
-    let _ = inv.out.write_str("\x1b[2J\x1b[H");
+    inv.print(format_args!("\x1b[2J\x1b[H"));
 }
 
 #[cfg(test)]
@@ -143,6 +188,25 @@ mod tests {
     struct Counter {
         calls: u32,
         last_args: String,
+    }
+
+    /// A table's output and context, run against one line at a time.
+    #[derive(Default)]
+    struct Rig {
+        out: String,
+        ctx: Counter,
+    }
+
+    impl Rig {
+        fn dispatch<'l>(&mut self, table: &CommandTable<Counter>, line: &'l str) -> Dispatch<'l> {
+            let out: &mut dyn Write = &mut self.out;
+            let mut host = Host {
+                io: out,
+                ctx: &mut self.ctx,
+            };
+
+            table.dispatch(line, &mut host)
+        }
     }
 
     fn count(inv: &mut Invocation<'_, Counter>) {
@@ -173,12 +237,14 @@ mod tests {
         },
     ];
 
-    fn run(line: &str) -> (String, Counter, bool) {
-        let mut out = String::new();
-        let mut ctx = Counter::default();
-        let known = dispatch(&COMMANDS, line, &mut out, &mut ctx)
-            != Dispatch::Unknown(split(line).unwrap_or(("", "")).0);
-        (out, ctx, known)
+    const TABLE: CommandTable<Counter> = CommandTable::new(&COMMANDS);
+
+    /// Runs `line` against the full table and returns its output.
+    fn output_of(line: &str) -> String {
+        let mut rig = Rig::default();
+        rig.dispatch(&TABLE, line);
+
+        rig.out
     }
 
     #[test]
@@ -192,33 +258,32 @@ mod tests {
 
     #[test]
     fn empty_and_unknown_lines() {
-        let mut out = String::new();
-        let mut ctx = Counter::default();
-        assert_eq!(
-            dispatch(&COMMANDS, "   ", &mut out, &mut ctx),
-            Dispatch::Empty
-        );
-        assert_eq!(
-            dispatch(&COMMANDS, "frob x", &mut out, &mut ctx),
-            Dispatch::Unknown("frob")
-        );
-        assert_eq!(out, "");
-        assert_eq!(ctx.calls, 0);
+        let mut rig = Rig::default();
+
+        assert_eq!(rig.dispatch(&TABLE, "   "), Dispatch::Empty);
+        assert_eq!(rig.dispatch(&TABLE, "frob x"), Dispatch::Unknown("frob"));
+        assert_eq!(rig.out, "");
+        assert_eq!(rig.ctx.calls, 0);
     }
 
     #[test]
     fn commands_match_whole_names_only() {
-        let (_, ctx, known) = run("counter");
-        assert!(!known);
-        assert_eq!(ctx.calls, 0);
+        let mut rig = Rig::default();
+
+        assert_eq!(
+            rig.dispatch(&TABLE, "counter"),
+            Dispatch::Unknown("counter")
+        );
+        assert_eq!(rig.ctx.calls, 0);
     }
 
     #[test]
     fn handler_receives_args_and_context() {
-        let (_, ctx, known) = run("count  a b");
-        assert!(known);
-        assert_eq!(ctx.calls, 1);
-        assert_eq!(ctx.last_args, "a b");
+        let mut rig = Rig::default();
+
+        assert_eq!(rig.dispatch(&TABLE, "count  a b"), Dispatch::Ran);
+        assert_eq!(rig.ctx.calls, 1);
+        assert_eq!(rig.ctx.last_args, "a b");
     }
 
     fn quit(inv: &mut Invocation<'_, Counter>) {
@@ -226,13 +291,13 @@ mod tests {
     }
 
     fn fallback(inv: &mut Invocation<'_, Counter>, name: &str) -> bool {
-        if name == "prog" {
-            inv.ctx.calls += 10;
-            inv.ctx.last_args = inv.args.to_string();
-            true
-        } else {
-            false
+        if name != "prog" {
+            return false;
         }
+
+        inv.ctx.calls += 10;
+        inv.ctx.last_args = inv.args.to_string();
+        true
     }
 
     static QUITTING: [Command<Counter>; 1] = [Command {
@@ -243,60 +308,49 @@ mod tests {
 
     #[test]
     fn a_command_can_end_the_session() {
-        let mut out = String::new();
-        let mut ctx = Counter::default();
+        let mut rig = Rig::default();
+
         assert_eq!(
-            dispatch(&QUITTING, "exit", &mut out, &mut ctx),
+            rig.dispatch(&CommandTable::new(&QUITTING), "exit"),
             Dispatch::Quit
         );
-        assert_eq!(
-            dispatch(&COMMANDS, "count", &mut out, &mut ctx),
-            Dispatch::Ran
-        );
+        assert_eq!(rig.dispatch(&TABLE, "count"), Dispatch::Ran);
     }
 
     #[test]
     fn unknown_names_go_to_the_fallback() {
-        let mut out = String::new();
-        let mut ctx = Counter::default();
-        assert_eq!(
-            dispatch_or(&COMMANDS, "prog  a b", &mut out, &mut ctx, Some(fallback)),
-            Dispatch::Ran
-        );
-        assert_eq!((ctx.calls, ctx.last_args.as_str()), (10, "a b"));
-        assert_eq!(
-            dispatch_or(&COMMANDS, "other", &mut out, &mut ctx, Some(fallback)),
-            Dispatch::Unknown("other")
-        );
+        let table = CommandTable::new(&COMMANDS).with_fallback(fallback);
+        let mut rig = Rig::default();
+
+        assert_eq!(rig.dispatch(&table, "prog  a b"), Dispatch::Ran);
+        assert_eq!((rig.ctx.calls, rig.ctx.last_args.as_str()), (10, "a b"));
+        assert_eq!(rig.dispatch(&table, "other"), Dispatch::Unknown("other"));
+
         // Commands take precedence over the fallback.
-        assert_eq!(
-            dispatch_or(&COMMANDS, "count", &mut out, &mut ctx, Some(fallback)),
-            Dispatch::Ran
-        );
-        assert_eq!(ctx.calls, 11);
+        assert_eq!(rig.dispatch(&table, "count"), Dispatch::Ran);
+        assert_eq!(rig.ctx.calls, 11);
     }
 
     #[test]
     fn help_lists_names_in_table_order() {
-        let (out, _, _) = run("help");
-        assert_eq!(out, "help  echo  clear  count\n");
+        assert_eq!(output_of("help"), "help  echo  clear  count\n");
     }
 
     #[test]
     fn help_describes_one_command() {
-        assert_eq!(run("help echo").0, "echo: print text\n");
-        assert_eq!(run("help nope").0, "help: no command named nope\n");
+        assert_eq!(output_of("help echo"), "echo: print text\n");
+        assert_eq!(output_of("help nope"), "help: no command named nope\n");
     }
 
     #[test]
     fn echo_prints_args() {
-        assert_eq!(run("echo hello").0, "hello\n");
-        assert_eq!(run("echo").0, "\n");
-        assert_eq!(run("echo a  b").0, "a  b\n");
+        assert_eq!(output_of("echo hello"), "hello\n");
+        assert_eq!(output_of("echo"), "\n");
+        assert_eq!(output_of("echo a  b"), "a  b\n");
     }
 
     #[test]
     fn clear_emits_ansi_sequence() {
-        assert_eq!(run("clear").0, "\x1b[2J\x1b[H");
+        assert_eq!(output_of("clear"), "\x1b[2J\x1b[H");
     }
 }

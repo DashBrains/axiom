@@ -6,3 +6,6 @@ publish.workspace = true
 description = "Hardware-independent Axiom shell logic: console contract, line editor, command dispatch"
 
 [dependencies]
+
+[lints]
+workspace = true
