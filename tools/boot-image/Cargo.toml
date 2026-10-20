@@ -7,3 +7,6 @@ description = "Host tool that wraps the Axiom kernel ELF into a UEFI disk image"
 
 [dependencies]
 bootloader = { version = "=0.11.17", default-features = false, features = ["uefi"] }
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
-//! The disposable test data disk (M13; ADR 0016): a fixture that the host
-//! tool writes and the kernel's `block` test case reads back.
+//! The disposable test data disk: a fixture that the host tool writes and
+//! the kernel's `block` test case reads back.
 //!
 //! - **Sector 0:** a header: magic `AXIOM-DATA-DISK\0`, version `u32` = 1,
 //!   reserved `u32` = 0, sector count `u64`, first scratch sector `u64`; the
@@ -13,6 +13,7 @@
 
 #![no_std]
 
+/// Bytes per sector.
 pub const SECTOR_SIZE: usize = 512;
 /// 1 MiB.
 pub const SECTORS: u64 = 2048;
@@ -26,21 +27,38 @@ pub const SERIAL: &[u8] = b"axiom-data";
 /// The expected contents of sector `number`.
 pub fn sector(number: u64, out: &mut [u8; SECTOR_SIZE]) {
     out.fill(0);
+
     if number == 0 {
-        out[..16].copy_from_slice(&MAGIC);
-        out[16..20].copy_from_slice(&VERSION.to_le_bytes());
-        out[24..32].copy_from_slice(&SECTORS.to_le_bytes());
-        out[32..40].copy_from_slice(&SCRATCH_START.to_le_bytes());
+        write_header(out);
         return;
     }
     if number >= SCRATCH_START {
         return;
     }
+
+    write_pattern(number, out);
+}
+
+fn write_header(out: &mut [u8; SECTOR_SIZE]) {
+    out[..16].copy_from_slice(&MAGIC);
+    out[16..20].copy_from_slice(&VERSION.to_le_bytes());
+    out[24..32].copy_from_slice(&SECTORS.to_le_bytes());
+    out[32..40].copy_from_slice(&SCRATCH_START.to_le_bytes());
+}
+
+/// The sector's number, then bytes mixed from the number and the position,
+/// so no two sectors match and a misplaced read shows.
+fn write_pattern(number: u64, out: &mut [u8; SECTOR_SIZE]) {
     out[..8].copy_from_slice(&number.to_le_bytes());
-    for (index, byte) in out.iter_mut().enumerate().skip(8) {
-        let mixed =
-            (number as u32).wrapping_mul(0x9e37_79b9) ^ (index as u32).wrapping_mul(0x85eb_ca6b);
-        *byte = (mixed >> 13) as u8;
+
+    let [low0, low1, low2, low3, ..] = number.to_le_bytes();
+    let seed = u32::from_le_bytes([low0, low1, low2, low3]);
+
+    for (index, byte) in (0u32..).zip(out.iter_mut()).skip(8) {
+        let mixed = seed.wrapping_mul(0x9e37_79b9) ^ index.wrapping_mul(0x85eb_ca6b);
+        let [mixed_byte, ..] = (mixed >> 13).to_le_bytes();
+
+        *byte = mixed_byte;
     }
 }
 
@@ -51,45 +69,8 @@ pub fn is_header(bytes: &[u8; SECTOR_SIZE]) -> bool {
     *bytes == expected
 }
 
-#[cfg(test)]
-mod tests {
-    extern crate std;
-    use std::collections::HashSet;
-    use std::vec::Vec;
-
-    use super::*;
-
-    #[test]
-    fn every_data_sector_is_distinct_and_numbered() {
-        let mut seen = HashSet::new();
-        let mut bytes = [0u8; SECTOR_SIZE];
-        for number in 1..SCRATCH_START {
-            sector(number, &mut bytes);
-            assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), number);
-            assert!(seen.insert(bytes.to_vec()), "sector {number} repeats");
-        }
-    }
-
-    #[test]
-    fn header_and_scratch() {
-        let mut bytes = [0u8; SECTOR_SIZE];
-        sector(0, &mut bytes);
-        assert!(is_header(&bytes));
-        bytes[3] ^= 1;
-        assert!(!is_header(&bytes));
-        sector(SCRATCH_START, &mut bytes);
-        assert!(bytes.iter().all(|&b| b == 0));
-        sector(SECTORS - 1, &mut bytes);
-        assert!(bytes.iter().all(|&b| b == 0));
-        let mut one = [0u8; SECTOR_SIZE];
-        sector(1, &mut one);
-        let ones: Vec<u8> = one.to_vec();
-        assert_ne!(ones, [0u8; SECTOR_SIZE].to_vec());
-    }
-}
-
-/// The FAT32 data volume (M14; ADR 0017): what `tools/mkfatdisk` builds,
-/// and what the kernel's file-system cases expect to read.
+/// The FAT32 data volume: what `tools/mkfatdisk` builds, and what the
+/// kernel's file-system cases expect to read.
 pub mod fat {
     /// 34 MiB: a whole-disk FAT32 volume just above the 65,525-cluster
     /// minimum with 512-byte clusters.
@@ -115,9 +96,16 @@ pub mod fat {
     pub const FRAGMENT_HALF: usize = 3_000;
     pub const BETWEEN_LEN: usize = 2_000;
 
+    /// The low byte of `value`: the truncation is the point.
+    const fn low_byte(value: usize) -> u8 {
+        let [low, ..] = value.to_le_bytes();
+
+        low
+    }
+
     /// A byte of a seeded pattern; every file's pattern differs.
     pub const fn pattern(seed: u8, index: usize) -> u8 {
-        (index as u8).wrapping_mul(31).wrapping_add(seed) ^ (index >> 9) as u8
+        low_byte(index).wrapping_mul(31).wrapping_add(seed) ^ low_byte(index >> 9)
     }
 
     pub const BIG_SEED: u8 = 1;
@@ -150,4 +138,50 @@ pub mod fat {
         "docs",
         "bin",
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn every_data_sector_is_distinct_and_numbered() {
+        let mut seen = HashSet::new();
+        let mut bytes = [0u8; SECTOR_SIZE];
+
+        for number in 1..SCRATCH_START {
+            sector(number, &mut bytes);
+
+            assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), number);
+            assert!(seen.insert(bytes.to_vec()), "sector {number} repeats");
+        }
+    }
+
+    #[test]
+    fn the_header_is_recognized_and_a_changed_byte_is_not() {
+        let mut bytes = [0u8; SECTOR_SIZE];
+        sector(0, &mut bytes);
+        assert!(is_header(&bytes));
+
+        bytes[3] ^= 1;
+        assert!(!is_header(&bytes));
+    }
+
+    #[test]
+    fn the_scratch_sectors_are_zero_and_the_data_sectors_are_not() {
+        let mut bytes = [0u8; SECTOR_SIZE];
+
+        sector(SCRATCH_START, &mut bytes);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+
+        sector(SECTORS - 1, &mut bytes);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+
+        sector(1, &mut bytes);
+        assert!(bytes.iter().any(|&byte| byte != 0));
+    }
 }

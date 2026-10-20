@@ -6,21 +6,37 @@ use std::process::ExitCode;
 
 use mkdatadisk::{SECTOR_SIZE, SECTORS, sector};
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+/// The usage line's one argument: the output path, and nothing after it.
+fn output_path(mut args: impl Iterator<Item = String>) -> Option<String> {
     let (Some(output), None) = (args.next(), args.next()) else {
-        eprintln!("usage: mkdatadisk <output>");
-        return ExitCode::FAILURE;
+        return None;
     };
-    let mut image = Vec::with_capacity(SECTORS as usize * SECTOR_SIZE);
+
+    Some(output)
+}
+
+fn disk_image() -> Vec<u8> {
+    let mut image = Vec::new();
     let mut bytes = [0u8; SECTOR_SIZE];
+
     for number in 0..SECTORS {
         sector(number, &mut bytes);
         image.extend_from_slice(&bytes);
     }
-    if let Err(error) = std::fs::write(&output, &image) {
+
+    image
+}
+
+fn main() -> ExitCode {
+    let Some(output) = output_path(std::env::args().skip(1)) else {
+        eprintln!("usage: mkdatadisk <output>");
+        return ExitCode::FAILURE;
+    };
+
+    if let Err(error) = std::fs::write(&output, disk_image()) {
         eprintln!("mkdatadisk: {output}: {error}");
         return ExitCode::FAILURE;
     }
+
     ExitCode::SUCCESS
 }

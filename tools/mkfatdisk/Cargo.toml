@@ -15,3 +15,6 @@ fat32 = { path = "../../system/filesystem/fat32" }
 
 [dev-dependencies]
 vfs = { path = "../../system/filesystem/vfs" }
+
+[lints]
+workspace = true
