@@ -1112,7 +1112,10 @@ mod tests {
         assert_eq!(AxiomError::TimedOut.to_string(), "timed out");
     }
 
-    fn civil(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> time::Civil {
+    fn civil(date: (u16, u8, u8), time_of_day: (u8, u8, u8)) -> time::Civil {
+        let (year, month, day) = date;
+        let (hour, minute, second) = time_of_day;
+
         time::Civil {
             year,
             month,
@@ -1126,15 +1129,15 @@ mod tests {
     #[test]
     fn civil_time_matches_known_unix_times() {
         let known = [
-            (civil(1970, 1, 1, 0, 0, 0), 0),
-            (civil(1970, 1, 1, 0, 0, 1), 1),
-            (civil(1970, 12, 31, 23, 59, 59), 31_535_999),
-            (civil(2000, 2, 29, 0, 0, 0), 951_782_400),
-            (civil(2000, 3, 1, 0, 0, 0), 951_868_800),
-            (civil(2024, 2, 29, 12, 0, 0), 1_709_208_000),
-            (civil(2038, 1, 19, 3, 14, 8), 2_147_483_648),
-            (civil(2100, 3, 1, 0, 0, 0), 4_107_542_400),
-            (civil(9999, 12, 31, 23, 59, 59), 253_402_300_799),
+            (civil((1970, 1, 1), (0, 0, 0)), 0),
+            (civil((1970, 1, 1), (0, 0, 1)), 1),
+            (civil((1970, 12, 31), (23, 59, 59)), 31_535_999),
+            (civil((2000, 2, 29), (0, 0, 0)), 951_782_400),
+            (civil((2000, 3, 1), (0, 0, 0)), 951_868_800),
+            (civil((2024, 2, 29), (12, 0, 0)), 1_709_208_000),
+            (civil((2038, 1, 19), (3, 14, 8)), 2_147_483_648),
+            (civil((2100, 3, 1), (0, 0, 0)), 4_107_542_400),
+            (civil((9999, 12, 31), (23, 59, 59)), 253_402_300_799),
         ];
         for (date, seconds) in known {
             assert_eq!(date.to_unix(), Some(seconds), "{date}");
@@ -1144,7 +1147,7 @@ mod tests {
         assert_eq!(time::Civil::from_unix(253_402_300_800), None);
         assert_eq!(time::Civil::from_unix(u64::MAX), None);
         assert_eq!(
-            civil(2024, 2, 29, 12, 0, 5).to_string(),
+            civil((2024, 2, 29), (12, 0, 5)).to_string(),
             "2024-02-29 12:00:05"
         );
     }
@@ -1157,7 +1160,7 @@ mod tests {
             for month in 1..=12u8 {
                 for day in 1..=time::days_in_month(year, month) {
                     for (hour, minute, second) in [(0, 0, 0), (13, 37, 42), (23, 59, 59)] {
-                        let date = civil(year, month, day, hour, minute, second);
+                        let date = civil((year, month, day), (hour, minute, second));
                         let seconds = expected
                             + u64::from(hour) * 3600
                             + u64::from(minute) * 60
@@ -1176,19 +1179,19 @@ mod tests {
         assert!(time::is_leap_year(2000) && time::is_leap_year(2024));
         assert!(!time::is_leap_year(1900) && !time::is_leap_year(2100));
         for date in [
-            civil(1969, 12, 31, 23, 59, 59),
-            civil(10_000, 1, 1, 0, 0, 0),
-            civil(2024, 0, 1, 0, 0, 0),
-            civil(2024, 13, 1, 0, 0, 0),
-            civil(2024, 1, 0, 0, 0, 0),
-            civil(2024, 1, 32, 0, 0, 0),
-            civil(2024, 4, 31, 0, 0, 0),
-            civil(2023, 2, 29, 0, 0, 0),
-            civil(2100, 2, 29, 0, 0, 0),
-            civil(2024, 2, 30, 0, 0, 0),
-            civil(2024, 1, 1, 24, 0, 0),
-            civil(2024, 1, 1, 0, 60, 0),
-            civil(2024, 1, 1, 0, 0, 60),
+            civil((1969, 12, 31), (23, 59, 59)),
+            civil((10_000, 1, 1), (0, 0, 0)),
+            civil((2024, 0, 1), (0, 0, 0)),
+            civil((2024, 13, 1), (0, 0, 0)),
+            civil((2024, 1, 0), (0, 0, 0)),
+            civil((2024, 1, 32), (0, 0, 0)),
+            civil((2024, 4, 31), (0, 0, 0)),
+            civil((2023, 2, 29), (0, 0, 0)),
+            civil((2100, 2, 29), (0, 0, 0)),
+            civil((2024, 2, 30), (0, 0, 0)),
+            civil((2024, 1, 1), (24, 0, 0)),
+            civil((2024, 1, 1), (0, 60, 0)),
+            civil((2024, 1, 1), (0, 0, 60)),
         ] {
             assert_eq!(date.to_unix(), None, "{date:?}");
         }
