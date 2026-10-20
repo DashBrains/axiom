@@ -9,6 +9,7 @@
 
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, ObjectKind, Rights};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{check_user_range, user_handle, with_own_handles};
@@ -38,7 +39,7 @@ pub(crate) fn spawn(
 ) -> Result<u64, AxiomError> {
     let file = user_handle(file)?;
     let node = with_own_handles(caller, |arena, handles| {
-        let id = handles.get(file, ObjectKind::File, Rights::READ)?;
+        let id = handles.get(file, Access::new(ObjectKind::File, Rights::READ))?;
         match arena.get(id).map_err(arena_error)? {
             Object::File(description) => Ok(description.node()),
             _ => Err(AxiomError::WrongKind),
@@ -94,7 +95,7 @@ pub(crate) fn spawn(
     drop(image);
     let handle = with_own_handles(caller, |arena, handles| {
         start_locked(arena, child)?;
-        handles.insert(ObjectKind::Process, PROCESS_RIGHTS, child)
+        handles.insert(Access::new(ObjectKind::Process, PROCESS_RIGHTS), child)
     });
     match handle {
         Ok(handle) => Ok(u64::from(handle.to_raw())),
@@ -111,12 +112,12 @@ pub(crate) fn spawn(
 pub(crate) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(process)?;
     with_own_handles(caller, |_, handles| {
-        handles.get(handle, ObjectKind::Process, Rights::READ)
+        handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))
     })?;
     check_user_range(pointer, ExitStatus::SIZE as u64, true)?;
     loop {
         let outcome = with_own_handles(caller, |arena, handles| {
-            let id = handles.get(handle, ObjectKind::Process, Rights::READ)?;
+            let id = handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))?;
             poll(arena, id)
         })?;
         match outcome {

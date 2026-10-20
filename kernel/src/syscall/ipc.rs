@@ -10,6 +10,7 @@
 use abi::channel::{ENDPOINT_RIGHTS, FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
 use abi::process::Grant;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{check_user_range, user_handle, with_own_handles};
@@ -30,14 +31,14 @@ pub(crate) fn channel(caller: ObjectId) -> Result<u64, AxiomError> {
                 let _ = arena.release(first);
                 let _ = arena.release(second);
             };
-        let a = match handles.insert(ObjectKind::Channel, ENDPOINT_RIGHTS, first) {
+        let a = match handles.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), first) {
             Ok(handle) => handle,
             Err(error) => {
                 undo(arena);
                 return Err(error);
             }
         };
-        match handles.insert(ObjectKind::Channel, ENDPOINT_RIGHTS, second) {
+        match handles.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), second) {
             Ok(b) => Ok(u64::from(a.to_raw()) | (u64::from(b.to_raw()) << 32)),
             Err(error) => {
                 let _ = handles.close(a);
@@ -59,7 +60,7 @@ pub(crate) fn send(
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
     with_own_handles(caller, |_, handles| {
-        handles.get(endpoint, ObjectKind::Channel, Rights::WRITE)
+        handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))
     })?;
     let length = usize::try_from(length)
         .ok()
@@ -96,7 +97,7 @@ pub(crate) fn send(
     }
 
     with_own_handles(caller, |arena, handles| {
-        let id = handles.get(endpoint, ObjectKind::Channel, Rights::WRITE)?;
+        let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))?;
         let peer = match arena.get(id).map_err(arena_error)? {
             Object::Channel(endpoint) => endpoint.peer(),
             _ => return Err(AxiomError::WrongKind),
@@ -181,7 +182,7 @@ pub(crate) fn receive(
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
     with_own_handles(caller, |_, handles| {
-        handles.get(endpoint, ObjectKind::Channel, Rights::READ)
+        handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::READ))
     })?;
     let count = usize::try_from(handle_count)
         .ok()
@@ -198,7 +199,7 @@ pub(crate) fn receive(
     let slot = scheduler::current_slot();
     loop {
         let taken = with_own_handles(caller, |arena, handles| {
-            let id = handles.get(endpoint, ObjectKind::Channel, Rights::READ)?;
+            let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::READ))?;
             let (peer, front) = match arena.get(id).map_err(arena_error)? {
                 Object::Channel(endpoint) => (endpoint.peer(), endpoint.queue().front().copied()),
                 _ => return Err(AxiomError::WrongKind),
@@ -219,7 +220,7 @@ pub(crate) fn receive(
             // All or nothing: the message's references move into the table.
             let mut received = [Handle::from_raw(0); MAX_HANDLES];
             for (index, transfer) in message.handles().iter().enumerate() {
-                match handles.insert(transfer.kind, transfer.rights, transfer.id) {
+                match handles.insert(Access::new(transfer.kind, transfer.rights), transfer.id) {
                     Ok(handle) => {
                         if let Some(slot) = received.get_mut(index) {
                             *slot = handle;
@@ -328,7 +329,7 @@ pub(crate) fn wait_any(
                 if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
                     return Err(AxiomError::WrongKind);
                 }
-                *id = handles.get(handle, kind, Rights::READ)?;
+                *id = handles.get(handle, Access::new(kind, Rights::READ))?;
             }
             let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
             let mut ready = None;

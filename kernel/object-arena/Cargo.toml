@@ -6,3 +6,6 @@ publish.workspace = true
 description = "Bounded, reference-counted object arena with generation-checked ids"
 
 [dependencies]
+
+[lints]
+workspace = true

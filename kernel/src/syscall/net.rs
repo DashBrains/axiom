@@ -6,6 +6,7 @@
 
 use abi::net::{Info, MAX_FRAME, MIN_FRAME};
 use abi::{AxiomError, ObjectKind, Rights, syscall};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{check_user_range, user_handle, with_own_handles};
@@ -35,7 +36,7 @@ fn device(caller: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError
     let handle = user_handle(handle)?;
     with_own_handles(caller, |_, handles| {
         handles
-            .get(handle, ObjectKind::NetDevice, right)
+            .get(handle, Access::new(ObjectKind::NetDevice, right))
             .map(|_| ())
     })
 }

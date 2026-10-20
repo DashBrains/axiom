@@ -21,6 +21,7 @@ fn bcd_and_binary_readings_decode_to_the_same_time() {
     let (civil, seconds) = decode(&bcd_reading()).unwrap();
     assert_eq!(seconds, LEAP_NOON);
     assert_eq!(civil.to_string(), "2024-02-29 12:00:05");
+
     let binary = Reading {
         seconds: 5,
         minutes: 0,
@@ -32,6 +33,7 @@ fn bcd_and_binary_readings_decode_to_the_same_time() {
         status_b: HOUR_24 | BINARY,
     };
     assert_eq!(decode(&binary).unwrap().1, LEAP_NOON);
+
     // Other status B bits (interrupt enables, daylight saving) change
     // nothing.
     let other_bits = Reading {
@@ -53,6 +55,7 @@ fn twelve_hour_readings_map_to_the_24_hour_day() {
         century: 20,
         status_b: 0,
     };
+
     let at = |hours: u8, status_b: u8| {
         let base = if status_b & BINARY != 0 {
             binary
@@ -66,6 +69,7 @@ fn twelve_hour_readings_map_to_the_24_hour_day() {
         })
         .map(|(civil, _)| civil.hour)
     };
+
     // BCD: 12 AM is midnight, 12 PM noon.
     assert_eq!(at(0x12, 0), Ok(0));
     assert_eq!(at(0x01, 0), Ok(1));
@@ -73,15 +77,18 @@ fn twelve_hour_readings_map_to_the_24_hour_day() {
     assert_eq!(at(0x12 | PM, 0), Ok(12));
     assert_eq!(at(0x01 | PM, 0), Ok(13));
     assert_eq!(at(0x11 | PM, 0), Ok(23));
+
     // Binary, the same.
     assert_eq!(at(12, BINARY), Ok(0));
     assert_eq!(at(12 | PM, BINARY), Ok(12));
     assert_eq!(at(7 | PM, BINARY), Ok(19));
+
     // No hour 0 or 13 in a 12-hour clock.
     assert_eq!(at(0x00, 0), Err(Error::BadHour));
     assert_eq!(at(0x13, 0), Err(Error::BadHour));
     assert_eq!(at(PM, 0), Err(Error::BadHour));
     assert_eq!(at(13, BINARY), Err(Error::BadHour));
+
     // A PM flag in 24-hour mode is not a flag: 0x81 reads as hour 81.
     assert_eq!(at(0x01 | PM, HOUR_24), Err(Error::Invalid));
 }
@@ -223,9 +230,11 @@ fn impossible_readings_are_refused_by_reason() {
             Error::Invalid,
         ),
     ];
+
     for (reading, error) in cases {
         assert_eq!(decode(&reading).map(|(_, s)| s), Err(error), "{reading:?}");
     }
+
     // The first year of each century this decoder accepts.
     let y1970 = Reading {
         century: 0x19,
@@ -237,6 +246,7 @@ fn impossible_readings_are_refused_by_reason() {
         seconds: 0,
         ..bcd_reading()
     };
+
     assert_eq!(decode(&y1970).map(|(_, s)| s), Ok(0));
 }
 
@@ -285,6 +295,7 @@ struct Chip {
 impl Chip {
     fn new() -> Self {
         let mut registers = [0u8; 128];
+
         let reading = bcd_reading();
         registers[usize::from(SECONDS)] = reading.seconds;
         registers[usize::from(MINUTES)] = reading.minutes;
@@ -294,6 +305,7 @@ impl Chip {
         registers[usize::from(YEAR)] = reading.year;
         registers[usize::from(CENTURY)] = reading.century;
         registers[usize::from(STATUS_B)] = reading.status_b;
+
         Self {
             registers,
             updating_for: 0,
@@ -308,6 +320,7 @@ impl Chip {
         if self.tick_after == Some(self.reads) {
             self.registers[usize::from(SECONDS)] += 1;
         }
+
         if register == STATUS_A {
             if self.updating_for > 0 {
                 self.updating_for -= 1;
@@ -315,6 +328,7 @@ impl Chip {
             }
             return 0;
         }
+
         if register == SECONDS && self.always_ticking {
             self.registers[usize::from(SECONDS)] ^= 1;
         }
@@ -326,7 +340,9 @@ impl Chip {
 fn a_steady_clock_is_read_after_any_update() {
     let mut chip = Chip::new();
     chip.updating_for = 37;
+
     let reading = read_settled(|register| chip.read(register)).unwrap();
+
     assert_eq!(reading, bcd_reading());
     // 37 busy polls, then one clear poll, 8 registers, one poll, 8 more.
     assert_eq!(chip.reads, 37 + 1 + 8 + 1 + 8);
@@ -338,6 +354,7 @@ fn a_reading_that_changes_midway_is_taken_again() {
     // The seconds advance just before the second reading reads them
     // (read 11: one poll, 8 registers, one poll, then the seconds).
     chip.tick_after = Some(11);
+
     let reading = read_settled(|register| chip.read(register)).unwrap();
     assert_eq!(reading.seconds, 0x06);
     assert_eq!(decode(&reading).unwrap().1, LEAP_NOON + 1);
@@ -361,4 +378,22 @@ fn a_clock_that_never_settles_or_never_finishes_updating_is_refused() {
         Err(Error::Stuck)
     );
     assert_eq!(chip.reads, UPDATE_POLLS);
+}
+
+#[test]
+fn every_error_has_a_distinct_message() {
+    let errors = [
+        Error::Stuck,
+        Error::Unsettled,
+        Error::NotBcd,
+        Error::NoCentury,
+        Error::BadHour,
+        Error::Invalid,
+    ];
+    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+
+    for (index, message) in messages.iter().enumerate() {
+        assert!(!message.is_empty());
+        assert!(!messages[..index].contains(message), "{message}");
+    }
 }

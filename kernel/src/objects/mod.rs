@@ -15,7 +15,7 @@
 //!   `MEMORY`, then the console (A6).
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use handle_table::{HandleTable, TableStats};
+use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
@@ -206,8 +206,8 @@ pub fn init() -> Result<(), AxiomError> {
 fn register(objects: &mut Objects, object: Object, rights: Rights) -> Result<Handle, AxiomError> {
     let kind = object.kind();
     let id = objects.arena.insert(object).map_err(arena_error)?;
-    let handle = objects.kernel.insert(kind, rights, id)?;
-    if objects.kernel.get(handle, kind, rights)? != id {
+    let handle = objects.kernel.insert(Access::new(kind, rights), id)?;
+    if objects.kernel.get(handle, Access::new(kind, rights))? != id {
         return Err(AxiomError::InvalidHandle);
     }
     Ok(handle)
@@ -276,9 +276,9 @@ pub(crate) fn delegate<const N: usize, const M: usize>(
     rights: Rights,
     destination: &mut HandleTable<ObjectId, M>,
 ) -> Result<Handle, AxiomError> {
-    let handle = table.delegate_to(source, rights, destination)?;
-    let (_, _, id) = destination.resolve(handle)?;
-    if let Err(error) = arena.retain(id) {
+    let (access, object) = table.attenuate(source, rights)?;
+    let handle = destination.insert(access, object)?;
+    if let Err(error) = arena.retain(object) {
         // Undo the insert; the reference was never taken.
         let _ = destination.close(handle);
         return Err(arena_error(error));

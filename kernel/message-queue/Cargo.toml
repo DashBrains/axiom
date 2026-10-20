@@ -6,3 +6,6 @@ publish.workspace = true
 description = "Bounded FIFO of messages (bytes plus handles) for channel endpoints"
 
 [dependencies]
+
+[lints]
+workspace = true

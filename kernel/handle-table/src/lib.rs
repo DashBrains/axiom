@@ -16,6 +16,7 @@
 //! not affect duplicates of it or the object itself.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 
@@ -23,10 +24,23 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 pub const MAX_CAPACITY: usize = 1 << 16;
 const FIRST_GENERATION: u16 = 1;
 
+/// An object kind with a set of rights: what a new handle is created with,
+/// or what a lookup requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub kind: ObjectKind,
+    pub rights: Rights,
+}
+
+impl Access {
+    pub const fn new(kind: ObjectKind, rights: Rights) -> Self {
+        Self { kind, rights }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry<T> {
-    kind: ObjectKind,
-    rights: Rights,
+    access: Access,
     generation: u16,
     object: T,
 }
@@ -41,19 +55,36 @@ enum Slot<T> {
     Retired,
 }
 
+impl<T> Slot<T> {
+    /// What a slot holding generation `closed` becomes once its handle is
+    /// closed: free for the next generation, or retired if none is left.
+    fn after_close(closed: u16) -> Self {
+        match closed.checked_add(1) {
+            Some(generation) => Self::Free { generation },
+            None => Self::Retired,
+        }
+    }
+}
+
 /// Table statistics. Contains no slot indices or generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableStats {
     pub capacity: usize,
     pub in_use: usize,
     pub retired: usize,
-    per_kind: [usize; ObjectKind::ALL.len()],
+    per_kind: [(ObjectKind, usize); ObjectKind::ALL.len()],
 }
 
 impl TableStats {
     /// Live handles of `kind`.
     pub fn count(&self, kind: ObjectKind) -> usize {
-        self.per_kind[kind.index()]
+        for (counted, count) in self.per_kind {
+            if counted == kind {
+                return count;
+            }
+        }
+
+        0
     }
 }
 
@@ -77,6 +108,7 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
 
     pub const fn new() -> Self {
         let () = Self::VALID_CAPACITY;
+
         Self {
             slots: [const {
                 Slot::Free {
@@ -95,71 +127,90 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
     }
 
     /// Stores a new object and returns its handle.
-    pub fn insert(
-        &mut self,
-        kind: ObjectKind,
-        rights: Rights,
-        object: T,
-    ) -> Result<Handle, AxiomError> {
-        for (index, slot) in self.slots.iter_mut().enumerate() {
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::OutOfMemory`] if every slot is occupied or retired.
+    pub fn insert(&mut self, access: Access, object: T) -> Result<Handle, AxiomError> {
+        // `VALID_CAPACITY` keeps `N` within the 16 index bits, so the zip
+        // never cuts the slots short.
+        for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
             if let Slot::Free { generation } = *slot {
-                // Cannot fail: VALID_CAPACITY keeps every index below 2^16.
-                let index = u16::try_from(index).map_err(|_| AxiomError::OutOfMemory)?;
                 *slot = Slot::Occupied(Entry {
-                    kind,
-                    rights,
+                    access,
                     generation,
                     object,
                 });
+
                 return Ok(Handle::new(index, generation));
             }
         }
+
         Err(AxiomError::OutOfMemory)
     }
 
-    /// Resolves `handle`, requiring `kind` and at least `required` rights.
-    pub fn get(&self, handle: Handle, kind: ObjectKind, required: Rights) -> Result<T, AxiomError> {
+    /// Resolves `handle`, requiring `required.kind` and at least
+    /// `required.rights`.
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
+    /// that generation, [`AxiomError::WrongKind`] if the kind differs, and
+    /// [`AxiomError::AccessDenied`] if a required right is missing.
+    pub fn get(&self, handle: Handle, required: Access) -> Result<T, AxiomError> {
         let entry = self.live_entry(handle)?;
-        if entry.kind != kind {
+        if entry.access.kind != required.kind {
             return Err(AxiomError::WrongKind);
         }
-        if !entry.rights.contains(required) {
+        if !entry.access.rights.contains(required.rights) {
             return Err(AxiomError::AccessDenied);
         }
+
         Ok(entry.object)
     }
 
     /// Resolves `handle` without a kind or rights requirement, returning its
     /// kind, rights, and object.
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
+    /// that generation.
     pub fn resolve(&self, handle: Handle) -> Result<(ObjectKind, Rights, T), AxiomError> {
         let entry = self.live_entry(handle)?;
-        Ok((entry.kind, entry.rights, entry.object))
+
+        Ok((entry.access.kind, entry.access.rights, entry.object))
     }
 
     /// Invalidates `handle`, frees its slot, and returns the object it
     /// referred to (so the caller can drop its reference).
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
+    /// that generation.
     pub fn close(&mut self, handle: Handle) -> Result<T, AxiomError> {
-        let object = self.live_entry(handle)?.object;
-        let next = match handle.generation().checked_add(1) {
-            Some(generation) => Slot::Free { generation },
-            None => Slot::Retired,
-        };
         let slot = self
             .slots
             .get_mut(usize::from(handle.index()))
             .ok_or(AxiomError::InvalidHandle)?;
-        *slot = next;
-        Ok(object)
+        let Slot::Occupied(entry) = *slot else {
+            return Err(AxiomError::InvalidHandle);
+        };
+        if entry.generation != handle.generation() {
+            return Err(AxiomError::InvalidHandle);
+        }
+
+        *slot = Slot::after_close(entry.generation);
+
+        Ok(entry.object)
     }
 
     /// Closes every live handle, passing each object to `each`.
     pub fn close_all(&mut self, mut each: impl FnMut(T)) {
         for slot in &mut self.slots {
             if let Slot::Occupied(entry) = *slot {
-                *slot = match entry.generation.checked_add(1) {
-                    Some(generation) => Slot::Free { generation },
-                    None => Slot::Retired,
-                };
+                *slot = Slot::after_close(entry.generation);
                 each(entry.object);
             }
         }
@@ -167,49 +218,64 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
 
     /// Creates a second handle to the same object with `rights`, which must
     /// be a subset of the source's; the source must hold `DUPLICATE`.
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
+    /// that generation, [`AxiomError::AccessDenied`] if the source lacks
+    /// `DUPLICATE` or `rights` is not a subset of its rights, and
+    /// [`AxiomError::OutOfMemory`] if the table is full.
     pub fn duplicate(&mut self, handle: Handle, rights: Rights) -> Result<Handle, AxiomError> {
-        let entry = *self.live_entry(handle)?;
-        if !entry.rights.contains(Rights::DUPLICATE) || !entry.rights.contains(rights) {
-            return Err(AxiomError::AccessDenied);
-        }
-        self.insert(entry.kind, rights, entry.object)
+        let (access, object) = self.attenuate(handle, rights)?;
+
+        self.insert(access, object)
     }
 
-    /// Delegates `handle` into another table: the source must hold
-    /// `DUPLICATE`, and `rights` must be a subset of the source's rights.
-    /// The new handle is valid only in `destination`. Handle values are
-    /// per-table identifiers, so it may be numerically equal to an unrelated
-    /// handle here.
-    pub fn delegate_to<const M: usize>(
-        &self,
-        handle: Handle,
-        rights: Rights,
-        destination: &mut HandleTable<T, M>,
-    ) -> Result<Handle, AxiomError> {
-        let entry = *self.live_entry(handle)?;
-        if !entry.rights.contains(Rights::DUPLICATE) || !entry.rights.contains(rights) {
+    /// The kind, rights, and object a copy of `handle` with `rights` holds:
+    /// the source must hold `DUPLICATE`, and `rights` must be a subset of
+    /// the source's. Inserting the result into another table delegates the
+    /// handle; the new handle is valid only there, and its value may equal
+    /// an unrelated handle in this table.
+    ///
+    /// # Errors
+    ///
+    /// [`AxiomError::InvalidHandle`] if `handle` names no occupied slot of
+    /// that generation, and [`AxiomError::AccessDenied`] if the source lacks
+    /// `DUPLICATE` or `rights` is not a subset of its rights.
+    pub fn attenuate(&self, handle: Handle, rights: Rights) -> Result<(Access, T), AxiomError> {
+        let entry = self.live_entry(handle)?;
+        if !entry.access.rights.contains(Rights::DUPLICATE) || !entry.access.rights.contains(rights)
+        {
             return Err(AxiomError::AccessDenied);
         }
-        destination.insert(entry.kind, rights, entry.object)
+
+        Ok((Access::new(entry.access.kind, rights), entry.object))
     }
 
+    /// Counts the table's slots.
     pub fn stats(&self) -> TableStats {
         let mut stats = TableStats {
             capacity: N,
             in_use: 0,
             retired: 0,
-            per_kind: [0; ObjectKind::ALL.len()],
+            per_kind: ObjectKind::ALL.map(|kind| (kind, 0)),
         };
+
         for slot in &self.slots {
             match slot {
                 Slot::Occupied(entry) => {
                     stats.in_use += 1;
-                    stats.per_kind[entry.kind.index()] += 1;
+                    for (kind, count) in &mut stats.per_kind {
+                        if *kind == entry.access.kind {
+                            *count += 1;
+                        }
+                    }
                 }
                 Slot::Retired => stats.retired += 1,
                 Slot::Free { .. } => {}
             }
         }
+
         stats
     }
 
@@ -230,22 +296,43 @@ mod tests {
 
     type Table<const N: usize> = HandleTable<u32, N>;
 
+    fn console(rights: Rights) -> Access {
+        Access::new(ObjectKind::Console, rights)
+    }
+
+    fn task(rights: Rights) -> Access {
+        Access::new(ObjectKind::Task, rights)
+    }
+
+    /// Delegates `handle` from `source` into `destination` with `rights`.
+    fn delegate<const M: usize>(
+        source: &Table<4>,
+        (handle, rights): (Handle, Rights),
+        destination: &mut Table<M>,
+    ) -> Result<Handle, AxiomError> {
+        let (access, object) = source.attenuate(handle, rights)?;
+
+        destination.insert(access, object)
+    }
+
     #[test]
     fn valid_lookup_returns_the_object() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
-        assert_eq!(table.get(handle, ObjectKind::Console, Rights::READ), Ok(7));
-        assert_eq!(table.get(handle, ObjectKind::Console, RW), Ok(7));
-        assert_eq!(table.get(handle, ObjectKind::Console, Rights::NONE), Ok(7));
+        let handle = table.insert(console(RW), 7).unwrap();
+
+        assert_eq!(table.get(handle, console(Rights::READ)), Ok(7));
+        assert_eq!(table.get(handle, console(RW)), Ok(7));
+        assert_eq!(table.get(handle, console(Rights::NONE)), Ok(7));
         assert_ne!(handle.generation(), 0);
     }
 
     #[test]
     fn invalid_slots_are_rejected() {
         let mut table = Table::<4>::new();
-        table.insert(ObjectKind::Console, RW, 7).unwrap();
+        table.insert(console(RW), 7).unwrap();
         let out_of_range = Handle::new(4, FIRST_GENERATION);
         let free_slot = Handle::new(1, FIRST_GENERATION);
+
         for handle in [
             out_of_range,
             free_slot,
@@ -253,7 +340,7 @@ mod tests {
             Handle::from_raw(0),
         ] {
             assert_eq!(
-                table.get(handle, ObjectKind::Console, Rights::NONE),
+                table.get(handle, console(Rights::NONE)),
                 Err(AxiomError::InvalidHandle)
             );
             assert_eq!(table.close(handle), Err(AxiomError::InvalidHandle));
@@ -267,10 +354,12 @@ mod tests {
     #[test]
     fn wrong_generation_is_rejected_even_when_slot_is_live() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
+        let handle = table.insert(console(RW), 7).unwrap();
+
         let forged = Handle::new(handle.index(), handle.generation() + 1);
+
         assert_eq!(
-            table.get(forged, ObjectKind::Console, Rights::NONE),
+            table.get(forged, console(Rights::NONE)),
             Err(AxiomError::InvalidHandle)
         );
     }
@@ -278,28 +367,31 @@ mod tests {
     #[test]
     fn stale_handle_is_rejected_after_slot_reuse() {
         let mut table = Table::<1>::new();
-        let old = table.insert(ObjectKind::Console, RW, 1).unwrap();
+        let old = table.insert(console(RW), 1).unwrap();
         table.close(old).unwrap();
-        let new = table.insert(ObjectKind::Console, RW, 2).unwrap();
+
+        let new = table.insert(console(RW), 2).unwrap();
+
         assert_eq!(new.index(), old.index(), "the slot is reused");
         assert_ne!(new.generation(), old.generation());
         assert_eq!(
-            table.get(old, ObjectKind::Console, Rights::NONE),
+            table.get(old, console(Rights::NONE)),
             Err(AxiomError::InvalidHandle)
         );
-        assert_eq!(table.get(new, ObjectKind::Console, Rights::NONE), Ok(2));
+        assert_eq!(table.get(new, console(Rights::NONE)), Ok(2));
     }
 
     #[test]
     fn wrong_kind_is_checked_before_rights() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Task, Rights::READ, 3).unwrap();
+        let handle = table.insert(task(Rights::READ), 3).unwrap();
+
         assert_eq!(
-            table.get(handle, ObjectKind::Console, Rights::NONE),
+            table.get(handle, console(Rights::NONE)),
             Err(AxiomError::WrongKind)
         );
         assert_eq!(
-            table.get(handle, ObjectKind::Console, Rights::ADMIN),
+            table.get(handle, console(Rights::ADMIN)),
             Err(AxiomError::WrongKind)
         );
     }
@@ -307,13 +399,14 @@ mod tests {
     #[test]
     fn missing_rights_are_denied() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Console, Rights::READ, 7).unwrap();
+        let handle = table.insert(console(Rights::READ), 7).unwrap();
+
         assert_eq!(
-            table.get(handle, ObjectKind::Console, Rights::WRITE),
+            table.get(handle, console(Rights::WRITE)),
             Err(AxiomError::AccessDenied)
         );
         assert_eq!(
-            table.get(handle, ObjectKind::Console, RW),
+            table.get(handle, console(RW)),
             Err(AxiomError::AccessDenied)
         );
     }
@@ -321,10 +414,12 @@ mod tests {
     #[test]
     fn close_invalidates_and_double_close_fails() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
+        let handle = table.insert(console(RW), 7).unwrap();
+
         assert_eq!(table.close(handle), Ok(7), "close returns the object");
+
         assert_eq!(
-            table.get(handle, ObjectKind::Console, Rights::NONE),
+            table.get(handle, console(Rights::NONE)),
             Err(AxiomError::InvalidHandle)
         );
         assert_eq!(table.close(handle), Err(AxiomError::InvalidHandle));
@@ -334,12 +429,14 @@ mod tests {
     #[test]
     fn duplicate_with_reduced_rights() {
         let mut table = Table::<4>::new();
-        let source = table.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let source = table.insert(console(RWD), 7).unwrap();
+
         let copy = table.duplicate(source, Rights::WRITE).unwrap();
+
         assert_ne!(copy, source);
-        assert_eq!(table.get(copy, ObjectKind::Console, Rights::WRITE), Ok(7));
+        assert_eq!(table.get(copy, console(Rights::WRITE)), Ok(7));
         assert_eq!(
-            table.get(copy, ObjectKind::Console, Rights::READ),
+            table.get(copy, console(Rights::READ)),
             Err(AxiomError::AccessDenied)
         );
         assert_eq!(
@@ -348,7 +445,7 @@ mod tests {
             "the copy lacks DUPLICATE"
         );
         assert_eq!(
-            table.get(source, ObjectKind::Console, RWD),
+            table.get(source, console(RWD)),
             Ok(7),
             "the source keeps its rights"
         );
@@ -357,7 +454,8 @@ mod tests {
     #[test]
     fn duplicate_cannot_escalate_rights() {
         let mut table = Table::<4>::new();
-        let source = table.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let source = table.insert(console(RWD), 7).unwrap();
+
         assert_eq!(
             table.duplicate(source, RWD.union(Rights::ADMIN)),
             Err(AxiomError::AccessDenied)
@@ -372,7 +470,8 @@ mod tests {
     #[test]
     fn duplicate_requires_the_duplicate_right() {
         let mut table = Table::<4>::new();
-        let source = table.insert(ObjectKind::Console, RW, 7).unwrap();
+        let source = table.insert(console(RW), 7).unwrap();
+
         assert_eq!(
             table.duplicate(source, Rights::READ),
             Err(AxiomError::AccessDenied)
@@ -382,28 +481,30 @@ mod tests {
     #[test]
     fn closing_a_duplicate_leaves_the_other_handle_valid() {
         let mut table = Table::<4>::new();
-        let source = table.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let source = table.insert(console(RWD), 7).unwrap();
         let copy = table.duplicate(source, Rights::READ).unwrap();
+
         table.close(source).unwrap();
-        assert_eq!(table.get(copy, ObjectKind::Console, Rights::READ), Ok(7));
+
+        assert_eq!(table.get(copy, console(Rights::READ)), Ok(7));
     }
 
     #[test]
     fn full_table_rejects_insert_and_duplicate() {
         let mut table = Table::<2>::new();
-        let first = table.insert(ObjectKind::Console, RWD, 1).unwrap();
-        table.insert(ObjectKind::Task, Rights::READ, 2).unwrap();
-        assert_eq!(
-            table.insert(ObjectKind::Console, RW, 3),
-            Err(AxiomError::OutOfMemory)
-        );
+        let first = table.insert(console(RWD), 1).unwrap();
+        table.insert(task(Rights::READ), 2).unwrap();
+
+        assert_eq!(table.insert(console(RW), 3), Err(AxiomError::OutOfMemory));
         assert_eq!(
             table.duplicate(first, Rights::READ),
             Err(AxiomError::OutOfMemory)
         );
+
         table.close(first).unwrap();
+
         assert!(
-            table.insert(ObjectKind::Console, RW, 3).is_ok(),
+            table.insert(console(RW), 3).is_ok(),
             "closing frees capacity"
         );
     }
@@ -412,10 +513,13 @@ mod tests {
     fn has_free_slot_matches_what_insert_can_do() {
         let mut table = Table::<2>::new();
         assert!(table.has_free_slot());
-        let first = table.insert(ObjectKind::Console, RW, 1).unwrap();
+
+        let first = table.insert(console(RW), 1).unwrap();
         assert!(table.has_free_slot());
-        table.insert(ObjectKind::Console, RW, 2).unwrap();
+
+        table.insert(console(RW), 2).unwrap();
         assert!(!table.has_free_slot());
+
         table.close(first).unwrap();
         assert!(table.has_free_slot());
     }
@@ -423,9 +527,11 @@ mod tests {
     #[test]
     fn a_retired_slot_is_not_free() {
         let mut table = Table::<1>::new();
-        while let Ok(handle) = table.insert(ObjectKind::Console, RW, 0) {
+
+        while let Ok(handle) = table.insert(console(RW), 0) {
             table.close(handle).unwrap();
         }
+
         assert!(!table.has_free_slot());
     }
 
@@ -434,11 +540,13 @@ mod tests {
         let mut table = Table::<1>::new();
         let mut cycles = 0u32;
         let mut last = None;
-        while let Ok(handle) = table.insert(ObjectKind::Console, RW, 0) {
+
+        while let Ok(handle) = table.insert(console(RW), 0) {
             table.close(handle).unwrap();
             cycles += 1;
             last = Some(handle);
         }
+
         assert_eq!(
             cycles,
             u32::from(u16::MAX),
@@ -447,25 +555,26 @@ mod tests {
         let last = last.unwrap();
         assert_eq!(last.generation(), u16::MAX);
         assert_eq!(
-            table.get(last, ObjectKind::Console, Rights::NONE),
+            table.get(last, console(Rights::NONE)),
             Err(AxiomError::InvalidHandle)
         );
         let stats = table.stats();
         assert_eq!((stats.in_use, stats.retired), (0, 1));
-        assert_eq!(
-            table.insert(ObjectKind::Console, RW, 0),
-            Err(AxiomError::OutOfMemory)
-        );
+        assert_eq!(table.insert(console(RW), 0), Err(AxiomError::OutOfMemory));
     }
 
     #[test]
     fn stats_count_per_kind() {
         let mut table = Table::<8>::new();
-        let console = table.insert(ObjectKind::Console, RWD, 1).unwrap();
-        table.duplicate(console, Rights::READ).unwrap();
-        table.insert(ObjectKind::Task, Rights::READ, 2).unwrap();
-        table.insert(ObjectKind::MemoryRegion, RW, 3).unwrap();
+        let source = table.insert(console(RWD), 1).unwrap();
+        table.duplicate(source, Rights::READ).unwrap();
+        table.insert(task(Rights::READ), 2).unwrap();
+        table
+            .insert(Access::new(ObjectKind::MemoryRegion, RW), 3)
+            .unwrap();
+
         let stats = table.stats();
+
         assert_eq!(stats.capacity, 8);
         assert_eq!(stats.in_use, 4);
         assert_eq!(stats.count(ObjectKind::Console), 2);
@@ -478,29 +587,26 @@ mod tests {
     fn delegation_grants_a_subset_in_the_destination_only() {
         let mut kernel = Table::<4>::new();
         let mut user = Table::<4>::new();
-        let other = kernel.insert(ObjectKind::Task, Rights::READ, 1).unwrap();
-        let console = kernel.insert(ObjectKind::Console, RWD, 7).unwrap();
-        let delegated = kernel
-            .delegate_to(console, Rights::WRITE, &mut user)
-            .unwrap();
+        let other = kernel.insert(task(Rights::READ), 1).unwrap();
+        let source = kernel.insert(console(RWD), 7).unwrap();
+
+        let delegated = delegate(&kernel, (source, Rights::WRITE), &mut user).unwrap();
+
+        assert_eq!(user.get(delegated, console(Rights::WRITE)), Ok(7));
         assert_eq!(
-            user.get(delegated, ObjectKind::Console, Rights::WRITE),
-            Ok(7)
-        );
-        assert_eq!(
-            user.get(delegated, ObjectKind::Console, Rights::READ),
+            user.get(delegated, console(Rights::READ)),
             Err(AxiomError::AccessDenied)
         );
         // Values are per-table: the user's first handle equals the kernel's
         // first handle numerically, yet refers to a different entry.
         assert_eq!(delegated, other);
         assert_eq!(
-            kernel.get(delegated, ObjectKind::Console, Rights::NONE),
+            kernel.get(delegated, console(Rights::NONE)),
             Err(AxiomError::WrongKind)
         );
         // A kernel handle with no counterpart in the user table is invalid there.
         assert_eq!(
-            user.get(console, ObjectKind::Console, Rights::NONE),
+            user.get(source, console(Rights::NONE)),
             Err(AxiomError::InvalidHandle)
         );
         assert_eq!(kernel.stats().in_use, 2, "the source table is unchanged");
@@ -508,15 +614,12 @@ mod tests {
 
     #[test]
     fn delegation_cannot_escalate_rights() {
-        let kernel = {
-            let mut table = Table::<4>::new();
-            table.insert(ObjectKind::Console, RWD, 7).unwrap();
-            table
-        };
-        let console = Handle::new(0, FIRST_GENERATION);
+        let mut kernel = Table::<4>::new();
+        let source = kernel.insert(console(RWD), 7).unwrap();
         let mut user = Table::<4>::new();
+
         assert_eq!(
-            kernel.delegate_to(console, RWD.union(Rights::ADMIN), &mut user),
+            delegate(&kernel, (source, RWD.union(Rights::ADMIN)), &mut user),
             Err(AxiomError::AccessDenied)
         );
         assert_eq!(user.stats().in_use, 0);
@@ -525,10 +628,11 @@ mod tests {
     #[test]
     fn delegation_requires_the_duplicate_right() {
         let mut kernel = Table::<4>::new();
-        let console = kernel.insert(ObjectKind::Console, RW, 7).unwrap();
+        let source = kernel.insert(console(RW), 7).unwrap();
         let mut user = Table::<4>::new();
+
         assert_eq!(
-            kernel.delegate_to(console, Rights::WRITE, &mut user),
+            delegate(&kernel, (source, Rights::WRITE), &mut user),
             Err(AxiomError::AccessDenied)
         );
     }
@@ -536,13 +640,12 @@ mod tests {
     #[test]
     fn delegation_into_a_full_table_fails() {
         let mut kernel = Table::<4>::new();
-        let console = kernel.insert(ObjectKind::Console, RWD, 7).unwrap();
+        let source = kernel.insert(console(RWD), 7).unwrap();
         let mut user = Table::<1>::new();
-        kernel
-            .delegate_to(console, Rights::WRITE, &mut user)
-            .unwrap();
+        delegate(&kernel, (source, Rights::WRITE), &mut user).unwrap();
+
         assert_eq!(
-            kernel.delegate_to(console, Rights::WRITE, &mut user),
+            delegate(&kernel, (source, Rights::WRITE), &mut user),
             Err(AxiomError::OutOfMemory)
         );
     }
@@ -551,8 +654,10 @@ mod tests {
     fn delegation_from_an_invalid_handle_fails() {
         let kernel = Table::<4>::new();
         let mut user = Table::<4>::new();
+        let unissued = Handle::new(0, FIRST_GENERATION);
+
         assert_eq!(
-            kernel.delegate_to(Handle::new(0, FIRST_GENERATION), Rights::NONE, &mut user),
+            delegate(&kernel, (unissued, Rights::NONE), &mut user),
             Err(AxiomError::InvalidHandle)
         );
     }
@@ -560,24 +665,31 @@ mod tests {
     #[test]
     fn resolve_returns_kind_rights_and_object() {
         let mut table = Table::<4>::new();
-        let handle = table.insert(ObjectKind::Console, RW, 7).unwrap();
+        let handle = table.insert(console(RW), 7).unwrap();
+
         assert_eq!(table.resolve(handle), Ok((ObjectKind::Console, RW, 7)));
+
         table.close(handle).unwrap();
+
         assert_eq!(table.resolve(handle), Err(AxiomError::InvalidHandle));
     }
 
     #[test]
     fn close_all_returns_every_object_and_stales_every_handle() {
         let mut table = Table::<4>::new();
-        let a = table.insert(ObjectKind::Console, RW, 1).unwrap();
-        let b = table.insert(ObjectKind::Task, Rights::READ, 2).unwrap();
+        let a = table.insert(console(RW), 1).unwrap();
+        let b = table.insert(task(Rights::READ), 2).unwrap();
+
         let mut closed = Vec::new();
         table.close_all(|object| closed.push(object));
+
         assert_eq!(closed, [1, 2]);
         assert_eq!(table.stats().in_use, 0);
         assert_eq!(table.resolve(a), Err(AxiomError::InvalidHandle));
         assert_eq!(table.resolve(b), Err(AxiomError::InvalidHandle));
-        let c = table.insert(ObjectKind::Console, RW, 3).unwrap();
+
+        let c = table.insert(console(RW), 3).unwrap();
+
         assert_ne!(c, a, "a reused slot has a new generation");
     }
 }

@@ -7,3 +7,6 @@ description = "Reading and decoding the CMOS real-time clock, bounded and strict
 
 [dependencies]
 abi = { path = "../../protocols/kernel-abi" }
+
+[lints]
+workspace = true

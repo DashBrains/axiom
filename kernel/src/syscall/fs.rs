@@ -9,6 +9,7 @@
 
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
+use handle_table::Access;
 use object_arena::ObjectId;
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
@@ -26,7 +27,7 @@ fn with_file<R>(
     f: impl FnOnce(&mut OpenFile, &mut crate::filesystem::Namespace) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     with_own_handles(process, |arena, handles| {
-        let id = handles.get(handle, ObjectKind::File, rights)?;
+        let id = handles.get(handle, Access::new(ObjectKind::File, rights))?;
         match arena.get_mut(id).map_err(arena_error)? {
             Object::File(file) => with_fs(|fs| f(file, fs)),
             _ => Err(AxiomError::WrongKind),
@@ -37,7 +38,7 @@ fn with_file<R>(
 /// The node behind a `Directory` handle holding `rights`.
 fn directory(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId, AxiomError> {
     with_own_handles(process, |arena, handles| {
-        let id = handles.get(handle, ObjectKind::Directory, rights)?;
+        let id = handles.get(handle, Access::new(ObjectKind::Directory, rights))?;
         match arena.get(id).map_err(arena_error)? {
             Object::Directory(node) => Ok(*node),
             _ => Err(AxiomError::WrongKind),
@@ -53,7 +54,7 @@ fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId,
             return Err(AxiomError::WrongKind);
         }
 
-        let id = handles.get(handle, kind, rights)?;
+        let id = handles.get(handle, Access::new(kind, rights))?;
         match arena.get(id).map_err(arena_error)? {
             Object::File(file) => Ok(file.node()),
             Object::Directory(node) => Ok(*node),
@@ -188,7 +189,7 @@ pub(crate) fn open(
     let path = copy_path(pointer, length, &mut buffer)?;
 
     with_own_handles(process, |arena, handles| {
-        let base_id = handles.get(base_handle, ObjectKind::Directory, needed)?;
+        let base_id = handles.get(base_handle, Access::new(ObjectKind::Directory, needed))?;
         let base = match arena.get(base_id).map_err(arena_error)? {
             Object::Directory(node) => *node,
             _ => return Err(AxiomError::WrongKind),
@@ -225,7 +226,7 @@ pub(crate) fn open(
             }
         };
 
-        match handles.insert(kind, rights, id) {
+        match handles.insert(Access::new(kind, rights), id) {
             Ok(handle) => Ok(u64::from(handle.to_raw())),
             Err(error) => {
                 // Only this function knows the id, so this is its last
@@ -247,7 +248,7 @@ fn directory_rights(
     requested: Rights,
 ) -> Result<(), AxiomError> {
     with_own_handles(process, |_, handles| {
-        handles.get(handle, ObjectKind::Directory, needed)?;
+        handles.get(handle, Access::new(ObjectKind::Directory, needed))?;
         let (_, held, _) = handles.resolve(handle)?;
         if held.contains(requested) {
             Ok(())

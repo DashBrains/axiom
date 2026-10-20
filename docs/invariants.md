@@ -246,8 +246,9 @@ changing memory, paging, allocation, or interrupt code.
   whose generation would wrap past 65535 is retired permanently rather than
   reused. Checked by the stale-reuse and wraparound host tests.
 - **H4 — Rights never increase.** Duplicate within a table (the kernel API and
-  the `duplicate` syscall), delegation into another table (`delegate_to`), and
-  every `spawn` grant all require `DUPLICATE` on the source and grant a subset
+  the `duplicate` syscall), delegation into another table
+  (`HandleTable::attenuate`, then `insert` into the destination), and every
+  `spawn` grant all require `DUPLICATE` on the source and grant a subset
   of its rights. Anything else is `AccessDenied` and allocates nothing.
   Unknown rights bits in a syscall are `InvalidArgument`. A delegated handle
   is valid only in its destination table. Checked by the `handle-table` host

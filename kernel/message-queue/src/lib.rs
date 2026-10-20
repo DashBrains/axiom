@@ -1,4 +1,4 @@
-//! A bounded FIFO of messages for one channel endpoint (M17, ADR 0020).
+//! A bounded FIFO of messages for one channel endpoint.
 //!
 //! A message is up to `BYTES` bytes and up to `HANDLES` handles of type `H`
 //! (the kernel stores arena ids with their kind and rights). The queue's
@@ -16,10 +16,12 @@
 //! No `unsafe`.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::fmt;
 
 /// One message: bytes and handles, stored inline.
 #[derive(Clone, Copy, Debug)]
@@ -40,10 +42,12 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Message<H, BYT
         }
     }
 
+    /// The message's bytes.
     pub fn bytes(&self) -> &[u8] {
         self.bytes.get(..self.len).unwrap_or(&[])
     }
 
+    /// The handles the message carries.
     pub fn handles(&self) -> &[H] {
         self.handles.get(..self.handle_count).unwrap_or(&[])
     }
@@ -52,15 +56,41 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Message<H, BYT
 /// Why a message was refused; the queue is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushError {
+    /// More bytes than a message holds.
     TooLarge,
+    /// More handles than a message holds.
     TooManyHandles,
+    /// The queue holds as many messages as its capacity.
     Full,
 }
+
+impl fmt::Display for PushError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::TooLarge => "the message has more bytes than the queue allows",
+            Self::TooManyHandles => "the message has more handles than the queue allows",
+            Self::Full => "the queue is full",
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for PushError {}
 
 /// The storage could not be allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutOfMemory;
 
+impl fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the queue's storage could not be allocated")
+    }
+}
+
+impl core::error::Error for OutOfMemory {}
+
+/// A ring of up to `capacity` messages, fixed when the queue is created.
 pub struct Queue<H, const BYTES: usize, const HANDLES: usize> {
     slots: Vec<Message<H, BYTES, HANDLES>>,
     head: usize,
@@ -69,11 +99,17 @@ pub struct Queue<H, const BYTES: usize, const HANDLES: usize> {
 
 impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES, HANDLES> {
     /// A queue for `capacity` messages, its storage allocated now.
+    ///
+    /// # Errors
+    ///
+    /// [`OutOfMemory`] if the storage cannot be reserved.
     pub fn new(capacity: usize) -> Result<Self, OutOfMemory> {
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).map_err(|_| OutOfMemory)?;
+
         // Within the reservation: no further allocation.
         slots.resize(capacity, Message::empty());
+
         Ok(Self {
             slots,
             head: 0,
@@ -81,10 +117,12 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
         })
     }
 
+    /// How many messages the queue can hold.
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
 
+    /// How many messages are queued.
     pub const fn len(&self) -> usize {
         self.len
     }
@@ -98,6 +136,12 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
     }
 
     /// Appends a message, or refuses it and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`PushError::TooLarge`] or [`PushError::TooManyHandles`] if the
+    /// message exceeds `BYTES` or `HANDLES`, and [`PushError::Full`] if the
+    /// queue holds `capacity` messages.
     pub fn push(&mut self, bytes: &[u8], handles: &[H]) -> Result<(), PushError> {
         if bytes.len() > BYTES {
             return Err(PushError::TooLarge);
@@ -108,6 +152,7 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
         if self.is_full() {
             return Err(PushError::Full);
         }
+
         let index = (self.head + self.len) % self.slots.len();
         let slot = self.slots.get_mut(index).ok_or(PushError::Full)?;
         slot.bytes
@@ -121,6 +166,7 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
             .copy_from_slice(handles);
         slot.handle_count = handles.len();
         self.len += 1;
+
         Ok(())
     }
 
@@ -129,6 +175,7 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
         if self.is_empty() {
             return None;
         }
+
         self.slots.get(self.head)
     }
 
@@ -137,6 +184,7 @@ impl<H: Copy + Default, const BYTES: usize, const HANDLES: usize> Queue<H, BYTES
         let message = *self.front()?;
         self.head = (self.head + 1) % self.slots.len();
         self.len -= 1;
+
         Some(message)
     }
 
@@ -160,18 +208,23 @@ mod tests {
     fn messages_come_out_in_order_with_their_handles() {
         let mut queue = Small::new(3).unwrap();
         assert!(queue.is_empty() && queue.front().is_none() && queue.pop().is_none());
+
         queue.push(b"one", &[1]).unwrap();
         queue.push(b"", &[]).unwrap();
         queue.push(b"three333", &[3, 4]).unwrap();
+
         assert!(queue.is_full());
         assert_eq!(queue.front().unwrap().bytes(), b"one");
         assert_eq!(queue.len(), 3, "front leaves the message queued");
+
         let first = queue.pop().unwrap();
         assert_eq!((first.bytes(), first.handles()), (&b"one"[..], &[1][..]));
         let second = queue.pop().unwrap();
         assert_eq!((second.bytes(), second.handles()), (&b""[..], &[][..]));
+
         // Wrap around the ring.
         queue.push(b"four", &[]).unwrap();
+
         let third = queue.pop().unwrap();
         assert_eq!(
             (third.bytes(), third.handles()),
@@ -187,8 +240,11 @@ mod tests {
         assert_eq!(queue.push(b"123456789", &[]), Err(PushError::TooLarge));
         assert_eq!(queue.push(b"x", &[1, 2, 3]), Err(PushError::TooManyHandles));
         assert!(queue.is_empty());
+
         queue.push(b"kept", &[7]).unwrap();
+
         assert_eq!(queue.push(b"y", &[]), Err(PushError::Full));
+
         let kept = queue.pop().unwrap();
         assert_eq!((kept.bytes(), kept.handles()), (&b"kept"[..], &[7][..]));
     }
@@ -201,14 +257,17 @@ mod tests {
         queue.push(b"b", &[3]).unwrap();
         queue.push(b"c", &[]).unwrap();
         queue.push(b"d", &[4, 5]).unwrap();
+
         let mut released = Vec::new();
         queue.drain(|handle| released.push(handle));
+
         assert_eq!(
             released,
             [3, 4, 5],
             "popped messages' handles are the reader's"
         );
         assert!(queue.is_empty());
+
         queue.drain(|_| panic!("nothing left"));
     }
 
@@ -224,14 +283,19 @@ mod tests {
         let mut queue = Small::new(3).unwrap();
         let mut model: std::collections::VecDeque<(Vec<u8>, Vec<u32>)> = Default::default();
         let mut seed = 0x1234_5678u32;
+
         for step in 0..10_000u32 {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
+
             if seed.is_multiple_of(2) {
-                let bytes = vec![step as u8; (seed >> 4) as usize % 10];
+                let [fill, ..] = step.to_le_bytes();
+                let bytes = vec![fill; (seed >> 4) as usize % 10];
                 let handles: Vec<u32> = (0..(seed >> 8) % 4).collect();
+
                 let pushed = queue.push(&bytes, &handles);
+
                 let accepted = bytes.len() <= 8 && handles.len() <= 2 && model.len() < 3;
                 assert_eq!(pushed.is_ok(), accepted, "step {step}");
                 if accepted {
@@ -243,7 +307,22 @@ mod tests {
                     .map(|m| (m.bytes().to_vec(), m.handles().to_vec()));
                 assert_eq!(got, model.pop_front(), "step {step}");
             }
+
             assert_eq!(queue.len(), model.len());
+        }
+    }
+
+    #[test]
+    fn every_error_has_a_distinct_message() {
+        let messages = [
+            PushError::TooLarge.to_string(),
+            PushError::TooManyHandles.to_string(),
+            PushError::Full.to_string(),
+            OutOfMemory.to_string(),
+        ];
+
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!messages[..index].contains(message), "{message}");
         }
     }
 }

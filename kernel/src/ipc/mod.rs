@@ -24,6 +24,7 @@
 
 use abi::channel::{MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
 use abi::{AxiomError, ObjectKind, Rights};
+use handle_table::Access;
 use message_queue::Queue;
 use object_arena::{Arena, ObjectId};
 
@@ -220,14 +221,14 @@ pub fn kernel_pair() -> Result<(abi::Handle, abi::Handle), AxiomError> {
             let _ = arena.release(first);
             let _ = arena.release(second);
         };
-        let a = match kernel.insert(ObjectKind::Channel, ENDPOINT_RIGHTS, first) {
+        let a = match kernel.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), first) {
             Ok(handle) => handle,
             Err(error) => {
                 undo(arena);
                 return Err(error);
             }
         };
-        match kernel.insert(ObjectKind::Channel, ENDPOINT_RIGHTS, second) {
+        match kernel.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), second) {
             Ok(b) => Ok((a, b)),
             Err(error) => {
                 let _ = kernel.close(a);

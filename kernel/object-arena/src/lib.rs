@@ -13,6 +13,9 @@
 //! No `unsafe`, no allocation.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
+
+use core::fmt;
 
 /// A reference to an arena object. Copyable, never a pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,15 +23,27 @@ pub struct ObjectId(u32);
 
 impl ObjectId {
     pub const fn new(index: u16, generation: u16) -> Self {
-        Self(((generation as u32) << 16) | index as u32)
+        let [index_low, index_high] = index.to_le_bytes();
+        let [generation_low, generation_high] = generation.to_le_bytes();
+
+        Self(u32::from_le_bytes([
+            index_low,
+            index_high,
+            generation_low,
+            generation_high,
+        ]))
     }
 
     pub const fn index(self) -> u16 {
-        self.0 as u16
+        let [low, high, ..] = self.0.to_le_bytes();
+
+        u16::from_le_bytes([low, high])
     }
 
     pub const fn generation(self) -> u16 {
-        (self.0 >> 16) as u16
+        let [_, _, low, high] = self.0.to_le_bytes();
+
+        u16::from_le_bytes([low, high])
     }
 
     pub const fn to_raw(self) -> u32 {
@@ -51,6 +66,20 @@ pub enum ArenaError {
     TooManyReferences,
 }
 
+impl fmt::Display for ArenaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Stale => "the id names no live object",
+            Self::Full => "every arena slot is in use or retired",
+            Self::TooManyReferences => "the object's reference count would overflow",
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for ArenaError {}
+
 const FIRST_GENERATION: u16 = 1;
 
 enum Slot<T> {
@@ -63,6 +92,24 @@ enum Slot<T> {
         value: T,
     },
     Retired,
+}
+
+impl<T> Slot<T> {
+    /// What a slot holding generation `released` becomes once its object
+    /// is gone: free for the next generation, or retired if none is left.
+    fn after_release(released: u16) -> Self {
+        match released.checked_add(1) {
+            Some(generation) => Self::Free { generation },
+            None => Self::Retired,
+        }
+    }
+
+    fn into_value(self) -> Option<T> {
+        match self {
+            Self::Live { value, .. } => Some(value),
+            Self::Free { .. } | Self::Retired => None,
+        }
+    }
 }
 
 /// Up to `N` live objects.
@@ -81,6 +128,7 @@ impl<T, const N: usize> Arena<T, N> {
 
     pub const fn new() -> Self {
         let () = Self::VALID_CAPACITY;
+
         Self {
             slots: [const {
                 Slot::Free {
@@ -99,21 +147,33 @@ impl<T, const N: usize> Arena<T, N> {
     }
 
     /// Stores `value` with one reference, which the caller now owns.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Full`] if every slot is live or retired.
     pub fn insert(&mut self, value: T) -> Result<ObjectId, ArenaError> {
-        for (index, slot) in self.slots.iter_mut().enumerate() {
+        // `VALID_CAPACITY` keeps `N` within the 16 index bits, so the zip
+        // never cuts the slots short.
+        for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
             if let Slot::Free { generation } = *slot {
-                let index = u16::try_from(index).map_err(|_| ArenaError::Full)?;
                 *slot = Slot::Live {
                     generation,
                     references: 1,
                     value,
                 };
+
                 return Ok(ObjectId::new(index, generation));
             }
         }
+
         Err(ArenaError::Full)
     }
 
+    /// The object `id` names.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn get(&self, id: ObjectId) -> Result<&T, ArenaError> {
         match self.slots.get(usize::from(id.index())) {
             Some(Slot::Live {
@@ -123,6 +183,11 @@ impl<T, const N: usize> Arena<T, N> {
         }
     }
 
+    /// The object `id` names, mutably.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn get_mut(&mut self, id: ObjectId) -> Result<&mut T, ArenaError> {
         match self.slots.get_mut(usize::from(id.index())) {
             Some(Slot::Live {
@@ -133,41 +198,57 @@ impl<T, const N: usize> Arena<T, N> {
     }
 
     /// Adds a reference to a live object.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object, and
+    /// [`ArenaError::TooManyReferences`] if the count would overflow.
     pub fn retain(&mut self, id: ObjectId) -> Result<(), ArenaError> {
         let references = self.references_mut(id)?;
         *references = references
             .checked_add(1)
             .ok_or(ArenaError::TooManyReferences)?;
+
         Ok(())
     }
 
     /// Drops a reference. Returns the object if that was the last one; it has
     /// then left the arena, and every id to it is stale.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn release(&mut self, id: ObjectId) -> Result<Option<T>, ArenaError> {
-        let references = self.references_mut(id)?;
-        if *references > 1 {
-            *references -= 1;
-            return Ok(None);
-        }
         let slot = self
             .slots
             .get_mut(usize::from(id.index()))
             .ok_or(ArenaError::Stale)?;
-        let next = match id.generation().checked_add(1) {
-            Some(generation) => Slot::Free { generation },
-            None => Slot::Retired,
+        let Slot::Live {
+            generation,
+            references,
+            ..
+        } = slot
+        else {
+            return Err(ArenaError::Stale);
         };
-        match core::mem::replace(slot, next) {
-            Slot::Live { value, .. } => Ok(Some(value)),
-            other => {
-                // Unreachable: `references_mut` just found this slot live.
-                *slot = other;
-                Err(ArenaError::Stale)
-            }
+        if *generation != id.generation() {
+            return Err(ArenaError::Stale);
         }
+
+        if *references > 1 {
+            *references -= 1;
+            return Ok(None);
+        }
+
+        let released = core::mem::replace(slot, Slot::after_release(id.generation()));
+        Ok(released.into_value())
     }
 
     /// References held on a live object.
+    ///
+    /// # Errors
+    ///
+    /// [`ArenaError::Stale`] if `id` names no live object.
     pub fn references(&self, id: ObjectId) -> Result<u32, ArenaError> {
         match self.slots.get(usize::from(id.index())) {
             Some(Slot::Live {
@@ -181,14 +262,13 @@ impl<T, const N: usize> Arena<T, N> {
 
     /// Live objects, with their ids.
     pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &T)> {
-        self.slots
-            .iter()
-            .enumerate()
+        (0..=u16::MAX)
+            .zip(self.slots.iter())
             .filter_map(|(index, slot)| match slot {
                 Slot::Live {
                     generation, value, ..
-                } => Some((ObjectId::new(index as u16, *generation), value)),
-                _ => None,
+                } => Some((ObjectId::new(index, *generation), value)),
+                Slot::Free { .. } | Slot::Retired => None,
             })
     }
 
@@ -217,9 +297,12 @@ mod tests {
     fn insert_get_and_mutate() {
         let mut arena = Arena::<u32, 4>::new();
         let id = arena.insert(7).unwrap();
+
         assert_ne!(id.generation(), 0);
         assert_eq!(arena.get(id), Ok(&7));
+
         *arena.get_mut(id).unwrap() = 8;
+
         assert_eq!(arena.get(id), Ok(&8));
         assert_eq!(arena.references(id), Ok(1));
         assert_eq!(arena.live(), 1);
@@ -229,7 +312,9 @@ mod tests {
     fn last_release_returns_the_object_and_stales_the_id() {
         let mut arena = Arena::<u32, 4>::new();
         let id = arena.insert(7).unwrap();
+
         arena.retain(id).unwrap();
+
         assert_eq!(arena.references(id), Ok(2));
         assert_eq!(arena.release(id), Ok(None), "one reference remains");
         assert_eq!(arena.get(id), Ok(&7));
@@ -253,7 +338,9 @@ mod tests {
         let mut arena = Arena::<u32, 1>::new();
         let old = arena.insert(1).unwrap();
         arena.release(old).unwrap();
+
         let new = arena.insert(2).unwrap();
+
         assert_eq!(new.index(), old.index());
         assert_ne!(new.generation(), old.generation());
         assert_eq!(arena.get(old), Err(ArenaError::Stale));
@@ -264,6 +351,7 @@ mod tests {
     fn invalid_ids_are_stale() {
         let mut arena = Arena::<u32, 2>::new();
         arena.insert(1).unwrap();
+
         for id in [
             ObjectId::new(5, 1),
             ObjectId::new(1, 1),
@@ -282,7 +370,9 @@ mod tests {
         let first = arena.insert(1).unwrap();
         arena.insert(2).unwrap();
         assert_eq!(arena.insert(3), Err(ArenaError::Full));
+
         arena.release(first).unwrap();
+
         assert!(arena.insert(3).is_ok(), "releasing frees capacity");
     }
 
@@ -311,9 +401,11 @@ mod tests {
     fn reference_count_cannot_overflow() {
         let mut arena = Arena::<u32, 1>::new();
         let id = arena.insert(1).unwrap();
+
         if let Some(Slot::Live { references, .. }) = arena.slots.get_mut(0) {
             *references = u32::MAX;
         }
+
         assert_eq!(arena.retain(id), Err(ArenaError::TooManyReferences));
     }
 
@@ -337,7 +429,30 @@ mod tests {
         let b = arena.insert(20).unwrap();
         let c = arena.insert(30).unwrap();
         arena.release(b).unwrap();
+
         let live: Vec<_> = arena.iter().map(|(id, value)| (id, *value)).collect();
         assert_eq!(live, [(a, 10), (c, 30)]);
+    }
+
+    #[test]
+    fn an_id_keeps_its_index_and_generation_through_the_raw_value() {
+        let id = ObjectId::new(0xABCD, 0x1234);
+
+        assert_eq!(id.to_raw(), 0x1234_ABCD);
+        assert_eq!(ObjectId::from_raw(id.to_raw()), id);
+        assert_eq!((id.index(), id.generation()), (0xABCD, 0x1234));
+    }
+
+    #[test]
+    fn every_error_has_a_distinct_message() {
+        let messages = [
+            ArenaError::Stale.to_string(),
+            ArenaError::Full.to_string(),
+            ArenaError::TooManyReferences.to_string(),
+        ];
+
+        assert_ne!(messages[0], messages[1]);
+        assert_ne!(messages[1], messages[2]);
+        assert_ne!(messages[0], messages[2]);
     }
 }

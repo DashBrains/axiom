@@ -2,6 +2,7 @@
 //! `File` handles (ADR 0013).
 
 use abi::{AxiomError, ObjectKind, Rights};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{check_user_range, fs, user_handle, with_own_handles};
@@ -24,7 +25,7 @@ fn handle_kind(process: ObjectId, handle: u64) -> Result<ObjectKind, AxiomError>
 fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
     with_own_handles(process, |arena, handles| {
-        let object = handles.get(handle, ObjectKind::Console, right)?;
+        let object = handles.get(handle, Access::new(ObjectKind::Console, right))?;
         match arena.get(object).map_err(arena_error)? {
             Object::Console => Ok(()),
             _ => Err(AxiomError::WrongKind),

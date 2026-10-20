@@ -14,7 +14,7 @@
 
 use abi::process::{MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use handle_table::HandleTable;
+use handle_table::{Access, HandleTable};
 use object_arena::ObjectId;
 
 use crate::arch::ring3::{UserEntry, UserReturn};
@@ -88,7 +88,7 @@ pub fn spawn_with_args(
     let id = create(image, args, GrantSource::Kernel, grants)?;
 
     let inserted = objects::with_objects(|_, kernel| {
-        kernel.insert(ObjectKind::Process, KERNEL_PROCESS_RIGHTS, id)
+        kernel.insert(Access::new(ObjectKind::Process, KERNEL_PROCESS_RIGHTS), id)
     });
     inserted.map_err(|error| {
         objects::release(&[id]);
@@ -247,7 +247,7 @@ impl Undo<'_> {
 /// handle. Starting a process that already started is `Busy`.
 pub fn start(process: Handle) -> Result<(), AxiomError> {
     objects::with_objects(|arena, kernel| {
-        let id = kernel.get(process, ObjectKind::Process, Rights::READ)?;
+        let id = kernel.get(process, Access::new(ObjectKind::Process, Rights::READ))?;
         start_locked(arena, id)
     })
 }
@@ -317,7 +317,7 @@ pub(crate) fn poll(
 /// it first if it has not run yet. Needs READ on the process handle.
 pub fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
     objects::with_objects(|arena, kernel| {
-        let id = kernel.get(process, ObjectKind::Process, Rights::READ)?;
+        let id = kernel.get(process, Access::new(ObjectKind::Process, Rights::READ))?;
         Ok(match poll(arena, id)? {
             Poll::Done(result) => Some(result),
             Poll::Pending(_) => None,
@@ -382,7 +382,7 @@ fn with_process<R>(
     ) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     objects::with_objects(|arena, kernel| {
-        let id = kernel.get(process, ObjectKind::Process, rights)?;
+        let id = kernel.get(process, Access::new(ObjectKind::Process, rights))?;
         f(arena, kernel, id)
     })
 }
@@ -442,11 +442,9 @@ pub fn child_grants(
 ) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
     with_process(parent, Rights::READ, |arena, _, id| {
         let child = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => {
-                process
-                    .handles
-                    .get(child, ObjectKind::Process, Rights::READ)?
-            }
+            Object::Process(process) => process
+                .handles
+                .get(child, Access::new(ObjectKind::Process, Rights::READ))?,
             _ => return Err(AxiomError::WrongKind),
         };
         let Object::Process(process) = arena.get(child).map_err(arena_error)? else {
@@ -493,7 +491,7 @@ pub fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
         };
         arena.retain(thread).map_err(arena_error)?;
         kernel
-            .insert(ObjectKind::Thread, THREAD_RIGHTS, thread)
+            .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
             .inspect_err(|_| {
                 let _ = arena.release(thread);
             })
@@ -539,7 +537,7 @@ pub fn grant_in(
         let (_, _, object) = kernel.resolve(source)?;
         arena.retain(object).map_err(arena_error)?;
         let inserted = match arena.get_mut(pid).map_err(arena_error)? {
-            Object::Process(process) => process.handles.insert(kind, rights, object),
+            Object::Process(process) => process.handles.insert(Access::new(kind, rights), object),
             _ => Err(AxiomError::WrongKind),
         };
         if inserted.is_err() {
