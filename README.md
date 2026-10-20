@@ -320,7 +320,8 @@ tools/ci.sh qemu      # QEMU cases only
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
-`cargo metadata`, and
+`shellcheck tools/*.sh`, `cargo metadata`, `cargo deny check` (advisories,
+licenses, bans, and sources, per `deny.toml`), and
 `cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
 every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`), then runs `cargo test --workspace --exclude

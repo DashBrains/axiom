@@ -226,7 +226,8 @@ tools/ci.sh all
 It runs:
 - `tools/check-layout.sh`: the source layout of `docs/ARCHITECTURE.md` §13,
   and rule 8;
-- `cargo fmt --all --check` and `cargo metadata`;
+- `cargo fmt --all --check`, `shellcheck tools/*.sh`, and `cargo metadata`;
+- `cargo deny check`, the dependency policy in `deny.toml`;
 - `cargo clippy --workspace --all-targets -- -D warnings`, repeated for every
   `qemu-test`/`test-*` kernel feature (discovered from
   `kernel/Cargo.toml`);

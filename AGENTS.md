@@ -49,7 +49,7 @@ task touches:
 | Command | Checks | Time (warm cache) |
 |---|---|---|
 | `tools/ci.sh all` | everything CI runs: `checks`, `miri`, then `qemu` | ~11 min |
-| `tools/ci.sh checks` | layout, fmt, metadata, clippy for the image and every kernel test feature, host tests, release image | ~45 s |
+| `tools/ci.sh checks` | layout, fmt, shellcheck, metadata, cargo-deny, clippy for the image and every kernel test feature, host tests, release image | ~45 s |
 | `tools/ci.sh miri` | the VirtIO drivers' host tests under Miri | ~5 min |
 | `tools/ci.sh qemu` / `tools/test-serial.sh [--release] [CASE...]` | the QEMU cases (all, or the named ones) | ~5 min all |
 | `cargo clippy --workspace --all-targets [--features kernel/test-<case>] -- -D warnings` | one clippy configuration | seconds |
