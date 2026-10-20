@@ -1,7 +1,6 @@
-//! `host <name>`: looks a name's IPv4 address up (M21). It is a client of
-//! the network service (`netd`, ADR 0024, ADR 0025), reached through slot
-//! 3, which asks the DNS server it got from DHCP (or answers from its
-//! cache).
+//! `host <name>`: looks a name's IPv4 address up. It is a client of the
+//! network service (`netd`), reached through slot 3, which asks the DNS
+//! server it got from DHCP (or answers from its cache).
 //!
 //! - **Output:** `NAME has address A (ttl T s)`, with `cached` when the
 //!   service answered from its cache; otherwise why there is none.
@@ -10,14 +9,12 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::Write;
-
 use net_protocol::{
     CONNECT, Ipv4, MAX_MESSAGE, MAX_NAME, Problem, Request, ResolveReply, Status, VERSION,
 };
-use user_runtime::abi::process::{self, Grant};
-use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Start};
+use user_runtime::abi::process;
+use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::{Out, Start, println};
 
 user_runtime::main!(run);
 
@@ -31,42 +28,72 @@ fn run(start: &Start) -> u64 {
         return 2;
     };
     let mut out = Out(console);
-    let mut words = start.args().unwrap_or("").split_whitespace();
-    let (Some(name), None) = (words.next(), words.next()) else {
-        let _ = writeln!(out, "usage: host <name>");
+
+    let Some(name) = parse_name(start) else {
+        println!(out, "usage: host <name>");
         return 2;
     };
     if name.len() > MAX_NAME {
-        let _ = writeln!(out, "host: {name}: not a valid name");
+        println!(out, "host: {}: not a valid name", name);
         return 1;
     }
     let Some(network) = start.handle(process::NETWORK_SLOT) else {
-        let _ = writeln!(out, "host: no network service");
+        println!(out, "host: no network service");
         return 1;
     };
-    let reply = connect(network).and_then(|client| {
-        let reply = ask(client, name);
-        let _ = user_runtime::close(client);
-        reply
-    });
-    let reply = match reply {
+
+    let reply = match lookup(network, name) {
         Ok(reply) => reply,
         Err(error) => {
-            let _ = writeln!(out, "host: the network service: {error:?}");
+            println!(out, "host: the network service: {:?}", error);
             return 1;
         }
     };
-    let why = match reply.status {
-        Status::Ok => {
-            let _ = writeln!(
-                out,
-                "{name} has address {} ({}ttl {} s)",
-                Ipv4(reply.address),
-                if reply.cached { "cached, " } else { "" },
-                reply.ttl
-            );
-            return 0;
-        }
+
+    report(&mut out, name, &reply)
+}
+
+/// The one name given as the argument, if there is exactly one.
+fn parse_name(start: &Start) -> Option<&'static str> {
+    let mut words = start.args().unwrap_or("").split_whitespace();
+    let (Some(name), None) = (words.next(), words.next()) else {
+        return None;
+    };
+
+    Some(name)
+}
+
+/// Asks the network service for `name` on a connection of its own.
+fn lookup(network: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
+    let client = user_runtime::connect(network, &[VERSION, CONNECT])?;
+    let reply = ask(client, name);
+    user_runtime::close_quietly(client);
+
+    reply
+}
+
+/// Prints the answer or why there is none; returns the exit status.
+fn report(out: &mut Out, name: &str, reply: &ResolveReply) -> u64 {
+    let Some(reason) = failure(reply) else {
+        println!(
+            out,
+            "{} has address {} ({}ttl {} s)",
+            name,
+            Ipv4(reply.address),
+            if reply.cached { "cached, " } else { "" },
+            reply.ttl
+        );
+        return 0;
+    };
+
+    println!(out, "host: {}: {}", name, reason);
+    1
+}
+
+/// Why a reply carries no address; `None` for an answer.
+fn failure(reply: &ResolveReply) -> Option<&'static str> {
+    let reason = match reply.status {
+        Status::Ok => return None,
         Status::NotFound => "not found",
         Status::NoAddress => "no IPv4 address",
         Status::ServerFailure => "the DNS server failed",
@@ -77,30 +104,17 @@ fn run(start: &Start) -> u64 {
         Status::BadResponse => match reply.problem {
             Problem::Truncated => "bad response (truncated)",
             Problem::Oversized => "bad response (oversized)",
-            _ => "bad response (malformed)",
+            Problem::Malformed | Problem::None => "bad response (malformed)",
         },
-        _ => "the network service refused",
+        Status::Unreachable
+        | Status::NoRoute
+        | Status::Busy
+        | Status::Unsupported
+        | Status::Refused
+        | Status::Reset => "the network service refused",
     };
-    let _ = writeln!(out, "host: {name}: {why}");
-    1
-}
 
-/// A channel whose other end the network service now serves.
-fn connect(network: Handle) -> Result<Handle, AxiomError> {
-    let (client, service) = user_runtime::channel()?;
-    let grant = Grant {
-        handle: service,
-        rights: Rights::READ | Rights::WRITE,
-    };
-    let sent = user_runtime::send(network, &[VERSION, CONNECT], &[grant]);
-    let _ = user_runtime::close(service);
-    match sent {
-        Ok(()) => Ok(client),
-        Err(error) => {
-            let _ = user_runtime::close(client);
-            Err(error)
-        }
-    }
+    Some(reason)
 }
 
 fn ask(client: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
@@ -112,14 +126,16 @@ fn ask(client: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
     let length = request.encode(&mut message);
     user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
     user_runtime::wait_any(&[client], u64::from(TIMEOUT) + SLACK)?;
+
     let mut reply = [0u8; MAX_MESSAGE];
     let (length, _) = user_runtime::receive(client, &mut reply, &mut [])?;
     let bytes = reply.get(..length).unwrap_or(&[]);
-    match ResolveReply::decode(bytes) {
-        Some(reply) => Ok(reply),
-        // A refusal carries only a status.
-        None => net_protocol::reply_status(bytes)
-            .map(|status| ResolveReply::failed(status, Problem::None))
-            .ok_or(AxiomError::InvalidArgument),
+    if let Some(reply) = ResolveReply::decode(bytes) {
+        return Ok(reply);
     }
+
+    // A refusal carries only a status.
+    net_protocol::reply_status(bytes)
+        .map(|status| ResolveReply::failed(status, Problem::None))
+        .ok_or(AxiomError::InvalidArgument)
 }

@@ -1,88 +1,134 @@
-//! `net`: prints the network service's view of the interface (M21): its
-//! address and DHCP lease, the router, DNS, and DHCP servers, the device's
-//! state, and the frame, DHCP, DNS, and TCP counters, then the TCP
-//! connections and the ARP cache, and where its identifiers come from
-//! (M24). It is a client of `netd` (ADR 0024–0026, ADR 0028), reached
-//! through slot 3, and sends it `CONFIG`, `STATUS`, `CONNECTIONS`, and
-//! `SEED`.
+//! `net`: prints the network service's view of the interface: its address
+//! and DHCP lease, the router, DNS, and DHCP servers, the device's state,
+//! and the frame, DHCP, DNS, and TCP counters, then the TCP connections and
+//! the ARP cache, and where its identifiers come from. It is a client of
+//! `netd`, reached through slot 3, and sends it `CONFIG`, `STATUS`,
+//! `CONNECTIONS`, and `SEED`.
 
 #![no_std]
 #![no_main]
-
-use core::fmt::Write;
 
 use net_protocol::{
     ArpState, CONNECT, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Request,
     SeedReply, SeedSource, StatusReply, VERSION,
 };
-use user_runtime::abi::process::{self, Grant};
-use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Start};
+use user_runtime::abi::process;
+use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::{Out, Start, print, println};
 
 user_runtime::main!(run);
 
 /// How long to wait for the service, in ticks.
 const PATIENCE: u64 = 300;
 
+/// Everything the service reports.
+struct Report {
+    config: ConfigReply,
+    status: StatusReply,
+    tcp: ConnectionsReply,
+    seed: SeedReply,
+}
+
 fn run(start: &Start) -> u64 {
     let Some(console) = start.console() else {
         return 2;
     };
     let mut out = Out(console);
+
     if start.args().is_some_and(|args| !args.trim().is_empty()) {
-        let _ = writeln!(out, "usage: net");
+        println!(out, "usage: net");
         return 2;
     }
     let Some(network) = start.handle(process::NETWORK_SLOT) else {
-        let _ = writeln!(out, "net: no network service");
+        println!(out, "net: no network service");
         return 1;
     };
-    let shown = connect(network).and_then(|client| {
-        let shown = show(&mut out, client);
-        let _ = user_runtime::close(client);
-        shown
-    });
-    match shown {
-        Ok(()) => 0,
+
+    match fetch(network) {
+        Ok(report) => {
+            show(&mut out, &report);
+            0
+        }
         Err(error) => {
-            let _ = writeln!(out, "net: the network service: {error:?}");
+            println!(out, "net: the network service: {:?}", error);
             1
         }
     }
 }
 
-fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
+/// Asks the network service for everything on a connection of its own.
+fn fetch(network: Handle) -> Result<Report, AxiomError> {
+    let client = user_runtime::connect(network, &[VERSION, CONNECT])?;
+    let report = ask_all(client);
+    user_runtime::close_quietly(client);
+
+    report
+}
+
+fn ask_all(client: Handle) -> Result<Report, AxiomError> {
+    Ok(Report {
+        config: ask(client, Request::Config, ConfigReply::decode)?,
+        status: ask(client, Request::Status, StatusReply::decode)?,
+        tcp: ask(client, Request::Connections, ConnectionsReply::decode)?,
+        seed: ask(client, Request::Seed, SeedReply::decode)?,
+    })
+}
+
+/// Sends `request` and decodes the service's reply with `decode`.
+fn ask<T>(
+    client: Handle,
+    request: Request<'_>,
+    decode: fn(&[u8]) -> Option<T>,
+) -> Result<T, AxiomError> {
+    let mut message = [0u8; MAX_MESSAGE];
+    let length = request.encode(&mut message);
+    user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
+    user_runtime::wait_any(&[client], PATIENCE)?;
+
     let mut reply = [0u8; MAX_MESSAGE];
-    let length = ask(client, Request::Config, &mut reply)?;
-    let config = ConfigReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
-    let length = ask(client, Request::Status, &mut reply)?;
-    let status = StatusReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
-    let length = ask(client, Request::Connections, &mut reply)?;
-    let tcp = ConnectionsReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
-    let length = ask(client, Request::Seed, &mut reply)?;
-    let seed = SeedReply::decode(&reply[..length]).ok_or(AxiomError::InvalidArgument)?;
-    if config.state.configured() {
-        let _ = writeln!(
-            out,
-            "address {}/{} (DHCP {:?}, lease {} s, {} s left)",
-            Ipv4(config.address),
-            config.prefix,
-            config.state,
-            config.lease,
-            config.remaining
-        );
-        let _ = writeln!(
-            out,
-            "router {}, DNS {}, DHCP server {}",
-            Ipv4(config.router),
-            Ipv4(config.dns),
-            Ipv4(config.server)
-        );
-    } else {
-        let _ = writeln!(out, "no address (DHCP {:?})", config.state);
+    let (length, _) = user_runtime::receive(client, &mut reply, &mut [])?;
+    let bytes = reply.get(..length).ok_or(AxiomError::InvalidArgument)?;
+
+    decode(bytes).ok_or(AxiomError::InvalidArgument)
+}
+
+fn show(out: &mut Out, report: &Report) {
+    show_address(out, &report.config);
+    show_device(out, &report.status);
+    show_identifiers(out, &report.seed);
+    show_counters(out, report);
+    show_connections(out, &report.tcp);
+    show_arp(out, &report.status);
+}
+
+fn show_address(out: &mut Out, config: &ConfigReply) {
+    if !config.state.configured() {
+        println!(out, "no address (DHCP {:?})", config.state);
+        return;
     }
+
+    println!(
+        out,
+        "address {}/{} (DHCP {:?}, lease {} s, {} s left)",
+        Ipv4(config.address),
+        config.prefix,
+        config.state,
+        config.lease,
+        config.remaining
+    );
+    println!(
+        out,
+        "router {}, DNS {}, DHCP server {}",
+        Ipv4(config.router),
+        Ipv4(config.dns),
+        Ipv4(config.server)
+    );
+}
+
+fn show_device(out: &mut Out, status: &StatusReply) {
     let counters = status.counters;
-    let _ = writeln!(
+
+    println!(
         out,
         "device {} ({}): {} frames in, {} out, {} send failures",
         Mac(status.mac),
@@ -91,60 +137,74 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
         counters.sent,
         counters.send_failed
     );
-    let _ = writeln!(
-        out,
-        "identifiers: {}",
-        match seed.source {
-            SeedSource::Entropy => "from the kernel's entropy source",
-            SeedSource::Predictable => "predictable (no entropy source)",
-        }
-    );
-    let _ = write!(out, "dropped:");
-    for reason in DropReason::ALL {
-        let _ = write!(
-            out,
-            " {} {}",
-            counters.dropped[reason.index()],
-            reason.name()
-        );
+}
+
+fn show_identifiers(out: &mut Out, seed: &SeedReply) {
+    let source = match seed.source {
+        SeedSource::Entropy => "from the kernel's entropy source",
+        SeedSource::Predictable => "predictable (no entropy source)",
+    };
+
+    println!(out, "identifiers: {}", source);
+}
+
+fn show_counters(out: &mut Out, report: &Report) {
+    print!(out, "dropped:");
+    for (reason, count) in DropReason::ALL
+        .into_iter()
+        .zip(report.status.counters.dropped)
+    {
+        print!(out, " {} {}", count, reason.name());
     }
-    let _ = writeln!(out);
-    let d = config.dhcp;
-    let _ = writeln!(
+    println!(out);
+
+    let dhcp = report.config.dhcp;
+    println!(
         out,
         "dhcp: {} discovers, {} offers, {} requests, {} acks, {} naks, {} ignored, {} renewals",
-        d.discovers, d.offers, d.requests, d.acks, d.naks, d.ignored, d.renewals
+        dhcp.discovers,
+        dhcp.offers,
+        dhcp.requests,
+        dhcp.acks,
+        dhcp.naks,
+        dhcp.ignored,
+        dhcp.renewals
     );
-    let n = config.dns_counters;
-    let _ = writeln!(
+
+    let dns = report.config.dns_counters;
+    println!(
         out,
         "dns: {} queries, {} answers, {} cache hits, {} mismatched, {} truncated, {} oversized, {} malformed, {} not found, {} server failures, {} without address",
-        n.queries,
-        n.answers,
-        n.cache_hits,
-        n.mismatched,
-        n.truncated,
-        n.oversized,
-        n.malformed,
-        n.not_found,
-        n.server_failure,
-        n.no_address
+        dns.queries,
+        dns.answers,
+        dns.cache_hits,
+        dns.mismatched,
+        dns.truncated,
+        dns.oversized,
+        dns.malformed,
+        dns.not_found,
+        dns.server_failure,
+        dns.no_address
     );
-    let t = tcp.counters;
-    let _ = writeln!(
+
+    let tcp = report.tcp.counters;
+    println!(
         out,
         "tcp: {} opened, {} established, {} refused, {} reset, {} timed out, {} aborted, {} retransmissions, {} invalid",
-        t.opened,
-        t.established,
-        t.refused,
-        t.reset,
-        t.timed_out,
-        t.aborted,
-        t.retransmissions,
-        t.invalid
+        tcp.opened,
+        tcp.established,
+        tcp.refused,
+        tcp.reset,
+        tcp.timed_out,
+        tcp.aborted,
+        tcp.retransmissions,
+        tcp.invalid
     );
+}
+
+fn show_connections(out: &mut Out, tcp: &ConnectionsReply) {
     for entry in tcp.connections.iter().flatten() {
-        let _ = writeln!(
+        println!(
             out,
             "tcp {}:{} {:?}, {} bytes sent, {} received",
             Ipv4(entry.remote),
@@ -154,47 +214,17 @@ fn show(out: &mut Out, client: Handle) -> Result<(), AxiomError> {
             entry.received
         );
     }
+}
+
+fn show_arp(out: &mut Out, status: &StatusReply) {
     for entry in status.arp.iter().flatten() {
         match entry.state {
             ArpState::Reachable => {
-                let _ = writeln!(out, "arp {} at {}", Ipv4(entry.address), Mac(entry.mac));
+                println!(out, "arp {} at {}", Ipv4(entry.address), Mac(entry.mac));
             }
-            state => {
-                let _ = writeln!(out, "arp {} {:?}", Ipv4(entry.address), state);
+            state @ (ArpState::Incomplete | ArpState::Failed) => {
+                println!(out, "arp {} {:?}", Ipv4(entry.address), state);
             }
         }
     }
-    Ok(())
-}
-
-/// A channel whose other end the network service now serves.
-fn connect(network: Handle) -> Result<Handle, AxiomError> {
-    let (client, service) = user_runtime::channel()?;
-    let grant = Grant {
-        handle: service,
-        rights: Rights::READ | Rights::WRITE,
-    };
-    let sent = user_runtime::send(network, &[VERSION, CONNECT], &[grant]);
-    let _ = user_runtime::close(service);
-    match sent {
-        Ok(()) => Ok(client),
-        Err(error) => {
-            let _ = user_runtime::close(client);
-            Err(error)
-        }
-    }
-}
-
-/// Sends `request` and receives its reply into `reply`; returns its length.
-fn ask(
-    client: Handle,
-    request: Request<'_>,
-    reply: &mut [u8; MAX_MESSAGE],
-) -> Result<usize, AxiomError> {
-    let mut message = [0u8; MAX_MESSAGE];
-    let length = request.encode(&mut message);
-    user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
-    user_runtime::wait_any(&[client], PATIENCE)?;
-    let (length, _) = user_runtime::receive(client, reply, &mut [])?;
-    Ok(length)
 }

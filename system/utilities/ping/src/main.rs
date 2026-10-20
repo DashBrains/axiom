@@ -1,8 +1,7 @@
 //! `ping <address> [count]`: sends ICMP echo requests to a host and prints
-//! each reply (M20; hosts off the local network through the router since
-//! M26). It is a client of the network service (`netd`, ADR 0024),
-//! reached through the connect endpoint in slot 3; it never touches the
-//! network device.
+//! each reply. Hosts off the local network are reached through the router.
+//! It is a client of the network service (`netd`), reached through the
+//! connect endpoint in slot 3; it never touches the network device.
 //!
 //! - **Requests:** `count` (default 3, at most 10) echo requests of 32 data
 //!   bytes, one second apart, each with a 3 s timeout.
@@ -15,12 +14,10 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::Write;
-
 use net_protocol::{CONNECT, Ipv4, MAX_MESSAGE, PingReply, Request, Status, VERSION};
-use user_runtime::abi::process::{self, Grant};
-use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Start};
+use user_runtime::abi::process;
+use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::{Out, Start, println};
 
 user_runtime::main!(run);
 
@@ -36,11 +33,50 @@ const SLACK: u64 = 100;
 /// Milliseconds per tick.
 const TICK_MS: u32 = 10;
 
+/// The host to ping and the connection to the network service that does it.
+struct Pinger {
+    client: Handle,
+    address: [u8; 4],
+    data: [u8; DATA_BYTES],
+}
+
+/// What a reply means for the rest of the run.
+enum Outcome {
+    Answered,
+    Missed,
+    Stop,
+}
+
 fn run(start: &Start) -> u64 {
     let Some(console) = start.console() else {
         return 2;
     };
     let mut out = Out(console);
+
+    let Some((address, count)) = parse_arguments(start) else {
+        println!(out, "usage: ping <address> [count]");
+        return 2;
+    };
+    let Some(network) = start.handle(process::NETWORK_SLOT) else {
+        println!(out, "ping: no network service");
+        return 1;
+    };
+    let client = match user_runtime::connect(network, &[VERSION, CONNECT]) {
+        Ok(client) => client,
+        Err(error) => {
+            println!(out, "ping: the network service: {:?}", error);
+            return 1;
+        }
+    };
+
+    let status = Pinger::new(client, address).run(&mut out, count);
+    user_runtime::close_quietly(client);
+
+    status
+}
+
+/// The address and request count, if the arguments are `<address> [count]`.
+fn parse_arguments(start: &Start) -> Option<([u8; 4], u16)> {
     let mut words = start.args().unwrap_or("").split_whitespace();
     let address = words.next().and_then(net_protocol::parse_ipv4);
     let count = match words.next() {
@@ -51,128 +87,141 @@ fn run(start: &Start) -> u64 {
             .filter(|count| (1..=MAX_COUNT).contains(count)),
     };
     let (Some(address), Some(count), None) = (address, count, words.next()) else {
-        let _ = writeln!(out, "usage: ping <address> [count]");
-        return 2;
+        return None;
     };
-    let Some(network) = start.handle(process::NETWORK_SLOT) else {
-        let _ = writeln!(out, "ping: no network service");
-        return 1;
-    };
-    let client = match connect(network) {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = writeln!(out, "ping: the network service: {error:?}");
-            return 1;
-        }
-    };
-    let status = pings(&mut out, client, address, count);
-    let _ = user_runtime::close(client);
-    status
+
+    Some((address, count))
 }
 
-/// A channel whose other end the network service now serves.
-fn connect(network: Handle) -> Result<Handle, AxiomError> {
-    let (client, service) = user_runtime::channel()?;
-    let grant = Grant {
-        handle: service,
-        rights: Rights::READ | Rights::WRITE,
-    };
-    let sent = user_runtime::send(network, &[VERSION, CONNECT], &[grant]);
-    let _ = user_runtime::close(service);
-    match sent {
-        Ok(()) => Ok(client),
-        Err(error) => {
-            let _ = user_runtime::close(client);
-            Err(error)
+impl Pinger {
+    fn new(client: Handle, address: [u8; 4]) -> Self {
+        let mut data = [0u8; DATA_BYTES];
+        for (byte, letter) in data.iter_mut().zip((b'a'..=b'z').cycle()) {
+            *byte = letter;
+        }
+
+        Self {
+            client,
+            address,
+            data,
         }
     }
-}
 
-fn pings(out: &mut Out, client: Handle, address: [u8; 4], count: u16) -> u64 {
-    let shown = Ipv4(address);
-    let mut data = [0u8; DATA_BYTES];
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte = b'a' + (index % 26) as u8;
-    }
-    let _ = writeln!(out, "PING {shown}: {DATA_BYTES} data bytes");
-    let (mut sent, mut received) = (0u16, 0u16);
-    for seq in 1..=count {
-        let reply = match ask(client, address, seq, &data) {
-            Ok(reply) => reply,
-            Err(error) => {
-                let _ = writeln!(out, "ping: the network service: {error:?}");
-                return 1;
+    /// Sends `count` requests and prints the summary; returns the exit
+    /// status.
+    fn run(&self, out: &mut Out, count: u16) -> u64 {
+        let shown = Ipv4(self.address);
+        println!(out, "PING {}: {} data bytes", shown, DATA_BYTES);
+
+        let (mut sent, mut received) = (0u16, 0u16);
+        for seq in 1..=count {
+            let reply = match self.ask(seq) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    println!(out, "ping: the network service: {:?}", error);
+                    return 1;
+                }
+            };
+            sent += 1;
+
+            match self.show(out, &reply) {
+                Outcome::Answered => received += 1,
+                Outcome::Missed => {}
+                Outcome::Stop => return 1,
             }
-        };
-        sent += 1;
+            if seq < count {
+                user_runtime::sleep(INTERVAL);
+            }
+        }
+
+        println!(out, "--- {}: {} sent, {} received", shown, sent, received);
+        u64::from(received == 0)
+    }
+
+    /// Prints the line for one reply.
+    fn show(&self, out: &mut Out, reply: &PingReply) -> Outcome {
+        let shown = Ipv4(self.address);
+        let seq = reply.seq;
+
         match reply.status {
             Status::Ok => {
-                received += 1;
-                let _ = writeln!(
+                println!(
                     out,
-                    "{} bytes from {shown}: seq {seq}, ttl {}, time {} ms{}",
+                    "{} bytes from {}: seq {}, ttl {}, time {} ms{}",
                     reply.length,
+                    shown,
+                    seq,
                     reply.ttl,
                     reply.rtt.saturating_mul(TICK_MS),
                     if reply.matched { "" } else { ", wrong data" }
                 );
+                Outcome::Answered
             }
             Status::TimedOut => {
-                let _ = writeln!(out, "{shown}: seq {seq}: timed out");
+                println!(out, "{}: seq {}: timed out", shown, seq);
+                Outcome::Missed
             }
             Status::Unreachable => {
-                let _ = writeln!(out, "{shown}: seq {seq}: unreachable (no ARP reply)");
+                println!(out, "{}: seq {}: unreachable (no ARP reply)", shown, seq);
+                Outcome::Missed
             }
             Status::Busy => {
-                let _ = writeln!(out, "{shown}: seq {seq}: the network service is busy");
+                println!(out, "{}: seq {}: the network service is busy", shown, seq);
+                Outcome::Missed
             }
             Status::NoRoute => {
-                let _ = writeln!(out, "ping: {shown}: no route");
-                return 1;
+                println!(out, "ping: {}: no route", shown);
+                Outcome::Stop
             }
             Status::DeviceFailed => {
-                let _ = writeln!(out, "ping: the network device has failed");
-                return 1;
+                println!(out, "ping: the network device has failed");
+                Outcome::Stop
             }
             Status::NotConfigured => {
-                let _ = writeln!(out, "ping: no address yet (DHCP)");
-                return 1;
+                println!(out, "ping: no address yet (DHCP)");
+                Outcome::Stop
             }
-            status => {
-                let _ = writeln!(out, "ping: {shown}: {status:?}");
-                return 1;
+            status @ (Status::BadRequest
+            | Status::Unsupported
+            | Status::NotFound
+            | Status::ServerFailure
+            | Status::BadResponse
+            | Status::NoAddress
+            | Status::Refused
+            | Status::Reset) => {
+                println!(out, "ping: {}: {:?}", shown, status);
+                Outcome::Stop
             }
-        }
-        if seq < count {
-            user_runtime::sleep(INTERVAL);
         }
     }
-    let _ = writeln!(out, "--- {shown}: {sent} sent, {received} received");
-    u64::from(received == 0)
-}
 
-/// One echo request and the service's answer to it.
-fn ask(client: Handle, to: [u8; 4], seq: u16, data: &[u8]) -> Result<PingReply, AxiomError> {
-    let mut message = [0u8; MAX_MESSAGE];
-    let request = Request::Ping {
-        to,
-        seq,
-        timeout: TIMEOUT,
-        data,
-    };
-    let length = request.encode(&mut message);
-    user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
-    user_runtime::wait_any(&[client], u64::from(TIMEOUT) + SLACK)?;
-    let mut reply = [0u8; MAX_MESSAGE];
-    let (length, _) = user_runtime::receive(client, &mut reply, &mut [])?;
-    let bytes = reply.get(..length).unwrap_or(&[]);
-    match PingReply::decode(bytes) {
-        Some(reply) if reply.seq == seq => Ok(reply),
-        Some(_) => Err(AxiomError::InvalidArgument),
+    /// One echo request and the service's answer to it.
+    fn ask(&self, seq: u16) -> Result<PingReply, AxiomError> {
+        let mut message = [0u8; MAX_MESSAGE];
+        let request = Request::Ping {
+            to: self.address,
+            seq,
+            timeout: TIMEOUT,
+            data: &self.data,
+        };
+        let length = request.encode(&mut message);
+        user_runtime::send(self.client, message.get(..length).unwrap_or(&[]), &[])?;
+        user_runtime::wait_any(&[self.client], u64::from(TIMEOUT) + SLACK)?;
+
+        let mut reply = [0u8; MAX_MESSAGE];
+        let (length, _) = user_runtime::receive(self.client, &mut reply, &mut [])?;
+        let bytes = reply.get(..length).unwrap_or(&[]);
+        if let Some(reply) = PingReply::decode(bytes) {
+            return if reply.seq == seq {
+                Ok(reply)
+            } else {
+                Err(AxiomError::InvalidArgument)
+            };
+        }
+
         // A refusal carries only a status.
-        None => match net_protocol::reply_status(bytes) {
-            Some(status) => Ok(PingReply::failed(status, seq)),
-            None => Err(AxiomError::InvalidArgument),
-        },
+        let status = net_protocol::reply_status(bytes).ok_or(AxiomError::InvalidArgument)?;
+
+        Ok(PingReply::failed(status, seq))
     }
 }

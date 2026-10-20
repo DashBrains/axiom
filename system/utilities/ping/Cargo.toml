@@ -19,3 +19,6 @@ bench = false
 [dependencies]
 net-protocol = { path = "../../../protocols/network" }
 user-runtime = { path = "../../../runtime/native" }
+
+[lints]
+workspace = true
