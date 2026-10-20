@@ -448,12 +448,7 @@ mod tests {
                 Destination::Broadcast => (GUEST_IP, [255; 4]),
                 Destination::Server(server) => (GUEST_IP, server),
             };
-            let response = ip::respond(&from_guest(
-                source,
-                destination,
-                (68, 67),
-                send.bytes(),
-            ));
+            let response = ip::respond(&from_guest(source, destination, (68, 67), send.bytes()));
             lines.extend(response.lines);
             let reply = &response.replies[0];
             now += 1;
@@ -481,12 +476,7 @@ mod tests {
         let step = client.poll(now + 1800 * 100);
         let send = step.send.expect("a renewal");
         assert_eq!(send.to, Destination::Server(PEER_IP));
-        let response = ip::respond(&from_guest(
-            GUEST_IP,
-            PEER_IP,
-            (68, 67),
-            send.bytes(),
-        ));
+        let response = ip::respond(&from_guest(GUEST_IP, PEER_IP, (68, 67), send.bytes()));
         assert_eq!(response.lines, ["dhcp request 10.0.2.15 (renewing) -> ack"]);
         let step = client.receive(data_of(&response.replies[0]), now + 1800 * 100);
         assert!(matches!(step.change, Some(Change::Configured(_))));
