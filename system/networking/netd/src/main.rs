@@ -45,7 +45,9 @@ use net_protocol::{
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
-use net_stack::{Event, Interface, Link, MAX_FRAME, SendError, Sent, Stack, ipv4, tcp, udp};
+use net_stack::{
+    Event, Interface, Link, MAX_FRAME, PingRequest, SendError, Sent, Stack, ipv4, tcp, udp,
+};
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{Start, Static};
@@ -145,10 +147,8 @@ struct Service {
     dhcp: dhcp::Client,
     /// The DHCP message being sent, kept until it goes out (it may wait
     /// for ARP when renewing).
-    dhcp_out: [u8; dhcp::MAX_MESSAGE],
     dhcp_unsent: Option<dhcp::Outgoing>,
     resolver: Resolver,
-    dns_out: [u8; dns::MAX_MESSAGE],
     clients: [Option<Client>; MAX_CLIENTS],
     frame: [u8; MAX_FRAME],
     connections: [connections::Slot; MAX_CONNECTIONS],
@@ -186,10 +186,8 @@ impl Service {
             probe_at: 0,
         },
         dhcp: dhcp::Client::new([0; 6], 1),
-        dhcp_out: [0; dhcp::MAX_MESSAGE],
         dhcp_unsent: None,
         resolver: Resolver::new(1),
-        dns_out: [0; dns::MAX_MESSAGE],
         clients: [None; MAX_CLIENTS],
         frame: [0; MAX_FRAME],
         connections: [connections::Slot::EMPTY, connections::Slot::EMPTY],
@@ -243,8 +241,8 @@ fn run(start: &Start) -> u64 {
             service.probe();
         }
         if !service.device.failed {
-            service.stack.poll(now, &mut service.device);
-            let step = service.dhcp.poll(now, &mut service.dhcp_out);
+            service.stack.session(now, &mut service.device).poll();
+            let step = service.dhcp.poll(now);
             service.apply(step);
             service.flush_dhcp(now);
             service.send_queries(now);
@@ -355,7 +353,7 @@ impl Service {
     fn handle_frame(&mut self, length: usize) {
         let now = user_runtime::ticks();
         let frame = self.frame.get(..length).unwrap_or(&[]);
-        match self.stack.receive(frame, now, &mut self.device) {
+        match self.stack.session(now, &mut self.device).receive(frame) {
             Event::EchoReply {
                 from,
                 ident,
@@ -376,13 +374,18 @@ impl Service {
                 ..
             } => {
                 if destination_port == dhcp::CLIENT_PORT && source_port == dhcp::SERVER_PORT {
-                    let step = self.dhcp.receive(data, now, &mut self.dhcp_out);
+                    let step = self.dhcp.receive(data, now);
                     self.apply(step);
                     self.flush_dhcp(now);
-                } else if let Some((slot, outcome)) =
-                    self.resolver
-                        .receive(from, source_port, destination_port, data, now)
-                {
+                } else if let Some((slot, outcome)) = self.resolver.receive(
+                    &dns::Received {
+                        from,
+                        source_port,
+                        port: destination_port,
+                        data,
+                    },
+                    now,
+                ) {
                     self.stack.unbind(destination_port);
                     self.finish_lookup(slot, resolve_reply(outcome));
                 }
@@ -439,9 +442,13 @@ impl Service {
         let datagram = udp::Datagram {
             source_port: dhcp::CLIENT_PORT,
             destination_port: dhcp::SERVER_PORT,
-            data: self.dhcp_out.get(..send.length).unwrap_or(&[]),
+            data: send.bytes(),
         };
-        match self.stack.send_udp(to, &datagram, now, &mut self.device) {
+        match self
+            .stack
+            .session(now, &mut self.device)
+            .send_udp(to, &datagram)
+        {
             Ok(Sent::AwaitingArp) => {}
             _ => self.dhcp_unsent = None,
         }
@@ -451,17 +458,18 @@ impl Service {
     /// deadline.
     fn send_queries(&mut self, now: u64) {
         for slot in 0..dns::QUERIES {
-            let Some(query) = self.resolver.due(slot, now, &mut self.dns_out) else {
+            let Some(query) = self.resolver.due(slot, now) else {
                 continue;
             };
             let datagram = udp::Datagram {
                 source_port: query.port,
                 destination_port: dns::PORT,
-                data: self.dns_out.get(..query.length).unwrap_or(&[]),
+                data: query.bytes(),
             };
             match self
                 .stack
-                .send_udp(query.server, &datagram, now, &mut self.device)
+                .session(now, &mut self.device)
+                .send_udp(query.server, &datagram)
             {
                 Ok(Sent::Now) => self.resolver.sent(slot, now),
                 Ok(Sent::AwaitingArp) => {}
@@ -632,7 +640,12 @@ impl Service {
         if !self.stack.is_configured() {
             return failed(Status::NotConfigured);
         }
-        match self.resolver.start(index, &name, u64::from(timeout), now) {
+        let request = dns::Request {
+            slot: index,
+            name,
+            timeout: u64::from(timeout),
+        };
+        match self.resolver.start(&request, now) {
             Ok(Some(outcome)) => Some(resolve_reply(outcome)),
             Ok(None) => {
                 let bound = self
@@ -671,10 +684,13 @@ impl Service {
         } else {
             let data = ping.data.get(..ping.length).unwrap_or(&[]);
             let ident = IDENT_BASE + index as u16;
-            match self
-                .stack
-                .ping(ping.to, ident, ping.seq, data, now, &mut self.device)
-            {
+            let echo = PingRequest {
+                to: ping.to,
+                ident,
+                seq: ping.seq,
+                data,
+            };
+            match self.stack.session(now, &mut self.device).ping(&echo) {
                 Ok(Sent::Now) => {
                     ping.sent_at = Some(now);
                     None

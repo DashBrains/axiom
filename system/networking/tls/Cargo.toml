@@ -24,3 +24,6 @@ rand_core = { version = "=0.6.4", default-features = false }
 # Signing a CertificateVerify in tests.
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "sha256", "pkcs8"] }
 p384 = { version = "=0.13.1", default-features = false, features = ["ecdsa", "sha384", "pkcs8"] }
+
+[lints]
+workspace = true

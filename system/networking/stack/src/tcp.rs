@@ -42,7 +42,8 @@ use core::ops::ControlFlow;
 
 use net_protocol::DropReason;
 
-use crate::ipv4::{PROTOCOL_TCP, checksum_of};
+use crate::ipv4::{Addresses, PROTOCOL_TCP, checksum_of, pseudo_header};
+use crate::wire::{Reader, Writer};
 use crate::{Ipv4Address, Ticks};
 
 pub const HEADER: usize = 20;
@@ -53,7 +54,8 @@ pub const DEFAULT_MSS: u16 = 536;
 /// Each direction's buffer.
 pub const BUFFER: usize = 4096;
 /// The largest segment written: a header, the MSS option, and an MSS.
-pub const MAX_SEGMENT: usize = HEADER + 4 + MSS as usize;
+pub const MAX_SEGMENT: usize = HEADER + 4 + MSS_BYTES;
+const MSS_BYTES: usize = MSS as usize;
 /// The first retransmission timeout, in ticks (1 s).
 pub const FIRST_RTO: Ticks = 100;
 /// The longest retransmission timeout (8 s).
@@ -69,9 +71,13 @@ pub const RST: u8 = 0x04;
 pub const PSH: u8 = 0x08;
 pub const ACK: u8 = 0x10;
 
+/// Half of sequence space: `a` is before `b` when `b` is less than this
+/// ahead.
+const HALF: u32 = 1 << 31;
+
 /// `a < b` in sequence space.
 fn before(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
+    a.wrapping_sub(b) >= HALF
 }
 
 /// `a <= b < a + n` in sequence space.
@@ -79,13 +85,9 @@ fn within(a: u32, b: u32, n: u32) -> bool {
     b.wrapping_sub(a) < n
 }
 
-fn pseudo_header(source: Ipv4Address, destination: Ipv4Address, length: usize) -> [u8; 12] {
-    let mut out = [0u8; 12];
-    out[..4].copy_from_slice(&source);
-    out[4..8].copy_from_slice(&destination);
-    out[9] = PROTOCOL_TCP;
-    out[10..12].copy_from_slice(&(length as u16).to_be_bytes());
-    out
+/// A length in sequence space; a segment or buffer is never near 2^32.
+fn sequence_length(length: usize) -> u32 {
+    u32::try_from(length).unwrap_or(u32::MAX)
 }
 
 /// A parsed segment, borrowing its payload.
@@ -104,45 +106,79 @@ pub struct Segment<'a> {
 impl Segment<'_> {
     /// Sequence space it occupies: data, and one each for SYN and FIN.
     pub fn length(&self) -> u32 {
-        self.payload.len() as u32
+        sequence_length(self.payload.len())
             + u32::from(self.flags & SYN != 0)
             + u32::from(self.flags & FIN != 0)
     }
 }
 
+/// Parses a segment carried from `source` to `destination`.
+///
+/// # Errors
+///
+/// `Truncated`, `Malformed`, `Length`, or `Checksum`, as the module
+/// documents.
 pub fn parse(
     source: Ipv4Address,
     destination: Ipv4Address,
     bytes: &[u8],
 ) -> Result<Segment<'_>, DropReason> {
-    let fixed: &[u8; HEADER] = bytes.first_chunk().ok_or(DropReason::Truncated)?;
-    let offset = usize::from(fixed[12] >> 4) * 4;
+    let mut reader = Reader::new(bytes);
+    let fixed = read_fixed(&mut reader).ok_or(DropReason::Truncated)?;
+    let offset = usize::from(fixed.data_offset >> 4) * 4;
     if offset < HEADER {
         return Err(DropReason::Malformed);
     }
     let options = bytes.get(HEADER..offset).ok_or(DropReason::Truncated)?;
-    if checksum_of(&[&pseudo_header(source, destination, bytes.len()), bytes]) != 0 {
+    let length = u16::try_from(bytes.len()).map_err(|_| DropReason::Length)?;
+    let addresses = Addresses {
+        source,
+        destination,
+    };
+    let pseudo = pseudo_header(addresses, PROTOCOL_TCP, length);
+    if checksum_of(&[&pseudo, bytes]) != 0 {
         return Err(DropReason::Checksum);
     }
-    let flags = fixed[13];
-    if flags & (SYN | FIN) == SYN | FIN {
+    if fixed.flags & (SYN | FIN) == SYN | FIN {
         return Err(DropReason::Malformed);
     }
 
-    let word = |at: usize| u16::from_be_bytes([fixed[at], fixed[at + 1]]);
-    let long =
-        |at: usize| u32::from_be_bytes([fixed[at], fixed[at + 1], fixed[at + 2], fixed[at + 3]]);
-
     Ok(Segment {
-        source_port: word(0),
-        destination_port: word(2),
-        seq: long(4),
-        ack: long(8),
-        flags,
-        window: word(14),
+        source_port: fixed.source_port,
+        destination_port: fixed.destination_port,
+        seq: fixed.seq,
+        ack: fixed.ack,
+        flags: fixed.flags,
+        window: fixed.window,
         mss: parse_options(options)?,
         payload: bytes.get(offset..).unwrap_or(&[]),
     })
+}
+
+/// The fixed part of a segment's header, as it is on the wire.
+struct Fixed {
+    source_port: u16,
+    destination_port: u16,
+    seq: u32,
+    ack: u32,
+    data_offset: u8,
+    flags: u8,
+    window: u16,
+}
+
+fn read_fixed(reader: &mut Reader<'_>) -> Option<Fixed> {
+    let fixed = Fixed {
+        source_port: reader.u16()?,
+        destination_port: reader.u16()?,
+        seq: reader.u32()?,
+        ack: reader.u32()?,
+        data_offset: reader.u8()?,
+        flags: reader.u8()?,
+        window: reader.u16()?,
+    };
+    // The checksum and the urgent pointer.
+    reader.skip(4)?;
+    Some(fixed)
 }
 
 /// The MSS option, if any; every option's length is checked.
@@ -176,6 +212,7 @@ fn parse_options(mut options: &[u8]) -> Result<Option<u16>, DropReason> {
 /// What [`write`] writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    pub addresses: Addresses,
     pub source_port: u16,
     pub destination_port: u16,
     pub seq: u32,
@@ -186,33 +223,32 @@ pub struct Header {
 }
 
 /// Writes a segment with its checksum; returns its length, or `None` if
-/// `out` is too small.
-pub fn write(
-    out: &mut [u8],
-    source: Ipv4Address,
-    destination: Ipv4Address,
-    header: &Header,
-    payload: &[u8],
-) -> Option<usize> {
+/// `out` is too small or the segment too long for IPv4.
+pub fn write(out: &mut [u8], header: &Header, payload: &[u8]) -> Option<usize> {
     let options = if header.mss.is_some() { 4 } else { 0 };
     let length = HEADER + options + payload.len();
-    let out = out.get_mut(..length)?;
+    let wire_length = u16::try_from(length).ok()?;
+    let data_offset = u8::try_from((HEADER + options) / 4).ok()? << 4;
+    let segment = out.get_mut(..length)?;
 
-    out[0..2].copy_from_slice(&header.source_port.to_be_bytes());
-    out[2..4].copy_from_slice(&header.destination_port.to_be_bytes());
-    out[4..8].copy_from_slice(&header.seq.to_be_bytes());
-    out[8..12].copy_from_slice(&header.ack.to_be_bytes());
-    out[12] = (((HEADER + options) / 4) as u8) << 4;
-    out[13] = header.flags;
-    out[14..16].copy_from_slice(&header.window.to_be_bytes());
-    out[16..20].copy_from_slice(&[0, 0, 0, 0]);
+    let mut writer = Writer::new(segment);
+    writer.put_u16(header.source_port)?;
+    writer.put_u16(header.destination_port)?;
+    writer.put(&header.seq.to_be_bytes())?;
+    writer.put(&header.ack.to_be_bytes())?;
+    writer.put(&[data_offset, header.flags])?;
+    writer.put_u16(header.window)?;
+    // The checksum, filled in below, and the urgent pointer.
+    writer.put(&[0, 0, 0, 0])?;
     if let Some(mss) = header.mss {
-        out[20..24].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
+        writer.put(&[2, 4])?;
+        writer.put_u16(mss)?;
     }
-    out[HEADER + options..].copy_from_slice(payload);
+    writer.put(payload)?;
 
-    let sum = checksum_of(&[&pseudo_header(source, destination, length), out]);
-    out[16..18].copy_from_slice(&sum.to_be_bytes());
+    let pseudo = pseudo_header(header.addresses, PROTOCOL_TCP, wire_length);
+    let sum = checksum_of(&[&pseudo, segment]);
+    segment.get_mut(16..18)?.copy_from_slice(&sum.to_be_bytes());
     Some(length)
 }
 
@@ -237,20 +273,29 @@ impl Ring {
     /// Appends what fits; returns how much did.
     fn push(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.free());
-        for (i, &byte) in data.iter().take(n).enumerate() {
-            self.bytes[(self.start + self.len + i) % BUFFER] = byte;
+        let end = (self.start + self.len) % BUFFER;
+        // `end` is below `BUFFER`, so the split cannot fail.
+        let (before_end, from_end) = self.bytes.split_at_mut(end);
+        let slots = from_end.iter_mut().chain(before_end.iter_mut());
+        for (slot, &byte) in slots.zip(data.iter().take(n)) {
+            *slot = byte;
         }
         self.len += n;
         n
     }
 
-    /// Copies bytes from `offset` into `out`; returns how many.
-    fn peek(&self, offset: usize, out: &mut [u8]) -> usize {
+    /// Copies bytes from `offset` into the front of `out`; returns the part
+    /// of `out` it filled.
+    fn peek<'o>(&self, offset: usize, out: &'o mut [u8]) -> &'o [u8] {
         let n = out.len().min(self.len.saturating_sub(offset));
-        for (i, slot) in out.iter_mut().take(n).enumerate() {
-            *slot = self.bytes[(self.start + offset + i) % BUFFER];
+        // `n` is at most `out.len()`, so the split cannot fail.
+        let (filled, _) = out.split_at_mut(n);
+        let from = (self.start + offset) % BUFFER;
+        let bytes = self.bytes.iter().cycle().skip(from);
+        for (slot, &byte) in filled.iter_mut().zip(bytes) {
+            *slot = byte;
         }
-        n
+        filled
     }
 
     fn consume(&mut self, n: usize) {
@@ -258,6 +303,22 @@ impl Ring {
         self.start = (self.start + n) % BUFFER;
         self.len -= n;
     }
+}
+
+/// Data to send: `length` bytes of the send buffer from `offset`, the last
+/// of what is queued if `last`.
+#[derive(Clone, Copy)]
+struct Burst {
+    offset: usize,
+    length: u16,
+    last: bool,
+}
+
+/// Whether a segment dropped by validation is answered with an ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Ack,
+    Silent,
 }
 
 /// Where our FIN stands.
@@ -309,6 +370,13 @@ pub struct Counters {
     pub bytes_received: u32,
 }
 
+/// The two ends of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoints {
+    pub local: (Ipv4Address, u16),
+    pub remote: (Ipv4Address, u16),
+}
+
 pub struct Connection {
     state: State,
     local: Ipv4Address,
@@ -329,7 +397,9 @@ pub struct Connection {
     tx: Ring,
     rx: Ring,
     fin: FinState,
+    /// The peer's FIN has been taken.
     peer_fin: bool,
+    /// An ACK is owed, whatever else is sent.
     ack_due: bool,
     /// The timer fired with the window closed: send a probe.
     probe_due: bool,
@@ -386,14 +456,13 @@ impl Connection {
         }
     }
 
-    /// Starts an active open from `local:local_port` to `remote:remote_port`
-    /// with initial sequence number `iss`. The SYN goes out at the next
-    /// `poll`.
-    pub fn open(&mut self, local: (Ipv4Address, u16), remote: (Ipv4Address, u16), iss: u32) {
+    /// Starts an active open between `endpoints` with initial sequence
+    /// number `iss`. The SYN goes out at the next `poll`.
+    pub fn open(&mut self, endpoints: Endpoints, iss: u32) {
         // Field by field: a fresh `Connection` would be a large temporary.
         self.state = State::SynSent;
-        (self.local, self.local_port) = local;
-        (self.remote, self.remote_port) = remote;
+        (self.local, self.local_port) = endpoints.local;
+        (self.remote, self.remote_port) = endpoints.remote;
         self.iss = iss;
         self.snd_una = iss;
         self.snd_nxt = iss;
@@ -456,12 +525,9 @@ impl Connection {
 
     /// Room in the send buffer.
     pub fn send_space(&self) -> usize {
-        match self.state {
-            State::Established | State::CloseWait if self.fin == FinState::NotQueued => {
-                self.tx.free()
-            }
-            _ => 0,
-        }
+        let can_queue = matches!(self.state, State::Established | State::CloseWait)
+            && self.fin == FinState::NotQueued;
+        if can_queue { self.tx.free() } else { 0 }
     }
 
     /// Queues data to send; returns how much fit.
@@ -479,7 +545,7 @@ impl Connection {
 
     /// Copies received bytes into `out` without taking them.
     pub fn peek(&self, out: &mut [u8]) -> usize {
-        self.rx.peek(0, out)
+        self.rx.peek(0, out).len()
     }
 
     /// Takes `n` received bytes; a window that opens from under an MSS to
@@ -523,44 +589,40 @@ impl Connection {
             return None;
         }
 
-        let header = self.header(self.snd_nxt, RST | ACK, None);
-        self.emit(out, &header, 0, 0)
+        let header = self.header(self.snd_nxt, RST | ACK);
+        self.write_segment(out, &header)
     }
 
     fn window(&self) -> u16 {
-        self.rx.free().min(usize::from(u16::MAX)) as u16
+        u16::try_from(self.rx.free()).unwrap_or(u16::MAX)
     }
 
-    fn header(&self, seq: u32, flags: u8, mss: Option<u16>) -> Header {
+    /// The header of a segment with no options.
+    fn header(&self, seq: u32, flags: u8) -> Header {
         Header {
+            addresses: Addresses {
+                source: self.local,
+                destination: self.remote,
+            },
             source_port: self.local_port,
             destination_port: self.remote_port,
             seq,
             ack: if flags & ACK != 0 { self.rcv_nxt } else { 0 },
             flags,
             window: self.window(),
-            mss,
+            mss: None,
         }
     }
 
-    /// Writes a segment carrying `length` bytes of the send buffer from
-    /// `offset`.
-    fn emit(
-        &mut self,
-        out: &mut [u8; MAX_SEGMENT],
-        header: &Header,
-        offset: usize,
-        length: usize,
-    ) -> Option<usize> {
-        let mut payload = [0u8; MSS as usize];
-        let n = self
-            .tx
-            .peek(offset, &mut payload[..length.min(MSS as usize)]);
-
-        let written = write(out, self.local, self.remote, header, &payload[..n])?;
-
-        self.counters.segments_out += 1;
+    /// Writes a segment without data, and counts it.
+    fn write_segment(&mut self, out: &mut [u8; MAX_SEGMENT], header: &Header) -> Option<usize> {
+        let written = write(out, header, &[])?;
+        self.count_segment_out();
         Some(written)
+    }
+
+    fn count_segment_out(&mut self) {
+        self.counters.segments_out = self.counters.segments_out.wrapping_add(1);
     }
 
     fn arm(&mut self, now: Ticks) {
@@ -614,7 +676,7 @@ impl Connection {
             self.fail(Error::TimedOut);
             return;
         }
-        self.counters.retransmissions += 1;
+        self.counters.retransmissions = self.counters.retransmissions.wrapping_add(1);
         self.rto = (self.rto * 2).min(MAX_RTO);
 
         // Go back to the oldest unacknowledged byte (a probe, if the window
@@ -630,8 +692,8 @@ impl Connection {
         }
 
         self.ack_due = false;
-        let header = self.header(self.snd_nxt, ACK, None);
-        self.emit(out, &header, 0, 0)
+        let header = self.header(self.snd_nxt, ACK);
+        self.write_segment(out, &header)
     }
 
     fn poll_syn(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
@@ -639,10 +701,16 @@ impl Connection {
             return None;
         }
 
-        let header = self.header(self.iss, SYN, Some(MSS));
+        let header = Header {
+            mss: Some(MSS),
+            ..self.header(self.iss, SYN)
+        };
         self.snd_nxt = self.iss.wrapping_add(1);
         self.arm(now);
-        self.emit(out, &header, 0, 0)
+
+        let written = write(out, &header, &[])?;
+        self.count_segment_out();
+        Some(written)
     }
 
     fn poll_synchronized(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
@@ -651,17 +719,13 @@ impl Connection {
         let length = self.sendable(unsent);
 
         if length > 0 {
-            let flags = ACK | if length == unsent { PSH } else { 0 };
-            let header = self.header(self.snd_nxt, flags, None);
-            self.snd_nxt = self.snd_nxt.wrapping_add(length as u32);
-            if before(self.snd_max, self.snd_nxt) {
-                self.counters.bytes_sent += self.snd_nxt.wrapping_sub(self.snd_max);
-                self.snd_max = self.snd_nxt;
-            }
-            self.probe_due = false;
-            self.ack_due = false;
             self.arm(now);
-            return self.emit(out, &header, in_flight, length);
+            let burst = Burst {
+                offset: in_flight,
+                length,
+                last: usize::from(length) == unsent,
+            };
+            return self.send_data(out, burst);
         }
 
         // Data waits on a closed window with nothing in flight: the
@@ -676,16 +740,38 @@ impl Connection {
 
         if self.ack_due {
             self.ack_due = false;
-            let header = self.header(self.snd_nxt, ACK, None);
-            return self.emit(out, &header, 0, 0);
+            let header = self.header(self.snd_nxt, ACK);
+            return self.write_segment(out, &header);
         }
 
         None
     }
 
+    /// Sends `burst`, advancing the send sequence past it.
+    fn send_data(&mut self, out: &mut [u8; MAX_SEGMENT], burst: Burst) -> Option<usize> {
+        let flags = ACK | if burst.last { PSH } else { 0 };
+        let header = self.header(self.snd_nxt, flags);
+
+        self.snd_nxt = self.snd_nxt.wrapping_add(u32::from(burst.length));
+        if before(self.snd_max, self.snd_nxt) {
+            let sent = self.snd_nxt.wrapping_sub(self.snd_max);
+            self.counters.bytes_sent = self.counters.bytes_sent.wrapping_add(sent);
+            self.snd_max = self.snd_nxt;
+        }
+        self.probe_due = false;
+        self.ack_due = false;
+
+        let mut payload = [0u8; MSS_BYTES];
+        let (wanted, _) = payload.split_at_mut(usize::from(burst.length).min(MSS_BYTES));
+        let data = self.tx.peek(burst.offset, wanted);
+        let written = write(out, &header, data)?;
+        self.count_segment_out();
+        Some(written)
+    }
+
     fn poll_fin(&mut self, now: Ticks, out: &mut [u8; MAX_SEGMENT]) -> Option<usize> {
         let seq = self.snd_nxt;
-        let header = self.header(seq, FIN | ACK, None);
+        let header = self.header(seq, FIN | ACK);
         self.snd_nxt = seq.wrapping_add(1);
         // The FIN is the last sequence number there is.
         self.snd_max = self.snd_nxt;
@@ -694,11 +780,15 @@ impl Connection {
             State::CloseWait | State::LastAck => State::LastAck,
             State::Closing => State::Closing,
             State::FinWait2 => State::FinWait2,
-            _ => State::FinWait1,
+            State::Closed
+            | State::SynSent
+            | State::Established
+            | State::FinWait1
+            | State::TimeWait => State::FinWait1,
         };
         self.ack_due = false;
         self.arm(now);
-        self.emit(out, &header, 0, 0)
+        self.write_segment(out, &header)
     }
 
     /// Whether the FIN goes out now: after all the queued data, or again
@@ -739,10 +829,15 @@ impl Connection {
 
     /// How much of the `unsent` bytes the peer's window and the MSS allow
     /// now.
-    fn sendable(&self, unsent: usize) -> usize {
-        let window = (self.snd_una.wrapping_add(self.snd_wnd)).wrapping_sub(self.snd_nxt) as i32;
-        let allowed = (window.max(0) as usize).min(usize::from(self.mss));
-        let length = unsent.min(allowed);
+    fn sendable(&self, unsent: usize) -> u16 {
+        let ahead = self
+            .snd_una
+            .wrapping_add(self.snd_wnd)
+            .wrapping_sub(self.snd_nxt);
+        // A window the peer has already filled (or overrun) is negative.
+        let window = if ahead >= HALF { 0 } else { ahead };
+        let allowed = u16::try_from(window).unwrap_or(u16::MAX).min(self.mss);
+        let length = u16::try_from(unsent).unwrap_or(u16::MAX).min(allowed);
 
         // A closed window: one byte, as a probe, when the timer said so.
         if length == 0 && unsent > 0 && self.snd_wnd == 0 && self.probe_due {
@@ -755,7 +850,7 @@ impl Connection {
     /// Whether the segment falls in the receive window (RFC 9293's four
     /// cases).
     fn acceptable(&self, segment: &Segment<'_>) -> bool {
-        let window = self.rx.free() as u32;
+        let window = u32::from(self.window());
         match (segment.length(), window) {
             (0, 0) => segment.seq == self.rcv_nxt,
             (0, _) => within(self.rcv_nxt, segment.seq, window),
@@ -767,20 +862,29 @@ impl Connection {
         }
     }
 
-    fn invalid(&mut self, answer: bool) {
-        self.counters.invalid += 1;
-        if answer {
-            self.ack_due = true;
+    /// Counts a segment dropped by validation; `answer` says whether the
+    /// peer is told with an ACK.
+    fn invalid(&mut self, answer: Answer) {
+        self.counters.invalid = self.counters.invalid.wrapping_add(1);
+        match answer {
+            Answer::Ack => self.ack_due = true,
+            Answer::Silent => {}
         }
     }
 
     /// Takes a segment for this connection (see [`Connection::matches`]).
     pub fn receive(&mut self, segment: &Segment<'_>, now: Ticks) {
-        self.counters.segments_in += 1;
+        self.counters.segments_in = self.counters.segments_in.wrapping_add(1);
         match self.state {
-            State::Closed => self.invalid(false),
+            State::Closed => self.invalid(Answer::Silent),
             State::SynSent => self.receive_syn_sent(segment),
-            _ => self.receive_synchronized(segment, now),
+            State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::Closing
+            | State::TimeWait
+            | State::CloseWait
+            | State::LastAck => self.receive_synchronized(segment, now),
         }
     }
 
@@ -790,19 +894,19 @@ impl Connection {
             && !before(segment.ack, self.iss.wrapping_add(1))
             && !before(self.snd_nxt, segment.ack);
         if flags & ACK != 0 && !ack_ok {
-            return self.invalid(false);
+            return self.invalid(Answer::Silent);
         }
         if flags & RST != 0 {
             if ack_ok {
                 self.fail(Error::Refused);
             } else {
-                self.invalid(false);
+                self.invalid(Answer::Silent);
             }
             return;
         }
         if flags & SYN == 0 || !ack_ok {
             // No simultaneous open.
-            return self.invalid(false);
+            return self.invalid(Answer::Silent);
         }
 
         self.rcv_nxt = segment.seq.wrapping_add(1);
@@ -821,13 +925,23 @@ impl Connection {
     fn receive_synchronized(&mut self, segment: &Segment<'_>, now: Ticks) {
         let flags = segment.flags;
         if !self.acceptable(segment) {
-            return self.invalid(flags & RST == 0);
+            let answer = if flags & RST == 0 {
+                Answer::Ack
+            } else {
+                Answer::Silent
+            };
+            return self.invalid(answer);
         }
         if flags & RST != 0 {
             return self.receive_rst(segment);
         }
         if flags & SYN != 0 || flags & ACK == 0 {
-            return self.invalid(flags & SYN != 0);
+            let answer = if flags & SYN != 0 {
+                Answer::Ack
+            } else {
+                Answer::Silent
+            };
+            return self.invalid(answer);
         }
 
         if self.receive_ack(segment, now).is_break() {
@@ -843,7 +957,7 @@ impl Connection {
     fn receive_rst(&mut self, segment: &Segment<'_>) {
         if segment.seq != self.rcv_nxt {
             // RFC 5961: an in-window RST elsewhere gets a challenge ACK.
-            return self.invalid(true);
+            return self.invalid(Answer::Ack);
         }
 
         match self.state {
@@ -851,7 +965,12 @@ impl Connection {
                 self.state = State::Closed;
                 self.timer = None;
             }
-            _ => self.fail(Error::Reset),
+            State::Closed
+            | State::SynSent
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait => self.fail(Error::Reset),
         }
     }
 
@@ -860,7 +979,7 @@ impl Connection {
     fn receive_ack(&mut self, segment: &Segment<'_>, now: Ticks) -> ControlFlow<()> {
         if before(self.snd_max, segment.ack) {
             // Acknowledges what was never sent.
-            self.invalid(true);
+            self.invalid(Answer::Ack);
             return ControlFlow::Break(());
         }
         if !before(self.snd_una, segment.ack) {
@@ -891,7 +1010,12 @@ impl Connection {
                 self.timer = None;
                 return ControlFlow::Break(());
             }
-            _ => {}
+            State::Closed
+            | State::SynSent
+            | State::Established
+            | State::FinWait2
+            | State::TimeWait
+            | State::CloseWait => {}
         }
         ControlFlow::Continue(())
     }
@@ -919,15 +1043,18 @@ impl Connection {
 
         if before(self.rcv_nxt, segment.seq) {
             // A gap: dropped, and the expected byte asked for again.
-            self.invalid(true);
+            self.invalid(Answer::Ack);
             return ControlFlow::Break(());
         }
 
-        let skip = self.rcv_nxt.wrapping_sub(segment.seq) as usize;
+        let skip = usize::try_from(self.rcv_nxt.wrapping_sub(segment.seq)).unwrap_or(usize::MAX);
         let data = segment.payload.get(skip..).unwrap_or(&[]);
         let taken = self.rx.push(data);
-        self.rcv_nxt = self.rcv_nxt.wrapping_add(taken as u32);
-        self.counters.bytes_received += taken as u32;
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(sequence_length(taken));
+        self.counters.bytes_received = self
+            .counters
+            .bytes_received
+            .wrapping_add(sequence_length(taken));
         self.ack_due = true;
 
         if taken < data.len() {
@@ -938,7 +1065,9 @@ impl Connection {
     }
 
     fn receive_fin(&mut self, segment: &Segment<'_>, now: Ticks) {
-        let end = segment.seq.wrapping_add(segment.payload.len() as u32);
+        let end = segment
+            .seq
+            .wrapping_add(sequence_length(segment.payload.len()));
         if segment.flags & FIN == 0 || end != self.rcv_nxt || self.peer_fin {
             return;
         }
@@ -950,7 +1079,12 @@ impl Connection {
             State::Established => self.state = State::CloseWait,
             State::FinWait1 => self.state = State::Closing,
             State::FinWait2 => self.enter_time_wait(now),
-            _ => {}
+            State::Closed
+            | State::SynSent
+            | State::Closing
+            | State::TimeWait
+            | State::CloseWait
+            | State::LastAck => {}
         }
     }
 

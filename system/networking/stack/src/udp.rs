@@ -8,7 +8,7 @@
 use net_protocol::DropReason;
 
 use crate::Ipv4Address;
-use crate::ipv4::{PROTOCOL_UDP, checksum_of};
+use crate::ipv4::{Addresses, PROTOCOL_UDP, checksum_of, pseudo_header};
 
 pub const HEADER: usize = 8;
 
@@ -20,57 +20,83 @@ pub struct Datagram<'a> {
     pub data: &'a [u8],
 }
 
-fn pseudo_header(source: Ipv4Address, destination: Ipv4Address, length: usize) -> [u8; 12] {
-    let mut out = [0u8; 12];
-    out[..4].copy_from_slice(&source);
-    out[4..8].copy_from_slice(&destination);
-    out[9] = PROTOCOL_UDP;
-    out[10..12].copy_from_slice(&(length as u16).to_be_bytes());
-    out
-}
-
+/// Parses a datagram carried from `source` to `destination`.
+///
+/// # Errors
+///
+/// `Truncated`, `Malformed`, `Length`, or `Checksum`, as the module
+/// documents.
 pub fn parse(
     source: Ipv4Address,
     destination: Ipv4Address,
     bytes: &[u8],
 ) -> Result<Datagram<'_>, DropReason> {
-    let header: &[u8; HEADER] = bytes.first_chunk().ok_or(DropReason::Truncated)?;
-    let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let (header, _) = bytes
+        .split_first_chunk::<HEADER>()
+        .ok_or(DropReason::Truncated)?;
+    let [
+        source_port0,
+        source_port1,
+        destination_port0,
+        destination_port1,
+        length0,
+        length1,
+        sum0,
+        sum1,
+    ] = *header;
+
+    let wire_length = u16::from_be_bytes([length0, length1]);
+    let length = usize::from(wire_length);
     if length < HEADER {
         return Err(DropReason::Malformed);
     }
     let datagram = bytes.get(..length).ok_or(DropReason::Length)?;
-    let sent_sum = u16::from_be_bytes([header[6], header[7]]);
-    if sent_sum != 0 && checksum_of(&[&pseudo_header(source, destination, length), datagram]) != 0 {
+    let sent_sum = u16::from_be_bytes([sum0, sum1]);
+    let addresses = Addresses {
+        source,
+        destination,
+    };
+    let pseudo = pseudo_header(addresses, PROTOCOL_UDP, wire_length);
+    if sent_sum != 0 && checksum_of(&[&pseudo, datagram]) != 0 {
         return Err(DropReason::Checksum);
     }
+
     Ok(Datagram {
-        source_port: u16::from_be_bytes([header[0], header[1]]),
-        destination_port: u16::from_be_bytes([header[2], header[3]]),
+        source_port: u16::from_be_bytes([source_port0, source_port1]),
+        destination_port: u16::from_be_bytes([destination_port0, destination_port1]),
         data: datagram.get(HEADER..).unwrap_or(&[]),
     })
 }
 
 /// Writes a datagram with its checksum into `out`; returns its length, or
-/// `None` if `out` is too small.
-pub fn write(
-    out: &mut [u8],
-    source: Ipv4Address,
-    destination: Ipv4Address,
-    datagram: &Datagram<'_>,
-) -> Option<usize> {
+/// `None` if `out` is too small or the datagram too long for UDP.
+pub fn write(out: &mut [u8], addresses: Addresses, datagram: &Datagram<'_>) -> Option<usize> {
     let length = HEADER + datagram.data.len();
-    let out = out.get_mut(..length)?;
-    out[0..2].copy_from_slice(&datagram.source_port.to_be_bytes());
-    out[2..4].copy_from_slice(&datagram.destination_port.to_be_bytes());
-    out[4..6].copy_from_slice(&(length as u16).to_be_bytes());
-    out[6..8].copy_from_slice(&[0, 0]);
-    out[HEADER..].copy_from_slice(datagram.data);
-    let mut sum = checksum_of(&[&pseudo_header(source, destination, length), out]);
+    let wire_length = u16::try_from(length).ok()?;
+    let message = out.get_mut(..length)?;
+    let (header, data) = message.split_first_chunk_mut::<HEADER>()?;
+
+    let [source_port0, source_port1] = datagram.source_port.to_be_bytes();
+    let [destination_port0, destination_port1] = datagram.destination_port.to_be_bytes();
+    let [length0, length1] = wire_length.to_be_bytes();
+    *header = [
+        source_port0,
+        source_port1,
+        destination_port0,
+        destination_port1,
+        length0,
+        length1,
+        0,
+        0,
+    ];
+    data.copy_from_slice(datagram.data);
+
+    let pseudo = pseudo_header(addresses, PROTOCOL_UDP, wire_length);
+    let mut sum = checksum_of(&[&pseudo, message]);
     // A computed zero is sent as all ones; zero means "no checksum".
     if sum == 0 {
         sum = 0xffff;
     }
-    out[6..8].copy_from_slice(&sum.to_be_bytes());
+    message.get_mut(6..8)?.copy_from_slice(&sum.to_be_bytes());
     Some(length)
 }

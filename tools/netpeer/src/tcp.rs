@@ -673,7 +673,13 @@ mod tests {
 
         fn to(host: [u8; 4], port: u16) -> Self {
             let mut guest = Guest::new();
-            guest.open((GUEST_IP, 50000), (host, port), 1000);
+            guest.open(
+                tcp::Endpoints {
+                    local: (GUEST_IP, 50000),
+                    remote: (host, port),
+                },
+                1000,
+            );
             Self {
                 endpoint: Endpoint::default(),
                 guest,

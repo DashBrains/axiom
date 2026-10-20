@@ -33,8 +33,9 @@
 //!   authentication, keep-alive (every request says `Connection: close`).
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 /// The longest URL taken.
 pub const MAX_URL: usize = 250;
@@ -69,9 +70,25 @@ pub enum UrlError {
     TooLong,
 }
 
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedScheme => "only http:// and https:// URLs are supported",
+            Self::Malformed | Self::TooLong => "not a valid URL",
+        })
+    }
+}
+
+impl core::error::Error for UrlError {}
+
 /// Parses `http://host[:port][/path][?query][#fragment]`. The host is a
 /// name or a dotted address (letters, digits, `.`, `-`); no user
 /// information; the path is printable ASCII without spaces.
+///
+/// # Errors
+///
+/// [`UrlError`] says whether the scheme, the text, or the length is the
+/// problem.
 pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     if text.len() > MAX_URL {
         return Err(UrlError::TooLong);
@@ -130,58 +147,46 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
 struct Writer<'a> {
     out: &'a mut [u8],
     len: usize,
-    overflow: bool,
 }
 
 impl fmt::Write for Writer<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let bytes = text.as_bytes();
-        match self.out.get_mut(self.len..self.len + bytes.len()) {
-            Some(slot) => {
-                slot.copy_from_slice(bytes);
-                self.len += bytes.len();
-                Ok(())
-            }
-            None => {
-                self.overflow = true;
-                Err(fmt::Error)
-            }
-        }
+        let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+        let slot = self.out.get_mut(self.len..end).ok_or(fmt::Error)?;
+
+        slot.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
     }
 }
 
 /// Writes the GET request for `url` into `out`; returns its length, or
 /// `None` if it does not fit.
 pub fn write_request(out: &mut [u8], url: &Url<'_>) -> Option<usize> {
-    let mut writer = Writer {
-        out,
-        len: 0,
-        overflow: false,
-    };
+    let mut writer = Writer { out, len: 0 };
+    write_request_to(&mut writer, url).ok()?;
+    Some(writer.len)
+}
 
+fn write_request_to(writer: &mut Writer<'_>, url: &Url<'_>) -> fmt::Result {
     let slash = if url.path.starts_with('/') { "" } else { "/" };
-    let port = match (url.secure, url.port) {
-        (false, 80) | (true, 443) => None,
-        (_, port) => Some(port),
-    };
-    let result = fmt::Write::write_fmt(
-        &mut writer,
-        format_args!("GET {slash}{} HTTP/1.1\r\nHost: {}", url.path, url.host),
-    );
-    let result = result.and_then(|()| match port {
-        Some(port) => fmt::Write::write_fmt(&mut writer, format_args!(":{port}")),
-        None => Ok(()),
-    });
-    let result = result.and_then(|()| {
-        fmt::Write::write_fmt(
-            &mut writer,
-            format_args!(
-                "\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-            ),
-        )
-    });
+    write!(
+        writer,
+        "GET {slash}{} HTTP/1.1\r\nHost: {}",
+        url.path, url.host
+    )?;
 
-    (result.is_ok() && !writer.overflow).then_some(writer.len)
+    // The default port of the scheme is left out.
+    match (url.secure, url.port) {
+        (false, 80) | (true, 443) => {}
+        (_, port) => write!(writer, ":{port}")?,
+    }
+
+    write!(
+        writer,
+        "\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    )
 }
 
 /// Why a response was refused.
@@ -210,41 +215,89 @@ pub enum Error {
     Stopped,
 }
 
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "malformed response",
+            Self::HeadTooLarge => "response header too large",
+            Self::TooManyHeaders => "too many header lines",
+            Self::ConflictingLength => "conflicting body lengths",
+            Self::UnsupportedEncoding => "unsupported transfer coding",
+            Self::BadChunk => "invalid chunked framing",
+            Self::Truncated => "connection closed before the end of the body",
+            Self::ExcessData => "data after the end of the body",
+            Self::BodyTooLarge => "body too large",
+            Self::Stopped => "stopped",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// How the body is delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// Everything until the connection closes.
+    UntilClose,
+    /// A `Content-Length` body of this many bytes.
+    Length(u64),
+    /// `Transfer-Encoding: chunked`.
+    Chunked,
+}
+
+/// At most `N` bytes of printable ASCII.
+#[derive(Clone, Copy, Debug)]
+struct Text<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Text<N> {
+    const EMPTY: Self = Self {
+        bytes: [0; N],
+        len: 0,
+    };
+
+    /// `None` if `value` is longer than `N`.
+    fn new(value: &[u8]) -> Option<Self> {
+        let mut text = Self::EMPTY;
+        text.bytes.get_mut(..value.len())?.copy_from_slice(value);
+        text.len = value.len();
+        Some(text)
+    }
+
+    fn as_str(&self) -> &str {
+        let bytes = self.bytes.get(..self.len).unwrap_or(&[]);
+        core::str::from_utf8(bytes).unwrap_or("")
+    }
+}
+
 /// The response's head.
 #[derive(Clone, Copy, Debug)]
 pub struct Head {
     pub status: u16,
-    reason: [u8; MAX_REASON],
-    reason_len: usize,
-    /// The body's length, when known in advance.
-    pub length: Option<u64>,
-    pub chunked: bool,
-    location: [u8; MAX_LOCATION],
-    location_len: usize,
+    reason: Text<MAX_REASON>,
+    pub framing: Framing,
+    location: Option<Text<MAX_LOCATION>>,
 }
 
 impl Head {
     const EMPTY: Self = Self {
         status: 0,
-        reason: [0; MAX_REASON],
-        reason_len: 0,
-        length: None,
-        chunked: false,
-        location: [0; MAX_LOCATION],
-        location_len: 0,
+        reason: Text::EMPTY,
+        framing: Framing::UntilClose,
+        location: None,
     };
 
     /// The reason phrase: printable ASCII and tabs.
     pub fn reason(&self) -> &str {
-        core::str::from_utf8(self.reason.get(..self.reason_len).unwrap_or(&[])).unwrap_or("")
+        self.reason.as_str()
     }
 
     /// The `Location` header, if any (and short enough to keep): printable
     /// ASCII.
     pub fn location(&self) -> Option<&str> {
-        (self.location_len > 0)
-            .then(|| core::str::from_utf8(self.location.get(..self.location_len)?).ok())
-            .flatten()
+        self.location.as_ref().map(Text::as_str)
     }
 
     /// Whether the status is 2xx.
@@ -272,12 +325,51 @@ enum State {
     ChunkSize,
     /// Bytes left of a chunk.
     ChunkData(u64),
-    /// The CRLF after a chunk's data: how much of it has come.
-    ChunkEnd(u8),
+    /// The CR after a chunk's data.
+    ChunkCr,
+    /// The LF after a chunk's data.
+    ChunkLf,
     /// Trailer lines after the last chunk.
     Trailers,
     Done,
 }
+
+/// The next piece of a body of `left` bytes in `input`: the data, the
+/// rest of the input, and what is left of the body.
+fn split_body(input: &[u8], left: u64) -> (&[u8], &[u8], u64) {
+    let available = u64::try_from(input.len()).unwrap_or(u64::MAX);
+    let taken = left.min(available);
+    let n = usize::try_from(taken).unwrap_or(input.len());
+    let (data, rest) = input.split_at_checked(n).unwrap_or((input, &[]));
+
+    (data, rest, left - taken)
+}
+
+/// A part of the response that is read up to a terminator, within a limit.
+struct Section {
+    terminator: &'static [u8],
+    /// The most bytes the buffer holds while reading it.
+    limit: usize,
+    /// What a section over its limit is.
+    too_long: Error,
+}
+
+const HEAD: Section = Section {
+    terminator: b"\r\n\r\n",
+    limit: MAX_HEAD,
+    too_long: Error::HeadTooLarge,
+};
+const CHUNK_SIZE_LINE: Section = Section {
+    terminator: b"\r\n",
+    limit: MAX_CHUNK_LINE,
+    too_long: Error::BadChunk,
+};
+/// Trailer lines add up in the buffer, within the size of a head.
+const TRAILER_LINE: Section = Section {
+    terminator: b"\r\n",
+    limit: MAX_HEAD,
+    too_long: Error::HeadTooLarge,
+};
 
 pub struct Parser {
     state: State,
@@ -321,21 +413,25 @@ impl Parser {
 
     /// Takes the next bytes of the response; `sink` gets each event and
     /// returns false to stop.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for a response that breaks the module's rules, a body over
+    /// the limit, or a sink that stopped.
     pub fn feed(
         &mut self,
         mut input: &[u8],
         sink: &mut impl FnMut(Event<'_>) -> bool,
     ) -> Result<(), Error> {
-        while !input.is_empty() {
+        while let Some((&first, after_first)) = input.split_first() {
             input = match self.state {
                 State::Head => self.take_head(input, sink)?,
                 State::Length(left) => {
-                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
-                    let (data, rest) = input.split_at(n);
+                    let (data, rest, left) = split_body(input, left);
                     self.data(data, sink)?;
 
-                    self.state = State::Length(left - n as u64);
-                    if left == n as u64 {
+                    self.state = State::Length(left);
+                    if left == 0 {
                         self.end(sink)?;
                     }
                     rest
@@ -344,29 +440,30 @@ impl Parser {
                     self.data(input, sink)?;
                     &[]
                 }
-                State::ChunkSize => self.take_chunk_size(input, sink)?,
+                State::ChunkSize => self.take_chunk_size(input)?,
                 State::ChunkData(left) => {
-                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
-                    let (data, rest) = input.split_at(n);
+                    let (data, rest, left) = split_body(input, left);
                     self.data(data, sink)?;
 
-                    self.state = match left - n as u64 {
-                        0 => State::ChunkEnd(0),
+                    self.state = match left {
+                        0 => State::ChunkCr,
                         left => State::ChunkData(left),
                     };
                     rest
                 }
-                State::ChunkEnd(seen) => {
-                    let expected = b"\r\n"[usize::from(seen)];
-                    if input[0] != expected {
+                State::ChunkCr => {
+                    if first != b'\r' {
                         return Err(Error::BadChunk);
                     }
-
-                    self.state = match seen {
-                        0 => State::ChunkEnd(1),
-                        _ => State::ChunkSize,
-                    };
-                    &input[1..]
+                    self.state = State::ChunkLf;
+                    after_first
+                }
+                State::ChunkLf => {
+                    if first != b'\n' {
+                        return Err(Error::BadChunk);
+                    }
+                    self.state = State::ChunkSize;
+                    after_first
                 }
                 State::Trailers => self.take_trailers(input, sink)?,
                 State::Done => return Err(Error::ExcessData),
@@ -377,11 +474,22 @@ impl Parser {
 
     /// The connection closed: the response must be complete (or end with
     /// the close).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] if the body is not complete, or the sink's
+    /// refusal of the end.
     pub fn finish(&mut self, sink: &mut impl FnMut(Event<'_>) -> bool) -> Result<(), Error> {
         match self.state {
             State::Done => Ok(()),
             State::UntilClose => self.end(sink),
-            _ => Err(Error::Truncated),
+            State::Head
+            | State::Length(_)
+            | State::ChunkSize
+            | State::ChunkData(_)
+            | State::ChunkCr
+            | State::ChunkLf
+            | State::Trailers => Err(Error::Truncated),
         }
     }
 
@@ -390,7 +498,8 @@ impl Parser {
             return Ok(());
         }
 
-        self.body += data.len() as u64;
+        let received = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        self.body = self.body.saturating_add(received);
         if self.body > self.max_body {
             return Err(Error::BodyTooLarge);
         }
@@ -409,29 +518,36 @@ impl Parser {
         Ok(())
     }
 
+    /// The bytes accumulated so far.
+    fn buffered(&self) -> &[u8] {
+        self.buffer.get(..self.len).unwrap_or(&[])
+    }
+
     /// Accumulates `input` into the buffer up to and including the first
-    /// `terminator` (searched from the start of the buffer); returns the
-    /// rest of the input, and whether the terminator was found.
+    /// `section.terminator` (searched from the start of the buffer).
+    /// Returns the rest of the input once the terminator is found, or
+    /// `None` with all of `input` taken.
     fn accumulate<'i>(
         &mut self,
         input: &'i [u8],
-        terminator: &[u8],
-        limit: usize,
-        too_long: Error,
-    ) -> Result<(&'i [u8], bool), Error> {
+        section: &Section,
+    ) -> Result<Option<&'i [u8]>, Error> {
         for (i, &byte) in input.iter().enumerate() {
-            let slot = self.buffer.get_mut(self.len).filter(|_| self.len < limit);
+            let slot = self
+                .buffer
+                .get_mut(self.len)
+                .filter(|_| self.len < section.limit);
             let Some(slot) = slot else {
-                return Err(too_long);
+                return Err(section.too_long);
             };
             *slot = byte;
             self.len += 1;
 
-            if self.buffer[..self.len].ends_with(terminator) {
-                return Ok((&input[i + 1..], true));
+            if self.buffered().ends_with(section.terminator) {
+                return Ok(Some(input.get(i + 1..).unwrap_or(&[])));
             }
         }
-        Ok((&[], false))
+        Ok(None)
     }
 
     fn take_head<'i>(
@@ -439,14 +555,13 @@ impl Parser {
         input: &'i [u8],
         sink: &mut impl FnMut(Event<'_>) -> bool,
     ) -> Result<&'i [u8], Error> {
-        let (rest, complete) =
-            self.accumulate(input, b"\r\n\r\n", MAX_HEAD, Error::HeadTooLarge)?;
-        if !complete {
-            return Ok(rest);
-        }
+        let accumulated = self.accumulate(input, &HEAD)?;
+        let Some(rest) = accumulated else {
+            return Ok(&[]);
+        };
 
-        self.head = parse_head(&self.buffer[..self.len])?;
-        if let Some(length) = self.head.length
+        self.head = parse_head(self.buffered())?;
+        if let Framing::Length(length) = self.head.framing
             && length > self.max_body
         {
             return Err(Error::BodyTooLarge);
@@ -459,26 +574,25 @@ impl Parser {
         }
 
         let no_body = matches!(head.status, 204 | 304);
-        match (no_body, head.chunked, head.length) {
-            (true, _, _) | (false, false, Some(0)) => self.end(sink)?,
-            (false, true, _) => self.state = State::ChunkSize,
-            (false, false, Some(length)) => self.state = State::Length(length),
-            (false, false, None) => self.state = State::UntilClose,
+        match (no_body, head.framing) {
+            (true, _) | (false, Framing::Length(0)) => self.end(sink)?,
+            (false, Framing::Chunked) => self.state = State::ChunkSize,
+            (false, Framing::Length(length)) => self.state = State::Length(length),
+            (false, Framing::UntilClose) => self.state = State::UntilClose,
         }
         Ok(rest)
     }
 
-    fn take_chunk_size<'i>(
-        &mut self,
-        input: &'i [u8],
-        sink: &mut impl FnMut(Event<'_>) -> bool,
-    ) -> Result<&'i [u8], Error> {
-        let (rest, complete) = self.accumulate(input, b"\r\n", MAX_CHUNK_LINE, Error::BadChunk)?;
-        if !complete {
-            return Ok(rest);
-        }
+    fn take_chunk_size<'i>(&mut self, input: &'i [u8]) -> Result<&'i [u8], Error> {
+        let accumulated = self.accumulate(input, &CHUNK_SIZE_LINE)?;
+        let Some(rest) = accumulated else {
+            return Ok(&[]);
+        };
 
-        let line = &self.buffer[..self.len - 2];
+        let line = self
+            .buffered()
+            .strip_suffix(b"\r\n")
+            .ok_or(Error::BadChunk)?;
         let digits = line.split(|&b| b == b';').next().unwrap_or(&[]);
         let valid =
             !digits.is_empty() && digits.len() <= 15 && digits.iter().all(u8::is_ascii_hexdigit);
@@ -487,7 +601,7 @@ impl Parser {
         }
 
         let size = digits.iter().fold(0u64, |size, &b| {
-            size * 16 + u64::from((b as char).to_digit(16).unwrap_or(0))
+            size * 16 + u64::from(char::from(b).to_digit(16).unwrap_or(0))
         });
 
         self.len = 0;
@@ -495,8 +609,6 @@ impl Parser {
             0 => State::Trailers,
             size => State::ChunkData(size),
         };
-        let _ = sink;
-
         Ok(rest)
     }
 
@@ -506,16 +618,18 @@ impl Parser {
         sink: &mut impl FnMut(Event<'_>) -> bool,
     ) -> Result<&'i [u8], Error> {
         // One line at a time: an empty one ends the response.
-        let (rest, complete) = self.accumulate(input, b"\r\n", MAX_HEAD, Error::HeadTooLarge)?;
-        if !complete {
-            return Ok(rest);
-        }
+        let accumulated = self.accumulate(input, &TRAILER_LINE)?;
+        let Some(rest) = accumulated else {
+            return Ok(&[]);
+        };
 
-        let line_start = self.buffer[..self.len - 2]
-            .windows(2)
-            .rposition(|pair| pair == b"\r\n")
-            .map_or(0, |at| at + 2);
-        let line = &self.buffer[line_start..self.len - 2];
+        // The fields, not `buffered`: the line is used while counting.
+        let filled = self.buffer.get(..self.len).unwrap_or(&[]);
+        let lines = filled.strip_suffix(b"\r\n").ok_or(Error::Malformed)?;
+        let line = match lines.windows(2).rposition(|pair| pair == b"\r\n") {
+            Some(at) => lines.get(at + 2..).unwrap_or(&[]),
+            None => lines,
+        };
         if line.is_empty() {
             self.len = 0;
             return self.end(sink).map(|()| rest);
@@ -538,7 +652,8 @@ fn parse_header(line: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         .position(|&b| b == b':')
         .ok_or(Error::Malformed)?;
 
-    let (name, value) = (&line[..colon], &line[colon + 1..]);
+    let (name, colon_and_value) = line.split_at(colon);
+    let value = colon_and_value.strip_prefix(b":").ok_or(Error::Malformed)?;
     let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     if name.is_empty() || !name.iter().all(|&b| token(b)) {
         return Err(Error::Malformed);
@@ -610,9 +725,8 @@ fn parse_status_line(line: &[u8], head: &mut Head) -> Result<(), Error> {
     if !reason.iter().all(|&b| b == b'\t' || is_printable_ascii(b)) {
         return Err(Error::Malformed);
     }
-    let reason = &reason[..reason.len().min(MAX_REASON)];
-    head.reason[..reason.len()].copy_from_slice(reason);
-    head.reason_len = reason.len();
+    let kept = reason.get(..MAX_REASON).unwrap_or(reason);
+    head.reason = Text::new(kept).ok_or(Error::Malformed)?;
 
     Ok(())
 }
@@ -625,9 +739,8 @@ fn read_location(value: &[u8], head: &mut Head) -> Result<(), Error> {
         return Err(Error::Malformed);
     }
 
-    if value.len() <= MAX_LOCATION {
-        head.location[..value.len()].copy_from_slice(value);
-        head.location_len = value.len();
+    if let Some(text) = Text::new(value) {
+        head.location = (!value.is_empty()).then_some(text);
     }
 
     Ok(())
@@ -642,7 +755,8 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
     parse_status_line(status_line, &mut parsed)?;
 
     let mut count = 0;
-    let mut transfer_encoding = false;
+    let mut length = None;
+    let mut chunked = false;
     for line in lines {
         if line.iter().any(|&b| b == b'\r' || b == b'\n') {
             return Err(Error::Malformed);
@@ -665,28 +779,29 @@ fn parse_head(head: &[u8]) -> Result<Head, Error> {
                 return Err(Error::Malformed);
             }
 
-            let length = value
+            let this = value
                 .iter()
                 .fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'));
-            if parsed.length.is_some_and(|known| known != length) {
+            if length.is_some_and(|known| known != this) {
                 return Err(Error::ConflictingLength);
             }
-            parsed.length = Some(length);
+            length = Some(this);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if transfer_encoding || !value.eq_ignore_ascii_case(b"chunked") {
+            if chunked || !value.eq_ignore_ascii_case(b"chunked") {
                 return Err(Error::UnsupportedEncoding);
             }
-            transfer_encoding = true;
-            parsed.chunked = true;
+            chunked = true;
         } else if name.eq_ignore_ascii_case(b"location") {
             read_location(value, &mut parsed)?;
         }
     }
 
-    if parsed.chunked && parsed.length.is_some() {
-        return Err(Error::ConflictingLength);
-    }
-
+    parsed.framing = match (length, chunked) {
+        (Some(_), true) => return Err(Error::ConflictingLength),
+        (Some(length), false) => Framing::Length(length),
+        (None, true) => Framing::Chunked,
+        (None, false) => Framing::UntilClose,
+    };
     Ok(parsed)
 }
 

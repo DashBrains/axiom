@@ -7,3 +7,6 @@ description = "The network service's protocol layers: Ethernet II, ARP, IPv4, an
 
 [dependencies]
 net-protocol = { path = "../../../protocols/network" }
+
+[lints]
+workspace = true

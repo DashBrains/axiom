@@ -23,6 +23,13 @@ const RESERVED: u16 = 0x8000;
 const MORE_FRAGMENTS: u16 = 0x2000;
 const OFFSET: u16 = 0x1fff;
 
+/// The two addresses of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Addresses {
+    pub source: Ipv4Address,
+    pub destination: Ipv4Address,
+}
+
 /// A parsed packet, borrowing its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Packet<'a> {
@@ -35,10 +42,38 @@ pub struct Packet<'a> {
     pub payload: &'a [u8],
 }
 
+/// Parses a packet, checking in the order the module documents.
+///
+/// # Errors
+///
+/// The [`DropReason`] of the first check that fails.
 pub fn parse(bytes: &[u8]) -> Result<Packet<'_>, DropReason> {
     let fixed: &[u8; HEADER] = bytes.first_chunk().ok_or(DropReason::Truncated)?;
-    let version = fixed[0] >> 4;
-    let header = usize::from(fixed[0] & 0x0f) * 4;
+    let [
+        version_and_length,
+        _,
+        total0,
+        total1,
+        _,
+        _,
+        flags0,
+        flags1,
+        ttl,
+        protocol,
+        _,
+        _,
+        source0,
+        source1,
+        source2,
+        source3,
+        destination0,
+        destination1,
+        destination2,
+        destination3,
+    ] = *fixed;
+
+    let version = version_and_length >> 4;
+    let header = usize::from(version_and_length & 0x0f) * 4;
     if version != 4 || header < HEADER {
         return Err(DropReason::Malformed);
     }
@@ -46,20 +81,21 @@ pub fn parse(bytes: &[u8]) -> Result<Packet<'_>, DropReason> {
     if checksum(whole) != 0 {
         return Err(DropReason::Checksum);
     }
-    let total = usize::from(u16::from_be_bytes([fixed[2], fixed[3]]));
+    let total = usize::from(u16::from_be_bytes([total0, total1]));
     if total < header {
         return Err(DropReason::Malformed);
     }
     let payload = bytes.get(header..total).ok_or(DropReason::Length)?;
-    let flags = u16::from_be_bytes([fixed[6], fixed[7]]);
+    let flags = u16::from_be_bytes([flags0, flags1]);
     if flags & RESERVED != 0 {
         return Err(DropReason::Malformed);
     }
+
     Ok(Packet {
-        source: [fixed[12], fixed[13], fixed[14], fixed[15]],
-        destination: [fixed[16], fixed[17], fixed[18], fixed[19]],
-        protocol: fixed[9],
-        ttl: fixed[8],
+        source: [source0, source1, source2, source3],
+        destination: [destination0, destination1, destination2, destination3],
+        protocol,
+        ttl,
         fragment: flags & (MORE_FRAGMENTS | OFFSET) != 0,
         payload,
     })
@@ -88,7 +124,32 @@ pub fn checksum_of(parts: &[&[u8]]) -> u16 {
             sum = (sum & 0xffff) + (sum >> 16);
         }
     }
-    !(sum as u16)
+    // Folded to 16 bits above: the low two bytes are all of it.
+    let [_, _, high, low] = sum.to_be_bytes();
+    !u16::from_be_bytes([high, low])
+}
+
+/// The pseudo-header that UDP and TCP checksums cover (RFC 768), for a
+/// payload of `length` bytes.
+pub fn pseudo_header(addresses: Addresses, protocol: u8, length: u16) -> [u8; 12] {
+    let [source0, source1, source2, source3] = addresses.source;
+    let [destination0, destination1, destination2, destination3] = addresses.destination;
+    let [length0, length1] = length.to_be_bytes();
+
+    [
+        source0,
+        source1,
+        source2,
+        source3,
+        destination0,
+        destination1,
+        destination2,
+        destination3,
+        0,
+        protocol,
+        length0,
+        length1,
+    ]
 }
 
 /// What [`write_header`] writes.
@@ -103,21 +164,43 @@ pub struct Header {
 }
 
 /// Writes a 20-byte header (no options, "don't fragment") with its
-/// checksum.
-pub fn write_header(out: &mut [u8; HEADER], header: &Header) {
-    let total = (HEADER + header.payload) as u16;
-    out[0] = 0x45;
-    out[1] = 0;
-    out[2..4].copy_from_slice(&total.to_be_bytes());
-    out[4..6].copy_from_slice(&header.ident.to_be_bytes());
-    out[6..8].copy_from_slice(&DONT_FRAGMENT.to_be_bytes());
-    out[8] = header.ttl;
-    out[9] = header.protocol;
-    out[10..12].copy_from_slice(&[0, 0]);
-    out[12..16].copy_from_slice(&header.source);
-    out[16..20].copy_from_slice(&header.destination);
-    let sum = checksum(out);
-    out[10..12].copy_from_slice(&sum.to_be_bytes());
+/// checksum. `None`, writing nothing, if the packet would be longer than
+/// 65535 bytes.
+pub fn write_header(out: &mut [u8; HEADER], header: &Header) -> Option<()> {
+    let total = u16::try_from(HEADER + header.payload).ok()?;
+    let [total0, total1] = total.to_be_bytes();
+    let [ident0, ident1] = header.ident.to_be_bytes();
+    let [flags0, flags1] = DONT_FRAGMENT.to_be_bytes();
+    let [source0, source1, source2, source3] = header.source;
+    let [destination0, destination1, destination2, destination3] = header.destination;
+
+    *out = [
+        0x45,
+        0,
+        total0,
+        total1,
+        ident0,
+        ident1,
+        flags0,
+        flags1,
+        header.ttl,
+        header.protocol,
+        0,
+        0,
+        source0,
+        source1,
+        source2,
+        source3,
+        destination0,
+        destination1,
+        destination2,
+        destination3,
+    ];
+
+    let [sum0, sum1] = checksum(out).to_be_bytes();
+    out[10] = sum0;
+    out[11] = sum1;
+    Some(())
 }
 
 /// Whether `address` may be a packet's source: not 0.0.0.0, not a

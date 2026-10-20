@@ -65,7 +65,7 @@ fn reply(xid: u32, yiaddr: Ipv4Address, options: &[(u8, &[u8])]) -> Vec<u8> {
 
     for (code, value) in options {
         out.push(*code);
-        out.push(value.len() as u8);
+        out.push(u8::try_from(value.len()).unwrap());
         out.extend_from_slice(value);
     }
     out.push(255);
@@ -84,15 +84,16 @@ fn offer_options(kind: u8, lease: u32) -> Vec<(u8, Vec<u8>)> {
     ]
 }
 
-/// A reply of `kind` (2 offer, 5 ACK) granting `yiaddr` for `lease` seconds.
-fn reply_granting(xid: u32, kind: u8, yiaddr: Ipv4Address, lease: u32) -> Vec<u8> {
+/// A reply of `kind` (2 offer, 5 ACK) granting `(yiaddr, lease seconds)`.
+fn reply_granting(xid: u32, kind: u8, grant: (Ipv4Address, u32)) -> Vec<u8> {
+    let (yiaddr, lease) = grant;
     let options = offer_options(kind, lease);
     let borrowed: Vec<(u8, &[u8])> = options.iter().map(|(c, v)| (*c, v.as_slice())).collect();
     reply(xid, yiaddr, &borrowed)
 }
 
 fn server_reply(xid: u32, kind: u8, lease: u32) -> Vec<u8> {
-    reply_granting(xid, kind, ADDRESS, lease)
+    reply_granting(xid, kind, (ADDRESS, lease))
 }
 
 /// A NAK, which carries no address.
@@ -109,20 +110,19 @@ fn lease(seconds: u32) -> Lease {
         dns: Some(SERVER),
         seconds,
         t1: seconds / 2,
-        t2: (u64::from(seconds) * 7 / 8) as u32,
+        t2: u32::try_from(u64::from(seconds) * 7 / 8).unwrap(),
     }
 }
 
 /// Runs a client to Bound at tick 0.
 fn bound(seconds: u32) -> Client {
     let mut client = Client::new(MAC, 7);
-    let mut out = [0u8; MAX_MESSAGE];
 
-    let step = client.poll(0, &mut out);
-    let discover = read_sent(&out[..step.send.unwrap().length]);
-    let step = client.receive(&server_reply(discover.xid, 2, seconds), 0, &mut out);
-    let request = read_sent(&out[..step.send.unwrap().length]);
-    let step = client.receive(&server_reply(request.xid, 5, seconds), 0, &mut out);
+    let step = client.poll(0);
+    let discover = read_sent(step.send.unwrap().bytes());
+    let step = client.receive(&server_reply(discover.xid, 2, seconds), 0);
+    let request = read_sent(step.send.unwrap().bytes());
+    let step = client.receive(&server_reply(request.xid, 5, seconds), 0);
     assert_eq!(step.change, Some(Change::Configured(lease(seconds))));
 
     client
@@ -131,11 +131,10 @@ fn bound(seconds: u32) -> Client {
 #[test]
 fn a_lease_is_acquired_by_discover_offer_request_ack() {
     let mut client = Client::new(MAC, 7);
-    let mut out = [0u8; MAX_MESSAGE];
 
-    let step = client.poll(0, &mut out);
+    let step = client.poll(0);
     assert_eq!(step.send.map(|s| s.to), Some(Destination::Broadcast));
-    let discover = read_sent(&out[..step.send.unwrap().length]);
+    let discover = read_sent(step.send.unwrap().bytes());
     assert_eq!(
         (
             discover.kind,
@@ -147,8 +146,8 @@ fn a_lease_is_acquired_by_discover_offer_request_ack() {
     );
     assert_eq!(client.state(), DhcpState::Selecting);
 
-    let step = client.receive(&server_reply(discover.xid, 2, 3600), 1, &mut out);
-    let request = read_sent(&out[..step.send.unwrap().length]);
+    let step = client.receive(&server_reply(discover.xid, 2, 3600), 1);
+    let request = read_sent(step.send.unwrap().bytes());
     assert_eq!(
         request,
         Sent {
@@ -161,7 +160,7 @@ fn a_lease_is_acquired_by_discover_offer_request_ack() {
         }
     );
 
-    let step = client.receive(&server_reply(request.xid, 5, 3600), 2, &mut out);
+    let step = client.receive(&server_reply(request.xid, 5, 3600), 2);
     assert_eq!(
         step,
         Step {
@@ -189,13 +188,12 @@ fn a_lease_is_acquired_by_discover_offer_request_ack() {
 #[test]
 fn retransmissions_back_off_and_are_bounded() {
     let mut client = Client::new(MAC, 7);
-    let mut out = [0u8; MAX_MESSAGE];
     let mut sends = vec![];
     let mut now = 0;
 
     while client.counters().discovers < 5 {
-        if let Some(send) = client.poll(now, &mut out).send {
-            sends.push((now, read_sent(&out[..send.length]).xid));
+        if let Some(send) = client.poll(now).send {
+            sends.push((now, read_sent(send.bytes()).xid));
         }
         now = client.next_deadline().max(now + 1);
     }
@@ -213,9 +211,8 @@ fn retransmissions_back_off_and_are_bounded() {
 #[test]
 fn replies_that_are_not_ours_are_ignored() {
     let mut client = Client::new(MAC, 7);
-    let mut out = [0u8; MAX_MESSAGE];
-    let step = client.poll(0, &mut out);
-    let xid = read_sent(&out[..step.send.unwrap().length]).xid;
+    let step = client.poll(0);
+    let xid = read_sent(step.send.unwrap().bytes()).xid;
 
     let good = server_reply(xid, 2, 60);
     let mut other_mac = good.clone();
@@ -329,11 +326,7 @@ fn replies_that_are_not_ours_are_ignored() {
         assert_eq!(parse_reply(&bytes, xid, MAC), Err(why), "{name}");
 
         let before = client.counters().ignored;
-        assert_eq!(
-            client.receive(&bytes, 1, &mut out),
-            Step::default(),
-            "{name}"
-        );
+        assert_eq!(client.receive(&bytes, 1), Step::default(), "{name}");
         assert_eq!(client.counters().ignored, before + 1, "{name}");
         assert_eq!(client.state(), DhcpState::Selecting, "{name}");
     }
@@ -357,7 +350,7 @@ fn replies_that_are_not_ours_are_ignored() {
 
     // An ACK in Selecting, or a reply in Init, is ignored too.
     assert_eq!(
-        client.receive(&server_reply(xid, 5, 60), 1, &mut out),
+        client.receive(&server_reply(xid, 5, 60), 1),
         Step::default()
     );
     assert_eq!(client.state(), DhcpState::Selecting);
@@ -366,28 +359,24 @@ fn replies_that_are_not_ours_are_ignored() {
 #[test]
 fn a_nak_while_requesting_starts_over() {
     let mut client = Client::new(MAC, 7);
-    let mut out = [0u8; MAX_MESSAGE];
-    let step = client.poll(0, &mut out);
-    let xid = read_sent(&out[..step.send.unwrap().length]).xid;
-    client.receive(&server_reply(xid, 2, 60), 1, &mut out);
+    let step = client.poll(0);
+    let xid = read_sent(step.send.unwrap().bytes()).xid;
+    client.receive(&server_reply(xid, 2, 60), 1);
 
-    assert_eq!(client.receive(&nak(xid), 2, &mut out), Step::default());
+    assert_eq!(client.receive(&nak(xid), 2), Step::default());
     assert_eq!(
         (client.state(), client.counters().naks),
         (DhcpState::Init, 1)
     );
-    assert!(
-        client.poll(2, &mut out).send.is_some(),
-        "a new DISCOVER at once"
-    );
+    assert!(client.poll(2).send.is_some(), "a new DISCOVER at once");
 
     // An ACK for another address than offered is ignored.
     let mut c = Client::new(MAC, 9);
-    let step = c.poll(0, &mut out);
-    let xid = read_sent(&out[..step.send.unwrap().length]).xid;
-    c.receive(&server_reply(xid, 2, 60), 1, &mut out);
+    let step = c.poll(0);
+    let xid = read_sent(step.send.unwrap().bytes()).xid;
+    c.receive(&server_reply(xid, 2, 60), 1);
     assert_eq!(
-        c.receive(&reply_granting(xid, 5, OTHER_ADDRESS, 60), 2, &mut out),
+        c.receive(&reply_granting(xid, 5, (OTHER_ADDRESS, 60)), 2),
         Step::default()
     );
     assert_eq!(c.state(), DhcpState::Requesting);
@@ -396,13 +385,12 @@ fn a_nak_while_requesting_starts_over() {
 #[test]
 fn leases_are_renewed_then_rebound_then_given_up() {
     let mut client = bound(100);
-    let mut out = [0u8; MAX_MESSAGE];
 
     // T1 at 50 s: a unicast REQUEST with our address.
-    assert_eq!(client.poll(4999, &mut out), Step::default());
-    let step = client.poll(5000, &mut out);
+    assert_eq!(client.poll(4999), Step::default());
+    let step = client.poll(5000);
     assert_eq!(step.send.map(|s| s.to), Some(Destination::Server(SERVER)));
-    let renew = read_sent(&out[..step.send.unwrap().length]);
+    let renew = read_sent(step.send.unwrap().bytes());
     assert_eq!(
         (
             renew.kind,
@@ -415,7 +403,7 @@ fn leases_are_renewed_then_rebound_then_given_up() {
     assert_eq!(client.state(), DhcpState::Renewing);
 
     // The ACK extends the lease from now.
-    let step = client.receive(&server_reply(renew.xid, 5, 100), 5010, &mut out);
+    let step = client.receive(&server_reply(renew.xid, 5, 100), 5010);
     assert_eq!(step.change, Some(Change::Configured(lease(100))));
     assert_eq!(
         (client.state(), client.counters().renewals),
@@ -432,7 +420,7 @@ fn leases_are_renewed_then_rebound_then_given_up() {
 
     while change.is_none() {
         now = client.next_deadline();
-        let step = client.poll(now, &mut out);
+        let step = client.poll(now);
         if let Some(send) = step.send {
             sends.push((now - start, send.to, client.state()));
         }
@@ -469,20 +457,19 @@ fn a_renewal_is_acknowledged_only_for_the_address_held() {
     // Renewing, then rebinding: the same rule in both.
     for (state, poll_at) in [(DhcpState::Renewing, 5000), (DhcpState::Rebinding, 8700)] {
         let mut client = bound(100);
-        let mut out = [0u8; MAX_MESSAGE];
 
-        let mut step = client.poll(5000, &mut out);
+        let mut step = client.poll(5000);
         if state == DhcpState::Rebinding {
-            step = client.poll(poll_at, &mut out);
+            step = client.poll(poll_at);
         }
-        let xid = read_sent(&out[..step.send.unwrap().length]).xid;
+        let xid = read_sent(step.send.unwrap().bytes()).xid;
         assert_eq!(client.state(), state);
         let before = client.counters();
 
         // Another address is not what we asked to extend: nothing changes.
-        let other = reply_granting(xid, 5, OTHER_ADDRESS, 100);
+        let other = reply_granting(xid, 5, (OTHER_ADDRESS, 100));
         assert_eq!(
-            client.receive(&other, poll_at + 10, &mut out),
+            client.receive(&other, poll_at + 10),
             Step::default(),
             "{state:?}"
         );
@@ -498,7 +485,7 @@ fn a_renewal_is_acknowledged_only_for_the_address_held() {
 
         // The held address still renews.
         let held = server_reply(xid, 5, 100);
-        let step = client.receive(&held, poll_at + 20, &mut out);
+        let step = client.receive(&held, poll_at + 20);
         assert_eq!(step.change, Some(Change::Configured(lease(100))));
         assert_eq!(client.state(), DhcpState::Bound);
         assert_eq!(client.counters().renewals, before.renewals + 1);
@@ -508,10 +495,9 @@ fn a_renewal_is_acknowledged_only_for_the_address_held() {
 #[test]
 fn a_nak_while_renewing_gives_the_address_up() {
     let mut client = bound(100);
-    let mut out = [0u8; MAX_MESSAGE];
-    let step = client.poll(5000, &mut out);
-    let xid = read_sent(&out[..step.send.unwrap().length]).xid;
-    let step = client.receive(&nak(xid), 5001, &mut out);
+    let step = client.poll(5000);
+    let xid = read_sent(step.send.unwrap().bytes()).xid;
+    let step = client.receive(&nak(xid), 5001);
     assert_eq!(step.change, Some(Change::Deconfigured));
     assert_eq!(client.state(), DhcpState::Init);
 }

@@ -458,7 +458,7 @@ fn the_anchors_format_round_trips_and_refuses_damage() {
     version[4] = 1;
     assert_eq!(refused(&version), AnchorsError::NotAnchors, "version 1");
 
-    for count in [0u16, MAX_ANCHORS as u16 + 1] {
+    for count in [0u16, u16::try_from(MAX_ANCHORS).unwrap() + 1] {
         let mut bad = good.clone();
         bad[5..7].copy_from_slice(&count.to_le_bytes());
         assert_eq!(refused(&bad), AnchorsError::BadCount);

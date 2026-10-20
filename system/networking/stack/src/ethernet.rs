@@ -31,11 +31,20 @@ pub fn parse(frame: &[u8]) -> Option<Frame<'_>> {
     })
 }
 
+/// What [`write_header`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub destination: Mac,
+    pub source: Mac,
+    pub ethertype: u16,
+}
+
 /// Writes a header into the first [`HEADER`] bytes of `out`.
-pub fn write_header(out: &mut [u8; HEADER], destination: Mac, source: Mac, ethertype: u16) {
-    out[..6].copy_from_slice(&destination);
-    out[6..12].copy_from_slice(&source);
-    out[12..].copy_from_slice(&ethertype.to_be_bytes());
+pub fn write_header(out: &mut [u8; HEADER], header: &Header) {
+    let [d0, d1, d2, d3, d4, d5] = header.destination;
+    let [s0, s1, s2, s3, s4, s5] = header.source;
+    let [t0, t1] = header.ethertype.to_be_bytes();
+    *out = [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, t0, t1];
 }
 
 /// Whether `mac` is a group (multicast or broadcast) address.

@@ -17,6 +17,7 @@
 
 use net_protocol::{ArpState, DropReason};
 
+use crate::wire::{Reader, Writer};
 use crate::{Ipv4Address, Mac, Ticks};
 
 pub const PACKET: usize = 28;
@@ -39,6 +40,13 @@ pub enum Operation {
     Reply,
 }
 
+/// A host on the link: where an IPv4 address is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Neighbor {
+    pub address: Ipv4Address,
+    pub mac: Mac,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Packet {
     pub operation: Operation,
@@ -48,52 +56,81 @@ pub struct Packet {
     pub target_ip: Ipv4Address,
 }
 
+/// A packet as it is on the wire, before it is checked.
+struct Wire {
+    hardware: u16,
+    protocol: u16,
+    lengths: [u8; 2],
+    operation: u16,
+    sender: Neighbor,
+    target: Neighbor,
+}
+
+fn read(bytes: &[u8]) -> Option<Wire> {
+    let mut reader = Reader::new(bytes);
+    Some(Wire {
+        hardware: reader.u16()?,
+        protocol: reader.u16()?,
+        lengths: reader.array()?,
+        operation: reader.u16()?,
+        sender: Neighbor {
+            mac: reader.array()?,
+            address: reader.array()?,
+        },
+        target: Neighbor {
+            mac: reader.array()?,
+            address: reader.array()?,
+        },
+    })
+}
+
+/// Parses a packet, ignoring any bytes after it (link padding).
+///
+/// # Errors
+///
+/// `Truncated` for fewer than [`PACKET`] bytes; `Malformed` for anything
+/// but Ethernet and IPv4 addressing with a request or reply operation.
 pub fn parse(bytes: &[u8]) -> Result<Packet, DropReason> {
-    let bytes: &[u8; PACKET] = bytes.first_chunk().ok_or(DropReason::Truncated)?;
-    let word = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-    if word(0) != HARDWARE_ETHERNET || word(2) != PROTOCOL_IPV4 || bytes[4] != 6 || bytes[5] != 4 {
+    let wire = read(bytes).ok_or(DropReason::Truncated)?;
+    if wire.hardware != HARDWARE_ETHERNET
+        || wire.protocol != PROTOCOL_IPV4
+        || wire.lengths != [6, 4]
+    {
         return Err(DropReason::Malformed);
     }
-    let operation = match word(6) {
+    let operation = match wire.operation {
         1 => Operation::Request,
         2 => Operation::Reply,
         _ => return Err(DropReason::Malformed),
     };
-    let mac = |at: usize| -> Mac {
-        [
-            bytes[at],
-            bytes[at + 1],
-            bytes[at + 2],
-            bytes[at + 3],
-            bytes[at + 4],
-            bytes[at + 5],
-        ]
-    };
-    let ip =
-        |at: usize| -> Ipv4Address { [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]] };
+
     Ok(Packet {
         operation,
-        sender_mac: mac(8),
-        sender_ip: ip(14),
-        target_mac: mac(18),
-        target_ip: ip(24),
+        sender_mac: wire.sender.mac,
+        sender_ip: wire.sender.address,
+        target_mac: wire.target.mac,
+        target_ip: wire.target.address,
     })
 }
 
-pub fn write(out: &mut [u8; PACKET], packet: &Packet) {
-    out[0..2].copy_from_slice(&HARDWARE_ETHERNET.to_be_bytes());
-    out[2..4].copy_from_slice(&PROTOCOL_IPV4.to_be_bytes());
-    out[4] = 6;
-    out[5] = 4;
+/// Writes a packet into `out`; returns its length, or `None` if `out` is
+/// too small.
+pub fn write(out: &mut [u8], packet: &Packet) -> Option<usize> {
     let operation: u16 = match packet.operation {
         Operation::Request => 1,
         Operation::Reply => 2,
     };
-    out[6..8].copy_from_slice(&operation.to_be_bytes());
-    out[8..14].copy_from_slice(&packet.sender_mac);
-    out[14..18].copy_from_slice(&packet.sender_ip);
-    out[18..24].copy_from_slice(&packet.target_mac);
-    out[24..28].copy_from_slice(&packet.target_ip);
+
+    let mut writer = Writer::new(out);
+    writer.put_u16(HARDWARE_ETHERNET)?;
+    writer.put_u16(PROTOCOL_IPV4)?;
+    writer.put(&[6, 4])?;
+    writer.put_u16(operation)?;
+    writer.put(&packet.sender_mac)?;
+    writer.put(&packet.sender_ip)?;
+    writer.put(&packet.target_mac)?;
+    writer.put(&packet.target_ip)?;
+    Some(writer.position())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +146,19 @@ struct Entry {
     address: Ipv4Address,
     state: State,
     used: Ticks,
+}
+
+impl Entry {
+    fn reachable(neighbor: Neighbor, now: Ticks) -> Self {
+        Self {
+            address: neighbor.address,
+            state: State::Reachable {
+                mac: neighbor.mac,
+                expires: now + REACHABLE_TICKS,
+            },
+            used: now,
+        }
+    }
 }
 
 const FREE: Entry = Entry {
@@ -186,8 +236,10 @@ impl Cache {
     /// Looks `address` up, starting its resolution if it is unknown.
     pub fn lookup(&mut self, address: Ipv4Address, now: Ticks) -> Lookup {
         self.expire(now);
-        if let Some(index) = self.find(address) {
-            let entry = &mut self.entries[index];
+        let known = self
+            .find(address)
+            .and_then(|index| self.entries.get_mut(index));
+        if let Some(entry) = known {
             entry.used = now;
             return match entry.state {
                 State::Reachable { mac, .. } => Lookup::Ready(mac),
@@ -195,10 +247,11 @@ impl Cache {
                 State::Failed { .. } | State::Free => Lookup::Failed,
             };
         }
-        let Some(index) = self.slot() else {
+
+        let Some(entry) = self.slot().and_then(|index| self.entries.get_mut(index)) else {
             return Lookup::Full;
         };
-        self.entries[index] = Entry {
+        *entry = Entry {
             address,
             state: State::Incomplete {
                 attempts: 1,
@@ -234,27 +287,32 @@ impl Cache {
         due
     }
 
-    /// Records that `address` is at `mac`: updates its entry, or creates
-    /// one if `create` (a request for our address) and there is room.
-    /// Returns whether an entry now holds it.
-    pub fn learn(&mut self, address: Ipv4Address, mac: Mac, now: Ticks, create: bool) -> bool {
+    /// Records where `neighbor` is, if the cache already has an entry for
+    /// it (a reply, or any message not meant for us). Returns whether an
+    /// entry now holds it.
+    pub fn refresh(&mut self, neighbor: Neighbor, now: Ticks) -> bool {
         self.expire(now);
-        let index = match (self.find(address), create) {
-            (Some(index), _) => index,
-            (None, true) => match self.slot() {
-                Some(index) => index,
-                None => return false,
-            },
-            (None, false) => return false,
+        let known = self
+            .find(neighbor.address)
+            .and_then(|index| self.entries.get_mut(index));
+        let Some(entry) = known else {
+            return false;
         };
-        self.entries[index] = Entry {
-            address,
-            state: State::Reachable {
-                mac,
-                expires: now + REACHABLE_TICKS,
-            },
-            used: now,
+
+        *entry = Entry::reachable(neighbor, now);
+        true
+    }
+
+    /// Records where `neighbor` is, creating its entry if there is room (a
+    /// request for our address). Returns whether an entry now holds it.
+    pub fn learn(&mut self, neighbor: Neighbor, now: Ticks) -> bool {
+        self.expire(now);
+        let index = self.find(neighbor.address).or_else(|| self.slot());
+        let Some(entry) = index.and_then(|index| self.entries.get_mut(index)) else {
+            return false;
         };
+
+        *entry = Entry::reachable(neighbor, now);
         true
     }
 
@@ -264,7 +322,7 @@ impl Cache {
             .iter()
             .filter_map(|entry| match entry.state {
                 State::Incomplete { retry_at, .. } => Some(retry_at),
-                _ => None,
+                State::Free | State::Reachable { .. } | State::Failed { .. } => None,
             })
             .min()
     }

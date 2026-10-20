@@ -1,6 +1,7 @@
 //! Host tests of the stack, against frames built byte by byte.
 
 use super::*;
+use crate::prng::Xorshift;
 
 const MAC: Mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 const PEER_MAC: Mac = [0x02, 0, 0, 0, 0, 0x01];
@@ -42,7 +43,8 @@ impl Link for Capture {
     }
 }
 
-fn ethernet(destination: Mac, source: Mac, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+fn ethernet(macs: (Mac, Mac), ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let (destination, source) = macs;
     let mut out = destination.to_vec();
     out.extend_from_slice(&source);
     out.extend_from_slice(&ethertype.to_be_bytes());
@@ -62,13 +64,9 @@ fn arp_packet(op: u16, sender: (Mac, Ipv4Address), target: (Mac, Ipv4Address)) -
 
 /// An IPv4 header (no options) for `payload`, its checksum computed by a
 /// separate, plain implementation.
-fn ip_packet(
-    source: Ipv4Address,
-    destination: Ipv4Address,
-    protocol: u8,
-    payload: &[u8],
-) -> Vec<u8> {
-    let total = (20 + payload.len()) as u16;
+fn ip_packet(addresses: (Ipv4Address, Ipv4Address), protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let (source, destination) = addresses;
+    let total = u16::try_from(20 + payload.len()).unwrap();
     let mut out = vec![0x45, 0];
     out.extend_from_slice(&total.to_be_bytes());
     out.extend_from_slice(&[0x12, 0x34, 0x40, 0, 64, protocol, 0, 0]);
@@ -80,7 +78,8 @@ fn ip_packet(
     out
 }
 
-fn icmp_echo(kind: u8, ident: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+fn icmp_echo(kind: u8, ident_and_seq: (u16, u16), data: &[u8]) -> Vec<u8> {
+    let (ident, seq) = ident_and_seq;
     let mut out = vec![kind, 0, 0, 0];
     out.extend_from_slice(&ident.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
@@ -102,18 +101,21 @@ fn plain_checksum(bytes: &[u8]) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    !u16::try_from(sum).unwrap()
 }
 
 fn echo_request_from_peer(seq: u16, data: &[u8]) -> Vec<u8> {
-    let icmp = icmp_echo(8, 0x7e57, seq, data);
-    ethernet(MAC, PEER_MAC, 0x0800, &ip_packet(PEER, ADDRESS, 1, &icmp))
+    let icmp = icmp_echo(8, (0x7e57, seq), data);
+    ethernet(
+        (MAC, PEER_MAC),
+        0x0800,
+        &ip_packet((PEER, ADDRESS), 1, &icmp),
+    )
 }
 
 fn arp_reply_from_peer() -> Vec<u8> {
     ethernet(
-        MAC,
-        PEER_MAC,
+        (MAC, PEER_MAC),
         0x0806,
         &arp_packet(2, (PEER_MAC, PEER), (MAC, ADDRESS)),
     )
@@ -162,23 +164,32 @@ fn checksums_match_known_vectors() {
 fn arp_requests_for_us_are_answered_and_learned() {
     let (mut stack, mut link) = (stack(), Capture::default());
     let request = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0806,
         &arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS)),
     );
-    assert_eq!(stack.receive(&request, 0, &mut link), Event::Handled);
+    assert_eq!(
+        stack.session(0, &mut link).receive(&request),
+        Event::Handled
+    );
     assert_eq!(
         link.frames,
         [ethernet(
-            PEER_MAC,
-            MAC,
+            (PEER_MAC, MAC),
             0x0806,
             &arp_packet(2, (MAC, ADDRESS), (PEER_MAC, PEER))
         )]
     );
     // Learned: a ping goes straight out, with no ARP request.
-    assert_eq!(stack.ping(PEER, 1, 1, b"x", 1, &mut link), Ok(Sent::Now));
+    assert_eq!(
+        stack.session(1, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 1,
+            seq: 1,
+            data: b"x"
+        }),
+        Ok(Sent::Now)
+    );
     assert_eq!(link.frames.len(), 2);
     let counters = stack.counters();
     assert_eq!(
@@ -191,40 +202,56 @@ fn arp_requests_for_us_are_answered_and_learned() {
 fn a_ping_resolves_its_address_once_then_goes_out() {
     let (mut stack, mut link) = (stack(), Capture::default());
     assert_eq!(
-        stack.ping(PEER, 7, 1, b"abc", 0, &mut link),
+        stack.session(0, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 7,
+            seq: 1,
+            data: b"abc"
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(
         link.frames,
         [ethernet(
-            ethernet::BROADCAST,
-            MAC,
+            (ethernet::BROADCAST, MAC),
             0x0806,
             &arp_packet(1, (MAC, ADDRESS), ([0; 6], PEER))
         )]
     );
     // Coalesced: asking again sends nothing.
     assert_eq!(
-        stack.ping(PEER, 7, 1, b"abc", 10, &mut link),
+        stack.session(10, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 7,
+            seq: 1,
+            data: b"abc"
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(link.frames.len(), 1);
     assert_eq!(
-        stack.receive(&arp_reply_from_peer(), 20, &mut link),
+        stack.session(20, &mut link).receive(&arp_reply_from_peer()),
         Event::Handled
     );
-    assert_eq!(stack.ping(PEER, 7, 1, b"abc", 20, &mut link), Ok(Sent::Now));
+    assert_eq!(
+        stack.session(20, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 7,
+            seq: 1,
+            data: b"abc"
+        }),
+        Ok(Sent::Now)
+    );
     let icmp = sent_echo(&link.frames[1], PEER_MAC, PEER);
-    assert_eq!(icmp, icmp_echo(8, 7, 1, b"abc"));
+    assert_eq!(icmp, icmp_echo(8, (7, 1), b"abc"));
     // The peer's reply comes back as an event.
     let reply = ethernet(
-        MAC,
-        PEER_MAC,
+        (MAC, PEER_MAC),
         0x0800,
-        &ip_packet(PEER, ADDRESS, 1, &icmp_echo(0, 7, 1, b"abc")),
+        &ip_packet((PEER, ADDRESS), 1, &icmp_echo(0, (7, 1), b"abc")),
     );
     assert_eq!(
-        stack.receive(&reply, 25, &mut link),
+        stack.session(25, &mut link).receive(&reply),
         Event::EchoReply {
             from: PEER,
             ident: 7,
@@ -250,14 +277,19 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
     let (mut stack, mut link) = (stack(), Capture::default());
     let silent = [10, 0, 2, 3];
     assert_eq!(
-        stack.ping(silent, 1, 1, b"", 0, &mut link),
+        stack.session(0, &mut link).ping(&PingRequest {
+            to: silent,
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(stack.next_deadline(), Some(arp::RETRY_TICKS));
-    stack.poll(arp::RETRY_TICKS - 1, &mut link);
+    stack.session(arp::RETRY_TICKS - 1, &mut link).poll();
     assert_eq!(link.frames.len(), 1, "nothing before the retry is due");
-    stack.poll(arp::RETRY_TICKS, &mut link);
-    stack.poll(2 * arp::RETRY_TICKS, &mut link);
+    stack.session(arp::RETRY_TICKS, &mut link).poll();
+    stack.session(2 * arp::RETRY_TICKS, &mut link).poll();
     assert_eq!(link.frames.len(), usize::from(arp::ATTEMPTS));
     assert!(
         link.frames
@@ -265,11 +297,18 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
             .all(|frame| frame[..6] == ethernet::BROADCAST)
     );
     assert_eq!(
-        stack.ping(silent, 1, 1, b"", 2 * arp::RETRY_TICKS, &mut link),
+        stack
+            .session(2 * arp::RETRY_TICKS, &mut link)
+            .ping(&PingRequest {
+                to: silent,
+                ident: 1,
+                seq: 1,
+                data: b""
+            }),
         Ok(Sent::AwaitingArp)
     );
     let failed_at = 3 * arp::RETRY_TICKS;
-    stack.poll(failed_at, &mut link);
+    stack.session(failed_at, &mut link).poll();
     assert_eq!(
         link.frames.len(),
         usize::from(arp::ATTEMPTS),
@@ -277,7 +316,12 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
     );
     assert_eq!(stack.next_deadline(), None);
     assert_eq!(
-        stack.ping(silent, 1, 1, b"", failed_at, &mut link),
+        stack.session(failed_at, &mut link).ping(&PingRequest {
+            to: silent,
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Err(SendError::Unreachable)
     );
     assert_eq!(
@@ -291,7 +335,12 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
     // Remembered for a while, then asked for afresh.
     let later = failed_at + arp::FAILED_TICKS;
     assert_eq!(
-        stack.ping(silent, 1, 1, b"", later, &mut link),
+        stack.session(later, &mut link).ping(&PingRequest {
+            to: silent,
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(link.frames.len(), usize::from(arp::ATTEMPTS) + 1);
@@ -302,37 +351,58 @@ fn unanswered_addresses_are_retried_then_fail_then_retried_later() {
 fn the_cache_is_bounded_and_evicts_the_least_recently_used() {
     let (mut stack, mut link) = (stack(), Capture::default());
     // Eight addresses being resolved: a ninth is refused.
-    for host in 0..arp::ENTRIES as u8 {
+    for host in 0..u8::try_from(arp::ENTRIES).unwrap() {
         assert_eq!(
-            stack.ping([10, 0, 2, 100 + host], 1, 1, b"", 0, &mut link),
+            stack.session(0, &mut link).ping(&PingRequest {
+                to: [10, 0, 2, 100 + host],
+                ident: 1,
+                seq: 1,
+                data: b""
+            }),
             Ok(Sent::AwaitingArp)
         );
     }
     assert_eq!(
-        stack.ping([10, 0, 2, 99], 1, 1, b"", 0, &mut link),
+        stack.session(0, &mut link).ping(&PingRequest {
+            to: [10, 0, 2, 99],
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Err(SendError::Busy)
     );
     // Answers make them reachable; host 100 is then used again.
-    for host in 0..arp::ENTRIES as u8 {
+    for host in 0..u8::try_from(arp::ENTRIES).unwrap() {
         let mac = [2, 0, 0, 0, 1, host];
         let reply = ethernet(
-            MAC,
-            mac,
+            (MAC, mac),
             0x0806,
             &arp_packet(2, (mac, [10, 0, 2, 100 + host]), (MAC, ADDRESS)),
         );
         assert_eq!(
-            stack.receive(&reply, 1 + u64::from(host), &mut link),
+            stack
+                .session(1 + u64::from(host), &mut link)
+                .receive(&reply),
             Event::Handled
         );
     }
     assert_eq!(
-        stack.ping([10, 0, 2, 100], 1, 1, b"", 20, &mut link),
+        stack.session(20, &mut link).ping(&PingRequest {
+            to: [10, 0, 2, 100],
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Ok(Sent::Now)
     );
     // A new address evicts host 101, the least recently used.
     assert_eq!(
-        stack.ping([10, 0, 2, 99], 1, 1, b"", 21, &mut link),
+        stack.session(21, &mut link).ping(&PingRequest {
+            to: [10, 0, 2, 99],
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Ok(Sent::AwaitingArp)
     );
     let addresses: Vec<_> = stack
@@ -345,7 +415,12 @@ fn the_cache_is_bounded_and_evicts_the_least_recently_used() {
     // Answers expire.
     let expired = 20 + arp::REACHABLE_TICKS;
     assert_eq!(
-        stack.ping([10, 0, 2, 100], 1, 1, b"", expired, &mut link),
+        stack.session(expired, &mut link).ping(&PingRequest {
+            to: [10, 0, 2, 100],
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Ok(Sent::AwaitingArp)
     );
 }
@@ -354,34 +429,40 @@ fn the_cache_is_bounded_and_evicts_the_least_recently_used() {
 fn unsolicited_arp_teaches_nothing_new_but_refreshes() {
     let (mut stack, mut link) = (stack(), Capture::default());
     assert_eq!(
-        stack.receive(&arp_reply_from_peer(), 0, &mut link),
+        stack.session(0, &mut link).receive(&arp_reply_from_peer()),
         Event::Dropped(DropReason::NotForUs)
     );
     assert_eq!(stack.arp().entries(0).count(), 0);
     // A request between two other hosts teaches nothing either.
     let other = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0806,
         &arp_packet(1, (PEER_MAC, PEER), ([0; 6], [10, 0, 2, 9])),
     );
     assert_eq!(
-        stack.receive(&other, 0, &mut link),
+        stack.session(0, &mut link).receive(&other),
         Event::Dropped(DropReason::NotForUs)
     );
     assert_eq!(stack.arp().entries(0).count(), 0);
     assert!(link.frames.is_empty());
     // Once known, a newer answer replaces the address.
-    stack.ping(PEER, 1, 1, b"", 0, &mut link).unwrap();
-    stack.receive(&arp_reply_from_peer(), 1, &mut link);
+    stack
+        .session(0, &mut link)
+        .ping(&PingRequest {
+            to: PEER,
+            ident: 1,
+            seq: 1,
+            data: b"",
+        })
+        .unwrap();
+    stack.session(1, &mut link).receive(&arp_reply_from_peer());
     let moved = [0x02, 0, 0, 0, 0, 0x77];
     let refresh = ethernet(
-        ethernet::BROADCAST,
-        moved,
+        (ethernet::BROADCAST, moved),
         0x0806,
         &arp_packet(1, (moved, PEER), ([0; 6], [10, 0, 2, 9])),
     );
-    stack.receive(&refresh, 2, &mut link);
+    stack.session(2, &mut link).receive(&refresh);
     assert_eq!(
         stack.arp().entries(2).next().map(|entry| entry.mac),
         Some(moved)
@@ -394,19 +475,24 @@ fn echo_requests_are_answered_exactly_and_padding_is_ignored() {
     let mut request = echo_request_from_peer(5, b"hello");
     // Link-layer padding to the 60-byte minimum.
     request.resize(60, 0xee);
-    assert_eq!(stack.receive(&request, 0, &mut link), Event::Handled);
+    assert_eq!(
+        stack.session(0, &mut link).receive(&request),
+        Event::Handled
+    );
     let icmp = sent_echo(&link.frames[0], PEER_MAC, PEER);
-    assert_eq!(icmp, icmp_echo(0, 0x7e57, 5, b"hello"));
+    assert_eq!(icmp, icmp_echo(0, (0x7e57, 5), b"hello"));
     // A full-size request fits a full-size reply.
     let data = vec![0x5a; MAX_ECHO_DATA];
     assert_eq!(
-        stack.receive(&echo_request_from_peer(6, &data), 1, &mut link),
+        stack
+            .session(1, &mut link)
+            .receive(&echo_request_from_peer(6, &data)),
         Event::Handled
     );
     assert_eq!(link.frames[1].len(), MAX_FRAME);
     assert_eq!(
         sent_echo(&link.frames[1], PEER_MAC, PEER),
-        icmp_echo(0, 0x7e57, 6, &data)
+        icmp_echo(0, (0x7e57, 6), &data)
     );
     assert_eq!(stack.counters().echo_answered, 2);
 }
@@ -415,9 +501,9 @@ fn echo_requests_are_answered_exactly_and_padding_is_ignored() {
 /// dropped, and that nothing is sent in reply.
 #[test]
 fn malformed_frames_are_dropped_by_reason() {
-    let good_icmp = icmp_echo(8, 0xbad0, 1, b"data");
-    let good_ip = ip_packet(PEER, ADDRESS, 1, &good_icmp);
-    let frame = |ip: &[u8]| ethernet(MAC, PEER_MAC, 0x0800, ip);
+    let good_icmp = icmp_echo(8, (0xbad0, 1), b"data");
+    let good_ip = ip_packet((PEER, ADDRESS), 1, &good_icmp);
+    let frame = |ip: &[u8]| ethernet((MAC, PEER_MAC), 0x0800, ip);
     let with = |at: usize, value: u8| {
         let mut ip = good_ip.clone();
         ip[at] = value;
@@ -438,17 +524,17 @@ fn malformed_frames_are_dropped_by_reason() {
         ("short frame", vec![0; 13], DropReason::Truncated),
         (
             "another MAC",
-            ethernet([2, 0, 0, 0, 0, 0x99], PEER_MAC, 0x0800, &good_ip),
+            ethernet(([2, 0, 0, 0, 0, 0x99], PEER_MAC), 0x0800, &good_ip),
             DropReason::NotForUs,
         ),
         (
             "a multicast MAC",
-            ethernet([1, 0, 0x5e, 0, 0, 1], PEER_MAC, 0x0800, &good_ip),
+            ethernet(([1, 0, 0x5e, 0, 0, 1], PEER_MAC), 0x0800, &good_ip),
             DropReason::NotForUs,
         ),
         (
             "IPv6",
-            ethernet(MAC, PEER_MAC, 0x86dd, &good_ip),
+            ethernet((MAC, PEER_MAC), 0x86dd, &good_ip),
             DropReason::Unsupported,
         ),
         (
@@ -483,43 +569,43 @@ fn malformed_frames_are_dropped_by_reason() {
         ("a fragment offset", with(7, 0x08), DropReason::Fragment),
         (
             "another destination",
-            frame(&ip_packet(PEER, [10, 0, 2, 99], 1, &good_icmp)),
+            frame(&ip_packet((PEER, [10, 0, 2, 99]), 1, &good_icmp)),
             DropReason::NotForUs,
         ),
         (
             "a broadcast source",
-            frame(&ip_packet([255; 4], ADDRESS, 1, &good_icmp)),
+            frame(&ip_packet(([255; 4], ADDRESS), 1, &good_icmp)),
             DropReason::Malformed,
         ),
         (
             "our own source",
-            frame(&ip_packet(ADDRESS, ADDRESS, 1, &good_icmp)),
+            frame(&ip_packet((ADDRESS, ADDRESS), 1, &good_icmp)),
             DropReason::Malformed,
         ),
         (
             "an unassigned protocol",
-            frame(&ip_packet(PEER, ADDRESS, 99, &good_icmp)),
+            frame(&ip_packet((PEER, ADDRESS), 99, &good_icmp)),
             DropReason::Unsupported,
         ),
         (
             "ICMP checksum",
-            frame(&ip_packet(PEER, ADDRESS, 1, &bad_icmp_checksum)),
+            frame(&ip_packet((PEER, ADDRESS), 1, &bad_icmp_checksum)),
             DropReason::Checksum,
         ),
         (
             "ICMP under 8 bytes",
-            frame(&ip_packet(PEER, ADDRESS, 1, &good_icmp[..4])),
+            frame(&ip_packet((PEER, ADDRESS), 1, &good_icmp[..4])),
             DropReason::Truncated,
         ),
         (
             "ICMP timestamp",
-            frame(&ip_packet(PEER, ADDRESS, 1, &icmp_echo(13, 1, 1, b""))),
+            frame(&ip_packet((PEER, ADDRESS), 1, &icmp_echo(13, (1, 1), b""))),
             DropReason::Unsupported,
         ),
         (
             "echo with a code",
-            frame(&ip_packet(PEER, ADDRESS, 1, &{
-                let mut icmp = icmp_echo(8, 1, 1, b"");
+            frame(&ip_packet((PEER, ADDRESS), 1, &{
+                let mut icmp = icmp_echo(8, (1, 1), b"");
                 icmp[1] = 1;
                 icmp[2..4].copy_from_slice(&[0, 0]);
                 let sum = plain_checksum(&icmp);
@@ -530,12 +616,12 @@ fn malformed_frames_are_dropped_by_reason() {
         ),
         (
             "ARP under 28 bytes",
-            ethernet(MAC, PEER_MAC, 0x0806, &[0; 20]),
+            ethernet((MAC, PEER_MAC), 0x0806, &[0; 20]),
             DropReason::Truncated,
         ),
         (
             "ARP hardware length 8",
-            ethernet(MAC, PEER_MAC, 0x0806, &{
+            ethernet((MAC, PEER_MAC), 0x0806, &{
                 let mut arp = arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS));
                 arp[4] = 8;
                 arp
@@ -544,7 +630,7 @@ fn malformed_frames_are_dropped_by_reason() {
         ),
         (
             "ARP operation 3",
-            ethernet(MAC, PEER_MAC, 0x0806, &{
+            ethernet((MAC, PEER_MAC), 0x0806, &{
                 let mut arp = arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS));
                 arp[7] = 3;
                 arp
@@ -554,8 +640,7 @@ fn malformed_frames_are_dropped_by_reason() {
         (
             "ARP from a broadcast MAC",
             ethernet(
-                MAC,
-                PEER_MAC,
+                (MAC, PEER_MAC),
                 0x0806,
                 &arp_packet(1, (ethernet::BROADCAST, PEER), ([0; 6], ADDRESS)),
             ),
@@ -564,8 +649,7 @@ fn malformed_frames_are_dropped_by_reason() {
         (
             "ARP from off the network",
             ethernet(
-                MAC,
-                PEER_MAC,
+                (MAC, PEER_MAC),
                 0x0806,
                 &arp_packet(1, (PEER_MAC, [10, 0, 3, 2]), ([0; 6], ADDRESS)),
             ),
@@ -574,8 +658,7 @@ fn malformed_frames_are_dropped_by_reason() {
         (
             "ARP from our own address",
             ethernet(
-                MAC,
-                PEER_MAC,
+                (MAC, PEER_MAC),
                 0x0806,
                 &arp_packet(1, (PEER_MAC, ADDRESS), ([0; 6], ADDRESS)),
             ),
@@ -585,7 +668,7 @@ fn malformed_frames_are_dropped_by_reason() {
     for (name, bytes, reason) in cases {
         let (mut stack, mut link) = (stack(), Capture::default());
         assert_eq!(
-            stack.receive(&bytes, 0, &mut link),
+            stack.session(0, &mut link).receive(&bytes),
             Event::Dropped(reason),
             "{name}"
         );
@@ -604,7 +687,7 @@ fn malformed_frames_are_dropped_by_reason() {
     // one defect.
     let (mut stack, mut link) = (stack(), Capture::default());
     assert_eq!(
-        stack.receive(&frame(&good_ip), 0, &mut link),
+        stack.session(0, &mut link).receive(&frame(&good_ip)),
         Event::Handled
     );
     assert_eq!(link.frames.len(), 1);
@@ -622,7 +705,12 @@ fn only_other_hosts_on_the_network_are_pinged() {
         [8, 8, 8, 8],
     ] {
         assert_eq!(
-            stack.ping(to, 1, 1, b"", 0, &mut link),
+            stack.session(0, &mut link).ping(&PingRequest {
+                to,
+                ident: 1,
+                seq: 1,
+                data: b""
+            }),
             Err(SendError::NoRoute),
             "{to:?}"
         );
@@ -703,47 +791,61 @@ fn off_link_packets_go_to_the_routers_mac() {
     stack.configure(Some(interface(ADDRESS)));
     // ARP asks for the router, never for the far host.
     assert_eq!(
-        stack.ping(FAR, 7, 1, b"far", 0, &mut link),
+        stack.session(0, &mut link).ping(&PingRequest {
+            to: FAR,
+            ident: 7,
+            seq: 1,
+            data: b"far"
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(
         link.frames,
         [ethernet(
-            ethernet::BROADCAST,
-            MAC,
+            (ethernet::BROADCAST, MAC),
             0x0806,
             &arp_packet(1, (MAC, ADDRESS), ([0; 6], PEER))
         )]
     );
-    stack.receive(&arp_reply_from_peer(), 1, &mut link);
-    assert_eq!(stack.ping(FAR, 7, 1, b"far", 2, &mut link), Ok(Sent::Now));
+    stack.session(1, &mut link).receive(&arp_reply_from_peer());
+    assert_eq!(
+        stack.session(2, &mut link).ping(&PingRequest {
+            to: FAR,
+            ident: 7,
+            seq: 1,
+            data: b"far"
+        }),
+        Ok(Sent::Now)
+    );
     let icmp = sent_echo(link.frames.last().unwrap(), PEER_MAC, FAR);
-    assert_eq!(icmp, icmp_echo(8, 7, 1, b"far"));
+    assert_eq!(icmp, icmp_echo(8, (7, 1), b"far"));
     // UDP and TCP too: the router's MAC, the far host's address.
     let datagram = udp::Datagram {
         source_port: 50000,
         destination_port: 53,
         data: b"query",
     };
-    assert_eq!(stack.send_udp(FAR, &datagram, 3, &mut link), Ok(Sent::Now));
+    assert_eq!(
+        stack.session(3, &mut link).send_udp(FAR, &datagram),
+        Ok(Sent::Now)
+    );
     let sent = link.frames.last().unwrap();
     assert_eq!(&sent[..6], &PEER_MAC);
     assert_eq!(udp::parse(ADDRESS, FAR, &sent[34..]), Ok(datagram));
     assert_eq!(
-        stack.send_ipv4(FAR, 6, b"segment", 4, &mut link),
+        stack.session(4, &mut link).send_tcp(FAR, b"segment"),
         Ok(Sent::Now)
     );
     let sent = link.frames.last().unwrap();
     assert_eq!((&sent[..6], &sent[30..34]), (&PEER_MAC[..], &FAR[..]));
     // The far host's reply arrives from the router's MAC.
     let reply = ethernet(
-        MAC,
-        PEER_MAC,
+        (MAC, PEER_MAC),
         0x0800,
-        &ip_packet(FAR, ADDRESS, 1, &icmp_echo(0, 7, 1, b"far")),
+        &ip_packet((FAR, ADDRESS), 1, &icmp_echo(0, (7, 1), b"far")),
     );
     assert!(matches!(
-        stack.receive(&reply, 5, &mut link),
+        stack.session(5, &mut link).receive(&reply),
         Event::EchoReply {
             from: FAR,
             seq: 1,
@@ -753,14 +855,18 @@ fn off_link_packets_go_to_the_routers_mac() {
     // An on-link host is asked for itself, not sent to the router.
     let frames = link.frames.len();
     assert_eq!(
-        stack.ping([10, 0, 2, 3], 7, 2, b"", 6, &mut link),
+        stack.session(6, &mut link).ping(&PingRequest {
+            to: [10, 0, 2, 3],
+            ident: 7,
+            seq: 2,
+            data: b""
+        }),
         Ok(Sent::AwaitingArp)
     );
     assert_eq!(
         link.frames[frames..],
         [ethernet(
-            ethernet::BROADCAST,
-            MAC,
+            (ethernet::BROADCAST, MAC),
             0x0806,
             &arp_packet(1, (MAC, ADDRESS), ([0; 6], [10, 0, 2, 3]))
         )]
@@ -772,7 +878,12 @@ fn off_link_packets_go_to_the_routers_mac() {
     let frames = link.frames.len();
     for to in [ADDRESS, [10, 0, 2, 255], [127, 0, 0, 1], [224, 0, 0, 1]] {
         assert_eq!(
-            stack.ping(to, 7, 3, b"", 7, &mut link),
+            stack.session(7, &mut link).ping(&PingRequest {
+                to,
+                ident: 7,
+                seq: 3,
+                data: b""
+            }),
             Err(SendError::NoRoute),
             "{to:?}"
         );
@@ -785,19 +896,25 @@ fn refused_sends_are_counted() {
     let (mut stack, mut link) = (stack(), Capture::default());
     // The peer's request teaches its address (and is answered).
     let request = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0806,
         &arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS)),
     );
-    stack.receive(&request, 0, &mut link);
+    stack.session(0, &mut link).receive(&request);
     link.refuse = true;
     assert_eq!(
-        stack.receive(&echo_request_from_peer(2, b"x"), 1, &mut link),
+        stack
+            .session(1, &mut link)
+            .receive(&echo_request_from_peer(2, b"x")),
         Event::Handled
     );
     assert_eq!(
-        stack.ping(PEER, 1, 1, b"x", 2, &mut link),
+        stack.session(2, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 1,
+            seq: 1,
+            data: b"x"
+        }),
         Err(SendError::SendFailed)
     );
     let counters = stack.counters();
@@ -820,30 +937,24 @@ fn damaged_frames_never_panic() {
         echo_request_from_peer(1, b"payload bytes"),
         arp_reply_from_peer(),
         ethernet(
-            ethernet::BROADCAST,
-            PEER_MAC,
+            (ethernet::BROADCAST, PEER_MAC),
             0x0806,
             &arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS)),
         ),
     ];
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut random = Xorshift::new(0x2545_f491_4f6c_dd1du64);
     let (mut stack, mut link) = (stack(), Capture::default());
     for round in 0..20_000u64 {
         let mut frame = originals[(round % 3) as usize].clone();
-        for _ in 0..(next() % 4 + 1) {
-            let at = (next() as usize) % frame.len();
-            frame[at] = next() as u8;
+        for _ in 0..(random.next() % 4 + 1) {
+            let at = random.below(frame.len());
+            frame[at] = random.byte();
         }
-        if next() % 5 == 0 {
-            frame.truncate((next() as usize) % frame.len());
+        if random.next().is_multiple_of(5) {
+            let length = random.below(frame.len());
+            frame.truncate(length);
         }
-        let _ = stack.receive(&frame, round, &mut link);
+        let _ = stack.session(round, &mut link).receive(&frame);
     }
     for sent in &link.frames {
         assert!(sent.len() >= 42 && sent.len() <= MAX_FRAME);
@@ -854,13 +965,9 @@ fn damaged_frames_never_panic() {
 
 /// A UDP datagram with a correct checksum (computed by `plain_checksum`
 /// over the pseudo-header).
-fn udp_packet(
-    source: Ipv4Address,
-    destination: Ipv4Address,
-    ports: (u16, u16),
-    data: &[u8],
-) -> Vec<u8> {
-    let length = (8 + data.len()) as u16;
+fn udp_packet(addresses: (Ipv4Address, Ipv4Address), ports: (u16, u16), data: &[u8]) -> Vec<u8> {
+    let (source, destination) = addresses;
+    let length = u16::try_from(8 + data.len()).unwrap();
     let mut udp = ports.0.to_be_bytes().to_vec();
     udp.extend_from_slice(&ports.1.to_be_bytes());
     udp.extend_from_slice(&length.to_be_bytes());
@@ -873,7 +980,7 @@ fn udp_packet(
     pseudo.extend_from_slice(&udp);
     let sum = plain_checksum(&pseudo);
     udp[6..8].copy_from_slice(&sum.to_be_bytes());
-    ip_packet(source, destination, 17, &udp)
+    ip_packet(addresses, 17, &udp)
 }
 
 #[test]
@@ -882,13 +989,12 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
     assert!(!stack.is_configured());
     assert!(stack.bind(68));
     let offer = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0800,
-        &udp_packet(PEER, [255; 4], (67, 68), b"offer"),
+        &udp_packet((PEER, [255; 4]), (67, 68), b"offer"),
     );
     assert_eq!(
-        stack.receive(&offer, 0, &mut link),
+        stack.session(0, &mut link).receive(&offer),
         Event::Datagram {
             from: PEER,
             source_port: 67,
@@ -898,20 +1004,17 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
         }
     );
     let unicast = ethernet(
-        MAC,
-        PEER_MAC,
+        (MAC, PEER_MAC),
         0x0800,
-        &udp_packet(PEER, ADDRESS, (67, 68), b"x"),
+        &udp_packet((PEER, ADDRESS), (67, 68), b"x"),
     );
     let other_port = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0800,
-        &udp_packet(PEER, [255; 4], (67, 69), b"x"),
+        &udp_packet((PEER, [255; 4]), (67, 69), b"x"),
     );
     let arp_request = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0806,
         &arp_packet(1, (PEER_MAC, PEER), ([0; 6], ADDRESS)),
     );
@@ -922,13 +1025,18 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
         echo_request_from_peer(1, b"x"),
     ] {
         assert_eq!(
-            stack.receive(&frame, 0, &mut link),
+            stack.session(0, &mut link).receive(&frame),
             Event::Dropped(DropReason::NotForUs)
         );
     }
     assert!(link.frames.is_empty(), "answers nothing");
     assert_eq!(
-        stack.ping(PEER, 1, 1, b"", 0, &mut link),
+        stack.session(0, &mut link).ping(&PingRequest {
+            to: PEER,
+            ident: 1,
+            seq: 1,
+            data: b""
+        }),
         Err(SendError::NotConfigured)
     );
     // A broadcast goes out from 0.0.0.0, with a correct UDP checksum.
@@ -938,7 +1046,7 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
         data: b"discover",
     };
     assert_eq!(
-        stack.send_udp([255; 4], &datagram, 0, &mut link),
+        stack.session(0, &mut link).send_udp([255; 4], &datagram),
         Ok(Sent::Now)
     );
     let frame = &link.frames[0];
@@ -947,7 +1055,7 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
     assert_eq!(&frame[30..34], &[255; 4]);
     assert_eq!(plain_checksum(&frame[14..34]), 0, "IPv4 header checksum");
     let mut pseudo = vec![0, 0, 0, 0, 255, 255, 255, 255, 0, 17];
-    pseudo.extend_from_slice(&((frame.len() - 34) as u16).to_be_bytes());
+    pseudo.extend_from_slice(&u16::try_from(frame.len() - 34).unwrap().to_be_bytes());
     pseudo.extend_from_slice(&frame[34..]);
     assert_eq!(
         plain_checksum(&pseudo),
@@ -957,7 +1065,7 @@ fn an_unconfigured_interface_takes_only_udp_broadcasts() {
     let parsed = udp::parse([0; 4], [255; 4], &frame[34..]).unwrap();
     assert_eq!(parsed, datagram);
     assert_eq!(
-        stack.send_udp(PEER, &datagram, 0, &mut link),
+        stack.session(0, &mut link).send_udp(PEER, &datagram),
         Err(SendError::NotConfigured)
     );
 }
@@ -969,10 +1077,10 @@ fn configured_udp_is_checked_and_delivered() {
     assert!(stack.bind(50000));
     assert!(!stack.bind(50000), "bound already");
     assert!(!stack.bind(0));
-    let good = udp_packet(PEER, ADDRESS, (53, 50000), b"answer");
-    let frame = |ip: &[u8]| ethernet(MAC, PEER_MAC, 0x0800, ip);
+    let good = udp_packet((PEER, ADDRESS), (53, 50000), b"answer");
+    let frame = |ip: &[u8]| ethernet((MAC, PEER_MAC), 0x0800, ip);
     assert!(matches!(
-        stack.receive(&frame(&good), 0, &mut link),
+        stack.session(0, &mut link).receive(&frame(&good)),
         Event::Datagram {
             data: b"answer",
             broadcast: false,
@@ -983,7 +1091,7 @@ fn configured_udp_is_checked_and_delivered() {
     zero_sum[26..28].copy_from_slice(&[0, 0]);
     assert!(
         matches!(
-            stack.receive(&frame(&zero_sum), 0, &mut link),
+            stack.session(0, &mut link).receive(&frame(&zero_sum)),
             Event::Datagram { .. }
         ),
         "no checksum sent"
@@ -1000,30 +1108,29 @@ fn configured_udp_is_checked_and_delivered() {
         ("a length under the header", short, DropReason::Malformed),
         (
             "4 bytes of UDP",
-            ip_packet(PEER, ADDRESS, 17, &[0, 53, 0xc3]),
+            ip_packet((PEER, ADDRESS), 17, &[0, 53, 0xc3]),
             DropReason::Truncated,
         ),
         (
             "an unbound port",
-            udp_packet(PEER, ADDRESS, (53, 50001), b"x"),
+            udp_packet((PEER, ADDRESS), (53, 50001), b"x"),
             DropReason::NotForUs,
         ),
     ] {
         assert_eq!(
-            stack.receive(&frame(&ip), 0, &mut link),
+            stack.session(0, &mut link).receive(&frame(&ip)),
             Event::Dropped(reason),
             "{what}"
         );
     }
     // A broadcast echo request is not answered.
     let broadcast_echo = ethernet(
-        ethernet::BROADCAST,
-        PEER_MAC,
+        (ethernet::BROADCAST, PEER_MAC),
         0x0800,
-        &ip_packet(PEER, [255; 4], 1, &icmp_echo(8, 1, 1, b"")),
+        &ip_packet((PEER, [255; 4]), 1, &icmp_echo(8, (1, 1), b"")),
     );
     assert_eq!(
-        stack.receive(&broadcast_echo, 0, &mut link),
+        stack.session(0, &mut link).receive(&broadcast_echo),
         Event::Dropped(DropReason::NotForUs)
     );
     assert!(link.frames.is_empty());
@@ -1034,16 +1141,21 @@ fn configured_udp_is_checked_and_delivered() {
         data: b"query",
     };
     assert_eq!(
-        stack.send_udp(PEER, &datagram, 0, &mut link),
+        stack.session(0, &mut link).send_udp(PEER, &datagram),
         Ok(Sent::AwaitingArp)
     );
-    stack.receive(&arp_reply_from_peer(), 1, &mut link);
-    assert_eq!(stack.send_udp(PEER, &datagram, 2, &mut link), Ok(Sent::Now));
+    stack.session(1, &mut link).receive(&arp_reply_from_peer());
+    assert_eq!(
+        stack.session(2, &mut link).send_udp(PEER, &datagram),
+        Ok(Sent::Now)
+    );
     let sent = link.frames.last().unwrap();
     assert_eq!(&sent[..6], &PEER_MAC);
     assert_eq!(udp::parse(ADDRESS, PEER, &sent[34..]), Ok(datagram));
     assert_eq!(
-        stack.send_udp([10, 0, 2, 255], &datagram, 2, &mut link),
+        stack
+            .session(2, &mut link)
+            .send_udp([10, 0, 2, 255], &datagram),
         Err(SendError::NoRoute)
     );
     // A new address forgets what ARP learned; the same one keeps it.
@@ -1055,7 +1167,7 @@ fn configured_udp_is_checked_and_delivered() {
     assert!(!stack.is_configured() && stack.config().address == [0; 4]);
     // Every port slot can be bound, then no more.
     stack.unbind(50000);
-    for port in 1..=UDP_PORTS as u16 {
+    for port in 1..=u16::try_from(UDP_PORTS).unwrap() {
         assert!(stack.bind(port));
     }
     assert!(!stack.bind(999));
@@ -1065,6 +1177,10 @@ fn configured_udp_is_checked_and_delivered() {
 fn tcp_segments_reach_bound_ports_and_go_out_resolved() {
     let (mut stack, mut link) = (stack(), Capture::default());
     let header = tcp::Header {
+        addresses: ipv4::Addresses {
+            source: PEER,
+            destination: ADDRESS,
+        },
         source_port: 7,
         destination_port: 50000,
         seq: 1,
@@ -1074,37 +1190,55 @@ fn tcp_segments_reach_bound_ports_and_go_out_resolved() {
         mss: None,
     };
     let mut segment = [0u8; 64];
-    let length = tcp::write(&mut segment, PEER, ADDRESS, &header, b"hi").unwrap();
-    let frame = |bytes: &[u8]| ethernet(MAC, PEER_MAC, 0x0800, &ip_packet(PEER, ADDRESS, 6, bytes));
+    let length = tcp::write(&mut segment, &header, b"hi").unwrap();
+    let frame = |bytes: &[u8]| {
+        ethernet(
+            (MAC, PEER_MAC),
+            0x0800,
+            &ip_packet((PEER, ADDRESS), 6, bytes),
+        )
+    };
     assert_eq!(
-        stack.receive(&frame(&segment[..length]), 0, &mut link),
+        stack
+            .session(0, &mut link)
+            .receive(&frame(&segment[..length])),
         Event::Dropped(DropReason::NotForUs),
         "no connection on the port"
     );
     assert!(stack.bind_tcp(50000));
     assert!(!stack.bind_tcp(50000));
-    match stack.receive(&frame(&segment[..length]), 0, &mut link) {
-        Event::Segment { from, segment } => {
-            assert_eq!((from, segment.seq, segment.payload), (PEER, 1, &b"hi"[..]));
-        }
-        other => panic!("{other:?}"),
-    }
+    let delivered = frame(&segment[..length]);
+    let event = stack.session(0, &mut link).receive(&delivered);
+    let Event::Segment {
+        from,
+        segment: received,
+    } = event
+    else {
+        panic!("{event:?}");
+    };
+    assert_eq!(
+        (from, received.seq, received.payload),
+        (PEER, 1, &b"hi"[..])
+    );
     let mut bad = segment[..length].to_vec();
     bad[21] ^= 1;
     assert_eq!(
-        stack.receive(&frame(&bad), 0, &mut link),
+        stack.session(0, &mut link).receive(&frame(&bad)),
         Event::Dropped(DropReason::Checksum)
     );
     assert!(link.frames.is_empty(), "no RST, nothing sent");
     // Sending waits for ARP, then goes to the resolved MAC.
     assert_eq!(
-        stack.send_ipv4(PEER, 6, b"segment", 0, &mut link),
+        stack.session(0, &mut link).send_tcp(PEER, b"segment"),
         Ok(Sent::AwaitingArp)
     );
-    stack.receive(&arp_reply_from_peer(), 1, &mut link);
-    assert_eq!(stack.resolve(PEER, 1, &mut link), Ok(Some(PEER_MAC)));
+    stack.session(1, &mut link).receive(&arp_reply_from_peer());
     assert_eq!(
-        stack.send_ipv4(PEER, 6, b"segment", 2, &mut link),
+        stack.session(1, &mut link).resolve(PEER),
+        Ok(Some(PEER_MAC))
+    );
+    assert_eq!(
+        stack.session(2, &mut link).send_tcp(PEER, b"segment"),
         Ok(Sent::Now)
     );
     let sent = link.frames.last().unwrap();

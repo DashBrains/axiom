@@ -214,9 +214,10 @@ impl Service {
             // A segment that cannot go out (ARP still resolving) is lost:
             // TCP retransmits data, and owes an ACK again, sent on a later
             // pass (a lost window update would stall the peer).
-            let sent =
-                self.stack
-                    .send_ipv4(remote, ipv4::PROTOCOL_TCP, segment, now, &mut self.device);
+            let sent = self
+                .stack
+                .session(now, &mut self.device)
+                .send_tcp(remote, segment);
             if sent != Ok(Sent::Now) {
                 self.connections[slot].tcp.not_sent();
                 return;
@@ -230,7 +231,7 @@ impl Service {
     fn connect_when_resolved(&mut self, slot: usize, now: u64) -> bool {
         let remote = self.connections[slot].remote;
 
-        match self.stack.resolve(remote, now, &mut self.device) {
+        match self.stack.session(now, &mut self.device).resolve(remote) {
             Ok(Some(_)) => {}
             Ok(None) if now >= self.connections[slot].deadline => {
                 self.fail_open(slot, Status::TimedOut);
@@ -254,11 +255,11 @@ impl Service {
         let iss = self.random() as u32;
         let local = self.stack.config().address;
         let connection = &mut self.connections[slot];
-        connection.tcp.open(
-            (local, connection.local_port),
-            (remote, connection.port),
-            iss,
-        );
+        let endpoints = tcp::Endpoints {
+            local: (local, connection.local_port),
+            remote: (remote, connection.port),
+        };
+        connection.tcp.open(endpoints, iss);
         connection.phase = Phase::Connecting;
 
         true
@@ -432,9 +433,10 @@ impl Service {
             let remote = connection.remote;
             let segment = self.segment.get(..length).unwrap_or(&[]);
             let now = user_runtime::ticks();
-            let _ =
-                self.stack
-                    .send_ipv4(remote, ipv4::PROTOCOL_TCP, segment, now, &mut self.device);
+            let _ = self
+                .stack
+                .session(now, &mut self.device)
+                .send_tcp(remote, segment);
         }
 
         if self.connections[slot].phase != Phase::Ending {

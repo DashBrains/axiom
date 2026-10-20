@@ -27,6 +27,7 @@
 use net_protocol::{DhcpCounters, DhcpState};
 
 use crate::ipv4::valid_source;
+use crate::wire::{Reader, Writer};
 use crate::{Ipv4Address, Mac, Ticks};
 
 pub const CLIENT_PORT: u16 = 68;
@@ -47,9 +48,7 @@ pub const MIN_RENEW_RETRY: Ticks = 200;
 pub const MAX_LEASE_SECONDS: u32 = 86_400;
 const TICKS_PER_SECOND: Ticks = 100;
 
-const FIXED: usize = 236;
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
-const OPTIONS: usize = FIXED + MAGIC.len();
 const BROADCAST_FLAG: u16 = 0x8000;
 
 const DISCOVER: u8 = 1;
@@ -103,24 +102,70 @@ pub enum Ignored {
     Malformed,
 }
 
+/// The fixed part of a message, as it is on the wire.
+struct Fixed {
+    op: u8,
+    hardware_type: u8,
+    hardware_length: u8,
+    xid: u32,
+    your_address: Ipv4Address,
+    hardware_address: Mac,
+    magic: [u8; 4],
+}
+
+/// Reads the fixed part and the magic cookie, leaving `reader` at the
+/// options.
+fn read_fixed(reader: &mut Reader<'_>) -> Option<Fixed> {
+    let op = reader.u8()?;
+    let hardware_type = reader.u8()?;
+    let hardware_length = reader.u8()?;
+    // Hops.
+    reader.skip(1)?;
+    let xid = reader.u32()?;
+    // Seconds, flags, and the client's address.
+    reader.skip(8)?;
+    let your_address = reader.array()?;
+    // The next server's and the relay's addresses.
+    reader.skip(8)?;
+    let hardware_address = reader.array()?;
+    // The rest of the hardware address field, the server's name, and the
+    // boot file.
+    reader.skip(10 + 64 + 128)?;
+    let magic = reader.array()?;
+    Some(Fixed {
+        op,
+        hardware_type,
+        hardware_length,
+        xid,
+        your_address,
+        hardware_address,
+        magic,
+    })
+}
+
 /// Parses a server's reply to transaction `xid` from the client at `mac`.
+///
+/// # Errors
+///
+/// [`Ignored`] says why the message is not a usable reply to us.
 pub fn parse_reply(bytes: &[u8], xid: u32, mac: Mac) -> Result<Reply, Ignored> {
-    let fixed: &[u8; OPTIONS] = bytes.first_chunk().ok_or(Ignored::Malformed)?;
-    if fixed[0] != 2 {
+    let mut reader = Reader::new(bytes);
+    let fixed = read_fixed(&mut reader).ok_or(Ignored::Malformed)?;
+    if fixed.op != 2 {
         return Err(Ignored::NotReply);
     }
-    if fixed[1] != 1 || fixed[2] != 6 || fixed[FIXED..OPTIONS] != MAGIC {
+    if fixed.hardware_type != 1 || fixed.hardware_length != 6 || fixed.magic != MAGIC {
         return Err(Ignored::Malformed);
     }
-    if u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) != xid || fixed[28..34] != mac {
+    if fixed.xid != xid || fixed.hardware_address != mac {
         return Err(Ignored::OtherTransaction);
     }
-    let options = Options::parse(bytes.get(OPTIONS..).unwrap_or(&[]))?;
+
+    let options = Options::parse(reader.rest())?;
     match options.kind {
         Some(NAK) => Ok(Reply::Nak),
         Some(kind @ (OFFER | ACK)) => {
-            let address = [fixed[16], fixed[17], fixed[18], fixed[19]];
-            let lease = options.lease(address)?;
+            let lease = options.lease(fixed.your_address)?;
             Ok(if kind == OFFER {
                 Reply::Offer(lease)
             } else {
@@ -214,7 +259,8 @@ impl Options {
 
         // T1 and T2 default to half and seven eighths of the lease, and
         // must keep T1 < T2 < the lease.
-        let (mut t1, mut t2) = (seconds / 2, (u64::from(seconds) * 7 / 8) as u32);
+        let seven_eighths = u64::from(seconds) * 7 / 8;
+        let (mut t1, mut t2) = (seconds / 2, u32::try_from(seven_eighths).unwrap_or(seconds));
         if let (Some(a), Some(b)) = (self.t1, self.t2)
             && a < b
             && b < seconds
@@ -256,8 +302,11 @@ fn word(value: &[u8]) -> Result<u32, Ignored> {
 fn prefix_of(mask: Ipv4Address) -> Option<u8> {
     let mask = u32::from_be_bytes(mask);
     let prefix = mask.leading_ones();
-    (mask.checked_shl(prefix).unwrap_or(0) == 0 && (8..=30).contains(&prefix))
-        .then_some(prefix as u8)
+    let contiguous = mask.checked_shl(prefix).unwrap_or(0) == 0;
+    if !contiguous || !(8..=30).contains(&prefix) {
+        return None;
+    }
+    u8::try_from(prefix).ok()
 }
 
 /// Where a message goes.
@@ -273,7 +322,15 @@ pub enum Destination {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub to: Destination,
-    pub length: usize,
+    message: [u8; MAX_MESSAGE],
+    length: usize,
+}
+
+impl Outgoing {
+    /// The message to send over UDP.
+    pub fn bytes(&self) -> &[u8] {
+        self.message.get(..self.length).unwrap_or(&[])
+    }
 }
 
 /// What happened to the interface's address.
@@ -292,17 +349,51 @@ pub struct Step {
     pub change: Option<Change>,
 }
 
+/// A message the client writes.
+#[derive(Clone, Copy)]
+enum Message {
+    Discover,
+    /// A REQUEST for an offer.
+    Select(Lease),
+    /// A REQUEST to extend the lease on the address held.
+    Extend(Ipv4Address),
+}
+
+/// A lease and when it was granted.
+#[derive(Clone, Copy)]
+struct Held {
+    lease: Lease,
+    granted_at: Ticks,
+}
+
+impl Held {
+    /// The tick `seconds` after the lease was granted.
+    fn at(&self, seconds: u32) -> Ticks {
+        self.granted_at + Ticks::from(seconds) * TICKS_PER_SECOND
+    }
+}
+
+/// Where the client is in the lease's life; the lease it holds or the
+/// offer it is taking goes with the phase.
+#[derive(Clone, Copy)]
+enum Phase {
+    Init,
+    Selecting,
+    Requesting { offer: Lease },
+    Bound(Held),
+    Renewing(Held),
+    Rebinding(Held),
+}
+
 pub struct Client {
     mac: Mac,
-    state: DhcpState,
+    phase: Phase,
     xid: u32,
     rng: u64,
     attempts: u32,
     wait: Ticks,
+    /// When to send again, or to start (`Init`).
     retry_at: Ticks,
-    offer: Option<Lease>,
-    lease: Option<Lease>,
-    bound_at: Ticks,
     counters: DhcpCounters,
 }
 
@@ -311,15 +402,12 @@ impl Client {
     pub const fn new(mac: Mac, seed: u64) -> Self {
         Self {
             mac,
-            state: DhcpState::Init,
+            phase: Phase::Init,
             xid: 0,
             rng: seed | 1,
             attempts: 0,
             wait: FIRST_RETRY,
             retry_at: 0,
-            offer: None,
-            lease: None,
-            bound_at: 0,
             counters: DhcpCounters {
                 discovers: 0,
                 offers: 0,
@@ -333,12 +421,26 @@ impl Client {
     }
 
     pub fn state(&self) -> DhcpState {
-        self.state
+        match self.phase {
+            Phase::Init => DhcpState::Init,
+            Phase::Selecting => DhcpState::Selecting,
+            Phase::Requesting { .. } => DhcpState::Requesting,
+            Phase::Bound(_) => DhcpState::Bound,
+            Phase::Renewing(_) => DhcpState::Renewing,
+            Phase::Rebinding(_) => DhcpState::Rebinding,
+        }
     }
 
     /// The lease in force (bound, renewing, or rebinding).
     pub fn lease(&self) -> Option<Lease> {
-        self.lease.filter(|_| self.state.configured())
+        self.held().map(|held| held.lease)
+    }
+
+    fn held(&self) -> Option<Held> {
+        match self.phase {
+            Phase::Bound(held) | Phase::Renewing(held) | Phase::Rebinding(held) => Some(held),
+            Phase::Init | Phase::Selecting | Phase::Requesting { .. } => None,
+        }
     }
 
     pub fn counters(&self) -> DhcpCounters {
@@ -347,131 +449,127 @@ impl Client {
 
     /// Seconds left on the lease in force.
     pub fn remaining(&self, now: Ticks) -> u32 {
-        let Some(lease) = self.lease() else {
+        let Some(held) = self.held() else {
             return 0;
         };
 
-        let end = self.at(lease.seconds);
-        (end.saturating_sub(now) / TICKS_PER_SECOND) as u32
-    }
-
-    /// The tick `seconds` after the lease was granted.
-    fn at(&self, seconds: u32) -> Ticks {
-        self.bound_at + Ticks::from(seconds) * TICKS_PER_SECOND
+        let end = held.at(held.lease.seconds);
+        u32::try_from(end.saturating_sub(now) / TICKS_PER_SECOND).unwrap_or(u32::MAX)
     }
 
     /// When [`Client::poll`] next has work.
     pub fn next_deadline(&self) -> Ticks {
-        match (self.state, self.lease) {
-            (DhcpState::Bound, Some(lease)) => self.at(lease.t1),
-            (DhcpState::Renewing, Some(lease)) => self.retry_at.min(self.at(lease.t2)),
-            (DhcpState::Rebinding, Some(lease)) => self.retry_at.min(self.at(lease.seconds)),
-            _ => self.retry_at,
+        match self.phase {
+            Phase::Bound(held) => held.at(held.lease.t1),
+            Phase::Renewing(held) => self.retry_at.min(held.at(held.lease.t2)),
+            Phase::Rebinding(held) => self.retry_at.min(held.at(held.lease.seconds)),
+            Phase::Init | Phase::Selecting | Phase::Requesting { .. } => self.retry_at,
         }
     }
 
     /// Moves on with time: starts, retransmits, renews, rebinds, or lets
-    /// the lease go. Writes any message into `out`.
-    pub fn poll(&mut self, now: Ticks, out: &mut [u8; MAX_MESSAGE]) -> Step {
-        let lease = self.lease;
-        match (self.state, lease) {
-            (DhcpState::Init, _) if now >= self.retry_at => {
-                self.begin(DhcpState::Selecting, now);
-                self.send_discover(out)
+    /// the lease go.
+    pub fn poll(&mut self, now: Ticks) -> Step {
+        match self.phase {
+            Phase::Init if now >= self.retry_at => {
+                self.begin(Phase::Selecting, now);
+                self.send_discover()
             }
-            (DhcpState::Selecting | DhcpState::Requesting, _) if now >= self.retry_at => {
-                if self.attempts >= ATTEMPTS {
-                    self.state = DhcpState::Init;
-                    self.offer = None;
-                    self.retry_at = now + RESTART;
+            Phase::Selecting if now >= self.retry_at => {
+                if !self.back_off(now) {
                     return Step::default();
                 }
-                self.attempts += 1;
-                self.wait = (self.wait * 2).min(MAX_RETRY);
-                self.retry_at = now + self.wait;
-                match self.state {
-                    DhcpState::Selecting => self.send_discover(out),
-                    _ => self.send_selecting_request(out),
+                self.send_discover()
+            }
+            Phase::Requesting { offer } if now >= self.retry_at => {
+                if !self.back_off(now) {
+                    return Step::default();
                 }
+                self.send_selecting_request(offer)
             }
-            (DhcpState::Bound, Some(lease)) if now >= self.at(lease.t1) => {
-                self.begin(DhcpState::Renewing, now);
-                self.renew_retry(now, self.at(lease.t2));
-                self.send_extend(out, Destination::Server(lease.server), lease.address)
+            Phase::Bound(held) if now >= held.at(held.lease.t1) => {
+                self.begin(Phase::Renewing(held), now);
+                self.renew_retry(now, held.at(held.lease.t2));
+                self.send_extend(Destination::Server(held.lease.server), held.lease.address)
             }
-            (DhcpState::Renewing, Some(lease)) if now >= self.at(lease.t2) => {
-                self.begin(DhcpState::Rebinding, now);
-                self.renew_retry(now, self.at(lease.seconds));
-                self.send_extend(out, Destination::Broadcast, lease.address)
+            Phase::Renewing(held) if now >= held.at(held.lease.t2) => {
+                self.begin(Phase::Rebinding(held), now);
+                self.renew_retry(now, held.at(held.lease.seconds));
+                self.send_extend(Destination::Broadcast, held.lease.address)
             }
-            (DhcpState::Rebinding, Some(lease)) if now >= self.at(lease.seconds) => {
-                self.lose_lease(now)
+            Phase::Rebinding(held) if now >= held.at(held.lease.seconds) => self.lose_lease(now),
+            Phase::Renewing(held) if now >= self.retry_at => {
+                self.renew_retry(now, held.at(held.lease.t2));
+                self.send_extend(Destination::Server(held.lease.server), held.lease.address)
             }
-            (DhcpState::Renewing, Some(lease)) if now >= self.retry_at => {
-                self.renew_retry(now, self.at(lease.t2));
-                self.send_extend(out, Destination::Server(lease.server), lease.address)
+            Phase::Rebinding(held) if now >= self.retry_at => {
+                self.renew_retry(now, held.at(held.lease.seconds));
+                self.send_extend(Destination::Broadcast, held.lease.address)
             }
-            (DhcpState::Rebinding, Some(lease)) if now >= self.retry_at => {
-                self.renew_retry(now, self.at(lease.seconds));
-                self.send_extend(out, Destination::Broadcast, lease.address)
-            }
-            _ => Step::default(),
+            Phase::Init
+            | Phase::Selecting
+            | Phase::Requesting { .. }
+            | Phase::Bound(_)
+            | Phase::Renewing(_)
+            | Phase::Rebinding(_) => Step::default(),
         }
     }
 
     /// Handles a datagram from a server's port.
-    pub fn receive(&mut self, bytes: &[u8], now: Ticks, out: &mut [u8; MAX_MESSAGE]) -> Step {
-        let reply = match self.state {
-            DhcpState::Init | DhcpState::Bound => Err(Ignored::OtherTransaction),
-            _ => parse_reply(bytes, self.xid, self.mac),
+    pub fn receive(&mut self, bytes: &[u8], now: Ticks) -> Step {
+        let reply = match self.phase {
+            Phase::Init | Phase::Bound(_) => Err(Ignored::OtherTransaction),
+            Phase::Selecting
+            | Phase::Requesting { .. }
+            | Phase::Renewing(_)
+            | Phase::Rebinding(_) => parse_reply(bytes, self.xid, self.mac),
         };
-        match (self.state, reply) {
-            (DhcpState::Selecting, Ok(Reply::Offer(offer))) => {
-                self.counters.offers += 1;
-                self.offer = Some(offer);
-                self.state = DhcpState::Requesting;
+
+        match (self.phase, reply) {
+            (Phase::Selecting, Ok(Reply::Offer(offer))) => {
+                self.counters.offers = self.counters.offers.wrapping_add(1);
+                self.phase = Phase::Requesting { offer };
                 self.attempts = 1;
                 self.wait = FIRST_RETRY;
                 self.retry_at = now + self.wait;
-                self.send_selecting_request(out)
+                self.send_selecting_request(offer)
             }
-            (DhcpState::Requesting, Ok(Reply::Ack(lease)))
-                if self.offer.map(|offer| offer.address) == Some(lease.address) =>
+            (Phase::Requesting { offer }, Ok(Reply::Ack(lease)))
+                if offer.address == lease.address =>
             {
-                self.counters.acks += 1;
+                self.counters.acks = self.counters.acks.wrapping_add(1);
                 self.bind(lease, now)
             }
-            (DhcpState::Renewing | DhcpState::Rebinding, Ok(Reply::Ack(lease)))
-                if self.lease.map(|held| held.address) == Some(lease.address) =>
+            (Phase::Renewing(held) | Phase::Rebinding(held), Ok(Reply::Ack(lease)))
+                if held.lease.address == lease.address =>
             {
-                self.counters.acks += 1;
-                self.counters.renewals += 1;
+                self.counters.acks = self.counters.acks.wrapping_add(1);
+                self.counters.renewals = self.counters.renewals.wrapping_add(1);
                 self.bind(lease, now)
             }
-            (DhcpState::Requesting, Ok(Reply::Nak)) => {
-                self.counters.naks += 1;
+            (Phase::Requesting { .. }, Ok(Reply::Nak)) => {
+                self.counters.naks = self.counters.naks.wrapping_add(1);
                 // Start over at once.
-                self.state = DhcpState::Init;
-                self.offer = None;
+                self.phase = Phase::Init;
                 self.retry_at = now;
                 Step::default()
             }
-            (DhcpState::Renewing | DhcpState::Rebinding, Ok(Reply::Nak)) => {
-                self.counters.naks += 1;
+            (Phase::Renewing(_) | Phase::Rebinding(_), Ok(Reply::Nak)) => {
+                self.counters.naks = self.counters.naks.wrapping_add(1);
                 self.lose_lease(now)
             }
             _ => {
-                self.counters.ignored += 1;
+                self.counters.ignored = self.counters.ignored.wrapping_add(1);
                 Step::default()
             }
         }
     }
 
     fn bind(&mut self, lease: Lease, now: Ticks) -> Step {
-        self.state = DhcpState::Bound;
-        self.lease = Some(lease);
-        self.offer = None;
-        self.bound_at = now;
+        self.phase = Phase::Bound(Held {
+            lease,
+            granted_at: now,
+        });
         Step {
             send: None,
             change: Some(Change::Configured(lease)),
@@ -480,9 +578,7 @@ impl Client {
 
     /// Takes the address away and starts over at once.
     fn lose_lease(&mut self, now: Ticks) -> Step {
-        self.state = DhcpState::Init;
-        self.lease = None;
-        self.offer = None;
+        self.phase = Phase::Init;
         self.retry_at = now;
 
         Step {
@@ -491,16 +587,33 @@ impl Client {
         }
     }
 
-    /// A new exchange: a new transaction ID, first attempt.
-    fn begin(&mut self, state: DhcpState, now: Ticks) {
-        self.state = state;
+    /// A new exchange in `phase`: a new transaction ID, first attempt.
+    fn begin(&mut self, phase: Phase, now: Ticks) {
+        self.phase = phase;
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        self.xid = self.rng as u32;
+        let [byte0, byte1, byte2, byte3, ..] = self.rng.to_le_bytes();
+        self.xid = u32::from_le_bytes([byte0, byte1, byte2, byte3]);
         self.attempts = 1;
         self.wait = FIRST_RETRY;
         self.retry_at = now + self.wait;
+    }
+
+    /// Prepares the next retransmission of a DISCOVER or selecting REQUEST,
+    /// doubling the wait. After [`ATTEMPTS`] sends it gives up instead and
+    /// starts over after [`RESTART`]; false then.
+    fn back_off(&mut self, now: Ticks) -> bool {
+        if self.attempts >= ATTEMPTS {
+            self.phase = Phase::Init;
+            self.retry_at = now + RESTART;
+            return false;
+        }
+
+        self.attempts += 1;
+        self.wait = (self.wait * 2).min(MAX_RETRY);
+        self.retry_at = now + self.wait;
+        true
     }
 
     /// Renewing and rebinding resend after half the time left before
@@ -509,95 +622,84 @@ impl Client {
         self.retry_at = now + (until.saturating_sub(now) / 2).max(MIN_RENEW_RETRY);
     }
 
-    fn send_discover(&mut self, out: &mut [u8; MAX_MESSAGE]) -> Step {
-        self.counters.discovers += 1;
-        let length = self.write(out, DISCOVER, [0; 4], None);
-        Step {
-            send: Some(Outgoing {
-                to: Destination::Broadcast,
-                length,
-            }),
-            change: None,
-        }
+    fn send_discover(&mut self) -> Step {
+        self.counters.discovers = self.counters.discovers.wrapping_add(1);
+        self.send(Destination::Broadcast, Message::Discover)
     }
 
-    fn send_selecting_request(&mut self, out: &mut [u8; MAX_MESSAGE]) -> Step {
-        let Some(offer) = self.offer else {
-            return Step::default();
-        };
-        self.counters.requests += 1;
-        let length = self.write(out, REQUEST, [0; 4], Some(offer));
-        Step {
-            send: Some(Outgoing {
-                to: Destination::Broadcast,
-                length,
-            }),
-            change: None,
-        }
+    fn send_selecting_request(&mut self, offer: Lease) -> Step {
+        self.counters.requests = self.counters.requests.wrapping_add(1);
+        self.send(Destination::Broadcast, Message::Select(offer))
     }
 
     /// A REQUEST to extend the lease on `address` (renewing or rebinding).
-    fn send_extend(
-        &mut self,
-        out: &mut [u8; MAX_MESSAGE],
-        to: Destination,
-        address: Ipv4Address,
-    ) -> Step {
-        self.counters.requests += 1;
-        let length = self.write(out, REQUEST, address, None);
-        Step {
-            send: Some(Outgoing { to, length }),
-            change: None,
-        }
+    fn send_extend(&mut self, to: Destination, address: Ipv4Address) -> Step {
+        self.counters.requests = self.counters.requests.wrapping_add(1);
+        self.send(to, Message::Extend(address))
     }
 
-    /// Writes a message: `client` is the address already held (`ciaddr`);
-    /// `selected` names the offer being requested.
-    fn write(
-        &self,
-        out: &mut [u8; MAX_MESSAGE],
-        kind: u8,
-        client: Ipv4Address,
-        selected: Option<Lease>,
-    ) -> usize {
-        out.fill(0);
-        out[0] = 1;
-        out[1] = 1;
-        out[2] = 6;
-        out[4..8].copy_from_slice(&self.xid.to_be_bytes());
-        // Without an address, ask for broadcast replies.
-        if client == [0; 4] {
-            out[10..12].copy_from_slice(&BROADCAST_FLAG.to_be_bytes());
-        }
-        out[12..16].copy_from_slice(&client);
-        out[28..34].copy_from_slice(&self.mac);
-        out[FIXED..OPTIONS].copy_from_slice(&MAGIC);
-        let mut at = OPTIONS;
-        let mut option = |code: u8, value: &[u8]| {
-            out[at] = code;
-            out[at + 1] = value.len() as u8;
-            out[at + 2..at + 2 + value.len()].copy_from_slice(value);
-            at += 2 + value.len();
-        };
-        option(OPTION_TYPE, &[kind]);
-        if let Some(offer) = selected {
-            option(OPTION_REQUESTED, &offer.address);
-            option(OPTION_SERVER, &offer.server);
-        }
-        option(
-            OPTION_PARAMETERS,
-            &[
-                OPTION_MASK,
-                OPTION_ROUTER,
-                OPTION_DNS,
-                OPTION_LEASE,
-                OPTION_T1,
-                OPTION_T2,
-            ],
-        );
-        out[at] = OPTION_END;
-        at + 1
+    fn send(&self, to: Destination, message: Message) -> Step {
+        let mut bytes = [0u8; MAX_MESSAGE];
+        let send = self.write(&mut bytes, message).map(|length| Outgoing {
+            to,
+            message: bytes,
+            length,
+        });
+
+        Step { send, change: None }
     }
+
+    /// Writes `message` into `out`; returns its length, or `None` if `out`
+    /// is too small (it never is: [`MAX_MESSAGE`] holds every message).
+    fn write(&self, out: &mut [u8], message: Message) -> Option<usize> {
+        let (kind, client_address, selected) = match message {
+            Message::Discover => (DISCOVER, [0; 4], None),
+            Message::Select(offer) => (REQUEST, [0; 4], Some(offer)),
+            Message::Extend(address) => (REQUEST, address, None),
+        };
+
+        let mut writer = Writer::new(out);
+        // Op, hardware type and length, and no hops.
+        writer.put(&[1, 1, 6, 0])?;
+        writer.put(&self.xid.to_be_bytes())?;
+        // No seconds elapsed. Without an address, ask for broadcast replies.
+        writer.skip(2)?;
+        if client_address == [0; 4] {
+            writer.put_u16(BROADCAST_FLAG)?;
+        } else {
+            writer.skip(2)?;
+        }
+        writer.put(&client_address)?;
+        // Your, the server's, and the relay's addresses.
+        writer.skip(12)?;
+        writer.put(&self.mac)?;
+        // The rest of the hardware address field, the server's name, and the
+        // boot file.
+        writer.skip(10 + 64 + 128)?;
+        writer.put(&MAGIC)?;
+
+        write_option(&mut writer, OPTION_TYPE, &[kind])?;
+        if let Some(offer) = selected {
+            write_option(&mut writer, OPTION_REQUESTED, &offer.address)?;
+            write_option(&mut writer, OPTION_SERVER, &offer.server)?;
+        }
+        let parameters = [
+            OPTION_MASK,
+            OPTION_ROUTER,
+            OPTION_DNS,
+            OPTION_LEASE,
+            OPTION_T1,
+            OPTION_T2,
+        ];
+        write_option(&mut writer, OPTION_PARAMETERS, &parameters)?;
+        writer.put(&[OPTION_END])?;
+        Some(writer.position())
+    }
+}
+
+fn write_option(writer: &mut Writer<'_>, code: u8, value: &[u8]) -> Option<()> {
+    writer.put(&[code, u8::try_from(value.len()).ok()?])?;
+    writer.put(value)
 }
 
 #[cfg(test)]

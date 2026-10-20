@@ -18,6 +18,13 @@ pub struct Echo<'a> {
     pub data: &'a [u8],
 }
 
+/// Parses an echo request or reply.
+///
+/// # Errors
+///
+/// `Truncated` for fewer bytes than a header, `Checksum` for a bad
+/// checksum, `Unsupported` for any other message type, and `Malformed` for
+/// a non-zero code.
 pub fn parse(bytes: &[u8]) -> Result<Echo<'_>, DropReason> {
     let (header, data) = bytes
         .split_first_chunk::<HEADER>()
@@ -25,18 +32,21 @@ pub fn parse(bytes: &[u8]) -> Result<Echo<'_>, DropReason> {
     if checksum(bytes) != 0 {
         return Err(DropReason::Checksum);
     }
-    let request = match header[0] {
+
+    let [kind, code, _, _, ident0, ident1, seq0, seq1] = *header;
+    let request = match kind {
         ECHO_REQUEST => true,
         ECHO_REPLY => false,
         _ => return Err(DropReason::Unsupported),
     };
-    if header[1] != 0 {
+    if code != 0 {
         return Err(DropReason::Malformed);
     }
+
     Ok(Echo {
         request,
-        ident: u16::from_be_bytes([header[4], header[5]]),
-        seq: u16::from_be_bytes([header[6], header[7]]),
+        ident: u16::from_be_bytes([ident0, ident1]),
+        seq: u16::from_be_bytes([seq0, seq1]),
         data,
     })
 }
@@ -45,18 +55,20 @@ pub fn parse(bytes: &[u8]) -> Result<Echo<'_>, DropReason> {
 /// `None` if `out` is too small.
 pub fn write_echo(out: &mut [u8], echo: &Echo<'_>) -> Option<usize> {
     let length = HEADER + echo.data.len();
-    let out = out.get_mut(..length)?;
-    out[0] = if echo.request {
+    let message = out.get_mut(..length)?;
+    let (header, data) = message.split_first_chunk_mut::<HEADER>()?;
+
+    let kind = if echo.request {
         ECHO_REQUEST
     } else {
         ECHO_REPLY
     };
-    out[1] = 0;
-    out[2..4].copy_from_slice(&[0, 0]);
-    out[4..6].copy_from_slice(&echo.ident.to_be_bytes());
-    out[6..8].copy_from_slice(&echo.seq.to_be_bytes());
-    out[HEADER..].copy_from_slice(echo.data);
-    let sum = checksum(out);
-    out[2..4].copy_from_slice(&sum.to_be_bytes());
+    let [ident0, ident1] = echo.ident.to_be_bytes();
+    let [seq0, seq1] = echo.seq.to_be_bytes();
+    *header = [kind, 0, 0, 0, ident0, ident1, seq0, seq1];
+    data.copy_from_slice(echo.data);
+
+    let sum = checksum(message);
+    message.get_mut(2..4)?.copy_from_slice(&sum.to_be_bytes());
     Some(length)
 }

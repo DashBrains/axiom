@@ -29,6 +29,7 @@
 //! No `unsafe`.
 
 #![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use core::fmt;
 
@@ -95,8 +96,8 @@ impl SignatureVerificationAlgorithm for Ecdsa {
     ) -> Result<(), InvalidSignature> {
         use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
 
-        let mut digest = [0u8; 64];
-        let digest = self.hash.digest(&[message], &mut digest);
+        let output = self.hash.digest(&[message]);
+        let digest = output.as_slice();
 
         let verified = match self.curve {
             Curve::P256 => {
@@ -160,9 +161,10 @@ impl SignatureVerificationAlgorithm for Rsa {
     ) -> Result<(), InvalidSignature> {
         let key = rsa::parse_key(public_key).ok_or(InvalidSignature)?;
 
+        let signed = rsa::Signed { message, signature };
         let verified = match self.padding {
-            Padding::Pkcs1 => rsa::verify_pkcs1(&key, self.hash, message, signature),
-            Padding::Pss => rsa::verify_pss(&key, self.hash, message, signature),
+            Padding::Pkcs1 => rsa::verify_pkcs1(&key, self.hash, &signed),
+            Padding::Pss => rsa::verify_pss(&key, self.hash, &signed),
         };
 
         verified.then_some(()).ok_or(InvalidSignature)
@@ -239,20 +241,25 @@ pub static ALGORITHMS: &[&dyn SignatureVerificationAlgorithm] = &[
     &RSA_PSS_SHA512,
 ];
 
-/// The algorithm a `CertificateVerify` scheme names, if it is one taken:
-/// ECDSA with its curve's own hash, and RSA-PSS with `rsaEncryption` keys.
-/// PKCS#1 v1.5 is never taken there (RFC 8446 §4.4.3).
+/// The `CertificateVerify` schemes taken, with their algorithms: ECDSA with
+/// its curve's own hash, and RSA-PSS with `rsaEncryption` keys. PKCS#1 v1.5
+/// is never taken there (RFC 8446 §4.4.3).
+static HANDSHAKE_ALGORITHMS: [(SignatureScheme, &dyn SignatureVerificationAlgorithm); 5] = [
+    (SignatureScheme::EcdsaSecp256r1Sha256, &ECDSA_P256_SHA256),
+    (SignatureScheme::EcdsaSecp384r1Sha384, &ECDSA_P384_SHA384),
+    (SignatureScheme::RsaPssRsaeSha256, &RSA_PSS_SHA256),
+    (SignatureScheme::RsaPssRsaeSha384, &RSA_PSS_SHA384),
+    (SignatureScheme::RsaPssRsaeSha512, &RSA_PSS_SHA512),
+];
+
+/// The algorithm a `CertificateVerify` scheme names, if it is one taken.
 fn handshake_algorithm(
     scheme: SignatureScheme,
 ) -> Option<&'static dyn SignatureVerificationAlgorithm> {
-    Some(match scheme {
-        SignatureScheme::EcdsaSecp256r1Sha256 => &ECDSA_P256_SHA256,
-        SignatureScheme::EcdsaSecp384r1Sha384 => &ECDSA_P384_SHA384,
-        SignatureScheme::RsaPssRsaeSha256 => &RSA_PSS_SHA256,
-        SignatureScheme::RsaPssRsaeSha384 => &RSA_PSS_SHA384,
-        SignatureScheme::RsaPssRsaeSha512 => &RSA_PSS_SHA512,
-        _ => return None,
-    })
+    HANDSHAKE_ALGORITHMS
+        .iter()
+        .find(|(taken, _)| *taken == scheme)
+        .map(|&(_, algorithm)| algorithm)
 }
 
 /// What the guest offers: `embedded-tls`'s signature schemes
@@ -465,6 +472,10 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "webpki::Error is non_exhaustive: every other error is an invalid certificate"
+    )]
     fn of(error: &webpki::Error) -> Self {
         use webpki::Error as E;
         match error {
@@ -709,9 +720,12 @@ impl<'a> Verifier<'a> {
             webpki::EndEntityCert::try_from(&der).map_err(|error| Refusal::of(&error))?;
         end_entity
             .verify_signature(algorithm, &message, verify.signature)
-            .map_err(|error| match error {
-                webpki::Error::InvalidSignatureForPublicKey => Refusal::HandshakeSignature,
-                _ => Refusal::Scheme,
+            .map_err(|error| {
+                if matches!(error, webpki::Error::InvalidSignatureForPublicKey) {
+                    Refusal::HandshakeSignature
+                } else {
+                    Refusal::Scheme
+                }
             })
     }
 }

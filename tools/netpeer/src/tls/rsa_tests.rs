@@ -9,7 +9,7 @@ use crypto_bigint::modular::runtime_mod::{DynResidue, DynResidueParams};
 use crypto_bigint::{Encoding, U4096};
 use ring::rand::SystemRandom;
 use ring::signature::{self, RsaEncoding, RsaKeyPair};
-use tls_client::rsa::{Hash, PublicKey, parse_key, verify_pkcs1, verify_pss};
+use tls_client::rsa::{Hash, PublicKey, Signed, parse_key, verify_pkcs1, verify_pss};
 use tls_client::sha2::{Digest, Sha256, Sha384, Sha512};
 
 const KEYS: [&[u8]; 3] = [
@@ -168,14 +168,45 @@ fn both_paddings_verify_with_every_key_and_hash() {
             for message in [&b""[..], b"a message", &[0x5a; 1000]] {
                 let pkcs1 = ring_sign(pkcs8, pkcs1_padding(hash), message);
                 assert!(
-                    verify_pkcs1(&key, hash, message, &pkcs1),
+                    verify_pkcs1(
+                        &key,
+                        hash,
+                        &Signed {
+                            message,
+                            signature: &pkcs1
+                        }
+                    ),
                     "{index} {hash:?}"
                 );
                 let pss = ring_sign(pkcs8, pss_padding(hash), message);
-                assert!(verify_pss(&key, hash, message, &pss), "{index} {hash:?}");
+                assert!(
+                    verify_pss(
+                        &key,
+                        hash,
+                        &Signed {
+                            message,
+                            signature: &pss
+                        }
+                    ),
+                    "{index} {hash:?}"
+                );
                 // Each padding is refused as the other.
-                assert!(!verify_pss(&key, hash, message, &pkcs1));
-                assert!(!verify_pkcs1(&key, hash, message, &pss));
+                assert!(!verify_pss(
+                    &key,
+                    hash,
+                    &Signed {
+                        message,
+                        signature: &pkcs1
+                    }
+                ));
+                assert!(!verify_pkcs1(
+                    &key,
+                    hash,
+                    &Signed {
+                        message,
+                        signature: &pss
+                    }
+                ));
             }
         }
     }
@@ -193,8 +224,8 @@ fn any_change_is_refused() {
             ("pss", ring_sign(KEYS[0], pss_padding(hash), message)),
         ] {
             let verify = |hash: Hash, message: &[u8], signature: &[u8]| match padding {
-                "pkcs1" => verify_pkcs1(&key, hash, message, signature),
-                _ => verify_pss(&key, hash, message, signature),
+                "pkcs1" => verify_pkcs1(&key, hash, &Signed { message, signature }),
+                _ => verify_pss(&key, hash, &Signed { message, signature }),
             };
             assert!(verify(hash, message, &signature));
             assert!(!verify(hash, b"the handshake!", &signature), "{padding}");
@@ -257,13 +288,33 @@ fn pss_takes_only_a_salt_as_long_as_the_hash() {
     let key = ours(&raw);
     for hash in HASHES {
         let good = pss_by_hand(&raw, hash, b"m", &vec![0x33; hash.digest_len()]);
-        assert!(verify_pss(&key, hash, b"m", &good), "{hash:?}");
+        assert!(
+            verify_pss(
+                &key,
+                hash,
+                &Signed {
+                    message: b"m",
+                    signature: &good
+                }
+            ),
+            "{hash:?}"
+        );
         for salt in [0, 20, hash.digest_len() - 1, hash.digest_len() + 1, 64] {
             if salt == hash.digest_len() {
                 continue;
             }
             let signature = pss_by_hand(&raw, hash, b"m", &vec![0x33; salt]);
-            assert!(!verify_pss(&key, hash, b"m", &signature), "{hash:?} {salt}");
+            assert!(
+                !verify_pss(
+                    &key,
+                    hash,
+                    &Signed {
+                        message: b"m",
+                        signature: &signature
+                    }
+                ),
+                "{hash:?} {salt}"
+            );
         }
     }
 }
@@ -286,8 +337,10 @@ fn malformed_pkcs1_encodings_are_refused() {
     assert!(verify_pkcs1(
         &key,
         Hash::Sha256,
-        b"m",
-        &raw_sign(&raw, &good(ps))
+        &Signed {
+            message: b"m",
+            signature: &raw_sign(&raw, &good(ps))
+        }
     ));
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut e = good(ps);
@@ -316,7 +369,14 @@ fn malformed_pkcs1_encodings_are_refused() {
     for (what, encoded) in cases {
         assert_eq!(encoded.len(), k, "{what}");
         assert!(
-            !verify_pkcs1(&key, Hash::Sha256, b"m", &raw_sign(&raw, &encoded)),
+            !verify_pkcs1(
+                &key,
+                Hash::Sha256,
+                &Signed {
+                    message: b"m",
+                    signature: &raw_sign(&raw, &encoded)
+                }
+            ),
             "{what}"
         );
     }
@@ -356,7 +416,14 @@ fn malformed_pss_encodings_are_refused() {
         false,
     );
     assert!(
-        verify_pss(&key, hash, b"m", &sign(&good)),
+        verify_pss(
+            &key,
+            hash,
+            &Signed {
+                message: b"m",
+                signature: &sign(&good)
+            }
+        ),
         "the hand-built one"
     );
     let short_salt = [0x5au8; 20];
@@ -410,7 +477,17 @@ fn malformed_pss_encodings_are_refused() {
             ),
         ),
     ] {
-        assert!(!verify_pss(&key, hash, b"m", &sign(&em)), "{what}");
+        assert!(
+            !verify_pss(
+                &key,
+                hash,
+                &Signed {
+                    message: b"m",
+                    signature: &sign(&em)
+                }
+            ),
+            "{what}"
+        );
     }
 }
 
@@ -430,9 +507,23 @@ fn a_signature_plus_the_modulus_is_refused() {
             continue;
         }
         let lifted = &lifted[512 - raw.bytes..];
-        assert!(verify_pkcs1(&key, Hash::Sha256, &message, &signature));
+        assert!(verify_pkcs1(
+            &key,
+            Hash::Sha256,
+            &Signed {
+                message: &message,
+                signature: &signature
+            }
+        ));
         assert!(
-            !verify_pkcs1(&key, Hash::Sha256, &message, lifted),
+            !verify_pkcs1(
+                &key,
+                Hash::Sha256,
+                &Signed {
+                    message: &message,
+                    signature: lifted
+                }
+            ),
             "round {round}"
         );
         tried += 1;
@@ -529,7 +620,24 @@ fn pss_with_a_modulus_of_8n_plus_1_bits() {
     for hash in HASHES {
         let salt = vec![0x42; hash.digest_len()];
         let signature = pss_by_hand(&raw, hash, b"odd", &salt);
-        assert!(verify_pss(&key, hash, b"odd", &signature), "{hash:?}");
-        assert!(!verify_pss(&key, hash, b"even", &signature));
+        assert!(
+            verify_pss(
+                &key,
+                hash,
+                &Signed {
+                    message: b"odd",
+                    signature: &signature
+                }
+            ),
+            "{hash:?}"
+        );
+        assert!(!verify_pss(
+            &key,
+            hash,
+            &Signed {
+                message: b"even",
+                signature: &signature
+            }
+        ));
     }
 }

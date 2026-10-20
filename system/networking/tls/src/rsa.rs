@@ -1,4 +1,4 @@
-//! RSA signature verification (M27, ADR 0031): PKCS#1 v1.5 and PSS (RFC
+//! RSA signature verification: PKCS#1 v1.5 and PSS (RFC
 //! 8017 §8.2.2, §9.1.2, §9.2), for keys of 2,048 to 4,096 bits, on
 //! `crypto-bigint`'s modular arithmetic. Every value here is public (a
 //! key, a message, a signature), so nothing needs constant time.
@@ -58,23 +58,42 @@ impl Hash {
         }
     }
 
-    /// The hash of `parts`, one after another, in `out`'s first
-    /// [`Hash::digest_len`] bytes.
-    pub(crate) fn digest<'o>(self, parts: &[&[u8]], out: &'o mut [u8; 64]) -> &'o [u8] {
-        fn run<D: Digest>(parts: &[&[u8]], out: &mut [u8]) {
-            let mut hasher = D::new();
-            for part in parts {
-                hasher.update(part);
-            }
-            out.copy_from_slice(&hasher.finalize());
-        }
-        let out = &mut out[..self.digest_len()];
+    /// The hash of `parts`, one after another.
+    pub(crate) fn digest(self, parts: &[&[u8]]) -> Output {
         match self {
-            Self::Sha256 => run::<Sha256>(parts, out),
-            Self::Sha384 => run::<Sha384>(parts, out),
-            Self::Sha512 => run::<Sha512>(parts, out),
+            Self::Sha256 => Output::of::<Sha256>(parts),
+            Self::Sha384 => Output::of::<Sha384>(parts),
+            Self::Sha512 => Output::of::<Sha512>(parts),
         }
-        out
+    }
+}
+
+/// A digest of at most 64 bytes.
+pub(crate) struct Output {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Output {
+    fn of<D: Digest>(parts: &[&[u8]]) -> Self {
+        let mut hasher = D::new();
+        for part in parts {
+            hasher.update(part);
+        }
+
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 64];
+        for (slot, &byte) in bytes.iter_mut().zip(digest.iter()) {
+            *slot = byte;
+        }
+        Self {
+            bytes,
+            len: digest.len(),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or(&[])
     }
 }
 
@@ -128,10 +147,24 @@ fn positive(contents: &[u8]) -> Option<&[u8]> {
     match contents {
         [] => None,
         [first, ..] if first & 0x80 != 0 => None,
-        [0, next, rest @ ..] if next & 0x80 != 0 => Some(&contents[1..2 + rest.len()]),
+        [0, next, ..] if next & 0x80 != 0 => contents.get(1..),
         [0, _, ..] => None,
         _ => Some(contents),
     }
+}
+
+/// `bytes` right-aligned in a zeroed buffer; `None` if it does not fit.
+fn right_aligned(bytes: &[u8]) -> Option<[u8; MAX_BYTES]> {
+    let start = MAX_BYTES.checked_sub(bytes.len())?;
+    let mut padded = [0u8; MAX_BYTES];
+    padded.get_mut(start..)?.copy_from_slice(bytes);
+    Some(padded)
+}
+
+/// The last `count` bytes of a buffer from [`right_aligned`] or [`open`].
+fn last(buffer: &[u8; MAX_BYTES], count: usize) -> Option<&[u8]> {
+    let (_, tail) = buffer.split_at_checked(MAX_BYTES.checked_sub(count)?)?;
+    Some(tail)
 }
 
 /// Parses `RSAPublicKey` (the subjectPublicKey of an `rsaEncryption`
@@ -149,23 +182,22 @@ pub fn parse_key(der: &[u8]) -> Option<PublicKey> {
     let modulus = positive(modulus)?;
     let exponent = positive(exponent)?;
     let &top = modulus.first()?;
-    let bits = modulus.len() * 8 - top.leading_zeros() as usize;
+    let unused_bits = usize::try_from(top.leading_zeros()).ok()?;
+    let bits = (modulus.len() * 8).checked_sub(unused_bits)?;
     if !(MIN_BITS..=MAX_BITS).contains(&bits) || modulus.last()? & 1 == 0 {
         return None;
     }
     if exponent.len() > 4 {
         return None;
     }
-    let mut word = [0u8; 4];
-    word[4 - exponent.len()..].copy_from_slice(exponent);
-    let exponent = u32::from_be_bytes(word);
+    let exponent = exponent
+        .iter()
+        .fold(0u32, |value, &byte| value << 8 | u32::from(byte));
     if exponent < 3 || exponent & 1 == 0 {
         return None;
     }
-    let mut padded = [0u8; MAX_BYTES];
-    padded[MAX_BYTES - modulus.len()..].copy_from_slice(modulus);
     Some(PublicKey {
-        modulus: U4096::from_be_slice(&padded),
+        modulus: U4096::from_be_slice(&right_aligned(modulus)?),
         exponent,
         bytes: modulus.len(),
         bits,
@@ -179,9 +211,7 @@ fn open(key: &PublicKey, signature: &[u8]) -> Option<[u8; MAX_BYTES]> {
     if signature.len() != key.bytes {
         return None;
     }
-    let mut padded = [0u8; MAX_BYTES];
-    padded[MAX_BYTES - signature.len()..].copy_from_slice(signature);
-    let value = U4096::from_be_slice(&padded);
+    let value = U4096::from_be_slice(&right_aligned(signature)?);
     if value >= key.modulus {
         return None;
     }
@@ -200,82 +230,113 @@ fn open(key: &PublicKey, signature: &[u8]) -> Option<[u8; MAX_BYTES]> {
     Some(result.retrieve().to_be_bytes())
 }
 
+/// A signature to check: the message it is over, and the signature.
+#[derive(Clone, Copy, Debug)]
+pub struct Signed<'a> {
+    pub message: &'a [u8],
+    pub signature: &'a [u8],
+}
+
 /// RSASSA-PKCS1-v1_5 verification (RFC 8017 §8.2.2).
-pub fn verify_pkcs1(key: &PublicKey, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
-    let Some(opened) = open(key, signature) else {
+pub fn verify_pkcs1(key: &PublicKey, hash: Hash, signed: &Signed<'_>) -> bool {
+    let Some(opened) = open(key, signed.signature) else {
         return false;
     };
-    let encoded = &opened[MAX_BYTES - key.bytes..];
+    let Some(encoded) = last(&opened, key.bytes) else {
+        return false;
+    };
     let prefix = hash.digest_info();
     let t_len = prefix.len() + hash.digest_len();
     // EM = 0x00 0x01 PS(0xff, at least 8) 0x00 T
     let Some(ps_len) = key.bytes.checked_sub(t_len + 3).filter(|&n| n >= 8) else {
         return false;
     };
-    let mut digest = [0u8; 64];
-    let digest = hash.digest(&[message], &mut digest);
-    let (head, t) = encoded.split_at(key.bytes - t_len);
-    let (info, value) = t.split_at(prefix.len());
-    head[..2] == [0x00, 0x01]
-        && head[2..2 + ps_len].iter().all(|&byte| byte == 0xff)
-        && head[2 + ps_len] == 0x00
-        && info == prefix
-        && value == digest
+    let digest = hash.digest(&[signed.message]);
+
+    let Some((head, t)) = encoded.split_at_checked(key.bytes - t_len) else {
+        return false;
+    };
+    let Some((info, value)) = t.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    let Some(after_marker) = head.strip_prefix(&[0x00, 0x01]) else {
+        return false;
+    };
+    let Some((padding, [0x00])) = after_marker.split_at_checked(ps_len) else {
+        return false;
+    };
+    padding.iter().all(|&byte| byte == 0xff) && info == prefix && value == digest.as_slice()
 }
 
 /// MGF1 over `hash` (RFC 8017 B.2.1): fills `out`.
 fn mgf1(hash: Hash, seed: &[u8], out: &mut [u8]) {
-    let mut block = [0u8; 64];
-    for (counter, chunk) in out.chunks_mut(hash.digest_len()).enumerate() {
-        let counter = (counter as u32).to_be_bytes();
-        let mask = hash.digest(&[seed, &counter], &mut block);
-        chunk.copy_from_slice(&mask[..chunk.len()]);
+    for (counter, chunk) in (0u32..).zip(out.chunks_mut(hash.digest_len())) {
+        let mask = hash.digest(&[seed, &counter.to_be_bytes()]);
+        for (slot, &byte) in chunk.iter_mut().zip(mask.as_slice()) {
+            *slot = byte;
+        }
     }
 }
 
 /// RSASSA-PSS verification (RFC 8017 §9.1.2), the salt as long as the
 /// hash, MGF1 over the same hash.
-pub fn verify_pss(key: &PublicKey, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
-    let Some(opened) = open(key, signature) else {
+pub fn verify_pss(key: &PublicKey, hash: Hash, signed: &Signed<'_>) -> bool {
+    let Some(opened) = open(key, signed.signature) else {
         return false;
     };
     let em_bits = key.bits - 1;
     let em_len = em_bits.div_ceil(8);
     // I2OSP(m, emLen): the k-byte value's extra leading byte (when the
     // modulus has 8n + 1 bits) must be zero.
-    let start = MAX_BYTES - em_len;
-    if key.bytes > em_len && opened[MAX_BYTES - key.bytes] != 0 {
+    let Some(&leading) = last(&opened, key.bytes).and_then(<[u8]>::first) else {
+        return false;
+    };
+    if key.bytes > em_len && leading != 0 {
         return false;
     }
-    let encoded = &opened[start..];
+    let Some(encoded) = last(&opened, em_len) else {
+        return false;
+    };
     let (h_len, s_len) = (hash.digest_len(), hash.digest_len());
-    if em_len < h_len + s_len + 2 || encoded[em_len - 1] != 0xbc {
+    if em_len < h_len + s_len + 2 || encoded.last() != Some(&0xbc) {
         return false;
     }
     let db_len = em_len - h_len - 1;
-    let (masked, rest) = encoded.split_at(db_len);
-    let h = &rest[..h_len];
+    let Some((masked, rest)) = encoded.split_at_checked(db_len) else {
+        return false;
+    };
+    let Some((h, _)) = rest.split_at_checked(h_len) else {
+        return false;
+    };
     // The bits above emBits are zero.
     let unused = 8 * em_len - em_bits;
-    let top = 0xffu8.checked_shl(8 - unused as u32).unwrap_or(0);
-    if masked[0] & top != 0 {
+    let Ok(shift) = u32::try_from(8 - unused) else {
+        return false;
+    };
+    let top = 0xffu8.checked_shl(shift).unwrap_or(0);
+    if masked.first().is_none_or(|&first| first & top != 0) {
         return false;
     }
-    let mut db = [0u8; MAX_BYTES];
-    let db = &mut db[..db_len];
+    let mut buffer = [0u8; MAX_BYTES];
+    let Some((db, _)) = buffer.split_at_mut_checked(db_len) else {
+        return false;
+    };
     mgf1(hash, h, db);
     for (byte, mask) in db.iter_mut().zip(masked) {
         *byte ^= mask;
     }
-    db[0] &= !top;
+    if let Some(first) = db.first_mut() {
+        *first &= !top;
+    }
+    // DB = PS (zeros) 0x01 salt
     let ps_len = em_len - h_len - s_len - 2;
-    if db[..ps_len].iter().any(|&byte| byte != 0) || db[ps_len] != 0x01 {
+    let Some((padding, [0x01, salt @ ..])) = db.split_at_checked(ps_len) else {
+        return false;
+    };
+    if padding.iter().any(|&byte| byte != 0) {
         return false;
     }
-    let salt = &db[db_len - s_len..];
-    let mut m_hash = [0u8; 64];
-    let m_hash = hash.digest(&[message], &mut m_hash);
-    let mut expected = [0u8; 64];
-    let expected = hash.digest(&[&[0u8; 8], m_hash, salt], &mut expected);
-    h == expected
+    let m_hash = hash.digest(&[signed.message]);
+    let expected = hash.digest(&[&[0u8; 8], m_hash.as_slice(), salt]);
+    h == expected.as_slice()
 }

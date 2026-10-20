@@ -27,6 +27,7 @@
 
 use net_protocol::DnsCounters;
 
+use crate::wire::Writer;
 use crate::{Ipv4Address, Ticks};
 
 pub const PORT: u16 = 53;
@@ -117,16 +118,21 @@ impl Name {
                 .iter()
                 .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
         let dot = usize::from(self.len > 0);
-        if !valid || self.len + dot + label.len() > MAX_NAME {
-            return Err(Failure::Malformed);
-        }
-        if dot == 1 {
-            self.bytes[self.len] = b'.';
-        }
-        for (slot, byte) in self.bytes[self.len + dot..].iter_mut().zip(label) {
+        let end = self.len + dot + label.len();
+        // Fails when the name would pass `MAX_NAME` bytes.
+        let added = self
+            .bytes
+            .get_mut(self.len..end)
+            .filter(|_| valid)
+            .ok_or(Failure::Malformed)?;
+
+        // `dot` is at most the length of `added`.
+        let (separator, text) = added.split_at_mut(dot);
+        separator.fill(b'.');
+        for (slot, byte) in text.iter_mut().zip(label) {
             *slot = byte.to_ascii_lowercase();
         }
-        self.len += dot + label.len();
+        self.len = end;
         Ok(())
     }
 }
@@ -151,23 +157,21 @@ pub struct Answer {
     pub ttl: u32,
 }
 
-/// Writes a query for `name`'s A record; returns its length.
-pub fn write_query(out: &mut [u8; MAX_MESSAGE], id: u16, name: &Name) -> usize {
-    out[..HEADER].fill(0);
-    out[0..2].copy_from_slice(&id.to_be_bytes());
-    // Recursion desired.
-    out[2] = 0x01;
-    out[5] = 1;
-    let mut at = HEADER;
+/// Writes a query for `name`'s A record into `out`; returns its length, or
+/// `None` if `out` is too small.
+pub fn write_query(out: &mut [u8], id: u16, name: &Name) -> Option<usize> {
+    let mut writer = Writer::new(out);
+    writer.put_u16(id)?;
+    // Recursion desired, one question, and no other records.
+    writer.put(&[0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
     for label in name.labels() {
-        out[at] = label.len() as u8;
-        out[at + 1..at + 1 + label.len()].copy_from_slice(label);
-        at += 1 + label.len();
+        writer.put(&[u8::try_from(label.len()).ok()?])?;
+        writer.put(label)?;
     }
-    out[at] = 0;
-    out[at + 1..at + 3].copy_from_slice(&TYPE_A.to_be_bytes());
-    out[at + 3..at + 5].copy_from_slice(&CLASS_IN.to_be_bytes());
-    at + 5
+    writer.put(&[0])?;
+    writer.put_u16(TYPE_A)?;
+    writer.put_u16(CLASS_IN)?;
+    Some(writer.position())
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<u16, Failure> {
@@ -213,6 +217,10 @@ fn read_name(message: &[u8], at: usize) -> Result<(Name, usize), Failure> {
 }
 
 /// Parses a response to query `id` for `name`.
+///
+/// # Errors
+///
+/// The [`Failure`] the module documents for the first check that fails.
 pub fn parse_response(bytes: &[u8], id: u16, name: &Name) -> Result<Answer, Failure> {
     if bytes.len() > MAX_MESSAGE {
         return Err(Failure::Oversized);
@@ -274,10 +282,9 @@ pub fn parse_response(bytes: &[u8], id: u16, name: &Name) -> Result<Answer, Fail
             TYPE_A => {
                 let address: Ipv4Address = data.try_into().map_err(|_| Failure::Malformed)?;
                 // RFC 2181: a TTL with the top bit set means 0.
-                let ttl = if ttl > i32::MAX as u32 {
-                    0
-                } else {
-                    ttl.min(MAX_TTL)
+                let ttl = match i32::try_from(ttl) {
+                    Ok(_) => ttl.min(MAX_TTL),
+                    Err(_) => 0,
                 };
                 found.get_or_insert(Answer { address, ttl });
             }
@@ -293,6 +300,13 @@ struct CacheEntry {
     address: Ipv4Address,
     expires: Ticks,
     used: Ticks,
+}
+
+/// A name and what it resolved to, for the cache.
+#[derive(Clone, Copy, Debug)]
+pub struct Record {
+    pub name: Name,
+    pub answer: Answer,
 }
 
 pub struct Cache {
@@ -327,11 +341,13 @@ impl Cache {
         entry.used = now;
         Some(Answer {
             address: entry.address,
-            ttl: ((entry.expires - now) / TICKS_PER_SECOND) as u32,
+            ttl: u32::try_from((entry.expires - now) / TICKS_PER_SECOND).unwrap_or(u32::MAX),
         })
     }
 
-    pub fn insert(&mut self, name: &Name, answer: Answer, now: Ticks) {
+    pub fn insert(&mut self, record: &Record, now: Ticks) {
+        let name = &record.name;
+        let answer = record.answer;
         if answer.ttl == 0 {
             return;
         }
@@ -381,7 +397,34 @@ pub enum Outcome {
 pub struct Outgoing {
     pub server: Ipv4Address,
     pub port: u16,
-    pub length: usize,
+    message: [u8; MAX_MESSAGE],
+    length: usize,
+}
+
+impl Outgoing {
+    /// The query to send over UDP.
+    pub fn bytes(&self) -> &[u8] {
+        self.message.get(..self.length).unwrap_or(&[])
+    }
+}
+
+/// A lookup to start in `slot`.
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub slot: usize,
+    pub name: Name,
+    /// Ticks until the lookup gives up.
+    pub timeout: Ticks,
+}
+
+/// A datagram to one of the queries' ports.
+#[derive(Clone, Copy, Debug)]
+pub struct Received<'a> {
+    pub from: Ipv4Address,
+    pub source_port: u16,
+    /// The local port it came to.
+    pub port: u16,
+    pub data: &'a [u8],
 }
 
 pub struct Resolver {
@@ -443,18 +486,31 @@ impl Resolver {
         self.rng
     }
 
-    /// Starts looking `name` up for `slot`: answered from the cache at
-    /// once, or a query that [`Resolver::due`] will write. `ServerFailure`
-    /// without a server.
-    pub fn start(
-        &mut self,
-        slot: usize,
-        name: &Name,
-        timeout: Ticks,
-        now: Ticks,
-    ) -> Result<Option<Outcome>, Failure> {
-        if let Some(answer) = self.cache.lookup(name, now) {
-            self.counters.cache_hits += 1;
+    fn random_u16(&mut self) -> u16 {
+        let [low, high, ..] = self.random().to_le_bytes();
+        u16::from_le_bytes([low, high])
+    }
+
+    /// A source port in 49152–65535 that no query uses.
+    fn free_port(&mut self) -> u16 {
+        loop {
+            let offset = self.random() % u64::from(u16::MAX - FIRST_PORT + 1);
+            let port = FIRST_PORT + u16::try_from(offset).unwrap_or_default();
+            if !self.queries.iter().flatten().any(|q| q.port == port) {
+                return port;
+            }
+        }
+    }
+
+    /// Starts looking up `request.name` for `request.slot`: answered from
+    /// the cache at once, or a query that [`Resolver::due`] will write.
+    ///
+    /// # Errors
+    ///
+    /// `ServerFailure` without a server, or for a slot beyond [`QUERIES`].
+    pub fn start(&mut self, request: &Request, now: Ticks) -> Result<Option<Outcome>, Failure> {
+        if let Some(answer) = self.cache.lookup(&request.name, now) {
+            self.counters.cache_hits = self.counters.cache_hits.wrapping_add(1);
             return Ok(Some(Outcome::Answered {
                 answer,
                 cached: true,
@@ -463,19 +519,18 @@ impl Resolver {
         if self.server.is_none() {
             return Err(Failure::ServerFailure);
         }
-        let port = loop {
-            let port = FIRST_PORT + (self.random() % u64::from(u16::MAX - FIRST_PORT + 1)) as u16;
-            if !self.queries.iter().flatten().any(|q| q.port == port) {
-                break port;
-            }
-        };
-        let id = self.random() as u16;
-        let query = self.queries.get_mut(slot).ok_or(Failure::ServerFailure)?;
+
+        let port = self.free_port();
+        let id = self.random_u16();
+        let query = self
+            .queries
+            .get_mut(request.slot)
+            .ok_or(Failure::ServerFailure)?;
         *query = Some(Query {
-            name: *name,
+            name: request.name,
             id,
             port,
-            deadline: now + timeout,
+            deadline: now + request.timeout,
             retry_at: now,
             sends: 0,
         });
@@ -489,22 +544,21 @@ impl Resolver {
 
     /// Writes `slot`'s query if it is due to be sent (again). After the
     /// caller sends it, it calls [`Resolver::sent`].
-    pub fn due(
-        &mut self,
-        slot: usize,
-        now: Ticks,
-        out: &mut [u8; MAX_MESSAGE],
-    ) -> Option<Outgoing> {
+    pub fn due(&self, slot: usize, now: Ticks) -> Option<Outgoing> {
         let server = self.server?;
         let query = self.queries.get(slot).copied().flatten()?;
         // Nothing is sent at or past the deadline: it is about to expire.
         if query.sends >= SENDS || now < query.retry_at || now >= query.deadline {
             return None;
         }
+
+        let mut message = [0u8; MAX_MESSAGE];
+        let length = write_query(&mut message, query.id, &query.name)?;
         Some(Outgoing {
             server,
             port: query.port,
-            length: write_query(out, query.id, &query.name),
+            message,
+            length,
         })
     }
 
@@ -512,7 +566,7 @@ impl Resolver {
         if let Some(Some(query)) = self.queries.get_mut(slot) {
             query.sends += 1;
             query.retry_at = now + RETRY;
-            self.counters.queries += 1;
+            self.counters.queries = self.counters.queries.wrapping_add(1);
         }
     }
 
@@ -534,46 +588,38 @@ impl Resolver {
 
     /// Handles a datagram to one of the queries' ports. A response that
     /// does not match (sender, ID, question) is counted and ignored.
-    pub fn receive(
-        &mut self,
-        from: Ipv4Address,
-        source_port: u16,
-        port: u16,
-        bytes: &[u8],
-        now: Ticks,
-    ) -> Option<(usize, Outcome)> {
+    pub fn receive(&mut self, datagram: &Received<'_>, now: Ticks) -> Option<(usize, Outcome)> {
         let slot = self
             .queries
             .iter()
-            .position(|query| query.is_some_and(|q| q.port == port))?;
+            .position(|query| query.is_some_and(|q| q.port == datagram.port))?;
         let query = self.queries.get(slot).copied().flatten()?;
-        if Some(from) != self.server || source_port != PORT {
-            self.counters.mismatched += 1;
+        if Some(datagram.from) != self.server || datagram.source_port != PORT {
+            self.count_mismatched();
             return None;
         }
-        let outcome = match parse_response(bytes, query.id, &query.name) {
+
+        let outcome = match parse_response(datagram.data, query.id, &query.name) {
             Err(Failure::Mismatched) => {
-                self.counters.mismatched += 1;
+                self.count_mismatched();
                 return None;
             }
             Ok(answer) => {
-                self.counters.answers += 1;
-                self.cache.insert(&query.name, answer, now);
+                self.counters.answers = self.counters.answers.wrapping_add(1);
+                self.cache.insert(
+                    &Record {
+                        name: query.name,
+                        answer,
+                    },
+                    now,
+                );
                 Outcome::Answered {
                     answer,
                     cached: false,
                 }
             }
             Err(failure) => {
-                let counter = match failure {
-                    Failure::Truncated => &mut self.counters.truncated,
-                    Failure::Oversized => &mut self.counters.oversized,
-                    Failure::NotFound => &mut self.counters.not_found,
-                    Failure::ServerFailure => &mut self.counters.server_failure,
-                    Failure::NoAddress => &mut self.counters.no_address,
-                    Failure::Malformed | Failure::Mismatched => &mut self.counters.malformed,
-                };
-                *counter += 1;
+                self.count_failure(failure);
                 Outcome::Failed(failure)
             }
         };
@@ -583,14 +629,33 @@ impl Resolver {
         Some((slot, outcome))
     }
 
+    fn count_mismatched(&mut self) {
+        self.counters.mismatched = self.counters.mismatched.wrapping_add(1);
+    }
+
+    fn count_failure(&mut self, failure: Failure) {
+        let counter = match failure {
+            Failure::Truncated => &mut self.counters.truncated,
+            Failure::Oversized => &mut self.counters.oversized,
+            Failure::NotFound => &mut self.counters.not_found,
+            Failure::ServerFailure => &mut self.counters.server_failure,
+            Failure::NoAddress => &mut self.counters.no_address,
+            Failure::Malformed | Failure::Mismatched => &mut self.counters.malformed,
+        };
+        *counter = counter.wrapping_add(1);
+    }
+
     /// When [`Resolver::due`] or [`Resolver::expired`] next has work.
     pub fn next_deadline(&self) -> Option<Ticks> {
         self.queries
             .iter()
             .flatten()
-            .map(|q| match q.sends < SENDS {
-                true => q.deadline.min(q.retry_at),
-                false => q.deadline,
+            .map(|q| {
+                if q.sends < SENDS {
+                    q.deadline.min(q.retry_at)
+                } else {
+                    q.deadline
+                }
             })
             .min()
     }

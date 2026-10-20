@@ -435,9 +435,8 @@ mod tests {
     #[test]
     fn the_guest_client_gets_and_renews_its_lease() {
         let mut client = dhcp::Client::new(GUEST_MAC, 3);
-        let mut out = [0u8; dhcp::MAX_MESSAGE];
         let mut now = 0;
-        let mut step = client.poll(now, &mut out);
+        let mut step = client.poll(now);
         let mut lines = vec![];
         let lease = loop {
             if let Some(Change::Configured(lease)) = step.change {
@@ -453,12 +452,12 @@ mod tests {
                 source,
                 destination,
                 (68, 67),
-                &out[..send.length],
+                send.bytes(),
             ));
             lines.extend(response.lines);
             let reply = &response.replies[0];
             now += 1;
-            step = client.receive(data_of(reply), now, &mut out);
+            step = client.receive(data_of(reply), now);
         };
         assert_eq!(
             (
@@ -479,17 +478,17 @@ mod tests {
             ]
         );
         // Renewing at T1: unicast, ACKed.
-        let step = client.poll(now + 1800 * 100, &mut out);
+        let step = client.poll(now + 1800 * 100);
         let send = step.send.expect("a renewal");
         assert_eq!(send.to, Destination::Server(PEER_IP));
         let response = ip::respond(&from_guest(
             GUEST_IP,
             PEER_IP,
             (68, 67),
-            &out[..send.length],
+            send.bytes(),
         ));
         assert_eq!(response.lines, ["dhcp request 10.0.2.15 (renewing) -> ack"]);
-        let step = client.receive(data_of(&response.replies[0]), now + 1800 * 100, &mut out);
+        let step = client.receive(data_of(&response.replies[0]), now + 1800 * 100);
         assert!(matches!(step.change, Some(Change::Configured(_))));
         assert_eq!(client.counters().renewals, 1);
     }
@@ -534,7 +533,7 @@ mod tests {
     fn lookup_at(server: [u8; 4], name: &str) -> (Vec<Result<Answer, Failure>>, Vec<String>) {
         let parsed = Name::parse(name.as_bytes()).unwrap();
         let mut query = [0u8; dns::MAX_MESSAGE];
-        let length = dns::write_query(&mut query, 0x5151, &parsed);
+        let length = dns::write_query(&mut query, 0x5151, &parsed).unwrap();
         let response = ip::respond(&from_guest(GUEST_IP, server, (50000, 53), &query[..length]));
         for reply in &response.replies {
             assert_eq!(&reply[26..30], &server, "answered from the server asked");
