@@ -337,8 +337,9 @@ run_qemu() {
         prepare_network_args
         net_args=("${network_args[@]}")
     fi
-    # Every session sees the same date (ADR 0028); `clock-2` and `https-2`
-    # run on a CPU without RDRAND.
+    # Every session sees the same date (ADR 0028), and its RTC follows QEMU's
+    # virtual clock like the kernel's ticks, not the host's; `clock-2` and
+    # `https-2` run on a CPU without RDRAND.
     local cpu_args=("${qemu_cpu_args[@]}")
     if [[ "$session" == clock-2 || "$session" == https-2 ]]; then
         cpu_args=(-cpu qemu64)
@@ -346,7 +347,7 @@ run_qemu() {
     "$qemu" \
         "${qemu_machine_args[@]}" \
         "${cpu_args[@]}" \
-        -rtc base=2024-02-29T12:00:00 \
+        -rtc base=2024-02-29T12:00:00,clock=vm \
         "${firmware_vars_args[@]}" \
         -drive "format=raw,file=$image" \
         "${data_disk_args[@]}" \

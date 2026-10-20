@@ -658,9 +658,11 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
   `file` only after a complete response, syncs, and removes it on
   failure. Reuse this for anything written from the network.
 - **Every test session runs on a pinned clock (M24).** `-rtc
-  base=2024-02-29T12:00:00` makes dates deterministic (a leap day:
-  `date` prints `2024-02-29 12:0x:xx UTC`); `run-qemu.sh` uses the host's
-  clock. Anything with dates (certificates) must be valid around the
+  base=2024-02-29T12:00:00,clock=vm` makes dates deterministic (a leap
+  day: `date` prints `2024-02-29 12:0x:xx UTC`), and `clock=vm` advances
+  the RTC with QEMU's virtual clock, the one the kernel's ticks follow, so
+  a loaded host cannot make the two drift apart; `run-qemu.sh` uses the
+  host's clock. Anything with dates (certificates) must be valid around the
   pinned date for the tests and around today for the smoke test.
 - **The same image on another machine (M24).** The `clock` case boots
   its image twice; `test-serial.sh` gives the second session (`clock-2`)
