@@ -10,7 +10,10 @@ struct Page([u8; PAGE_SIZE]);
 type Descriptor = (u64, u32, u16);
 
 struct Rig {
-    _page: Box<Page>,
+    /// The page behind `page`. A `Vec`, not a `Box`: moving a `Box` into
+    /// the rig would reassert its unique ownership and invalidate the raw
+    /// pointer `page` holds (Stacked Borrows).
+    _page: Vec<Page>,
     page: DmaPage,
     queue: SplitQueue,
     /// The device's view: next available slot to take, next used slot.
@@ -20,12 +23,12 @@ struct Rig {
 
 impl Rig {
     fn new(size: u16) -> Self {
-        let mut owned = Box::new(Page([0xcc; PAGE_SIZE]));
+        let mut owned = vec![Page([0xcc; PAGE_SIZE])];
         let page = DmaPage {
-            virt: owned.0.as_mut_ptr(),
+            virt: owned[0].0.as_mut_ptr(),
             phys: 0x20_0000,
         };
-        // SAFETY: the page is boxed, owned by the rig, and outlives the
+        // SAFETY: the page is on the heap, owned by the rig, and outlives the
         // queue; "phys" is only an address the test device never uses.
         let queue = unsafe { SplitQueue::new(page, size) };
         Self {
