@@ -15,7 +15,8 @@
 #                no test uses it
 # Quit QEMU with Ctrl-A then X.
 #
-# Environment: QEMU, OVMF_CODE, OVMF_VARS (see tools/qemu-env.sh).
+# Environment: QEMU, OVMF_CODE, OVMF_VARS, AXIOM_NET_PORT (see
+# tools/qemu-env.sh).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -68,7 +69,7 @@ prepare_firmware_vars target/ovmf-vars.fd
 net_args=()
 if ((net)); then
     cargo build -q -p netpeer
-    target/debug/netpeer --listen 127.0.0.1:47202 --guest 127.0.0.1:47201 \
+    target/debug/netpeer --listen "127.0.0.1:$net_peer_port" --guest "127.0.0.1:$net_guest_port" \
         --log target/netpeer.log --seconds 86400 &
     peer_pid=$!
     trap 'kill "$peer_pid" 2>/dev/null || true' EXIT

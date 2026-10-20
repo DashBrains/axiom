@@ -6,6 +6,10 @@
 #   OVMF_VARS  Path to its variable-store template (default: the matching
 #              vars image beside OVMF_CODE).
 #   QEMU       QEMU binary to use (default: qemu-system-x86_64).
+#   AXIOM_NET_PORT
+#              UDP port of QEMU's end of the test network; netpeer uses the
+#              next one (default: 47201). Use a different value for each of
+#              several runs at once.
 
 find_ovmf() {
     local candidates=()
@@ -45,11 +49,28 @@ find_ovmf_vars() {
     return 1
 }
 
-# Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`, and
-# `qemu_cpu_args`, or exits with an error. The CPU is QEMU's default model
-# with RDRAND added: the kernel's entropy source, which TCG
-# emulates from the host's random numbers.
+# Sets `net_guest_port` (QEMU's end of the test network) and `net_peer_port`
+# (netpeer's) from AXIOM_NET_PORT, or exits with an error.
+resolve_net_ports() {
+    local port="${AXIOM_NET_PORT:-47201}"
+    if ! [[ "$port" =~ ^[1-9][0-9]*$ ]] || ((port > 65534)); then
+        echo "error: AXIOM_NET_PORT must be a port number from 1 to 65534" >&2
+        exit 2
+    fi
+
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    net_guest_port=$port
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    net_peer_port=$((port + 1))
+}
+
+# Sets `qemu`, `ovmf_code`, `ovmf_vars`, `qemu_machine_args`,
+# `qemu_cpu_args`, `net_guest_port`, and `net_peer_port`, or exits with an
+# error. The CPU is QEMU's default model with RDRAND added: the kernel's
+# entropy source, which TCG emulates from the host's random numbers.
 resolve_qemu_env() {
+    resolve_net_ports
+
     qemu="${QEMU:-qemu-system-x86_64}"
     if ! command -v "$qemu" >/dev/null 2>&1; then
         echo "error: $qemu not found; install QEMU (see README.md)" >&2
@@ -103,7 +124,8 @@ prepare_firmware_vars() {
 
 # The test network: sets `network_args`, a VirtIO NIC (MAC
 # 52:54:00:12:34:56) whose only neighbor is tools/netpeer, over QEMU's
-# dgram netdev on 127.0.0.1 (QEMU on UDP 47201, the peer on 47202).
+# dgram netdev on 127.0.0.1 (QEMU on UDP `net_guest_port`, the peer on
+# `net_peer_port`).
 # `romfile=` removes the NIC's option ROM, so the firmware never tries
 # network boot. Firmware with a built-in VirtIO network driver (Ubuntu's
 # OVMF) still starts its IPv6 stack on some boots and sends a neighbor
@@ -112,7 +134,7 @@ prepare_firmware_vars() {
 prepare_network_args() {
     # shellcheck disable=SC2034 # read by the scripts that source this file
     network_args=(
-        -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=47201,remote.type=inet,remote.host=127.0.0.1,remote.port=47202"
+        -netdev "dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$net_guest_port,remote.type=inet,remote.host=127.0.0.1,remote.port=$net_peer_port"
         -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile=,mac=52:54:00:12:34:56"
     )
 }

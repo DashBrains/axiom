@@ -3,199 +3,43 @@
 #
 # Usage: tools/test-serial.sh [--release] [CASE...]
 #
-# Cases (default: all, in this order):
-#   boot          exactly one "Axiom: booted"; QEMU exits with success (33)
-#   breakpoint    int3 is reported and returns; QEMU exits with success (33)
-#   panic         intentional panic is reported; QEMU exits with failure (35)
-#   page-fault    unmapped read is reported; QEMU exits with failure (35)
-#   double-fault  stack overflow is reported via the IST; failure (35)
-#   memory        heap and frame-allocator checks pass; success (33)
-#   heap-oom      oversized allocation takes the fatal path; failure (35)
-#   timer         ticks advance and two tasks share the executor; success (33)
-#   shell         scripted serial session (all eight commands), ends with
-#                 `reboot`; QEMU status 0
-#   user          ring-3 program writes via int 0x80, exits; kernel responsive
-#   user-negative bad syscall arguments/handles rejected, ring-3 faults
-#                 contained; success (33)
-#   elf           ramdisk ELF validated, mapped W^X, prints, exits 42 (33)
-#   elf-malformed corrupted ELF images rejected before mapping (33)
-#   process       50 spawn/wait/destroy cycles leak nothing; address-space,
-#                 stale-handle, and spawn-rights checks (33)
-#   handles       duplicate/close/yield syscalls from ring 3 (33)
-#   sched         preemption: spinners never freeze the kernel, two spinners
-#                 share the CPU, sleepers are not polled, kills leak nothing
-#   input         interactive: a thread blocked in `read` stays off the CPU
-#                 until the script sends a line, then receives it while the
-#                 shell leaves it alone; the shell then takes input and
-#                 ends with `reboot`; QEMU status 0
-#   fs            RAM file system from ring 3: create, write across page and
-#                 block boundaries, seek, read back, truncate, list, append,
-#                 duplicates, rename, unlink while open, close; counts at
-#                 baseline (33)
-#   fs-negative   file rights, kind misuse, path validation, and capacity
-#                 exhaustion fail cleanly; counts at baseline (33)
-#   spawn         user-space spawn/wait from ring 3: /bin programs run and
-#                 crash contained, children hold exactly their grants,
-#                 malformed requests and non-programs are refused, cycles
-#                 (including a scripted sh) and kills leak nothing (33)
-#   block         VirtIO block device on the fixture data disk: binding,
-#                 known-sector reads, write/flush/reread, refused requests,
-#                 device errors, timeout and malformed-completion recovery
-#                 (33)
-#   fat           the read-only FAT32 volume at /disk from ring 3: listing,
-#                 exact reads across clusters and fragments, names, a /disk
-#                 base handle, refused mutations, a program spawned from the
-#                 disk, device errors as Io; counts at baseline (33)
-#   disk          interactive: M12's ls, cat, and stat on the FAT32 volume
-#                 through `sh`, refused writes, and the same image listed on
-#                 the host by an independent reader; QEMU status 0
-#   fat-write     two boots of one nearly-full, writable FAT32 volume. Boot
-#                 1, from ring 3: overwrite, extend, create with exact case,
-#                 truncate, mkdir/rmdir, unlink, rename, Busy open files,
-#                 disk full, sync, a remount that reads it all back, and a
-#                 device failure that degrades the volume; counts at
-#                 baseline (33). It ends without a sync; the host check
-#                 finds the volume consistent but unclean. Boot 2,
-#                 interactive: the volume mounts read-only (not cleanly
-#                 unmounted), reads work, writes are refused; status 0
-#   edit          the editor from kernel-injected keys, on a nearly-full
-#                 writable volume: create, edit, reopen, save as, quit
-#                 warnings, temporary names, size limits, and saves that
-#                 fail on a full disk, a failing device, and a read-only
-#                 volume, each leaving the file unchanged; counts at
-#                 baseline (33); the host check finds the volume consistent
-#   editor        two interactive boots: `edit` through `sh` with raw keys
-#                 (edit, save, then a change discarded with a second
-#                 Ctrl-Q), `cat` shows the saved text; after the reboot it
-#                 is still there, and the host check passes, clean
-#   ipc           channels from ring 3 (the syscall proxy): messages both
-#                 ways and in order, limits and refusals that queue nothing,
-#                 handle transfers with reduced rights, exhausted tables and
-#                 arenas, blocking receives woken by a message or by the
-#                 peer's death, queued handles released with their endpoint,
-#                 and the wcd service's answers, clean ends, and death;
-#                 counts at baseline (33)
-#   net           the VirtIO network device from ring 3, against netpeer on
-#                 QEMU's dgram netdev: the MAC, exact echoes of short,
-#                 minimum, and full-size frames, refusals, `wait_any` on the
-#                 device, a 40-frame burst that fills the 16 receive buffers
-#                 and then arrives whole and in order, and an injected
-#                 malformed completion; counts at baseline (33)
-#   netd          the network service (M20) started with the NIC's handle,
-#                 driven from ring 3 against netpeer: ARP resolution and
-#                 caching, ICMP echo both ways, unreachable and off-network
-#                 hosts, timeouts, 14 malformed frames dropped by reason,
-#                 refused requests, concurrent clients and their limits, a
-#                 failed device reported without spinning and recovered;
-#                 counts at baseline (33)
-#   dns           DHCP and DNS in the network service (M21) against
-#                 netpeer's servers (a 20 s lease): the lease and its
-#                 renewal, answers, CNAMEs, the cache and TTL expiry, and
-#                 every refusal (NXDOMAIN, no address, server failure,
-#                 truncated, oversized, and looping responses, another
-#                 ID, silence); exact counters; counts at baseline (33)
-#   tcp           the network service's TCP client (M22) against netpeer's
-#                 scripted ports: 3,000 bytes echoed, a dropped segment
-#                 retransmitted, a 10,000-byte transfer held back by a
-#                 closed window and then read whole, a zero window making
-#                 sends Busy, refused, silent, and reset ports, invalid
-#                 segments dropped and counted, two connections at once and
-#                 a third refused, cancellation by closing; counts at
-#                 baseline (33)
-#   http          `fetch` (M23) against netpeer's HTTP server, on a fresh
-#                 writable FAT32 volume: a small resource printed, 20,000
-#                 bytes and a chunked body saved and read back exactly, a
-#                 body ended by the close, a URL by address replacing a
-#                 file; a 404, a
-#                 redirect (not followed), oversized heads, conflicting
-#                 lengths, bad chunks, a body cut short, a silent server,
-#                 and bad URLs all exit 1, leaving no file and no `.part`
-#                 and an existing file unchanged; the host lists the saved
-#                 files and checks the volume clean; counts at baseline (33)
-#   clock         wall-clock time and entropy (M24), two boots with the NIC
-#                 and netpeer, QEMU's clock pinned to 2024-02-29 12:00:00
-#                 UTC. Boot 1, with RDRAND: `time` from ring 3 at or after
-#                 the pinned time, advancing with the ticks and agreeing
-#                 with a fresh CMOS reading; `random` filling 256 bytes,
-#                 refusing bad lengths and buffers with nothing written, Busy
-#                 after 10 failed attempts (injected) and retrying 9;
-#                 netd's identifiers from the entropy source. Boot 2,
-#                 without RDRAND: `random` Unavailable, netd's identifiers
-#                 predictable. Counts at baseline; success (33) each
-#   https         HTTPS in `fetch` (M25, M27) against netpeer's TLS server,
-#                 two boots with the NIC on a fresh writable volume holding
-#                 the test trust anchors. Boot 1, with RDRAND: TLS 1.3
-#                 fetches (small, 20,000 bytes saved and read back, by
-#                 address, through an intermediate, a body ended by
-#                 close_notify; an RSA chain with RSA-PSS and 20,000 bytes
-#                 saved, a P-384 chain, a deep chain of five); every bad
-#                 server refused by reason (another name, expired, not yet
-#                 valid, unknown issuer, bad P-256, RSA, and P-384
-#                 signatures, a leaf as CA, six certificates, a TLS
-#                 1.2 downgrade, a stream cut without close_notify), a
-#                 refused save leaving nothing; HTTPS refused before
-#                 connecting with the clock hidden or random failing, HTTP
-#                 still working. Boot 2, no RDRAND: HTTPS refused, HTTP
-#                 works. Host lists the saved files, volume clean; counts
-#                 at baseline; success (33) each
-#   route         routing (M26) on the hermetic network: netpeer is the
-#                 router, with a host behind it (192.0.2.80) that is also
-#                 the lease's DNS server. Ping, lookups, and a TCP echo
-#                 reach it through the router, ARP asking only for the
-#                 router; an off-link address with nothing behind the
-#                 router times out; a silent on-link host is unreachable
-#                 (asked for, not routed); non-host addresses have no
-#                 route. The peer checks every frame went to the router's
-#                 MAC, and no ARP named an off-link address; counts at
-#                 baseline (33)
-#   ping          interactive: `ping` through `sh` reaches netpeer through
-#                 the network service (slot 3), at the address DHCP gave,
-#                 and the host behind it as router; an unreachable host,
-#                 an address with no route, and bad arguments; `net` shows the lease, and `host` resolves a
-#                 name, then from the cache, and refuses a missing and an
-#                 invalid one; `nc` echoes a line over TCP and reports a
-#                 refused port; `fetch` prints a resource over HTTP and
-#                 HTTPS, and from the host behind the router; the object
-#                 counts are the same before and
-#                 after; QEMU status 0
-#   services      waiting on several channels (`wait_any`), endpoints in
-#                 messages and the rules that keep them from forming
-#                 cycles, and the boot service: concurrent clients, a
-#                 killed client, a client that stops reading, the
-#                 connection limit, `wc` reaching the running service with
-#                 no thread to start its own, and the service's stop;
-#                 counts at baseline (33)
-#   service       interactive: `wc` through `sh` connects to the running
-#                 boot service (slot 2) to count files (and refuses a
-#                 directory, a missing file, and no argument); the object
-#                 counts are the same before and after; QEMU status 0
-#   persist       two interactive boots of one writable FAT32 volume. Boot
-#                 1: `sh` creates /disk/notes/hello.txt and a mixed-case
-#                 name, removes a file and a directory, syncs, and the
-#                 shell reboots; the host lists the exact names and its
-#                 check passes, clean. Boot 2: the same content reads back
-#                 read-write; status 0
-#   userland      interactive: `usermode sh`, then the M12 acceptance
-#                 transcript in the user shell (and `date`, on the pinned
-#                 clock), `exit` back to the kernel
-#                 shell with counts unchanged, and a second sh session;
-#                 ends with `reboot`; QEMU status 0
+# The cases (default: all, in table order) and the sessions that make each
+# one up are defined once, in `session_table` below: how a session is
+# driven, its network, data disk, and CPU, and a one-line description. The
+# usage message, the case list, and the argument checks derive from it; the
+# per-case expectations are in `check_case`.
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
-# transcript for `shell` and `input`) are kept at target/test-serial-CASE.log.
+# transcript for the interactive sessions) are kept at
+# target/test-serial-SESSION.log.
 #
-# The shell and input cases talk to the guest through QEMU's `pipe` chardev:
-# input goes through a FIFO (target/test-serial-CASE.in) and output is
+# Interactive sessions talk to the guest through QEMU's `pipe` chardev:
+# input goes through a FIFO (target/test-serial-SESSION.in) and output is
 # written to a regular file that the script polls. Each shell line is sent
 # only after the previous prompt appears (or, for `@text` steps, the script
 # waits for the text and the prompt printed after it), and every step has
 # its own timeout.
 #
+# Output: per case, `PASS [CASE]: ...` on stdout, or `FAIL [CASE]: ...`
+# lines and the serial log on stderr; at the end `PASS: all N case(s)` or
+# `FAILED: ...`. Each case also prints one machine-readable line on stdout
+# when it finishes:
+#
+#   RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+#
+# `boots` is the number of boots that ran; `status` is QEMU's exit status
+# for the last of them (`none` if QEMU did not run, as when the build
+# fails); `seconds` is the case's wall time. `reason`, only on failure and
+# always last, is the first failure message, newlines replaced by spaces.
+#
 # Environment:
 #   AXIOM_TEST_TIMEOUT  seconds before QEMU is killed, per case (default: 60)
 #   AXIOM_STEP_TIMEOUT  seconds to wait for each shell prompt or expected text
 #                       (default: 30)
+#   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
+#                       uses the next one (default: 47201). Use a different
+#                       value for each of several runs at once.
 #   QEMU, OVMF_CODE, OVMF_VARS
 #                       see tools/qemu-env.sh
 set -euo pipefail
@@ -209,19 +53,133 @@ source tools/qemu-env.sh
 # kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
 readonly status_success=33
 readonly status_failure=35
-readonly all_cases=(boot breakpoint panic page-fault double-fault memory heap-oom timer shell user user-negative elf elf-malformed process handles sched input fs fs-negative spawn userland block fat disk fat-write persist edit editor ipc service services net netd dns tcp http clock https route ping)
+
+# One row per session, in run order, as fields separated by `|`:
+#
+#   session      A case's name, or `CASE-N` for its Nth boot after the first.
+#                A case is a row without the `-N` suffix; its boots are that
+#                row and the `CASE-N` rows after it.
+#   image        The kernel test case that is built and booted: `self` is
+#                the session's own case, `plain` the generic test image.
+#   drive        `batch` for a session that runs to QEMU's exit by itself;
+#                otherwise it is driven over serial by the script that
+#                `drive_guest` maps the name to: `shell` and `input` have
+#                their own driver, the rest are step arrays that
+#                `drive_session` plays.
+#   network      `-`, or `peer [lease=SECONDS] [dns=ADDRESS]`: a NIC whose
+#                only neighbor is netpeer, with the DHCP lease and DNS server
+#                it hands out (defaults: 3600 s, 10.0.2.2).
+#   disk         The `prepare_data_disk` kind. `fat` is the read-only volume
+#                shared by the whole run; every other kind is the case's own
+#                disk, which later boots reopen with `keep`.
+#   cpu          `-` for the default model (with RDRAND), or a `-cpu` model.
+#   description  One line, last, and without `|`.
+readonly session_table=(
+    'boot|plain|batch|-|fat|-|exactly one boot banner; QEMU exits with success'
+    'breakpoint|self|batch|-|fat|-|int3 is reported and returns'
+    'panic|self|batch|-|fat|-|an intentional panic is reported; QEMU exits with failure'
+    'page-fault|self|batch|-|fat|-|an unmapped read is reported; QEMU exits with failure'
+    'double-fault|self|batch|-|fat|-|a stack overflow is reported through the IST; failure'
+    'memory|self|batch|-|fat|-|heap, refused mappings, device memory, and frame allocator'
+    'heap-oom|self|batch|-|fat|-|an oversized allocation takes the fatal path; failure'
+    'timer|self|batch|-|fat|-|ticks advance and two tasks share the executor'
+    'shell|self|shell|-|fixture|-|a scripted session of the kernel shell, ending with reboot'
+    'user|self|batch|-|fat|-|a ring-3 program writes via int 0x80 and exits; the kernel stays responsive'
+    'user-negative|self|batch|-|fat|-|bad syscall arguments and handles are rejected, ring-3 faults contained'
+    'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
+    'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
+    'process|self|batch|-|fat|-|50 spawn/wait/destroy cycles leak nothing; address-space and handle checks'
+    'handles|self|batch|-|fat|-|duplicate, close, and yield syscalls from ring 3'
+    'sched|self|batch|-|fat|-|spinners never freeze the kernel, sleepers are not polled, kills leak nothing'
+    'input|self|input|-|fat|-|a thread blocked in read stays off the CPU until a line arrives'
+    'fs|self|batch|-|fat|-|the RAM file system from ring 3, with counts back at baseline'
+    'fs-negative|self|batch|-|fat|-|file rights, kind misuse, bad paths, and capacity exhaustion fail cleanly'
+    'spawn|self|batch|-|fat|-|user-space spawn/wait from ring 3: grants, refusals, crashes, and kills leak nothing'
+    'userland|self|userland|-|fat|-|usermode sh and its utilities, exit back to the kernel shell, a second session'
+    'block|self|batch|-|fixture|-|the VirtIO block device: reads, write/flush/reread, refusals, errors, recovery'
+    'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
+    'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
+    'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
+    'fat-write-2|disk|unclean|-|keep|-|boot 2: the unclean volume mounts read-only; reads work, writes are refused'
+    'persist|disk|persist|-|fat-rw|-|boot 1: sh creates, removes, and syncs files on a writable volume'
+    'persist-2|disk|persist_reboot|-|keep|-|boot 2: the same content reads back after the reboot'
+    'edit|self|batch|-|fat-full|-|the editor from injected keys, including saves that fail on a full or failing disk'
+    'editor|disk|editor|-|fat-rw|-|boot 1: edit through sh with raw keys: edit, save, discard a change'
+    'editor-2|disk|editor_reboot|-|keep|-|boot 2: the saved text is still there'
+    'ipc|self|batch|-|fat|-|channels from ring 3: messages, limits, handle transfers, wakeups, the wcd service'
+    'service|disk|service|-|fat|-|wc through sh reaches the running boot service'
+    'services|self|batch|-|fat|-|wait_any, endpoint cycles, and the boot service under concurrent clients'
+    'net|self|batch|peer|fat|-|the VirtIO network device from ring 3 against netpeer'
+    'netd|self|batch|peer|fat|-|the network service: ARP, ICMP, malformed frames, timeouts, concurrent clients'
+    'dns|self|batch|peer lease=20|fat|-|DHCP (a 20 s lease, renewed) and DNS in the network service'
+    "tcp|self|batch|peer|fat|-|the network service's TCP client against netpeer's scripted ports"
+    'http|self|batch|peer|fat-rw|-|fetch over HTTP against netpeer, saving files to a writable volume'
+    'clock|self|batch|peer|fat|-|boot 1, with RDRAND: wall-clock time and entropy on the pinned clock'
+    'clock-2|self|batch|peer|fat|qemu64|boot 2, without RDRAND: random is Unavailable'
+    'https|self|batch|peer|fat-tls|-|boot 1, with RDRAND: HTTPS in fetch, every bad server refused by reason'
+    'https-2|self|batch|peer|keep|qemu64|boot 2, without RDRAND: HTTPS refused, HTTP works'
+    'route|self|batch|peer dns=192.0.2.80|fat|-|routing: netpeer is the router, with a host behind it'
+    'ping|disk|ping|peer|fat-tls|-|ping, net, host, nc, and fetch through sh and the network service'
+)
+
+# Whether the table has a session named $1.
+has_session() {
+    local row
+    for row in "${session_table[@]}"; do
+        if [[ "${row%%|*}" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Sets the session_* variables from the row of the session named $1.
+load_session() {
+    local row name
+    for row in "${session_table[@]}"; do
+        IFS='|' read -r name session_image session_drive session_net session_disk \
+            session_cpu _ <<<"$row"
+        if [[ "$name" == "$1" ]]; then
+            return 0
+        fi
+    done
+    echo "error: no session named $1 in session_table" >&2
+    exit 1
+}
+
+# Whether $1 names a case, as opposed to a later boot (`CASE-N`) or nothing.
+is_case() {
+    has_session "$1" && [[ "$1" != *-[2-9] ]]
+}
+
+# How many boots case $1 takes.
+case_boots() {
+    local boots=1
+    while has_session "$1-$((boots + 1))"; do
+        boots=$((boots + 1))
+    done
+    echo "$boots"
+}
+
+all_cases=()
+for session_row in "${session_table[@]}"; do
+    if is_case "${session_row%%|*}"; then
+        all_cases+=("${session_row%%|*}")
+    fi
+done
+readonly all_cases
 
 build_args=()
 cases=()
 for arg in "$@"; do
-    case "$arg" in
-        --release) build_args+=(--release) ;;
-        boot | breakpoint | panic | page-fault | double-fault | memory | heap-oom | timer | shell | user | user-negative | elf | elf-malformed | process | handles | sched | input | fs | fs-negative | spawn | userland | block | fat | disk | fat-write | persist | edit | editor | ipc | service | services | net | netd | dns | tcp | http | clock | https | route | ping) cases+=("$arg") ;;
-        *)
-            echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
-            exit 2
-            ;;
-    esac
+    if [[ "$arg" == --release ]]; then
+        build_args+=(--release)
+    elif is_case "$arg"; then
+        cases+=("$arg")
+    else
+        echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
+        exit 2
+    fi
 done
 if ((${#cases[@]} == 0)); then
     cases=("${all_cases[@]}")
@@ -238,17 +196,14 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 readonly shell_prompt="axiom> "
-# UDP ports for the network cases: QEMU's end and netpeer's (as in
-# prepare_network_args).
-readonly guest_port=47201
-readonly peer_port=47202
 
 resolve_qemu_env
-# The shared FAT32 volume is rebuilt once per run (prepare_data_disk).
+# The shared FAT32 volume is rebuilt once per run (attach_data_disk).
 rm -f target/test-fat-disk.img
 
 qemu_pid=""
 watchdog_pid=""
+peer_pid=""
 stop_background() {
     if [[ -n "$watchdog_pid" ]]; then
         pkill -P "$watchdog_pid" 2>/dev/null || true
@@ -263,28 +218,78 @@ stop_background() {
 }
 trap stop_background EXIT
 
-# How many boots a case takes; each boot after the first is the session
-# `CASE-N`, on the same data disk.
-case_boots() {
-    case "$1" in
-        fat-write | persist | editor | clock | https) echo 2 ;;
-        *) echo 1 ;;
-    esac
+# Whether the loaded session is driven over serial.
+is_interactive() {
+    [[ "$session_drive" != batch ]]
 }
 
-# Whether $session is driven over serial.
-interactive() {
-    case "$session" in
-        shell | input | userland | disk | persist | persist-2 | fat-write-2 | editor | editor-2 | service | ping) return 0 ;;
-        *) return 1 ;;
-    esac
+# Whether the loaded session gets the NIC and netpeer.
+has_network() {
+    [[ "$session_net" != - ]]
 }
 
-# Whether $session gets the NIC and netpeer.
-needs_network() {
-    case "$session" in
-        net | netd | dns | tcp | http | clock | clock-2 | https | https-2 | route | ping) return 0 ;;
-        *) return 1 ;;
+# Attaches the loaded session's data disk: sets `data_disk_args`.
+attach_data_disk() {
+    local image=$1 disk="target/test-disk-$case.img"
+    if [[ "$session_disk" == fat ]]; then
+        disk=target/test-fat-disk.img
+    fi
+
+    prepare_data_disk "$session_disk" "$disk" "$image"
+}
+
+# Starts netpeer for the loaded session and sets `net_args` to the NIC that
+# reaches it. The `dns` session sees a lease renewed (a 20 s lease renews at
+# 10 s); the `route` session's DNS server is the host behind the router.
+start_netpeer() {
+    local lease=3600 dns=10.0.2.2 option
+    for option in ${session_net#peer}; do
+        case "$option" in
+            lease=*) lease="${option#lease=}" ;;
+            dns=*) dns="${option#dns=}" ;;
+        esac
+    done
+
+    cargo build -q -p netpeer
+    target/debug/netpeer --listen "127.0.0.1:$net_peer_port" --guest "127.0.0.1:$net_guest_port" \
+        --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" --lease "$lease" \
+        --dns "$dns" &
+    peer_pid=$!
+
+    prepare_network_args
+    net_args=("${network_args[@]}")
+}
+
+# Ends netpeer after the session. Frames QEMU sent just before exiting may
+# still be queued: a quit frame behind them lets the peer handle them and
+# log its totals. A peer that already quit on the guest's own frame ignores
+# this one.
+stop_netpeer() {
+    if ! target/debug/netpeer --quit "127.0.0.1:$net_peer_port"; then
+        kill "$peer_pid" 2>/dev/null || true
+    fi
+    wait "$peer_pid" 2>/dev/null || true
+    peer_pid=""
+}
+
+# Plays the loaded session's script over serial.
+drive_guest() {
+    case "$session_drive" in
+        shell) drive_shell ;;
+        input) drive_input ;;
+        userland) drive_session "${userland_steps[@]}" ;;
+        disk) drive_session "${disk_steps[@]}" ;;
+        persist) drive_session "${persist_steps[@]}" ;;
+        persist_reboot) drive_session "${persist_reboot_steps[@]}" ;;
+        unclean) drive_session "${unclean_steps[@]}" ;;
+        editor) drive_session "${editor_steps[@]}" ;;
+        editor_reboot) drive_session "${editor_reboot_steps[@]}" ;;
+        service) drive_session "${service_steps[@]}" ;;
+        ping) drive_session "${ping_steps[@]}" ;;
+        *)
+            echo "error: session $session has no driver named $session_drive" >&2
+            exit 1
+            ;;
     esac
 }
 
@@ -294,7 +299,7 @@ run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
     local serial_args=(-serial "file:$log")
     rm -f "$log" "$marker"
-    if interactive; then
+    if is_interactive; then
         rm -f "$pipe_base.in" "$pipe_base.out"
         mkfifo "$pipe_base.in"
         : >"$pipe_base.out"
@@ -302,47 +307,21 @@ run_qemu() {
         exec 4<>"$pipe_base.in"
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
-    # `block` and `shell` test the block layer on a fresh, writable copy of
-    # the fixture disk; `fat-write`, `persist`, and `http` get a fresh, writable FAT32
-    # volume that their later boots keep; every other case shares the
-    # read-only FAT32 volume, built once per run.
-    case "$session" in
-        block | shell) prepare_data_disk fixture "target/test-disk-$case.img" "$image" ;;
-        fat-write | edit) prepare_data_disk fat-full "target/test-disk-$case.img" "$image" ;;
-        persist | editor | http) prepare_data_disk fat-rw "target/test-disk-$case.img" "$image" ;;
-        https | ping) prepare_data_disk fat-tls "target/test-disk-$case.img" "$image" ;;
-        clock-2) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
-        *-[2-9]) prepare_data_disk keep "target/test-disk-$case.img" "$image" ;;
-        *) prepare_data_disk fat target/test-fat-disk.img "$image" ;;
-    esac
+    attach_data_disk "$image"
     prepare_firmware_vars "target/test-ovmf-vars-$session.fd"
-    # The network cases get a VirtIO NIC whose only neighbor is netpeer,
-    # over QEMU's dgram netdev on 127.0.0.1 (ADR 0023).
-    local net_args=() peer_pid=""
-    if needs_network; then
-        cargo build -q -p netpeer
-        # The `dns` case sees a lease renewed: a 20 s lease renews at 10 s.
-        # The `route` case's DNS server is the host behind the router.
-        local lease=3600 dns=10.0.2.2
-        if [[ "$session" == dns ]]; then
-            lease=20
-        fi
-        if [[ "$session" == route ]]; then
-            dns=192.0.2.80
-        fi
-        target/debug/netpeer --listen "127.0.0.1:$peer_port" --guest "127.0.0.1:$guest_port" \
-            --log "target/test-netpeer-$session.log" --seconds "$timeout_secs" --lease "$lease" \
-            --dns "$dns" &
-        peer_pid=$!
-        prepare_network_args
-        net_args=("${network_args[@]}")
+
+    # The network sessions get a VirtIO NIC whose only neighbor is netpeer,
+    # over QEMU's dgram netdev on 127.0.0.1.
+    net_args=()
+    if has_network; then
+        start_netpeer
     fi
-    # Every session sees the same date (ADR 0028), and its RTC follows QEMU's
-    # virtual clock like the kernel's ticks, not the host's; `clock-2` and
-    # `https-2` run on a CPU without RDRAND.
+
+    # Every session sees the same date, and its RTC follows QEMU's virtual
+    # clock like the kernel's ticks, not the host's.
     local cpu_args=("${qemu_cpu_args[@]}")
-    if [[ "$session" == clock-2 || "$session" == https-2 ]]; then
-        cpu_args=(-cpu qemu64)
+    if [[ "$session_cpu" != - ]]; then
+        cpu_args=(-cpu "$session_cpu")
     fi
     "$qemu" \
         "${qemu_machine_args[@]}" \
@@ -365,21 +344,9 @@ run_qemu() {
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
-    if interactive; then
+    if is_interactive; then
         shell_transcript="$pipe_base.out"
-        case "$session" in
-            shell) drive_shell ;;
-            input) drive_input ;;
-            userland) drive_session "${userland_steps[@]}" ;;
-            disk) drive_session "${disk_steps[@]}" ;;
-            persist) drive_session "${persist_steps[@]}" ;;
-            persist-2) drive_session "${persist_reboot_steps[@]}" ;;
-            fat-write-2) drive_session "${unclean_steps[@]}" ;;
-            editor) drive_session "${editor_steps[@]}" ;;
-            editor-2) drive_session "${editor_reboot_steps[@]}" ;;
-            service) drive_session "${service_steps[@]}" ;;
-            ping) drive_session "${ping_steps[@]}" ;;
-        esac
+        drive_guest
     fi
 
     status=0
@@ -387,15 +354,9 @@ run_qemu() {
     qemu_pid=""
     stop_background
     if [[ -n "$peer_pid" ]]; then
-        # Frames QEMU sent just before exiting may still be queued: a quit
-        # frame behind them lets the peer handle them and log its totals. A
-        # peer that already quit on the guest's own frame ignores this one.
-        if ! target/debug/netpeer --quit "127.0.0.1:$peer_port"; then
-            kill "$peer_pid" 2>/dev/null || true
-        fi
-        wait "$peer_pid" 2>/dev/null || true
+        stop_netpeer
     fi
-    if interactive; then
+    if is_interactive; then
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
@@ -551,7 +512,7 @@ readonly userland_steps=(
     'x:exit'
 )
 
-# The M14 acceptance: M12's tools on the FAT32 volume, through `sh`.
+# The FAT32 volume through `sh`: listing, reading, stat, and refused writes.
 readonly disk_steps=(
     's:usermode sh'
     'u:ls /disk'
@@ -568,8 +529,8 @@ readonly disk_steps=(
     'x:exit'
 )
 
-# The M15 acceptance, boot 1: create, write, and remove on the volume
-# through `sh`, then `sync`; the kernel shell's `reboot` ends the boot.
+# Boot 1: create, write, and remove on the volume through `sh`, then
+# `sync`; the kernel shell's `reboot` ends the boot.
 readonly persist_steps=(
     's:usermode sh'
     'u:write /disk/notes/hello.txt hello'
@@ -605,7 +566,7 @@ readonly unclean_steps=(
     'x:exit'
 )
 
-# The M16 acceptance, boot 1: edit a file on the disk with raw keys
+# Boot 1: edit a file on the disk with raw keys
 # (End, typing, Ctrl-S), then add a change and quit without saving it,
 # which takes a second Ctrl-Q.
 readonly editor_steps=(
@@ -621,7 +582,7 @@ readonly editor_steps=(
     'x:exit'
 )
 
-# The service through `sh`: `wc` connects to the boot service (M18), sends
+# The service through `sh`: `wc` connects to the boot service, sends
 # it a file over its own channel, and prints the answer; the kernel shell's
 # object counts before and after.
 readonly service_steps=(
@@ -636,8 +597,8 @@ readonly service_steps=(
     'k:objects'
 )
 
-# `ping` through `sh` (M20): the network service in slot 3 reaches
-# netpeer, and the host behind it as router (M26); the kernel shell's
+# `ping` through `sh`: the network service in slot 3 reaches netpeer,
+# and the host behind it as router; the kernel shell's
 # object counts before and after.
 readonly ping_steps=(
     'k:objects'
@@ -763,9 +724,13 @@ expect_clean_peer() {
 }
 
 case_failed=0
+first_failure=""
 fail_case() {
     echo "FAIL [$case]: $*" >&2
     case_failed=1
+    if [[ -z "$first_failure" ]]; then
+        first_failure="$*"
+    fi
 }
 
 clean_log() {
@@ -905,7 +870,7 @@ check_case() {
         disk)
             expect_status 0
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-only \(device\)$' 1
-            # M12's ls, cat, and stat on known files from the data image.
+            # `ls`, `cat`, and `stat` on known files from the data image.
             expect_next '^axiom\$ ls /disk$' 'hello.txt' 'README.TXT' 'empty.txt' 'big.bin' \
                 'fragmented.bin' 'between.bin' 'A-NAME~1.TXT' 'notes/' 'docs/' 'bin/'
             expect_next '^axiom\$ cat /disk/hello.txt$' 'hello from the data disk'
@@ -934,7 +899,7 @@ check_case() {
             ;;
         userland)
             expect_status 0
-            # The M12 acceptance transcript.
+            # The user shell's transcript.
             expect_lines '^axiom\$ mkdir /notes$' 2
             expect_lines '^axiom\$ write /notes/hello.txt hello$' 1
             expect_next '^axiom\$ cat /notes/hello.txt$' 'hello'
@@ -945,7 +910,7 @@ check_case() {
             # Distinct programs, an unknown one, a crash, and failures.
             expect_lines '^hello from user mode$' 1
             expect_lines '^sh: hello exited with 42$' 1
-            # The pinned clock (ADR 0028), a few seconds after boot.
+            # The pinned clock, a few seconds after boot.
             expect_lines '^axiom\$ date$' 1
             expect_lines '^2024-02-29 12:0[0-4]:[0-5][0-9] UTC$' 1
             expect_next '^axiom\$ date now$' 'usage: date' 'sh: date exited with 2'
@@ -966,7 +931,7 @@ check_case() {
             if ((frames != 1)); then
                 fail_case "frames in use differ between the two mem reports"
             fi
-            # Only the boot service's address space (ADR 0021).
+            # Only the boot service's address space.
             expect_lines '^memory: .* [1-9][0-9]* user pages in 1 address spaces, ' 2
             expect_lines 'KERNEL PANIC' 0
             expect_lines '^rebooting$' 1
@@ -1446,47 +1411,92 @@ check_case() {
     esac
 }
 
-failed_cases=()
-for case in "${cases[@]}"; do
+# Sets `image_args` to the arguments that build the loaded session's image.
+set_image_args() {
+    case "$session_image" in
+        plain) image_args=(--test) ;;
+        self) image_args=(--test-case "$case") ;;
+        *) image_args=(--test-case "$session_image") ;;
+    esac
+}
+
+# Builds, boots, and checks the session `$session` of `$case`.
+run_session() {
+    local image
+    load_session "$session"
+    set_image_args
+    log="target/test-serial-$session.log"
+    status=none
+
+    if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then
+        fail_case "image build failed"
+        return 0
+    fi
+
+    echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
+    run_qemu "$image"
+    if ((timed_out)); then
+        fail_case "QEMU did not exit within ${timeout_secs}s"
+        return 0
+    fi
+
+    check_case
+}
+
+# Prints the serial log of the session that just failed.
+show_serial_log() {
+    echo "--- serial log ($log) ---" >&2
+    cat "$log" >&2 2>/dev/null || echo "(no serial log)" >&2
+}
+
+# Prints the case's `PASS` line (or records the failure) and its `RESULT`
+# line, as described in the header.
+finish_case() {
+    local boots_run=$1 result=pass line reason
+
+    if ((case_failed)); then
+        result=fail
+        failed_cases+=("$case")
+    else
+        echo "PASS [$case]: QEMU exited with status $status"
+    fi
+
+    line="RESULT case=$case result=$result boots=$boots_run status=$status seconds=$SECONDS"
+    if ((case_failed)); then
+        reason="${first_failure//$'\r'/}"
+        line="$line reason=${reason//$'\n'/ }"
+    fi
+    echo "$line"
+}
+
+# Runs every boot of `$case`, stopping at the first failing one.
+run_case() {
+    local boots boot boots_run=0
+    SECONDS=0
     case_failed=0
+    first_failure=""
     boots="$(case_boots "$case")"
+
     for ((boot = 1; boot <= boots; boot++)); do
         session="$case"
         if ((boot > 1)); then
             session="$case-$boot"
         fi
-        log="target/test-serial-$session.log"
-        # Interactive boots of a multi-boot case run the `disk` image: the
-        # kernel shell, with nothing else.
-        case "$session" in
-            boot) image_args=(--test) ;;
-            persist | persist-* | fat-write-* | editor | editor-* | service | ping) image_args=(--test-case disk) ;;
-            *) image_args=(--test-case "$case") ;;
-        esac
 
-        if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then
-            fail_case "image build failed"
-        else
-            echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
-            run_qemu "$image"
-            if ((timed_out)); then
-                fail_case "QEMU did not exit within ${timeout_secs}s"
-            else
-                check_case
-            fi
-        fi
+        boots_run=$boot
+        run_session
         if ((case_failed)); then
-            echo "--- serial log ($log) ---" >&2
-            cat "$log" >&2 2>/dev/null || echo "(no serial log)" >&2
+            show_serial_log
             break
         fi
     done
 
-    if ((case_failed)); then
-        failed_cases+=("$case")
-    else
-        echo "PASS [$case]: QEMU exited with status $status"
-    fi
+    finish_case "$boots_run"
+}
+
+failed_cases=()
+for case in "${cases[@]}"; do
+    run_case
 done
 
 if ((${#failed_cases[@]})); then

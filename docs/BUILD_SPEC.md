@@ -249,6 +249,24 @@ through stdin, ending with `reboot`. This is an interactive smoke test, not a
 deterministic check. On macOS, also run `tools/ci.sh` locally, because CI only
 covers Linux and the scripts must keep working under bash 3.2.
 
+`tools/test-serial.sh` prints, besides its human-readable `PASS [CASE]` and
+`FAIL [CASE]` lines and its final `PASS: all N case(s)` or `FAILED: ...`,
+one machine-readable line on stdout when each case finishes:
+
+```
+RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+```
+
+`boots` is the number of boots that ran, `status` QEMU's exit status for the
+last of them (`none` if QEMU did not run, as when the image build fails),
+`seconds` the case's wall time, and `reason` (failures only, always last)
+the first failure message with newlines replaced by spaces.
+
+The network cases use UDP ports 47201 (QEMU) and 47202 (netpeer). Set
+`AXIOM_NET_PORT` to move the pair to that port and the next one, so that
+several runs can share a machine; tools/qemu-env.sh reads it once, for
+`tools/test-serial.sh` and `tools/run-qemu.sh --net`.
+
 Extend `tools/test-serial.sh`, the README test table, and CI when a milestone
 adds a QEMU case. Tests require deterministic timeouts and defined guest exit
 paths.
@@ -263,10 +281,12 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
      at-most-one check in `kernel/src/tests/mod.rs`.
   2. Success ends in `ExitCode::Success` (status 33). Expected fatal behavior
      ends in the panic path (35). `reboot` exits with 0 under `-no-reboot`.
-  3. Add the case to `tools/test-serial.sh` with exact line patterns, and to
-     the README table. Interactive steps go in `shell_steps`, or in a step
-     list like `userland_steps` that waits for the `axiom> ` or `axiom$ `
-     prompt as appropriate (`wait_for_count`).
+  3. Add the case to `tools/test-serial.sh`: a row in `session_table` (how
+     it is driven, network, data disk, CPU, description; a later boot is a
+     `CASE-N` row) and exact line patterns in `check_case`; and to the README
+     table. Interactive steps go in `shell_steps`, or in a step list like
+     `userland_steps` that waits for the `axiom> ` or `axiom$ ` prompt as
+     appropriate (`wait_for_count`) and is named in `drive_guest`.
   4. Assert on counts and exact lines, never on wall-clock time. QEMU's TCG
      clock is emulated, and every image runs with the timer on.
   5. A case that uses the syscall proxy or `counts()` must be added to their
