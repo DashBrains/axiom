@@ -1,5 +1,5 @@
 //! Links `user-mkdir` as a non-PIE `ET_EXEC` at the address fixed by
-//! `link.ld` (inside the user window, ADR 0010). These link arguments apply
+//! `link.ld` (inside the user window). These link arguments apply
 //! only to this crate's binary; the kernel stays a static PIE.
 
 fn main() {
@@ -8,7 +8,7 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-T{manifest_dir}/link.ld");
     println!("cargo:rustc-link-arg-bins=--no-pie");
     // No symbols either: their names hash the checkout path, which would
-    // make the boot archive differ between machines (ADR 0014).
+    // make the boot archive differ between machines.
     println!("cargo:rustc-link-arg-bins=--strip-all");
     // No RELRO: nothing is relocated at run time, and a RELRO segment would
     // share a page with `.bss` (elf-check refuses overlapping pages).

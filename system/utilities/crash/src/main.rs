@@ -4,8 +4,12 @@
 
 #![no_std]
 #![no_main]
+#![expect(
+    unsafe_code,
+    reason = "the program exists to fault: it writes to an unmapped address"
+)]
 
-use user_runtime::Start;
+use user_runtime::{Out, Start};
 
 user_runtime::main!(run);
 
@@ -14,10 +18,12 @@ const UNMAPPED: usize = 0x10;
 
 fn run(start: &Start) -> u64 {
     if let Some(console) = start.console() {
-        let _ = user_runtime::write_all(console, b"crash: writing to an unmapped address\n");
+        Out(console).put(b"crash: writing to an unmapped address\n");
     }
+
     // SAFETY: none. This deliberately faults; the kernel contains the page
     // fault and ends the process, so the write never completes.
     unsafe { core::ptr::write_volatile(core::ptr::with_exposed_provenance_mut::<u8>(UNMAPPED), 1) };
+
     1
 }
