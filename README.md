@@ -314,7 +314,8 @@ missing output; the script prints the serial log of each failed case.
 
 ```sh
 tools/ci.sh           # everything below, exactly as CI runs it
-tools/ci.sh checks    # without QEMU
+tools/ci.sh checks    # without Miri or QEMU
+tools/ci.sh miri      # the VirtIO drivers' tests under Miri
 tools/ci.sh qemu      # QEMU cases only
 ```
 
@@ -323,15 +324,17 @@ tools/ci.sh qemu      # QEMU cases only
 `cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
 every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`), then runs `cargo test --workspace --exclude
-kernel` and `tools/build-image.sh --release`. `tools/ci.sh qemu` runs
+kernel` and `tools/build-image.sh --release`. `tools/ci.sh miri` runs the
+VirtIO drivers' host tests under Miri, except the few long ring-wrap tests
+that repeat the same accesses. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
 
 ## Continuous integration and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
-  requests, and manual dispatch. Both jobs run on Ubuntu 24.04:
-  `tools/ci.sh checks`, and `tools/ci.sh qemu` with the distribution's
-  `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
+  requests, and manual dispatch. Its three jobs run on Ubuntu 24.04:
+  `tools/ci.sh checks`, `tools/ci.sh miri`, and `tools/ci.sh qemu` with the
+  distribution's `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
   log is uploaded as the `serial-logs` artifact.
 - **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
   pushed. The workflow checks that the tag matches the workspace version and

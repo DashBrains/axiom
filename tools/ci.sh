@@ -2,10 +2,11 @@
 # Run the checks that docs/BUILD_SPEC.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|qemu|all]   (default: all)
+# Usage: tools/ci.sh [checks|miri|qemu|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image and
 #           every kernel test feature), host unit tests, release image build
+#   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
 
@@ -17,10 +18,12 @@ step() {
 }
 
 # Fails with a clear message when a tool the checks need is missing.
+# Usage: require INSTALL-HINT COMMAND...
 require() {
-    local tool="$1" install="$2"
-    if ! "$tool" --version >/dev/null 2>&1; then
-        echo "ci.sh: $tool is not installed ($install)" >&2
+    local install="$1"
+    shift
+    if ! "$@" --version >/dev/null 2>&1; then
+        echo "ci.sh: $* is not installed ($install)" >&2
         exit 1
     fi
 }
@@ -38,14 +41,14 @@ run_checks() {
     cargo fmt --all --check
 
     step "shellcheck tools/*.sh"
-    require shellcheck "brew install shellcheck, or apt-get install shellcheck"
+    require "brew install shellcheck, or apt-get install shellcheck" shellcheck
     shellcheck tools/*.sh
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null
 
     step "cargo deny check"
-    require cargo-deny "cargo install cargo-deny --locked --version 0.20.2"
+    require "cargo install cargo-deny --locked --version 0.20.2" cargo-deny
     cargo deny check
 
     step "cargo clippy --workspace --all-targets"
@@ -64,6 +67,29 @@ run_checks() {
     tools/build-image.sh --release
 }
 
+# The VirtIO drivers share DMA memory with the device through raw pointers,
+# so their tests also run under Miri. The skipped tests drive tens of
+# thousands of requests through the same ring accesses the others make; Miri
+# would take hours on them, and they still run under `cargo test`.
+run_miri() {
+    require "rustup component add miri" cargo miri
+
+    step "cargo miri test -p virtio-core"
+    cargo miri test -p virtio-core -- \
+        --skip indices_wrap_and_descriptors_recycle
+
+    step "cargo miri test -p virtio-blk"
+    cargo miri test -p virtio-blk -- \
+        --skip initialization_negotiates_and_sizes_the_queue \
+        --skip malformed_completions_reset_the_device \
+        --skip ranges_and_lengths_are_checked \
+        --skip reads_writes_and_flushes_round_trip \
+        --skip ring_indices_wrap_around
+
+    step "cargo miri test -p virtio-net"
+    cargo miri test -p virtio-net
+}
+
 run_qemu() {
     step "tools/test-serial.sh"
     tools/test-serial.sh
@@ -71,13 +97,15 @@ run_qemu() {
 
 case "${1:-all}" in
     checks) run_checks ;;
+    miri) run_miri ;;
     qemu) run_qemu ;;
     all)
         run_checks
+        run_miri
         run_qemu
         ;;
     *)
-        echo "usage: $0 [checks|qemu|all]" >&2
+        echo "usage: $0 [checks|miri|qemu|all]" >&2
         exit 2
         ;;
 esac

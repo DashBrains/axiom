@@ -1,5 +1,5 @@
 [toolchain]
 channel = "nightly-2026-09-27"
 profile = "minimal"
-components = ["rust-src", "llvm-tools-preview", "rustfmt", "clippy"]
+components = ["rust-src", "llvm-tools-preview", "rustfmt", "clippy", "miri"]
 targets = ["x86_64-unknown-none"]

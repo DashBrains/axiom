@@ -44,6 +44,17 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/$archive/shellcheck" /usr/local/bin/shellcheck
       - run: tools/ci.sh checks
 
+  miri:
+    name: Miri (VirtIO drivers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: tools/ci.sh miri
+
   qemu:
     name: QEMU tests
     runs-on: ubuntu-24.04

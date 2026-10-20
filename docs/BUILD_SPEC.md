@@ -233,6 +233,7 @@ It runs:
 - `cargo test --workspace --exclude kernel`;
 - `tools/build-image.sh --release`, which builds the user programs (always
   release), packs them into the boot archive, and ships it as the ramdisk;
+- the VirtIO drivers' host tests under Miri (`tools/ci.sh miri`);
 - `tools/test-serial.sh`.
 
 Also run `tools/test-serial.sh --release`, and repeat `tools/ci.sh all` in an
