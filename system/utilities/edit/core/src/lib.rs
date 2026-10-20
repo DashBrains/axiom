@@ -1,5 +1,5 @@
-//! The logic of `edit`, the Axiom text editor (M16, ADR 0019), kept apart
-//! from the program so the host can test it:
+//! The logic of `edit`, the Axiom text editor, kept apart from the program
+//! so the host can test it:
 //!
 //! - [`text`]: the bounded text buffer (bytes, with line arithmetic);
 //! - [`keys`]: decoding raw console bytes, escape sequences included, into
@@ -36,6 +36,7 @@ pub struct Line<const N: usize> {
 }
 
 impl<const N: usize> Line<N> {
+    /// An empty line.
     pub const fn new() -> Self {
         Self {
             bytes: [0; N],
@@ -49,6 +50,7 @@ impl<const N: usize> Line<N> {
         line.push_str(text).then_some(line)
     }
 
+    /// The line's text.
     pub fn as_str(&self) -> &str {
         self.bytes
             .get(..self.len)
@@ -56,14 +58,17 @@ impl<const N: usize> Line<N> {
             .unwrap_or("")
     }
 
+    /// The length of the text in bytes.
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether the line holds no text.
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Empties the line.
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -86,6 +91,16 @@ impl<const N: usize> Line<N> {
         if let Some(last) = self.as_str().chars().next_back() {
             self.len -= last.len_utf8();
         }
+    }
+
+    /// Appends formatted text, dropping what does not fit.
+    ///
+    /// Shadows [`fmt::Write::write_fmt`] so that `write!(line, ...)` has
+    /// nothing to handle: writing to a line cannot fail.
+    pub fn write_fmt(&mut self, args: fmt::Arguments<'_>) {
+        // `write_str` below never fails, so an error could only come from
+        // a `Display` impl, which then loses just its own text.
+        fmt::Write::write_fmt(self, args).unwrap_or_default();
     }
 }
 
@@ -123,14 +138,12 @@ impl<const N: usize> fmt::Write for Line<N> {
 
 #[cfg(test)]
 mod tests {
-    use core::fmt::Write;
-
     use super::*;
 
     #[test]
     fn lines_truncate_on_character_boundaries() {
         let mut line: Line<5> = Line::new();
-        let _ = write!(line, "abé€x");
+        write!(line, "abé€x");
         assert_eq!(line.as_str(), "abé");
         line.pop();
         assert_eq!(line.as_str(), "ab");

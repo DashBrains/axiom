@@ -18,7 +18,7 @@ use core::fmt::{self, Write};
 use abi::AxiomError;
 
 use crate::Line;
-use crate::file::{Path, SaveError, Saved, Step, describe, temp_path};
+use crate::file::{Loaded, Path, SaveError, Saved, Step, describe, temp_path};
 use crate::keys::Key;
 use crate::screen::{self, COLUMNS, Frame, TEXT_ROWS};
 use crate::text::Text;
@@ -32,6 +32,7 @@ pub enum Request {
     Quit,
 }
 
+/// What keys currently mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Edit,
@@ -42,6 +43,14 @@ pub enum Mode {
 /// A status-line message (the screen shows what fits).
 pub type Message = Line<{ 2 * COLUMNS }>;
 
+/// Which way a vertical move goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+}
+
+/// The editor: the text, the cursor, the view, and the mode.
 pub struct Editor<'a> {
     text: Text<'a>,
     cursor: usize,
@@ -62,9 +71,14 @@ pub struct Editor<'a> {
 }
 
 impl<'a> Editor<'a> {
-    /// An editor over `buffer`, whose first `len` bytes are the file's
-    /// contents. `existing` says whether the file was found.
-    pub fn new(buffer: &'a mut [u8], len: usize, path: &str, existing: bool) -> Self {
+    /// An editor over `buffer`, holding what loading found: the first `len`
+    /// bytes of `buffer` for [`Loaded::Existing`], nothing for
+    /// [`Loaded::New`]. `path` is the file's name, empty for none.
+    pub fn new(buffer: &'a mut [u8], loaded: Loaded, path: &str) -> Self {
+        let len = match loaded {
+            Loaded::Existing(len) => len,
+            Loaded::New => 0,
+        };
         let mut editor = Self {
             text: Text::new(buffer, len),
             cursor: 0,
@@ -78,19 +92,26 @@ impl<'a> Editor<'a> {
             target: Path::new(),
             message: Message::new(),
         };
-        let _ = match (existing, editor.path.is_empty()) {
-            (_, true) => write!(editor.message, "new buffer"),
-            (false, false) => write!(editor.message, "new file"),
-            (true, false) => write!(editor.message, "{} bytes", editor.text.len()),
-        };
-        let _ = write!(editor.message, "; Ctrl-S save, Ctrl-W save as, Ctrl-Q quit");
+
+        if editor.path.is_empty() {
+            write!(editor.message, "new buffer");
+        } else {
+            match loaded {
+                Loaded::Existing(_) => write!(editor.message, "{} bytes", editor.text.len()),
+                Loaded::New => write!(editor.message, "new file"),
+            }
+        }
+        write!(editor.message, "; Ctrl-S save, Ctrl-W save as, Ctrl-Q quit");
+
         editor
     }
 
+    /// The text.
     pub fn text(&self) -> &[u8] {
         self.text.as_bytes()
     }
 
+    /// The file's name; empty until it has one.
     pub fn path(&self) -> &str {
         self.path.as_str()
     }
@@ -100,18 +121,22 @@ impl<'a> Editor<'a> {
         self.target.as_str()
     }
 
+    /// Whether the text has changes that are not saved.
     pub const fn dirty(&self) -> bool {
         self.dirty
     }
 
+    /// What keys currently mean.
     pub const fn mode(&self) -> Mode {
         self.mode
     }
 
+    /// The cursor's byte offset in the text.
     pub const fn cursor(&self) -> usize {
         self.cursor
     }
 
+    /// The message the last key left, empty for none.
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
@@ -119,21 +144,11 @@ impl<'a> Editor<'a> {
     /// Handles one key.
     pub fn handle(&mut self, key: Key) -> Request {
         self.message.clear();
+
         match self.mode {
             Mode::Edit => self.edit(key),
             Mode::SaveAs => self.prompt(key),
-            Mode::ConfirmQuit => match key {
-                Key::Quit => Request::Quit,
-                Key::Cancel => {
-                    self.mode = Mode::Edit;
-                    let _ = write!(self.message, "quit cancelled");
-                    Request::None
-                }
-                _ => {
-                    self.mode = Mode::Edit;
-                    self.edit(key)
-                }
-            },
+            Mode::ConfirmQuit => self.confirm_quit(key),
         }
     }
 
@@ -141,12 +156,7 @@ impl<'a> Editor<'a> {
         match key {
             Key::Char(byte) => self.insert(byte),
             Key::Enter => self.insert(b'\n'),
-            Key::Backspace => {
-                if self.cursor > 0 && self.text.remove(self.cursor - 1).is_some() {
-                    self.cursor -= 1;
-                    self.changed();
-                }
-            }
+            Key::Backspace => self.backspace(),
             Key::Delete => {
                 if self.text.remove(self.cursor).is_some() {
                     self.changed();
@@ -168,10 +178,10 @@ impl<'a> Editor<'a> {
                 self.cursor = self.text.line_end(self.cursor);
                 self.goal = self.column();
             }
-            Key::Up => self.vertical(1, false),
-            Key::Down => self.vertical(1, true),
-            Key::PageUp => self.vertical(TEXT_ROWS, false),
-            Key::PageDown => self.vertical(TEXT_ROWS, true),
+            Key::Up => self.vertical(1, Direction::Up),
+            Key::Down => self.vertical(1, Direction::Down),
+            Key::PageUp => self.vertical(TEXT_ROWS, Direction::Up),
+            Key::PageDown => self.vertical(TEXT_ROWS, Direction::Down),
             Key::Save if self.path.is_empty() => self.start_prompt(),
             Key::Save => {
                 self.target = self.path.clone();
@@ -180,7 +190,7 @@ impl<'a> Editor<'a> {
             Key::SaveAs => self.start_prompt(),
             Key::Quit if self.dirty => {
                 self.mode = Mode::ConfirmQuit;
-                let _ = write!(
+                write!(
                     self.message,
                     "unsaved changes: Ctrl-Q again discards them, any other key keeps editing"
                 );
@@ -188,22 +198,47 @@ impl<'a> Editor<'a> {
             Key::Quit => return Request::Quit,
             Key::Cancel => {}
         }
+
         Request::None
     }
 
+    /// The second key after the unsaved-changes warning.
+    fn confirm_quit(&mut self, key: Key) -> Request {
+        if key == Key::Quit {
+            return Request::Quit;
+        }
+
+        self.mode = Mode::Edit;
+        if key == Key::Cancel {
+            write!(self.message, "quit cancelled");
+            return Request::None;
+        }
+
+        self.edit(key)
+    }
+
     fn insert(&mut self, byte: u8) {
-        match self.text.insert(self.cursor, byte) {
-            Ok(()) => {
-                self.cursor += 1;
-                self.changed();
-            }
-            Err(_) => {
-                let _ = write!(
-                    self.message,
-                    "buffer full ({} bytes): nothing inserted",
-                    self.text.capacity()
-                );
-            }
+        if self.text.insert(self.cursor, byte).is_err() {
+            write!(
+                self.message,
+                "buffer full ({} bytes): nothing inserted",
+                self.text.capacity()
+            );
+            return;
+        }
+
+        self.cursor += 1;
+        self.changed();
+    }
+
+    fn backspace(&mut self) {
+        let Some(before) = self.cursor.checked_sub(1) else {
+            return;
+        };
+
+        if self.text.remove(before).is_some() {
+            self.cursor = before;
+            self.changed();
         }
     }
 
@@ -216,23 +251,19 @@ impl<'a> Editor<'a> {
         self.cursor - self.text.line_start(self.cursor)
     }
 
-    /// Moves `lines` lines down (or up), aiming for the goal column.
-    fn vertical(&mut self, lines: usize, down: bool) {
+    /// Moves `lines` lines in `direction`, aiming for the goal column.
+    fn vertical(&mut self, lines: usize, direction: Direction) {
         for _ in 0..lines {
             let start = self.text.line_start(self.cursor);
             let end = self.text.line_end(self.cursor);
-            let next_start = if down {
-                if end >= self.text.len() {
-                    break;
-                }
-                end + 1
-            } else {
-                if start == 0 {
-                    break;
-                }
-                self.text.line_start(start - 1)
+            let next_start = match direction {
+                Direction::Down if end >= self.text.len() => break,
+                Direction::Down => end + 1,
+                Direction::Up if start == 0 => break,
+                Direction::Up => self.text.line_start(start - 1),
             };
             let next_end = self.text.line_end(next_start);
+
             self.cursor = next_start + self.goal.min(next_end - next_start);
         }
     }
@@ -248,107 +279,143 @@ impl<'a> Editor<'a> {
                 let mut encoded = [0u8; 4];
                 let text = char::from(byte).encode_utf8(&mut encoded);
                 if !self.input.push_str(text) {
-                    let _ = write!(self.message, "path too long");
+                    write!(self.message, "path too long");
                 }
             }
             Key::Backspace => self.input.pop(),
             Key::Enter => {
                 self.mode = Mode::Edit;
                 if self.input.is_empty() {
-                    let _ = write!(self.message, "save cancelled");
+                    write!(self.message, "save cancelled");
                     return Request::None;
                 }
+
                 self.target = self.input.clone();
                 return Request::Save;
             }
             Key::Cancel | Key::Quit => {
                 self.mode = Mode::Edit;
-                let _ = write!(self.message, "save cancelled");
+                write!(self.message, "save cancelled");
             }
-            _ => {}
+            Key::Char(_)
+            | Key::Delete
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Save
+            | Key::SaveAs => {}
         }
+
         Request::None
     }
 
     /// Records how the requested save went.
     pub fn saved(&mut self, outcome: Result<Saved, SaveError>) {
         self.message.clear();
+
         match outcome {
-            Ok(saved) => {
-                self.path = self.target.clone();
-                self.dirty = false;
-                let _ = write!(
-                    self.message,
-                    "saved {} bytes to {}",
-                    saved.bytes,
-                    self.path.as_str()
-                );
-                if let Err(error) = saved.synced {
-                    let _ = write!(self.message, ", but the sync failed: {}", describe(error));
-                }
-            }
-            Err(error) => {
-                let what = match (error.step, error.error) {
-                    (Step::Create, AxiomError::AlreadyExists) => "no free temporary name",
-                    (_, error) => describe(error),
-                };
-                let _ = write!(
-                    self.message,
-                    "save failed: {what}; {} is unchanged",
-                    self.target.as_str()
-                );
-                if let Some(temp) = error
-                    .left_behind
-                    .and_then(|n| temp_path(self.target.as_str(), n))
-                {
-                    let _ = write!(self.message, " (left {})", temp.as_str());
-                }
-            }
+            Ok(saved) => self.record_saved(saved),
+            Err(error) => self.record_save_failed(error),
         }
     }
 
-    /// The status line when there is no message.
-    fn status(&self, out: &mut Message) {
-        let _ = match self.mode {
-            Mode::SaveAs => write!(out, "save as: {}", self.input.as_str()),
-            _ if !self.message.is_empty() => write!(out, "{}", self.message.as_str()),
-            _ => {
-                let (line, column) = self.text.position(self.cursor);
-                let name = if self.path.is_empty() {
-                    "[no name]"
-                } else {
-                    self.path.as_str()
-                };
-                write!(
-                    out,
-                    "{name}{}  line {}, column {}  ({} bytes)",
-                    if self.dirty { " [modified]" } else { "" },
-                    line + 1,
-                    column + 1,
-                    self.text.len()
-                )
-            }
-        };
+    fn record_saved(&mut self, saved: Saved) {
+        self.path = self.target.clone();
+        self.dirty = false;
+        write!(
+            self.message,
+            "saved {} bytes to {}",
+            saved.bytes,
+            self.path.as_str()
+        );
+
+        if let Err(error) = saved.synced {
+            write!(self.message, ", but the sync failed: {}", describe(error));
+        }
     }
 
-    /// Scrolls the cursor into view and draws the screen.
-    pub fn render(&mut self, out: &mut impl Write) -> fmt::Result {
+    fn record_save_failed(&mut self, failure: SaveError) {
+        let what = match (failure.step, failure.error) {
+            (Step::Create, AxiomError::AlreadyExists) => "no free temporary name",
+            (Step::Create | Step::Write | Step::Rename, error) => describe(error),
+        };
+        write!(
+            self.message,
+            "save failed: {what}; {} is unchanged",
+            self.target.as_str()
+        );
+
+        let left_behind = failure
+            .left_behind
+            .and_then(|n| temp_path(self.target.as_str(), n));
+        if let Some(temp) = left_behind {
+            write!(self.message, " (left {})", temp.as_str());
+        }
+    }
+
+    /// What the status line shows: the prompt, else the message, else the
+    /// file's state.
+    fn status(&self, out: &mut Message) {
+        if self.mode == Mode::SaveAs {
+            write!(out, "save as: {}", self.input.as_str());
+            return;
+        }
+        if !self.message.is_empty() {
+            write!(out, "{}", self.message.as_str());
+            return;
+        }
+
         let (line, column) = self.text.position(self.cursor);
+        let name = if self.path.is_empty() {
+            "[no name]"
+        } else {
+            self.path.as_str()
+        };
+        let modified = if self.dirty { " [modified]" } else { "" };
+        write!(
+            out,
+            "{name}{modified}  line {}, column {}  ({} bytes)",
+            line + 1,
+            column + 1,
+            self.text.len()
+        );
+    }
+
+    /// Moves the view the least that shows the cursor at `line` and
+    /// `column`.
+    fn scroll_to(&mut self, line: usize, column: usize) {
         if line < self.top {
             self.top = line;
         } else if line >= self.top + TEXT_ROWS {
             self.top = line + 1 - TEXT_ROWS;
         }
+
         if column < self.left {
             self.left = column;
         } else if column >= self.left + COLUMNS {
             self.left = column + 1 - COLUMNS;
         }
+    }
+
+    /// Scrolls the cursor into view and draws the screen.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `out` fails with.
+    pub fn render(&mut self, out: &mut impl Write) -> fmt::Result {
+        let (line, column) = self.text.position(self.cursor);
+        self.scroll_to(line, column);
+
         let mut status = Message::new();
         self.status(&mut status);
         let cursor = match self.mode {
             Mode::SaveAs => (TEXT_ROWS, "save as: ".len() + self.input.len()),
-            _ => (line - self.top, column - self.left),
+            Mode::Edit | Mode::ConfirmQuit => (line - self.top, column - self.left),
         };
         let first = self.text.line_offset(self.top);
         let frame = Frame {
@@ -357,6 +424,7 @@ impl<'a> Editor<'a> {
             status: status.as_str(),
             cursor,
         };
+
         screen::draw(out, &frame)
     }
 }
@@ -383,7 +451,7 @@ mod tests {
 
     fn editor<'a>(buffer: &'a mut [u8], text: &[u8]) -> Editor<'a> {
         buffer[..text.len()].copy_from_slice(text);
-        Editor::new(buffer, text.len(), "notes.txt", true)
+        Editor::new(buffer, Loaded::Existing(text.len()), "notes.txt")
     }
 
     #[test]
@@ -511,7 +579,7 @@ mod tests {
     #[test]
     fn an_unnamed_buffer_asks_for_a_name() {
         let mut buffer = [0u8; 64];
-        let mut e = Editor::new(&mut buffer, 0, "", false);
+        let mut e = Editor::new(&mut buffer, Loaded::New, "");
         assert!(e.message().starts_with("new buffer"));
         type_bytes(&mut e, b"x");
         assert_eq!(type_bytes(&mut e, &[CTRL_S]), []);
@@ -548,8 +616,8 @@ mod tests {
         let mut out = String::new();
         type_bytes(&mut e, b"\x1b[6~\x1b[6~\x1b[F");
         e.render(&mut out).unwrap();
-        // Line 47 (row 23 of the view starting at line 24), at its end.
-        // Line 47 (index 46) is 146 bytes long; the cursor is at its end.
+        // Line 47 (row 23 of the view starting at line 24) is 146 bytes
+        // long; the cursor is at its end.
         assert_eq!((e.top, e.left), (24, 146 + 1 - COLUMNS));
         assert!(out.ends_with("\x1b[m\x1b[23;80H\x1b[?25h"), "{out:?}");
         assert!(out.contains("line 47, column 147"));

@@ -7,3 +7,6 @@ description = "Hardware-independent logic of the Axiom text editor: text buffer,
 
 [dependencies]
 abi = { path = "../../../../protocols/kernel-abi" }
+
+[lints]
+workspace = true

@@ -40,39 +40,83 @@ pub enum Key {
     Cancel,
 }
 
+/// Ctrl-C.
 pub const CTRL_C: u8 = 0x03;
+/// Ctrl-Q.
 pub const CTRL_Q: u8 = 0x11;
+/// Ctrl-S.
 pub const CTRL_S: u8 = 0x13;
+/// Ctrl-W.
 pub const CTRL_W: u8 = 0x17;
+/// Escape.
 pub const ESC: u8 = 0x1b;
 
 /// Parameter bytes kept for one control sequence.
 pub const MAX_PARAMS: usize = 8;
 
+/// The parameter bytes of a control sequence so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Params {
+    bytes: [u8; MAX_PARAMS],
+    len: usize,
+}
+
+impl Params {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; MAX_PARAMS],
+            len: 0,
+        }
+    }
+
+    /// These parameters and `byte`, or `None` if there is no room.
+    fn pushed(mut self, byte: u8) -> Option<Self> {
+        *self.bytes.get_mut(self.len)? = byte;
+        self.len += 1;
+
+        Some(self)
+    }
+
+    /// The key for `ESC [ <these parameters> <last>`, if it is one.
+    fn key(&self, last: u8) -> Option<Key> {
+        match last {
+            // Arrows, Home, and End, with or without modifiers (`1;5A`).
+            b'A'..=b'D' | b'H' | b'F' => cursor_key(last),
+            b'~' => match self.bytes.get(..self.len)? {
+                b"1" | b"7" => Some(Key::Home),
+                b"4" | b"8" => Some(Key::End),
+                b"3" => Some(Key::Delete),
+                b"5" => Some(Key::PageUp),
+                b"6" => Some(Key::PageDown),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Ground,
+    /// Just after a CR, which an LF now belongs to.
+    AfterCr,
     Escape,
-    Csi,
+    /// In `ESC [`, with the parameters so far; `None` once there are more
+    /// than are kept, and the sequence is skipped to its final byte.
+    Csi(Option<Params>),
     Ss3,
 }
 
+/// Turns console bytes into keys, one byte at a time.
 pub struct Decoder {
     state: State,
-    params: [u8; MAX_PARAMS],
-    len: usize,
-    overflow: bool,
-    after_cr: bool,
 }
 
 impl Decoder {
+    /// A decoder between keys.
     pub const fn new() -> Self {
         Self {
             state: State::Ground,
-            params: [0; MAX_PARAMS],
-            len: 0,
-            overflow: false,
-            after_cr: false,
         }
     }
 
@@ -80,63 +124,33 @@ impl Decoder {
     pub fn feed(&mut self, byte: u8, emit: &mut impl FnMut(Key)) {
         match self.state {
             State::Ground => self.ground(byte, emit),
-            State::Escape => match byte {
-                b'[' => {
-                    self.state = State::Csi;
-                    self.len = 0;
-                    self.overflow = false;
+            State::AfterCr => self.after_cr(byte, emit),
+            State::Escape => self.escape(byte, emit),
+            State::Csi(params) => match byte {
+                0x20..=0x3f => {
+                    self.state = State::Csi(params.and_then(|params| params.pushed(byte)));
                 }
-                b'O' => self.state = State::Ss3,
-                ESC => emit(Key::Cancel),
-                _ => {
-                    self.state = State::Ground;
-                    emit(Key::Cancel);
-                    self.ground(byte, emit);
-                }
-            },
-            State::Csi => match byte {
-                0x20..=0x3f => match self.params.get_mut(self.len) {
-                    Some(slot) => {
-                        *slot = byte;
-                        self.len += 1;
-                    }
-                    None => self.overflow = true,
-                },
                 0x40..=0x7e => {
                     self.state = State::Ground;
-                    if let Some(key) = self.control_sequence(byte).filter(|_| !self.overflow) {
+                    if let Some(key) = params.and_then(|params| params.key(byte)) {
                         emit(key);
                     }
                 }
-                _ => {
-                    // Not part of a sequence: abandon it.
-                    self.state = State::Ground;
-                    self.ground(byte, emit);
-                }
+                // Not part of a sequence: abandon it.
+                _ => self.ground(byte, emit),
             },
-            State::Ss3 => {
-                self.state = State::Ground;
-                match byte {
-                    b'A'..=b'D' | b'H' | b'F' => {
-                        if let Some(key) = cursor_key(byte) {
-                            emit(key);
-                        }
-                    }
-                    0x20..=0x7e => {}
-                    _ => self.ground(byte, emit),
-                }
-            }
+            State::Ss3 => self.ss3(byte, emit),
         }
     }
 
     fn ground(&mut self, byte: u8, emit: &mut impl FnMut(Key)) {
-        let after_cr = core::mem::replace(&mut self.after_cr, false);
+        self.state = State::Ground;
+
         match byte {
             b'\r' => {
-                self.after_cr = true;
+                self.state = State::AfterCr;
                 emit(Key::Enter);
             }
-            b'\n' if after_cr => {}
             b'\n' => emit(Key::Enter),
             b'\t' | 0x20..=0x7e => emit(Key::Char(byte)),
             0x7f | 0x08 => emit(Key::Backspace),
@@ -149,21 +163,39 @@ impl Decoder {
         }
     }
 
-    /// The key for `ESC [ <params> <final>`, if it is one.
-    fn control_sequence(&self, last: u8) -> Option<Key> {
-        let params = self.params.get(..self.len)?;
-        match last {
-            // Arrows, Home, and End, with or without modifiers (`1;5A`).
-            b'A'..=b'D' | b'H' | b'F' => cursor_key(last),
-            b'~' => match params {
-                b"1" | b"7" => Some(Key::Home),
-                b"4" | b"8" => Some(Key::End),
-                b"3" => Some(Key::Delete),
-                b"5" => Some(Key::PageUp),
-                b"6" => Some(Key::PageDown),
-                _ => None,
-            },
-            _ => None,
+    /// The LF of a CR LF is part of the Enter already emitted.
+    fn after_cr(&mut self, byte: u8, emit: &mut impl FnMut(Key)) {
+        if byte == b'\n' {
+            self.state = State::Ground;
+            return;
+        }
+
+        self.ground(byte, emit);
+    }
+
+    fn escape(&mut self, byte: u8, emit: &mut impl FnMut(Key)) {
+        match byte {
+            b'[' => self.state = State::Csi(Some(Params::new())),
+            b'O' => self.state = State::Ss3,
+            ESC => emit(Key::Cancel),
+            _ => {
+                emit(Key::Cancel);
+                self.ground(byte, emit);
+            }
+        }
+    }
+
+    fn ss3(&mut self, byte: u8, emit: &mut impl FnMut(Key)) {
+        self.state = State::Ground;
+
+        match byte {
+            b'A'..=b'D' | b'H' | b'F' => {
+                if let Some(key) = cursor_key(byte) {
+                    emit(key);
+                }
+            }
+            0x20..=0x7e => {}
+            _ => self.ground(byte, emit),
         }
     }
 }
@@ -284,11 +316,13 @@ mod tests {
             // Bias towards the interesting bytes.
             let byte = match seed % 4 {
                 0 => ESC,
-                1 => b"[O~;0123456789ABCDFH"[(seed >> 8) as usize % 20],
-                _ => (seed >> 16) as u8,
+                1 => b"[O~;0123456789ABCDFH"[usize::try_from(seed >> 8).unwrap() % 20],
+                _ => seed.to_le_bytes()[2],
             };
             decoder.feed(byte, &mut |_| count += 1);
-            assert!(decoder.len <= MAX_PARAMS);
+            if let State::Csi(Some(params)) = decoder.state {
+                assert!(params.len <= MAX_PARAMS);
+            }
         }
         assert!(count > 0);
     }

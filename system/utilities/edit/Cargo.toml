@@ -19,3 +19,6 @@ bench = false
 [dependencies]
 edit-core = { path = "core" }
 user-runtime = { path = "../../../runtime/native" }
+
+[lints]
+workspace = true

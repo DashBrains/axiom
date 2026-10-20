@@ -11,8 +11,11 @@
 
 use core::fmt::{self, Write};
 
+/// The terminal's width in cells.
 pub const COLUMNS: usize = 80;
+/// The terminal's height in rows.
 pub const ROWS: usize = 24;
+/// The rows that show text; the last row is the status line.
 pub const TEXT_ROWS: usize = ROWS - 1;
 
 /// What one frame shows.
@@ -30,25 +33,51 @@ pub struct Frame<'a> {
 /// How a byte of text is shown.
 pub fn cell(byte: u8) -> char {
     match byte {
-        0x20..=0x7e => byte as char,
+        0x20..=0x7e => char::from(byte),
         b'\t' => ' ',
         _ => '?',
     }
 }
 
 /// Switches to the alternate screen.
+///
+/// # Errors
+///
+/// Whatever `out` fails with.
 pub fn enter(out: &mut impl Write) -> fmt::Result {
     out.write_str("\x1b[?1049h")
 }
 
 /// Leaves the alternate screen, with the cursor shown.
+///
+/// # Errors
+///
+/// Whatever `out` fails with.
 pub fn leave(out: &mut impl Write) -> fmt::Result {
     out.write_str("\x1b[?25h\x1b[?1049l")
 }
 
 /// Draws one frame.
+///
+/// # Errors
+///
+/// Whatever `out` fails with.
 pub fn draw(out: &mut impl Write, frame: &Frame<'_>) -> fmt::Result {
     out.write_str("\x1b[?25l\x1b[H")?;
+    draw_text(out, frame)?;
+    draw_status(out, frame.status)?;
+
+    let (row, column) = frame.cursor;
+    write!(
+        out,
+        "\x1b[m\x1b[{};{}H\x1b[?25h",
+        row.min(ROWS - 1) + 1,
+        column.min(COLUMNS - 1) + 1
+    )
+}
+
+/// The text rows, then `~` for each row past the end of the text.
+fn draw_text(out: &mut impl Write, frame: &Frame<'_>) -> fmt::Result {
     let mut lines = frame.text.split(|&b| b == b'\n');
     for _ in 0..TEXT_ROWS {
         match lines.next() {
@@ -61,24 +90,25 @@ pub fn draw(out: &mut impl Write, frame: &Frame<'_>) -> fmt::Result {
         }
         out.write_str("\x1b[K\r\n")?;
     }
-    // The status line stops one cell short of the last column, so writing
-    // it never scrolls the screen.
+
+    Ok(())
+}
+
+/// The status line in reverse video, padded to its width. It stops one cell
+/// short of the last column, so writing it never scrolls the screen.
+fn draw_status(out: &mut impl Write, status: &str) -> fmt::Result {
     out.write_str("\x1b[7m")?;
+
     let mut width = 0;
-    for character in frame.status.chars().take(COLUMNS - 1) {
+    for character in status.chars().take(COLUMNS - 1) {
         out.write_char(character)?;
         width += 1;
     }
     for _ in width..COLUMNS - 1 {
         out.write_char(' ')?;
     }
-    let (row, column) = frame.cursor;
-    write!(
-        out,
-        "\x1b[m\x1b[{};{}H\x1b[?25h",
-        row.min(ROWS - 1) + 1,
-        column.min(COLUMNS - 1) + 1
-    )
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -132,9 +162,7 @@ mod tests {
 
     #[test]
     fn scrolls_horizontally_and_clips_to_the_screen() {
-        let long: String = (0..200)
-            .map(|i| char::from(b'a' + (i % 26) as u8))
-            .collect();
+        let long: String = (0..200u8).map(|i| char::from(b'a' + i % 26)).collect();
         let mut out = String::new();
         let frame = Frame {
             text: long.as_bytes(),

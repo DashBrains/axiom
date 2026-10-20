@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full;
 
+/// The text and its length; `bytes.len()` is the capacity.
 pub struct Text<'a> {
     bytes: &'a mut [u8],
     len: usize,
@@ -18,33 +19,43 @@ impl<'a> Text<'a> {
         Self { bytes, len }
     }
 
+    /// The text.
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..self.len).unwrap_or(&[])
     }
 
+    /// The length of the text in bytes.
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether there is no text.
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// The most bytes the text can hold.
     pub fn capacity(&self) -> usize {
         self.bytes.len()
     }
 
     /// Inserts `byte` at `at` (clamped to the end).
+    ///
+    /// # Errors
+    ///
+    /// [`Full`] if the text already fills the capacity; nothing changes.
     pub fn insert(&mut self, at: usize, byte: u8) -> Result<(), Full> {
         if self.len >= self.bytes.len() {
             return Err(Full);
         }
+
         let at = at.min(self.len);
         self.bytes.copy_within(at..self.len, at + 1);
         if let Some(slot) = self.bytes.get_mut(at) {
             *slot = byte;
         }
         self.len += 1;
+
         Ok(())
     }
 
@@ -53,6 +64,7 @@ impl<'a> Text<'a> {
         let byte = *self.as_bytes().get(at)?;
         self.bytes.copy_within(at + 1..self.len, at);
         self.len -= 1;
+
         Some(byte)
     }
 
@@ -81,6 +93,7 @@ impl<'a> Text<'a> {
             .as_bytes()
             .get(..at)
             .map_or(0, |before| before.iter().filter(|&&b| b == b'\n').count());
+
         (line, at - self.line_start(at))
     }
 
@@ -90,12 +103,20 @@ impl<'a> Text<'a> {
         if line == 0 {
             return 0;
         }
-        self.as_bytes()
-            .iter()
-            .enumerate()
-            .filter(|&(_, &b)| b == b'\n')
-            .nth(line - 1)
-            .map_or_else(|| self.line_start(self.len), |(index, _)| index + 1)
+
+        let mut newlines_left = line;
+        for (index, &byte) in self.as_bytes().iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+
+            newlines_left -= 1;
+            if newlines_left == 0 {
+                return index + 1;
+            }
+        }
+
+        self.line_start(self.len)
     }
 }
 
