@@ -94,6 +94,9 @@ where
 
 const NOTIFY_MULTIPLIER: u32 = 4;
 const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+/// More flood completions than a test ever asks for: past it, a single poll
+/// is taking buffers without end, and the test fails instead of hanging.
+const FLOOD_LIMIT: usize = 100 * RX_BUFFERS;
 
 impl Device {
     fn new() -> Self {
@@ -175,6 +178,10 @@ impl Device {
             assert!(
                 flags & DESC_WRITE != 0,
                 "receive buffers are device-writable"
+            );
+            assert!(
+                self.receive_completions < FLOOD_LIMIT,
+                "the receive loop kept taking re-posted buffers"
             );
             let frame = if flood {
                 vec![0; MIN_FRAME - 1]
