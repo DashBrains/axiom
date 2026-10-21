@@ -48,17 +48,17 @@ task touches:
 
 | Command | Checks | Time (warm cache) |
 |---|---|---|
-| `tools/ci.sh all` | everything CI runs: `checks`, `miri`, then `qemu` | ~9 min |
+| `tools/ci.sh all` | everything CI runs: `checks`, `miri`, then `qemu` | ~11 min |
 | `tools/ci.sh checks` | layout, fmt, shellcheck, metadata, cargo-deny, clippy for the image, every kernel test feature, and all of them at once, host tests, release image | ~25 s |
-| `tools/ci.sh miri` | the VirtIO drivers' host tests under Miri | ~5 min |
-| `tools/ci.sh qemu` / `tools/test-serial.sh [--release] [CASE...]` | the QEMU cases (all, or the named ones) | ~4 min all |
+| `tools/ci.sh miri` | the VirtIO drivers' host tests under Miri | ~6 min |
+| `tools/ci.sh qemu` / `tools/test-serial.sh [--release] [CASE...]` | the QEMU cases (all, or the named ones) | ~5 min all |
 | `cargo clippy --workspace --all-targets [--features kernel/test-<case>] -- -D warnings` | one clippy configuration | seconds |
 | `cargo test -p <crate>` | one crate's host tests | seconds |
 | `tools/build-image.sh [--release] [--test-case NAME]` | builds an image | seconds |
 | `tools/run-qemu.sh` | boots the image interactively (not a check) | |
 
-A cold build takes a few minutes longer (`tools/ci.sh all` ~11 min after
-`cargo clean`). Before declaring a milestone
+Times are from an Apple M2 Pro (12 cores). A cold build after `cargo clean`
+takes a few minutes longer. Before declaring a milestone
 complete, also run the extra checks in BUILD_SPEC "Regression checks"
 (`--release`, the Ubuntu container, the smoke test).
 

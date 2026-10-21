@@ -333,10 +333,10 @@ the ring-wrap tests go around the ring a few hundred times instead of past
 the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
 
-Measured on an Apple-silicon Mac with a warm cache: `checks` about 25 s,
-`miri` about 5 min, `qemu` about 4 min (40 cases); `tools/ci.sh all` takes
-about 11 min after `cargo clean`, and about 10 min in the Ubuntu 24.04
-container.
+Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
+25 s, `miri` about 6 min, `qemu` about 5 min (41 cases), and `tools/ci.sh
+all` about 11 min. From a cold cache in the Ubuntu 24.04 container on the
+same machine, `tools/ci.sh all` takes about 12 min.
 
 ## Continuous integration and releases
 
