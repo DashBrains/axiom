@@ -362,6 +362,7 @@ Releases, each with its notes in `docs/releases/`:
 | v0.3.0 | M11–M16 | User shell and tools; files that survive reboot; an editor |
 | v0.4.0 | M17–M25 | Channel IPC, a user-space network service, HTTP and HTTPS |
 | v0.5.0 | M26–M27 | Routing, the real Internet, HTTPS to public sites |
+| v0.5.1 | — | A codebase cleanup: bug and security fixes, stricter checks |
 
 v0.2.0 to v0.4.0 were released after the fact (on 2026-10-17), each from a
 `release/0.N` branch with one release commit on the milestone commit that

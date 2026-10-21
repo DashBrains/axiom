@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "aead"
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "boot-image"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bootloader",
 ]
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "cmos-rtc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
@@ -266,14 +266,14 @@ dependencies = [
 
 [[package]]
 name = "edit-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "elf-check"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "elliptic-curve"
@@ -351,7 +351,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fat32"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
  "fatfs",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "handle-table"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
@@ -521,11 +521,11 @@ dependencies = [
 
 [[package]]
 name = "http-client"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "initramfs"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "inout"
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
  "bootloader_api",
@@ -617,15 +617,15 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "message-queue"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "mkdatadisk"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "mkfatdisk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
  "fat32",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "mkinitramfs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
  "elf-check",
@@ -645,21 +645,21 @@ dependencies = [
 
 [[package]]
 name = "net-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "net-stack"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
 ]
 
 [[package]]
 name = "netpeer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crypto-bigint",
  "http-client",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "object-arena"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "once_cell"
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "pci"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "pin-project-lite"
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "shell-core"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "shlex"
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "tls-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crypto-bigint",
  "embedded-io",
@@ -1058,28 +1058,28 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "user-cat"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-crash"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-date"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-edit"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "edit-core",
  "user-runtime",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "user-fetch"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "http-client",
  "net-protocol",
@@ -1098,14 +1098,14 @@ dependencies = [
 
 [[package]]
 name = "user-hello"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1113,21 +1113,21 @@ dependencies = [
 
 [[package]]
 name = "user-ls"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-mkdir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-nc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "user-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "user-netd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
  "net-stack",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "user-ping"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1160,28 +1160,28 @@ dependencies = [
 
 [[package]]
 name = "user-rm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-rmdir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "user-sh"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "shell-core",
  "user-runtime",
@@ -1189,35 +1189,35 @@ dependencies = [
 
 [[package]]
 name = "user-stat"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-sync"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-wc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-wcd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-write"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "user-runtime",
 ]
@@ -1241,25 +1241,25 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "virtio-blk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "virtio-core",
 ]
 
 [[package]]
 name = "virtio-core"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "virtio-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "virtio-core",
 ]
