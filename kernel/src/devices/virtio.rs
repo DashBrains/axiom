@@ -1,11 +1,11 @@
-//! Kernel glue shared by the VirtIO drivers (M13, M19; ADR 0016, ADR 0022):
-//! MMIO register regions, the capability walk that maps them, and the
-//! drivers' DMA pages. The device logic is in `virtio-core` and the device
-//! crates.
+//! Kernel glue shared by the VirtIO drivers: MMIO register regions, the
+//! capability walk that maps them, and the drivers' DMA pages. The device
+//! logic is in `virtio-core` and the device crates.
 
 use pci::ConfigSpace;
 use virtio_core::{CAP_COMMON, CAP_DEVICE, CAP_NOTIFY, Capability, DmaPage, Regions, Registers};
 
+use crate::arch;
 use crate::memory::mmio::{self, MmioRange, MmioRegion};
 use crate::memory::{MemoryError, dma};
 
@@ -55,28 +55,60 @@ pub(crate) enum SetupError {
 /// Enables the function and maps the regions its VirtIO capabilities name;
 /// the device-specific region must hold `device_config` bytes.
 pub(crate) fn regions(
-    config: &mut crate::arch::PciConfig,
+    config: &mut arch::PciConfig,
     address: pci::Address,
     device_config: usize,
 ) -> Result<Regions<Region>, SetupError> {
-    let command = pci::command(config, address);
-    pci::set_command(
+    enable_function(config, address);
+    let found = find_capabilities(config, address);
+
+    let [Some(common), Some(notify), Some(device)] = [CAP_COMMON, CAP_NOTIFY, CAP_DEVICE]
+        .map(|kind| found.get(usize::from(kind)).copied().flatten())
+    else {
+        return Err(SetupError::Capability);
+    };
+
+    let mut bars = BarMaps {
         config,
         address,
+        mapped: [None; pci::BAR_COUNT as usize],
+    };
+    Ok(Regions {
+        common: bars.region(common, virtio_core::common::LENGTH)?,
+        notify: bars.region(notify, 2)?,
+        notify_multiplier: notify.notify_multiplier,
+        device: bars.region(device, device_config)?,
+    })
+}
+
+/// Turns on memory decoding and bus mastering, and turns off I/O decoding
+/// and legacy interrupts.
+fn enable_function(config: &mut arch::PciConfig, address: pci::Address) {
+    let command = pci::command(config, address);
+    let enabled =
         (command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE)
-            & !pci::COMMAND_IO,
-    );
+            & !pci::COMMAND_IO;
+
+    pci::set_command(config, address, enabled);
+}
+
+/// The first VirtIO capability of each configuration type, indexed by type.
+fn find_capabilities(
+    config: &mut arch::PciConfig,
+    address: pci::Address,
+) -> [Option<Capability>; 5] {
     let mut list = [pci::Capability { id: 0, offset: 0 }; pci::MAX_CAPABILITIES];
     let count = pci::capabilities(config, address, &mut list);
     let mut found: [Option<Capability>; 5] = [None; 5];
+
     for capability in list.iter().take(count).filter(|c| c.id == CAP_VENDOR) {
         // The structure is 20 bytes; it must fit in configuration space.
         if usize::from(capability.offset) + 20 > 256 {
             continue;
         }
-        let dwords: [u32; 5] = core::array::from_fn(|i| {
-            config.read32(address.register(capability.offset + 4 * i as u8))
-        });
+
+        let dwords = [0u8, 4, 8, 12, 16]
+            .map(|delta| config.read32(address.register(capability.offset + delta)));
         if let Some(parsed) = Capability::parse(dwords)
             && let Some(slot) = found.get_mut(usize::from(parsed.cfg_type))
             && slot.is_none()
@@ -84,41 +116,48 @@ pub(crate) fn regions(
             *slot = Some(parsed);
         }
     }
-    let [Some(common), Some(notify), Some(device)] = [CAP_COMMON, CAP_NOTIFY, CAP_DEVICE]
-        .map(|kind| found.get(usize::from(kind)).copied().flatten())
-    else {
-        return Err(SetupError::Capability);
-    };
-    let mut mapped: [Option<(MmioRange, u64)>; pci::BAR_COUNT as usize] = [None; 6];
-    let mut region = |capability: Capability, minimum: usize| -> Result<Region, SetupError> {
-        let slot = mapped
+
+    found
+}
+
+/// The BARs of one function that have been mapped so far, each with its
+/// size, so several capabilities in one BAR share one mapping.
+struct BarMaps<'a> {
+    config: &'a mut arch::PciConfig,
+    address: pci::Address,
+    mapped: [Option<(MmioRange, u64)>; pci::BAR_COUNT as usize],
+}
+
+impl BarMaps<'_> {
+    /// The register region `capability` names, at least `minimum` bytes,
+    /// mapping its BAR on first use.
+    fn region(&mut self, capability: Capability, minimum: usize) -> Result<Region, SetupError> {
+        let slot = self
+            .mapped
             .get_mut(usize::from(capability.bar))
             .ok_or(SetupError::Bar)?;
+
         if slot.is_none() {
             let pci::Bar::Memory { base, size, .. } =
-                pci::bar(config, address, capability.bar).map_err(|_| SetupError::Bar)?
+                pci::bar(self.config, self.address, capability.bar).map_err(|_| SetupError::Bar)?
             else {
                 return Err(SetupError::Bar);
             };
             let range = mmio::map(base, size).map_err(SetupError::Memory)?;
             *slot = Some((range, size));
         }
+
         let (range, size) = slot.ok_or(SetupError::Bar)?;
         let (offset, len) = capability.region_in(size, minimum).ok_or(SetupError::Bar)?;
+
         range.region(offset, len).map(Region).ok_or(SetupError::Bar)
-    };
-    Ok(Regions {
-        common: region(common, virtio_core::common::LENGTH)?,
-        notify: region(notify, 2)?,
-        notify_multiplier: notify.notify_multiplier,
-        device: region(device, device_config)?,
-    })
+    }
 }
 
 /// A permanent DMA page for a driver.
 pub(crate) fn dma_page() -> Result<DmaPage, MemoryError> {
     dma::allocate().map(|page| DmaPage {
-        virt: core::ptr::with_exposed_provenance_mut(page.virt as usize),
+        virt: arch::pointer_at(page.virt),
         phys: page.phys,
     })
 }

@@ -1,11 +1,22 @@
 //! Axiom kernel: the crate root. Boot starts in `boot::kernel_main`.
 
 #![no_std]
+#![expect(
+    unsafe_code,
+    reason = "page tables, port and MMIO access, context switches, and user memory"
+)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
 #![no_main]
 #![feature(abi_x86_interrupt)]
 // Each test image runs one case and leaves most services unused; dead code is
 // checked on the normal image, where everything must be reachable.
-#![cfg_attr(feature = "qemu-test", allow(dead_code))]
+#![cfg_attr(
+    feature = "qemu-test",
+    expect(
+        dead_code,
+        reason = "a test image runs one case and leaves most code unused"
+    )
+)]
 
 extern crate alloc;
 

@@ -21,6 +21,12 @@
 //!   - every count back at its baseline.
 //! - **Boot 2, no RDRAND:** HTTPS refuses (no entropy source); HTTP works.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::Rights;
 
 use crate::arch::ring3::UserReturn;
@@ -44,14 +50,14 @@ pub(super) fn run() {
     let present = entropy::present();
     let mut c = Checks::new("https");
 
-    c.expect(
-        "the boot services start (fetch gets the network service in slot 3)",
-        (
-            services::start(Service::Counting).map_err(|_| ()),
-            services::start(Service::Network).map_err(|_| ()),
-        ),
-        (Ok(true), Ok(true)),
-    );
+    c.check("the boot services start (fetch gets the network service in slot 3)")
+        .equals(
+            (
+                services::start(Service::Counting).map_err(|_| ()),
+                services::start(Service::Network).map_err(|_| ()),
+            ),
+            (Ok(true), Ok(true)),
+        );
 
     {
         let entry = services::connect(Service::Network).expect("connect endpoint");
@@ -63,26 +69,30 @@ pub(super) fn run() {
 
     let (mut p, handles) = Proxy::new(&[(boot.root, RWD)]);
     let root = handles[0];
+
     if present {
         p.mkdir(root, "disk/https").expect("mkdir");
         served(&mut c, &mut p, root);
         refused(&mut c, &mut p, root);
         fail_closed(&mut c);
     } else {
-        c.expect(
-            "without RDRAND, HTTPS refuses before connecting, and HTTP still works",
-            [
-                exit("https://peer.axiom.test/small.txt"),
-                exit("http://peer.axiom.test/small.txt"),
-            ],
-            [FAILED, OK],
-        );
+        c.check("without RDRAND, HTTPS refuses before connecting, and HTTP still works")
+            .equals(
+                [
+                    exit("https://peer.axiom.test/small.txt"),
+                    exit("http://peer.axiom.test/small.txt"),
+                ],
+                [FAILED, OK],
+            );
     }
     drop(p);
 
     services::stop(Service::Network).expect("stop");
     services::stop(Service::Counting).expect("stop");
-    c.expect("every count is back at its baseline", counts(), baseline);
+
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
+
     println!(
         "test https: {} checks passed ({})",
         c.passed(),
@@ -91,86 +101,82 @@ pub(super) fn run() {
 }
 
 fn served(c: &mut Checks, p: &mut Proxy, root: abi::Handle) {
-    c.expect(
-        "a small resource over TLS 1.3",
-        exit("https://peer.axiom.test/small.txt"),
-        OK,
-    );
-    c.expect(
-        "20,000 bytes are saved to /disk over TLS, exactly",
-        (
-            exit("https://peer.axiom.test/big.bin disk/https/big.bin"),
-            read_file(p, root, "disk/https/big.bin").map(|bytes| bytes == big()),
-            exists(p, root, "disk/https/big.bin.part"),
-        ),
-        (OK, Ok(true), false),
-    );
-    c.expect(
-        "by address, and through an intermediate CA",
-        (
-            exit("https://10.0.2.2/small.txt disk/https/small.txt"),
-            read_file(p, root, "disk/https/small.txt"),
-            exit("https://peer.axiom.test:4438/small.txt"),
-        ),
-        (OK, Ok(SMALL.to_vec()), OK),
-    );
-    c.expect(
-        "a body ended by the close, after close_notify",
-        exit("https://peer.axiom.test/close.txt"),
-        OK,
-    );
-    c.expect(
-        "RSA (PSS in the handshake; 20,000 bytes saved), P-384, and a deep chain of five",
-        (
-            exit("https://peer.axiom.test:4440/big.bin disk/https/rsa.bin"),
-            read_file(p, root, "disk/https/rsa.bin").map(|bytes| bytes == big()),
-            exit("https://peer.axiom.test:4442/small.txt"),
-            exit("https://peer.axiom.test:4444/small.txt"),
-        ),
-        (OK, Ok(true), OK, OK),
-    );
+    c.check("a small resource over TLS 1.3")
+        .equals(exit("https://peer.axiom.test/small.txt"), OK);
+    c.check("20,000 bytes are saved to /disk over TLS, exactly")
+        .equals(
+            (
+                exit("https://peer.axiom.test/big.bin disk/https/big.bin"),
+                read_file(p, root, "disk/https/big.bin").map(|bytes| bytes == big()),
+                exists(p, root, "disk/https/big.bin.part"),
+            ),
+            (OK, Ok(true), false),
+        );
+    c.check("by address, and through an intermediate CA")
+        .equals(
+            (
+                exit("https://10.0.2.2/small.txt disk/https/small.txt"),
+                read_file(p, root, "disk/https/small.txt"),
+                exit("https://peer.axiom.test:4438/small.txt"),
+            ),
+            (OK, Ok(SMALL.to_vec()), OK),
+        );
+    c.check("a body ended by the close, after close_notify")
+        .equals(exit("https://peer.axiom.test/close.txt"), OK);
+    c.check("RSA (PSS in the handshake; 20,000 bytes saved), P-384, and a deep chain of five")
+        .equals(
+            (
+                exit("https://peer.axiom.test:4440/big.bin disk/https/rsa.bin"),
+                read_file(p, root, "disk/https/rsa.bin").map(|bytes| bytes == big()),
+                exit("https://peer.axiom.test:4442/small.txt"),
+                exit("https://peer.axiom.test:4444/small.txt"),
+            ),
+            (OK, Ok(true), OK, OK),
+        );
 }
 
 fn refused(c: &mut Checks, p: &mut Proxy, root: abi::Handle) {
-    c.expect(
-        "another name, expired, not yet valid, and an unknown issuer are refused",
-        [
-            exit("https://peer.axiom.test:4431/small.txt"),
-            exit("https://peer.axiom.test:4432/small.txt"),
-            exit("https://peer.axiom.test:4433/small.txt"),
-            exit("https://peer.axiom.test:4434/small.txt"),
-        ],
-        [FAILED; 4],
-    );
-    c.expect(
-        "a bad signature, a leaf acting as a CA, and a TLS 1.2 downgrade are refused",
-        [
-            exit("https://peer.axiom.test:4435/small.txt"),
-            exit("https://peer.axiom.test:4436/small.txt"),
-            exit("https://peer.axiom.test:4437/small.txt"),
-        ],
-        [FAILED; 3],
-    );
-    c.expect(
-        "bad RSA and P-384 signatures, and six certificates, are refused",
-        [
-            exit("https://peer.axiom.test:4441/small.txt"),
-            exit("https://peer.axiom.test:4443/small.txt"),
-            exit("https://peer.axiom.test:4445/small.txt"),
-        ],
-        [FAILED; 3],
-    );
-    c.expect(
-        "a refused save leaves no file and no .part",
-        (
-            exit("https://peer.axiom.test:4432/small.txt disk/https/refused.txt"),
-            exists(p, root, "disk/https/refused.txt"),
-            exists(p, root, "disk/https/refused.txt.part"),
-        ),
-        (FAILED, false, false),
-    );
-    c.expect(
+    c.check("another name, expired, not yet valid, and an unknown issuer are refused")
+        .equals(
+            [
+                exit("https://peer.axiom.test:4431/small.txt"),
+                exit("https://peer.axiom.test:4432/small.txt"),
+                exit("https://peer.axiom.test:4433/small.txt"),
+                exit("https://peer.axiom.test:4434/small.txt"),
+            ],
+            [FAILED; 4],
+        );
+    c.check("a bad signature, a leaf acting as a CA, and a TLS 1.2 downgrade are refused")
+        .equals(
+            [
+                exit("https://peer.axiom.test:4435/small.txt"),
+                exit("https://peer.axiom.test:4436/small.txt"),
+                exit("https://peer.axiom.test:4437/small.txt"),
+            ],
+            [FAILED; 3],
+        );
+    c.check("bad RSA and P-384 signatures, and six certificates, are refused")
+        .equals(
+            [
+                exit("https://peer.axiom.test:4441/small.txt"),
+                exit("https://peer.axiom.test:4443/small.txt"),
+                exit("https://peer.axiom.test:4445/small.txt"),
+            ],
+            [FAILED; 3],
+        );
+    c.check("a refused save leaves no file and no .part")
+        .equals(
+            (
+                exit("https://peer.axiom.test:4432/small.txt disk/https/refused.txt"),
+                exists(p, root, "disk/https/refused.txt"),
+                exists(p, root, "disk/https/refused.txt.part"),
+            ),
+            (FAILED, false, false),
+        );
+    c.check(
         "without close_notify, a body ended by the close is refused, and a framed one is complete",
+    )
+    .equals(
         [
             exit("https://peer.axiom.test:4439/close.txt"),
             exit("https://peer.axiom.test:4439/small.txt"),
@@ -188,19 +194,13 @@ fn fail_closed(c: &mut Checks) {
     ];
     wall_clock::HIDDEN.store(false, core::sync::atomic::Ordering::Release);
 
-    c.expect(
-        "with the clock hidden, HTTPS refuses, and HTTP still works",
-        without_clock,
-        [FAILED, OK],
-    );
+    c.check("with the clock hidden, HTTPS refuses, and HTTP still works")
+        .equals(without_clock, [FAILED, OK]);
 
     // Every attempt at fetch's first draw fails: `random` is Busy.
     entropy::fail_next(entropy::RETRIES);
     let without_random = exit("https://peer.axiom.test/small.txt");
     entropy::fail_next(0);
-    c.expect(
-        "with random failing, HTTPS refuses before connecting",
-        without_random,
-        FAILED,
-    );
+    c.check("with random failing, HTTPS refuses before connecting")
+        .equals(without_random, FAILED);
 }

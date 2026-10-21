@@ -5,6 +5,8 @@
 //! The harness sends "xyz\n" after "input: reader blocked" appears, then,
 //! once the reader has finished, drives the shell (`echo shell`, `reboot`).
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use abi::Rights;
 
 use crate::arch::ring3::UserReturn;
@@ -51,6 +53,7 @@ pub(super) fn run() -> ! {
         result.is_some()
     });
     let woken = scheduler::switch_ins(slot) - before;
+
     // "xyz\n" is 4 bytes; each wake reads at least one.
     assert!((1..=4).contains(&woken), "reader woken {woken} times");
     assert_eq!(result, Some(UserReturn::Exited(4)), "reader result");

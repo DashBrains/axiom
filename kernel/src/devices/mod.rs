@@ -1,6 +1,5 @@
-//! Devices (M13, M19, M24; ADR 0016, ADR 0022, ADR 0028): PCI discovery at
-//! boot, the block and network devices the kernel drives, the wall clock,
-//! and the entropy source.
+//! Devices: PCI discovery at boot, the block and network devices the kernel
+//! drives, the wall clock, and the entropy source.
 //!
 //! The kernel-resident pieces are scaffolding until drivers can run as
 //! services (ARCHITECTURE §11): the PCI logic lives in the host-tested
@@ -36,6 +35,16 @@ static PCI: Mutex<Option<(PciConfig, Discovered)>> = Mutex::new(None);
 /// after the timer starts (requests are polled against ticks, and the
 /// clock counts from its reading's tick).
 pub(crate) fn init() {
+    scan_pci();
+    bind_block();
+    bind_net();
+    read_wall_clock();
+    find_entropy_source();
+}
+
+/// Enumerates the PCI functions and keeps them, with configuration-space
+/// access, for the drivers.
+fn scan_pci() {
     let mut config = PciConfig;
     let mut found = [pci::Function {
         address: pci::Address {
@@ -51,9 +60,10 @@ pub(crate) fn init() {
         header_type: 0,
     }; MAX_FUNCTIONS];
     let count = pci::enumerate(&mut config, &mut found);
+
     let mut discovered = Discovered {
         functions: [None; MAX_FUNCTIONS],
-        count: 0,
+        count,
     };
     for (slot, function) in discovered
         .functions
@@ -62,23 +72,35 @@ pub(crate) fn init() {
     {
         *slot = Some(*function);
     }
-    discovered.count = count;
+
     println!("Axiom: PCI: {count} functions");
     *PCI.lock() = Some((config, discovered));
+}
+
+fn bind_block() {
     match block::probe() {
         Ok(info) => println!("Axiom: block: {info}"),
         Err(error) => println!("Axiom: block: none ({error:?})"),
     }
+}
+
+fn bind_net() {
     // Only images run with a network device mention one.
     match net::probe() {
         Ok(info) => println!("Axiom: net: {info}"),
         Err(net::NetError::NoDevice) => {}
         Err(error) => println!("Axiom: net: not bound ({error:?})"),
     }
+}
+
+fn read_wall_clock() {
     match wall_clock::init() {
         Ok(civil) => println!("Axiom: clock: {civil} UTC (CMOS)"),
         Err(error) => println!("Axiom: clock: unavailable ({error:?})"),
     }
+}
+
+fn find_entropy_source() {
     if entropy::init() {
         println!("Axiom: entropy: RDRAND");
     } else {

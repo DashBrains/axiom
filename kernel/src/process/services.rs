@@ -1,11 +1,10 @@
-//! Boot services (M18, ADR 0021): long-lived user-space services the kernel
-//! starts with its shell, and the one way an unrelated program reaches
-//! them.
+//! Boot services: long-lived user-space services the kernel starts with its
+//! shell, and the one way an unrelated program reaches them.
 //!
 //! - **Start:** for each service, `start` creates a channel in the kernel's
 //!   table, spawns its program holding one end, and keeps the other: the
-//!   service's *connect endpoint*. The services are `wcd` (counting, M18)
-//!   and `netd` (the network service, M20, only with a network device).
+//!   service's *connect endpoint*. The services are `wcd` (counting) and
+//!   `netd` (the network service, only with a network device).
 //! - **Reach:** `usermode` grants the connect endpoints in
 //!   `abi::process::SERVICES_SLOT` and `NETWORK_SLOT` (`WRITE` and
 //!   `DUPLICATE`), and `sh` passes them on. A client creates a channel of
@@ -33,10 +32,10 @@ use crate::process::{self, ProgramImage};
 /// The boot services, in the order they start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Service {
-    /// `wcd`, the counting service (M18), reached through
+    /// `wcd`, the counting service, reached through
     /// `abi::process::SERVICES_SLOT`.
     Counting,
-    /// `netd`, the network service (M20, ADR 0024), reached through
+    /// `netd`, the network service, reached through
     /// `abi::process::NETWORK_SLOT`. It also holds the network device, so
     /// it starts only when one is bound.
     Network,
@@ -51,10 +50,6 @@ impl Service {
             Self::Counting => "wcd",
             Self::Network => "netd",
         }
-    }
-
-    const fn index(self) -> usize {
-        self as usize
     }
 
     /// Whether what the service needs is there (the network service needs
@@ -72,7 +67,25 @@ struct Running {
     connect: Handle,
 }
 
-static RUNNING: Mutex<[Option<Running>; Service::ALL.len()]> = Mutex::new([None, None]);
+/// Each service's running instance, if it has one.
+struct RunningServices {
+    counting: Option<Running>,
+    network: Option<Running>,
+}
+
+impl RunningServices {
+    fn entry(&mut self, service: Service) -> &mut Option<Running> {
+        match service {
+            Service::Counting => &mut self.counting,
+            Service::Network => &mut self.network,
+        }
+    }
+}
+
+static RUNNING: Mutex<RunningServices> = Mutex::new(RunningServices {
+    counting: None,
+    network: None,
+});
 
 /// Starts `service`, once. `Ok(false)` if it is already running.
 ///
@@ -80,9 +93,10 @@ static RUNNING: Mutex<[Option<Running>; Service::ALL.len()]> = Mutex::new([None,
 /// `WRITE`); for the network service, slot 1, the network device (`READ`
 /// and `WRITE`, without `DUPLICATE`, so it cannot pass the device on).
 pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
-    if RUNNING.lock()[service.index()].is_some() {
+    if RUNNING.lock().entry(service).is_some() {
         return Ok(false);
     }
+
     let device = match service {
         Service::Counting => None,
         Service::Network => {
@@ -91,36 +105,23 @@ pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
     };
     let image = loader::program_image(service.program())?;
     let (connect, end) = ipc::kernel_pair().map_err(LoadError::Map)?;
+
     let rights = Rights::READ | Rights::WRITE;
-    let mut grants = [(end, rights), (end, rights)];
-    let count = match device {
-        Some(device) => {
-            grants[1] = (device, rights);
-            2
-        }
-        None => 1,
+    let image = ProgramImage::Elf(&image);
+    let spawned = match device {
+        Some(device) => process::spawn_with_args(image, &[(end, rights), (device, rights)], b""),
+        None => process::spawn_with_args(image, &[(end, rights)], b""),
     };
-    let spawned = process::spawn_with_args(
-        ProgramImage::Elf(&image),
-        grants.get(..count).unwrap_or(&[]),
-        b"",
-    );
     // The service holds its own reference now (or the spawn failed).
-    let _ = objects::close_kernel_handle(end);
-    let started = spawned.and_then(|process| match process::start(process) {
-        Ok(()) => Ok(process),
-        Err(error) => {
-            let _ = process::close(process);
-            Err(LoadError::Map(error))
-        }
-    });
-    match started {
+    process::close_quietly(end);
+
+    match spawned.and_then(process::start_owned) {
         Ok(process) => {
-            RUNNING.lock()[service.index()] = Some(Running { process, connect });
+            *RUNNING.lock().entry(service) = Some(Running { process, connect });
             Ok(true)
         }
         Err(error) => {
-            let _ = objects::close_kernel_handle(connect);
+            process::close_quietly(connect);
             Err(error)
         }
     }
@@ -128,32 +129,31 @@ pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
 
 /// The service's connect endpoint, while it runs.
 pub(crate) fn connect(service: Service) -> Option<Handle> {
-    RUNNING.lock()[service.index()]
-        .as_ref()
-        .map(|running| running.connect)
+    let mut running = RUNNING.lock();
+    let running = running.entry(service).as_ref()?;
+    Some(running.connect)
 }
 
 /// Reports and closes every service that has ended.
-/// Lock order: `RUNNING`, then `OBJECTS` (inside `try_wait`).
 pub(crate) fn reap() {
     for service in Service::ALL {
-        let (running, ended) = {
-            let mut guard = RUNNING.lock();
-            let slot = &mut guard[service.index()];
-            let ended = match slot
-                .as_ref()
-                .map(|running| process::try_wait(running.process))
-            {
-                Some(Ok(Some(result))) => result,
-                _ => continue,
-            };
-            let Some(running) = slot.take() else {
-                continue;
-            };
-            (running, ended)
-        };
-        report_end(service, running, ended);
+        if let Some((running, ended)) = take_ended(service) {
+            report_end(service, running, ended);
+        }
     }
+}
+
+/// Removes `service` from the running set if its process has finished.
+/// Lock order: `RUNNING`, then `OBJECTS` (inside `try_wait`).
+fn take_ended(service: Service) -> Option<(Running, UserReturn)> {
+    let mut running_services = RUNNING.lock();
+    let entry = running_services.entry(service);
+    let running = entry.as_ref()?;
+    let Ok(Some(ended)) = process::try_wait(running.process) else {
+        return None;
+    };
+
+    entry.take().map(|running| (running, ended))
 }
 
 fn report_end(service: Service, running: Running, ended: UserReturn) {
@@ -173,7 +173,9 @@ fn report_end(service: Service, running: Running, ended: UserReturn) {
 /// it, and its endpoints with it.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn stop(service: Service) -> Result<(), AxiomError> {
-    let running = RUNNING.lock()[service.index()]
+    let running = RUNNING
+        .lock()
+        .entry(service)
         .take()
         .ok_or(AxiomError::NotFound)?;
     objects::close_kernel_handle(running.connect)?;
@@ -183,7 +185,7 @@ pub(crate) fn stop(service: Service) -> Result<(), AxiomError> {
 /// The service's process handle (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn process(service: Service) -> Option<Handle> {
-    RUNNING.lock()[service.index()]
-        .as_ref()
-        .map(|running| running.process)
+    let mut running = RUNNING.lock();
+    let running = running.entry(service).as_ref()?;
+    Some(running.process)
 }

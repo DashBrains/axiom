@@ -1,5 +1,5 @@
 //! Running user code: the user-window layout, the user stack, and the ring-0
-//! stack pool (ADR 0009, ADR 0011, ADR 0012; invariants U1–U12).
+//! stack pool (invariants U1–U12).
 //!
 //! Processes are created by `process::create`, and their threads run under
 //! the scheduler on their own ring-0 stacks; syscalls are in `syscall`.
@@ -8,7 +8,9 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use abi::{AxiomError, user};
 #[cfg(feature = "qemu-test")]
-use abi::{Handle, ObjectKind, Rights};
+use abi::{Handle, Rights};
+#[cfg(feature = "qemu-test")]
+use handle_table::Access;
 
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
@@ -19,7 +21,8 @@ use crate::arch::ring3::UserReturn;
 use crate::arch::ring3::programs::{self, Program};
 #[cfg(feature = "qemu-test")]
 use crate::console;
-use crate::memory;
+use crate::memory::frame::FRAME_BYTES;
+use crate::memory::{self, UserMapping};
 #[cfg(feature = "qemu-test")]
 use crate::objects;
 #[cfg(feature = "qemu-test")]
@@ -29,7 +32,7 @@ use crate::process::{self, ProgramImage, loader::LoadError};
 #[cfg(feature = "qemu-test")]
 pub(crate) const CODE_BASE: u64 = user::WINDOW_START + 0x40_0000;
 /// Top of the user stack (read + write, no-execute), shared with user code
-/// and host tools through the ABI (ADR 0015).
+/// and host tools through the ABI.
 pub(crate) const STACK_TOP: u64 = abi::process::STACK_TOP;
 /// Mapped user stack pages; the page below them stays unmapped as a guard.
 pub(crate) const STACK_PAGES: u64 = abi::process::STACK_PAGES;
@@ -108,29 +111,31 @@ pub(crate) fn kernel_stacks_in_use() -> u32 {
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the
 /// address space `root`, leaving the page below it unmapped as a guard (U2),
-/// with `args` copied to its top (ADR 0015). Returns the arguments' address,
-/// which is 16-byte aligned and is also the initial stack pointer.
+/// with `args` copied to its top. Returns the arguments' address, which is
+/// 16-byte aligned and is also the initial stack pointer.
 pub(crate) fn map_stack(root: u64, args: &[u8]) -> Result<u64, AxiomError> {
     if args.len() > abi::process::MAX_ARGS {
         return Err(AxiomError::InvalidArgument);
     }
+
     let reserved = args.len().next_multiple_of(16);
     let address = STACK_TOP - reserved as u64;
     for page in 1..=STACK_PAGES {
-        memory::map_user_page(
+        let mapping = UserMapping {
             root,
-            STACK_TOP - page * user::PAGE_SIZE,
-            UserPage::Data,
-            |bytes| {
-                if page == 1 {
-                    let offset = user::PAGE_SIZE as usize - reserved;
-                    if let Some(slot) = bytes.get_mut(offset..offset + args.len()) {
-                        slot.copy_from_slice(args);
-                    }
+            virt: STACK_TOP - page * user::PAGE_SIZE,
+            kind: UserPage::Data,
+        };
+        memory::map_user_page(mapping, |bytes| {
+            if page == 1 {
+                let offset = FRAME_BYTES - reserved;
+                if let Some(slot) = bytes.get_mut(offset..offset + args.len()) {
+                    slot.copy_from_slice(args);
                 }
-            },
-        )?;
+            }
+        })?;
     }
+
     Ok(address)
 }
 
@@ -142,7 +147,12 @@ pub(crate) fn map_embedded(root: u64) -> Result<u64, AxiomError> {
     if image.len() as u64 > user::PAGE_SIZE {
         return Err(AxiomError::InvalidArgument);
     }
-    memory::map_user_page(root, CODE_BASE, UserPage::Code, |bytes| {
+    let mapping = UserMapping {
+        root,
+        virt: CODE_BASE,
+        kind: UserPage::Code,
+    };
+    memory::map_user_page(mapping, |bytes| {
         if let Some(code) = bytes.get_mut(..image.len()) {
             code.copy_from_slice(image);
         }
@@ -163,9 +173,7 @@ impl UserContext {
         Self { process }
     }
 
-    /// A process with the embedded test programs mapped at `CODE_BASE`
-    /// (test kernels only).
-    #[cfg(feature = "qemu-test")]
+    /// A process with the embedded test programs mapped at `CODE_BASE`.
     pub(crate) fn new() -> Result<Self, AxiomError> {
         let process = process::spawn(ProgramImage::Embedded, &[]).map_err(|error| match error {
             LoadError::Map(error) => error,
@@ -175,7 +183,6 @@ impl UserContext {
     }
 
     /// Delegates the kernel console into the process with `rights`.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn delegate_console(&mut self, rights: Rights) -> Result<Handle, AxiomError> {
         let console = objects::boot_handles().ok_or(AxiomError::Busy)?.console;
         process::delegate_into(self.process, console, rights)
@@ -201,32 +208,23 @@ impl UserContext {
     }
 
     /// Closes a handle in the process's table.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
         process::close_in(self.process, handle)
     }
 
     /// Inserts a handle of any kind and rights to the object behind the
     /// kernel handle `source` (tests only).
-    #[cfg(feature = "qemu-test")]
-    pub(crate) fn grant(
-        &mut self,
-        kind: ObjectKind,
-        rights: Rights,
-        source: Handle,
-    ) -> Result<Handle, AxiomError> {
-        process::grant_in(self.process, kind, rights, source)
+    pub(crate) fn grant(&mut self, access: Access, source: Handle) -> Result<Handle, AxiomError> {
+        process::grant_in(self.process, access, source)
     }
 
     /// Runs an embedded test program (test kernels only).
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn run(self, program: Program, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
         self.run_at(CODE_BASE + programs::offset(program), args)
     }
 
     /// Runs the program from `rip` with `args` in `rdi`, `rsi`, `rdx`, `rcx`
     /// until it exits or faults. The process is destroyed when this returns.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn run_at(self, rip: u64, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
         process::configure(self.process, rip, args)?;
         process::wait(self.process)
@@ -255,14 +253,12 @@ impl UserContext {
     }
 
     /// Effective user access to `virt` in this process's address space.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn user_access(&self, virt: u64) -> Option<UserAccess> {
         let root = process::address_space_root(self.process).ok()?;
         memory::user_access(root, virt)
     }
 
     /// Root of this process's address space.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn root(&self) -> Option<u64> {
         process::address_space_root(self.process).ok()
     }
@@ -279,7 +275,7 @@ impl Drop for UserContext {
     }
 }
 
-/// Runs the embedded M7 hello program with a WRITE-only console handle
+/// Runs the embedded hello program with a WRITE-only console handle
 /// (test kernels only).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn run_hello() -> Result<UserReturn, AxiomError> {

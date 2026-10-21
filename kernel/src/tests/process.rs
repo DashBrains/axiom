@@ -1,4 +1,4 @@
-//! `test-process`: process, thread, and address-space objects (M9).
+//! `test-process`: process, thread, and address-space objects.
 //!
 //! - Spawning and destroying programs 50 times (including a faulting program
 //!   and a loader-rejected image each cycle) leaves every count at its
@@ -9,6 +9,12 @@
 //! - Stale process and thread handles and ids fail after destruction.
 //! - Rights cannot escalate across spawn.
 //! - The kernel, as parent, waits for and retrieves exit statuses.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
 
 use abi::{AxiomError, Rights};
 

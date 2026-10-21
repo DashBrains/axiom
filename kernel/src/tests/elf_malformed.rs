@@ -2,7 +2,13 @@
 //! rejected by the loader before anything is mapped, and the kernel keeps
 //! running the valid image afterwards. The boot-time installer rejects
 //! malformed archives without creating anything, and skips a malformed
-//! program inside a valid archive (M12).
+//! program inside a valid archive.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
 
 use alloc::vec::Vec;
 
@@ -15,6 +21,8 @@ use crate::console::println;
 use crate::filesystem;
 use crate::memory;
 use crate::process::loader::{self, InstallError, LoadError};
+
+use super::to_usize;
 
 const PROGRAM_HEADERS_OFFSET: usize = 32;
 const PROGRAM_HEADER_SIZE: usize = 56;
@@ -29,6 +37,7 @@ pub(super) fn run() {
     let mut check = |name: &str, corrupt: &dyn Fn(&mut Vec<u8>), expected: ElfError| {
         let mut copy = image.to_vec();
         corrupt(&mut copy);
+
         let before = memory::stats().expect("memory stats");
         assert_eq!(
             loader::run_image(&copy),
@@ -45,6 +54,7 @@ pub(super) fn run() {
             ),
             "{name}: something was allocated or mapped"
         );
+
         rejected += 1;
         println!("elf-malformed: {name} rejected as {expected:?} ok");
     };
@@ -107,6 +117,7 @@ fn archives(image: &[u8]) -> usize {
         ),
     ];
     corruptions[0].1[0] = b'X';
+
     for (name, bytes, expected) in &corruptions {
         let before = filesystem::usage();
         assert_eq!(
@@ -115,6 +126,7 @@ fn archives(image: &[u8]) -> usize {
             "{name}"
         );
         assert_eq!(filesystem::usage(), before, "{name}: nothing was created");
+
         rejected += 1;
         println!("elf-malformed: archive with {name} rejected as {expected:?} ok");
     }
@@ -127,6 +139,7 @@ fn archives(image: &[u8]) -> usize {
             rejected: 1
         })
     );
+
     let found = |name: &str| {
         filesystem::with_fs(|fs| {
             let root = vfs::FileSystem::root(fs);
@@ -139,29 +152,31 @@ fn archives(image: &[u8]) -> usize {
     println!(
         "elf-malformed: an archive's malformed program is skipped, the valid one installed ok"
     );
+
     assert_eq!(
         loader::install(&good, b"test-bin"),
         Err(InstallError::FileSystem(AxiomError::AlreadyExists))
     );
     filesystem::check().expect("consistent tree");
+
     rejected
 }
 
-fn first_load_header(image: &[u8]) -> usize {
-    let table = read_u64(image, PROGRAM_HEADERS_OFFSET) as usize;
+/// The offsets of the image's `PT_LOAD` program headers, in order.
+fn load_headers(image: &[u8]) -> impl Iterator<Item = usize> {
+    let table = to_usize(read_u64(image, PROGRAM_HEADERS_OFFSET));
+
     (0..16)
-        .map(|index| table + index * PROGRAM_HEADER_SIZE)
-        .find(|&at| read_u32(image, at) == PT_LOAD)
-        .expect("a PT_LOAD header")
+        .map(move |index| table + index * PROGRAM_HEADER_SIZE)
+        .filter(move |&at| read_u32(image, at) == PT_LOAD)
+}
+
+fn first_load_header(image: &[u8]) -> usize {
+    load_headers(image).next().expect("a PT_LOAD header")
 }
 
 fn nth_load_vaddr(image: &[u8], n: usize) -> u64 {
-    let table = read_u64(image, PROGRAM_HEADERS_OFFSET) as usize;
-    let at = (0..16)
-        .map(|index| table + index * PROGRAM_HEADER_SIZE)
-        .filter(|&at| read_u32(image, at) == PT_LOAD)
-        .nth(n)
-        .expect("enough PT_LOAD headers");
+    let at = load_headers(image).nth(n).expect("enough PT_LOAD headers");
     read_u64(image, at + 16)
 }
 

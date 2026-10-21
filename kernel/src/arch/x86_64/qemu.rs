@@ -4,8 +4,9 @@
 //! to this port. `tools/test-serial.sh` attaches the device at
 //! `iobase=0xf4,iosize=0x04`.
 
+use x86_64::instructions::port::Port;
+
 use super::halt_forever;
-use super::port::outl;
 
 const ISA_DEBUG_EXIT_PORT: u16 = 0xF4;
 
@@ -26,6 +27,7 @@ pub(crate) fn exit(code: ExitCode) -> ! {
     // SAFETY: test images run only under tools/test-serial.sh, which maps
     // isa-debug-exit at this port; the write terminates the VM and touches no
     // guest memory. Without the device, x86 ignores writes to unused ports.
-    unsafe { outl(ISA_DEBUG_EXIT_PORT, code as u32) };
+    unsafe { Port::<u32>::new(ISA_DEBUG_EXIT_PORT).write(code as u32) };
+
     halt_forever()
 }

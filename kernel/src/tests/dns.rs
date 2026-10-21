@@ -17,6 +17,12 @@
 //! - **Leaks:** stopping the service closes its clients' channels, and
 //!   every count returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights};
 use net_protocol::{DhcpCounters, DhcpState, DnsCounters, Problem, Request, ResolveReply, Status};
 
@@ -25,7 +31,8 @@ use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    ADDRESS, PATIENCE, PEER, config, connected, encode, idle, ping, reply, resolve, wait_configured,
+    ADDRESS, Echo, PATIENCE, PEER, config, connected, encode, idle, ping, reply, resolve,
+    wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -36,11 +43,9 @@ pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("dns");
 
-    c.expect(
-        "the network service starts with the device",
-        services::start(Service::Network).map_err(|_| ()),
-        Ok(true),
-    );
+    c.check("the network service starts with the device")
+        .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
+
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
@@ -50,40 +55,37 @@ pub(super) fn run() {
         dhcp(&mut c, &mut p, ch);
         lookups(&mut c, &mut p, ch);
         refusals(&mut c, &mut p, ch);
-        clients(&mut c, &mut p, entry, ch);
+        clients(&mut c, &mut p, ch);
         counters(&mut c, &mut p, ch);
         renewal(&mut c, &mut p, ch);
 
         services::stop(Service::Network).expect("stop");
-        c.expect(
-            "stopping the service closes its clients' channels",
-            reply(&mut p, ch).map(|_| ()),
-            Err(AxiomError::PeerClosed),
-        );
+        c.check("stopping the service closes its clients' channels")
+            .equals(reply(&mut p, ch).map(|_| ()), Err(AxiomError::PeerClosed));
     }
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     c.finish();
 }
 
 fn dhcp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let reply = wait_configured(p, ch);
 
-    c.expect(
-        "DHCP gives the address, prefix, router, DNS and DHCP servers, and lease",
-        (
-            reply.state,
-            reply.address,
-            reply.prefix,
-            reply.router,
-            reply.dns,
-            reply.server,
-            reply.lease,
-        ),
-        (DhcpState::Bound, ADDRESS, 24, PEER, PEER, PEER, LEASE),
-    );
-    c.expect(
-        "in one exchange",
+    c.check("DHCP gives the address, prefix, router, DNS and DHCP servers, and lease")
+        .equals(
+            (
+                reply.state,
+                reply.address,
+                reply.prefix,
+                reply.router,
+                reply.dns,
+                reply.server,
+                reply.lease,
+            ),
+            (DhcpState::Bound, ADDRESS, 24, PEER, PEER, PEER, LEASE),
+        );
+    c.check("in one exchange").equals(
         reply.dhcp,
         DhcpCounters {
             discovers: 1,
@@ -93,11 +95,20 @@ fn dhcp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             ..DhcpCounters::default()
         },
     );
-    c.expect(
-        "and the address works: the peer answers a ping",
-        ping(p, ch, PEER, 1, b"x").status,
-        Status::Ok,
-    );
+    c.check("and the address works: the peer answers a ping")
+        .equals(
+            ping(
+                p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 1,
+                    data: b"x",
+                },
+            )
+            .status,
+            Status::Ok,
+        );
 }
 
 /// What a lookup is checked on.
@@ -108,42 +119,35 @@ fn found(reply: ResolveReply) -> (Status, [u8; 4], bool) {
 fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let first = resolve(p, ch, "peer.axiom.test");
 
-    c.expect(
-        "a name resolves, with its TTL",
-        (found(first), first.ttl),
-        ((Status::Ok, PEER, false), 60),
-    );
-    c.expect(
-        "a second lookup, in another case, comes from the cache",
-        found(resolve(p, ch, "Peer.AXIOM.test")),
-        (Status::Ok, PEER, true),
-    );
-    c.expect(
-        "a CNAME is followed to its address",
+    c.check("a name resolves, with its TTL")
+        .equals((found(first), first.ttl), ((Status::Ok, PEER, false), 60));
+    c.check("a second lookup, in another case, comes from the cache")
+        .equals(
+            found(resolve(p, ch, "Peer.AXIOM.test")),
+            (Status::Ok, PEER, true),
+        );
+    c.check("a CNAME is followed to its address").equals(
         found(resolve(p, ch, "alias.axiom.test")),
         (Status::Ok, PEER, false),
     );
-    c.expect(
-        "a response with another ID is ignored, and the right one taken",
-        found(resolve(p, ch, "mismatch.axiom.test")),
-        (Status::Ok, [10, 0, 2, 40], false),
-    );
+    c.check("a response with another ID is ignored, and the right one taken")
+        .equals(
+            found(resolve(p, ch, "mismatch.axiom.test")),
+            (Status::Ok, [10, 0, 2, 40], false),
+        );
     let short = resolve(p, ch, "short.axiom.test");
 
-    c.expect(
-        "a 1-second answer",
+    c.check("a 1-second answer").equals(
         (found(short), short.ttl),
         ((Status::Ok, [10, 0, 2, 30], false), 1),
     );
-    c.expect(
-        "is cached for its TTL",
+    c.check("is cached for its TTL").equals(
         found(resolve(p, ch, "short.axiom.test")),
         (Status::Ok, [10, 0, 2, 30], true),
     );
 
     idle(150);
-    c.expect(
-        "and asked for again once it expires",
+    c.check("and asked for again once it expires").equals(
         found(resolve(p, ch, "short.axiom.test")),
         (Status::Ok, [10, 0, 2, 30], false),
     );
@@ -152,43 +156,42 @@ fn lookups(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let failure = |reply: ResolveReply| (reply.status, reply.problem);
 
-    c.expect(
-        "a name that does not exist, one without an address, and a failing server",
-        [
-            failure(resolve(p, ch, "nope.axiom.test")),
-            failure(resolve(p, ch, "empty.axiom.test")),
-            failure(resolve(p, ch, "servfail.axiom.test")),
-        ],
-        [
-            (Status::NotFound, Problem::None),
-            (Status::NoAddress, Problem::None),
-            (Status::ServerFailure, Problem::None),
-        ],
-    );
-    c.expect(
-        "truncated, oversized, and compression-loop responses are refused",
-        [
-            failure(resolve(p, ch, "truncated.axiom.test")),
-            failure(resolve(p, ch, "oversized.axiom.test")),
-            failure(resolve(p, ch, "cyclic.axiom.test")),
-        ],
-        [
-            (Status::BadResponse, Problem::Truncated),
-            (Status::BadResponse, Problem::Oversized),
-            (Status::BadResponse, Problem::Malformed),
-        ],
-    );
+    c.check("a name that does not exist, one without an address, and a failing server")
+        .equals(
+            [
+                failure(resolve(p, ch, "nope.axiom.test")),
+                failure(resolve(p, ch, "empty.axiom.test")),
+                failure(resolve(p, ch, "servfail.axiom.test")),
+            ],
+            [
+                (Status::NotFound, Problem::None),
+                (Status::NoAddress, Problem::None),
+                (Status::ServerFailure, Problem::None),
+            ],
+        );
+    c.check("truncated, oversized, and compression-loop responses are refused")
+        .equals(
+            [
+                failure(resolve(p, ch, "truncated.axiom.test")),
+                failure(resolve(p, ch, "oversized.axiom.test")),
+                failure(resolve(p, ch, "cyclic.axiom.test")),
+            ],
+            [
+                (Status::BadResponse, Problem::Truncated),
+                (Status::BadResponse, Problem::Oversized),
+                (Status::BadResponse, Problem::Malformed),
+            ],
+        );
 
     let start = clock::ticks();
     let silent = resolve(p, ch, "silent.axiom.test");
-    c.expect(
-        "a server that never answers times out (after three sends)",
-        (silent.status, clock::ticks() - start >= 300),
-        (Status::TimedOut, true),
-    );
+    c.check("a server that never answers times out (after three sends)")
+        .equals(
+            (silent.status, clock::ticks() - start >= 300),
+            (Status::TimedOut, true),
+        );
 
-    c.expect(
-        "invalid names are refused without a query",
+    c.check("invalid names are refused without a query").equals(
         [
             resolve(p, ch, "a..b").status,
             resolve(p, ch, "under_score.test").status,
@@ -199,7 +202,7 @@ fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     );
 }
 
-fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
+fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (mut p2, handles) = Proxy::new(&[(
         services::connect(Service::Network).expect("entry"),
         Rights::WRITE,
@@ -209,19 +212,19 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
         timeout: 200,
         name: b"silent.axiom.test",
     };
+
     p.send(ch, &encode(&slow), &[]).expect("send");
 
-    c.expect(
-        "a lookup waiting on a silent server does not hold up another client's",
-        (
-            found(resolve(&mut p2, ch2, "alias.axiom.test")),
-            p.wait_any(&[ch], 0),
-        ),
-        ((Status::Ok, PEER, true), Err(AxiomError::TimedOut)),
-    );
+    c.check("a lookup waiting on a silent server does not hold up another client's")
+        .equals(
+            (
+                found(resolve(&mut p2, ch2, "alias.axiom.test")),
+                p.wait_any(&[ch], 0),
+            ),
+            ((Status::Ok, PEER, true), Err(AxiomError::TimedOut)),
+        );
 
-    c.expect(
-        "and it times out on its own",
+    c.check("and it times out on its own").equals(
         reply(p, ch)
             .ok()
             .and_then(|bytes| ResolveReply::decode(&bytes))
@@ -231,12 +234,10 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
 
     p2.close(ch2).expect("close");
     drop(p2);
-    let _ = entry;
 }
 
 fn counters(c: &mut Checks, p: &mut Proxy, ch: Handle) {
-    c.expect(
-        "every DNS counter is exact",
+    c.check("every DNS counter is exact").equals(
         config(p, ch).dns_counters,
         DnsCounters {
             // peer, alias, mismatch, short twice, the six failures, and
@@ -267,14 +268,14 @@ fn renewal(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         idle(50);
     };
 
-    c.expect(
-        "the lease is renewed at T1, and the address kept",
-        (
-            renewed.state,
-            renewed.address,
-            renewed.dhcp.renewals,
-            renewed.remaining > LEASE / 2,
-        ),
-        (DhcpState::Bound, ADDRESS, 1, true),
-    );
+    c.check("the lease is renewed at T1, and the address kept")
+        .equals(
+            (
+                renewed.state,
+                renewed.address,
+                renewed.dhcp.renewals,
+                renewed.remaining > LEASE / 2,
+            ),
+            (DhcpState::Bound, ADDRESS, 1, true),
+        );
 }

@@ -30,7 +30,7 @@ pub(crate) fn page_fault(addr: u64) -> ! {
 /// fault, which runs on its IST stack.
 #[cfg(feature = "test-double-fault")]
 pub(crate) fn overflow_stack() -> ! {
-    #[allow(unconditional_recursion)]
+    #[expect(unconditional_recursion, reason = "the test is the stack overflow")]
     fn recurse(depth: u64) -> u64 {
         let frame = core::hint::black_box([depth; 32]);
         recurse(depth + 1) + frame[0]

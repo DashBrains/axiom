@@ -6,3 +6,5 @@ allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true
 # Any bool parameter is a flag; use an enum or split the function.
 max-fn-params-bools = 0
+# Over three parameters (clippy counts `self`) take a named struct instead.
+too-many-arguments-threshold = 3

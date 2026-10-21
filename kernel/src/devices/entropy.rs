@@ -1,5 +1,4 @@
-//! The entropy source (M24, ADR 0028): RDRAND, when the CPU has it.
-//! `random` reports it.
+//! The entropy source: RDRAND, when the CPU has it. `random` reports it.
 //!
 //! Bytes pass through as the CPU gives them: there is no pool, no mixing,
 //! and no fallback. A CPU without RDRAND has no source (`Unavailable`),
@@ -42,7 +41,9 @@ pub(crate) fn fill(buffer: &mut [u8]) -> Result<(), EntropyError> {
     }
     for chunk in buffer.chunks_mut(8) {
         let bytes = value()?.to_le_bytes();
-        chunk.copy_from_slice(bytes.get(..chunk.len()).unwrap_or(&[]));
+        for (target, source) in chunk.iter_mut().zip(bytes) {
+            *target = source;
+        }
     }
     Ok(())
 }

@@ -79,3 +79,6 @@ test-http = ["qemu-test", "dep:net-protocol"]
 test-clock = ["qemu-test", "dep:net-protocol"]
 test-https = ["qemu-test", "dep:net-protocol"]
 test-route = ["qemu-test", "dep:net-protocol"]
+
+[lints]
+workspace = true

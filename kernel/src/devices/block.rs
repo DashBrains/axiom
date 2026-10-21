@@ -1,5 +1,5 @@
-//! The block device: binds the first modern VirtIO block
-//! PCI function and serves polled, bounded requests from kernel code.
+//! The block device: binds the first modern VirtIO block PCI function and
+//! serves polled, bounded requests from kernel code.
 //!
 //! - **Binding:** only vendor `0x1af4`, device `0x1042` (modern
 //!   virtio-blk). The boot disk sits on another controller (AHCI under
@@ -61,10 +61,6 @@ pub(crate) enum BlockError {
     /// A device was found but could not be set up.
     Setup(SetupError),
     /// The device is not the data disk; writes are refused (D5).
-    #[cfg_attr(
-        not(feature = "qemu-test"),
-        allow(dead_code, reason = "made by `write`")
-    )]
     NotWritable,
     Driver(virtio_blk::Error),
 }
@@ -157,16 +153,19 @@ pub(super) fn probe() -> Result<Info, BlockError> {
         .find(|f| f.vendor_id == VIRTIO_VENDOR && f.device_id == VIRTIO_BLK_MODERN)
         .copied()
         .ok_or(BlockError::NoDevice)?;
+
     let regions = super::with_config(|config| regions(config, function.address, 8))
         .ok_or(BlockError::NoDevice)?
         .map_err(BlockError::Setup)?;
     let pages = dma_pages().map_err(|error| BlockError::Setup(SetupError::Memory(error)))?;
+
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into
     // the DMA window), permanent and owned by this driver alone; `phys` is
     // the address the device uses (no IOMMU).
     let mut driver =
         unsafe { VirtioBlk::new(regions, pages, TickDeadline::new) }.map_err(BlockError::Driver)?;
     let id = driver.device_id().map_err(BlockError::Driver)?;
+
     let block = Block {
         address: function.address,
         writable: is_data_disk(&id),
@@ -175,6 +174,7 @@ pub(super) fn probe() -> Result<Info, BlockError> {
     };
     let info = describe(&block);
     *BLOCK.lock() = Some(block);
+
     Ok(info)
 }
 
@@ -182,10 +182,12 @@ pub(super) fn probe() -> Result<Info, BlockError> {
 fn dma_pages() -> Result<Pages, MemoryError> {
     let queue = dma_page()?;
     let header = dma_page()?;
+
     let mut data = [queue; DATA_PAGES];
     for slot in &mut data {
         *slot = dma_page()?;
     }
+
     Ok(Pages {
         queue,
         header,
@@ -250,24 +252,42 @@ pub(crate) fn flush() -> Result<(), BlockError> {
 }
 
 /// Resets and re-initializes the device after a failure.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(dead_code, reason = "only test kernels reset the device")
+)]
 pub(crate) fn reinitialize() -> Result<(), BlockError> {
     with_block(|block| block.driver.reinitialize().map_err(BlockError::Driver))
 }
 
-/// Overrides the data-disk decision (test kernels: exercises the write
-/// gate with the one device QEMU has).
+/// Makes the device refuse writes, as if it were not the data disk (test
+/// kernels: exercises the write gate with the one device QEMU has).
 #[cfg(feature = "test-block")]
-pub(crate) fn set_writable(writable: bool) {
+pub(crate) fn make_read_only() {
     if let Some(block) = BLOCK.lock().as_mut() {
-        block.writable = writable;
+        block.writable = false;
     }
 }
 
-/// Makes every write fail, or work again (test kernels).
+/// Makes the device accept writes, as if it were the data disk (test
+/// kernels).
+#[cfg(feature = "test-block")]
+pub(crate) fn make_writable() {
+    if let Some(block) = BLOCK.lock().as_mut() {
+        block.writable = true;
+    }
+}
+
+/// Makes every write fail until [`restore_writes`] (test kernels).
 #[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
-pub(crate) fn fail_writes(fail: bool) {
-    FAIL_WRITES.store(fail, core::sync::atomic::Ordering::Relaxed);
+pub(crate) fn fail_writes() {
+    FAIL_WRITES.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Makes writes work again after [`fail_writes`] (test kernels).
+#[cfg(any(feature = "test-fat-write", feature = "test-edit"))]
+pub(crate) fn restore_writes() {
+    FAIL_WRITES.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// A one-sector request of any type without the range check (test kernels).

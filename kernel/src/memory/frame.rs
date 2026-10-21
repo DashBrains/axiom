@@ -2,7 +2,10 @@
 
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 
-pub(crate) const FRAME_SIZE: u64 = 4096;
+/// Bytes in a frame, as a length.
+pub(crate) const FRAME_BYTES: usize = 4096;
+/// Bytes in a frame, as an address offset.
+pub(crate) const FRAME_SIZE: u64 = FRAME_BYTES as u64;
 /// Freed frames kept for reuse. A free beyond this is refused (the frame
 /// leaks), which the statistics report; it never corrupts ownership.
 const FREE_CAPACITY: usize = 1024;
@@ -128,12 +131,13 @@ impl FrameAllocator {
     }
 
     fn is_usable(&self, start: u64) -> bool {
+        let Some(end) = start.checked_add(FRAME_SIZE) else {
+            return false;
+        };
         let inside = self.regions.iter().any(|region| {
-            region.kind == MemoryRegionKind::Usable
-                && region.start <= start
-                && start + FRAME_SIZE <= region.end
+            region.kind == MemoryRegionKind::Usable && region.start <= start && end <= region.end
         });
-        inside && !self.overlaps_reserved(start)
+        inside && !self.overlaps_reserved(start, end)
     }
 
     fn allocate_fresh(&mut self) -> Option<Frame> {
@@ -144,7 +148,7 @@ impl FrameAllocator {
                 && end <= region.end
             {
                 self.next = end;
-                if !self.overlaps_reserved(start) {
+                if !self.overlaps_reserved(start, end) {
                     self.allocated += 1;
                     return Some(Frame { start });
                 }
@@ -173,8 +177,8 @@ impl FrameAllocator {
         self.allocated
     }
 
-    fn overlaps_reserved(&self, start: u64) -> bool {
-        let end = start + FRAME_SIZE;
+    /// Whether `[start, end)` touches any region that is not `Usable`.
+    fn overlaps_reserved(&self, start: u64, end: u64) -> bool {
         self.regions.iter().any(|region| {
             region.kind != MemoryRegionKind::Usable && region.start < end && start < region.end
         })

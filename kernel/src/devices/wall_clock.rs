@@ -1,5 +1,5 @@
-//! The wall clock (M24, ADR 0028): the CMOS real-time clock, read once at
-//! boot, plus the timer ticks since. `time` reports it.
+//! The wall clock: the CMOS real-time clock, read once at boot, plus the
+//! timer ticks since. `time` reports it.
 //!
 //! The clock is whatever the machine (under QEMU, the host) set. There is
 //! no NTP, and ticks follow emulated time under TCG, so it drifts.
@@ -24,8 +24,10 @@ static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn init() -> Result<Civil, cmos_rtc::Error> {
     let reading = cmos_rtc::read_settled(arch::cmos::read)?;
     let (civil, seconds) = cmos_rtc::decode(&reading)?;
+
     BOOT_TICKS.store(clock::ticks(), Ordering::Relaxed);
     BOOT_SECONDS.store(seconds, Ordering::Release);
+
     Ok(civil)
 }
 
@@ -42,10 +44,12 @@ pub(crate) fn now() -> Option<u64> {
     if HIDDEN.load(Ordering::Acquire) {
         return None;
     }
+
     let seconds = BOOT_SECONDS.load(Ordering::Acquire);
     if seconds == NONE {
         return None;
     }
+
     let elapsed = clock::ticks().saturating_sub(BOOT_TICKS.load(Ordering::Relaxed));
     Some(seconds.saturating_add(elapsed / u64::from(arch::TICK_HZ)))
 }

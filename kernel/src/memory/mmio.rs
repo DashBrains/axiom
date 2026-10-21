@@ -2,6 +2,7 @@
 //! a dedicated kernel window, and bounds-checked volatile access to them.
 
 use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
+use crate::arch::paging::DevicePage;
 
 /// The MMIO window: level-4 entry 510, 2 GiB in (the heap is at its start,
 /// the ring-0 stack pool 1 GiB in, the DMA window 3 GiB in).
@@ -42,11 +43,13 @@ pub(crate) fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
 
     let virt = MMIO_BASE + memory.mmio_pages * FRAME_SIZE;
     for page in 0..pages {
-        memory.page_table.map_mmio_page(
-            virt + page * FRAME_SIZE,
-            phys + page * FRAME_SIZE,
-            &mut memory.frames,
-        )?;
+        let device_page = DevicePage {
+            virt: virt + page * FRAME_SIZE,
+            phys: phys + page * FRAME_SIZE,
+        };
+        memory
+            .page_table
+            .map_mmio_page(device_page, &mut memory.frames)?;
         memory.mmio_pages += 1;
     }
     Ok(MmioRange { virt, len })

@@ -7,7 +7,7 @@
 //! 15, to read the in-service register), and they cannot nest because
 //! interrupt gates keep interrupts disabled.
 
-use super::port::{inb, outb};
+use x86_64::instructions::port::Port;
 
 const MASTER_COMMAND: u16 = 0x20;
 const MASTER_DATA: u16 = 0x21;
@@ -52,13 +52,8 @@ pub(super) unsafe fn init() {
     ];
 
     for (port, value) in steps {
-        // SAFETY: the caller guarantees exclusive, interrupt-free access to
-        // the PICs; this is the standard ICW1–ICW4 sequence plus masks, and
-        // port 0x80 writes are a harmless delay.
-        unsafe {
-            outb(port, value);
-            outb(IO_WAIT_PORT, 0);
-        }
+        write(port, value);
+        write(IO_WAIT_PORT, 0);
     }
 }
 
@@ -66,17 +61,14 @@ pub(super) unsafe fn init() {
 ///
 /// # Safety
 ///
-/// Call only from an IRQ handler, for an `irq` the PIC has in service. The
-/// handler of a spurious IRQ 15 acknowledges only the cascade line (IRQ 2).
+/// Call only from an IRQ handler (interrupts disabled, so no other PIC access
+/// interleaves), for an `irq` the PIC has in service. The handler of a
+/// spurious IRQ 15 acknowledges only the cascade line (IRQ 2).
 pub(super) unsafe fn end_of_interrupt(irq: u8) {
-    // SAFETY: the caller is `irq`'s handler, which runs with interrupts
-    // disabled, so no other PIC access interleaves.
-    unsafe {
-        if irq >= 8 {
-            outb(SLAVE_COMMAND, OCW2_END_OF_INTERRUPT);
-        }
-        outb(MASTER_COMMAND, OCW2_END_OF_INTERRUPT);
+    if irq >= 8 {
+        write(SLAVE_COMMAND, OCW2_END_OF_INTERRUPT);
     }
+    write(MASTER_COMMAND, OCW2_END_OF_INTERRUPT);
 }
 
 /// Whether `irq` is really in service. For IRQ 7 and IRQ 15, `false` means
@@ -92,10 +84,24 @@ pub(super) unsafe fn in_service(irq: u8) -> bool {
         (SLAVE_COMMAND, irq - 8)
     };
 
-    // SAFETY: interrupts are disabled (caller contract); OCW3 selects the
-    // in-service register for the following read and changes nothing else.
-    unsafe {
-        outb(command, OCW3_READ_IN_SERVICE);
-        inb(command) & (1 << bit) != 0
-    }
+    write(command, OCW3_READ_IN_SERVICE);
+    read(command) & (1 << bit) != 0
+}
+
+/// Writes one PIC register, or the delay port.
+fn write(port: u16, value: u8) {
+    // SAFETY: ports 0x20/0x21 and 0xA0/0xA1 are the master and slave 8259's
+    // command and data registers, programmed only by this module, whose
+    // callers are `init` and IRQ handlers with interrupts disabled; port
+    // 0x80 is the unused POST-code port. The writes touch no memory.
+    unsafe { Port::<u8>::new(port).write(value) };
+}
+
+/// Reads a PIC command register: the in-service register, once OCW3 has
+/// selected it.
+fn read(port: u16) -> u8 {
+    // SAFETY: ports 0x20 and 0xA0 are the 8259's command registers, read
+    // only from IRQ handlers with interrupts disabled; the read touches no
+    // memory.
+    unsafe { Port::<u8>::new(port).read() }
 }

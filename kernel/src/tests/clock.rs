@@ -17,8 +17,15 @@
 //!   identifiers.
 //! - **Leaks:** every count returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, syscall, user};
 use alloc::vec::Vec;
+use net_protocol::{SEED, SeedReply, SeedSource, VERSION};
 
 use crate::arch;
 use crate::console::println;
@@ -29,6 +36,8 @@ use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{ask, connected, idle};
 use crate::tests::proxy::{DATA, MAILBOX, Proxy};
+
+use super::to_usize;
 
 /// The harness's `-rtc base=2024-02-29T12:00:00`.
 const PINNED: u64 = 1_709_208_000;
@@ -53,8 +62,15 @@ pub(super) fn run() {
         no_random(&mut c, &mut p);
     }
     drop(p);
-    seed(&mut c, present);
-    c.expect("every count is back at its baseline", counts(), baseline);
+
+    let source = if present {
+        SeedSource::Entropy
+    } else {
+        SeedSource::Predictable
+    };
+    seed(&mut c, source);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
 
     println!(
         "test clock: {} checks passed ({})",
@@ -67,36 +83,33 @@ fn time(c: &mut Checks, p: &mut Proxy) {
     let seen = p.call(syscall::TIME, [0; 5]);
     let kernel = wall_clock::now();
 
-    c.expect(
-        "time from ring 3 is the kernel's clock, at or after the pinned time",
-        seen.map(|seconds| {
-            let close = kernel.is_some_and(|kernel| kernel.abs_diff(seconds) <= 1);
-            (close, (PINNED..=PINNED + BOOT_BOUND).contains(&seconds))
-        }),
-        Ok((true, true)),
-    );
+    c.check("time from ring 3 is the kernel's clock, at or after the pinned time")
+        .equals(
+            seen.map(|seconds| {
+                let close = kernel.is_some_and(|kernel| kernel.abs_diff(seconds) <= 1);
+                (close, (PINNED..=PINNED + BOOT_BOUND).contains(&seconds))
+            }),
+            Ok((true, true)),
+        );
 
     let before = p.call(syscall::TIME, [0; 5]);
     idle(300);
     let after = p.call(syscall::TIME, [0; 5]);
-    c.expect(
-        "after 300 ticks, time has advanced 3 seconds (4 if a tick passed between)",
-        before.and_then(|before| after.map(|after| (3..=4).contains(&(after - before)))),
-        Ok(true),
-    );
+    c.check("after 300 ticks, time has advanced 3 seconds (4 if a tick passed between)")
+        .equals(
+            before.and_then(|before| after.map(|after| (3..=4).contains(&(after - before)))),
+            Ok(true),
+        );
 
     let fresh = cmos_rtc::read_settled(arch::cmos::read)
         .and_then(|reading| cmos_rtc::decode(&reading))
         .map(|(_, seconds)| seconds);
     let now = p.call(syscall::TIME, [0; 5]).unwrap_or(0);
-    let drift = fresh.map(|fresh| now as i64 - fresh as i64);
+    let drift = fresh.map(|fresh| now.cast_signed() - fresh.cast_signed());
 
     println!("clock: time() minus a fresh CMOS reading: {drift:?} s");
-    c.expect(
-        "a fresh CMOS reading agrees within 2 seconds",
-        drift.map(|drift| drift.abs() <= 2),
-        Ok(true),
-    );
+    c.check("a fresh CMOS reading agrees within 2 seconds")
+        .equals(drift.map(|drift| drift.abs() <= 2), Ok(true));
 }
 
 /// `random(pointer, length)` from ring 3.
@@ -120,34 +133,37 @@ fn untouched(p: &Proxy, at: u64, length: usize) -> bool {
 }
 
 fn random(c: &mut Checks, p: &mut Proxy) {
-    let max = syscall::MAX_RANDOM as usize;
+    let max = to_usize(syscall::MAX_RANDOM);
     mark(p, DATA, max);
+
     let first = call_random(p, DATA, syscall::MAX_RANDOM).map(|_| read(p, DATA, max));
     let second = call_random(p, DATA, syscall::MAX_RANDOM).map(|_| read(p, DATA, max));
 
-    c.expect(
-        "random fills 256 bytes, and two fills differ",
-        first.and_then(|first| {
-            second.map(|second| first != second && first.iter().any(|&b| b != PATTERN))
-        }),
-        Ok(true),
-    );
+    c.check("random fills 256 bytes, and two fills differ")
+        .equals(
+            first.and_then(|first| {
+                second.map(|second| first != second && first.iter().any(|&b| b != PATTERN))
+            }),
+            Ok(true),
+        );
 
-    c.expect(
-        "a length of 0 is nothing, and over 256 is refused",
-        (
-            call_random(p, DATA, 0),
-            call_random(p, DATA, syscall::MAX_RANDOM + 1),
-        ),
-        (Ok(0), Err(AxiomError::InvalidArgument)),
-    );
+    c.check("a length of 0 is nothing, and over 256 is refused")
+        .equals(
+            (
+                call_random(p, DATA, 0),
+                call_random(p, DATA, syscall::MAX_RANDOM + 1),
+            ),
+            (Ok(0), Err(AxiomError::InvalidArgument)),
+        );
 
     // The partly mapped buffer: 8 mapped bytes, then the unmapped page.
     let partial = UNMAPPED - 8;
     mark(p, partial, 8);
 
-    c.expect(
+    c.check(
         "unmapped, read-only, kernel, and partly mapped buffers are refused, with nothing written",
+    )
+    .equals(
         (
             [
                 call_random(p, user::WINDOW_START, 8),
@@ -162,67 +178,57 @@ fn random(c: &mut Checks, p: &mut Proxy) {
 
     mark(p, DATA, 16);
     entropy::fail_next(entropy::RETRIES);
-    c.expect(
-        "a source with nothing ready for 10 attempts is Busy, with nothing written",
-        (call_random(p, DATA, 16), untouched(p, DATA, 16)),
-        (Err(AxiomError::Busy), true),
-    );
+    c.check("a source with nothing ready for 10 attempts is Busy, with nothing written")
+        .equals(
+            (call_random(p, DATA, 16), untouched(p, DATA, 16)),
+            (Err(AxiomError::Busy), true),
+        );
 
     entropy::fail_next(entropy::RETRIES - 1);
-    c.expect(
-        "9 failed attempts are retried, and the 10th fills the buffer",
-        (call_random(p, DATA, 8), untouched(p, DATA, 8)),
-        (Ok(8), false),
-    );
+    c.check("9 failed attempts are retried, and the 10th fills the buffer")
+        .equals(
+            (call_random(p, DATA, 8), untouched(p, DATA, 8)),
+            (Ok(8), false),
+        );
     entropy::fail_next(0);
 }
 
 fn no_random(c: &mut Checks, p: &mut Proxy) {
     mark(p, DATA, 256);
-    c.expect(
-        "without RDRAND, random is Unavailable for every length, with nothing written",
-        (
-            [
-                call_random(p, DATA, 0),
-                call_random(p, DATA, 1),
-                call_random(p, DATA, syscall::MAX_RANDOM),
-            ],
-            call_random(p, DATA, syscall::MAX_RANDOM + 1),
-            untouched(p, DATA, 256),
-        ),
-        (
-            [Err(AxiomError::Unavailable); 3],
-            Err(AxiomError::InvalidArgument),
-            true,
-        ),
-    );
+    c.check("without RDRAND, random is Unavailable for every length, with nothing written")
+        .equals(
+            (
+                [
+                    call_random(p, DATA, 0),
+                    call_random(p, DATA, 1),
+                    call_random(p, DATA, syscall::MAX_RANDOM),
+                ],
+                call_random(p, DATA, syscall::MAX_RANDOM + 1),
+                untouched(p, DATA, 256),
+            ),
+            (
+                [Err(AxiomError::Unavailable); 3],
+                Err(AxiomError::InvalidArgument),
+                true,
+            ),
+        );
 }
 
 /// The network service's identifiers come from `random` when it works.
-fn seed(c: &mut Checks, present: bool) {
-    use net_protocol::{SEED, SeedReply, SeedSource, VERSION};
-
-    c.expect(
-        "the network service starts",
-        services::start(Service::Network).map_err(|_| ()),
-        Ok(true),
-    );
+fn seed(c: &mut Checks, want: SeedSource) {
+    c.check("the network service starts")
+        .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
     let (mut net, handles) = Proxy::new(&[(entry, abi::Rights::WRITE)]);
     let channel = connected(&mut net, handles[0]).expect("connect");
     let reply = ask(&mut net, channel, &[VERSION, SEED]).expect("seed");
-    let want = if present {
-        SeedSource::Entropy
-    } else {
-        SeedSource::Predictable
-    };
 
-    c.expect(
-        "the network service reports where its identifiers come from",
-        SeedReply::decode(&reply).map(|reply| reply.source),
-        Some(want),
-    );
+    c.check("the network service reports where its identifiers come from")
+        .equals(
+            SeedReply::decode(&reply).map(|reply| reply.source),
+            Some(want),
+        );
 
     net.close(channel).expect("close");
     drop(net);

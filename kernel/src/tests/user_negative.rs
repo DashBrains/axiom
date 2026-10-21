@@ -2,7 +2,10 @@
 //! contained ring-3 fault. Each check runs a fresh
 //! user context; the kernel must survive all of them.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
+use handle_table::Access;
 
 use crate::arch::ring3::programs::Program;
 use crate::arch::ring3::{self, FaultKind, UserReturn};
@@ -69,10 +72,12 @@ fn handles(c: &mut Checks) {
     assert_eq!(
         probe(
             context,
-            syscall::WRITE,
-            stale.to_raw().into(),
-            CODE_BASE,
-            MESSAGE_LEN
+            [
+                syscall::WRITE,
+                stale.to_raw().into(),
+                CODE_BASE,
+                MESSAGE_LEN
+            ]
         ),
         status(AxiomError::InvalidHandle)
     );
@@ -81,18 +86,14 @@ fn handles(c: &mut Checks) {
     let mut context = UserContext::new().expect("context");
     let task = context
         .grant(
-            ObjectKind::Task,
-            Rights::READ | Rights::WRITE,
+            Access::new(ObjectKind::Task, Rights::READ | Rights::WRITE),
             objects::boot_handles().expect("boot handles").shell,
         )
         .expect("grant");
     assert_eq!(
         probe(
             context,
-            syscall::WRITE,
-            task.to_raw().into(),
-            CODE_BASE,
-            MESSAGE_LEN
+            [syscall::WRITE, task.to_raw().into(), CODE_BASE, MESSAGE_LEN]
         ),
         status(AxiomError::WrongKind)
     );
@@ -119,10 +120,7 @@ fn handles(c: &mut Checks) {
         assert_eq!(
             probe(
                 context,
-                syscall::WRITE,
-                kernel_handle.to_raw().into(),
-                CODE_BASE,
-                8
+                [syscall::WRITE, kernel_handle.to_raw().into(), CODE_BASE, 8]
             ),
             status(AxiomError::InvalidHandle)
         );
@@ -136,13 +134,13 @@ fn handles(c: &mut Checks) {
     let mut context = UserContext::new().expect("context");
     context.delegate_console(Rights::WRITE).expect("delegate");
     assert_eq!(
-        probe(context, syscall::WRITE, 1 << 40, CODE_BASE, MESSAGE_LEN),
+        probe(context, [syscall::WRITE, 1 << 40, CODE_BASE, MESSAGE_LEN]),
         status(AxiomError::InvalidHandle)
     );
     c.pass("handle value wider than 32 bits");
 
     assert_eq!(
-        probe(UserContext::new().expect("context"), 99, 0, 0, 0),
+        probe(UserContext::new().expect("context"), [99, 0, 0, 0]),
         status(AxiomError::InvalidArgument)
     );
     c.pass("unknown syscall");
@@ -283,21 +281,14 @@ fn write_with(rights: Rights, pointer: u64, length: u64) -> Result<UserReturn, A
     let console: Handle = context.delegate_console(rights)?;
     probe(
         context,
-        syscall::WRITE,
-        console.to_raw().into(),
-        pointer,
-        length,
+        [syscall::WRITE, console.to_raw().into(), pointer, length],
     )
 }
 
-fn probe(
-    context: UserContext,
-    number: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-) -> Result<UserReturn, AxiomError> {
-    context.run(Program::Probe, [number, a0, a1, a2])
+/// Runs the probe program, which makes one syscall with `registers`: the
+/// number, then its three arguments.
+fn probe(context: UserContext, registers: [u64; 4]) -> Result<UserReturn, AxiomError> {
+    context.run(Program::Probe, registers)
 }
 
 fn run_program(program: Program, argument: u64) -> Result<UserReturn, AxiomError> {

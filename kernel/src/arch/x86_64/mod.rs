@@ -1,6 +1,6 @@
-//! x86_64 support: port I/O, COM1 serial output, descriptor tables, exception
-//! and IRQ handlers, the PIC/PIT timer, paging, interrupt control, halting,
-//! the CMOS registers and RDRAND, and QEMU test exit.
+//! x86_64 support: COM1 serial output, descriptor tables, exception and IRQ
+//! handlers, the PIC/PIT timer, paging, interrupt control, halting, the CMOS
+//! registers and RDRAND, and QEMU test exit.
 
 pub(crate) mod cmos;
 mod gdt;
@@ -9,7 +9,6 @@ pub(crate) mod paging;
 pub(super) mod pci_config;
 mod pic;
 mod pit;
-mod port;
 #[cfg(feature = "qemu-test")]
 pub(crate) mod qemu;
 pub(crate) mod rdrand;
@@ -27,7 +26,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts as cpu_interrupts;
+use x86_64::instructions::port::Port;
 use x86_64::instructions::tables::lidt;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use pit::TICK_HZ;
@@ -42,10 +43,9 @@ pub(crate) fn init() {
 }
 
 /// Makes any x87 instruction raise #NM and any SSE/AVX instruction raise
-/// #UD, so no thread can keep SIMD state the scheduler does not save (ADR
-/// 0012). Faults from ring 3 are contained (U8).
+/// #UD, so no thread can keep SIMD state the scheduler does not save. Faults
+/// from ring 3 are contained (U8).
 fn disable_simd() {
-    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
     // SAFETY: the kernel is built for x86_64-unknown-none (soft-float, no
     // SSE), so ring 0 never uses x87 or SIMD state; only ring-3 programs that
     // try to use it are affected, and their faults are contained.
@@ -54,10 +54,21 @@ fn disable_simd() {
             flags.insert(Cr0Flags::EMULATE_COPROCESSOR);
             flags.remove(Cr0Flags::MONITOR_COPROCESSOR);
         });
+    }
+
+    // SAFETY: as above: clearing the SSE enables in CR4 only affects ring 3.
+    unsafe {
         Cr4::update(|flags| {
             flags.remove(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
         });
     }
+}
+
+/// A pointer to the kernel-chosen canonical virtual address `address`.
+/// Dereferencing it is up to the caller; an address in the non-canonical
+/// hole is sign-extended into the nearest canonical one.
+pub(crate) fn pointer_at<T>(address: u64) -> *mut T {
+    VirtAddr::new_truncate(address).as_mut_ptr()
 }
 
 /// Loads `root` into CR3.
@@ -80,11 +91,12 @@ pub(crate) fn start_timer() {
         return;
     }
     // SAFETY: `init` disabled interrupts and nothing has enabled them yet;
-    // the swap above makes this the only PIC/PIT programming ever done.
-    unsafe {
-        pic::init();
-        pit::init();
-    }
+    // the swap above makes this the only PIC programming ever done.
+    unsafe { pic::init() };
+
+    // SAFETY: as above, for the PIT.
+    unsafe { pit::init() };
+
     cpu_interrupts::enable();
 }
 
@@ -125,32 +137,48 @@ const I8042_PULSE_RESET: u8 = 0xFE;
 /// with status 0.
 pub(crate) fn reboot() -> ! {
     cpu_interrupts::disable();
-    // SAFETY: nothing else in the kernel drives the 8042 controller. Polling
-    // its status and writing the reset command touch no memory; the wait is
-    // bounded in case the controller is absent (reads as 0xFF).
-    unsafe {
-        for _ in 0..0x1_0000 {
-            if port::inb(I8042_STATUS_COMMAND) & I8042_INPUT_BUFFER_FULL == 0 {
-                break;
-            }
+    pulse_reset_line();
+    triple_fault()
+}
+
+/// Asks the 8042 controller to pulse the CPU reset line, then gives the
+/// reset time to take effect.
+fn pulse_reset_line() {
+    let mut controller = Port::<u8>::new(I8042_STATUS_COMMAND);
+
+    // The wait is bounded in case the controller is absent (reads as 0xFF).
+    for _ in 0..0x1_0000 {
+        // SAFETY: port 0x64 is the 8042's status register, driven only by
+        // `reboot`; reading it touches no memory.
+        let status = unsafe { controller.read() };
+        if status & I8042_INPUT_BUFFER_FULL == 0 {
+            break;
         }
-        port::outb(I8042_STATUS_COMMAND, I8042_PULSE_RESET);
     }
+
+    // SAFETY: port 0x64 is the 8042's command register, and the pulse-reset
+    // command only resets the CPU; it touches no memory.
+    unsafe { controller.write(I8042_PULSE_RESET) };
+
     for _ in 0..0x10_0000 {
         core::hint::spin_loop();
     }
+}
 
+/// Resets the CPU with an empty IDT and a breakpoint, which has no handler
+/// and escalates to a triple fault.
+fn triple_fault() -> ! {
     let empty = DescriptorTablePointer {
         limit: 0,
         base: VirtAddr::zero(),
     };
-    // SAFETY: interrupts are off and this path never returns. With an empty
-    // IDT, the breakpoint cannot be delivered, which escalates to a triple
-    // fault, which resets the CPU; no memory is accessed through the table.
-    unsafe {
-        lidt(&empty);
-        asm!("int3", options(nomem, nostack));
-    }
+
+    // SAFETY: interrupts are off and this path never returns; the empty
+    // table is only ever consulted to find the (missing) handler, so no
+    // memory is accessed through it.
+    unsafe { lidt(&empty) };
+    cpu_interrupts::int3();
+
     halt_forever()
 }
 

@@ -1,5 +1,5 @@
 //! Preemptive round-robin scheduling of user threads and the kernel thread
-//! (M10; ADR 0012; invariants S1–S7).
+//! (invariants S1–S7).
 //!
 //! There are nine threads: one per ring-0 stack slot for user threads, plus
 //! the kernel thread (the boot context, which runs the cooperative executor
@@ -23,11 +23,11 @@ use object_arena::ObjectId;
 use spin::Mutex;
 
 use crate::arch::ring3::{self, UserEntry, UserReturn};
+use crate::process::usermode;
+use crate::{arch, console};
 
 pub(crate) mod clock;
 pub(crate) mod task;
-use crate::process::usermode;
-use crate::{arch, console};
 
 const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
 const KERNEL_THREAD: usize = USER_THREADS;
@@ -40,10 +40,10 @@ pub(crate) enum Block {
     Input,
     /// Until the tick count reaches this value.
     Until(u64),
-    /// Until the user thread in this slot has finished (`wait`; M12).
+    /// Until the user thread in this slot has finished (`wait`).
     Child(usize),
     /// Until a channel endpoint it waits on gets a message or loses its
-    /// peer (`receive`, `wait_any`; M17, M18), or the tick count reaches
+    /// peer (`receive`, `wait_any`), or the tick count reaches
     /// `deadline` (`u64::MAX`: never). The channel sets the slot's wake
     /// flag.
     Message { deadline: u64 },
@@ -67,7 +67,7 @@ struct Slot {
     /// Address-space root to activate for this thread.
     root: u64,
     /// Has blocked in a console `read`: the console input belongs to this
-    /// thread until its slot is freed (reaped or killed; ADR 0012).
+    /// thread until its slot is freed (reaped or killed).
     console_reader: bool,
 }
 
@@ -96,7 +96,7 @@ static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
-/// Per thread: a channel woke it (M17). Set by senders and by a peer's
+/// Per thread: a channel woke it. Set by senders and by a peer's
 /// destruction, under the `OBJECTS` lock; read and cleared here. The flag,
 /// not the scheduler lock, carries the wakeup, so the scheduler never needs
 /// `OBJECTS` (A6), and a wake that comes before the thread blocks is kept
@@ -116,17 +116,29 @@ pub(crate) fn init(kernel_root: u64) {
     }
 }
 
-/// Makes the user thread in `slot` runnable, entering `entry` on its first
-/// switch-in.
-pub(crate) fn start(
-    slot: usize,
-    process: ObjectId,
-    root: u64,
-    entry: &UserEntry,
-) -> Result<(), AxiomError> {
+/// A user thread to make runnable.
+pub(crate) struct NewThread<'a> {
+    /// The thread's ring-0 stack slot, which is also its scheduler slot.
+    pub slot: usize,
+    pub process: ObjectId,
+    /// Root of the process's address space.
+    pub root: u64,
+    /// Where the thread enters user mode on its first switch-in.
+    pub entry: &'a UserEntry,
+}
+
+/// Makes the thread runnable in its slot.
+pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
+    let NewThread {
+        slot,
+        process,
+        root,
+        entry,
+    } = thread;
     if slot >= USER_THREADS {
         return Err(AxiomError::InvalidArgument);
     }
+
     let mut scheduler = SCHEDULER.lock();
     let target = scheduler
         .slots
@@ -135,6 +147,7 @@ pub(crate) fn start(
     if target.state != ThreadState::Free {
         return Err(AxiomError::Busy);
     }
+
     // SAFETY: the slot is free, so its ring-0 stack (mapped by
     // `usermode::init` and owned by this thread's `Thread` object) is not in
     // use by any thread.
@@ -167,7 +180,10 @@ fn load(cells: &[AtomicU64; THREADS], index: usize) -> u64 {
 }
 
 /// State of a user thread slot.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(dead_code, reason = "only the test kernels read a slot's state")
+)]
 pub(crate) fn state(slot: usize) -> ThreadState {
     SCHEDULER
         .lock()
@@ -180,13 +196,12 @@ pub(crate) fn state(slot: usize) -> ThreadState {
 pub(crate) fn reap(slot: usize) -> Option<UserReturn> {
     let mut scheduler = SCHEDULER.lock();
     let target = scheduler.slots.get_mut(slot)?;
-    match target.state {
-        ThreadState::Finished(result) => {
-            *target = FREE;
-            Some(result)
-        }
-        _ => None,
-    }
+    let ThreadState::Finished(result) = target.state else {
+        return None;
+    };
+
+    *target = FREE;
+    Some(result)
 }
 
 /// Removes a thread that is not running (its process is being destroyed),
@@ -226,13 +241,19 @@ pub(crate) fn charge_tick() {
 }
 
 /// Timer ticks the user thread in `slot` has used since it started.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(dead_code, reason = "only the test kernels read the tick count")
+)]
 pub(crate) fn ticks_charged(slot: usize) -> u64 {
     load(&TICKS_CHARGED, slot)
 }
 
 /// How many times the thread in `slot` was switched in since it started.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(dead_code, reason = "only the test kernels read the switch-in count")
+)]
 pub(crate) fn switch_ins(slot: usize) -> u64 {
     load(&SWITCH_INS, slot)
 }
@@ -355,7 +376,7 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
         }
         // The kernel thread is always runnable when it is not running.
         ThreadState::Running => index == KERNEL_THREAD,
-        _ => false,
+        ThreadState::Free | ThreadState::Blocked(_) | ThreadState::Finished(_) => false,
     }
 }
 

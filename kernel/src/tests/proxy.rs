@@ -1,4 +1,4 @@
-//! A syscall proxy for QEMU cases (M11): an embedded ring-3 program that
+//! A syscall proxy for QEMU cases: an embedded ring-3 program that
 //! makes whatever syscalls the kernel test posts to a mailbox page in its
 //! address space. Every operation therefore runs as a real syscall from
 //! ring 3, through the process's own handle table and user pointers.
@@ -6,13 +6,21 @@
 //! The kernel test writes the request and bumps the request sequence, then
 //! lets user threads run until the proxy reports the same sequence done.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights, syscall, user};
 
 use crate::arch::paging::UserPage;
 use crate::arch::ring3::programs::Program;
-use crate::memory;
+use crate::memory::{self, UserMapping};
 use crate::process::usermode::UserContext;
 use crate::scheduler;
+
+use super::to_usize;
 
 /// The mailbox page.
 pub(super) const MAILBOX: u64 = user::WINDOW_START + 0x60_0000;
@@ -23,12 +31,13 @@ pub(super) const DATA_PAGES: u64 = 3;
 pub(super) const PATH_A: u64 = DATA + DATA_PAGES * user::PAGE_SIZE;
 pub(super) const PATH_B: u64 = PATH_A + 2048;
 
-const REQUEST: usize = 0;
-const DONE: usize = 1;
-const NUMBER: usize = 2;
-const ARGS: usize = 3;
-const RAX: usize = 8;
-const RDX: usize = 9;
+/// Mailbox word indexes.
+const REQUEST: u64 = 0;
+const DONE: u64 = 1;
+const NUMBER: u64 = 2;
+const ARGS: u64 = 3;
+const RAX: u64 = 8;
+const RDX: u64 = 9;
 
 pub(super) struct Proxy {
     context: UserContext,
@@ -46,18 +55,20 @@ impl Proxy {
             .map(|&(source, rights)| context.delegate(source, rights).expect("delegate"))
             .collect();
         let root = context.root().expect("proxy address space");
+
         for page in 0..=DATA_PAGES + 1 {
-            memory::map_user_page(
+            let mapping = UserMapping {
                 root,
-                MAILBOX + page * user::PAGE_SIZE,
-                UserPage::Data,
-                |_| {},
-            )
-            .expect("map proxy page");
+                virt: MAILBOX + page * user::PAGE_SIZE,
+                kind: UserPage::Data,
+            };
+            memory::map_user_page(mapping, |_| {}).expect("map proxy page");
         }
+
         context
             .start(Program::Proxy, [MAILBOX, 0, 0, 0])
             .expect("start proxy");
+
         (
             Self {
                 context,
@@ -68,14 +79,14 @@ impl Proxy {
         )
     }
 
-    fn word(&self, index: usize) -> u64 {
+    fn word(&self, index: u64) -> u64 {
         let mut value = [0u8; 8];
-        self.read(MAILBOX + index as u64 * 8, &mut value);
+        self.read(MAILBOX + index * 8, &mut value);
         u64::from_le_bytes(value)
     }
 
-    fn set_word(&mut self, index: usize, value: u64) {
-        self.write(MAILBOX + index as u64 * 8, &value.to_le_bytes());
+    fn set_word(&mut self, index: u64, value: u64) {
+        self.write(MAILBOX + index * 8, &value.to_le_bytes());
     }
 
     /// Makes syscall `number` with up to five arguments from ring 3.
@@ -89,20 +100,18 @@ impl Proxy {
     pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
         self.sequence += 1;
         self.set_word(NUMBER, number);
-        for (index, arg) in args.into_iter().enumerate() {
-            self.set_word(ARGS + index, arg);
+        for (index, arg) in (ARGS..).zip(args) {
+            self.set_word(index, arg);
         }
         self.set_word(REQUEST, self.sequence);
     }
 
     /// Whether the posted syscall has returned.
-    #[allow(dead_code, reason = "used by some test cases only")]
     pub(super) fn done(&self) -> bool {
         self.word(DONE) == self.sequence
     }
 
     /// The proxy process's scheduler slot.
-    #[allow(dead_code, reason = "used by some test cases only")]
     pub(super) fn slot(&self) -> usize {
         self.context.slot().expect("proxy slot")
     }
@@ -133,8 +142,8 @@ impl Proxy {
     /// Copies `bytes` into the proxy's memory at `virt` (any page span).
     pub(super) fn write(&mut self, mut virt: u64, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let within = (virt % user::PAGE_SIZE) as usize;
-            let take = bytes.len().min(user::PAGE_SIZE as usize - within);
+            let within = page_offset(virt);
+            let take = bytes.len().min(to_usize(user::PAGE_SIZE) - within);
             let (now, rest) = bytes.split_at(take);
             memory::with_user_page(self.root, virt, |page| {
                 page[within..within + take].copy_from_slice(now);
@@ -148,8 +157,8 @@ impl Proxy {
     /// Copies the proxy's memory at `virt` into `out`.
     pub(super) fn read(&self, mut virt: u64, mut out: &mut [u8]) {
         while !out.is_empty() {
-            let within = (virt % user::PAGE_SIZE) as usize;
-            let take = out.len().min(user::PAGE_SIZE as usize - within);
+            let within = page_offset(virt);
+            let take = out.len().min(to_usize(user::PAGE_SIZE) - within);
             let (now, rest) = out.split_at_mut(take);
             memory::with_user_page(self.root, virt, |page| {
                 now.copy_from_slice(&page[within..within + take]);
@@ -166,7 +175,8 @@ impl Proxy {
         (at, path.len() as u64)
     }
 
-    /// Starts the program in `file` with `grants` and `args` (ADR 0015).
+    /// Starts the program in `file` with `grants` and `args`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn spawn(
         &mut self,
         file: Handle,
@@ -179,6 +189,7 @@ impl Proxy {
         }
         self.write(PATH_B, &records);
         self.write(PATH_A, args);
+
         let raw_handle = self.call(
             syscall::SPAWN,
             [
@@ -189,9 +200,7 @@ impl Proxy {
                 args.len() as u64,
             ],
         )?;
-        Ok(Handle::from_raw(
-            u32::try_from(raw_handle).expect("32-bit handle"),
-        ))
+        Ok(handle_from(raw_handle))
     }
 
     /// Blocks in `wait` until the process ends.
@@ -214,6 +223,7 @@ impl Proxy {
 
     // Typed wrappers for the file syscalls.
 
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn open(
         &mut self,
         dir: Handle,
@@ -223,6 +233,7 @@ impl Proxy {
         self.open_bytes(dir, path.as_bytes(), flags)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn open_bytes(
         &mut self,
         dir: Handle,
@@ -230,8 +241,8 @@ impl Proxy {
         flags: u64,
     ) -> Result<Handle, AxiomError> {
         let (pointer, length) = self.path(PATH_A, path);
-        let raw = self.call(syscall::OPEN, [raw(dir), pointer, length, flags, 0])?;
-        Ok(Handle::from_raw(u32::try_from(raw).expect("32-bit handle")))
+        let opened = self.call(syscall::OPEN, [raw(dir), pointer, length, flags, 0])?;
+        Ok(handle_from(opened))
     }
 
     pub(super) fn close(&mut self, handle: Handle) -> Result<(), AxiomError> {
@@ -248,10 +259,11 @@ impl Proxy {
             syscall::DUPLICATE,
             [raw(handle), u64::from(rights.bits()), 0, 0, 0],
         )?;
-        Ok(Handle::from_raw(raw_handle as u32))
+        Ok(handle_from(raw_handle))
     }
 
     /// Writes `bytes` from user memory at `at`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn write_file(
         &mut self,
         file: Handle,
@@ -263,25 +275,30 @@ impl Proxy {
     }
 
     /// Reads up to `length` bytes into user memory at `at`, and returns them.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn read_file(
         &mut self,
         file: Handle,
         at: u64,
         length: usize,
     ) -> Result<alloc::vec::Vec<u8>, AxiomError> {
-        let count = self.call(syscall::READ, [raw(file), at, length as u64, 0, 0])? as usize;
+        let count = to_usize(self.call(syscall::READ, [raw(file), at, length as u64, 0, 0])?);
         let mut bytes = alloc::vec![0; count];
         self.read(at, &mut bytes);
         Ok(bytes)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn seek(
         &mut self,
         file: Handle,
         offset: i64,
         whence: u64,
     ) -> Result<u64, AxiomError> {
-        self.call(syscall::SEEK, [raw(file), offset as u64, whence, 0, 0])
+        self.call(
+            syscall::SEEK,
+            [raw(file), offset.cast_unsigned(), whence, 0, 0],
+        )
     }
 
     pub(super) fn truncate(&mut self, file: Handle, length: u64) -> Result<(), AxiomError> {
@@ -303,7 +320,7 @@ impl Proxy {
     ) -> Result<alloc::vec::Vec<(alloc::string::String, abi::fs::NodeKind)>, AxiomError> {
         let mut entries = alloc::vec::Vec::new();
         for index in 0.. {
-            let length = self.call(syscall::READDIR, [raw(dir), index, DATA, 256, 0])? as usize;
+            let length = to_usize(self.call(syscall::READDIR, [raw(dir), index, DATA, 256, 0])?);
             if length == 0 {
                 break;
             }
@@ -319,22 +336,26 @@ impl Proxy {
         Ok(entries)
     }
 
-    fn path_call(&mut self, number: u64, dir: Handle, path: &[u8]) -> Result<(), AxiomError> {
-        let (pointer, length) = self.path(PATH_A, path);
-        self.call(number, [raw(dir), pointer, length, 0, 0])
-            .map(|_| ())
+    /// The arguments of a syscall on `path` beneath `dir`, with the path
+    /// stored in `PATH_A`.
+    fn path_args(&mut self, dir: Handle, path: &str) -> [u64; 5] {
+        let (pointer, length) = self.path(PATH_A, path.as_bytes());
+        [raw(dir), pointer, length, 0, 0]
     }
 
     pub(super) fn mkdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
-        self.path_call(syscall::MKDIR, dir, path.as_bytes())
+        let args = self.path_args(dir, path);
+        self.call(syscall::MKDIR, args).map(|_| ())
     }
 
     pub(super) fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
-        self.path_call(syscall::UNLINK, dir, path.as_bytes())
+        let args = self.path_args(dir, path);
+        self.call(syscall::UNLINK, args).map(|_| ())
     }
 
     pub(super) fn rmdir(&mut self, dir: Handle, path: &str) -> Result<(), AxiomError> {
-        self.path_call(syscall::RMDIR, dir, path.as_bytes())
+        let args = self.path_args(dir, path);
+        self.call(syscall::RMDIR, args).map(|_| ())
     }
 
     pub(super) fn sync(&mut self, handle: Handle) -> Result<(), AxiomError> {
@@ -343,14 +364,13 @@ impl Proxy {
     }
 
     /// Creates a channel; returns both endpoints.
-    #[allow(dead_code, reason = "used by some test cases only")]
     pub(super) fn channel(&mut self) -> Result<(Handle, Handle), AxiomError> {
         let (first, second) = abi::channel::split(self.call(syscall::CHANNEL, [0; 5])?);
         Ok((Handle::from_raw(first), Handle::from_raw(second)))
     }
 
     /// Sends `bytes` (from `DATA`) and `grants` (records at `PATH_B`).
-    #[allow(dead_code, reason = "used by some test cases only")]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn send(
         &mut self,
         endpoint: Handle,
@@ -378,18 +398,16 @@ impl Proxy {
 
     /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
     /// (handles), for `post`.
-    #[allow(dead_code, reason = "used by some test cases only")]
     pub(super) fn receive_args(endpoint: Handle, length: usize, handles: usize) -> [u64; 5] {
         [raw(endpoint), DATA, length as u64, PATH_B, handles as u64]
     }
 
     /// Decodes a `receive` result: the bytes and the new handles.
-    #[allow(dead_code, reason = "used by some test cases only")]
     pub(super) fn received(&self, value: u64) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>) {
         let (length, count) = abi::channel::split(value);
-        let mut bytes = alloc::vec![0u8; length as usize];
+        let mut bytes = alloc::vec![0u8; to_usize(u64::from(length))];
         self.read(DATA, &mut bytes);
-        let mut raw_handles = alloc::vec![0u8; count as usize * 4];
+        let mut raw_handles = alloc::vec![0u8; to_usize(u64::from(count)) * 4];
         self.read(PATH_B, &mut raw_handles);
         let (words, _) = raw_handles.as_chunks::<4>();
         let handles = words
@@ -400,7 +418,7 @@ impl Proxy {
     }
 
     /// Receives a message of at most `length` bytes and `handles` handles.
-    #[allow(dead_code, reason = "used by some test cases only")]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn receive(
         &mut self,
         endpoint: Handle,
@@ -454,8 +472,7 @@ impl Proxy {
         timeout: u64,
     ) -> Result<usize, AxiomError> {
         let args = self.wait_any_args(endpoints, timeout);
-        self.call(syscall::WAIT_ANY, args)
-            .map(|index| index as usize)
+        self.call(syscall::WAIT_ANY, args).map(to_usize)
     }
 
     /// Sends `frame` (from `DATA`) to the network device.
@@ -480,7 +497,7 @@ impl Proxy {
             syscall::NET_RECEIVE,
             [raw(device), DATA, length as u64, 0, 0],
         )?;
-        let mut frame = alloc::vec![0u8; count as usize];
+        let mut frame = alloc::vec![0u8; to_usize(count)];
         self.read(DATA, &mut frame);
         Ok(frame)
     }
@@ -494,6 +511,7 @@ impl Proxy {
         Ok(abi::net::Info::decode(&record).expect("a valid record"))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
     pub(super) fn rename(&mut self, dir: Handle, from: &str, to: &str) -> Result<(), AxiomError> {
         let (from_pointer, from_length) = self.path(PATH_A, from.as_bytes());
         let (to_pointer, to_length) = self.path(PATH_B, to.as_bytes());
@@ -509,9 +527,21 @@ fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
 }
 
+/// The handle a syscall returned in a result register.
+fn handle_from(value: u64) -> Handle {
+    Handle::from_raw(u32::try_from(value).expect("32-bit handle"))
+}
+
+fn page_offset(virt: u64) -> usize {
+    to_usize(virt % user::PAGE_SIZE)
+}
+
 /// A deterministic byte pattern.
 pub(super) fn pattern(length: usize, seed: u8) -> alloc::vec::Vec<u8> {
-    (0..length)
-        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed) ^ (index >> 8) as u8)
-        .collect()
+    let mut bytes = alloc::vec::Vec::with_capacity(length);
+    for index in 0..length {
+        let [low, next, ..] = index.to_le_bytes();
+        bytes.push(low.wrapping_mul(31).wrapping_add(seed) ^ next);
+    }
+    bytes
 }

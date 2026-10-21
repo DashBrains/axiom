@@ -2,6 +2,8 @@
 //! subset and never escalates, `close` invalidates, a double close fails,
 //! `yield` returns, and references return to their baseline afterwards.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use abi::{AxiomError, Rights, syscall};
 
 use crate::arch::ring3::UserReturn;

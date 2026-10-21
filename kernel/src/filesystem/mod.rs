@@ -15,7 +15,7 @@
 use abi::AxiomError;
 use fat32::{Fat32, Geometry, Mode, MountError};
 use spin::Mutex;
-use vfs::{FileSystem, Limits, Mounted, NodeId, RamFs, Usage};
+use vfs::{FileSystem, Limits, Mounted, NodeId, OpenFile, RamFs};
 
 use crate::devices::block::{self, BlockError};
 
@@ -174,13 +174,19 @@ pub(crate) fn close(node: NodeId) {
 
 /// Drops the pin of a destroyed open-file description. If anything was
 /// written through it, syncs the volume holding the file.
-pub(crate) fn close_file(node: NodeId, written: bool) -> Result<(), AxiomError> {
+pub(crate) fn close_file(description: &OpenFile) -> Result<(), AxiomError> {
     let mut fs = FS.lock();
     let Some(fs) = fs.as_mut() else {
         return Ok(());
     };
+
+    let node = description.node();
     fs.close(node);
-    if written { fs.sync(node) } else { Ok(()) }
+    if description.written() {
+        fs.sync(node)
+    } else {
+        Ok(())
+    }
 }
 
 /// Makes every completed change on the disk durable and marks it clean.
@@ -194,7 +200,7 @@ pub(crate) fn sync() -> Result<(), AxiomError> {
 }
 
 /// The mounted disk's mode and whether a write failed, if mounted.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn disk_mode() -> Option<(Mode, bool)> {
     let fs = FS.lock();
     let volume = fs.as_ref()?.second()?;
@@ -202,7 +208,7 @@ pub(crate) fn disk_mode() -> Option<(Mode, bool)> {
 }
 
 /// The mounted disk's free clusters.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn disk_free() -> Option<Result<u32, AxiomError>> {
     FS.lock().as_ref()?.second().map(Fat32::free_clusters)
 }
@@ -214,13 +220,13 @@ pub(crate) fn disk_check() -> Option<Result<fat32::Report, fat32::CheckError>> {
 }
 
 /// The RAM file system's consumption.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
-pub(crate) fn usage() -> Option<Usage> {
+#[cfg(feature = "qemu-test")]
+pub(crate) fn usage() -> Option<vfs::Usage> {
     FS.lock().as_ref().map(|fs| fs.first().usage())
 }
 
 /// The mounted disk's pins and request count, if mounted.
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+#[cfg(feature = "qemu-test")]
 pub(crate) fn disk_usage() -> Option<fat32::Usage> {
     FS.lock().as_ref()?.second().map(Fat32::usage)
 }

@@ -1,5 +1,4 @@
-//! Channel syscalls (M17, M18; ADR 0020, ADR 0021): `channel`, `send`,
-//! `receive`, and `wait_any`.
+//! Channel syscalls: `channel`, `send`, `receive`, and `wait_any`.
 //!
 //! Each validates in the usual order (U6): handles through the caller's own
 //! table (slot, generation, kind, rights), then counts and lengths, then
@@ -7,50 +6,50 @@
 //! nothing and takes no reference; a refused `receive` leaves the message
 //! queued and the caller's table as it was.
 
-use abi::channel::{ENDPOINT_RIGHTS, FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
+use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
 use abi::process::Grant;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{check_user_range, user_handle, with_own_handles};
-use crate::arch::ring3;
+use super::user_memory::{Read, UserSlice, Write};
+use super::{user_handle, with_own_handles};
 use crate::devices;
 use crate::ipc::{self, Message, Transfer};
-use crate::objects::{Object, arena_error};
+use crate::objects::{
+    Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
+};
 use crate::scheduler::{self, Block, clock};
 
+/// Bytes a handle takes in user memory.
+const HANDLE_SIZE: usize = 4;
+
 /// `channel()`: both handles in one value, the first in the low half.
-pub(crate) fn channel(caller: ObjectId) -> Result<u64, AxiomError> {
+pub(super) fn channel(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
-        let (first, second) = ipc::create_pair(arena)?;
-        // Neither endpoint was ever shared: dropping them here frees only
-        // their (empty) queues.
-        let undo =
-            |arena: &mut object_arena::Arena<Object, { crate::objects::OBJECT_CAPACITY }>| {
-                let _ = arena.release(first);
-                let _ = arena.release(second);
-            };
-        let a = match handles.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), first) {
-            Ok(handle) => handle,
-            Err(error) => {
-                undo(arena);
-                return Err(error);
-            }
-        };
-        match handles.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), second) {
-            Ok(b) => Ok(u64::from(a.to_raw()) | (u64::from(b.to_raw()) << 32)),
-            Err(error) => {
-                let _ = handles.close(a);
-                undo(arena);
-                Err(error)
-            }
-        }
+        let (first, second) = ipc::open_pair(arena, handles)?;
+        Ok(u64::from(first.to_raw()) | (u64::from(second.to_raw()) << 32))
     })
 }
 
+/// The transfers that carry an endpoint.
+fn endpoints(transfers: &[Transfer]) -> impl Iterator<Item = &Transfer> {
+    transfers
+        .iter()
+        .filter(|transfer| transfer.kind == ObjectKind::Channel)
+}
+
+/// How many endpoints `transfers` carry.
+fn carried_endpoints(transfers: &[Transfer]) -> Result<u16, AxiomError> {
+    u16::try_from(endpoints(transfers).count()).map_err(|_| AxiomError::InvalidArgument)
+}
+
 /// `send(endpoint, pointer, length, grants, grant_count)`.
-pub(crate) fn send(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn send(
     caller: ObjectId,
     endpoint: u64,
     pointer: u64,
@@ -70,26 +69,14 @@ pub(crate) fn send(
         .ok()
         .filter(|&count| count <= MAX_HANDLES)
         .ok_or(AxiomError::InvalidArgument)?;
-    if length > 0 {
-        check_user_range(pointer, length as u64, false)?;
-    }
-    let records_length = count * Grant::SIZE;
-    if records_length > 0 {
-        check_user_range(grants_pointer, records_length as u64, false)?;
-    }
-    let mut bytes = [0u8; MAX_BYTES];
-    let bytes = bytes.get_mut(..length).ok_or(AxiomError::InvalidArgument)?;
-    let mut records = [0u8; MAX_HANDLES * Grant::SIZE];
-    let records = records
-        .get_mut(..records_length)
-        .ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: both ranges were checked above to lie in the user window and
-    // be mapped user-readable in the caller's address space, which stays
-    // active and mapped for this syscall (U6, U7).
-    unsafe {
-        ring3::copy_from_user(pointer, bytes);
-        ring3::copy_from_user(grants_pointer, records);
-    }
+    let message = UserSlice::<Read>::new_unless_empty(pointer, length as u64)?;
+    let grant_records =
+        UserSlice::<Read>::new_unless_empty(grants_pointer, (count * Grant::SIZE) as u64)?;
+
+    let mut bytes_buffer = [0u8; MAX_BYTES];
+    let bytes = message.read_to(&mut bytes_buffer)?;
+    let mut records_buffer = [0u8; MAX_HANDLES * Grant::SIZE];
+    let records = grant_records.read_to(&mut records_buffer)?;
     let mut grants = [None; MAX_HANDLES];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
     for (record, grant) in records.iter().zip(grants.iter_mut()) {
@@ -98,81 +85,131 @@ pub(crate) fn send(
 
     with_own_handles(caller, |arena, handles| {
         let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))?;
-        let peer = match arena.get(id).map_err(arena_error)? {
-            Object::Channel(endpoint) => endpoint.peer(),
-            _ => return Err(AxiomError::WrongKind),
-        };
-        // Every handle is checked before any reference is taken.
-        let mut transfers = [Transfer::default(); MAX_HANDLES];
-        for (grant, transfer) in grants.iter().flatten().zip(transfers.iter_mut()) {
-            let (kind, held, object) = handles.resolve(grant.handle)?;
-            if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
-                return Err(AxiomError::AccessDenied);
-            }
-            *transfer = Transfer {
-                id: object,
-                kind,
-                rights: grant.rights,
-            };
-        }
+        let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
+
+        let transfers = resolve_transfers(handles, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
-        let carried = transfers
-            .iter()
-            .filter(|transfer| transfer.kind == ObjectKind::Channel)
-            .count();
-        match arena.get(peer) {
-            Ok(Object::Channel(peer)) if peer.queue().is_full() => return Err(AxiomError::Busy),
-            // An endpoint in a queue takes no endpoints (ADR 0021).
-            Ok(Object::Channel(peer)) if carried > 0 && peer.queued_in() > 0 => {
-                return Err(AxiomError::Busy);
-            }
-            Ok(Object::Channel(_)) => {}
-            _ => return Err(AxiomError::PeerClosed),
-        }
-        for transfer in transfers.iter().filter(|t| t.kind == ObjectKind::Channel) {
-            if transfer.id == peer {
-                // An endpoint cannot sit in its own queue.
-                return Err(AxiomError::InvalidArgument);
-            }
-            match arena.get(transfer.id).map_err(arena_error)? {
-                // Only an endpoint that holds no endpoints can travel.
-                Object::Channel(sent) if sent.holds() > 0 => return Err(AxiomError::Busy),
-                Object::Channel(_) => {}
-                _ => return Err(AxiomError::WrongKind),
-            }
-        }
-        for (taken, transfer) in transfers.iter().enumerate() {
-            if let Err(error) = arena.retain(transfer.id) {
-                // Give back the references taken so far; each object still
-                // has the sender's, so none is destroyed.
-                for earlier in transfers.iter().take(taken) {
-                    let _ = arena.release(earlier.id);
-                }
-                return Err(arena_error(error));
-            }
-        }
-        match arena.get_mut(peer) {
-            Ok(Object::Channel(peer)) => {
-                // Lengths and room were checked above, so this succeeds.
-                if peer.queue_mut().push(bytes, transfers).is_err() {
-                    return Err(AxiomError::Busy);
-                }
-                peer.adjust_holds(true, carried as u16);
-                peer.wake();
-            }
-            _ => return Err(AxiomError::PeerClosed),
-        }
-        for transfer in transfers.iter().filter(|t| t.kind == ObjectKind::Channel) {
-            if let Ok(Object::Channel(sent)) = arena.get_mut(transfer.id) {
-                sent.adjust_queued_in(true);
-            }
-        }
-        Ok(0)
+        check_room(arena, peer, transfers)?;
+        retain_all(arena, transfers)?;
+        enqueue(arena, peer, Outgoing { bytes, transfers })
     })
 }
 
+/// The handles a `send` grants, checked against the sender's table: each
+/// must hold `DUPLICATE` and every granted right. Takes no reference.
+fn resolve_transfers(
+    handles: &ProcessHandles,
+    grants: &[Option<Grant>; MAX_HANDLES],
+) -> Result<[Transfer; MAX_HANDLES], AxiomError> {
+    let mut transfers = [Transfer::default(); MAX_HANDLES];
+    for (grant, transfer) in grants.iter().flatten().zip(transfers.iter_mut()) {
+        let (kind, held, object) = handles.resolve(grant.handle)?;
+        if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
+            return Err(AxiomError::AccessDenied);
+        }
+        *transfer = Transfer {
+            id: object,
+            kind,
+            rights: grant.rights,
+        };
+    }
+
+    Ok(transfers)
+}
+
+/// Checks that `peer`'s queue can take a message carrying `transfers`.
+/// Only an endpoint that holds no endpoints can travel, an endpoint cannot
+/// sit in its own queue, and an endpoint in a queue takes no endpoints.
+fn check_room(
+    arena: &ObjectArena,
+    peer: ObjectId,
+    transfers: &[Transfer],
+) -> Result<(), AxiomError> {
+    let carried = carried_endpoints(transfers)?;
+    let queue_owner = ipc::endpoint(arena, peer).ok_or(AxiomError::PeerClosed)?;
+    if queue_owner.queue().is_full() {
+        return Err(AxiomError::Busy);
+    }
+    if carried > 0 && queue_owner.queued_in() > 0 {
+        return Err(AxiomError::Busy);
+    }
+
+    for transfer in endpoints(transfers) {
+        if transfer.id == peer {
+            return Err(AxiomError::InvalidArgument);
+        }
+        let sent = arena.get(transfer.id).map_err(arena_error)?.as_channel()?;
+        if sent.holds() > 0 {
+            return Err(AxiomError::Busy);
+        }
+    }
+
+    Ok(())
+}
+
+/// Takes a reference for each transfer, all or nothing. Every handle was
+/// checked before any reference is taken.
+fn retain_all(arena: &mut ObjectArena, transfers: &[Transfer]) -> Result<(), AxiomError> {
+    for (taken, transfer) in transfers.iter().enumerate() {
+        if let Err(error) = arena.retain(transfer.id) {
+            // Give back the references taken so far; each object still has
+            // the sender's, so none is destroyed.
+            for earlier in transfers.iter().take(taken) {
+                drop_reference(arena, earlier.id);
+            }
+            return Err(arena_error(error));
+        }
+    }
+
+    Ok(())
+}
+
+/// The bytes and handles of a message being sent.
+struct Outgoing<'a> {
+    bytes: &'a [u8],
+    transfers: &'a [Transfer],
+}
+
+/// Queues the message on `peer`, now that its room and references are
+/// checked, and marks the endpoints among its handles as queued.
+fn enqueue(
+    arena: &mut ObjectArena,
+    peer: ObjectId,
+    outgoing: Outgoing<'_>,
+) -> Result<u64, AxiomError> {
+    let Outgoing { bytes, transfers } = outgoing;
+    let carried = carried_endpoints(transfers)?;
+    let peer = ipc::endpoint_mut(arena, peer).ok_or(AxiomError::PeerClosed)?;
+    // Lengths and room were checked above, so this succeeds.
+    peer.queue_mut()
+        .push(bytes, transfers)
+        .map_err(|_| AxiomError::Busy)?;
+    peer.add_holds(carried);
+    peer.wake();
+
+    for transfer in endpoints(transfers) {
+        if let Some(sent) = ipc::endpoint_mut(arena, transfer.id) {
+            sent.enter_queue();
+        }
+    }
+    Ok(0)
+}
+
+/// A `receive` in progress: the endpoint, the waiting thread's slot, and the
+/// user buffers it fills.
+struct Receive {
+    endpoint: Handle,
+    slot: usize,
+    bytes: UserSlice<Write>,
+    handles: UserSlice<Write>,
+}
+
 /// `receive(endpoint, pointer, length, handles, handle_count)`.
-pub(crate) fn receive(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn receive(
     caller: ObjectId,
     endpoint: u64,
     pointer: u64,
@@ -188,109 +225,220 @@ pub(crate) fn receive(
         .ok()
         .filter(|&count| count <= MAX_HANDLES)
         .ok_or(AxiomError::InvalidArgument)?;
-    if length > 0 {
-        check_user_range(pointer, length, true)?;
-    }
-    let handles_length = (count * 4) as u64;
-    if handles_length > 0 {
-        check_user_range(handles_pointer, handles_length, true)?;
-    }
-    let length = usize::try_from(length).map_err(|_| AxiomError::InvalidArgument)?;
-    let slot = scheduler::current_slot();
+    let receive = Receive {
+        endpoint,
+        slot: scheduler::current_slot(),
+        bytes: UserSlice::new_unless_empty(pointer, length)?,
+        handles: UserSlice::new_unless_empty(handles_pointer, (count * HANDLE_SIZE) as u64)?,
+    };
+
     loop {
-        let taken = with_own_handles(caller, |arena, handles| {
-            let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::READ))?;
-            let (peer, front) = match arena.get(id).map_err(arena_error)? {
-                Object::Channel(endpoint) => (endpoint.peer(), endpoint.queue().front().copied()),
-                _ => return Err(AxiomError::WrongKind),
-            };
-            let Some(message) = front else {
-                if !ipc::is_live(arena, peer) {
-                    return Err(AxiomError::PeerClosed);
-                }
-                scheduler::prepare_message_wait();
-                if let Ok(Object::Channel(endpoint)) = arena.get_mut(id) {
-                    endpoint.add_waiter(slot);
-                }
-                return Ok(None);
-            };
-            if message.bytes().len() > length || message.handles().len() > count {
-                return Err(AxiomError::InvalidArgument);
-            }
-            // All or nothing: the message's references move into the table.
-            let mut received = [Handle::from_raw(0); MAX_HANDLES];
-            for (index, transfer) in message.handles().iter().enumerate() {
-                match handles.insert(Access::new(transfer.kind, transfer.rights), transfer.id) {
-                    Ok(handle) => {
-                        if let Some(slot) = received.get_mut(index) {
-                            *slot = handle;
-                        }
-                    }
-                    Err(error) => {
-                        for &handle in received.iter().take(index) {
-                            let _ = handles.close(handle);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            let carried = message
-                .handles()
-                .iter()
-                .filter(|transfer| transfer.kind == ObjectKind::Channel)
-                .count();
-            if let Ok(Object::Channel(endpoint)) = arena.get_mut(id) {
-                endpoint.queue_mut().pop();
-                endpoint.adjust_holds(false, carried as u16);
-            }
-            for transfer in message.handles() {
-                if transfer.kind == ObjectKind::Channel
-                    && let Ok(Object::Channel(moved)) = arena.get_mut(transfer.id)
-                {
-                    moved.adjust_queued_in(false);
-                }
-            }
-            Ok(Some((message, received)))
-        })?;
+        let taken = with_own_handles(caller, |arena, handles| receive.take(arena, handles))?;
         match taken {
-            Some((message, received)) => {
-                return deliver(&message, &received, pointer, handles_pointer);
-            }
+            Some((message, received)) => return receive.deliver(&message, &received),
             None => scheduler::block_current(Block::Message { deadline: u64::MAX }),
         }
     }
 }
 
-/// Copies a received message to the user buffers checked by `receive`.
-fn deliver(
+impl Receive {
+    /// Takes the first queued message and moves its handles into the
+    /// caller's table, all or nothing. With no message, registers the
+    /// caller as a waiter and returns `None`.
+    fn take(
+        &self,
+        arena: &mut ObjectArena,
+        handles: &mut ProcessHandles,
+    ) -> Result<Option<(Message, [Handle; MAX_HANDLES])>, AxiomError> {
+        let id = handles.get(
+            self.endpoint,
+            Access::new(ObjectKind::Channel, Rights::READ),
+        )?;
+        let endpoint = arena.get(id).map_err(arena_error)?.as_channel()?;
+        let peer = endpoint.peer();
+        let front = endpoint.queue().front().copied();
+
+        let Some(message) = front else {
+            if ipc::endpoint(arena, peer).is_none() {
+                return Err(AxiomError::PeerClosed);
+            }
+            scheduler::prepare_message_wait();
+            if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+                endpoint.add_waiter(self.slot);
+            }
+            return Ok(None);
+        };
+        let handle_capacity = self.handles.len() / HANDLE_SIZE;
+        if message.bytes().len() > self.bytes.len() || message.handles().len() > handle_capacity {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        let received = insert_received(handles, &message)?;
+        let carried = carried_endpoints(message.handles())?;
+        if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+            endpoint.queue_mut().pop();
+            endpoint.remove_holds(carried);
+        }
+        for transfer in endpoints(message.handles()) {
+            if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
+                moved.leave_queue();
+            }
+        }
+        Ok(Some((message, received)))
+    }
+
+    /// Copies a received message and its new handles to the user buffers.
+    /// Returns the byte count in the low half and the handle count in the
+    /// high half.
+    fn deliver(
+        &self,
+        message: &Message,
+        received: &[Handle; MAX_HANDLES],
+    ) -> Result<u64, AxiomError> {
+        let bytes = message.bytes();
+        let count = message.handles().len();
+
+        let mut encoded = [0u8; MAX_HANDLES * HANDLE_SIZE];
+        let (slots, _) = encoded.as_chunks_mut::<HANDLE_SIZE>();
+        for (handle, slot) in received.iter().take(count).zip(slots.iter_mut()) {
+            *slot = handle.to_raw().to_le_bytes();
+        }
+        let encoded = encoded
+            .get(..count * HANDLE_SIZE)
+            .ok_or(AxiomError::InvalidArgument)?;
+
+        self.bytes.write_from(bytes)?;
+        self.handles.write_from(encoded)?;
+        Ok(bytes.len() as u64 | ((count as u64) << 32))
+    }
+}
+
+/// Inserts the message's handles into the caller's table, moving the
+/// references the message owns. All or nothing.
+fn insert_received(
+    handles: &mut ProcessHandles,
     message: &Message,
-    received: &[Handle; MAX_HANDLES],
-    pointer: u64,
-    handles_pointer: u64,
-) -> Result<u64, AxiomError> {
-    let bytes = message.bytes();
-    let count = message.handles().len();
-    let mut encoded = [0u8; MAX_HANDLES * 4];
-    let (slots, _) = encoded.as_chunks_mut::<4>();
-    for (handle, slot) in received.iter().take(count).zip(slots.iter_mut()) {
-        *slot = handle.to_raw().to_le_bytes();
+) -> Result<[Handle; MAX_HANDLES], AxiomError> {
+    let mut received = [Handle::from_raw(0); MAX_HANDLES];
+    for (index, transfer) in message.handles().iter().enumerate() {
+        let access = Access::new(transfer.kind, transfer.rights);
+        match handles.insert(access, transfer.id) {
+            Ok(handle) => {
+                if let Some(slot) = received.get_mut(index) {
+                    *slot = handle;
+                }
+            }
+            Err(error) => {
+                for &handle in received.iter().take(index) {
+                    undo_insert(handles, handle);
+                }
+                return Err(error);
+            }
+        }
     }
-    let encoded = encoded
-        .get(..count * 4)
-        .ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: `receive` checked that `[pointer, pointer + length)` and
-    // `[handles_pointer, + 4 * handle_count)` are mapped user-writable in
-    // this thread's address space (U6, U7), and the message fits both.
-    unsafe {
-        ring3::copy_to_user(pointer, bytes);
-        ring3::copy_to_user(handles_pointer, encoded);
+
+    Ok(received)
+}
+
+/// The outcome of one pass over a `wait_any` set.
+enum Wait {
+    Ready(usize),
+    /// Nothing is ready; `polls_device` if the set holds the network
+    /// device, which has no interrupt to wake a waiter.
+    Pending {
+        polls_device: bool,
+    },
+}
+
+/// The handles of a `wait_any` and the slot of the waiting thread.
+struct WaitSet<'a> {
+    handles: &'a [Handle],
+    slot: usize,
+}
+
+impl WaitSet<'_> {
+    /// Checks every handle (on every pass, before anything waits), then
+    /// returns the first ready entry. When none is ready, registers the
+    /// caller as a waiter on each endpoint; otherwise withdraws it.
+    fn poll(&self, arena: &mut ObjectArena, handles: &ProcessHandles) -> Result<Wait, AxiomError> {
+        let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
+        for (&handle, id) in self.handles.iter().zip(ids.iter_mut()) {
+            let (kind, _, _) = handles.resolve(handle)?;
+            if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
+                return Err(AxiomError::WrongKind);
+            }
+            *id = handles.get(handle, Access::new(kind, Rights::READ))?;
+        }
+        let ids = ids
+            .get(..self.handles.len())
+            .ok_or(AxiomError::InvalidArgument)?;
+
+        let mut polls_device = false;
+        let mut ready = None;
+        for (index, &id) in ids.iter().enumerate() {
+            let is_ready = match arena.get(id).map_err(arena_error)? {
+                Object::Channel(endpoint) => {
+                    endpoint.has_message() || ipc::endpoint(arena, endpoint.peer()).is_none()
+                }
+                // A polled device: `NET` comes after `OBJECTS`.
+                Object::NetDevice => {
+                    polls_device = true;
+                    devices::net::ready()
+                }
+                Object::Console
+                | Object::KernelTask
+                | Object::Heap
+                | Object::Process(_)
+                | Object::Thread(_)
+                | Object::AddressSpace(_)
+                | Object::File(_)
+                | Object::Directory(_) => return Err(AxiomError::WrongKind),
+            };
+            if is_ready {
+                ready = Some(index);
+                break;
+            }
+        }
+
+        if ready.is_none() {
+            scheduler::prepare_message_wait();
+        }
+        for &id in ids {
+            let Some(endpoint) = ipc::endpoint_mut(arena, id) else {
+                continue;
+            };
+            match ready {
+                Some(_) => endpoint.remove_waiter(self.slot),
+                None => endpoint.add_waiter(self.slot),
+            }
+        }
+
+        match ready {
+            Some(index) => Ok(Wait::Ready(index)),
+            None => Ok(Wait::Pending { polls_device }),
+        }
     }
-    Ok(bytes.len() as u64 | ((count as u64) << 32))
+
+    /// Withdraws the caller as a waiter from every endpoint in the set.
+    fn withdraw(&self, arena: &mut ObjectArena, handles: &ProcessHandles) {
+        for &handle in self.handles {
+            let Ok((_, _, id)) = handles.resolve(handle) else {
+                continue;
+            };
+            if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+                endpoint.remove_waiter(self.slot);
+            }
+        }
+    }
 }
 
 /// `wait_any(handles, count, timeout)`: the index of the first endpoint
 /// with a message or without a peer.
-pub(crate) fn wait_any(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn wait_any(
     caller: ObjectId,
     pointer: u64,
     count: u64,
@@ -300,90 +448,45 @@ pub(crate) fn wait_any(
         .ok()
         .filter(|count| (1..=MAX_WAIT).contains(count))
         .ok_or(AxiomError::InvalidArgument)?;
-    check_user_range(pointer, (count * 4) as u64, false)?;
-    let mut raw = [0u8; MAX_WAIT * 4];
-    let raw = raw
-        .get_mut(..count * 4)
-        .ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: the range was checked above to lie in the user window and be
-    // mapped user-readable in the caller's address space (U6, U7).
-    unsafe { ring3::copy_from_user(pointer, raw) };
+    let source = UserSlice::<Read>::new(pointer, (count * HANDLE_SIZE) as u64)?;
+
+    let mut raw_buffer = [0u8; MAX_WAIT * HANDLE_SIZE];
+    let raw = source.read_to(&mut raw_buffer)?;
     let mut set = [Handle::from_raw(0); MAX_WAIT];
-    let (words, _) = raw.as_chunks::<4>();
+    let (words, _) = raw.as_chunks::<HANDLE_SIZE>();
     for (word, handle) in words.iter().zip(set.iter_mut()) {
         *handle = Handle::from_raw(u32::from_le_bytes(*word));
     }
-    let set = set.get(..count).ok_or(AxiomError::InvalidArgument)?;
+    let set = WaitSet {
+        handles: set.get(..count).ok_or(AxiomError::InvalidArgument)?,
+        slot: scheduler::current_slot(),
+    };
+
     let deadline = match timeout {
         FOREVER => FOREVER,
         ticks => clock::ticks().saturating_add(ticks),
     };
-    let slot = scheduler::current_slot();
     loop {
-        // Every handle is checked on every pass, before anything waits.
-        let mut polls_device = false;
-        let ready = with_own_handles(caller, |arena, handles| {
-            let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
-            for (&handle, id) in set.iter().zip(ids.iter_mut()) {
-                let (kind, _, _) = handles.resolve(handle)?;
-                if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
-                    return Err(AxiomError::WrongKind);
-                }
-                *id = handles.get(handle, Access::new(kind, Rights::READ))?;
-            }
-            let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
-            let mut ready = None;
-            for (index, &id) in ids.iter().enumerate() {
-                let now = match arena.get(id).map_err(arena_error)? {
-                    Object::Channel(endpoint) => {
-                        endpoint.has_message() || !ipc::is_live(arena, endpoint.peer())
-                    }
-                    // A polled device (M19): `NET` comes after `OBJECTS`.
-                    Object::NetDevice => {
-                        polls_device = true;
-                        devices::net::ready()
-                    }
-                    _ => return Err(AxiomError::WrongKind),
-                };
-                if now {
-                    ready = Some(index);
-                    break;
-                }
-            }
-            if ready.is_none() {
-                scheduler::prepare_message_wait();
-            }
-            for &id in ids {
-                if let Ok(Object::Channel(endpoint)) = arena.get_mut(id) {
-                    match ready {
-                        Some(_) => endpoint.remove_waiter(slot),
-                        None => endpoint.add_waiter(slot),
-                    }
-                }
-            }
-            Ok(ready)
-        })?;
-        if let Some(index) = ready {
-            return Ok(index as u64);
-        }
+        let wait = with_own_handles(caller, |arena, handles| set.poll(arena, handles))?;
+        let polls_device = match wait {
+            Wait::Ready(index) => return Ok(index as u64),
+            Wait::Pending { polls_device } => polls_device,
+        };
+
         if deadline != FOREVER && clock::ticks() >= deadline {
             with_own_handles(caller, |arena, handles| {
-                for &handle in set {
-                    if let Ok((_, _, id)) = handles.resolve(handle)
-                        && let Ok(Object::Channel(endpoint)) = arena.get_mut(id)
-                    {
-                        endpoint.remove_waiter(slot);
-                    }
-                }
+                set.withdraw(arena, handles);
                 Ok(())
             })?;
             return Err(AxiomError::TimedOut);
         }
-        // The device has no interrupt to wake a waiter: poll it again
-        // after `POLL_TICKS` (ADR 0022).
-        let wake = match polls_device {
-            true => deadline.min(clock::ticks().saturating_add(devices::net::POLL_TICKS)),
-            false => deadline,
+
+        // The device has no interrupt to wake a waiter: poll it again after
+        // `POLL_TICKS`.
+        let wake = if polls_device {
+            deadline.min(clock::ticks().saturating_add(devices::net::POLL_TICKS))
+        } else {
+            deadline
         };
         scheduler::block_current(Block::Message { deadline: wake });
     }

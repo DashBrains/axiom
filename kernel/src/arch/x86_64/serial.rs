@@ -7,7 +7,7 @@
 
 use core::fmt;
 
-use super::port::{inb, outb};
+use x86_64::instructions::port::Port;
 
 const COM1_BASE: u16 = 0x3F8;
 
@@ -49,19 +49,16 @@ impl SerialPort {
     pub(crate) unsafe fn com1() -> Self {
         let port = Self { base: COM1_BASE };
         let [divisor_low, divisor_high] = BAUD_DIVISOR.to_le_bytes();
-        // SAFETY: the caller guarantees nothing else uses COM1 during
-        // initialization; these writes only reconfigure the UART and leave its
-        // interrupts disabled.
-        unsafe {
-            port.write_reg(REG_INTERRUPT_ENABLE, 0x00);
-            port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_DLAB);
-            port.write_reg(REG_DATA, divisor_low);
-            port.write_reg(REG_INTERRUPT_ENABLE, divisor_high);
-            port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_8N1);
-            port.write_reg(REG_FIFO_CONTROL, FIFO_ENABLE_CLEAR);
-            port.write_reg(REG_MODEM_CONTROL, MODEM_DTR_RTS_OUT2);
-            port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
-        }
+
+        port.write_reg(REG_INTERRUPT_ENABLE, 0x00);
+        port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_DLAB);
+        port.write_reg(REG_DATA, divisor_low);
+        port.write_reg(REG_INTERRUPT_ENABLE, divisor_high);
+        port.write_reg(REG_LINE_CONTROL, LINE_CONTROL_8N1);
+        port.write_reg(REG_FIFO_CONTROL, FIFO_ENABLE_CLEAR);
+        port.write_reg(REG_MODEM_CONTROL, MODEM_DTR_RTS_OUT2);
+        port.write_reg(REG_INTERRUPT_ENABLE, INTERRUPT_RECEIVED_DATA);
+
         port
     }
 
@@ -93,37 +90,48 @@ impl SerialPort {
         }
     }
 
+    /// Writes formatted output. The UART cannot fail, so the only error
+    /// formatting can raise is a `Display` implementation's own, which
+    /// truncates the text and leaves nothing to recover.
+    pub(crate) fn write_args(&mut self, args: fmt::Arguments<'_>) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the UART cannot fail; only a Display impl can, and it only truncates"
+        )]
+        let _ = fmt::Write::write_fmt(self, args);
+    }
+
     /// Reads one received byte, if any. A missing UART reads as 0xFF (always
     /// "ready"), so callers must bound how many bytes they take per poll.
     pub(crate) fn try_read_byte(&mut self) -> Option<u8> {
-        // SAFETY: COM1 has been initialized (see the constructors). Reading
-        // the line status and the receive register touches no memory.
-        unsafe {
-            if inb(self.base + REG_LINE_STATUS) & LINE_STATUS_DATA_READY == 0 {
-                return None;
-            }
-            Some(inb(self.base + REG_DATA))
+        if self.read_reg(REG_LINE_STATUS) & LINE_STATUS_DATA_READY == 0 {
+            return None;
         }
+
+        Some(self.read_reg(REG_DATA))
     }
 
+    /// Waits for the transmitter to empty, then sends `byte`. A missing UART
+    /// reads as 0xFF, so the wait cannot spin forever.
     fn write_byte(&mut self, byte: u8) {
-        // SAFETY: COM1 has been initialized (see the constructors). Polling
-        // the line status and writing the data register touch no memory. A
-        // missing UART reads as 0xFF, so the loop cannot spin forever.
-        unsafe {
-            while inb(self.base + REG_LINE_STATUS) & LINE_STATUS_TX_EMPTY == 0 {
-                core::hint::spin_loop();
-            }
-            self.write_reg(REG_DATA, byte);
+        while self.read_reg(REG_LINE_STATUS) & LINE_STATUS_TX_EMPTY == 0 {
+            core::hint::spin_loop();
         }
+        self.write_reg(REG_DATA, byte);
     }
 
-    /// # Safety
-    ///
-    /// `self.base` must be a UART the caller may program.
-    unsafe fn write_reg(&self, reg: u16, value: u8) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { outb(self.base + reg, value) };
+    fn write_reg(&self, register: u16, value: u8) {
+        // SAFETY: `base` is COM1's register block, a UART no other driver
+        // uses (the constructors' contracts). A register write touches no
+        // memory.
+        unsafe { Port::<u8>::new(self.base + register).write(value) };
+    }
+
+    fn read_reg(&self, register: u16) -> u8 {
+        // SAFETY: `base` is COM1's register block, a UART no other driver
+        // uses (the constructors' contracts). A register read touches no
+        // memory.
+        unsafe { Port::<u8>::new(self.base + register).read() }
     }
 }
 

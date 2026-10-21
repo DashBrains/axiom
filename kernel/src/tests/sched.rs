@@ -1,13 +1,19 @@
-//! `test-sched`: preemptive scheduling and blocking waits (M10).
+//! `test-sched`: preemptive scheduling and blocking waits.
 //!
 //! - A spinning program does not freeze the kernel: kernel tasks keep being
 //!   polled, ticks advance, and the ELF program still runs beside it.
 //! - Two spinners started together are both charged ticks while the other is
 //!   runnable, and both finish.
 //! - A sleeping thread is not switched in until its deadline.
-//! - Exit, fault, and kill (runnable or blocked) release everything: the M9
-//!   counts return to their baseline.
+//! - Exit, fault, and kill (runnable or blocked) release everything: the
+//!   object counts return to their baseline.
 //! - `read` validation, and the SIMD policy (#UD, #NM contained).
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
 
 use abi::{AxiomError, Rights, syscall, user};
 
@@ -150,6 +156,7 @@ fn two_spinners() -> (u64, u64) {
     let second = spinner(iterations);
     let slots = [first.slot().expect("slot"), second.slot().expect("slot")];
     let mut results = [None, None];
+
     // Charges of the other spinner when the first one finished.
     let mut other_at_first_exit = None;
     wait_until(|| {
@@ -190,6 +197,7 @@ fn sleeper() -> u64 {
     let elapsed = clock::ticks() - start;
     let switch_ins = scheduler::switch_ins(slot);
     assert!(elapsed >= SLEEP_TICKS, "slept only {elapsed} ticks");
+
     // Once to start, once when the deadline passed; a timer tick before
     // the `sleep` syscall could add one more. A polled sleeper would be
     // switched in on every round of the spinner.
@@ -249,13 +257,14 @@ fn console_reader_keeps_input() {
     assert!(!scheduler::console_input_claimed(), "reaping releases it");
 }
 
-fn probe(rights: Rights, number: u64, pointer: u64, length: u64) -> UserReturn {
+/// Runs a program that makes one `read` on a console handle holding `rights`.
+fn probe_read(rights: Rights, pointer: u64, length: u64) -> UserReturn {
     let mut context = UserContext::new().expect("context");
     let console = context.delegate_console(rights).expect("delegate");
     context
         .run(
             Program::Probe,
-            [number, u64::from(console.to_raw()), pointer, length],
+            [syscall::READ, u64::from(console.to_raw()), pointer, length],
         )
         .expect("run probe")
 }
@@ -263,36 +272,34 @@ fn probe(rights: Rights, number: u64, pointer: u64, length: u64) -> UserReturn {
 fn read_validation() {
     let status = |error: AxiomError| UserReturn::Exited(u64::from(error.code()));
     let stack = usermode::STACK_TOP - 64;
+
     // Missing READ right.
     assert_eq!(
-        probe(Rights::WRITE, syscall::READ, stack, 8),
+        probe_read(Rights::WRITE, stack, 8),
         status(AxiomError::AccessDenied)
     );
+
     // Too long, unmapped, read-only (the code page), outside the window.
     assert_eq!(
-        probe(
-            Rights::READ,
-            syscall::READ,
-            stack,
-            syscall::MAX_WRITE_LEN + 1
-        ),
+        probe_read(Rights::READ, stack, syscall::MAX_WRITE_LEN + 1),
         status(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        probe(Rights::READ, syscall::READ, user::WINDOW_START, 8),
+        probe_read(Rights::READ, user::WINDOW_START, 8),
         status(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        probe(Rights::READ, syscall::READ, usermode::CODE_BASE, 8),
+        probe_read(Rights::READ, usermode::CODE_BASE, 8),
         status(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        probe(Rights::READ, syscall::READ, 0xffff_8000_0000_0000, 8),
+        probe_read(Rights::READ, 0xffff_8000_0000_0000, 8),
         status(AxiomError::InvalidArgument)
     );
+
     // An empty read returns at once; sleep(0) yields.
     assert_eq!(
-        probe(Rights::READ, syscall::READ, stack, 0),
+        probe_read(Rights::READ, stack, 0),
         UserReturn::Exited(syscall::STATUS_OK)
     );
     let context = UserContext::new().expect("context");

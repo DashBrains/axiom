@@ -18,6 +18,12 @@
 //! - **Leaks:** every count returns to its baseline once the service
 //!   stops.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights};
 use net_protocol::{ArpState, DhcpState, Status, stream};
 
@@ -25,10 +31,12 @@ use crate::process::services::{self, Service};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    ADDRESS, PEER, PEER_MAC, connected, open, ping, read_close, read_data, reply, resolve,
-    send_data, status, wait_configured,
+    ADDRESS, Destination, Echo, PEER, PEER_MAC, connected, open, ping, read_close, read_data,
+    reply, resolve, send_data, status, wait_configured,
 };
 use crate::tests::proxy::Proxy;
+
+use super::low_byte;
 
 /// The host behind the router (TEST-NET-1).
 const FAR: [u8; 4] = [192, 0, 2, 80];
@@ -39,36 +47,32 @@ pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("route");
 
-    c.expect(
-        "the network service starts with the device",
-        services::start(Service::Network).map_err(|_| ()),
-        Ok(true),
-    );
+    c.check("the network service starts with the device")
+        .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
+
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
         let ch = connected(&mut p, handles[0]).expect("connect");
         let lease = wait_configured(&mut p, ch);
 
-        c.expect(
-            "DHCP gives the router, and a DNS server off the local network",
-            (lease.state, lease.address, lease.router, lease.dns),
-            (DhcpState::Bound, ADDRESS, PEER, FAR),
-        );
+        c.check("DHCP gives the router, and a DNS server off the local network")
+            .equals(
+                (lease.state, lease.address, lease.router, lease.dns),
+                (DhcpState::Bound, ADDRESS, PEER, FAR),
+            );
 
         off_link(&mut c, &mut p, ch);
         on_link(&mut c, &mut p, ch);
         no_route(&mut c, &mut p, ch);
 
         services::stop(Service::Network).expect("stop");
-        c.expect(
-            "stopping the service closes its clients' channels",
-            reply(&mut p, ch).map(|_| ()),
-            Err(AxiomError::PeerClosed),
-        );
+        c.check("stopping the service closes its clients' channels")
+            .equals(reply(&mut p, ch).map(|_| ()), Err(AxiomError::PeerClosed));
     }
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     c.finish();
 }
 
@@ -83,16 +87,22 @@ fn arp(p: &mut Proxy, ch: Handle) -> alloc::vec::Vec<([u8; 4], ArpState)> {
 }
 
 fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
-    let reply = ping(p, ch, FAR, 1, b"through the router");
+    let reply = ping(
+        p,
+        ch,
+        Echo {
+            to: FAR,
+            seq: 1,
+            data: b"through the router",
+        },
+    );
 
-    c.expect(
-        "a ping to the far host is answered",
+    c.check("a ping to the far host is answered").equals(
         (reply.status, reply.seq, reply.matched),
         (Status::Ok, 1, true),
     );
     let after = status(p, ch);
-    c.expect(
-        "ARP asked once, for the router only",
+    c.check("ARP asked once, for the router only").equals(
         (
             after.counters.arp_requests,
             arp(p, ch),
@@ -103,82 +113,123 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
     let far = resolve(p, ch, "far.axiom.test");
     let peer = resolve(p, ch, "peer.axiom.test");
-    c.expect(
-        "lookups go to the DNS server behind the router",
-        (far.status, far.address, peer.status, peer.address),
-        (Status::Ok, FAR, Status::Ok, PEER),
-    );
+    c.check("lookups go to the DNS server behind the router")
+        .equals(
+            (far.status, far.address, peer.status, peer.address),
+            (Status::Ok, FAR, Status::Ok, PEER),
+        );
 
-    let (opened, conn) = open(p, ch, FAR, ECHO, TIMEOUT);
-    c.expect(
-        "a TCP connection to the far host opens",
-        opened.status,
-        Status::Ok,
-    );
+    let (opened, conn) = open(p, ch, Destination::new(FAR, ECHO, TIMEOUT));
+    c.check("a TCP connection to the far host opens")
+        .equals(opened.status, Status::Ok);
 
-    let data: alloc::vec::Vec<u8> = (0..2000).map(|i| (i % 253) as u8).collect();
+    let data: alloc::vec::Vec<u8> = (0..2000).map(|i| low_byte(i % 253)).collect();
     send_data(p, conn, &data);
     let (echoed, _) = read_data(p, conn, data.len());
-    c.expect(
-        "2,000 bytes come back from it exactly",
-        echoed == data,
-        true,
-    );
+    c.check("2,000 bytes come back from it exactly")
+        .equals(echoed == data, true);
 
     p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
-    c.expect(
-        "and it closes cleanly",
-        read_close(p, conn),
-        Some(Status::Ok),
-    );
+    c.check("and it closes cleanly")
+        .equals(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");
 
     let requests = status(p, ch).counters.arp_requests;
-    c.expect(
-        "an off-link address with nothing behind the router times out",
-        ping(p, ch, [198, 51, 100, 1], 2, b"").status,
-        Status::TimedOut,
-    );
-    c.expect(
-        "after all that, still one ARP request, and only the router known",
-        (status(p, ch).counters.arp_requests, arp(p, ch)),
-        (requests, alloc::vec![(PEER, ArpState::Reachable)]),
-    );
+    c.check("an off-link address with nothing behind the router times out")
+        .equals(
+            ping(
+                p,
+                ch,
+                Echo {
+                    to: [198, 51, 100, 1],
+                    seq: 2,
+                    data: b"",
+                },
+            )
+            .status,
+            Status::TimedOut,
+        );
+    c.check("after all that, still one ARP request, and only the router known")
+        .equals(
+            (status(p, ch).counters.arp_requests, arp(p, ch)),
+            (requests, alloc::vec![(PEER, ArpState::Reachable)]),
+        );
 }
 
 fn on_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let silent = [10, 0, 2, 3];
     let before = status(p, ch).counters.arp_requests;
-    let reply = ping(p, ch, silent, 3, b"x");
-
-    c.expect(
-        "a silent on-link host is asked for, not routed: unreachable after 3 ARP requests",
-        (
-            reply.status,
-            status(p, ch).counters.arp_requests - before,
-            arp(p, ch).contains(&(silent, ArpState::Failed)),
-        ),
-        (Status::Unreachable, 3, true),
+    let reply = ping(
+        p,
+        ch,
+        Echo {
+            to: silent,
+            seq: 3,
+            data: b"x",
+        },
     );
+
+    c.check("a silent on-link host is asked for, not routed: unreachable after 3 ARP requests")
+        .equals(
+            (
+                reply.status,
+                status(p, ch).counters.arp_requests - before,
+                arp(p, ch).contains(&(silent, ArpState::Failed)),
+            ),
+            (Status::Unreachable, 3, true),
+        );
 }
 
 fn no_route(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let sent = status(p, ch).counters.sent;
 
-    c.expect(
-        "our own address, the broadcast address, loopback, and multicast have no route",
-        [
-            ping(p, ch, ADDRESS, 4, b"").status,
-            ping(p, ch, [10, 0, 2, 255], 5, b"").status,
-            ping(p, ch, [127, 0, 0, 1], 6, b"").status,
-            ping(p, ch, [224, 0, 0, 1], 7, b"").status,
-        ],
-        [Status::NoRoute; 4],
-    );
+    c.check("our own address, the broadcast address, loopback, and multicast have no route")
+        .equals(
+            [
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: ADDRESS,
+                        seq: 4,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [10, 0, 2, 255],
+                        seq: 5,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [127, 0, 0, 1],
+                        seq: 6,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [224, 0, 0, 1],
+                        seq: 7,
+                        data: b"",
+                    },
+                )
+                .status,
+            ],
+            [Status::NoRoute; 4],
+        );
 
-    c.expect(
-        "and nothing was sent for them",
-        status(p, ch).counters.sent,
-        sent,
-    );
+    c.check("and nothing was sent for them")
+        .equals(status(p, ch).counters.sent, sent);
 }

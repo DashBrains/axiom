@@ -1,17 +1,24 @@
-//! Network-device syscalls (M19; ADR 0022): `net_send`, `net_receive`, and
-//! `net_info`. Each validates in the usual order (U6): the handle through
-//! the caller's own table (slot, generation, kind `NetDevice`, rights),
-//! then lengths, then user memory. Frames pass through a bounded buffer on
-//! the ring-0 stack; neither call blocks.
+//! Network-device syscalls: `net_send`, `net_receive`, and `net_info`.
+//!
+//! Each validates in the usual order (U6): the handle through the caller's
+//! own table (slot, generation, kind `NetDevice`, rights), then lengths,
+//! then user memory. Frames pass through a bounded buffer on the ring-0
+//! stack; neither call blocks.
 
 use abi::net::{Info, MAX_FRAME, MIN_FRAME};
-use abi::{AxiomError, ObjectKind, Rights, syscall};
+use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{check_user_range, user_handle, with_own_handles};
-use crate::arch::ring3;
+use super::user_memory::{Read, UserSlice, Write};
+use super::{user_handle, with_own_handles};
 use crate::devices::net::{self, NetError};
+
+/// Frame lengths `net_send` accepts, in bytes.
+const SEND_LENGTHS: core::ops::RangeInclusive<u64> = MIN_FRAME as u64..=FRAME_LIMIT;
+
+/// The longest frame, in bytes.
+const FRAME_LIMIT: u64 = MAX_FRAME as u64;
 
 /// The error a user sees for a network-layer failure.
 fn net_error(error: NetError) -> AxiomError {
@@ -41,79 +48,68 @@ fn device(caller: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError
     })
 }
 
-/// Checks a user range longer than one `check_user_range` allows, in
-/// `MAX_WRITE_LEN` pieces.
-fn check_range(pointer: u64, length: usize, write: bool) -> Result<(), AxiomError> {
-    let mut done = 0;
-    while done < length {
-        let piece = (length - done).min(syscall::MAX_WRITE_LEN as usize);
-        let start = pointer
-            .checked_add(done as u64)
-            .ok_or(AxiomError::InvalidArgument)?;
-        check_user_range(start, piece as u64, write)?;
-        done += piece;
-    }
-    Ok(())
-}
-
 /// `net_send(device, pointer, length)`.
-pub(crate) fn send(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn send(
     caller: ObjectId,
     handle: u64,
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
     device(caller, handle, Rights::WRITE)?;
-    let length = usize::try_from(length)
-        .ok()
-        .filter(|length| (MIN_FRAME..=MAX_FRAME).contains(length))
-        .ok_or(AxiomError::InvalidArgument)?;
-    check_range(pointer, length, false)?;
-    let mut frame = [0u8; MAX_FRAME];
-    let frame = frame.get_mut(..length).ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: the range was checked above to lie in the user window and be
-    // mapped user-readable in the caller's address space, which stays
-    // active and mapped for this syscall (U6, U7).
-    unsafe { ring3::copy_from_user(pointer, frame) };
+    if !SEND_LENGTHS.contains(&length) {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let source = UserSlice::<Read>::with_limit(pointer, length, FRAME_LIMIT)?;
+
+    let mut buffer = [0u8; MAX_FRAME];
+    let frame = source.read_to(&mut buffer)?;
     net::send(frame).map_err(net_error).map(|()| 0)
 }
 
 /// `net_receive(device, pointer, length)`.
-pub(crate) fn receive(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn receive(
     caller: ObjectId,
     handle: u64,
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
     device(caller, handle, Rights::READ)?;
-    let length = usize::try_from(length)
-        .ok()
-        .filter(|&length| length <= MAX_FRAME)
-        .ok_or(AxiomError::InvalidArgument)?;
-    if length > 0 {
-        check_range(pointer, length, true)?;
+    if length > FRAME_LIMIT {
+        return Err(AxiomError::InvalidArgument);
     }
+    let destination = match length {
+        0 => UserSlice::<Write>::empty(),
+        _ => UserSlice::<Write>::with_limit(pointer, length, FRAME_LIMIT)?,
+    };
+
     let mut frame = [0u8; MAX_FRAME];
-    let space = frame.get_mut(..length).ok_or(AxiomError::InvalidArgument)?;
+    let space = frame
+        .get_mut(..destination.len())
+        .ok_or(AxiomError::InvalidArgument)?;
     let Some(count) = net::receive(space).map_err(net_error)? else {
         return Ok(0);
     };
+
     let bytes = frame.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
-    // user-writable in this thread's address space (U6, U7), and
-    // `count <= length`.
-    unsafe { ring3::copy_to_user(pointer, bytes) };
+    destination.write_from(bytes)?;
     Ok(count as u64)
 }
 
 /// `net_info(device, pointer)`.
-pub(crate) fn info(caller: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn info(caller: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
     device(caller, handle, Rights::READ)?;
-    check_user_range(pointer, Info::SIZE as u64, true)?;
+    let destination = UserSlice::<Write>::new(pointer, Info::SIZE as u64)?;
+
     let mac = net::info().ok_or(AxiomError::NotFound)?.mac;
     let record = Info { mac }.encode();
-    // SAFETY: the record's range was checked above to be mapped
-    // user-writable in this thread's address space (U6, U7).
-    unsafe { ring3::copy_to_user(pointer, &record) };
+    destination.write_from(&record)?;
     Ok(0)
 }

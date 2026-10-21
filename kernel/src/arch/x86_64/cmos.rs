@@ -1,10 +1,9 @@
 //! The CMOS chip's registers (index port 0x70, data port 0x71), where the
-//! real-time clock lives (M24, ADR 0028). Decoding is the host-tested
-//! `cmos-rtc` crate's job; this module only moves bytes.
+//! real-time clock lives. Decoding is the host-tested `cmos-rtc` crate's job;
+//! this module only moves bytes.
 
 use x86_64::instructions::interrupts;
-
-use super::port;
+use x86_64::instructions::port::Port;
 
 const INDEX: u16 = 0x70;
 const DATA: u16 = 0x71;
@@ -14,14 +13,18 @@ const REGISTER_MASK: u8 = 0x7F;
 
 /// Reads CMOS register `register` (0–0x7F).
 pub(crate) fn read(register: u8) -> u8 {
+    let mut index = Port::<u8>::new(INDEX);
+    let mut data = Port::<u8>::new(DATA);
+
+    // With interrupts off nothing can select another register between the
+    // index write and the data read.
     interrupts::without_interrupts(|| {
-        // SAFETY: ports 0x70 and 0x71 belong to the CMOS chip, and only
-        // this function drives them. Selecting a register and reading it
-        // touches no memory and no other device, and with interrupts off
-        // nothing can select another register in between.
-        unsafe {
-            port::outb(INDEX, register & REGISTER_MASK);
-            port::inb(DATA)
-        }
+        // SAFETY: port 0x70 is the CMOS index register, driven only by this
+        // function; selecting a register touches no memory.
+        unsafe { index.write(register & REGISTER_MASK) };
+
+        // SAFETY: port 0x71 is the CMOS data register, read only by this
+        // function, right after the index write above.
+        unsafe { data.read() }
     })
 }

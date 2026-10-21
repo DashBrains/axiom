@@ -14,12 +14,16 @@
 
 use abi::process::{MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
+use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
-use object_arena::ObjectId;
+use object_arena::{Arena, ObjectId};
 
 use crate::arch::ring3::{UserEntry, UserReturn};
-use crate::objects::{self, AddressSpace, Object, Process, ProcessState, Thread, arena_error};
-use crate::{memory, scheduler};
+use crate::memory;
+use crate::objects::{
+    self, AddressSpace, Delegation, Object, Process, ProcessState, Thread, arena_error,
+};
+use crate::scheduler::{self, NewThread};
 use loader::LoadError;
 
 pub(crate) mod loader;
@@ -28,9 +32,15 @@ pub(crate) mod usermode;
 
 /// Rights on the kernel's handle to a spawned process: what a parent gets,
 /// plus ADMIN to configure the process and delegate into it.
-pub(crate) const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
+const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
 /// Rights on a kernel handle to a process's thread.
-pub(crate) const THREAD_RIGHTS: Rights = Rights::READ;
+#[cfg(feature = "qemu-test")]
+const THREAD_RIGHTS: Rights = Rights::READ;
+
+/// The object arena, as every process operation borrows it.
+type ObjectArena = Arena<Object, { objects::OBJECT_CAPACITY }>;
+/// A process's own handle table.
+type ProcessHandles = HandleTable<ObjectId, { objects::PROCESS_HANDLES }>;
 
 /// What to load into a new process.
 #[derive(Clone, Copy)]
@@ -42,20 +52,47 @@ pub(crate) enum ProgramImage<'a> {
     Embedded,
 }
 
-/// Resources created before the process object owns them; freed on drop
-/// unless disarmed.
-struct Partial {
-    root: Option<u64>,
-    kernel_stack: Option<usize>,
+/// A program image that passed validation, so mapping it cannot be refused
+/// for its contents.
+#[cfg_attr(
+    feature = "qemu-test",
+    expect(
+        clippy::large_enum_variant,
+        reason = "a short-lived stack value; the small variant exists only in test kernels"
+    )
+)]
+enum ValidatedImage<'a> {
+    Elf {
+        bytes: &'a [u8],
+        plan: LoadPlan,
+    },
+    #[cfg(feature = "qemu-test")]
+    Embedded,
 }
 
-impl Drop for Partial {
-    fn drop(&mut self) {
-        if let Some(root) = self.root.take() {
-            let _ = memory::destroy_address_space(root);
+impl<'a> ValidatedImage<'a> {
+    fn new(image: ProgramImage<'a>) -> Result<Self, LoadError> {
+        match image {
+            ProgramImage::Elf(bytes) => {
+                let plan =
+                    elf_check::validate(bytes, &loader::policy()).map_err(LoadError::Invalid)?;
+                Ok(Self::Elf { bytes, plan })
+            }
+            #[cfg(feature = "qemu-test")]
+            ProgramImage::Embedded => Ok(Self::Embedded),
         }
-        if let Some(slot) = self.kernel_stack.take() {
-            usermode::free_kernel_stack(slot);
+    }
+
+    /// Maps the program into the address space `root` and returns its entry
+    /// point.
+    fn map(&self, root: u64) -> Result<u64, LoadError> {
+        match self {
+            Self::Elf { bytes, plan } => {
+                loader::map_segments(root, bytes, plan)?;
+                Ok(plan.entry)
+            }
+            #[cfg(feature = "qemu-test")]
+            Self::Embedded => Ok(usermode::map_embedded(root)?),
         }
     }
 }
@@ -68,8 +105,40 @@ pub(crate) enum GrantSource {
     Process(ObjectId),
 }
 
+/// What `create` builds a process from.
+pub(crate) struct NewProcess<'a> {
+    pub image: ProgramImage<'a>,
+    /// Argument bytes for the program (`r8`, `r9`).
+    pub args: &'a [u8],
+    pub source: GrantSource,
+    /// Handles to delegate from `source`, each with the rights to grant.
+    pub grants: &'a [(Handle, Rights)],
+}
+
+/// Resources created before the process object owns them; freed on drop
+/// unless disarmed.
+struct Partial {
+    root: Option<u64>,
+    kernel_stack: Option<usize>,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a drop cannot report a failed teardown"
+            )]
+            let _ = memory::destroy_address_space(root);
+        }
+        if let Some(slot) = self.kernel_stack.take() {
+            usermode::free_kernel_stack(slot);
+        }
+    }
+}
+
 /// Creates a process from `image`, delegating each `(handle, rights)` grant
-/// from `source` into its handle table (the source handle needs
+/// from the kernel's table into its handle table (the source handle needs
 /// `DUPLICATE` and every granted right; H4), and returns the kernel's handle
 /// to it. The i-th granted handle is passed to the program in the i-th
 /// argument register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run
@@ -88,7 +157,12 @@ pub(crate) fn spawn_with_args(
     grants: &[(Handle, Rights)],
     args: &[u8],
 ) -> Result<Handle, LoadError> {
-    let id = create(image, args, GrantSource::Kernel, grants)?;
+    let id = create(NewProcess {
+        image,
+        args,
+        source: GrantSource::Kernel,
+        grants,
+    })?;
 
     let inserted = objects::with_objects(|_, kernel| {
         kernel.insert(Access::new(ObjectKind::Process, KERNEL_PROCESS_RIGHTS), id)
@@ -102,148 +176,211 @@ pub(crate) fn spawn_with_args(
 /// Builds a process and returns its id, holding one reference that the
 /// caller must store in a handle table or release. Validates the image
 /// before allocating anything (U11); every failure undoes what was built.
-pub(crate) fn create(
-    image: ProgramImage<'_>,
-    args: &[u8],
-    source: GrantSource,
-    grants: &[(Handle, Rights)],
-) -> Result<ObjectId, LoadError> {
+pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
+    let NewProcess {
+        image,
+        args,
+        source,
+        grants,
+    } = request;
     if grants.len() > MAX_GRANTS || args.len() > MAX_ARGS {
         return Err(LoadError::Map(AxiomError::InvalidArgument));
     }
 
-    let plan = match image {
-        ProgramImage::Elf(bytes) => {
-            Some(elf_check::validate(bytes, &loader::policy()).map_err(LoadError::Invalid)?)
-        }
-        #[cfg(feature = "qemu-test")]
-        ProgramImage::Embedded => None,
-    };
+    let image = ValidatedImage::new(image)?;
 
+    let kernel_stack = usermode::allocate_kernel_stack()?;
     let mut partial = Partial {
         root: None,
-        kernel_stack: Some(usermode::allocate_kernel_stack()?),
+        kernel_stack: Some(kernel_stack),
     };
     let root = memory::create_address_space().map_err(AxiomError::from)?;
     partial.root = Some(root);
 
-    let entry = match (image, plan) {
-        (ProgramImage::Elf(bytes), Some(plan)) => {
-            loader::map_segments(root, bytes, &plan)?;
-            plan.entry
-        }
-        #[cfg(feature = "qemu-test")]
-        (ProgramImage::Embedded, _) => usermode::map_embedded(root)?,
-        _ => return Err(LoadError::Map(AxiomError::InvalidArgument)),
-    };
+    let entry = image.map(root)?;
     let args_address = usermode::map_stack(root, args)?;
-    let kernel_stack = partial.kernel_stack.unwrap_or_default();
 
-    let mut rollback = [None; MAX_GRANTS + 3];
+    let mut undo = Undo::new();
     let result = objects::with_objects(|arena, kernel| {
-        let mut undo = Undo {
-            ids: &mut rollback,
-            count: 0,
+        let mut registration = Registration {
+            arena,
+            kernel,
+            source,
+            undo: &mut undo,
         };
 
-        let space = arena
-            .insert(Object::AddressSpace(AddressSpace { root }))
-            .map_err(arena_error)?;
+        let space = registration.insert(Object::AddressSpace(AddressSpace { root }))?;
         // The address space object now owns the page tables.
         partial.root = None;
-        undo.push(space);
 
-        let mut handles = HandleTable::<ObjectId, { objects::PROCESS_HANDLES }>::new();
+        let mut handles = ProcessHandles::new();
         let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
-        for (&(from, rights), register) in grants.iter().zip(registers.iter_mut()) {
-            let handle = delegate_from(arena, kernel, source, from, rights, &mut handles)?;
-            let (_, _, id) = handles.resolve(handle)?;
-            undo.push(id);
+        for (&grant, register) in grants.iter().zip(registers.iter_mut()) {
+            let handle = registration.delegate(grant, &mut handles)?;
             *register = u64::from(handle.to_raw());
         }
 
-        let thread = arena
-            .insert(Object::Thread(Thread {
-                entry,
-                stack_top: args_address,
-                args: registers,
-                kernel_stack,
-            }))
-            .map_err(arena_error)?;
+        let thread = registration.insert(Object::Thread(Thread {
+            entry,
+            stack_top: args_address,
+            args: registers,
+            kernel_stack,
+        }))?;
         partial.kernel_stack = None;
-        undo.push(thread);
 
-        let process = arena
-            .insert(Object::Process(Process {
-                handles,
-                address_space: space,
-                thread,
-                kernel_stack,
-                state: ProcessState::Ready,
-            }))
-            .map_err(arena_error)?;
-        // The process now owns the references above.
-        undo.reset();
-        Ok::<ObjectId, AxiomError>(process)
+        registration.insert(Object::Process(Process {
+            handles,
+            address_space: space,
+            thread,
+            kernel_stack,
+            state: ProcessState::Ready,
+        }))
     });
 
-    match result {
-        Ok(process) => Ok(process),
-        Err(error) => {
-            let ids: [ObjectId; MAX_GRANTS + 3] =
-                rollback.map(|id| id.unwrap_or(ObjectId::from_raw(0)));
-            let live = rollback.iter().filter(|id| id.is_some()).count();
-            objects::release(&ids[..live]);
-            Err(LoadError::Map(error))
-        }
-    }
+    result.map_err(|error| {
+        objects::release(undo.pushed());
+        LoadError::Map(error)
+    })
 }
 
-/// Delegates `handle` from `source`'s table into `destination`.
-fn delegate_from<const M: usize>(
-    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
-    kernel: &HandleTable<ObjectId, { objects::CAPACITY }>,
-    source: GrantSource,
-    handle: Handle,
-    rights: Rights,
-    destination: &mut HandleTable<ObjectId, M>,
-) -> Result<Handle, AxiomError> {
-    match source {
-        GrantSource::Kernel => objects::delegate(arena, kernel, handle, rights, destination),
-        GrantSource::Process(parent) => {
-            // Take the parent's table out, so the arena can be borrowed for
-            // the new reference, then put it back.
-            let table = match arena.get_mut(parent).map_err(arena_error)? {
-                Object::Process(process) => core::mem::take(&mut process.handles),
-                _ => return Err(AxiomError::WrongKind),
-            };
-            let result = objects::delegate(arena, &table, handle, rights, destination);
-            if let Ok(Object::Process(process)) = arena.get_mut(parent) {
-                process.handles = table;
-            }
-            result
-        }
-    }
-}
-
-/// Ids whose references must be released if `create` fails midway.
-struct Undo<'a> {
-    ids: &'a mut [Option<ObjectId>; MAX_GRANTS + 3],
+/// Ids whose references must be released if `create` fails midway: the
+/// address space, each grant, the thread, and the process.
+struct Undo {
+    ids: [ObjectId; MAX_GRANTS + 3],
     count: usize,
 }
 
-impl Undo<'_> {
-    fn push(&mut self, id: ObjectId) {
-        if let Some(slot) = self.ids.get_mut(self.count) {
-            *slot = Some(id);
-            self.count += 1;
+impl Undo {
+    fn new() -> Self {
+        Self {
+            ids: [ObjectId::from_raw(0); MAX_GRANTS + 3],
+            count: 0,
         }
     }
 
-    fn reset(&mut self) {
-        self.ids.fill(None);
-        self.count = 0;
+    fn push(&mut self, id: ObjectId) {
+        let Some(slot) = self.ids.get_mut(self.count) else {
+            return;
+        };
+        *slot = id;
+        self.count += 1;
     }
+
+    fn pushed(&self) -> &[ObjectId] {
+        self.ids.get(..self.count).unwrap_or_default()
+    }
+}
+
+/// The objects `create` registers for a new process, under the `OBJECTS`
+/// lock. Each reference taken is recorded in `undo`.
+struct Registration<'a> {
+    arena: &'a mut ObjectArena,
+    kernel: &'a HandleTable<ObjectId, { objects::CAPACITY }>,
+    source: GrantSource,
+    undo: &'a mut Undo,
+}
+
+impl Registration<'_> {
+    fn insert(&mut self, object: Object) -> Result<ObjectId, AxiomError> {
+        let id = self.arena.insert(object).map_err(arena_error)?;
+        self.undo.push(id);
+        Ok(id)
+    }
+
+    /// Delegates `grant` from the source's table into `destination`.
+    fn delegate(
+        &mut self,
+        grant: (Handle, Rights),
+        destination: &mut ProcessHandles,
+    ) -> Result<Handle, AxiomError> {
+        let (handle, rights) = grant;
+        let delegated = match self.source {
+            GrantSource::Kernel => {
+                let delegation = Delegation {
+                    table: self.kernel,
+                    source: handle,
+                    rights,
+                };
+                objects::delegate(self.arena, delegation, destination)?
+            }
+            GrantSource::Process(parent) => {
+                with_handles_taken(self.arena, parent, |arena, table| {
+                    let delegation = Delegation {
+                        table,
+                        source: handle,
+                        rights,
+                    };
+                    objects::delegate(arena, delegation, destination)
+                })?
+            }
+        };
+        let (_, _, id) = destination.resolve(delegated)?;
+        self.undo.push(id);
+        Ok(delegated)
+    }
+}
+
+/// Runs `f` with the arena and the handle table of the process `id`, which
+/// is taken out of the arena while `f` runs so `f` can borrow the arena for
+/// new references, and put back afterwards.
+fn with_handles_taken<R>(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
+) -> Result<R, AxiomError> {
+    let mut handles = core::mem::take(&mut process_mut(arena, id)?.handles);
+    let result = f(arena, &mut handles);
+    if let Ok(process) = process_mut(arena, id) {
+        process.handles = handles;
+    }
+    result
+}
+
+fn process_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Process, AxiomError> {
+    let Object::Process(process) = arena.get(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(process)
+}
+
+fn process_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Process, AxiomError> {
+    let Object::Process(process) = arena.get_mut(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(process)
+}
+
+fn thread_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Thread, AxiomError> {
+    let Object::Thread(thread) = arena.get(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(thread)
+}
+
+#[cfg(feature = "qemu-test")]
+fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, AxiomError> {
+    let Object::Thread(thread) = arena.get_mut(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(thread)
+}
+
+fn space_root(arena: &ObjectArena, id: ObjectId) -> Result<u64, AxiomError> {
+    let Object::AddressSpace(space) = arena.get(id).map_err(arena_error)? else {
+        return Err(AxiomError::WrongKind);
+    };
+    Ok(space.root)
+}
+
+/// Gives back a reference taken a moment ago, so it is not the last and
+/// destroys nothing.
+#[cfg(feature = "qemu-test")]
+fn unretain(arena: &mut ObjectArena, id: ObjectId) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the reference was just taken, so releasing it cannot fail"
+    )]
+    let _ = arena.release(id);
 }
 
 /// Makes a process that has not run yet runnable. Needs READ on the process
@@ -255,35 +392,40 @@ pub(crate) fn start(process: Handle) -> Result<(), AxiomError> {
     })
 }
 
+/// `start`, closing the handle if starting fails. Returns the handle on
+/// success.
+pub(crate) fn start_owned(process: Handle) -> Result<Handle, LoadError> {
+    if let Err(error) = start(process) {
+        close_quietly(process);
+        return Err(LoadError::Map(error));
+    }
+    Ok(process)
+}
+
 /// `start` under the `OBJECTS` lock; the scheduler lock is taken inside it
 /// and never switches (S2).
-pub(crate) fn start_locked(
-    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
-    id: ObjectId,
-) -> Result<(), AxiomError> {
-    let (space, thread, state) = match arena.get(id).map_err(arena_error)? {
-        Object::Process(process) => (process.address_space, process.thread, process.state),
-        _ => return Err(AxiomError::WrongKind),
-    };
+pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+    let process = process_ref(arena, id)?;
+    let (space, thread, state) = (process.address_space, process.thread, process.state);
     if state != ProcessState::Ready {
         return Err(AxiomError::Busy);
     }
-    let root = match arena.get(space).map_err(arena_error)? {
-        Object::AddressSpace(space) => space.root,
-        _ => return Err(AxiomError::WrongKind),
+
+    let root = space_root(arena, space)?;
+    let thread = thread_ref(arena, thread)?;
+    let entry = UserEntry {
+        rip: thread.entry,
+        rsp: thread.stack_top,
+        args: thread.args,
     };
-    let (entry, kernel_stack) = match arena.get(thread).map_err(arena_error)? {
-        Object::Thread(thread) => (
-            UserEntry {
-                rip: thread.entry,
-                rsp: thread.stack_top,
-                args: thread.args,
-            },
-            thread.kernel_stack,
-        ),
-        _ => return Err(AxiomError::WrongKind),
-    };
-    scheduler::start(kernel_stack, id, root, &entry)?;
+    let kernel_stack = thread.kernel_stack;
+
+    scheduler::start(NewThread {
+        slot: kernel_stack,
+        process: id,
+        root,
+        entry: &entry,
+    })?;
     set_state(arena, id, ProcessState::Running)
 }
 
@@ -295,14 +437,9 @@ pub(crate) enum Poll {
 
 /// Reaps the process's thread if it has finished (starting it first if it
 /// has not run yet). Runs under the `OBJECTS` lock; never switches (S2).
-pub(crate) fn poll(
-    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
-    id: ObjectId,
-) -> Result<Poll, AxiomError> {
-    let (state, kernel_stack) = match arena.get(id).map_err(arena_error)? {
-        Object::Process(process) => (process.state, process.kernel_stack),
-        _ => return Err(AxiomError::WrongKind),
-    };
+pub(crate) fn poll(arena: &mut ObjectArena, id: ObjectId) -> Result<Poll, AxiomError> {
+    let process = process_ref(arena, id)?;
+    let (state, kernel_stack) = (process.state, process.kernel_stack);
     match state {
         ProcessState::Finished(result) => Ok(Poll::Done(result)),
         ProcessState::Ready => start_locked(arena, id).map(|()| Poll::Pending(kernel_stack)),
@@ -347,25 +484,13 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
-        match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => Ok(process.kernel_stack),
-            _ => Err(AxiomError::WrongKind),
-        }
+        Ok(process_ref(arena, id)?.kernel_stack)
     })
 }
 
-fn set_state(
-    arena: &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
-    id: ObjectId,
-    state: ProcessState,
-) -> Result<(), AxiomError> {
-    match arena.get_mut(id).map_err(arena_error)? {
-        Object::Process(process) => {
-            process.state = state;
-            Ok(())
-        }
-        _ => Err(AxiomError::WrongKind),
-    }
+fn set_state(arena: &mut ObjectArena, id: ObjectId, state: ProcessState) -> Result<(), AxiomError> {
+    process_mut(arena, id)?.state = state;
+    Ok(())
 }
 
 /// Closes the kernel's handle to a process; the last reference destroys it
@@ -374,12 +499,23 @@ pub(crate) fn close(process: Handle) -> Result<(), AxiomError> {
     objects::close_kernel_handle(process)
 }
 
+/// Closes a kernel handle on a cleanup path, where a failed close cannot be
+/// acted on.
+pub(crate) fn close_quietly(handle: Handle) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a failed close on a cleanup path cannot be acted on"
+    )]
+    let _ = close(handle);
+}
+
 /// Runs `f` on the process behind a kernel handle that holds `rights`.
+#[cfg(feature = "qemu-test")]
 fn with_process<R>(
     process: Handle,
     rights: Rights,
     f: impl FnOnce(
-        &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
+        &mut ObjectArena,
         &mut HandleTable<ObjectId, { objects::CAPACITY }>,
         ObjectId,
     ) -> Result<R, AxiomError>,
@@ -395,21 +531,16 @@ fn with_process<R>(
 pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
     let [a0, a1, a2, a3] = args;
     with_process(process, Rights::ADMIN, |arena, _, id| {
-        let (thread, state) = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => (process.thread, process.state),
-            _ => return Err(AxiomError::WrongKind),
-        };
+        let process = process_ref(arena, id)?;
+        let (thread, state) = (process.thread, process.state);
         if state != ProcessState::Ready {
             return Err(AxiomError::Busy);
         }
-        match arena.get_mut(thread).map_err(arena_error)? {
-            Object::Thread(thread) => {
-                thread.entry = entry;
-                thread.args = [a0, a1, a2, a3, 0, 0];
-                Ok(())
-            }
-            _ => Err(AxiomError::WrongKind),
-        }
+
+        let thread = thread_mut(arena, thread)?;
+        thread.entry = entry;
+        thread.args = [a0, a1, a2, a3, 0, 0];
+        Ok(())
     })
 }
 
@@ -421,17 +552,14 @@ pub(crate) fn delegate_into(
     rights: Rights,
 ) -> Result<Handle, AxiomError> {
     with_process(process, Rights::ADMIN, |arena, kernel, id| {
-        // Take the process's table out, so the arena can be borrowed for the
-        // new reference, then put it back.
-        let mut handles = match arena.get_mut(id).map_err(arena_error)? {
-            Object::Process(process) => core::mem::take(&mut process.handles),
-            _ => return Err(AxiomError::WrongKind),
-        };
-        let result = objects::delegate(arena, kernel, source, rights, &mut handles);
-        if let Ok(Object::Process(process)) = arena.get_mut(id) {
-            process.handles = handles;
-        }
-        result
+        with_handles_taken(arena, id, |arena, handles| {
+            let delegation = Delegation {
+                table: kernel,
+                source,
+                rights,
+            };
+            objects::delegate(arena, delegation, handles)
+        })
     })
 }
 
@@ -444,18 +572,12 @@ pub(crate) fn child_grants(
     child: Handle,
 ) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
     with_process(parent, Rights::READ, |arena, _, id| {
-        let child = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => process
-                .handles
-                .get(child, Access::new(ObjectKind::Process, Rights::READ))?,
-            _ => return Err(AxiomError::WrongKind),
-        };
-        let Object::Process(process) = arena.get(child).map_err(arena_error)? else {
-            return Err(AxiomError::WrongKind);
-        };
-        let Object::Thread(thread) = arena.get(process.thread).map_err(arena_error)? else {
-            return Err(AxiomError::WrongKind);
-        };
+        let child = process_ref(arena, id)?
+            .handles
+            .get(child, Access::new(ObjectKind::Process, Rights::READ))?;
+        let process = process_ref(arena, child)?;
+        let thread = thread_ref(arena, process.thread)?;
+
         let mut grants = alloc::vec::Vec::new();
         for &raw in thread.args.iter().take(MAX_GRANTS) {
             if raw != 0 {
@@ -473,31 +595,20 @@ pub(crate) fn child_grants(
 #[cfg(feature = "qemu-test")]
 pub(crate) fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
-        let space = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => process.address_space,
-            _ => return Err(AxiomError::WrongKind),
-        };
-        match arena.get(space).map_err(arena_error)? {
-            Object::AddressSpace(space) => Ok(space.root),
-            _ => Err(AxiomError::WrongKind),
-        }
+        let space = process_ref(arena, id)?.address_space;
+        space_root(arena, space)
     })
 }
 
-/// A new kernel handle to the process's thread (READ only).
-#[cfg_attr(not(feature = "qemu-test"), allow(dead_code))]
+/// A new kernel handle to the process's thread (READ only; test kernels).
+#[cfg(feature = "qemu-test")]
 pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
     with_process(process, Rights::READ, |arena, kernel, id| {
-        let thread = match arena.get(id).map_err(arena_error)? {
-            Object::Process(process) => process.thread,
-            _ => return Err(AxiomError::WrongKind),
-        };
+        let thread = process_ref(arena, id)?.thread;
         arena.retain(thread).map_err(arena_error)?;
         kernel
             .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
-            .inspect_err(|_| {
-                let _ = arena.release(thread);
-            })
+            .inspect_err(|_| unretain(arena, thread))
     })
 }
 
@@ -517,10 +628,7 @@ pub(crate) fn is_live(id: ObjectId) -> bool {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
     let id = with_process(process, Rights::ADMIN, |arena, _, pid| {
-        match arena.get_mut(pid).map_err(arena_error)? {
-            Object::Process(process) => process.handles.close(handle),
-            _ => Err(AxiomError::WrongKind),
-        }
+        process_mut(arena, pid)?.handles.close(handle)
     })?;
     objects::release(&[id]);
     Ok(())
@@ -532,19 +640,16 @@ pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError
 #[cfg(feature = "qemu-test")]
 pub(crate) fn grant_in(
     process: Handle,
-    kind: ObjectKind,
-    rights: Rights,
+    access: Access,
     source: Handle,
 ) -> Result<Handle, AxiomError> {
     with_process(process, Rights::ADMIN, |arena, kernel, pid| {
         let (_, _, object) = kernel.resolve(source)?;
         arena.retain(object).map_err(arena_error)?;
-        let inserted = match arena.get_mut(pid).map_err(arena_error)? {
-            Object::Process(process) => process.handles.insert(Access::new(kind, rights), object),
-            _ => Err(AxiomError::WrongKind),
-        };
+        let inserted =
+            process_mut(arena, pid).and_then(|process| process.handles.insert(access, object));
         if inserted.is_err() {
-            let _ = arena.release(object);
+            unretain(arena, object);
         }
         inserted
     })

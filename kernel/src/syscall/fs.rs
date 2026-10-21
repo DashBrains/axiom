@@ -8,41 +8,43 @@
 //! respect to other threads.
 
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
-use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
-use super::{check_user_range, user_handle, with_own_handles};
-use crate::arch::ring3;
-use crate::filesystem::{self, close, with_fs};
-use crate::objects::{Object, arena_error};
+use super::user_memory::{MAX_COPY, Read, UserSlice, Write};
+use super::{user_handle, with_own_handles};
+use crate::filesystem::{self, Namespace, close, with_fs};
+use crate::objects::{Object, arena_error, drop_reference};
 
-/// Runs `f` on the open-file description behind a `File` handle holding
-/// `rights`, and on the file system.
-fn with_file<R>(
+/// A `File` handle in the caller's own table.
+struct OwnFile {
     process: ObjectId,
     handle: Handle,
-    rights: Rights,
-    f: impl FnOnce(&mut OpenFile, &mut crate::filesystem::Namespace) -> Result<R, AxiomError>,
-) -> Result<R, AxiomError> {
-    with_own_handles(process, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::File, rights))?;
-        match arena.get_mut(id).map_err(arena_error)? {
-            Object::File(file) => with_fs(|fs| f(file, fs)),
-            _ => Err(AxiomError::WrongKind),
-        }
-    })
+}
+
+impl OwnFile {
+    /// Runs `f` on the open-file description behind the handle, which must
+    /// hold `rights`, and on the file system.
+    fn with<R>(
+        &self,
+        rights: Rights,
+        f: impl FnOnce(&mut OpenFile, &mut Namespace) -> Result<R, AxiomError>,
+    ) -> Result<R, AxiomError> {
+        with_own_handles(self.process, |arena, handles| {
+            let id = handles.get(self.handle, Access::new(ObjectKind::File, rights))?;
+            let file = arena.get_mut(id).map_err(arena_error)?.as_file_mut()?;
+            with_fs(|fs| f(file, fs))
+        })
+    }
 }
 
 /// The node behind a `Directory` handle holding `rights`.
 fn directory(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId, AxiomError> {
     with_own_handles(process, |arena, handles| {
         let id = handles.get(handle, Access::new(ObjectKind::Directory, rights))?;
-        match arena.get(id).map_err(arena_error)? {
-            Object::Directory(node) => Ok(*node),
-            _ => Err(AxiomError::WrongKind),
-        }
+        arena.get(id).map_err(arena_error)?.as_directory()
     })
 }
 
@@ -55,11 +57,7 @@ fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId,
         }
 
         let id = handles.get(handle, Access::new(kind, rights))?;
-        match arena.get(id).map_err(arena_error)? {
-            Object::File(file) => Ok(file.node()),
-            Object::Directory(node) => Ok(*node),
-            _ => Err(AxiomError::WrongKind),
-        }
+        arena.get(id).map_err(arena_error)?.as_node()
     })
 }
 
@@ -70,74 +68,57 @@ fn copy_path(pointer: u64, length: u64, buffer: &mut [u8; MAX_PATH]) -> Result<&
     if length > MAX_PATH as u64 {
         return Err(AxiomError::InvalidPath);
     }
-    if length == 0 {
-        return Ok(&[]);
-    }
-    check_user_range(pointer, length, false)?;
-    let path = buffer
-        .get_mut(..length as usize)
-        .ok_or(AxiomError::InvalidPath)?;
-    // SAFETY: `check_user_range` proved the range lies in the user window
-    // and is mapped user-readable in the running process's address space,
-    // which stays mapped for this syscall (U6, U7).
-    unsafe { ring3::copy_from_user(pointer, path) };
-    Ok(path)
+    let source = UserSlice::<Read>::new_unless_empty(pointer, length)?;
+
+    source.read_to(buffer)
 }
 
 /// `write` on a `File` handle: validated like the console path, then
 /// all-or-nothing at the description's offset.
-pub(crate) fn write(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn write(
     process: ObjectId,
     handle: Handle,
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    with_file(process, handle, Rights::WRITE, |_, _| Ok(()))?;
-    if length > syscall::MAX_WRITE_LEN {
-        return Err(AxiomError::InvalidArgument);
-    }
-    check_user_range(pointer, length, false)?;
+    let file = OwnFile { process, handle };
+    file.with(Rights::WRITE, |_, _| Ok(()))?;
+    let source = UserSlice::<Read>::new(pointer, length)?;
 
-    let mut buffer = [0u8; syscall::MAX_WRITE_LEN as usize];
-    let data = buffer
-        .get_mut(..length as usize)
-        .ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: the range was checked above to lie in the user window and be
-    // mapped user-readable in the active address space (U6, U7).
-    unsafe { ring3::copy_from_user(pointer, data) };
+    let mut buffer = [0u8; MAX_COPY];
+    let data = source.read_to(&mut buffer)?;
 
-    with_file(process, handle, Rights::WRITE, |file, fs| {
-        file.write(fs, data)
-    })
-    .map(|n| n as u64)
+    file.with(Rights::WRITE, |file, fs| file.write(fs, data))
+        .map(|count| count as u64)
 }
 
 /// `read` on a `File` handle: never blocks; 0 at end of file.
-pub(crate) fn read(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn read(
     process: ObjectId,
     handle: Handle,
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    with_file(process, handle, Rights::READ, |_, _| Ok(()))?;
-    if length > syscall::MAX_WRITE_LEN {
-        return Err(AxiomError::InvalidArgument);
-    }
-    check_user_range(pointer, length, true)?;
+    let file = OwnFile { process, handle };
+    file.with(Rights::READ, |_, _| Ok(()))?;
+    let destination = UserSlice::<Write>::new(pointer, length)?;
 
-    let mut buffer = [0u8; syscall::MAX_WRITE_LEN as usize];
+    let mut buffer = [0u8; MAX_COPY];
     let space = buffer
-        .get_mut(..length as usize)
+        .get_mut(..destination.len())
         .ok_or(AxiomError::InvalidArgument)?;
-    let count = with_file(process, handle, Rights::READ, |file, fs| {
-        file.read(fs, space)
-    })?;
+    let count = file.with(Rights::READ, |file, fs| file.read(fs, space))?;
 
     let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
-    // user-writable in this thread's address space (U6, U7), and
-    // `count <= length`.
-    unsafe { ring3::copy_to_user(pointer, bytes) };
+    destination.write_from(bytes)?;
     Ok(count as u64)
 }
 
@@ -168,32 +149,35 @@ fn parse_open_flags(flags: u64) -> Result<(Rights, OpenOptions), AxiomError> {
 }
 
 /// `open(directory, path, path_length, flags)`.
-pub(crate) fn open(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn open(
     process: ObjectId,
-    directory: u64,
+    base: u64,
     pointer: u64,
     length: u64,
     flags: u64,
 ) -> Result<u64, AxiomError> {
-    let base_handle = user_handle(directory)?;
+    let base_handle = user_handle(base)?;
     let (rights, options) = parse_open_flags(flags)?;
 
     // Traversal needs READ on the base; creating an entry also needs WRITE.
+    // A handle opened beneath the base gets no more rights than it holds
+    // (H4).
     let needed = if options.create {
         Rights::READ | Rights::WRITE
     } else {
         Rights::READ
     };
-    directory_rights(process, base_handle, needed, rights)?;
+    directory(process, base_handle, needed | rights)?;
     let mut buffer = [0u8; MAX_PATH];
     let path = copy_path(pointer, length, &mut buffer)?;
 
     with_own_handles(process, |arena, handles| {
         let base_id = handles.get(base_handle, Access::new(ObjectKind::Directory, needed))?;
-        let base = match arena.get(base_id).map_err(arena_error)? {
-            Object::Directory(node) => *node,
-            _ => return Err(AxiomError::WrongKind),
-        };
+        let base_node = arena.get(base_id).map_err(arena_error)?.as_directory()?;
 
         // Creating or truncating changes the volume and cannot be undone, so
         // the arena slot and the handle slot must exist before it happens
@@ -204,7 +188,7 @@ pub(crate) fn open(
             return Err(AxiomError::OutOfMemory);
         }
 
-        let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base, path), options))?;
+        let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base_node, path), options))?;
 
         // The node is pinned; every failure below must unpin it.
         let (object, kind) = match kind {
@@ -231,7 +215,7 @@ pub(crate) fn open(
             Err(error) => {
                 // Only this function knows the id, so this is its last
                 // reference; dropping the object leaves the pin to undo.
-                let _ = arena.release(id);
+                drop_reference(arena, id);
                 close(node);
                 Err(error)
             }
@@ -239,55 +223,41 @@ pub(crate) fn open(
     })
 }
 
-/// Checks a directory handle for `needed`, and that it holds every right
-/// in `requested`: a handle opened beneath it gets no more (H4).
-fn directory_rights(
-    process: ObjectId,
-    handle: Handle,
-    needed: Rights,
-    requested: Rights,
-) -> Result<(), AxiomError> {
-    with_own_handles(process, |_, handles| {
-        handles.get(handle, Access::new(ObjectKind::Directory, needed))?;
-        let (_, held, _) = handles.resolve(handle)?;
-        if held.contains(requested) {
-            Ok(())
-        } else {
-            Err(AxiomError::AccessDenied)
-        }
-    })
-}
-
 /// `seek(file, offset, whence)`: needs no right; the offset belongs to the
 /// description.
-pub(crate) fn seek(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn seek(
     process: ObjectId,
     handle: u64,
     offset: u64,
     whence: u64,
 ) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
-    with_file(process, handle, Rights::NONE, |file, fs| {
+    OwnFile { process, handle }.with(Rights::NONE, |file, fs| {
         let seek = Seek {
             whence: Whence::try_from(whence)?,
-            delta: offset as i64,
+            delta: offset.cast_signed(),
         };
         file.seek(fs, seek)
     })
 }
 
 /// `truncate(file, length)`.
-pub(crate) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, AxiomError> {
+pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
-    with_file(process, handle, Rights::WRITE, |file, fs| {
-        file.mark_written();
-        fs.truncate(file.node(), length)
-    })
-    .map(|()| 0)
+    OwnFile { process, handle }
+        .with(Rights::WRITE, |file, fs| {
+            file.mark_written();
+            fs.truncate(file.node(), length)
+        })
+        .map(|()| 0)
 }
 
 /// `sync(handle)`: any file or directory handle with `WRITE`.
-pub(crate) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
+pub(super) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
     any_node(process, user_handle(handle)?, Rights::WRITE)?;
     filesystem::sync().map(|()| 0)
 }
@@ -299,18 +269,21 @@ fn synced(result: Result<(), AxiomError>) -> Result<u64, AxiomError> {
 }
 
 /// `stat(handle, pointer)`.
-pub(crate) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
     let node = any_node(process, user_handle(handle)?, Rights::READ)?;
-    check_user_range(pointer, Stat::SIZE as u64, true)?;
+    let destination = UserSlice::<Write>::new(pointer, Stat::SIZE as u64)?;
+
     let record = with_fs(|fs| fs.stat(node))?.encode();
-    // SAFETY: the 16-byte range was checked above to be mapped user-writable
-    // in this thread's address space (U6, U7).
-    unsafe { ring3::copy_to_user(pointer, &record) };
+    destination.write_from(&record)?;
     Ok(0)
 }
 
 /// `readdir(directory, index, pointer, length)`.
-pub(crate) fn readdir(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn readdir(
     process: ObjectId,
     handle: u64,
     index: u64,
@@ -318,10 +291,7 @@ pub(crate) fn readdir(
     length: u64,
 ) -> Result<u64, AxiomError> {
     let node = directory(process, user_handle(handle)?, Rights::READ)?;
-    if length > syscall::MAX_WRITE_LEN {
-        return Err(AxiomError::InvalidArgument);
-    }
-    check_user_range(pointer, length, true)?;
+    let destination = UserSlice::<Write>::new(pointer, length)?;
 
     let mut name = [0u8; MAX_NAME];
     let Some((kind, name_len)) = with_fs(|fs| fs.readdir(Position::new(node, index), &mut name))?
@@ -331,13 +301,10 @@ pub(crate) fn readdir(
     let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
     let name = name.get(..name_len).ok_or(AxiomError::InvalidArgument)?;
     let total = DirEntry::encode(kind, name, &mut record).ok_or(AxiomError::InvalidArgument)?;
-    if total as u64 > length {
-        return Err(AxiomError::InvalidArgument);
-    }
+
+    // An entry longer than the caller's buffer is refused whole.
     let bytes = record.get(..total).ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
-    // user-writable, and `total <= length` (U6, U7).
-    unsafe { ring3::copy_to_user(pointer, bytes) };
+    destination.write_from(bytes)?;
     Ok(total as u64)
 }
 
@@ -347,7 +314,11 @@ fn writable_base(process: ObjectId, handle: u64) -> Result<NodeId, AxiomError> {
 }
 
 /// `mkdir(directory, path, path_length)`.
-pub(crate) fn mkdir(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn mkdir(
     process: ObjectId,
     handle: u64,
     pointer: u64,
@@ -360,7 +331,11 @@ pub(crate) fn mkdir(
 }
 
 /// `unlink(directory, path, path_length)`.
-pub(crate) fn unlink(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn unlink(
     process: ObjectId,
     handle: u64,
     pointer: u64,
@@ -373,7 +348,11 @@ pub(crate) fn unlink(
 }
 
 /// `rmdir(directory, path, path_length)`.
-pub(crate) fn rmdir(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn rmdir(
     process: ObjectId,
     handle: u64,
     pointer: u64,
@@ -386,7 +365,11 @@ pub(crate) fn rmdir(
 }
 
 /// `rename(directory, from, from_length, to, to_length)`.
-pub(crate) fn rename(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn rename(
     process: ObjectId,
     handle: u64,
     from: u64,

@@ -170,6 +170,7 @@ pub(crate) struct Counts {
     feature = "test-https",
     feature = "test-route"
 ))]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 pub(crate) fn counts() -> Counts {
     use abi::ObjectKind;
 
@@ -191,6 +192,18 @@ pub(crate) fn counts() -> Counts {
         fs: crate::filesystem::usage(),
         disk_pins: crate::filesystem::disk_usage().map(|usage| usage.pins),
     }
+}
+
+/// Narrows a syscall result or address to an in-memory size.
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+fn to_usize(value: u64) -> usize {
+    usize::try_from(value).expect("a 64-bit target")
+}
+
+/// The low byte of `value`: the repeating byte patterns wrap on purpose.
+fn low_byte(value: usize) -> u8 {
+    let [low, ..] = value.to_le_bytes();
+    low
 }
 
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
@@ -236,6 +249,14 @@ const _: () = match SELECTED_CASES {
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
 pub(crate) fn run() -> ! {
+    run_selected_case();
+
+    arch::qemu::exit(arch::qemu::ExitCode::Success)
+}
+
+/// Runs the case the build selected. Cases driven over serial or ending in a
+/// fault never return.
+fn run_selected_case() {
     #[cfg(feature = "test-breakpoint")]
     {
         arch::testing::breakpoint();
@@ -299,9 +320,11 @@ pub(crate) fn run() -> ! {
     https::run();
     #[cfg(feature = "test-route")]
     route::run();
+
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
     input::run();
+
     // Driven over serial by tools/test-serial.sh; ends when `reboot` resets.
     #[cfg(any(
         feature = "test-shell",
@@ -314,7 +337,4 @@ pub(crate) fn run() -> ! {
         let too_big = alloc::vec![0u8; crate::memory::heap::HEAP_SIZE * 2];
         core::hint::black_box(&too_big);
     }
-
-    #[allow(unreachable_code)]
-    arch::qemu::exit(arch::qemu::ExitCode::Success)
 }

@@ -12,17 +12,30 @@ use bootloader_api::BootInfo;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use spin::Mutex;
 
-use crate::arch::paging::{KernelPageTable, MapError, Reclaimed, UserAccess, UserPage};
-use frame::FRAME_SIZE;
+use crate::arch::paging::{
+    KernelPage, KernelPageTable, MapError, Reclaimed, UserAccess, UserFrameMapping, UserPage,
+};
+use frame::{FRAME_BYTES, FRAME_SIZE};
 pub(crate) use frame::{Frame, FrameAllocator};
 
 /// Start of the kernel-managed region: level-4 entry 510. The bootloader's
 /// dynamic range ends just below it.
 pub(crate) const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
+/// A `u64` address or size as a `usize`. The kernel targets x86_64 only,
+/// where the two are the same width.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "usize is 64 bits wide on the only target"
+)]
+pub(crate) const fn to_usize(value: u64) -> usize {
+    const { assert!(size_of::<usize>() == size_of::<u64>()) };
+    value as usize
+}
+
 /// Errors reported across the memory subsystem boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryError {
+pub(crate) enum MemoryError {
     /// `init` was called a second time.
     AlreadyInitialized,
     /// The memory subsystem is used before `init` succeeded.
@@ -72,13 +85,18 @@ impl From<MapError> for MemoryError {
     fn from(error: MapError) -> Self {
         match error {
             MapError::OutOfFrames => Self::OutOfFrames,
-            other => Self::Map(other),
+            MapError::InvalidOffset
+            | MapError::InvalidAddress
+            | MapError::AlreadyMapped
+            | MapError::HugePage
+            | MapError::NotMapped
+            | MapError::KernelHalfFrozen
+            | MapError::InUse => Self::Map(error),
         }
     }
 }
 
-/// Snapshot of memory statistics (the data source for the future `mem`
-/// shell command).
+/// Snapshot of memory statistics.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MemoryStats {
     /// Regions in the bootloader memory map.
@@ -218,10 +236,7 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
 }
 
 /// Hands out one unused physical frame.
-#[allow(
-    dead_code,
-    reason = "memory API; only the test-memory case uses it so far"
-)]
+#[cfg(feature = "test-memory")]
 pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -229,19 +244,13 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
 }
 
 /// Translates a kernel virtual address to its physical address.
-#[allow(
-    dead_code,
-    reason = "memory API; only the test-memory case uses it so far"
-)]
+#[cfg(feature = "test-memory")]
 pub(crate) fn translate(virt: u64) -> Option<u64> {
     MEMORY.lock().as_ref()?.page_table.translate(virt)
 }
 
 /// The bootloader memory map.
-#[allow(
-    dead_code,
-    reason = "memory API; only the test-memory case uses it so far"
-)]
+#[cfg(any(feature = "test-memory", feature = "test-block"))]
 pub(crate) fn regions() -> Result<&'static [MemoryRegion], MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory.as_ref().ok_or(MemoryError::NotInitialized)?.regions)
@@ -266,9 +275,10 @@ pub(crate) fn map_kernel_stack(base: u64, pages: u64) -> Result<u64, MemoryError
 
     for page in 1..=pages {
         let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
+        let virt = base + page * FRAME_SIZE;
         memory
             .page_table
-            .map_data_page(base + page * FRAME_SIZE, frame, &mut memory.frames)?;
+            .map_data_page(KernelPage { virt, frame }, &mut memory.frames)?;
     }
 
     Ok(base + (pages + 1) * FRAME_SIZE)
@@ -332,11 +342,15 @@ pub(crate) fn user_frame(root: u64, virt: u64) -> Option<u64> {
 /// Runs `f` on the user page at `virt` in the live address space `root`
 /// (test kernels).
 #[cfg(feature = "qemu-test")]
-pub(crate) fn with_user_page(root: u64, virt: u64, f: impl FnOnce(&mut [u8; 4096])) -> Option<()> {
+pub(crate) fn with_user_page(
+    root: u64,
+    virt: u64,
+    f: impl FnOnce(&mut [u8; FRAME_BYTES]),
+) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
     memory.is_space(root).then_some(())?;
-    memory.page_table.with_user_page(root, virt, f)
+    memory.page_table.user_page_mut(root, virt).map(f)
 }
 
 /// Whether the live address space `root` shares the kernel's kernel half.
@@ -348,14 +362,22 @@ pub(crate) fn kernel_half_matches(root: u64) -> bool {
         .is_some_and(|memory| memory.is_space(root) && memory.page_table.kernel_half_matches(root))
 }
 
+/// Where a user page goes and how it is mapped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UserMapping {
+    /// The address space's root.
+    pub root: u64,
+    pub virt: u64,
+    pub kind: UserPage,
+}
+
 /// Allocates a frame, zeroes it, initializes it with `fill` through the
-/// physical alias, and maps it at `virt` in the address space `root` (U3).
+/// physical alias, and maps it as `mapping` says (U3).
 pub(crate) fn map_user_page(
-    root: u64,
-    virt: u64,
-    kind: UserPage,
-    fill: impl FnOnce(&mut [u8; FRAME_SIZE as usize]),
+    mapping: UserMapping,
+    fill: impl FnOnce(&mut [u8; FRAME_BYTES]),
 ) -> Result<(), MemoryError> {
+    let UserMapping { root, virt, kind } = mapping;
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     if !memory.is_space(root) {
@@ -367,9 +389,15 @@ pub(crate) fn map_user_page(
         bytes.fill(0);
         fill(bytes);
     });
+    let mapping = UserFrameMapping {
+        root,
+        virt,
+        frame,
+        kind,
+    };
     memory
         .page_table
-        .map_user_page(root, virt, frame, kind, &mut memory.frames)?;
+        .map_user_page(mapping, &mut memory.frames)?;
 
     memory.user_pages += 1;
     Ok(())

@@ -23,6 +23,12 @@
 //! - **Leaks:** stopping the service closes its clients' channels, and
 //!   every count returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
@@ -35,10 +41,17 @@ use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    ADDRESS, MAC, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping, reply, status,
-    wait_configured,
+    ADDRESS, Echo, MAC, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping, reply,
+    status, wait_configured,
 };
 use crate::tests::proxy::Proxy;
+
+/// The service's entry endpoint, and the client channel connected through it.
+#[derive(Clone, Copy)]
+struct Session {
+    entry: Handle,
+    ch: Handle,
+}
 
 /// What a successful ping is checked on (its time varies).
 fn answered(reply: PingReply) -> (Status, u16, u8, u16, bool) {
@@ -55,11 +68,9 @@ pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("netd");
 
-    c.expect(
-        "the network service starts with the device",
-        services::start(Service::Network).map_err(|_| ()),
-        Ok(true),
-    );
+    c.check("the network service starts with the device")
+        .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
+
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
         let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
@@ -69,23 +80,30 @@ pub(super) fn run() {
         arp_and_icmp(&mut c, &mut p, ch);
         malformed(&mut c, &mut p, ch);
         protocol(&mut c, &mut p, ch);
-        clients(&mut c, &mut p, entry, ch);
+        clients(&mut c, &mut p, Session { entry, ch });
         device(&mut c, &mut p, ch);
 
-        c.expect(
-            "the peer is told to quit",
-            ping(&mut p, ch, PEER, 99, b"axiom:quit").status,
+        c.check("the peer is told to quit").equals(
+            ping(
+                &mut p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 99,
+                    data: b"axiom:quit",
+                },
+            )
+            .status,
             Status::Ok,
         );
+
         services::stop(Service::Network).expect("stop");
-        c.expect(
-            "stopping the service closes its clients' channels",
-            reply(&mut p, ch).map(|_| ()),
-            Err(AxiomError::PeerClosed),
-        );
+        c.check("stopping the service closes its clients' channels")
+            .equals(reply(&mut p, ch).map(|_| ()), Err(AxiomError::PeerClosed));
     }
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     c.finish();
 }
 
@@ -93,26 +111,32 @@ fn arp_and_icmp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     wait_configured(p, ch);
 
     let first = status(p, ch);
-    c.expect(
-        "status: the device's MAC, 10.0.2.15/24 from DHCP (two broadcasts), nothing resolved",
-        (
-            first.mac,
-            first.address,
-            first.prefix,
-            first.device_ok,
-            first.arp[0],
-            first.counters.sent,
-        ),
-        (MAC, ADDRESS, 24, true, None, 2),
-    );
-    c.expect(
-        "a ping to the peer is answered",
-        answered(ping(p, ch, PEER, 1, b"0123456789abcdefghijklmnopqrstuv")),
+    c.check("status: the device's MAC, 10.0.2.15/24 from DHCP (two broadcasts), nothing resolved")
+        .equals(
+            (
+                first.mac,
+                first.address,
+                first.prefix,
+                first.device_ok,
+                first.arp[0],
+                first.counters.sent,
+            ),
+            (MAC, ADDRESS, 24, true, None, 2),
+        );
+    c.check("a ping to the peer is answered").equals(
+        answered(ping(
+            p,
+            ch,
+            Echo {
+                to: PEER,
+                seq: 1,
+                data: b"0123456789abcdefghijklmnopqrstuv",
+            },
+        )),
         (Status::Ok, 1, 64, 32, true),
     );
     let after = status(p, ch);
-    c.expect(
-        "ARP resolved the peer with one request",
+    c.check("ARP resolved the peer with one request").equals(
         (after.counters.arp_requests, after.arp[0]),
         (
             1,
@@ -123,64 +147,130 @@ fn arp_and_icmp(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             }),
         ),
     );
-    c.expect(
-        "a second ping uses the cache",
+    c.check("a second ping uses the cache").equals(
         (
-            answered(ping(p, ch, PEER, 2, b"x")),
+            answered(ping(
+                p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 2,
+                    data: b"x",
+                },
+            )),
             status(p, ch).counters.arp_requests,
         ),
         ((Status::Ok, 2, 64, 1, true), 1),
     );
 
     let silent = [10, 0, 2, 3];
-    let reply = ping(p, ch, silent, 3, b"x");
-    let after = status(p, ch);
-    c.expect(
-        "a silent host is unreachable after 3 ARP requests",
-        (
-            reply.status,
-            after.counters.arp_requests,
-            after
-                .arp
-                .iter()
-                .flatten()
-                .any(|entry| entry.address == silent && entry.state == ArpState::Failed),
-        ),
-        (Status::Unreachable, 4, true),
+    let reply = ping(
+        p,
+        ch,
+        Echo {
+            to: silent,
+            seq: 3,
+            data: b"x",
+        },
     );
+    let after = status(p, ch);
+    c.check("a silent host is unreachable after 3 ARP requests")
+        .equals(
+            (
+                reply.status,
+                after.counters.arp_requests,
+                after
+                    .arp
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.address == silent && entry.state == ArpState::Failed),
+            ),
+            (Status::Unreachable, 4, true),
+        );
 
     let sent = after.counters.sent;
-    c.expect(
-        "addresses that are not hosts, and our own, have no route",
-        [
-            ping(p, ch, [0, 0, 0, 0], 4, b"").status,
-            ping(p, ch, [127, 0, 0, 1], 5, b"").status,
-            ping(p, ch, ADDRESS, 6, b"").status,
-            ping(p, ch, [10, 0, 2, 255], 7, b"").status,
-        ],
-        [Status::NoRoute; 4],
-    );
-    c.expect(
-        "and nothing was sent for them",
-        status(p, ch).counters.sent,
-        sent,
-    );
+    c.check("addresses that are not hosts, and our own, have no route")
+        .equals(
+            [
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [0, 0, 0, 0],
+                        seq: 4,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [127, 0, 0, 1],
+                        seq: 5,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: ADDRESS,
+                        seq: 6,
+                        data: b"",
+                    },
+                )
+                .status,
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: [10, 0, 2, 255],
+                        seq: 7,
+                        data: b"",
+                    },
+                )
+                .status,
+            ],
+            [Status::NoRoute; 4],
+        );
+    c.check("and nothing was sent for them")
+        .equals(status(p, ch).counters.sent, sent);
 
-    c.expect(
-        "an echo the peer does not answer times out",
-        ping(p, ch, PEER, 8, b"axiom:silent").status,
-        Status::TimedOut,
-    );
+    c.check("an echo the peer does not answer times out")
+        .equals(
+            ping(
+                p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 8,
+                    data: b"axiom:silent",
+                },
+            )
+            .status,
+            Status::TimedOut,
+        );
 }
 
 fn malformed(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let before = status(p, ch).counters;
 
-    c.expect(
-        "the ping that brings the malformed frames is answered",
-        ping(p, ch, PEER, 10, b"axiom:malformed").status,
-        Status::Ok,
-    );
+    c.check("the ping that brings the malformed frames is answered")
+        .equals(
+            ping(
+                p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 10,
+                    data: b"axiom:malformed",
+                },
+            )
+            .status,
+            Status::Ok,
+        );
     let after = status(p, ch).counters;
 
     let mut dropped = [0u32; DropReason::ALL.len()];
@@ -204,13 +294,9 @@ fn malformed(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         expected[reason.index()] = count;
     }
 
-    c.expect(
-        "each of the 14 malformed frames is dropped, by reason",
-        dropped,
-        expected,
-    );
-    c.expect(
-        "and none was answered",
+    c.check("each of the 14 malformed frames is dropped, by reason")
+        .equals(dropped, expected);
+    c.check("and none was answered").equals(
         (
             after.echo_answered - before.echo_answered,
             after.arp_replies - before.arp_replies,
@@ -218,15 +304,23 @@ fn malformed(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         ),
         (0, 0, 15),
     );
-    c.expect(
-        "the peer's ARP request and echo request are answered",
-        ping(p, ch, PEER, 11, b"axiom:ping-me").status,
-        Status::Ok,
-    );
+    c.check("the peer's ARP request and echo request are answered")
+        .equals(
+            ping(
+                p,
+                ch,
+                Echo {
+                    to: PEER,
+                    seq: 11,
+                    data: b"axiom:ping-me",
+                },
+            )
+            .status,
+            Status::Ok,
+        );
 
     let answered = status(p, ch).counters;
-    c.expect(
-        "and counted",
+    c.check("and counted").equals(
         (
             answered.arp_replies - after.arp_replies,
             answered.echo_answered - after.echo_answered,
@@ -244,43 +338,46 @@ fn protocol(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     });
     long.resize(long.len() + net_protocol::MAX_PING_DATA + 1, 0);
 
-    c.expect(
-        "requests of another version, short, or too long are refused",
-        [
-            ask(p, ch, &[2, STATUS]),
-            ask(p, ch, &[VERSION, PING, 10, 0]),
-            ask(p, ch, &long),
-            ask(p, ch, &[VERSION, 42]),
-            ask(p, ch, &[]),
-        ],
-        [
-            Ok(net_protocol::refusal(STATUS, Status::Unsupported).to_vec()),
-            Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
-            Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
-            Ok(net_protocol::refusal(42, Status::BadRequest).to_vec()),
-            Ok(net_protocol::refusal(0, Status::BadRequest).to_vec()),
-        ],
-    );
+    c.check("requests of another version, short, or too long are refused")
+        .equals(
+            [
+                ask(p, ch, &[2, STATUS]),
+                ask(p, ch, &[VERSION, PING, 10, 0]),
+                ask(p, ch, &long),
+                ask(p, ch, &[VERSION, 42]),
+                ask(p, ch, &[]),
+            ],
+            [
+                Ok(net_protocol::refusal(STATUS, Status::Unsupported).to_vec()),
+                Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
+                Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
+                Ok(net_protocol::refusal(42, Status::BadRequest).to_vec()),
+                Ok(net_protocol::refusal(0, Status::BadRequest).to_vec()),
+            ],
+        );
 
     let (a, b) = p.channel().expect("channel");
     p.send(ch, &encode(&Request::Status), &[(b, RW)])
         .expect("send");
     // Transfer copies: the service holds the only other reference now.
     p.close(b).expect("close");
-    c.expect(
-        "a request carrying a handle is refused, and the handle closed",
-        (reply(p, ch), reply(p, a).map(|_| ())),
-        (
-            Ok(net_protocol::refusal(STATUS, Status::BadRequest).to_vec()),
-            Err(AxiomError::PeerClosed),
-        ),
-    );
+    c.check("a request carrying a handle is refused, and the handle closed")
+        .equals(
+            (reply(p, ch), reply(p, a).map(|_| ())),
+            (
+                Ok(net_protocol::refusal(STATUS, Status::BadRequest).to_vec()),
+                Err(AxiomError::PeerClosed),
+            ),
+        );
 
     p.close(a).expect("close");
-    c.expect("the client is still served", status(p, ch).device_ok, true);
+    c.check("the client is still served")
+        .equals(status(p, ch).device_ok, true);
 }
 
-fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
+fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { entry, ch } = session;
+
     // A second process's client is answered while the first waits for ARP.
     let (mut p2, handles) = Proxy::new(&[(
         services::connect(Service::Network).expect("entry"),
@@ -295,17 +392,24 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
     };
     p.send(ch, &encode(&slow), &[]).expect("send");
 
-    c.expect(
-        "two clients are served at once",
+    c.check("two clients are served at once").equals(
         (
-            ping(&mut p2, ch2, PEER, 21, b"x").status,
+            ping(
+                &mut p2,
+                ch2,
+                Echo {
+                    to: PEER,
+                    seq: 21,
+                    data: b"x",
+                },
+            )
+            .status,
             p.wait_any(&[ch], 0),
         ),
         (Status::Ok, Err(AxiomError::TimedOut)),
     );
 
-    c.expect(
-        "and the first gets its answer later",
+    c.check("and the first gets its answer later").equals(
         reply(p, ch)
             .ok()
             .and_then(|bytes| PingReply::decode(&bytes))
@@ -322,11 +426,8 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
         assert!(status(p, channel).device_ok);
     }
     let seventh = connected(p, entry).expect("connect");
-    c.expect(
-        "a 5th connection is refused",
-        reply(p, seventh).map(|_| ()),
-        Err(AxiomError::PeerClosed),
-    );
+    c.check("a 5th connection is refused")
+        .equals(reply(p, seventh).map(|_| ()), Err(AxiomError::PeerClosed));
     p.close(seventh).expect("close");
 
     // A client that leaves with a ping in progress cancels it.
@@ -340,21 +441,22 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
     p.send(leaving, &encode(&request), &[]).expect("send");
     p.close(leaving).expect("close");
     idle(200);
-    c.expect(
-        "a client that left with a ping in progress is dropped",
-        connected(p, entry).map(|channel| {
-            let served = status(p, channel).device_ok;
-            more.push(channel);
-            served
-        }),
-        Ok(true),
-    );
+    c.check("a client that left with a ping in progress is dropped")
+        .equals(
+            connected(p, entry).map(|channel| {
+                let served = status(p, channel).device_ok;
+                more.push(channel);
+                served
+            }),
+            Ok(true),
+        );
 
     // A client that does not read its replies is disconnected.
     let deaf = more.pop().expect("a client");
     for _ in 0..4 {
         p.send(deaf, &encode(&Request::Status), &[]).expect("send");
     }
+
     // Its queue now holds 4 replies; the 5th request's reply has no room.
     idle(20);
     p.send(deaf, &encode(&Request::Status), &[]).expect("send");
@@ -366,11 +468,8 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
             Err(error) => break error,
         }
     };
-    c.expect(
-        "a client that does not read is disconnected after 4 replies",
-        (replies, end),
-        (4, AxiomError::PeerClosed),
-    );
+    c.check("a client that does not read is disconnected after 4 replies")
+        .equals((replies, end), (4, AxiomError::PeerClosed));
 
     p.close(deaf).expect("close");
     for channel in more {
@@ -378,9 +477,17 @@ fn clients(c: &mut Checks, p: &mut Proxy, entry: Handle, ch: Handle) {
     }
     p2.close(ch2).expect("close");
     drop(p2);
-    c.expect(
-        "the first client is still served",
-        ping(p, ch, PEER, 23, b"x").status,
+    c.check("the first client is still served").equals(
+        ping(
+            p,
+            ch,
+            Echo {
+                to: PEER,
+                seq: 23,
+                data: b"x",
+            },
+        )
+        .status,
         Status::Ok,
     );
 }
@@ -398,26 +505,47 @@ fn device(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let polling = quiet(20);
     net::inject(virtio_net::Fault::BogusReceive);
     idle(5);
-    c.expect(
-        "a device failure is reported to pings, and in the status",
-        (ping(p, ch, PEER, 30, b"x").status, status(p, ch).device_ok),
-        (Status::DeviceFailed, false),
-    );
+    c.check("a device failure is reported to pings, and in the status")
+        .equals(
+            (
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: PEER,
+                        seq: 30,
+                        data: b"x",
+                    },
+                )
+                .status,
+                status(p, ch).device_ok,
+            ),
+            (Status::DeviceFailed, false),
+        );
 
     let failed = quiet(20);
-    c.expect(
-        "a failed device does not keep the service busy",
-        (polling >= 10, failed <= 2),
-        (true, true),
-    );
+    c.check("a failed device does not keep the service busy")
+        .equals((polling >= 10, failed <= 2), (true, true));
 
     net::reinitialize().expect("reinitialize");
     idle(PROBE_WAIT);
-    c.expect(
-        "once the kernel re-initializes the device, the service recovers",
-        (ping(p, ch, PEER, 31, b"x").status, status(p, ch).device_ok),
-        (Status::Ok, true),
-    );
+    c.check("once the kernel re-initializes the device, the service recovers")
+        .equals(
+            (
+                ping(
+                    p,
+                    ch,
+                    Echo {
+                        to: PEER,
+                        seq: 31,
+                        data: b"x",
+                    },
+                )
+                .status,
+                status(p, ch).device_ok,
+            ),
+            (Status::Ok, true),
+        );
 }
 
 /// Ticks for the service to probe a failed device again (its probe

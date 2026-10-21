@@ -1,6 +1,12 @@
 //! A client of the network service for the network cases: a syscall proxy
 //! speaking `net-protocol` to `netd`.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
@@ -57,18 +63,19 @@ pub(super) fn config(p: &mut Proxy, channel: Handle) -> ConfigReply {
     ConfigReply::decode(&bytes).expect("a config reply")
 }
 
-pub(super) fn ping(
-    p: &mut Proxy,
-    channel: Handle,
-    to: [u8; 4],
-    seq: u16,
-    data: &[u8],
-) -> PingReply {
+/// An echo request: `data` to the host `to`, numbered `seq`.
+pub(super) struct Echo<'a> {
+    pub(super) to: [u8; 4],
+    pub(super) seq: u16,
+    pub(super) data: &'a [u8],
+}
+
+pub(super) fn ping(p: &mut Proxy, channel: Handle, echo: Echo<'_>) -> PingReply {
     let request = Request::Ping {
-        to,
-        seq,
+        to: echo.to,
+        seq: echo.seq,
         timeout: TIMEOUT,
-        data,
+        data: echo.data,
     };
     let bytes = ask(p, channel, &encode(&request)).expect("ping");
     PingReply::decode(&bytes).expect("a ping reply")
@@ -111,18 +118,35 @@ pub(super) fn idle(ticks: u64) {
     }
 }
 
-/// Opens a connection to `to:port` through `channel`: the status, and the
-/// client's end of the connection's channel (closed unless `Ok`).
+/// Where a connection goes, and how long opening it may take.
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+pub(super) struct Destination {
+    to: [u8; 4],
+    port: u16,
+    timeout: u32,
+}
+
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+impl Destination {
+    pub(super) fn new(to: [u8; 4], port: u16, timeout: u32) -> Self {
+        Self { to, port, timeout }
+    }
+}
+
+/// Opens a connection to `destination` through `channel`: the status, and
+/// the client's end of the connection's channel (closed unless `Ok`).
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
 pub(super) fn open(
     p: &mut Proxy,
     channel: Handle,
-    to: [u8; 4],
-    port: u16,
-    timeout: u32,
+    destination: Destination,
 ) -> (net_protocol::OpenReply, Handle) {
+    let request = Request::Open {
+        to: destination.to,
+        port: destination.port,
+        timeout: destination.timeout,
+    };
     let (mine, theirs) = p.channel().expect("channel");
-    let request = Request::Open { to, port, timeout };
     p.send(channel, &encode(&request), &[(theirs, RW)])
         .expect("open");
     p.close(theirs).expect("close");

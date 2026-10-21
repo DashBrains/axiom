@@ -3,6 +3,8 @@
 //! memory, and frame-allocator exhaustion without handing out reserved,
 //! non-usable, or duplicate frames.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -15,7 +17,9 @@ use crate::arch::paging::{MapError, UserPage};
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
-use crate::memory::{self, MemoryError, mmio};
+use crate::memory::{self, MemoryError, UserMapping, mmio};
+
+use super::{low_byte, to_usize};
 
 static DATA_PROBE: u64 = 0xA710;
 
@@ -50,6 +54,7 @@ fn heap() {
             .enumerate()
             .all(|(index, &value)| value == index as u64)
     );
+
     let start = big.as_ptr() as u64;
     let end = start + (big.len() * size_of::<u64>()) as u64;
     let mut spanned_frames = 0;
@@ -88,7 +93,7 @@ fn heap() {
     const CHURN_BLOCK: usize = 32 * 1024;
     let mut churned = 0;
     for round in 0..5 * HEAP_SIZE / CHURN_BLOCK {
-        let fill = round as u8;
+        let fill = low_byte(round);
         let block = vec![fill; CHURN_BLOCK];
         assert!(block.iter().all(|&byte| byte == fill));
         churned += block.len();
@@ -127,10 +132,16 @@ fn refused_mappings() {
 
     let root = memory::create_address_space().expect("address space");
     let page = user::WINDOW_START;
-    memory::map_user_page(root, page, UserPage::Data, |_| {}).expect("first mapping");
+    let mapping = UserMapping {
+        root,
+        virt: page,
+        kind: UserPage::Data,
+    };
+    memory::map_user_page(mapping, |_| {}).expect("first mapping");
+
     let mapped = frames_in_use();
     assert_eq!(
-        memory::map_user_page(root, page, UserPage::Data, |_| {}),
+        memory::map_user_page(mapping, |_| {}),
         Err(MemoryError::Map(MapError::AlreadyMapped))
     );
     assert_eq!(
@@ -140,9 +151,10 @@ fn refused_mappings() {
     );
     assert_eq!(
         memory::map_user_page(
-            root,
-            user::WINDOW_START - FRAME_SIZE,
-            UserPage::Data,
+            UserMapping {
+                virt: user::WINDOW_START - FRAME_SIZE,
+                ..mapping
+            },
             |_| {}
         ),
         Err(MemoryError::Map(MapError::InvalidAddress))
@@ -155,6 +167,7 @@ fn refused_mappings() {
 
     memory::destroy_address_space(root).expect("destroy the address space");
     assert_eq!(frames_in_use(), baseline, "teardown frees everything");
+
     println!("test memory: refused mappings ok, frames in use back at {baseline}");
 }
 
@@ -186,6 +199,7 @@ fn device_memory() {
 
     assert!(range.region(FRAME_SIZE - 3, 8).is_none(), "past the range");
     assert!(range.region(u64::MAX, 1).is_none(), "offset overflow");
+
     println!("test memory: device memory ok, misaligned absolute reads refused");
 }
 
@@ -201,7 +215,7 @@ fn frames() {
         .map(|region| region.end)
         .max()
         .unwrap_or(0);
-    let mut seen = vec![0u64; usable_end.div_ceil(FRAME_SIZE).div_ceil(64) as usize];
+    let mut seen = vec![0u64; to_usize(usable_end.div_ceil(FRAME_SIZE).div_ceil(64))];
     for page in 0..HEAP_SIZE as u64 / FRAME_SIZE {
         let phys = memory::translate(HEAP_START + page * FRAME_SIZE).expect("heap page mapped");
         assert!(
@@ -270,7 +284,7 @@ fn frames() {
 
 /// Records `frame` in the bitmap; returns false if it was already recorded.
 fn mark(seen: &mut [u64], frame: u64) -> bool {
-    let index = (frame / FRAME_SIZE) as usize;
+    let index = to_usize(frame / FRAME_SIZE);
     let word = seen
         .get_mut(index / 64)
         .expect("frame below the highest usable address");

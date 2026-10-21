@@ -1,4 +1,4 @@
-//! `test-fs`: the RAM file system through file syscalls from ring 3 (M11).
+//! `test-fs`: the RAM file system through file syscalls from ring 3.
 //!
 //! Through the syscall proxy, a process holding only a delegated root
 //! directory handle:
@@ -11,6 +11,12 @@
 //!
 //! Closing the last handle reclaims each open-file description, and every
 //! count returns to its baseline.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
 
 use abi::fs::{APPEND, CREATE, DIRECTORY, EXCLUSIVE, NodeKind, SEEK_CURRENT, SEEK_END, SEEK_SET};
 use abi::{AxiomError, ObjectKind, Rights, user};
@@ -84,6 +90,7 @@ pub(super) fn run() {
         back.extend_from_slice(&piece);
     }
     assert!(back == data, "read-back differs");
+
     // A read straddling a block boundary, and seeks from each origin.
     assert_eq!(p.seek(file, 4090, SEEK_SET), Ok(4090));
     assert_eq!(p.read_file(file, DATA, 12).expect("read"), data[4090..4102]);
@@ -106,6 +113,7 @@ pub(super) fn run() {
     assert_eq!(tail.len(), 100);
     assert_eq!(tail[..10], data[4990..5000]);
     assert!(tail[10..].iter().all(|&byte| byte == 0));
+
     // A write past the end leaves a hole that reads as zero.
     assert_eq!(p.seek(file, 20000, SEEK_SET), Ok(20000));
     assert_eq!(p.write_file(file, DATA, b"tail"), Ok(4));

@@ -1,5 +1,5 @@
 //! Kernel console: the COM1 serial writer behind a spin lock, and a
-//! lock-free input ring filled by the COM1 receive interrupt (ADR 0012).
+//! lock-free input ring filled by the COM1 receive interrupt.
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
 //! paths use [`force_write_fmt`], which never waits for it. Input has a
@@ -9,7 +9,7 @@
 
 pub(crate) mod shell;
 
-use core::fmt::{self, Write};
+use core::fmt;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use spin::Mutex;
@@ -76,6 +76,7 @@ fn push_input(byte: u8) {
         INPUT_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
+
     if let Some(cell) = INPUT.get(head) {
         cell.store(byte, Ordering::Relaxed);
     }
@@ -105,16 +106,17 @@ pub(crate) fn try_read_byte() -> Option<u8> {
     if tail == INPUT_HEAD.load(Ordering::Acquire) {
         return None;
     }
+
     let byte = INPUT.get(tail)?.load(Ordering::Relaxed);
     INPUT_TAIL.store((tail + 1) % INPUT_CAPACITY, Ordering::Release);
+
     Some(byte)
 }
 
 /// Writes formatted output to the console. Output is dropped before [`init`].
 pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
     if let Some(port) = CONSOLE.lock().as_mut() {
-        // SerialPort's fmt::Write implementation never fails.
-        let _ = port.write_fmt(args);
+        port.write_args(args);
     }
 }
 
@@ -125,14 +127,14 @@ pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
     if let Some(mut console) = CONSOLE.try_lock()
         && let Some(port) = console.as_mut()
     {
-        let _ = port.write_fmt(args);
+        port.write_args(args);
         return;
     }
     // SAFETY: COM1 port I/O touches no memory. The lock holder (if any) is
     // suspended beneath this exception on the single CPU, so the worst case
     // is interleaved or garbled output, which this path accepts.
     let mut port = unsafe { SerialPort::com1_emergency() };
-    let _ = port.write_fmt(args);
+    port.write_args(args);
 }
 
 /// Prints to the console, with a trailing newline.

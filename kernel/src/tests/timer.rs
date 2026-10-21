@@ -2,6 +2,8 @@
 //! cooperative executor runs two tasks fairly, retires a finished task,
 //! rejects tasks beyond its capacity, and sleeps between rounds.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use crate::arch;
 use crate::console::println;
 use crate::scheduler::clock;
@@ -46,11 +48,13 @@ pub(super) fn run() {
     let mut last = start;
     let mut rounds = 0u64;
     let live_after;
+
     {
         let mut executor: Executor<'_, 4> = Executor::new();
         executor.spawn(&mut first).expect("spawn first");
         executor.spawn(&mut second).expect("spawn second");
         executor.spawn(&mut finite).expect("spawn finite");
+
         executor.run_until(|| {
             rounds += 1;
             let now = clock::uptime();
@@ -58,6 +62,7 @@ pub(super) fn run() {
             last = now;
             now.ticks >= start.ticks + TEST_TICKS
         });
+
         live_after = executor.live_tasks();
     }
 
@@ -71,6 +76,7 @@ pub(super) fn run() {
     assert_eq!(first.polls, rounds, "a live task missed a round");
     assert_eq!(finite.polls, 3, "finished task was polled again");
     assert_eq!(live_after, 2, "finished task was not retired");
+
     // Without idling, the executor would spin through many rounds per tick.
     assert!(
         rounds <= 2 * elapsed + 2,

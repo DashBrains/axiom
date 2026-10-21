@@ -15,6 +15,12 @@
 //!   after re-initialization frames flow again.
 //! - **Leaks:** every count returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::channel::FOREVER;
 use abi::net::{MAX_FRAME, MIN_FRAME};
 use abi::{AxiomError, Handle, Rights, syscall};
@@ -27,12 +33,25 @@ use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::Proxy;
 
+use super::low_byte;
+
 /// The MAC the harness gives the device, and `netpeer`'s.
 const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 const PEER: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 /// Ticks to wait for the peer.
 const PATIENCE: u64 = 300;
+
+/// The handles the proxy holds on the device.
+#[derive(Clone, Copy)]
+struct Handles {
+    /// The device, readable and writable.
+    dev: Handle,
+    /// A directory, which is not a device.
+    root: Handle,
+    read_only: Handle,
+    write_only: Handle,
+}
 
 /// A frame to the peer carrying `payload`.
 fn frame(payload: &[u8]) -> Vec<u8> {
@@ -48,9 +67,11 @@ fn echo_of(sent: &[u8]) -> Vec<u8> {
     let mut out = MAC.to_vec();
     out.extend_from_slice(&PEER);
     out.extend_from_slice(&sent[12..]);
+
     if out.get(14) == Some(&b'E') {
         out[14] = b'e';
     }
+
     out
 }
 
@@ -74,27 +95,32 @@ pub(super) fn run() {
             (device, Rights::READ),
             (device, Rights::WRITE),
         ]);
-        let (dev, root) = (handles[0], handles[1]);
+        let handles = Handles {
+            dev: handles[0],
+            root: handles[1],
+            read_only: handles[2],
+            write_only: handles[3],
+        };
 
-        frames(&mut c, &mut p, dev, root);
-        rights_checks(&mut c, &mut p, handles[2], handles[3]);
-        backpressure(&mut c, &mut p, dev);
-        faults(&mut c, &mut p, dev);
+        frames(&mut c, &mut p, handles);
+        rights_checks(&mut c, &mut p, handles);
+        backpressure(&mut c, &mut p, handles.dev);
+        faults(&mut c, &mut p, handles.dev);
 
         // Tell the peer it is done.
-        p.net_send(dev, &frame(b"Q")).expect("quit");
+        p.net_send(handles.dev, &frame(b"Q")).expect("quit");
     }
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     c.finish();
 }
 
-fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
-    c.expect(
-        "the device has the harness's MAC",
-        p.net_info(dev).map(|info| info.mac),
-        Ok(MAC),
-    );
+fn frames(c: &mut Checks, p: &mut Proxy, handles: Handles) {
+    let Handles { dev, root, .. } = handles;
+
+    c.check("the device has the harness's MAC")
+        .equals(p.net_info(dev).map(|info| info.mac), Ok(MAC));
 
     for (name, payload) in [
         ("a short frame is echoed exactly", {
@@ -105,87 +131,65 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
         ("a minimum frame (header only) is echoed", Vec::new()),
         ("a full-size frame is echoed exactly", {
             let mut payload = b"E".to_vec();
-            payload.extend((0..MAX_FRAME - MIN_FRAME - 1).map(|i| i as u8));
+            payload.extend((0..MAX_FRAME - MIN_FRAME - 1).map(low_byte));
             payload
         }),
     ] {
         let sent = frame(&payload);
         p.net_send(dev, &sent).expect("send");
-        c.expect(name, next_frame(p, dev), echo_of(&sent));
+        c.check(name).equals(next_frame(p, dev), echo_of(&sent));
     }
 
-    c.expect(
-        "nothing waiting reads as 0",
+    c.check("nothing waiting reads as 0").equals(
         p.net_receive(dev, MAX_FRAME).map(|frame| frame.len()),
         Ok(0),
     );
-    c.expect(
-        "a frame under 14 bytes is refused",
+    c.check("a frame under 14 bytes is refused").equals(
         p.net_send(dev, &[0; MIN_FRAME - 1]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "so is one over 1,514",
+    c.check("so is one over 1,514").equals(
         p.net_send(dev, &[0; MAX_FRAME + 1]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "and one outside the user window",
+    c.check("and one outside the user window").equals(
         p.call(syscall::NET_SEND, [raw(dev), 0x1000, 60, 0, 0]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "a directory handle is WrongKind",
-        p.net_send(root, &frame(b"E")),
-        Err(AxiomError::WrongKind),
-    );
+    c.check("a directory handle is WrongKind")
+        .equals(p.net_send(root, &frame(b"E")), Err(AxiomError::WrongKind));
 
     let read_only = p.duplicate(dev, Rights::READ);
+
     // The handle was granted without DUPLICATE: no reduced copy to make.
-    c.expect(
-        "the delegated handle cannot be passed on",
-        read_only.map(|_| ()),
-        Err(AxiomError::AccessDenied),
-    );
+    c.check("the delegated handle cannot be passed on")
+        .equals(read_only.map(|_| ()), Err(AxiomError::AccessDenied));
 
     let sent = frame(b"E-stays-queued-until-the-buffer-fits");
     p.net_send(dev, &sent).expect("send");
     assert_eq!(p.wait_any(&[dev], PATIENCE), Ok(0));
-    c.expect(
-        "a frame larger than the buffer is refused",
+    c.check("a frame larger than the buffer is refused").equals(
         p.net_receive(dev, 20).map(|_| ()),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "and stays",
-        p.net_receive(dev, MAX_FRAME),
-        Ok(echo_of(&sent)),
-    );
+    c.check("and stays")
+        .equals(p.net_receive(dev, MAX_FRAME), Ok(echo_of(&sent)));
 
     // The device beside a channel in one wait.
     let (a, b) = p.channel().expect("channel");
     let sent = frame(b"E-beside-a-channel");
     p.net_send(dev, &sent).expect("send");
-    c.expect(
-        "wait_any returns the device beside a channel",
-        p.wait_any(&[b, dev], PATIENCE),
-        Ok(1),
-    );
+    c.check("wait_any returns the device beside a channel")
+        .equals(p.wait_any(&[b, dev], PATIENCE), Ok(1));
 
     p.net_receive(dev, MAX_FRAME).expect("drain");
     p.send(a, b"m", &[]).expect("message");
-    c.expect(
-        "and the channel when it is the one ready",
-        p.wait_any(&[b, dev], PATIENCE),
-        Ok(0),
-    );
+    c.check("and the channel when it is the one ready")
+        .equals(p.wait_any(&[b, dev], PATIENCE), Ok(0));
 
     p.receive(b, 8, 0).expect("drain");
-    c.expect(
-        "with nothing ready it times out",
-        p.wait_any(&[b, dev], 3),
-        Err(AxiomError::TimedOut),
-    );
+    c.check("with nothing ready it times out")
+        .equals(p.wait_any(&[b, dev], 3), Err(AxiomError::TimedOut));
     p.close(a).expect("close");
     p.close(b).expect("close");
 
@@ -208,33 +212,30 @@ fn frames(c: &mut Checks, p: &mut Proxy, dev: Handle, root: Handle) {
 
     let sent = frame(b"E-from-another-process");
     p2.net_send(h2[0], &sent).expect("send");
-    c.expect(
-        "a waiter blocked on the device wakes when a frame arrives",
-        p.finish(),
-        Ok(0),
-    );
-    c.expect(
-        "and reads it",
-        p.net_receive(dev, MAX_FRAME),
-        Ok(echo_of(&sent)),
-    );
+    c.check("a waiter blocked on the device wakes when a frame arrives")
+        .equals(p.finish(), Ok(0));
+    c.check("and reads it")
+        .equals(p.net_receive(dev, MAX_FRAME), Ok(echo_of(&sent)));
 
     drop(p2);
 }
 
-fn rights_checks(c: &mut Checks, p: &mut Proxy, read_only: Handle, write_only: Handle) {
-    c.expect(
-        "net_send needs WRITE",
+fn rights_checks(c: &mut Checks, p: &mut Proxy, handles: Handles) {
+    let Handles {
+        read_only,
+        write_only,
+        ..
+    } = handles;
+
+    c.check("net_send needs WRITE").equals(
         p.net_send(read_only, &frame(b"E")),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "net_receive needs READ",
+    c.check("net_receive needs READ").equals(
         p.net_receive(write_only, MAX_FRAME).map(|_| ()),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "and so do net_info and wait_any",
+    c.check("and so do net_info and wait_any").equals(
         (
             p.net_info(write_only).map(|_| ()),
             p.wait_any(&[write_only], 0),
@@ -264,11 +265,8 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, dev: Handle) {
         scheduler::kernel_yield();
     }
 
-    c.expect(
-        "an unread burst fills exactly the 16 receive buffers",
-        net::pending(),
-        virtio_net::RX_BUFFERS,
-    );
+    c.check("an unread burst fills exactly the 16 receive buffers")
+        .equals(net::pending(), virtio_net::RX_BUFFERS);
 
     let mut order = Vec::new();
     for _ in 0..40 {
@@ -277,33 +275,22 @@ fn backpressure(c: &mut Checks, p: &mut Proxy, dev: Handle) {
         order.push(u16::from_le_bytes([frame[15], frame[16]]));
     }
 
-    c.expect(
-        "the device held the rest: all 40 arrive, in order",
-        order,
-        (0..40).collect::<Vec<_>>(),
-    );
-    c.expect(
-        "and none was dropped",
-        net::info().map(|info| info.stats.dropped),
-        Some(0),
-    );
+    c.check("the device held the rest: all 40 arrive, in order")
+        .equals(order, (0..40).collect::<Vec<_>>());
+    c.check("and none was dropped")
+        .equals(net::info().map(|info| info.stats.dropped), Some(0));
 }
 
 fn faults(c: &mut Checks, p: &mut Proxy, dev: Handle) {
     net::inject(virtio_net::Fault::BogusReceive);
 
-    c.expect(
-        "a malformed completion fails the device",
+    c.check("a malformed completion fails the device").equals(
         p.net_receive(dev, MAX_FRAME).map(|_| ()),
         Err(AxiomError::Io),
     );
-    c.expect(
-        "sending fails too until it is re-initialized",
-        p.net_send(dev, &frame(b"E")),
-        Err(AxiomError::Io),
-    );
-    c.expect(
-        "the device counts the violation",
+    c.check("sending fails too until it is re-initialized")
+        .equals(p.net_send(dev, &frame(b"E")), Err(AxiomError::Io));
+    c.check("the device counts the violation").equals(
         net::info().map(|info| (info.failed, info.stats.malformed)),
         Some((true, 1)),
     );
@@ -311,11 +298,8 @@ fn faults(c: &mut Checks, p: &mut Proxy, dev: Handle) {
     net::reinitialize().expect("reinitialize");
     let sent = frame(b"E-after-the-reset");
     p.net_send(dev, &sent).expect("send");
-    c.expect(
-        "after re-initialization frames flow again",
-        next_frame(p, dev),
-        echo_of(&sent),
-    );
+    c.check("after re-initialization frames flow again")
+        .equals(next_frame(p, dev), echo_of(&sent));
 }
 
 fn raw(handle: Handle) -> u64 {

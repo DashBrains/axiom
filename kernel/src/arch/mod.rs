@@ -16,5 +16,6 @@ pub(crate) use self::x86_64::qemu;
 pub(crate) use self::x86_64::testing;
 pub(crate) use self::x86_64::{
     TICK_HZ, cmos, disable_interrupts, enable_interrupts, enable_interrupts_and_wait, init, paging,
-    rdrand, reboot, ring3, serial, set_kernel_entry_stack, start_timer, switch_address_space,
+    pointer_at, rdrand, reboot, ring3, serial, set_kernel_entry_stack, start_timer,
+    switch_address_space,
 };

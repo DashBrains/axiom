@@ -19,6 +19,12 @@
 //!   blocked clients with `PeerClosed`.
 //! - **Leaks:** every count returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::channel::{FOREVER, MAX_WAIT};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
@@ -64,14 +70,12 @@ pub(super) fn run() {
 
     wait_any(&mut c, boot);
     transfers(&mut c, boot);
-    c.expect(
-        "the boot service starts",
-        services::start(Service::Counting).map_err(|_| ()),
-        Ok(true),
-    );
+    c.check("the boot service starts")
+        .equals(services::start(Service::Counting).map_err(|_| ()), Ok(true));
     service(&mut c, boot);
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     crate::filesystem::check().expect("consistent RAM tree");
     c.finish();
 }
@@ -84,72 +88,46 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
     let (a3, b3) = p.channel().expect("channel");
 
     p.send(a2, b"two", &[]).expect("send");
-    c.expect(
-        "wait_any returns the endpoint with a message",
-        p.wait_any(&[b1, b2, b3], FOREVER),
-        Ok(1),
-    );
+    c.check("wait_any returns the endpoint with a message")
+        .equals(p.wait_any(&[b1, b2, b3], FOREVER), Ok(1));
 
     p.close(a3).expect("close");
-    c.expect(
-        "an endpoint whose peer is gone is ready too",
-        p.wait_any(&[b1, b3], FOREVER),
-        Ok(1),
-    );
-    c.expect(
-        "waiting takes nothing from the queue",
+    c.check("an endpoint whose peer is gone is ready too")
+        .equals(p.wait_any(&[b1, b3], FOREVER), Ok(1));
+    c.check("waiting takes nothing from the queue").equals(
         p.receive(b2, 64, 0).map(|(bytes, _)| bytes),
         Ok(b"two".to_vec()),
     );
-    c.expect(
-        "a zero timeout polls",
-        p.wait_any(&[b1, b2], 0),
-        Err(AxiomError::TimedOut),
-    );
+    c.check("a zero timeout polls")
+        .equals(p.wait_any(&[b1, b2], 0), Err(AxiomError::TimedOut));
 
     let start = clock::ticks();
-    c.expect(
-        "a timeout passes",
-        p.wait_any(&[b1, b2], 5),
-        Err(AxiomError::TimedOut),
-    );
-    c.expect(
-        "after at least its ticks",
-        clock::ticks() - start >= 5,
-        true,
-    );
-    c.expect(
-        "an empty set is refused",
+    c.check("a timeout passes")
+        .equals(p.wait_any(&[b1, b2], 5), Err(AxiomError::TimedOut));
+    c.check("after at least its ticks")
+        .equals(clock::ticks() - start >= 5, true);
+    c.check("an empty set is refused").equals(
         p.call(syscall::WAIT_ANY, [DATA, 0, 0, 0, 0]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "so is a set over the limit",
+    c.check("so is a set over the limit").equals(
         p.call(syscall::WAIT_ANY, [DATA, MAX_WAIT as u64 + 1, 0, 0, 0]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "and one outside the user window",
+    c.check("and one outside the user window").equals(
         p.call(syscall::WAIT_ANY, [0x1000, 1, 0, 0, 0]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "a directory in the set is WrongKind",
-        p.wait_any(&[b1, root], FOREVER),
-        Err(AxiomError::WrongKind),
-    );
+    c.check("a directory in the set is WrongKind")
+        .equals(p.wait_any(&[b1, root], FOREVER), Err(AxiomError::WrongKind));
 
     let write_only = p.duplicate(b1, Rights::WRITE).expect("duplicate");
-    c.expect(
-        "an endpoint without READ is refused",
+    c.check("an endpoint without READ is refused").equals(
         p.wait_any(&[b1, write_only], FOREVER),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "a stale handle is refused",
-        p.wait_any(&[a3], FOREVER),
-        Err(AxiomError::InvalidHandle),
-    );
+    c.check("a stale handle is refused")
+        .equals(p.wait_any(&[a3], FOREVER), Err(AxiomError::InvalidHandle));
 
     for handle in [write_only, a1, b1, a2, b2, b3] {
         p.close(handle).expect("close");
@@ -181,25 +159,20 @@ fn wait_any(c: &mut Checks, boot: &objects::BootHandles) {
     while clock::ticks() < end {
         scheduler::kernel_yield();
     }
-    c.expect(
-        "a blocked waiter stays off the CPU",
-        scheduler::switch_ins(p1.slot()) - before,
-        0,
-    );
+    c.check("a blocked waiter stays off the CPU")
+        .equals(scheduler::switch_ins(p1.slot()) - before, 0);
 
     p2.send(h2[2], b"third", &[]).expect("send");
-    c.expect(
-        "until another process sends on one of its endpoints",
-        p1.finish(),
-        Ok(2),
-    );
+    c.check("until another process sends on one of its endpoints")
+        .equals(p1.finish(), Ok(2));
 
     p1.receive(h1[2], 64, 0).expect("drain");
     let args = p1.wait_any_args(&h1[..2], FOREVER);
     p1.post(syscall::WAIT_ANY, args);
     wait_blocked(p1.slot());
     p2.close(h2[1]).expect("close peer");
-    c.expect("a peer's death wakes it", p1.finish(), Ok(1));
+    c.check("a peer's death wakes it")
+        .equals(p1.finish(), Ok(1));
     drop((p1, p2));
 }
 
@@ -214,43 +187,30 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     let (_, received) = p.receive(b, 64, 4).expect("receive it");
     let d2 = received[0];
     p.send(cc, b"through d", &[]).expect("send on c");
-    c.expect(
-        "a received endpoint works",
+    c.check("a received endpoint works").equals(
         p.receive(d2, 64, 0).map(|(bytes, _)| bytes),
         Ok(b"through d".to_vec()),
     );
-    c.expect(
-        "with only the rights sent",
+    c.check("with only the rights sent").equals(
         p.send(a, b"", &[(d2, Rights::READ)]),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "an endpoint cannot enter its own queue",
-        p.send(a, b"", &[(b, RW)]),
-        Err(AxiomError::InvalidArgument),
-    );
+    c.check("an endpoint cannot enter its own queue")
+        .equals(p.send(a, b"", &[(b, RW)]), Err(AxiomError::InvalidArgument));
 
     // d sits in b's queue: b holds an endpoint, d is in transit.
     p.send(a, b"d again", &[(d, RW)]).expect("send d");
     let (e, f) = p.channel().expect("channel");
-    c.expect(
-        "an endpoint holding endpoints cannot travel",
-        p.send(e, b"", &[(b, RW)]),
-        Err(AxiomError::Busy),
-    );
-    c.expect(
-        "nothing carrying endpoints enters the queue of one in transit",
-        p.send(cc, b"", &[(f, RW)]),
-        Err(AxiomError::Busy),
-    );
-    c.expect("plain messages still do", p.send(cc, b"plain", &[]), Ok(()));
+    c.check("an endpoint holding endpoints cannot travel")
+        .equals(p.send(e, b"", &[(b, RW)]), Err(AxiomError::Busy));
+    c.check("nothing carrying endpoints enters the queue of one in transit")
+        .equals(p.send(cc, b"", &[(f, RW)]), Err(AxiomError::Busy));
+    c.check("plain messages still do")
+        .equals(p.send(cc, b"plain", &[]), Ok(()));
 
     // The cycle the rules exist for: d in b's queue, and b in d's.
-    c.expect(
-        "the cycle they forbid is refused",
-        p.send(cc, b"", &[(b, RW)]),
-        Err(AxiomError::Busy),
-    );
+    c.check("the cycle they forbid is refused")
+        .equals(p.send(cc, b"", &[(b, RW)]), Err(AxiomError::Busy));
 
     // An allowed structure: d in b's queue, a in f's queue; then no handle
     // reaches any of them.
@@ -258,11 +218,8 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     for handle in [a, b, cc, d, d2, e, f] {
         p.close(handle).expect("close");
     }
-    c.expect(
-        "endpoints no handle reaches are destroyed",
-        channels(),
-        before,
-    );
+    c.check("endpoints no handle reaches are destroyed")
+        .equals(channels(), before);
 
     // The counts that the rules read come back down.
     let (g, h) = p.channel().expect("channel");
@@ -272,19 +229,13 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     p.send(g, b"j", &[(j, RW)]).expect("j into h");
     let (_, got) = p.receive(h, 64, 4).expect("receive j");
     p.close(got[0]).expect("close");
-    c.expect(
-        "once its endpoint is received, an endpoint travels again",
-        p.send(k, b"h", &[(h, RW)]),
-        Ok(()),
-    );
+    c.check("once its endpoint is received, an endpoint travels again")
+        .equals(p.send(k, b"h", &[(h, RW)]), Ok(()));
 
     let (_, got) = p.receive(l, 64, 4).expect("receive h");
     p.close(got[0]).expect("close");
-    c.expect(
-        "and one received out of a queue takes endpoints again",
-        p.send(g, b"i", &[(i, RW)]),
-        Ok(()),
-    );
+    c.check("and one received out of a queue takes endpoints again")
+        .equals(p.send(g, b"i", &[(i, RW)]), Ok(()));
 
     let (_, got) = p.receive(h, 64, 4).expect("receive i");
     p.close(got[0]).expect("close");
@@ -293,21 +244,19 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     p.close(m).expect("close");
     p.close(n)
         .expect("close: n is destroyed with i in its queue");
-    c.expect(
-        "an endpoint drained from a destroyed queue takes endpoints again",
-        p.send(j, b"k", &[(k, RW)]),
-        Ok(()),
-    );
+    c.check("an endpoint drained from a destroyed queue takes endpoints again")
+        .equals(p.send(j, b"k", &[(k, RW)]), Ok(()));
 
     for handle in [g, h, i, j, k, l] {
         p.close(handle).expect("close");
     }
-    c.expect("and every one of them is destroyed", channels(), before);
+    c.check("and every one of them is destroyed")
+        .equals(channels(), before);
 
     // A release chain one level deep: a file in w's queue, w in v's queue,
     // v held only by the process.
     let files = objects::stats().live(ObjectKind::File);
-    let (v_send, v) = p.channel().expect("channel");
+    let (v_send, _) = p.channel().expect("channel");
     let (w_send, w) = p.channel().expect("channel");
     let file = p.open(root, "bin/hello", READ | DUP).expect("open");
     p.send(w_send, b"file", &[(file, Rights::READ)])
@@ -316,90 +265,94 @@ fn transfers(c: &mut Checks, boot: &objects::BootHandles) {
     for handle in [file, w, w_send, v_send] {
         p.close(handle).expect("close");
     }
-    c.expect(
-        "a queued file stays alive two levels down",
-        objects::stats().live(ObjectKind::File),
-        files + 1,
-    );
+    c.check("a queued file stays alive two levels down")
+        .equals(objects::stats().live(ObjectKind::File), files + 1);
 
-    let _ = v;
     drop(p);
-    c.expect(
-        "until the process holding the outer endpoint is destroyed",
-        (objects::stats().live(ObjectKind::File), channels()),
-        (files, before),
-    );
+    c.check("until the process holding the outer endpoint is destroyed")
+        .equals(
+            (objects::stats().live(ObjectKind::File), channels()),
+            (files, before),
+        );
 }
 
 /// A client: a proxy holding the root and the connect endpoint.
-fn client(boot: &objects::BootHandles, connect: Handle) -> (Proxy, Handle, Handle) {
-    let (p, handles) = Proxy::new(&[(boot.root, RWD), (connect, Rights::WRITE)]);
-    (p, handles[0], handles[1])
+struct Client {
+    p: Proxy,
+    root: Handle,
+    connect: Handle,
 }
 
-/// Connects `p` through `connect`; returns its end of the new channel.
-fn connected(p: &mut Proxy, connect: Handle) -> Result<Handle, AxiomError> {
-    let (mine, theirs) = p.channel()?;
-    let sent = p.send(connect, &[1, 2], &[(theirs, RW)]);
-    p.close(theirs)?;
-    sent.map(|()| mine)
-}
-
-/// A count request for `path`; the reply's counts, or its error status.
-fn count(p: &mut Proxy, root: Handle, channel: Handle, path: &str) -> Result<[u64; 3], u8> {
-    let file = p.open(root, path, READ | DUP).expect("open");
-    p.send(channel, &[1, 1], &[(file, Rights::READ)])
-        .expect("request");
-    p.close(file).expect("close");
-    let reply = p.receive(channel, 64, 0).expect("reply").0;
-    if reply[1] != 0 {
-        return Err(reply[1]);
+impl Client {
+    fn new(boot: &objects::BootHandles, connect: Handle) -> Self {
+        let (p, handles) = Proxy::new(&[(boot.root, RWD), (connect, Rights::WRITE)]);
+        Self {
+            p,
+            root: handles[0],
+            connect: handles[1],
+        }
     }
 
-    let mut counts = [0u64; 3];
-    let (words, _) = reply[2..].as_chunks::<8>();
-    for (value, &word) in counts.iter_mut().zip(words.iter()) {
-        *value = u64::from_le_bytes(word);
+    /// Connects through the connect endpoint; returns this end of the new
+    /// channel.
+    fn connected(&mut self) -> Result<Handle, AxiomError> {
+        let (mine, theirs) = self.p.channel()?;
+        let sent = self.p.send(self.connect, &[1, 2], &[(theirs, RW)]);
+        self.p.close(theirs)?;
+        sent.map(|()| mine)
     }
-    Ok(counts)
+
+    /// A count request on `channel` for `path`; the reply's counts, or its
+    /// error status.
+    fn count(&mut self, channel: Handle, path: &str) -> Result<[u64; 3], u8> {
+        let file = self.p.open(self.root, path, READ | DUP).expect("open");
+        self.p
+            .send(channel, &[1, 1], &[(file, Rights::READ)])
+            .expect("request");
+        self.p.close(file).expect("close");
+        let reply = self.p.receive(channel, 64, 0).expect("reply").0;
+        if reply[1] != 0 {
+            return Err(reply[1]);
+        }
+
+        let mut counts = [0u64; 3];
+        let (words, _) = reply[2..].as_chunks::<8>();
+        for (value, &word) in counts.iter_mut().zip(words.iter()) {
+            *value = u64::from_le_bytes(word);
+        }
+        Ok(counts)
+    }
 }
 
 fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let connect = services::connect(Service::Counting).expect("connect endpoint");
     let todo = [1, 3, 13];
-    let (mut c1, root1, connect1) = client(boot, connect);
-    let (mut c2, root2, connect2) = client(boot, connect);
-    let x1 = connected(&mut c1, connect1).expect("connect 1");
-    let x2 = connected(&mut c2, connect2).expect("connect 2");
+    let mut c1 = Client::new(boot, connect);
+    let mut c2 = Client::new(boot, connect);
+    let x1 = c1.connected().expect("connect 1");
+    let x2 = c2.connected().expect("connect 2");
 
-    c.expect(
-        "a second client is served while the first is connected",
-        count(&mut c2, root2, x2, "disk/notes/todo.txt"),
-        Ok(todo),
-    );
-    c.expect(
-        "and so is the first",
-        count(&mut c1, root1, x1, "disk/notes/todo.txt"),
-        Ok(todo),
-    );
+    c.check("a second client is served while the first is connected")
+        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
+    c.check("and so is the first")
+        .equals(c1.count(x1, "disk/notes/todo.txt"), Ok(todo));
 
     // Killed mid-request: the request is queued, the client destroyed.
-    let file = c1.open(root1, "disk/hello.txt", READ | DUP).expect("open");
-    c1.send(x1, &[1, 1], &[(file, Rights::READ)])
+    let file =
+        c1.p.open(c1.root, "disk/hello.txt", READ | DUP)
+            .expect("open");
+    c1.p.send(x1, &[1, 1], &[(file, Rights::READ)])
         .expect("request");
     drop(c1);
-    c.expect(
-        "a client killed mid-request does not stall the others",
-        count(&mut c2, root2, x2, "disk/notes/todo.txt"),
-        Ok(todo),
-    );
+    c.check("a client killed mid-request does not stall the others")
+        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
 
     // A client that never reads its replies.
-    let (mut c3, _, connect3) = client(boot, connect);
-    let x3 = connected(&mut c3, connect3).expect("connect 3");
+    let mut c3 = Client::new(boot, connect);
+    let x3 = c3.connected().expect("connect 3");
     let mut sent = 0;
     let refused = loop {
-        match c3.send(x3, &[1, 9], &[]) {
+        match c3.p.send(x3, &[1, 9], &[]) {
             Ok(()) => sent += 1,
             Err(AxiomError::Busy) => scheduler::kernel_yield(),
             Err(error) => break error,
@@ -407,52 +360,41 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         assert!(sent < 100, "never disconnected");
     };
 
-    c.expect(
-        "a client that stops reading is disconnected",
-        refused,
-        AxiomError::PeerClosed,
-    );
-    c.expect(
-        "the others are still served",
-        count(&mut c2, root2, x2, "disk/notes/todo.txt"),
-        Ok(todo),
-    );
+    c.check("a client that stops reading is disconnected")
+        .equals(refused, AxiomError::PeerClosed);
+    c.check("the others are still served")
+        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
 
     let mut replies = 0;
-    while c3.receive(x3, 64, 0).is_ok() {
+    while c3.p.receive(x3, 64, 0).is_ok() {
         replies += 1;
     }
-    c.expect(
-        "the disconnected client keeps the replies it was sent",
-        replies,
-        abi::channel::QUEUE_MESSAGES,
-    );
+    c.check("the disconnected client keeps the replies it was sent")
+        .equals(replies, abi::channel::QUEUE_MESSAGES);
     drop(c3);
 
     // Fill every connection, then one more.
-    let (mut c4, root4, connect4) = client(boot, connect);
+    let mut c4 = Client::new(boot, connect);
     let mut held = Vec::new();
     for _ in 1..MAX_CLIENTS {
-        held.push(connected(&mut c4, connect4).expect("connect"));
+        held.push(c4.connected().expect("connect"));
     }
-    let extra = connected(&mut c4, connect4).expect("send the connect");
+    let extra = c4.connected().expect("send the connect");
 
-    c.expect(
-        "a connection past the limit is refused (closed)",
-        c4.receive(extra, 64, 0).map(|_| ()),
-        Err(AxiomError::PeerClosed),
-    );
-    c.expect(
-        "the connections it has are served",
-        count(&mut c4, root4, held[0], "disk/notes/todo.txt"),
-        Ok(todo),
-    );
+    c.check("a connection past the limit is refused (closed)")
+        .equals(
+            c4.p.receive(extra, 64, 0).map(|_| ()),
+            Err(AxiomError::PeerClosed),
+        );
+    c.check("the connections it has are served")
+        .equals(c4.count(held[0], "disk/notes/todo.txt"), Ok(todo));
     drop(c4);
 
     // `wc`, started as `usermode` starts it, with exactly one free ring-0
     // stack: it can only succeed through the running service.
     let mut fillers = Vec::new();
-    while usermode::kernel_stacks_in_use() < usermode::KERNEL_STACK_SLOTS as u32 - 1 {
+    let slots = u32::try_from(usermode::KERNEL_STACK_SLOTS).expect("a few stack slots");
+    while usermode::kernel_stacks_in_use() < slots - 1 {
         fillers.push(Proxy::new(&[]).0);
     }
 
@@ -468,27 +410,18 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     process::close(wc).expect("close wc");
     console::write_str("\n");
 
-    c.expect(
-        "wc reaches the running service with no thread to start its own",
-        status,
-        UserReturn::Exited(0),
-    );
+    c.check("wc reaches the running service with no thread to start its own")
+        .equals(status, UserReturn::Exited(0));
     drop(fillers);
 
     // Stopping the service wakes its blocked client.
-    c2.post(syscall::RECEIVE, Proxy::receive_args(x2, 64, 0));
-    wait_blocked(c2.slot());
+    c2.p.post(syscall::RECEIVE, Proxy::receive_args(x2, 64, 0));
+    wait_blocked(c2.p.slot());
     services::stop(Service::Counting).expect("stop");
 
-    c.expect(
-        "stopping the service wakes its blocked client with PeerClosed",
-        c2.finish(),
-        Err(AxiomError::PeerClosed),
-    );
-    c.expect(
-        "and later connections find no service",
-        connected(&mut c2, connect2).map(|_| ()),
-        Err(AxiomError::PeerClosed),
-    );
+    c.check("stopping the service wakes its blocked client with PeerClosed")
+        .equals(c2.p.finish(), Err(AxiomError::PeerClosed));
+    c.check("and later connections find no service")
+        .equals(c2.connected().map(|_| ()), Err(AxiomError::PeerClosed));
     drop(c2);
 }

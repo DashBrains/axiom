@@ -15,7 +15,7 @@ use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::gdt::DOUBLE_FAULT_IST_INDEX;
 use super::pic;
-use super::ring3::{self, FaultKind, SyscallFrame};
+use super::ring3::{self, FaultKind, FaultSite, SyscallFrame};
 use crate::console;
 use crate::scheduler::clock;
 use crate::scheduler::task;
@@ -52,16 +52,19 @@ pub(super) fn init() {
         idt.alignment_check.set_handler_fn(alignment_check_handler);
         idt.simd_floating_point
             .set_handler_fn(simd_floating_point_handler);
+
         // SAFETY: `syscall_entry` is a naked stub written to be entered only
         // through an interrupt gate: it saves every register, calls the
         // dispatcher, restores them, and `iretq`s. DPL 3 lets ring 3 invoke
         // it; a trap gate keeps interrupts enabled during syscalls.
-        unsafe {
+        let syscall_gate = unsafe {
             idt[abi::syscall::VECTOR]
                 .set_handler_addr(VirtAddr::new(ring3::syscall_entry_address()))
-                .set_privilege_level(PrivilegeLevel::Ring3)
-                .disable_interrupts(false);
-        }
+        };
+        syscall_gate
+            .set_privilege_level(PrivilegeLevel::Ring3)
+            .disable_interrupts(false);
+
         // SAFETY: `gdt::init` has loaded a TSS whose IST slot
         // `DOUBLE_FAULT_IST_INDEX` points at a dedicated stack used by no
         // other handler.
@@ -70,6 +73,7 @@ pub(super) fn init() {
                 .set_handler_fn(double_fault_handler)
                 .set_stack_index(DOUBLE_FAULT_IST_INDEX);
         }
+
         // SAFETY: `timer_entry` is a naked stub written to be entered only
         // through an interrupt gate: it saves every register, calls the
         // handler, restores them, and `iretq`s. The gate keeps interrupts
@@ -79,6 +83,7 @@ pub(super) fn init() {
                 timer_entry as unsafe extern "sysv64" fn() as usize as u64,
             ));
         }
+
         idt[pic::MASTER_OFFSET + COM1_IRQ].set_handler_fn(com1_handler);
         idt[pic::MASTER_OFFSET + MASTER_SPURIOUS_IRQ].set_handler_fn(master_spurious_handler);
         idt[pic::SLAVE_OFFSET + (SLAVE_SPURIOUS_IRQ - 8)].set_handler_fn(slave_spurious_handler);
@@ -99,50 +104,57 @@ fn from_user(frame: &InterruptStackFrame) -> bool {
 }
 
 /// Contains an exception taken at CPL 3; otherwise reports it fatally.
-fn exception(frame: &InterruptStackFrame, kind: FaultKind, error: u64, name: &str) {
+fn exception(frame: &InterruptStackFrame, kind: FaultKind, error: u64) {
     if from_user(frame) {
-        ring3::contain_fault(kind, frame.instruction_pointer.as_u64(), 0, error);
+        let site = FaultSite {
+            rip: frame.instruction_pointer.as_u64(),
+            address: 0,
+            error,
+        };
+        ring3::contain_fault(kind, site);
     }
+
     panic!(
-        "EXCEPTION: {name}, error {error:#x}, ip {:#x}, sp {:#x}",
+        "EXCEPTION: {}, error {error:#x}, ip {:#x}, sp {:#x}",
+        kind.name(),
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64()
     );
 }
 
 macro_rules! exception_handlers {
-    ($($handler:ident => $kind:ident, $name:literal;)*) => {$(
+    ($($handler:ident => $kind:ident;)*) => {$(
         extern "x86-interrupt" fn $handler(frame: InterruptStackFrame) {
-            exception(&frame, FaultKind::$kind, 0, $name);
+            exception(&frame, FaultKind::$kind, 0);
         }
     )*};
 }
 
 macro_rules! exception_handlers_with_error {
-    ($($handler:ident => $kind:ident, $name:literal;)*) => {$(
+    ($($handler:ident => $kind:ident;)*) => {$(
         extern "x86-interrupt" fn $handler(frame: InterruptStackFrame, error: u64) {
-            exception(&frame, FaultKind::$kind, error, $name);
+            exception(&frame, FaultKind::$kind, error);
         }
     )*};
 }
 
 exception_handlers! {
-    divide_error_handler => DivideError, "DIVIDE ERROR";
-    debug_handler => Debug, "DEBUG";
-    overflow_handler => Overflow, "OVERFLOW";
-    bound_range_handler => BoundRange, "BOUND RANGE EXCEEDED";
-    invalid_opcode_handler => InvalidOpcode, "INVALID OPCODE";
-    device_not_available_handler => DeviceNotAvailable, "DEVICE NOT AVAILABLE";
-    x87_floating_point_handler => X87FloatingPoint, "X87 FLOATING POINT";
-    simd_floating_point_handler => SimdFloatingPoint, "SIMD FLOATING POINT";
+    divide_error_handler => DivideError;
+    debug_handler => Debug;
+    overflow_handler => Overflow;
+    bound_range_handler => BoundRange;
+    invalid_opcode_handler => InvalidOpcode;
+    device_not_available_handler => DeviceNotAvailable;
+    x87_floating_point_handler => X87FloatingPoint;
+    simd_floating_point_handler => SimdFloatingPoint;
 }
 
 exception_handlers_with_error! {
-    invalid_tss_handler => InvalidTss, "INVALID TSS";
-    segment_not_present_handler => SegmentNotPresent, "SEGMENT NOT PRESENT";
-    stack_segment_handler => StackSegment, "STACK SEGMENT FAULT";
-    general_protection_handler => GeneralProtection, "GENERAL PROTECTION";
-    alignment_check_handler => AlignmentCheck, "ALIGNMENT CHECK";
+    invalid_tss_handler => InvalidTss;
+    segment_not_present_handler => SegmentNotPresent;
+    stack_segment_handler => StackSegment;
+    general_protection_handler => GeneralProtection;
+    alignment_check_handler => AlignmentCheck;
 }
 
 extern "x86-interrupt" fn page_fault_handler(
@@ -150,14 +162,14 @@ extern "x86-interrupt" fn page_fault_handler(
     error: PageFaultErrorCode,
 ) {
     if from_user(&frame) {
-        let address = Cr2::read_raw();
-        ring3::contain_fault(
-            FaultKind::PageFault,
-            frame.instruction_pointer.as_u64(),
-            address,
-            error.bits(),
-        );
+        let site = FaultSite {
+            rip: frame.instruction_pointer.as_u64(),
+            address: Cr2::read_raw(),
+            error: error.bits(),
+        };
+        ring3::contain_fault(FaultKind::PageFault, site);
     }
+
     match Cr2::read() {
         Ok(addr) => panic!(
             "EXCEPTION: PAGE FAULT accessing {:#x}, error {:?}, ip {:#x}, sp {:#x}",
@@ -233,9 +245,11 @@ unsafe extern "sysv64" fn timer_entry() {
 extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     clock::tick();
     task::wake();
+
     // SAFETY: this is the handler of IRQ 0, a genuine PIT interrupt; the EOI
     // is sent before any thread switch, so the PIC keeps delivering ticks.
     unsafe { pic::end_of_interrupt(TIMER_IRQ) };
+
     if frame.is_from_user() {
         crate::scheduler::charge_tick();
         crate::scheduler::preempt();
@@ -254,25 +268,31 @@ extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
 /// IRQ 7 is masked, so it is almost always spurious: acknowledge it only if
 /// the master really has it in service.
 extern "x86-interrupt" fn master_spurious_handler(_frame: InterruptStackFrame) {
-    // SAFETY: IRQ handler, interrupts disabled; the EOI is sent only for a
-    // genuine IRQ 7.
-    unsafe {
-        if pic::in_service(MASTER_SPURIOUS_IRQ) {
-            pic::end_of_interrupt(MASTER_SPURIOUS_IRQ);
-        }
+    // SAFETY: IRQ handler, interrupts disabled.
+    let in_service = unsafe { pic::in_service(MASTER_SPURIOUS_IRQ) };
+    if !in_service {
+        return;
     }
+
+    // SAFETY: IRQ 7 is in service, so it is genuine.
+    unsafe { pic::end_of_interrupt(MASTER_SPURIOUS_IRQ) };
 }
 
 /// A spurious IRQ 15 still went through the master's cascade line, so the
 /// master (but not the slave) needs an EOI.
 extern "x86-interrupt" fn slave_spurious_handler(_frame: InterruptStackFrame) {
-    // SAFETY: IRQ handler, interrupts disabled; a genuine IRQ 15 gets a full
-    // EOI, and a spurious one acknowledges only the master's cascade IRQ.
-    unsafe {
-        if pic::in_service(SLAVE_SPURIOUS_IRQ) {
-            pic::end_of_interrupt(SLAVE_SPURIOUS_IRQ);
-        } else {
-            pic::end_of_interrupt(CASCADE_IRQ);
-        }
-    }
+    // SAFETY: IRQ handler, interrupts disabled.
+    let in_service = unsafe { pic::in_service(SLAVE_SPURIOUS_IRQ) };
+
+    // A genuine IRQ 15 gets a full EOI; a spurious one acknowledges only the
+    // master's cascade IRQ.
+    let acknowledged = if in_service {
+        SLAVE_SPURIOUS_IRQ
+    } else {
+        CASCADE_IRQ
+    };
+
+    // SAFETY: IRQ handler, interrupts disabled; `acknowledged` is the IRQ the
+    // PICs really delivered.
+    unsafe { pic::end_of_interrupt(acknowledged) };
 }

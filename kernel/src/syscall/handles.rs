@@ -1,10 +1,10 @@
-//! `close` and `duplicate` on the caller's own handle table (ADR 0011).
+//! `close` and `duplicate` on the caller's own handle table.
 
 use abi::{AxiomError, Rights};
 use object_arena::ObjectId;
 
 use super::{user_handle, with_own_handles};
-use crate::objects::{self, arena_error};
+use crate::objects::{self, arena_error, undo_insert};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
 /// reference.
@@ -27,7 +27,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         let copy = handles.duplicate(handle, rights)?;
         let (_, _, object) = handles.resolve(copy)?;
         if let Err(error) = arena.retain(object) {
-            let _ = handles.close(copy);
+            undo_insert(handles, copy);
             return Err(arena_error(error));
         }
         Ok(u64::from(copy.to_raw()))

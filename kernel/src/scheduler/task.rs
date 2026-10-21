@@ -21,19 +21,23 @@ pub(crate) trait Task {
 
 /// Information handed to a task on each poll.
 pub(crate) struct TaskContext {
+    #[cfg_attr(
+        not(feature = "test-timer"),
+        expect(dead_code, reason = "only the timer test reads the poll's tick count")
+    )]
     ticks: u64,
 }
 
 impl TaskContext {
     /// Clock ticks when this poll started.
-    #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
+    #[cfg(feature = "test-timer")]
     pub(crate) fn ticks(&self) -> u64 {
         self.ticks
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpawnError {
+pub(crate) enum SpawnError {
     /// Every task slot is occupied.
     Full,
 }
@@ -85,7 +89,7 @@ impl<'a, const N: usize> Executor<'a, N> {
     }
 
     /// Tasks that have not completed.
-    #[allow(dead_code, reason = "task API; only the timer test reads it so far")]
+    #[cfg(feature = "test-timer")]
     pub(crate) fn live_tasks(&self) -> usize {
         self.tasks.iter().filter(|slot| slot.is_some()).count()
     }

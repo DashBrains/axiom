@@ -6,6 +6,7 @@
 //! the driver that allocated them, which pins them for every request.
 
 use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
+use crate::arch::paging::KernelPage;
 
 /// The DMA window: level-4 entry 510, 3 GiB in.
 pub(crate) const DMA_BASE: u64 = KERNEL_MANAGED_START + 0xc000_0000;
@@ -33,7 +34,7 @@ pub(crate) fn allocate() -> Result<DmaPage, MemoryError> {
     let virt = DMA_BASE + memory.dma_pages * FRAME_SIZE;
     memory
         .page_table
-        .map_data_page(virt, frame, &mut memory.frames)?;
+        .map_data_page(KernelPage { virt, frame }, &mut memory.frames)?;
 
     memory.dma_pages += 1;
     Ok(DmaPage { virt, phys })

@@ -21,6 +21,12 @@
 //! The case ends with the volume unclean, without a sync: the harness then
 //! checks it on the host and boots it again, read-only.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::fs::{APPEND, CREATE, DIRECTORY, SEEK_SET};
 use abi::{AxiomError, Handle, Rights};
 use alloc::string::String;
@@ -34,6 +40,8 @@ use crate::objects;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, Proxy, pattern};
+
+use super::low_byte;
 
 const READ: u64 = Rights::READ.bits() as u64;
 const WRITE: u64 = Rights::WRITE.bits() as u64;
@@ -52,6 +60,7 @@ fn read_all(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u8>, AxiomErr
         }
     };
     p.close(file).expect("close");
+
     result.map(|()| bytes)
 }
 
@@ -63,11 +72,16 @@ fn write_all(p: &mut Proxy, file: Handle, data: &[u8]) -> Result<(), AxiomError>
     Ok(())
 }
 
-/// Creates (or truncates) `path` and writes `data`; closes it.
-fn put(p: &mut Proxy, root: Handle, path: &str, data: &[u8]) -> Result<(), AxiomError> {
-    let file = p.open(root, path, CREATE | abi::fs::TRUNCATE | READ | WRITE)?;
+/// Creates (or truncates) `path`.
+fn create(p: &mut Proxy, root: Handle, path: &str) -> Result<Handle, AxiomError> {
+    p.open(root, path, CREATE | abi::fs::TRUNCATE | READ | WRITE)
+}
+
+/// Writes `data` to `file` and closes it.
+fn write_and_close(p: &mut Proxy, file: Handle, data: &[u8]) -> Result<(), AxiomError> {
     let result = write_all(p, file, data);
     p.close(file).expect("close");
+
     result
 }
 
@@ -75,6 +89,7 @@ fn names(p: &mut Proxy, root: Handle, path: &str) -> Vec<String> {
     let dir = p.open(root, path, READ | DIRECTORY).expect("open dir");
     let listed = p.list(dir).expect("list");
     p.close(dir).expect("close");
+
     listed.into_iter().map(|(name, _)| name).collect()
 }
 
@@ -103,17 +118,12 @@ pub(super) fn run() {
     let root = handles[0];
     let mut c = Checks::new("fat-write");
 
-    c.expect(
-        "the writable data disk mounts read-write",
-        filesystem::disk_mode(),
-        Some((Mode::ReadWrite, false)),
-    );
-    c.expect(
-        "the nearly-full volume has its free clusters",
-        free(),
-        fat::NEARLY_FULL_FREE,
-    );
-    c.expect("it starts consistent and clean", consistent(), true);
+    c.check("the writable data disk mounts read-write")
+        .equals(filesystem::disk_mode(), Some((Mode::ReadWrite, false)));
+    c.check("the nearly-full volume has its free clusters")
+        .equals(free(), fat::NEARLY_FULL_FREE);
+    c.check("it starts consistent and clean")
+        .equals(consistent(), true);
 
     overwrite_and_extend(&mut c, &mut p, root);
     create_and_names(&mut c, &mut p, root);
@@ -122,24 +132,22 @@ pub(super) fn run() {
     disk_full(&mut c, &mut p, root);
     truncation(&mut c, &mut p, root);
 
-    c.expect("sync succeeds", p.sync(root), Ok(()));
-    c.expect("and leaves the volume clean", consistent(), true);
-    c.expect(
-        "with every disk node unpinned",
-        filesystem::disk_usage().map(|u| u.pins),
-        Some(0),
-    );
-    c.expect(
-        "a remount reads the volume back read-write",
-        filesystem::remount_disk(),
-        Ok(Mode::ReadWrite),
-    );
+    c.check("sync succeeds").equals(p.sync(root), Ok(()));
+    c.check("and leaves the volume clean")
+        .equals(consistent(), true);
+    c.check("with every disk node unpinned")
+        .equals(filesystem::disk_usage().map(|u| u.pins), Some(0));
+    c.check("a remount reads the volume back read-write")
+        .equals(filesystem::remount_disk(), Ok(Mode::ReadWrite));
     persisted(&mut c, &mut p, root);
 
     device_failure(&mut c, &mut p, root);
 
     drop(p);
-    c.expect("every count is back at its baseline", counts(), baseline);
+
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
+
     filesystem::check().expect("consistent RAM tree");
     c.finish();
 }
@@ -158,127 +166,113 @@ fn overwrite_and_extend(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .open(root, "disk/hello.txt", READ | WRITE)
         .expect("open hello");
 
-    c.expect(
-        "an overwrite in place writes its bytes",
-        p.write_file(file, DATA, b"HELLO"),
-        Ok(5),
-    );
-    c.expect(
-        "a written volume is marked unclean until synced",
-        consistent(),
-        false,
-    );
+    c.check("an overwrite in place writes its bytes")
+        .equals(p.write_file(file, DATA, b"HELLO"), Ok(5));
+    c.check("a written volume is marked unclean until synced")
+        .equals(consistent(), false);
     p.close(file).expect("close");
-    c.expect("the last close syncs it", consistent(), true);
-    c.expect(
-        "the overwrite reads back",
+    c.check("the last close syncs it")
+        .equals(consistent(), true);
+    c.check("the overwrite reads back").equals(
         read_all(p, root, "disk/hello.txt"),
         Ok(HELLO_UPPER.to_vec()),
     );
-    c.expect("and took no cluster", free(), free_before);
+    c.check("and took no cluster").equals(free(), free_before);
 
     let file = p
         .open(root, "disk/notes/todo.txt", READ | WRITE | APPEND)
         .expect("open todo");
     write_all(p, file, &pattern(3000, 7)).expect("extend");
     p.close(file).expect("close");
-    c.expect(
-        "an extension across five new clusters reads back",
-        read_all(p, root, "disk/notes/todo.txt"),
-        Ok(todo_extended()),
-    );
-    c.expect("and took exactly them", free_before - free(), 5);
-    c.expect("the volume is consistent", consistent(), true);
+    c.check("an extension across five new clusters reads back")
+        .equals(
+            read_all(p, root, "disk/notes/todo.txt"),
+            Ok(todo_extended()),
+        );
+    c.check("and took exactly them")
+        .equals(free_before - free(), 5);
+    c.check("the volume is consistent")
+        .equals(consistent(), true);
 }
 
 fn create_and_names(c: &mut Checks, p: &mut Proxy, root: Handle) {
-    put(p, root, "disk/notes/hello.txt", b"hello\n").expect("create hello");
-    put(p, root, "disk/notes/MixedCase.md", b"# Mixed\n").expect("create mixed");
-    put(p, root, "disk/notes/UPPER.TXT", b"upper\n").expect("create upper");
+    let hello = create(p, root, "disk/notes/hello.txt").expect("create hello");
+    write_and_close(p, hello, b"hello\n").expect("write hello");
+    let mixed = create(p, root, "disk/notes/MixedCase.md").expect("create mixed");
+    write_and_close(p, mixed, b"# Mixed\n").expect("write mixed");
+    let upper = create(p, root, "disk/notes/UPPER.TXT").expect("create upper");
+    write_and_close(p, upper, b"upper\n").expect("write upper");
 
-    c.expect(
-        "created names keep their exact case",
+    c.check("created names keep their exact case").equals(
         names(p, root, "disk/notes"),
         ["todo.txt", "hello.txt", "MixedCase.md", "UPPER.TXT"]
             .map(String::from)
             .to_vec(),
     );
-    c.expect(
-        "a created file reads back",
+    c.check("a created file reads back").equals(
         read_all(p, root, "disk/notes/hello.txt"),
         Ok(b"hello\n".to_vec()),
     );
-    c.expect(
-        "a name differing only in case is the same file",
-        p.open(
-            root,
-            "disk/notes/HELLO.TXT",
-            CREATE | abi::fs::EXCLUSIVE | WRITE,
-        )
-        .map(|_| ()),
-        Err(AxiomError::AlreadyExists),
-    );
-    c.expect(
-        "a name FAT cannot store is refused",
+    c.check("a name differing only in case is the same file")
+        .equals(
+            p.open(
+                root,
+                "disk/notes/HELLO.TXT",
+                CREATE | abi::fs::EXCLUSIVE | WRITE,
+            )
+            .map(|_| ()),
+            Err(AxiomError::AlreadyExists),
+        );
+    c.check("a name FAT cannot store is refused").equals(
         p.open(root, "disk/notes/a:b", CREATE | WRITE).map(|_| ()),
         Err(AxiomError::InvalidPath),
     );
-    c.expect("the volume is consistent", consistent(), true);
+    c.check("the volume is consistent")
+        .equals(consistent(), true);
 }
 
 fn directories_and_renames(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let free_before = free();
 
-    c.expect("mkdir on the disk", p.mkdir(root, "disk/made"), Ok(()));
-    c.expect("a namespace change is synced at once", consistent(), true);
+    c.check("mkdir on the disk")
+        .equals(p.mkdir(root, "disk/made"), Ok(()));
+    c.check("a namespace change is synced at once")
+        .equals(consistent(), true);
 
-    put(p, root, "disk/made/inner.txt", b"inner").expect("create inner");
-    c.expect(
-        "a directory with an entry is NotEmpty",
-        p.rmdir(root, "disk/made"),
-        Err(AxiomError::NotEmpty),
-    );
-    c.expect(
-        "rename into another directory",
+    let inner = create(p, root, "disk/made/inner.txt").expect("create inner");
+    write_and_close(p, inner, b"inner").expect("write inner");
+
+    c.check("a directory with an entry is NotEmpty")
+        .equals(p.rmdir(root, "disk/made"), Err(AxiomError::NotEmpty));
+    c.check("rename into another directory").equals(
         p.rename(root, "disk/made/inner.txt", "disk/notes/moved.txt"),
         Ok(()),
     );
-    c.expect(
-        "the moved file reads back",
+    c.check("the moved file reads back").equals(
         read_all(p, root, "disk/notes/moved.txt"),
         Ok(b"inner".to_vec()),
     );
-    c.expect(
-        "a rename onto a file replaces it",
+    c.check("a rename onto a file replaces it").equals(
         p.rename(root, "disk/notes/moved.txt", "disk/notes/UPPER.TXT"),
         Ok(()),
     );
-    c.expect(
-        "the target name now has the source's contents",
-        read_all(p, root, "disk/notes/UPPER.TXT"),
-        Ok(b"inner".to_vec()),
-    );
-    c.expect(
-        "a directory moves too",
-        p.rename(root, "disk/made", "disk/docs/made"),
-        Ok(()),
-    );
-    c.expect(
-        "but never beneath itself",
+    c.check("the target name now has the source's contents")
+        .equals(
+            read_all(p, root, "disk/notes/UPPER.TXT"),
+            Ok(b"inner".to_vec()),
+        );
+    c.check("a directory moves too")
+        .equals(p.rename(root, "disk/made", "disk/docs/made"), Ok(()));
+    c.check("but never beneath itself").equals(
         p.rename(root, "disk/docs", "disk/docs/made/docs"),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "an empty directory is removed",
-        p.rmdir(root, "disk/docs/made"),
-        Ok(()),
-    );
-    c.expect(
-        "its cluster and the replaced file's come back",
-        free_before - free(),
-        0,
-    );
-    c.expect("the volume is consistent", consistent(), true);
+    c.check("an empty directory is removed")
+        .equals(p.rmdir(root, "disk/docs/made"), Ok(()));
+    c.check("its cluster and the replaced file's come back")
+        .equals(free_before - free(), 0);
+    c.check("the volume is consistent")
+        .equals(consistent(), true);
 }
 
 fn open_files(c: &mut Checks, p: &mut Proxy, root: Handle) {
@@ -286,39 +280,43 @@ fn open_files(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .open(root, "disk/notes/hello.txt", READ)
         .expect("open hello");
 
-    c.expect(
-        "an open file cannot be unlinked",
+    c.check("an open file cannot be unlinked").equals(
         p.unlink(root, "disk/notes/hello.txt"),
         Err(AxiomError::Busy),
     );
-    c.expect(
-        "or renamed",
+    c.check("or renamed").equals(
         p.rename(root, "disk/notes/hello.txt", "disk/x.txt"),
         Err(AxiomError::Busy),
     );
-    c.expect(
-        "or replaced",
+    c.check("or replaced").equals(
         p.rename(root, "disk/notes/MixedCase.md", "disk/notes/hello.txt"),
         Err(AxiomError::Busy),
     );
 
     p.close(file).expect("close");
-    c.expect(
-        "the refusals changed nothing",
+    c.check("the refusals changed nothing").equals(
         read_all(p, root, "disk/notes/hello.txt"),
         Ok(b"hello\n".to_vec()),
     );
 }
 
-/// Writes `length`-byte pieces until one fails; returns its error.
-fn fill(p: &mut Proxy, file: Handle, length: usize, written: &mut Vec<u8>) -> AxiomError {
-    loop {
-        let piece = pattern(length, written.len() as u8);
-        match p.write_file(file, DATA, &piece) {
-            Ok(_) => written.extend(piece),
-            Err(error) => return error,
+/// A file being filled with a pattern that depends on the position.
+struct Filling {
+    file: Handle,
+    written: Vec<u8>,
+}
+
+impl Filling {
+    /// Writes `length`-byte pieces until one fails; returns its error.
+    fn until_refused(&mut self, p: &mut Proxy, length: usize) -> AxiomError {
+        loop {
+            let piece = pattern(length, low_byte(self.written.len()));
+            match p.write_file(self.file, DATA, &piece) {
+                Ok(_) => self.written.extend(piece),
+                Err(error) => return error,
+            }
+            assert!(self.written.len() < 1024 * 1024, "the disk never filled");
         }
-        assert!(written.len() < 1024 * 1024, "the disk never filled");
     }
 }
 
@@ -327,38 +325,36 @@ fn disk_full(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let file = p
         .open(root, "disk/full.bin", CREATE | READ | WRITE)
         .expect("create full.bin");
-    let mut expected = Vec::new();
+    let mut filling = Filling {
+        file,
+        written: Vec::new(),
+    };
 
     // Fill in 1,000-byte writes, then in 512-byte ones (at most one new
     // cluster each) until not one cluster is left.
-    let error = fill(p, file, CHUNK, &mut expected);
-    c.expect("writes stop with NoSpace", error, AxiomError::NoSpace);
+    let error = filling.until_refused(p, CHUNK);
+    c.check("writes stop with NoSpace")
+        .equals(error, AxiomError::NoSpace);
 
     let size = p.stat(file).map(|s| s.size);
-    c.expect(
-        "the refused write left the size alone",
-        size,
-        Ok(expected.len() as u64),
-    );
+    c.check("the refused write left the size alone")
+        .equals(size, Ok(filling.written.len() as u64));
 
-    let error = fill(p, file, 512, &mut expected);
-    c.expect("smaller writes stop too", error, AxiomError::NoSpace);
-    c.expect("when no cluster is left", free(), 0);
-    c.expect(
-        "mkdir with no cluster left is NoSpace",
-        p.mkdir(root, "disk/nospace"),
-        Err(AxiomError::NoSpace),
-    );
+    let error = filling.until_refused(p, 512);
+    c.check("smaller writes stop too")
+        .equals(error, AxiomError::NoSpace);
+    c.check("when no cluster is left").equals(free(), 0);
+    c.check("mkdir with no cluster left is NoSpace")
+        .equals(p.mkdir(root, "disk/nospace"), Err(AxiomError::NoSpace));
 
     p.close(file).expect("close");
-    c.expect("a full volume is consistent", consistent(), true);
-    c.expect(
-        "everything before NoSpace reads back",
-        read_all(p, root, "disk/full.bin").map(|bytes| bytes == expected),
+    c.check("a full volume is consistent")
+        .equals(consistent(), true);
+    c.check("everything before NoSpace reads back").equals(
+        read_all(p, root, "disk/full.bin").map(|bytes| bytes == filling.written),
         Ok(true),
     );
-    c.expect(
-        "unlinking gives every cluster back",
+    c.check("unlinking gives every cluster back").equals(
         p.unlink(root, "disk/full.bin").map(|()| free()),
         Ok(free_before),
     );
@@ -370,21 +366,12 @@ fn truncation(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .open(root, "disk/big.bin", READ | WRITE)
         .expect("open big");
 
-    c.expect(
-        "truncating big.bin to 1,000 bytes",
-        p.truncate(file, 1000),
-        Ok(()),
-    );
-    c.expect(
-        "frees all but two of its 196 clusters",
-        free() - free_before,
-        194,
-    );
-    c.expect(
-        "growing it again zero-fills",
-        p.truncate(file, 3000),
-        Ok(()),
-    );
+    c.check("truncating big.bin to 1,000 bytes")
+        .equals(p.truncate(file, 1000), Ok(()));
+    c.check("frees all but two of its 196 clusters")
+        .equals(free() - free_before, 194);
+    c.check("growing it again zero-fills")
+        .equals(p.truncate(file, 3000), Ok(()));
 
     p.seek(file, 0, SEEK_SET).expect("seek");
     let mut bytes = Vec::new();
@@ -400,29 +387,25 @@ fn truncation(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .collect();
     expected.resize(3000, 0);
 
-    c.expect(
-        "the kept bytes and zeros read back",
-        bytes == expected,
-        true,
-    );
+    c.check("the kept bytes and zeros read back")
+        .equals(bytes == expected, true);
 
     p.close(file).expect("close");
-    c.expect("the volume is consistent", consistent(), true);
+    c.check("the volume is consistent")
+        .equals(consistent(), true);
 }
 
 fn persisted(c: &mut Checks, p: &mut Proxy, root: Handle) {
-    c.expect(
-        "after the remount, overwritten data is on the device",
-        read_all(p, root, "disk/hello.txt"),
-        Ok(HELLO_UPPER.to_vec()),
-    );
-    c.expect(
-        "and extended data",
+    c.check("after the remount, overwritten data is on the device")
+        .equals(
+            read_all(p, root, "disk/hello.txt"),
+            Ok(HELLO_UPPER.to_vec()),
+        );
+    c.check("and extended data").equals(
         read_all(p, root, "disk/notes/todo.txt"),
         Ok(todo_extended()),
     );
-    c.expect(
-        "and created names",
+    c.check("and created names").equals(
         names(p, root, "disk/notes"),
         ["todo.txt", "hello.txt", "MixedCase.md", "UPPER.TXT"]
             .map(String::from)
@@ -432,7 +415,7 @@ fn persisted(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let file = p.open(root, "disk/big.bin", READ).expect("open big");
     let size = p.stat(file).map(|s| s.size);
     p.close(file).expect("close");
-    c.expect("and truncation", size, Ok(3000));
+    c.check("and truncation").equals(size, Ok(3000));
 }
 
 fn device_failure(c: &mut Checks, p: &mut Proxy, root: Handle) {
@@ -440,54 +423,37 @@ fn device_failure(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .open(root, "disk/notes/hello.txt", READ | WRITE)
         .expect("open hello");
 
-    c.expect(
-        "a first write marks the volume unclean",
+    c.check("a first write marks the volume unclean").equals(
         p.write_file(file, DATA, b"J").map(|_| consistent()),
         Ok(false),
     );
 
     // The device reports an error for every write from now on.
-    block::fail_writes(true);
+    block::fail_writes();
     p.seek(file, 0, SEEK_SET).expect("seek");
-    c.expect(
-        "a write the device fails is Io",
+    c.check("a write the device fails is Io").equals(
         p.write_file(file, DATA, &pattern(512, 9)).map(|_| ()),
         Err(AxiomError::Io),
     );
-    block::fail_writes(false);
+    block::restore_writes();
 
-    c.expect(
-        "the volume is degraded",
-        filesystem::disk_mode(),
-        Some((Mode::ReadWrite, true)),
-    );
-    c.expect(
-        "and refuses changes even with the device working",
-        p.mkdir(root, "disk/after"),
-        Err(AxiomError::Io),
-    );
-    c.expect(
-        "and refuses to be marked clean",
-        p.sync(root),
-        Err(AxiomError::Io),
-    );
+    c.check("the volume is degraded")
+        .equals(filesystem::disk_mode(), Some((Mode::ReadWrite, true)));
+    c.check("and refuses changes even with the device working")
+        .equals(p.mkdir(root, "disk/after"), Err(AxiomError::Io));
+    c.check("and refuses to be marked clean")
+        .equals(p.sync(root), Err(AxiomError::Io));
 
     // The last close's sync fails too, and says so on the console.
     p.close(file).expect("close");
-    c.expect(
-        "the next mount is read-only, not cleanly unmounted",
-        filesystem::remount_disk(),
-        Ok(Mode::ReadOnlyUnclean),
-    );
-    c.expect(
-        "it still reads, the failed write absent",
+    c.check("the next mount is read-only, not cleanly unmounted")
+        .equals(filesystem::remount_disk(), Ok(Mode::ReadOnlyUnclean));
+    c.check("it still reads, the failed write absent").equals(
         read_all(p, root, "disk/notes/hello.txt"),
         Ok(b"Jello\n".to_vec()),
     );
-    c.expect(
-        "but refuses writes",
-        p.mkdir(root, "disk/after"),
-        Err(AxiomError::Unsupported),
-    );
-    c.expect("and is structurally sound", consistent(), false);
+    c.check("but refuses writes")
+        .equals(p.mkdir(root, "disk/after"), Err(AxiomError::Unsupported));
+    c.check("and is structurally sound")
+        .equals(consistent(), false);
 }

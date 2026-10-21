@@ -4,6 +4,10 @@
 //! allocation returns null; fallible APIs such as `Vec::try_reserve` report
 //! an error, and infallible ones end in the alloc error handler, which
 //! panics (the documented fatal path).
+#![expect(
+    clippy::too_many_arguments,
+    reason = "`#[global_allocator]` generates `__rust_realloc`, whose four parameters the allocator ABI fixes"
+)]
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
@@ -11,9 +15,9 @@ use core::ptr::{self, NonNull};
 use linked_list_allocator::Heap;
 use spin::Mutex;
 
-use super::MemoryError;
 use super::frame::{FRAME_SIZE, FrameAllocator};
-use crate::arch::paging::KernelPageTable;
+use super::{MemoryError, to_usize};
+use crate::arch::paging::{KernelPage, KernelPageTable};
 
 /// Virtual base of the heap: the start of the kernel-managed region
 /// (level-4 entry 510), which the bootloader is configured never to use. A
@@ -57,7 +61,8 @@ pub(super) fn init(
 ) -> Result<(), MemoryError> {
     for page in 0..HEAP_SIZE as u64 / FRAME_SIZE {
         let frame = frames.allocate().ok_or(MemoryError::OutOfFrames)?;
-        page_table.map_data_page(HEAP_START + page * FRAME_SIZE, frame, frames)?;
+        let virt = HEAP_START + page * FRAME_SIZE;
+        page_table.map_data_page(KernelPage { virt, frame }, frames)?;
     }
 
     // SAFETY: the range was just mapped writable to frames owned by nothing
@@ -65,7 +70,7 @@ pub(super) fn init(
     // calls this only once, so the heap is still empty.
     unsafe {
         ALLOCATOR.0.lock().init(
-            ptr::with_exposed_provenance_mut(HEAP_START as usize),
+            ptr::with_exposed_provenance_mut(to_usize(HEAP_START)),
             HEAP_SIZE,
         );
     }

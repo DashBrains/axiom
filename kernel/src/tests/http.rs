@@ -18,6 +18,12 @@
 //!   stop. The harness then checks the volume on the host: the saved
 //!   files' sizes, and a clean, consistent volume (the saves synced).
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 
@@ -32,12 +38,14 @@ use crate::tests::counts;
 use crate::tests::netclient::{connected, wait_configured};
 use crate::tests::proxy::{DATA, Proxy};
 
+use super::low_byte;
+
 const READ: u64 = Rights::READ.bits() as u64;
 const RWD: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
 pub(super) const SMALL: &[u8] = b"hello from netpeer\n";
 
 pub(super) fn big() -> Vec<u8> {
-    (0..20_000).map(|i| (i % 251) as u8).collect()
+    (0..20_000).map(|i| low_byte(i % 251)).collect()
 }
 
 /// Runs `/bin/fetch ARGS` as `usermode` would; returns how it ended and
@@ -46,6 +54,7 @@ pub(super) fn fetch(args: &str) -> (UserReturn, u64) {
     let started = clock::ticks();
     let child = loader::start_program("fetch", args.as_bytes()).expect("start fetch");
     let deadline = started + 2000;
+
     let status = loop {
         if let Some(status) = process::try_wait(child).expect("try_wait") {
             break status;
@@ -57,6 +66,7 @@ pub(super) fn fetch(args: &str) -> (UserReturn, u64) {
 
     // Its last line may not end the line.
     console::write_str("\n");
+
     (status, clock::ticks() - started)
 }
 
@@ -68,6 +78,7 @@ pub(super) fn exit(args: &str) -> UserReturn {
 pub(super) fn read_file(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u8>, AxiomError> {
     let file = p.open(root, path, READ)?;
     let mut bytes = Vec::new();
+
     loop {
         let piece = p.read_file(file, DATA, 1024)?;
         if piece.is_empty() {
@@ -76,6 +87,7 @@ pub(super) fn read_file(p: &mut Proxy, root: Handle, path: &str) -> Result<Vec<u
         bytes.extend_from_slice(&piece);
     }
     p.close(file)?;
+
     Ok(bytes)
 }
 
@@ -94,14 +106,14 @@ pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("http");
 
-    c.expect(
-        "the boot services start (fetch gets the network service in slot 3)",
-        (
-            services::start(Service::Counting).map_err(|_| ()),
-            services::start(Service::Network).map_err(|_| ()),
-        ),
-        (Ok(true), Ok(true)),
-    );
+    c.check("the boot services start (fetch gets the network service in slot 3)")
+        .equals(
+            (
+                services::start(Service::Counting).map_err(|_| ()),
+                services::start(Service::Network).map_err(|_| ()),
+            ),
+            (Ok(true), Ok(true)),
+        );
 
     {
         let entry = services::connect(Service::Network).expect("connect endpoint");
@@ -114,24 +126,25 @@ pub(super) fn run() {
     let (mut p, handles) = Proxy::new(&[(boot.root, RWD)]);
     let root = handles[0];
     p.mkdir(root, "disk/http").expect("mkdir");
+
     resources(&mut c, &mut p, root);
     refusals(&mut c, &mut p, root);
     drop(p);
 
     services::stop(Service::Network).expect("stop");
     services::stop(Service::Counting).expect("stop");
-    c.expect("every count is back at its baseline", counts(), baseline);
+
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     c.finish();
 }
 
 fn resources(c: &mut Checks, p: &mut Proxy, root: Handle) {
-    c.expect(
-        "a small resource is printed",
+    c.check("a small resource is printed").equals(
         exit("http://peer.axiom.test/small.txt"),
         UserReturn::Exited(0),
     );
-    c.expect(
-        "20,000 bytes are saved to /disk, exactly",
+    c.check("20,000 bytes are saved to /disk, exactly").equals(
         (
             exit("http://peer.axiom.test/big.bin disk/http/big.bin"),
             read_file(p, root, "disk/http/big.bin").map(|bytes| bytes == big()),
@@ -139,8 +152,7 @@ fn resources(c: &mut Checks, p: &mut Proxy, root: Handle) {
         ),
         (UserReturn::Exited(0), Ok(true), false),
     );
-    c.expect(
-        "a chunked body is saved, decoded",
+    c.check("a chunked body is saved, decoded").equals(
         (
             exit("http://peer.axiom.test/chunked.txt disk/http/chunked.txt"),
             read_file(p, root, "disk/http/chunked.txt"),
@@ -150,86 +162,83 @@ fn resources(c: &mut Checks, p: &mut Proxy, root: Handle) {
             Ok(b"chunked body, in pieces\n".to_vec()),
         ),
     );
-    c.expect(
-        "a body that ends with the connection is printed",
-        exit("http://peer.axiom.test/close.txt"),
-        UserReturn::Exited(0),
-    );
-    c.expect(
-        "a URL with an address works the same, and replaces an existing file",
-        (
-            exit("http://peer.axiom.test/close.txt disk/http/small.txt"),
-            exit("http://10.0.2.2/small.txt disk/http/small.txt"),
-            read_file(p, root, "disk/http/small.txt"),
-            exists(p, root, "disk/http/small.txt.part"),
-        ),
-        (
+    c.check("a body that ends with the connection is printed")
+        .equals(
+            exit("http://peer.axiom.test/close.txt"),
             UserReturn::Exited(0),
-            UserReturn::Exited(0),
-            Ok(SMALL.to_vec()),
-            false,
-        ),
-    );
+        );
+    c.check("a URL with an address works the same, and replaces an existing file")
+        .equals(
+            (
+                exit("http://peer.axiom.test/close.txt disk/http/small.txt"),
+                exit("http://10.0.2.2/small.txt disk/http/small.txt"),
+                read_file(p, root, "disk/http/small.txt"),
+                exists(p, root, "disk/http/small.txt.part"),
+            ),
+            (
+                UserReturn::Exited(0),
+                UserReturn::Exited(0),
+                Ok(SMALL.to_vec()),
+                false,
+            ),
+        );
 }
 
 fn refusals(c: &mut Checks, p: &mut Proxy, root: Handle) {
-    c.expect(
-        "a 404 and a redirect (not followed) fail",
+    c.check("a 404 and a redirect (not followed) fail").equals(
         [
             exit("http://peer.axiom.test/missing"),
             exit("http://peer.axiom.test/redirect"),
         ],
         [UserReturn::Exited(1); 2],
     );
-    c.expect(
-        "oversized heads and conflicting lengths are refused",
-        [
-            exit("http://peer.axiom.test/huge-header"),
-            exit("http://peer.axiom.test/many-headers"),
-            exit("http://peer.axiom.test/conflict"),
-            exit("http://peer.axiom.test/te-and-length"),
-        ],
-        [UserReturn::Exited(1); 4],
-    );
-    c.expect(
-        "invalid chunked framing is refused, and nothing is saved",
-        (
-            exit("http://peer.axiom.test/bad-chunk disk/http/bad.txt"),
-            exists(p, root, "disk/http/bad.txt"),
-            exists(p, root, "disk/http/bad.txt.part"),
-        ),
-        (UserReturn::Exited(1), false, false),
-    );
-    c.expect(
-        "a body cut short fails, and the existing file is unchanged",
-        (
-            exit("http://peer.axiom.test/short disk/http/small.txt"),
-            read_file(p, root, "disk/http/small.txt"),
-            exists(p, root, "disk/http/small.txt.part"),
-        ),
-        (UserReturn::Exited(1), Ok(SMALL.to_vec()), false),
-    );
+    c.check("oversized heads and conflicting lengths are refused")
+        .equals(
+            [
+                exit("http://peer.axiom.test/huge-header"),
+                exit("http://peer.axiom.test/many-headers"),
+                exit("http://peer.axiom.test/conflict"),
+                exit("http://peer.axiom.test/te-and-length"),
+            ],
+            [UserReturn::Exited(1); 4],
+        );
+    c.check("invalid chunked framing is refused, and nothing is saved")
+        .equals(
+            (
+                exit("http://peer.axiom.test/bad-chunk disk/http/bad.txt"),
+                exists(p, root, "disk/http/bad.txt"),
+                exists(p, root, "disk/http/bad.txt.part"),
+            ),
+            (UserReturn::Exited(1), false, false),
+        );
+    c.check("a body cut short fails, and the existing file is unchanged")
+        .equals(
+            (
+                exit("http://peer.axiom.test/short disk/http/small.txt"),
+                read_file(p, root, "disk/http/small.txt"),
+                exists(p, root, "disk/http/small.txt.part"),
+            ),
+            (UserReturn::Exited(1), Ok(SMALL.to_vec()), false),
+        );
+
     let (status, ticks) = fetch("http://peer.axiom.test/silent");
 
-    c.expect(
-        "a server that never answers times out (500 ticks without data)",
-        (status, ticks >= 500),
-        (UserReturn::Exited(1), true),
-    );
+    c.check("a server that never answers times out (500 ticks without data)")
+        .equals((status, ticks >= 500), (UserReturn::Exited(1), true));
 
-    c.expect(
-        "another scheme, a malformed URL, and an unknown host fail; no arguments is usage",
-        [
-            exit("ftp://peer.axiom.test/"),
-            exit("http://peer.axiom.test:99999/"),
-            exit("http://nope.axiom.test/"),
-            exit(""),
-        ],
-        [
-            UserReturn::Exited(1),
-            UserReturn::Exited(1),
-            UserReturn::Exited(1),
-            UserReturn::Exited(2),
-        ],
-    );
+    c.check("another scheme, a malformed URL, and an unknown host fail; no arguments is usage")
+        .equals(
+            [
+                exit("ftp://peer.axiom.test/"),
+                exit("http://peer.axiom.test:99999/"),
+                exit("http://nope.axiom.test/"),
+                exit(""),
+            ],
+            [
+                UserReturn::Exited(1),
+                UserReturn::Exited(1),
+                UserReturn::Exited(1),
+                UserReturn::Exited(2),
+            ],
+        );
 }

@@ -22,10 +22,9 @@ impl Checks {
         println!("{}: {name} ok", self.case);
     }
 
-    /// Panics unless `got` equals `want`; otherwise counts the check.
-    pub(super) fn expect<T: Debug + PartialEq>(&mut self, name: &str, got: T, want: T) {
-        assert_eq!(got, want, "{name}");
-        self.pass(name);
+    /// Starts the check `name`; [`Check::equals`] decides it.
+    pub(super) fn check<'a>(&'a mut self, name: &'a str) -> Check<'a> {
+        Check { checks: self, name }
     }
 
     pub(super) fn passed(&self) -> u32 {
@@ -35,5 +34,19 @@ impl Checks {
     /// Prints the closing line the harness waits for.
     pub(super) fn finish(self) {
         println!("test {}: {} checks passed", self.case, self.passed);
+    }
+}
+
+/// A named check waiting for its observed and wanted values.
+pub(super) struct Check<'a> {
+    checks: &'a mut Checks,
+    name: &'a str,
+}
+
+impl Check<'_> {
+    /// Panics unless `got` equals `want`; otherwise counts the check.
+    pub(super) fn equals<T: Debug + PartialEq>(self, got: T, want: T) {
+        assert_eq!(got, want, "{}", self.name);
+        self.checks.pass(self.name);
     }
 }

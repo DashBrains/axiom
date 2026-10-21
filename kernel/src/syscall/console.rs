@@ -1,14 +1,13 @@
-//! Console `read` and `write` (ADR 0009, ADR 0012), which also serve
-//! `File` handles (ADR 0013).
+//! Console `read` and `write`, which also serve `File` handles.
 
 use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{check_user_range, fs, user_handle, with_own_handles};
-use crate::arch::ring3;
+use super::user_memory::{Read, UserSlice, Write};
+use super::{fs, user_handle, with_own_handles};
 use crate::console;
-use crate::objects::{Object, arena_error};
+use crate::objects::arena_error;
 use crate::scheduler::{self, Block};
 
 /// Bytes copied from user memory per step of `write`.
@@ -26,15 +25,16 @@ fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), A
     let handle = user_handle(handle)?;
     with_own_handles(process, |arena, handles| {
         let object = handles.get(handle, Access::new(ObjectKind::Console, right))?;
-        match arena.get(object).map_err(arena_error)? {
-            Object::Console => Ok(()),
-            _ => Err(AxiomError::WrongKind),
-        }
+        arena.get(object).map_err(arena_error)?.as_console()
     })
 }
 
 /// `write(handle, pointer, length)`: everything is validated before any byte
 /// is copied (U6).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
 pub(super) fn write(
     process: ObjectId,
     handle: u64,
@@ -45,19 +45,16 @@ pub(super) fn write(
         return fs::write(process, user_handle(handle)?, pointer, length);
     }
     console_handle(process, handle, Rights::WRITE)?;
-    check_user_range(pointer, length, false)?;
+    let source = UserSlice::<Read>::new(pointer, length)?;
 
     let mut buffer = [0u8; COPY_CHUNK];
     let mut offset = 0;
-    while offset < length {
-        let count = (length - offset).min(COPY_CHUNK as u64) as usize;
+    while offset < source.len() {
+        let count = (source.len() - offset).min(COPY_CHUNK);
         let chunk = buffer.get_mut(..count).ok_or(AxiomError::InvalidArgument)?;
-        // SAFETY: the whole range was checked above to lie in the user window
-        // and be mapped user-readable in the active address space, and it
-        // stays mapped until this syscall returns (U6, U7).
-        unsafe { ring3::copy_from_user(pointer + offset, chunk) };
+        source.read_at(offset, chunk)?;
         console::write_bytes(chunk);
-        offset += count as u64;
+        offset += count;
     }
     Ok(length)
 }
@@ -65,6 +62,10 @@ pub(super) fn write(
 /// `read(handle, pointer, length)`: validated like `write` (the handle needs
 /// READ, the buffer must be user-writable), then blocks until console input
 /// is available and copies up to `length` bytes. Returns the count.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
 pub(super) fn read(
     process: ObjectId,
     handle: u64,
@@ -75,8 +76,8 @@ pub(super) fn read(
         return fs::read(process, user_handle(handle)?, pointer, length);
     }
     console_handle(process, handle, Rights::READ)?;
-    check_user_range(pointer, length, true)?;
-    if length == 0 {
+    let destination = UserSlice::<Write>::new(pointer, length)?;
+    if destination.is_empty() {
         return Ok(0);
     }
     // A byte that arrives between the check and the block is not lost: the
@@ -87,7 +88,7 @@ pub(super) fn read(
 
     let mut buffer = [0u8; COPY_CHUNK];
     let mut count = 0;
-    let limit = (length as usize).min(COPY_CHUNK);
+    let limit = destination.len().min(COPY_CHUNK);
     while count < limit {
         let Some(byte) = console::try_read_byte() else {
             break;
@@ -97,11 +98,8 @@ pub(super) fn read(
         }
         count += 1;
     }
+
     let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: `[pointer, pointer + length)` was checked above to lie in the
-    // user window and be mapped user-writable in this thread's address space,
-    // which stays active and mapped while the thread runs (U6, U7), and
-    // `count <= length`.
-    unsafe { ring3::copy_to_user(pointer, bytes) };
+    destination.write_from(bytes)?;
     Ok(count as u64)
 }

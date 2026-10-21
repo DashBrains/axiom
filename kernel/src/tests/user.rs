@@ -1,6 +1,8 @@
 //! `test-user`: a ring-3 program writes through `int 0x80` and exits; timer
 //! interrupts taken in ring 3 return to it; the kernel stays responsive.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use alloc::boxed::Box;
 
 use crate::arch::ring3::UserReturn;
@@ -30,10 +32,12 @@ pub(super) fn run() {
     let value = Box::new(0x5eed_u64);
     assert_eq!(*value, 0x5eed);
     assert_eq!(usermode::run_hello(), Ok(UserReturn::Exited(7)));
+
     let now = clock::ticks();
     while clock::ticks() == now {
         core::hint::spin_loop();
     }
+
     let stats = memory::stats().expect("memory stats");
     println!(
         "test user: ok, {ticks_in_ring3} timer ticks taken in ring 3, kernel responsive after 3 user programs ({} frames allocated)",

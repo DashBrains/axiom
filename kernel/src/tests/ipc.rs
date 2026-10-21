@@ -22,6 +22,12 @@
 //!   blocked client with `PeerClosed`.
 //! - **Leaks:** every count, channels included, returns to its baseline.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
 use abi::channel::{MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
@@ -40,6 +46,13 @@ const DUP: u64 = Rights::DUPLICATE.bits() as u64;
 /// Ticks a blocked receiver must stay off the CPU.
 const QUIET_TICKS: u64 = 10;
 
+/// The handles the proxy holds for the service case.
+#[derive(Clone, Copy)]
+struct Handles {
+    root: Handle,
+    console: Handle,
+}
+
 fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
 }
@@ -54,17 +67,21 @@ pub(super) fn run() {
             (boot.root, Rights::READ | Rights::WRITE | Rights::DUPLICATE),
             (boot.console, Rights::WRITE | Rights::DUPLICATE),
         ]);
-        let (root, console) = (handles[0], handles[1]);
+        let handles = Handles {
+            root: handles[0],
+            console: handles[1],
+        };
 
-        basics(&mut c, &mut p, root);
-        transfers(&mut c, &mut p, root);
-        exhaustion(&mut c, &mut p, root);
-        service(&mut c, &mut p, root, console);
+        basics(&mut c, &mut p, handles.root);
+        transfers(&mut c, &mut p, handles.root);
+        exhaustion(&mut c, &mut p);
+        service(&mut c, &mut p, handles);
     }
 
     two_processes(&mut c, boot);
 
-    c.expect("every count is back at its baseline", counts(), baseline);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
     crate::filesystem::check().expect("consistent RAM tree");
     c.finish();
 }
@@ -72,92 +89,73 @@ pub(super) fn run() {
 fn basics(c: &mut Checks, p: &mut Proxy, root: Handle) {
     let before = channels();
     let (a, b) = p.channel().expect("channel");
-    c.expect("channel creates two endpoints", channels() - before, 2);
+
+    c.check("channel creates two endpoints")
+        .equals(channels() - before, 2);
 
     p.send(a, b"hello", &[]).expect("send");
-    c.expect(
-        "a message reaches the other end",
-        p.receive(b, 64, 0),
-        Ok((b"hello".to_vec(), Vec::new())),
-    );
+    c.check("a message reaches the other end")
+        .equals(p.receive(b, 64, 0), Ok((b"hello".to_vec(), Vec::new())));
 
     p.send(b, b"world", &[]).expect("send back");
-    c.expect(
-        "and one comes back",
+    c.check("and one comes back").equals(
         p.receive(a, 64, 0).map(|(bytes, _)| bytes),
         Ok(b"world".to_vec()),
     );
 
-    for index in 0..QUEUE_MESSAGES {
-        p.send(a, &[index as u8; 3], &[]).expect("fill");
+    let messages = u8::try_from(QUEUE_MESSAGES).expect("a queue of fewer than 256 messages");
+    for index in 0..messages {
+        p.send(a, &[index; 3], &[]).expect("fill");
     }
-    c.expect(
-        "a full queue is Busy",
-        p.send(a, b"x", &[]),
-        Err(AxiomError::Busy),
-    );
+    c.check("a full queue is Busy")
+        .equals(p.send(a, b"x", &[]), Err(AxiomError::Busy));
 
     let order: Vec<u8> = (0..QUEUE_MESSAGES)
         .map(|_| p.receive(b, 64, 0).expect("receive").0[0])
         .collect();
-    c.expect(
-        "messages come out in the order they went in",
-        order,
-        (0..QUEUE_MESSAGES as u8).collect::<Vec<_>>(),
-    );
+    c.check("messages come out in the order they went in")
+        .equals(order, (0..messages).collect::<Vec<_>>());
 
     p.send(a, b"", &[]).expect("empty");
-    c.expect(
-        "an empty message is a message",
-        p.receive(b, 0, 0),
-        Ok((Vec::new(), Vec::new())),
-    );
+    c.check("an empty message is a message")
+        .equals(p.receive(b, 0, 0), Ok((Vec::new(), Vec::new())));
 
     // Refusals, none of which may queue anything.
-    c.expect(
-        "a payload over the limit is refused",
+    c.check("a payload over the limit is refused").equals(
         p.send(a, &[0; MAX_BYTES + 1], &[]),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "too many handles are refused",
+    c.check("too many handles are refused").equals(
         p.call(
             syscall::SEND,
             [raw(a), DATA, 1, DATA, MAX_HANDLES as u64 + 1],
         ),
         Err(AxiomError::InvalidArgument),
     );
-    c.expect(
-        "a payload outside the user window is refused",
-        p.call(syscall::SEND, [raw(a), 0x1000, 8, 0, 0]),
-        Err(AxiomError::InvalidArgument),
-    );
-    c.expect(
-        "a receive buffer outside the user window is refused",
-        p.call(syscall::RECEIVE, [raw(b), 0xffff_8000_0000_0000, 8, 0, 0]),
-        Err(AxiomError::InvalidArgument),
-    );
-    c.expect(
-        "send on a directory handle is WrongKind",
-        p.send(root, b"x", &[]),
-        Err(AxiomError::WrongKind),
-    );
-    c.expect(
-        "receive on a directory handle is WrongKind",
-        p.receive(root, 8, 0).map(|_| ()),
-        Err(AxiomError::WrongKind),
-    );
+    c.check("a payload outside the user window is refused")
+        .equals(
+            p.call(syscall::SEND, [raw(a), 0x1000, 8, 0, 0]),
+            Err(AxiomError::InvalidArgument),
+        );
+    c.check("a receive buffer outside the user window is refused")
+        .equals(
+            p.call(syscall::RECEIVE, [raw(b), 0xffff_8000_0000_0000, 8, 0, 0]),
+            Err(AxiomError::InvalidArgument),
+        );
+    c.check("send on a directory handle is WrongKind")
+        .equals(p.send(root, b"x", &[]), Err(AxiomError::WrongKind));
+    c.check("receive on a directory handle is WrongKind")
+        .equals(
+            p.receive(root, 8, 0).map(|_| ()),
+            Err(AxiomError::WrongKind),
+        );
 
     let read_only = p.duplicate(a, Rights::READ).expect("duplicate");
-    c.expect(
-        "send needs WRITE",
-        p.send(read_only, b"x", &[]),
-        Err(AxiomError::AccessDenied),
-    );
+    c.check("send needs WRITE")
+        .equals(p.send(read_only, b"x", &[]), Err(AxiomError::AccessDenied));
 
     let write_only = p.duplicate(b, Rights::WRITE).expect("duplicate");
-    c.expect(
-        "receive needs READ",
+    c.check("receive needs READ").equals(
         p.receive(write_only, 8, 0).map(|_| ()),
         Err(AxiomError::AccessDenied),
     );
@@ -165,27 +163,24 @@ fn basics(c: &mut Checks, p: &mut Proxy, root: Handle) {
     p.close(read_only).expect("close");
     p.close(write_only).expect("close");
     p.send(a, b"first", &[]).expect("sentinel");
-    c.expect(
-        "the refused sends queued nothing",
+    c.check("the refused sends queued nothing").equals(
         p.receive(b, 64, 0).map(|(bytes, _)| bytes),
         Ok(b"first".to_vec()),
     );
 
     p.send(a, &[7; 100], &[]).expect("send 100");
-    c.expect(
-        "a message larger than the buffer is refused",
-        p.receive(b, 10, 0).map(|_| ()),
-        Err(AxiomError::InvalidArgument),
-    );
-    c.expect(
-        "and stays queued",
-        p.receive(b, 100, 0).map(|(bytes, _)| bytes.len()),
-        Ok(100),
-    );
+    c.check("a message larger than the buffer is refused")
+        .equals(
+            p.receive(b, 10, 0).map(|_| ()),
+            Err(AxiomError::InvalidArgument),
+        );
+    c.check("and stays queued")
+        .equals(p.receive(b, 100, 0).map(|(bytes, _)| bytes.len()), Ok(100));
 
     p.close(a).expect("close a");
     p.close(b).expect("close b");
-    c.expect("closing both ends destroys the channel", channels(), before);
+    c.check("closing both ends destroys the channel")
+        .equals(channels(), before);
 }
 
 fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
@@ -194,47 +189,40 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
     p.send(a, b"file", &[(file, Rights::READ)])
         .expect("send file");
 
-    c.expect(
-        "a message with more handles than the reader's slots stays queued",
-        p.receive(b, 64, 0).map(|_| ()),
-        Err(AxiomError::InvalidArgument),
-    );
+    c.check("a message with more handles than the reader's slots stays queued")
+        .equals(
+            p.receive(b, 64, 0).map(|_| ()),
+            Err(AxiomError::InvalidArgument),
+        );
 
     let (bytes, received) = p.receive(b, 64, MAX_HANDLES).expect("receive file");
-    c.expect(
-        "one handle arrives",
-        (bytes, received.len()),
-        (b"file".to_vec(), 1),
-    );
+    c.check("one handle arrives")
+        .equals((bytes, received.len()), (b"file".to_vec(), 1));
 
     let copy = received[0];
-    c.expect(
-        "the transferred file reads",
+    c.check("the transferred file reads").equals(
         p.read_file(copy, DATA, 64),
         Ok(b"hello from the data disk\n".to_vec()),
     );
-    c.expect(
-        "with only the rights it was sent with",
+    c.check("with only the rights it was sent with").equals(
         p.duplicate(copy, Rights::READ).map(|_| ()),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "rights the sender does not hold are refused",
-        p.send(a, b"", &[(file, Rights::READ | Rights::WRITE)]),
-        Err(AxiomError::AccessDenied),
-    );
-    c.expect(
-        "a handle without DUPLICATE cannot be sent",
+    c.check("rights the sender does not hold are refused")
+        .equals(
+            p.send(a, b"", &[(file, Rights::READ | Rights::WRITE)]),
+            Err(AxiomError::AccessDenied),
+        );
+    c.check("a handle without DUPLICATE cannot be sent").equals(
         p.send(a, b"", &[(copy, Rights::READ)]),
         Err(AxiomError::AccessDenied),
     );
-    c.expect(
-        "an endpoint cannot be sent into its own queue",
-        p.send(a, b"", &[(b, Rights::READ)]),
-        Err(AxiomError::InvalidArgument),
-    );
-    c.expect(
-        "an invalid handle is refused",
+    c.check("an endpoint cannot be sent into its own queue")
+        .equals(
+            p.send(a, b"", &[(b, Rights::READ)]),
+            Err(AxiomError::InvalidArgument),
+        );
+    c.check("an invalid handle is refused").equals(
         p.send(
             a,
             b"",
@@ -248,8 +236,7 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
 
     let files = objects::stats().live(ObjectKind::File);
     p.send(a, b"after", &[]).expect("sentinel");
-    c.expect(
-        "the refused transfers queued nothing",
+    c.check("the refused transfers queued nothing").equals(
         p.receive(b, 64, MAX_HANDLES),
         Ok((b"after".to_vec(), Vec::new())),
     );
@@ -262,42 +249,37 @@ fn transfers(c: &mut Checks, p: &mut Proxy, root: Handle) {
         fillers.push(handle);
     }
 
-    c.expect(
-        "a receiver with a full handle table is refused",
-        p.receive(b, 64, MAX_HANDLES).map(|_| ()),
-        Err(AxiomError::OutOfMemory),
-    );
+    c.check("a receiver with a full handle table is refused")
+        .equals(
+            p.receive(b, 64, MAX_HANDLES).map(|_| ()),
+            Err(AxiomError::OutOfMemory),
+        );
     p.close(fillers.pop().expect("a filler")).expect("close");
     let (_, received) = p.receive(b, 64, MAX_HANDLES).expect("receive after");
-    c.expect("and receives it once there is room", received.len(), 1);
+    c.check("and receives it once there is room")
+        .equals(received.len(), 1);
     p.close(received[0]).expect("close");
 
     // One free slot: `channel` needs two.
     let held = fillers.pop().expect("a filler");
     let before = channels();
-    c.expect(
-        "channel with one free handle slot fails",
-        p.channel().map(|_| ()),
-        Err(AxiomError::OutOfMemory),
-    );
-    c.expect("and creates nothing", channels(), before);
+    c.check("channel with one free handle slot fails")
+        .equals(p.channel().map(|_| ()), Err(AxiomError::OutOfMemory));
+    c.check("and creates nothing").equals(channels(), before);
 
     p.close(held).expect("close");
     for filler in fillers {
         p.close(filler).expect("close");
     }
     p.close(file).expect("close file");
-    c.expect(
-        "no file object is left behind",
-        objects::stats().live(ObjectKind::File),
-        files - 1,
-    );
+    c.check("no file object is left behind")
+        .equals(objects::stats().live(ObjectKind::File), files - 1);
 
     p.close(a).expect("close");
     p.close(b).expect("close");
 }
 
-fn exhaustion(c: &mut Checks, p: &mut Proxy, _root: Handle) {
+fn exhaustion(c: &mut Checks, p: &mut Proxy) {
     // Fill the arena but one slot.
     let fillers: Vec<_> = objects::with_objects(|arena, _| {
         let mut ids = Vec::new();
@@ -311,19 +293,18 @@ fn exhaustion(c: &mut Checks, p: &mut Proxy, _root: Handle) {
     let result = p.channel().map(|_| ());
     objects::with_objects(|arena, _| {
         for id in fillers {
-            let _ = arena.release(id);
+            arena.release(id).expect("release a filler");
         }
     });
 
-    c.expect(
-        "channel with one free arena slot fails",
-        result,
-        Err(AxiomError::OutOfMemory),
-    );
-    c.expect("and leaves no endpoint", channels(), before);
+    c.check("channel with one free arena slot fails")
+        .equals(result, Err(AxiomError::OutOfMemory));
+    c.check("and leaves no endpoint").equals(channels(), before);
 }
 
-fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
+fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
+    let Handles { root, console } = handles;
+
     let start = |p: &mut Proxy| -> (Handle, Handle) {
         let (client, service) = p.channel().expect("channel");
         let program = p.open(root, "bin/wcd", READ).expect("open wcd");
@@ -347,25 +328,20 @@ fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
     for (value, &word) in counts.iter_mut().zip(words.iter()) {
         *value = u64::from_le_bytes(word);
     }
-    c.expect(
-        "the service counts a transferred file",
+    c.check("the service counts a transferred file").equals(
         (reply.len(), reply[0], reply[1], counts),
         (26, 1, 0, [1, 3, 13]),
     );
 
     p.send(client, &[1, 9], &[]).expect("bad request");
-    c.expect(
-        "a bad request gets an error reply",
+    c.check("a bad request gets an error reply").equals(
         p.receive(client, 64, 0).map(|(reply, _)| reply[1]),
-        Ok(AxiomError::InvalidArgument.code() as u8),
+        Ok(u8::try_from(AxiomError::InvalidArgument.code()).expect("an error code fits a byte")),
     );
 
     p.close(client).expect("close client");
-    c.expect(
-        "the service ends cleanly when its client closes",
-        p.wait(child),
-        Ok(ExitStatus::Exited(0)),
-    );
+    c.check("the service ends cleanly when its client closes")
+        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
     p.close(child).expect("close child");
 
     // The client is gone before the reply.
@@ -373,11 +349,8 @@ fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
     p.send(client, &[1, 1], &[(file, Rights::READ)])
         .expect("request");
     p.close(client).expect("close client");
-    c.expect(
-        "and when its client is gone before the reply",
-        p.wait(child),
-        Ok(ExitStatus::Exited(0)),
-    );
+    c.check("and when its client is gone before the reply")
+        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
     p.close(child).expect("close child");
 
     // The client process dies (a crash holding the only client endpoint).
@@ -396,17 +369,11 @@ fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
         .expect("spawn crash");
     p.close(crash).expect("close");
     p.close(client).expect("close client");
-    c.expect(
-        "a client that faults is gone",
-        p.wait(crasher),
-        Ok(ExitStatus::Faulted(14)),
-    );
+    c.check("a client that faults is gone")
+        .equals(p.wait(crasher), Ok(ExitStatus::Faulted(14)));
     p.close(crasher).expect("close");
-    c.expect(
-        "and the service ends cleanly",
-        p.wait(child),
-        Ok(ExitStatus::Exited(0)),
-    );
+    c.check("and the service ends cleanly")
+        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
     p.close(child).expect("close child");
 
     // The service dies while its client waits: kill it from the kernel.
@@ -415,11 +382,8 @@ fn service(c: &mut Checks, p: &mut Proxy, root: Handle, console: Handle) {
     wait_blocked(p.slot());
     process::close_in(p.process(), child).expect("kill the service");
 
-    c.expect(
-        "the service's death wakes its blocked client with PeerClosed",
-        p.finish(),
-        Err(AxiomError::PeerClosed),
-    );
+    c.check("the service's death wakes its blocked client with PeerClosed")
+        .equals(p.finish(), Err(AxiomError::PeerClosed));
 
     p.close(client).expect("close client");
     p.close(file).expect("close file");
@@ -458,33 +422,21 @@ fn two_processes(c: &mut Checks, boot: &objects::BootHandles) {
     while clock::ticks() < end {
         scheduler::kernel_yield();
     }
-    c.expect(
-        "a blocked receiver stays off the CPU",
-        scheduler::switch_ins(p1.slot()) - before,
-        0,
-    );
+    c.check("a blocked receiver stays off the CPU")
+        .equals(scheduler::switch_ins(p1.slot()) - before, 0);
 
     p2.send(b, b"wake", &[]).expect("send");
     let value = p1.finish().expect("receive");
-    c.expect(
-        "until a message arrives from another process",
-        p1.received(value).0,
-        b"wake".to_vec(),
-    );
+    c.check("until a message arrives from another process")
+        .equals(p1.received(value).0, b"wake".to_vec());
 
     p1.post(syscall::RECEIVE, Proxy::receive_args(a, 64, 0));
     wait_blocked(p1.slot());
     p2.close(b).expect("close peer");
-    c.expect(
-        "its peer's closing wakes it with PeerClosed",
-        p1.finish(),
-        Err(AxiomError::PeerClosed),
-    );
-    c.expect(
-        "and sending to the closed peer is PeerClosed",
-        p1.send(a, b"late", &[]),
-        Err(AxiomError::PeerClosed),
-    );
+    c.check("its peer's closing wakes it with PeerClosed")
+        .equals(p1.finish(), Err(AxiomError::PeerClosed));
+    c.check("and sending to the closed peer is PeerClosed")
+        .equals(p1.send(a, b"late", &[]), Err(AxiomError::PeerClosed));
     drop((p1, p2));
 
     let (mut p1, h1, mut p2, b) = pair();
@@ -496,15 +448,15 @@ fn two_processes(c: &mut Checks, boot: &objects::BootHandles) {
     let got: Vec<_> = (0..3)
         .map(|_| p1.receive(a, 64, 0).map(|(bytes, _)| bytes))
         .collect();
-    c.expect(
-        "messages sent before the peer died are still delivered, then PeerClosed",
-        got,
-        alloc::vec![
-            Ok(b"one".to_vec()),
-            Ok(b"two".to_vec()),
-            Err(AxiomError::PeerClosed)
-        ],
-    );
+    c.check("messages sent before the peer died are still delivered, then PeerClosed")
+        .equals(
+            got,
+            alloc::vec![
+                Ok(b"one".to_vec()),
+                Ok(b"two".to_vec()),
+                Err(AxiomError::PeerClosed)
+            ],
+        );
     drop(p1);
 
     let (mut p1, h1, p2, _) = pair();
@@ -513,18 +465,12 @@ fn two_processes(c: &mut Checks, boot: &objects::BootHandles) {
     let file = p1.open(root, "bin/hello", READ | DUP).expect("open");
     p1.send(a, b"carry", &[(file, Rights::READ)]).expect("send");
     p1.close(file).expect("close");
-    c.expect(
-        "a queued handle keeps its object alive",
-        objects::stats().live(ObjectKind::File),
-        files + 1,
-    );
+    c.check("a queued handle keeps its object alive")
+        .equals(objects::stats().live(ObjectKind::File), files + 1);
 
     drop(p2);
-    c.expect(
-        "until its endpoint is destroyed undelivered",
-        objects::stats().live(ObjectKind::File),
-        files,
-    );
+    c.check("until its endpoint is destroyed undelivered")
+        .equals(objects::stats().live(ObjectKind::File), files);
     drop(p1);
 }
 

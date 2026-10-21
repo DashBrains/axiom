@@ -1,5 +1,5 @@
-//! System calls (ADR 0009, ADR 0011–ADR 0013, ADR 0015): the `int 0x80`
-//! dispatcher and the validation helpers every syscall shares (U6, U7).
+//! System calls: the `int 0x80` dispatcher and the helpers every syscall
+//! shares (U6, U7).
 //!
 //! The scheduler records the running process and its address space here on
 //! every switch. Syscalls run on the thread's own ring-0 stack and are never
@@ -8,21 +8,22 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use abi::{AxiomError, Handle, syscall, user};
+use abi::{AxiomError, Handle, syscall};
 use object_arena::ObjectId;
 
 use crate::arch::ring3::{self, SyscallFrame};
 use crate::devices::{self, entropy};
-use crate::memory;
-use crate::objects::{self, Object, arena_error};
+use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error};
 use crate::scheduler::{self, Block, clock};
+use user_memory::{MAX_COPY, UserSlice, Write};
 
 mod console;
-pub(crate) mod fs;
+mod fs;
 mod handles;
 mod ipc;
 mod net;
 mod process;
+mod user_memory;
 
 /// The running process (raw `ObjectId`; 0 = none) and its address space.
 static CURRENT_PROCESS: AtomicU32 = AtomicU32::new(0);
@@ -101,51 +102,34 @@ fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
     }
 }
 
-pub(crate) fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
+/// A handle from a register value; one wider than 32 bits names no handle.
+fn user_handle(raw: u64) -> Result<Handle, AxiomError> {
     u32::try_from(raw)
         .map(Handle::from_raw)
         .map_err(|_| AxiomError::InvalidHandle)
 }
 
 /// Runs `f` on the calling process's handle table, under the `OBJECTS` lock.
-pub(crate) fn with_own_handles<R>(
+fn with_own_handles<R>(
     process: ObjectId,
-    f: impl FnOnce(
-        &mut object_arena::Arena<Object, { objects::OBJECT_CAPACITY }>,
-        &mut handle_table::HandleTable<ObjectId, { objects::PROCESS_HANDLES }>,
-    ) -> Result<R, AxiomError>,
+    f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     objects::with_objects(|arena, _| {
-        let mut handles = match arena.get_mut(process).map_err(arena_error)? {
-            Object::Process(process) => core::mem::take(&mut process.handles),
-            _ => return Err(AxiomError::WrongKind),
-        };
+        let mut handles = core::mem::take(
+            &mut arena
+                .get_mut(process)
+                .map_err(arena_error)?
+                .as_process_mut()?
+                .handles,
+        );
+
         let result = f(arena, &mut handles);
+
         if let Ok(Object::Process(process)) = arena.get_mut(process) {
             process.handles = handles;
         }
         result
     })
-}
-
-/// Checks that `[pointer, pointer + length)` lies in the user window and is
-/// mapped for user access (and writable, if `write`) in the running
-/// process's address space. Returns its root.
-pub(crate) fn check_user_range(pointer: u64, length: u64, write: bool) -> Result<u64, AxiomError> {
-    if length > syscall::MAX_WRITE_LEN {
-        return Err(AxiomError::InvalidArgument);
-    }
-    let end = user::range(pointer, length)?;
-    let root = CURRENT_ROOT.load(Ordering::Acquire);
-    let mut page = pointer & !(user::PAGE_SIZE - 1);
-    while page < end {
-        let access = memory::user_access(root, page).ok_or(AxiomError::InvalidArgument)?;
-        if write && !access.writable {
-            return Err(AxiomError::InvalidArgument);
-        }
-        page += user::PAGE_SIZE;
-    }
-    Ok(root)
 }
 
 /// `sleep(ticks)`: blocks for at least `ticks` timer ticks; 0 yields.
@@ -158,9 +142,9 @@ fn sleep(ticks: u64) -> Result<u64, AxiomError> {
     Ok(0)
 }
 
-/// `random(pointer, length)` (M24, ADR 0028): checks the length, then that
-/// a source exists, then the user memory; fills a buffer on the ring-0
-/// stack and copies it out only if it filled completely.
+/// `random(pointer, length)`: checks the length, then that a source exists,
+/// then the user memory; fills a buffer on the ring-0 stack and copies it
+/// out only if it filled completely.
 fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length > syscall::MAX_RANDOM {
         return Err(AxiomError::InvalidArgument);
@@ -171,17 +155,16 @@ fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length == 0 {
         return Ok(0);
     }
-    check_user_range(pointer, length, true)?;
-    let mut bytes = [0u8; syscall::MAX_RANDOM as usize];
-    let bytes = bytes
-        .get_mut(..length as usize)
+    let destination = UserSlice::<Write>::new(pointer, length)?;
+
+    let mut buffer = [0u8; MAX_COPY];
+    let bytes = buffer
+        .get_mut(..destination.len())
         .ok_or(AxiomError::InvalidArgument)?;
     entropy::fill(bytes).map_err(|error| match error {
         entropy::EntropyError::Unavailable => AxiomError::Unavailable,
         entropy::EntropyError::Failed => AxiomError::Busy,
     })?;
-    // SAFETY: `[pointer, pointer + length)` was checked above to be mapped
-    // user-writable in this thread's address space (U6, U7).
-    unsafe { ring3::copy_to_user(pointer, bytes) };
+    destination.write_from(bytes)?;
     Ok(length)
 }

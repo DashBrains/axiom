@@ -3,13 +3,12 @@
 //! the entry point.
 //!
 //! `usermode <program> [args]` starts `/bin/<program>` and returns at once;
-//! the task polls the child with `process::try_wait` and reports its exit
-//! (ADR 0012, ADR 0015). The child is the foreground job: from the moment
-//! it starts until it is reaped, console input is its own, and the kernel
-//! shell reads none (C1). So `usermode sh` hands the console to the user
-//! shell, and its `exit` (or crash) hands it back. Input also goes to any
-//! other user thread that has blocked in `read`, until it is reaped or
-//! killed.
+//! the task polls the child with `process::try_wait` and reports its exit.
+//! The child is the foreground job: from the moment it starts until it is
+//! reaped, console input is its own, and the kernel shell reads none (C1).
+//! So `usermode sh` hands the console to the user shell, and its `exit` (or
+//! crash) hands it back. Input also goes to any other user thread that has
+//! blocked in `read`, until it is reaped or killed.
 
 use shell_core::{Command, Console, Host, Invocation, Shell};
 
@@ -87,32 +86,30 @@ static COMMANDS: [Command<Kernel>; 10] = [
     },
 ];
 
-// Output errors from `write!` only lose text; the serial console never fails.
-
 fn mem(inv: &mut Invocation<'_, Kernel>) {
-    let _ = match memory::stats() {
-        Ok(stats) => writeln!(inv.out, "memory: {stats}"),
-        Err(error) => writeln!(inv.out, "memory: unavailable ({error:?})"),
-    };
+    match memory::stats() {
+        Ok(stats) => inv.print(format_args!("memory: {stats}\n")),
+        Err(error) => inv.print(format_args!("memory: unavailable ({error:?})\n")),
+    }
 }
 
 fn uptime(inv: &mut Invocation<'_, Kernel>) {
     let now = clock::uptime();
-    let _ = writeln!(
-        inv.out,
-        "uptime: {} ticks ({}.{:03} s)",
+
+    inv.print(format_args!(
+        "uptime: {} ticks ({}.{:03} s)\n",
         now.ticks,
         now.millis / 1000,
         now.millis % 1000
-    );
+    ));
 }
 
 fn objects(inv: &mut Invocation<'_, Kernel>) {
     let stats = objects::stats();
     let handles = stats.handles;
-    let _ = writeln!(
-        inv.out,
-        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}, file {}, directory {}, net device {}); {} objects live",
+
+    inv.print(format_args!(
+        "objects: {}/{} handles in use (console {}, task {}, memory {}, channel {}, process {}, thread {}, address space {}, file {}, directory {}, net device {}); {} objects live\n",
         handles.in_use,
         handles.capacity,
         handles.count(ObjectKind::Console),
@@ -126,29 +123,32 @@ fn objects(inv: &mut Invocation<'_, Kernel>) {
         handles.count(ObjectKind::Directory),
         handles.count(ObjectKind::NetDevice),
         stats.live_objects
-    );
+    ));
 }
 
 fn usermode_command(inv: &mut Invocation<'_, Kernel>) {
     if inv.ctx.child.is_some() {
-        let _ = writeln!(inv.out, "usermode: a program is already running");
+        inv.print(format_args!("usermode: a program is already running\n"));
         return;
     }
     let Some((name, args)) = shell_core::split(inv.args) else {
-        let _ = writeln!(inv.out, "usage: usermode <program> [arguments]");
+        inv.print(format_args!("usage: usermode <program> [arguments]\n"));
         return;
     };
-    let _ = match loader::start_program(name, args.as_bytes()) {
+
+    match loader::start_program(name, args.as_bytes()) {
         Ok(child) => {
             inv.ctx.child = Some(child);
-            writeln!(inv.out, "usermode: started")
+            inv.print(format_args!("usermode: started\n"));
         }
-        Err(LoadError::NotFound) => writeln!(inv.out, "usermode: no program named {name} in /bin"),
-        Err(LoadError::Invalid(error)) => {
-            writeln!(inv.out, "usermode: {name}: not a valid program ({error:?})")
+        Err(LoadError::NotFound) => {
+            inv.print(format_args!("usermode: no program named {name} in /bin\n"));
         }
-        Err(LoadError::Map(error)) => writeln!(inv.out, "usermode: {name}: {error:?}"),
-    };
+        Err(LoadError::Invalid(error)) => inv.print(format_args!(
+            "usermode: {name}: not a valid program ({error:?})\n"
+        )),
+        Err(LoadError::Map(error)) => inv.print(format_args!("usermode: {name}: {error:?}\n")),
+    }
 }
 
 /// Reports and destroys the `usermode` child once it has finished.
@@ -156,15 +156,15 @@ fn reap_child(kernel: &mut Kernel) {
     let Some(child) = kernel.child else {
         return;
     };
-    let outcome = match process::try_wait(child) {
-        Ok(None) => return,
-        Ok(Some(result)) => Ok(result),
-        Err(error) => Err(error),
+    let Some(outcome) = process::try_wait(child).transpose() else {
+        return;
     };
+
     kernel.child = None;
     if let Err(error) = process::close(child) {
         console::write_fmt(format_args!("usermode: close failed: {error:?}\n"));
     }
+
     // The prompt was already printed when the command returned; report on a
     // fresh line and prompt again.
     match outcome {
@@ -189,55 +189,54 @@ fn devices_command(inv: &mut Invocation<'_, Kernel>) {
             device,
             function: number,
         } = function.address;
-        let _ = writeln!(
-            inv.out,
-            "pci {bus:02x}:{device:02x}.{number} {:04x}:{:04x} class {:02x}.{:02x}",
+
+        inv.print(format_args!(
+            "pci {bus:02x}:{device:02x}.{number} {:04x}:{:04x} class {:02x}.{:02x}\n",
             function.vendor_id, function.device_id, function.class, function.subclass
-        );
+        ));
     }
-    let _ = match devices::block::info() {
-        Some(info) => writeln!(inv.out, "block: {info}"),
-        None => writeln!(inv.out, "block: none"),
-    };
+
+    match devices::block::info() {
+        Some(info) => inv.print(format_args!("block: {info}\n")),
+        None => inv.print(format_args!("block: none\n")),
+    }
     if let Some(info) = devices::net::info() {
-        let _ = writeln!(inv.out, "net: {info}");
+        inv.print(format_args!("net: {info}\n"));
     }
     if let Ok(stats) = memory::stats() {
-        let _ = writeln!(
-            inv.out,
-            "device memory: {} MMIO pages mapped, {} DMA pages",
+        inv.print(format_args!(
+            "device memory: {} MMIO pages mapped, {} DMA pages\n",
             stats.mmio_pages, stats.dma_pages
-        );
+        ));
     }
 }
 
 fn sector_command(inv: &mut Invocation<'_, Kernel>) {
     let Ok(number) = inv.args.trim().parse::<u64>() else {
-        let _ = writeln!(inv.out, "usage: sector <number>");
+        inv.print(format_args!("usage: sector <number>\n"));
         return;
     };
     let mut bytes = [0u8; virtio_blk::SECTOR_SIZE];
-    match devices::block::read(number, &mut bytes) {
-        Ok(()) => {
-            let _ = write!(inv.out, "sector {number}:");
-            for byte in bytes.iter().take(16) {
-                let _ = write!(inv.out, " {byte:02x}");
-            }
-            let _ = writeln!(inv.out, " ...");
-        }
-        Err(error) => {
-            let _ = writeln!(inv.out, "sector: {error:?}");
-        }
+
+    if let Err(error) = devices::block::read(number, &mut bytes) {
+        inv.print(format_args!("sector: {error:?}\n"));
+        return;
     }
+
+    inv.print(format_args!("sector {number}:"));
+    for byte in bytes.iter().take(16) {
+        inv.print(format_args!(" {byte:02x}"));
+    }
+    inv.print(format_args!(" ...\n"));
 }
 
 fn reboot(inv: &mut Invocation<'_, Kernel>) {
-    // Leave the disk clean (ADR 0018); a failed sync leaves it marked
-    // unclean, so the next boot mounts it read-only.
+    // Leave the disk clean; a failed sync leaves it marked unclean, so the
+    // next boot mounts it read-only.
     if let Err(error) = filesystem::sync() {
-        let _ = writeln!(inv.out, "reboot: /disk sync failed ({error:?})");
+        inv.print(format_args!("reboot: /disk sync failed ({error:?})\n"));
     }
-    let _ = writeln!(inv.out, "rebooting");
+    inv.print(format_args!("rebooting\n"));
     arch::reboot();
 }
 
@@ -280,7 +279,7 @@ impl Task for ShellTask {
         reap_child(&mut self.kernel);
         process::services::reap();
         // The foreground child, and any user thread that reads the console,
-        // owns its input until it is reaped or killed (ADR 0012, C1).
+        // owns its input until it is reaped or killed (C1).
         let budget = if self.kernel.child.is_some() || scheduler::console_input_claimed() {
             0
         } else {
@@ -297,8 +296,8 @@ impl Task for ShellTask {
 
 /// Runs the shell in a fresh executor, forever.
 pub(crate) fn run() -> ! {
-    // The shell's session begins with the boot services (ADR 0021, ADR
-    // 0024); the network service only if there is a network device.
+    // The shell's session begins with the boot services; the network service
+    // only if there is a network device.
     for service in process::services::Service::ALL {
         if !service.available() {
             continue;

@@ -1,5 +1,5 @@
-//! Channels (M17, ADR 0020): connected pairs of endpoints that carry
-//! bounded messages of bytes and handles between processes.
+//! Channels: connected pairs of endpoints that carry bounded messages of
+//! bytes and handles between processes.
 //!
 //! - **Objects:** each endpoint is an arena object (`Object::Channel`) with
 //!   the queue of messages sent *to* it. Its link to the other endpoint is
@@ -8,9 +8,9 @@
 //! - **Handles in messages:** a queued message owns one arena reference per
 //!   handle it carries (O1). Receiving moves those references into the
 //!   receiver's table; destroying the endpoint releases them (O3).
-//! - **Endpoints in messages (M18, ADR 0021):** an endpoint W may be sent
-//!   into destination D's queue only if W is not D, W's own queue holds no
-//!   endpoints (`holds == 0`), and D sits in no queue (`queued_in == 0`).
+//! - **Endpoints in messages:** an endpoint W may be sent into destination
+//!   D's queue only if W is not D, W's own queue holds no endpoints
+//!   (`holds == 0`), and D sits in no queue (`queued_in == 0`).
 //!   Every new "queue holds endpoint" edge therefore points at an endpoint
 //!   with no such edges of its own, so the edges never form a cycle (no
 //!   endpoint keeps itself alive), and an endpoint in a queue never holds
@@ -22,13 +22,15 @@
 //!   bytes and [`MAX_HANDLES`] handles per endpoint, allocated when the
 //!   pair is created, so no send or receive allocates.
 
-use abi::channel::{MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
-use abi::{AxiomError, ObjectKind, Rights};
-use handle_table::Access;
+use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use handle_table::{Access, HandleTable};
 use message_queue::Queue;
 use object_arena::{Arena, ObjectId};
 
-use crate::objects::{OBJECT_CAPACITY, Object, PROCESS_HANDLES, arena_error};
+use crate::objects::{
+    self, OBJECT_CAPACITY, Object, PROCESS_HANDLES, arena_error, drop_reference, undo_insert,
+};
 use crate::process::usermode::KERNEL_STACK_SLOTS;
 use crate::scheduler;
 
@@ -75,6 +77,16 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    fn new(peer: ObjectId, queue: MessageQueue) -> Self {
+        Self {
+            peer,
+            queue,
+            waiters: 0,
+            holds: 0,
+            queued_in: 0,
+        }
+    }
+
     pub(crate) const fn peer(&self) -> ObjectId {
         self.peer
     }
@@ -115,23 +127,24 @@ impl Endpoint {
         self.queued_in
     }
 
-    /// Records `count` endpoints added to (or, negative, taken from) this
-    /// end's queue.
-    pub(crate) fn adjust_holds(&mut self, added: bool, count: u16) {
-        self.holds = if added {
-            self.holds.saturating_add(count)
-        } else {
-            self.holds.saturating_sub(count)
-        };
+    /// Records `count` endpoints added to this end's queue.
+    pub(crate) fn add_holds(&mut self, count: u16) {
+        self.holds = self.holds.saturating_add(count);
     }
 
-    /// Records this endpoint entering (or leaving) a queue.
-    pub(crate) fn adjust_queued_in(&mut self, entered: bool) {
-        self.queued_in = if entered {
-            self.queued_in.saturating_add(1)
-        } else {
-            self.queued_in.saturating_sub(1)
-        };
+    /// Records `count` endpoints taken from this end's queue.
+    pub(crate) fn remove_holds(&mut self, count: u16) {
+        self.holds = self.holds.saturating_sub(count);
+    }
+
+    /// Records this endpoint entering a queue.
+    pub(crate) fn enter_queue(&mut self) {
+        self.queued_in = self.queued_in.saturating_add(1);
+    }
+
+    /// Records this endpoint leaving a queue.
+    pub(crate) fn leave_queue(&mut self) {
+        self.queued_in = self.queued_in.saturating_sub(1);
     }
 
     /// Wakes every waiter (each re-checks and re-registers if needed).
@@ -141,6 +154,19 @@ impl Endpoint {
     }
 }
 
+/// The endpoint `id` names, if it is a live one.
+pub(crate) fn endpoint(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> Option<&Endpoint> {
+    arena.get(id).ok()?.as_channel().ok()
+}
+
+/// The endpoint `id` names, to change it, if it is a live one.
+pub(crate) fn endpoint_mut(
+    arena: &mut Arena<Object, OBJECT_CAPACITY>,
+    id: ObjectId,
+) -> Option<&mut Endpoint> {
+    arena.get_mut(id).ok()?.as_channel_mut().ok()
+}
+
 /// Creates a connected pair in `arena`, one reference each. Fails with
 /// nothing created.
 pub(crate) fn create_pair(
@@ -148,38 +174,56 @@ pub(crate) fn create_pair(
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
     let queue = || MessageQueue::new(QUEUE_MESSAGES).map_err(|_| AxiomError::OutOfMemory);
     let (first_queue, second_queue) = (queue()?, queue()?);
+
     let first = arena
-        .insert(Object::Channel(Endpoint {
-            peer: ObjectId::from_raw(0),
-            queue: first_queue,
-            waiters: 0,
-            holds: 0,
-            queued_in: 0,
-        }))
+        .insert(Object::Channel(Endpoint::new(
+            ObjectId::from_raw(0),
+            first_queue,
+        )))
         .map_err(arena_error)?;
-    let second = match arena.insert(Object::Channel(Endpoint {
-        peer: first,
-        queue: second_queue,
-        waiters: 0,
-        holds: 0,
-        queued_in: 0,
-    })) {
+    let second = match arena.insert(Object::Channel(Endpoint::new(first, second_queue))) {
         Ok(id) => id,
         Err(error) => {
             // Empty and never shared: dropping it here frees only memory.
-            let _ = arena.release(first);
+            drop_reference(arena, first);
             return Err(arena_error(error));
         }
     };
-    if let Ok(Object::Channel(endpoint)) = arena.get_mut(first) {
+
+    if let Some(endpoint) = endpoint_mut(arena, first) {
         endpoint.peer = second;
     }
     Ok((first, second))
 }
 
-/// Whether `id` is a live endpoint (the peer of some endpoint).
-pub(crate) fn is_live(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> bool {
-    matches!(arena.get(id), Ok(Object::Channel(_)))
+/// Creates a connected pair and inserts both endpoints into `handles` with
+/// the full endpoint rights. Fails with nothing created or inserted.
+pub(crate) fn open_pair<const N: usize>(
+    arena: &mut Arena<Object, OBJECT_CAPACITY>,
+    handles: &mut HandleTable<ObjectId, N>,
+) -> Result<(Handle, Handle), AxiomError> {
+    let (first, second) = create_pair(arena)?;
+    let access = Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS);
+
+    // Neither endpoint was ever shared: dropping them here frees only their
+    // (empty) queues.
+    let first_handle = match handles.insert(access, first) {
+        Ok(handle) => handle,
+        Err(error) => {
+            drop_reference(arena, first);
+            drop_reference(arena, second);
+            return Err(error);
+        }
+    };
+    match handles.insert(access, second) {
+        Ok(second_handle) => Ok((first_handle, second_handle)),
+        Err(error) => {
+            undo_insert(handles, first_handle);
+            drop_reference(arena, first);
+            drop_reference(arena, second);
+            Err(error)
+        }
+    }
 }
 
 /// Destroys an endpoint that lost its last reference (outside the
@@ -198,14 +242,15 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)
         }
         release(transfer.id);
     });
-    crate::objects::with_objects(|arena, _| {
+
+    objects::with_objects(|arena, _| {
         // Still alive: the references are released after this.
         for &id in endpoints.iter().take(count) {
-            if let Ok(Object::Channel(carried)) = arena.get_mut(id) {
-                carried.adjust_queued_in(false);
+            if let Some(carried) = endpoint_mut(arena, id) {
+                carried.leave_queue();
             }
         }
-        if let Ok(Object::Channel(peer)) = arena.get_mut(endpoint.peer) {
+        if let Some(peer) = endpoint_mut(arena, endpoint.peer) {
             peer.wake();
         }
     });
@@ -213,28 +258,6 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)
 
 /// A pair in the kernel's own handle table, to hand to user contexts by
 /// delegation (boot services; test kernels).
-pub(crate) fn kernel_pair() -> Result<(abi::Handle, abi::Handle), AxiomError> {
-    use abi::channel::ENDPOINT_RIGHTS;
-    crate::objects::with_objects(|arena, kernel| {
-        let (first, second) = create_pair(arena)?;
-        let undo = |arena: &mut Arena<Object, OBJECT_CAPACITY>| {
-            let _ = arena.release(first);
-            let _ = arena.release(second);
-        };
-        let a = match kernel.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), first) {
-            Ok(handle) => handle,
-            Err(error) => {
-                undo(arena);
-                return Err(error);
-            }
-        };
-        match kernel.insert(Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS), second) {
-            Ok(b) => Ok((a, b)),
-            Err(error) => {
-                let _ = kernel.close(a);
-                undo(arena);
-                Err(error)
-            }
-        }
-    })
+pub(crate) fn kernel_pair() -> Result<(Handle, Handle), AxiomError> {
+    objects::with_objects(open_pair)
 }

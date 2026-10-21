@@ -1,4 +1,4 @@
-//! The `spawn` and `wait` syscalls (M12; ADR 0015).
+//! The `spawn` and `wait` syscalls.
 //!
 //! Both validate in the usual order (U6): the handle through the caller's
 //! own table (slot, generation, kind, rights), then counts and lengths,
@@ -12,11 +12,11 @@ use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{check_user_range, user_handle, with_own_handles};
-use crate::arch::ring3;
-use crate::objects::{self, Object, arena_error};
+use super::user_memory::{Read, UserSlice, Write};
+use super::{user_handle, with_own_handles};
+use crate::objects::{self, arena_error};
 use crate::process::loader::{self, LoadError};
-use crate::process::{GrantSource, Poll, ProgramImage, create, poll, start_locked};
+use crate::process::{GrantSource, NewProcess, Poll, ProgramImage, create, poll, start_locked};
 use crate::scheduler::{self, Block};
 
 /// The error a user sees for a failed load.
@@ -29,7 +29,11 @@ fn load_error(error: LoadError) -> AxiomError {
 }
 
 /// `spawn(file, grants, grant_count, args, args_length)`.
-pub(crate) fn spawn(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn spawn(
     caller: ObjectId,
     file: u64,
     grants_pointer: u64,
@@ -40,10 +44,7 @@ pub(crate) fn spawn(
     let file = user_handle(file)?;
     let node = with_own_handles(caller, |arena, handles| {
         let id = handles.get(file, Access::new(ObjectKind::File, Rights::READ))?;
-        match arena.get(id).map_err(arena_error)? {
-            Object::File(description) => Ok(description.node()),
-            _ => Err(AxiomError::WrongKind),
-        }
+        Ok(arena.get(id).map_err(arena_error)?.as_file()?.node())
     })?;
     let count = usize::try_from(grant_count)
         .ok()
@@ -54,28 +55,14 @@ pub(crate) fn spawn(
         .filter(|&length| length <= MAX_ARGS)
         .ok_or(AxiomError::InvalidArgument)?;
     let records_length = count * Grant::SIZE;
-    if records_length > 0 {
-        check_user_range(grants_pointer, records_length as u64, false)?;
-    }
-    if args_length > 0 {
-        check_user_range(args_pointer, args_length as u64, false)?;
-    }
+    let grant_records = UserSlice::<Read>::new_unless_empty(grants_pointer, records_length as u64)?;
+    let args_source = UserSlice::<Read>::new_unless_empty(args_pointer, args_length as u64)?;
 
-    let mut records = [0u8; MAX_GRANTS * Grant::SIZE];
-    let records = records
-        .get_mut(..records_length)
-        .ok_or(AxiomError::InvalidArgument)?;
-    let mut args = [0u8; MAX_ARGS];
-    let args = args
-        .get_mut(..args_length)
-        .ok_or(AxiomError::InvalidArgument)?;
-    // SAFETY: both ranges were checked above to lie in the user window and
-    // be mapped user-readable in the caller's address space, which stays
-    // active and mapped for this syscall (U6, U7).
-    unsafe {
-        ring3::copy_from_user(grants_pointer, records);
-        ring3::copy_from_user(args_pointer, args);
-    }
+    let mut records_buffer = [0u8; MAX_GRANTS * Grant::SIZE];
+    let records = grant_records.read_to(&mut records_buffer)?;
+    let mut args_buffer = [0u8; MAX_ARGS];
+    let args = args_source.read_to(&mut args_buffer)?;
+
     let mut grants = [(abi::Handle::from_raw(0), Rights::NONE); MAX_GRANTS];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
     for (record, grant) in records.iter().zip(grants.iter_mut()) {
@@ -85,12 +72,12 @@ pub(crate) fn spawn(
     let grants = grants.get(..count).ok_or(AxiomError::InvalidArgument)?;
 
     let image = loader::read_program(node)?;
-    let child = create(
-        ProgramImage::Elf(&image),
+    let child = create(NewProcess {
+        image: ProgramImage::Elf(&image),
         args,
-        GrantSource::Process(caller),
+        source: GrantSource::Process(caller),
         grants,
-    )
+    })
     .map_err(load_error)?;
     drop(image);
     let handle = with_own_handles(caller, |arena, handles| {
@@ -109,12 +96,12 @@ pub(crate) fn spawn(
 }
 
 /// `wait(process, pointer)`.
-pub(crate) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(process)?;
     with_own_handles(caller, |_, handles| {
         handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))
     })?;
-    check_user_range(pointer, ExitStatus::SIZE as u64, true)?;
+    let destination = UserSlice::<Write>::new(pointer, ExitStatus::SIZE as u64)?;
     loop {
         let outcome = with_own_handles(caller, |arena, handles| {
             let id = handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))?;
@@ -122,11 +109,7 @@ pub(crate) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
         })?;
         match outcome {
             Poll::Done(result) => {
-                let record = result.status().encode();
-                // SAFETY: the 16-byte range was checked above to be mapped
-                // user-writable in the caller's address space, which is
-                // active again now that this thread runs (U6, U7).
-                unsafe { ring3::copy_to_user(pointer, &record) };
+                destination.write_from(&result.status().encode())?;
                 return Ok(0);
             }
             // Holds no lock; woken once the child's thread has finished (S6).

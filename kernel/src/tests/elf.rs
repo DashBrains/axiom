@@ -2,6 +2,8 @@
 //! archive, is validated, mapped W^X, and run; it prints through `write` and
 //! exits 42, and the kernel stays responsive.
 
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
 use elf_check::Permissions;
 
 use crate::arch::ring3::UserReturn;
@@ -15,6 +17,7 @@ pub(super) fn run() {
     let plan = elf_check::validate(image, &loader::policy()).expect("valid user-hello");
     let kernel_root = memory::kernel_root().expect("kernel root");
     let before = memory::stats().expect("memory stats");
+
     let mut executable = 0;
     for segment in plan.segments() {
         let (first, _) = segment.pages();
@@ -31,6 +34,7 @@ pub(super) fn run() {
     // Load without running, to check the hardware-level permissions.
     let (context, entry) = loader::load(image).expect("load user-hello");
     assert_eq!(entry, plan.entry);
+
     for segment in plan.segments() {
         let (first, end) = segment.pages();
         let mut page = first;
@@ -43,6 +47,7 @@ pub(super) fn run() {
                 Permissions::Read => (false, false),
                 Permissions::ReadWrite => (true, false),
             };
+
             assert_eq!(
                 (access.writable, access.executable),
                 expected,
@@ -51,6 +56,7 @@ pub(super) fn run() {
             page += 4096;
         }
     }
+
     for segment in plan.segments() {
         assert!(
             memory::user_access(kernel_root, segment.pages().0).is_none(),
@@ -58,6 +64,7 @@ pub(super) fn run() {
         );
     }
     drop(context);
+
     let after = memory::stats().expect("memory stats");
     assert_eq!(after.user_pages, before.user_pages, "teardown unmaps");
     assert_eq!(after.frames_in_use, before.frames_in_use, "teardown frees");
@@ -65,6 +72,7 @@ pub(super) fn run() {
 
     assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
     assert_eq!(loader::run_boot_hello(), Ok(UserReturn::Exited(42)));
+
     let now = clock::ticks();
     while clock::ticks() == now {
         core::hint::spin_loop();

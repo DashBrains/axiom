@@ -1,10 +1,9 @@
 //! PCI configuration space through configuration mechanism #1: ports
 //! `0xCF8` (address) and `0xCFC` (data). Reaches the first 256 bytes of
-//! every function, which is all the PCI layer reads (ADR 0016).
+//! every function, which is all the PCI layer reads.
 
 use pci::{ConfigSpace, Register};
-
-use super::port;
+use x86_64::instructions::port::Port;
 
 const ADDRESS_PORT: u16 = 0xcf8;
 const DATA_PORT: u16 = 0xcfc;
@@ -15,6 +14,8 @@ const ENABLE: u32 = 1 << 31;
 /// interrupt handler touches configuration space.
 pub(crate) struct PciConfig;
 
+/// Writes the CONFIG_ADDRESS register so the next data access reaches
+/// `register`.
 fn select(register: Register) {
     let Register { address, offset } = register;
     let value = ENABLE
@@ -22,24 +23,31 @@ fn select(register: Register) {
         | (u32::from(address.device & 0x1f) << 11)
         | (u32::from(address.function & 0x7) << 8)
         | u32::from(offset & 0xfc);
-    // SAFETY: the kernel owns the configuration-mechanism ports; selecting
-    // a register has no effect beyond the following data access.
-    unsafe { port::outl(ADDRESS_PORT, value) };
+
+    // SAFETY: port 0xCF8 is the PCI CONFIG_ADDRESS register, owned by this
+    // module; selecting a register has no effect beyond the following data
+    // access.
+    unsafe { Port::<u32>::new(ADDRESS_PORT).write(value) };
 }
 
 impl ConfigSpace for PciConfig {
     fn read32(&mut self, register: Register) -> u32 {
         select(register);
-        // SAFETY: as above; an absent function reads as all-ones.
-        unsafe { port::inl(DATA_PORT) }
+
+        // SAFETY: port 0xCFC is the PCI CONFIG_DATA register, owned by this
+        // module; the register was selected just above, and an absent
+        // function reads as all-ones.
+        unsafe { Port::<u32>::new(DATA_PORT).read() }
     }
 
     fn write32(&mut self, register: Register, value: u32) {
         select(register);
-        // SAFETY: as above. Writes go only to registers the PCI layer
-        // documents (command, BARs during sizing), which cannot reach
+
+        // SAFETY: port 0xCFC is the PCI CONFIG_DATA register, written right
+        // after selecting the register. Writes go only to registers the PCI
+        // layer documents (command, BARs during sizing), which cannot reach
         // memory the kernel uses: bus mastering is enabled only for the
         // bound driver, whose DMA targets driver-owned pages.
-        unsafe { port::outl(DATA_PORT, value) };
+        unsafe { Port::<u32>::new(DATA_PORT).write(value) };
     }
 }

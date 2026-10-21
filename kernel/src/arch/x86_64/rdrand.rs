@@ -1,6 +1,6 @@
-//! RDRAND, the CPU's random-number instruction (M24, ADR 0028): whether
-//! the CPU has it, and one attempt at a 64-bit value. Retries and their
-//! bound are `devices::entropy`'s.
+//! RDRAND, the CPU's random-number instruction: whether the CPU has it, and
+//! one attempt at a 64-bit value. Retries and their bound are
+//! `devices::entropy`'s.
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;

@@ -1,6 +1,6 @@
 //! Ring-3 support: user entry frames, thread context switches, the
-//! `int 0x80` entry stub, user copies, and contained user faults (ADR 0009,
-//! ADR 0012; invariants U4, U8, S1–S6).
+//! `int 0x80` entry stub, user copies, and contained user faults (invariants
+//! U4, U8, S1–S6).
 //!
 //! Every thread has its own ring-0 stack. `switch_context` saves the current
 //! kernel context (callee-saved registers and `RFLAGS`) on the current stack,
@@ -13,6 +13,7 @@ use core::arch::naked_asm;
 
 use abi::AxiomError;
 use abi::user;
+use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use super::gdt;
@@ -25,8 +26,8 @@ const USER_RFLAGS: u64 = 0x202;
 pub(crate) struct UserEntry {
     pub rip: u64,
     pub rsp: u64,
-    /// Initial `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` (ADR 0015); every
-    /// other register starts at 0.
+    /// Initial `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; every other register
+    /// starts at 0.
     pub args: [u64; 6],
 }
 
@@ -69,6 +70,26 @@ impl FaultKind {
             Self::SimdFloatingPoint => 19,
         }
     }
+
+    /// The exception's name, as the fatal-exception panic message gives it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::DivideError => "DIVIDE ERROR",
+            Self::Debug => "DEBUG",
+            Self::Overflow => "OVERFLOW",
+            Self::BoundRange => "BOUND RANGE EXCEEDED",
+            Self::InvalidOpcode => "INVALID OPCODE",
+            Self::DeviceNotAvailable => "DEVICE NOT AVAILABLE",
+            Self::InvalidTss => "INVALID TSS",
+            Self::SegmentNotPresent => "SEGMENT NOT PRESENT",
+            Self::StackSegment => "STACK SEGMENT FAULT",
+            Self::GeneralProtection => "GENERAL PROTECTION",
+            Self::PageFault => "PAGE FAULT",
+            Self::X87FloatingPoint => "X87 FLOATING POINT",
+            Self::AlignmentCheck => "ALIGNMENT CHECK",
+            Self::SimdFloatingPoint => "SIMD FLOATING POINT",
+        }
+    }
 }
 
 /// How a user program left ring 3.
@@ -87,7 +108,7 @@ pub(crate) enum UserReturn {
 }
 
 impl UserReturn {
-    /// The ABI record `wait` reports (ADR 0015).
+    /// The ABI record `wait` reports.
     pub(crate) const fn status(self) -> abi::process::ExitStatus {
         match self {
             Self::Exited(code) => abi::process::ExitStatus::Exited(code),
@@ -148,6 +169,8 @@ pub(crate) unsafe fn prepare_user_stack(
     let (code_selector, data_selector) = gdt::user_selectors().ok_or(AxiomError::Busy)?;
     user::range(entry.rip, 1)?;
     user::range(entry.rsp.wrapping_sub(8), 8)?;
+
+    let [rdi, rsi, rdx, rcx, r8, r9] = entry.args;
     let frame: [u64; INITIAL_FRAME_WORDS] = [
         // Kernel context popped by `switch_context` (lowest address first):
         // RFLAGS with IF clear until the `iretq`, then r15, r14, r13, r12,
@@ -161,12 +184,12 @@ pub(crate) unsafe fn prepare_user_stack(
         0,
         user_start as unsafe extern "sysv64" fn() as usize as u64,
         // Popped by `user_start` into rdi, rsi, rdx, rcx, r8, r9.
-        entry.args[0],
-        entry.args[1],
-        entry.args[2],
-        entry.args[3],
-        entry.args[4],
-        entry.args[5],
+        rdi,
+        rsi,
+        rdx,
+        rcx,
+        r8,
+        r9,
         // The `iretq` frame: rip, cs, rflags, rsp, ss (U4).
         entry.rip,
         u64::from(code_selector),
@@ -175,15 +198,12 @@ pub(crate) unsafe fn prepare_user_stack(
         u64::from(data_selector),
     ];
     let base = stack_top - (INITIAL_FRAME_WORDS * 8) as u64;
+    let destination = VirtAddr::new_truncate(base).as_mut_ptr::<u64>();
+
     // SAFETY: the caller guarantees `[base, stack_top)` is mapped, writable
     // kernel memory owned by the new thread and not otherwise in use.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            frame.as_ptr(),
-            core::ptr::with_exposed_provenance_mut::<u64>(base as usize),
-            INITIAL_FRAME_WORDS,
-        );
-    }
+    unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), destination, INITIAL_FRAME_WORDS) };
+
     Ok(base)
 }
 
@@ -192,30 +212,45 @@ pub(crate) fn exit_to_kernel(code: u64) -> ! {
     crate::scheduler::finish_current(UserReturn::Exited(code))
 }
 
+/// Where and why a CPU exception happened, besides its kind.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FaultSite {
+    pub(super) rip: u64,
+    /// Faulting address (`CR2`) for page faults, otherwise 0.
+    pub(super) address: u64,
+    pub(super) error: u64,
+}
+
 /// Terminates the running user thread after a CPU exception taken at CPL 3.
 /// No kernel code can hold a lock while ring 3 runs, so the scheduler lock is
 /// free here (invariant S2); nothing is allocated (U8).
-pub(crate) fn contain_fault(kind: FaultKind, rip: u64, address: u64, error: u64) -> ! {
+pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) -> ! {
     crate::scheduler::finish_current(UserReturn::Faulted {
         kind,
-        rip,
-        address,
-        error,
+        rip: site.rip,
+        address: site.address,
+        error: site.error,
     })
 }
 
-fn user_access_window(smap: bool, copy: impl FnOnce()) {
-    // SAFETY: `stac`/`clac` only toggle RFLAGS.AC, and exist when SMAP is
-    // enabled; `copy` touches only validated user memory (callers' contract).
-    unsafe {
-        if smap {
-            core::arch::asm!("stac", options(nomem, nostack));
-        }
+/// Runs `copy` with supervisor access to user memory allowed. With SMAP
+/// enabled, `stac`/`clac` open and close the window; without it, user memory
+/// is always accessible.
+fn with_user_access(copy: impl FnOnce()) {
+    if !smap_enabled() {
         copy();
-        if smap {
-            core::arch::asm!("clac", options(nomem, nostack));
-        }
+        return;
     }
+
+    // SAFETY: `stac` only sets RFLAGS.AC, and exists because SMAP is enabled.
+    unsafe { core::arch::asm!("stac", options(nomem, nostack)) };
+
+    // `copy` touches only validated user memory (callers' contract).
+    copy();
+
+    // SAFETY: `clac` only clears RFLAGS.AC, and exists because SMAP is
+    // enabled.
+    unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
 }
 
 fn smap_enabled() -> bool {
@@ -230,15 +265,15 @@ fn smap_enabled() -> bool {
 /// mapped user-readable in the active address space, and stay mapped for the
 /// duration (U6, U7).
 pub(crate) unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
-    user_access_window(smap_enabled(), || {
+    // A validated user address is below the canonical hole, so truncation
+    // keeps it unchanged.
+    let source = VirtAddr::new_truncate(source).as_ptr::<u8>();
+
+    with_user_access(|| {
         // SAFETY: the caller validated the source range; the destination is
         // a disjoint kernel buffer.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                core::ptr::with_exposed_provenance::<u8>(source as usize),
-                destination.as_mut_ptr(),
-                destination.len(),
-            );
+            core::ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), destination.len());
         }
     });
 }
@@ -251,16 +286,14 @@ pub(crate) unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
 /// and be mapped user-writable in the active address space, and stay mapped
 /// for the duration (U6, U7).
 pub(crate) unsafe fn copy_to_user(destination: u64, source: &[u8]) {
-    user_access_window(smap_enabled(), || {
+    // A validated user address is below the canonical hole, so truncation
+    // keeps it unchanged.
+    let destination = VirtAddr::new_truncate(destination).as_mut_ptr::<u8>();
+
+    with_user_access(|| {
         // SAFETY: the caller validated the destination range; the source is
         // a disjoint kernel buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                source.as_ptr(),
-                core::ptr::with_exposed_provenance_mut::<u8>(destination as usize),
-                source.len(),
-            );
-        }
+        unsafe { core::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len()) };
     });
 }
 
@@ -381,7 +414,7 @@ unsafe extern "sysv64" fn syscall_entry() {
 }
 
 /// Test programs, assembled into test kernels only and copied into a user
-/// code page. Real programs are ELF images loaded from the ramdisk (M8).
+/// code page. Real programs are ELF images loaded from the ramdisk.
 /// Position-independent; each entry is a symbol.
 #[cfg(feature = "qemu-test")]
 pub(crate) mod programs {
@@ -578,7 +611,7 @@ pub(crate) mod programs {
         "mov eax, {exit}",
         "int 0x80",
         "ud2",
-        // SIMD and x87 use: #UD and #NM while disabled for ring 3 (ADR 0012).
+        // SIMD and x87 use: #UD and #NM while disabled for ring 3.
         ".global axiom_user_simd",
         "axiom_user_simd:",
         "xorps xmm0, xmm0",

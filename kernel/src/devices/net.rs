@@ -1,6 +1,5 @@
-//! The network device (M19; ADR 0022): binds the first modern VirtIO network
-//! PCI function and serves raw Ethernet frames through the kernel's one
-//! `NetDevice` object.
+//! The network device: binds the first modern VirtIO network PCI function and
+//! serves raw Ethernet frames through the kernel's one `NetDevice` object.
 //!
 //! - **Binding:** vendor `0x1af4`, device `0x1041` (modern virtio-net), the
 //!   first one found. No interrupts.
@@ -93,20 +92,24 @@ pub(super) fn probe() -> Result<Info, NetError> {
         .find(|f| f.vendor_id == VIRTIO_VENDOR && f.device_id == VIRTIO_NET_MODERN)
         .copied()
         .ok_or(NetError::NoDevice)?;
+
     let regions = super::with_config(|config| regions(config, function.address, 6))
         .ok_or(NetError::NoDevice)?
         .map_err(NetError::Setup)?;
     let pages = dma_pages().map_err(|error| NetError::Setup(SetupError::Memory(error)))?;
+
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into
     // the DMA window), permanent and owned by this driver alone; `phys` is
     // the address the device uses (no IOMMU).
     let driver = unsafe { VirtioNet::new(regions, pages) }.map_err(NetError::Driver)?;
+
     let net = Net {
         address: function.address,
         driver,
     };
     let info = describe(&net);
     *NET.lock() = Some(net);
+
     Ok(info)
 }
 
@@ -114,14 +117,17 @@ pub(super) fn probe() -> Result<Info, NetError> {
 fn dma_pages() -> Result<Pages, MemoryError> {
     let rx_queue = dma_page()?;
     let tx_queue = dma_page()?;
+
     let mut rx = [rx_queue; RX_PAGES];
     for slot in &mut rx {
         *slot = dma_page()?;
     }
+
     let mut tx = [tx_queue; TX_PAGES];
     for slot in &mut tx {
         *slot = dma_page()?;
     }
+
     Ok(Pages {
         rx_queue,
         tx_queue,
@@ -179,6 +185,10 @@ pub(crate) fn ready() -> bool {
 #[cfg(any(feature = "test-net", feature = "test-netd"))]
 pub(crate) fn pending() -> usize {
     with_net(|net| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a failed poll marks the device failed, which `info` reports"
+        )]
         let _ = net.driver.poll();
         Ok(net.driver.pending())
     })
@@ -188,6 +198,10 @@ pub(crate) fn pending() -> usize {
 /// Injects a fault into the driver (test kernels).
 #[cfg(any(feature = "test-net", feature = "test-netd"))]
 pub(crate) fn inject(fault: virtio_net::Fault) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "without a device there is nothing to inject into"
+    )]
     let _ = with_net(|net| {
         net.driver.inject(fault);
         Ok(())
