@@ -4,7 +4,7 @@
 Complete: a cleanup of the whole codebase after M27, with no new features and no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Release 0.5.1 is prepared for approval (below).
 
 - **Bugs fixed** (each a `fix:` commit, with a regression test wherever one can catch the bug; all mutation-checked, see Verified):
-  - **TLS authentication bypass** (N7): `embedded-tls` 0.19.0 accepted `Finished` without `Certificate` and `CertificateVerify`, and `fetch` trusted the open connection. The verifier is now a state enum, and its callers refuse unless the server authenticated. Host tests in `tls-client` and `netpeer`. **Not done:** a QEMU-level test with a `netpeer` port that skips both messages.
+  - **TLS authentication bypass** (N7): `embedded-tls` 0.19.0 accepted `Finished` without `Certificate` and `CertificateVerify`, and `fetch` trusted the open connection. The verifier is now a state enum, and its callers refuse unless the server authenticated. Host tests in `tls-client` and `netpeer`. **Not done:** a QEMU-level test with a `netpeer` port that skips both messages (see Known limitations).
   - **Kernel:** `open` with CREATE/TRUNCATE mutated the volume before reserving its object and handle slots (V4); a refused mapping leaked its frame (F2); MMIO alignment was checked relative to the region, not the address; `switch_root` returned silently on a bad root (P7); the process constants shadowed the ABI's (R5); the disk's pin capacity was not tied to the object arena (V4).
   - **Drivers and parsers:** virtio-net's receive loop was unbounded under a concurrent device (D4, N2); the upper half of a 64-bit PCI BAR decoded as a BAR; an ELF segment in the last page overflowed.
   - **Network:** TCP's in-flight count underflowed after our FIN was acknowledged; a late ACK was checked against `snd_nxt`, not `snd_max`; a DHCP renewal could move the address under open connections; netd's port draw was unbounded.
@@ -13,6 +13,12 @@ Complete: a cleanup of the whole codebase after M27, with no new features and no
 - **Security update** (approved during the work): `rustls-webpki` 0.103.15 → 0.103.16 (RUSTSEC-2026-0382) and `webpki-roots` 1.0.9 → 1.0.10 (RUSTSEC-2026-0381), both for the distrusted emSign intermediates. The public anchors file loses exactly the emSign ECC Root CA - G3 (124 anchors and 56,034 bytes before, 123 and 55,803 after). Recorded in ADR 0031.
 - **Tooling:** `[workspace.lints]`, inherited by every crate; `clippy.toml` with `too-many-arguments-threshold = 3` and `max-fn-params-bools = 0`; `overflow-checks` in release; `cargo deny` (`deny.toml`), `shellcheck tools/*.sh`, and `tools/ci.sh miri` in `tools/ci.sh` and CI; `miri` in `rust-toolchain.toml`.
 - **Code** (fixing causes, not sites): syscalls copy user memory only through `UserSlice<Read|Write>` (the 17 raw copy sites and the `write: bool` flag gone); typed `Object` accessors; one `close_quietly` in `runtime/native` and one `user_runtime::connect` (fetch, host, net, ping, nc, wc); one `Checks` helper for the QEMU cases; `Display` and `Error` on every cross-crate error; enums for HTTP framing and URL schemes, netd's clients and health, the DHCP client's phase, and TCP's FIN state (the header flags stay a bitmask with named constants); `From`/`TryFrom` or named helpers instead of narrowing casts; one page size (`abi::user::PAGE_SIZE`, with const asserts tying the VirtIO and ELF libraries' to it); `kernel_main`, `devices::init`, and the console shell's `run` as orchestrators; no `static mut`; one unsafe operation per block; milestone and ADR labels gone from comments.
+- **Follow-up** (gaps a review of the cleanup found; tests, test tooling, CI, and docs only):
+  - **netd's port draw** is now `net_stack::Stack::bind_ephemeral_tcp`, which takes the random source as a closure. It has host tests: draws that all collide give up after `PORT_ATTEMPTS`, and a free draw is bound. DNS's source ports use the same `ephemeral_port`, and the ports drawn are unchanged.
+  - **`switch_root`'s panic** has a QEMU case, `bad-root` (41 cases now). Roots are plain `u64`s, so the callers keep P7, not a type. The safety contracts say a root that is not frame-aligned panics before CR3 is written, which makes the case's call sound.
+  - **Dead code in test images:** `tools/ci.sh checks` adds one clippy run with every `test-*` feature plus `lint-all-cases`, which turns the crate-wide `expect(dead_code)` off. It found `Proxy::done`, which is removed. Details under Remaining suppressions.
+  - **Miri runs every VirtIO test** (29 instead of 23). Under `cfg(miri)` the ring-wrap tests make 300 requests, and virtio-blk's simulated disk has 256 sectors. The simulated devices look up a DMA buffer's page once per buffer, not once per byte.
+  - **The TLS bypass at the QEMU level** was not built (see Known limitations).
 - **QEMU runner:** `tools/test-serial.sh` is driven by one `session_table`, prints `RESULT case=… result=… boots=… status=… seconds=…` per case, and takes `AXIOM_NET_PORT`. **A Rust runner in `tests/integration/` was built and compared, then not adopted:** identical checks, results, and QEMU command lines on all 40 cases, and the same speed (about 4 min 20 s each), but about 3,500 lines against 1,506, a hand-written regex engine (no regex crate), and it still needed the bash helpers in `tools/qemu-env.sh`. So the brief's "stop after step 1" applied; the bash runner stays.
 
 ### Changed
@@ -22,10 +28,28 @@ About 270 files over about 60 commits (`git log v0.5.0..`), each commit one logi
 - `kernel/<library>/`, `drivers/`, `protocols/`, `runtime/native`, `system/` — each crate cleaned to the lint set; the fixes in `pci`, `elf-check`, `virtio-net`, `net-stack`, `netd`, `http-client`, and `tls-client`; `Display` and `Error` on cross-crate errors.
 - `tools/` — the image tools and `netpeer` cleaned (`netpeer`'s `wire.rs`, new); `tools/test-serial.sh` driven by `session_table` with `RESULT` lines; `AXIOM_NET_PORT` in `tools/qemu-env.sh` and `tools/run-qemu.sh`.
 - `Cargo.lock`, `system/networking/tls/Cargo.toml`, `tools/netpeer/Cargo.toml` — `rustls-webpki` 0.103.16 and `webpki-roots` 1.0.10.
+- Follow-up: `system/networking/stack/src/{lib,dns,tests}.rs` and `system/networking/netd/src/connections.rs` (the port draw); `kernel/Cargo.toml`, `kernel/src/arch/{mod.rs,x86_64/mod.rs,x86_64/paging.rs,x86_64/testing.rs}`, `kernel/src/tests/mod.rs`, and `tools/test-serial.sh` (`bad-root` and `lint-all-cases`); `kernel/src/main.rs` and `kernel/src/tests/proxy.rs` (the dead-code check); `drivers/{virtio/core,storage/virtio-blk,network/virtio-net}/src/tests.rs` and `tools/ci.sh` (Miri).
 - `AGENTS.md` (the coding standards, rewritten first, and the measured command times), `README.md`, `docs/ARCHITECTURE.md`, `docs/BUILD_SPEC.md`, `docs/invariants.md`, `docs/adr/0031-https-to-public-sites.md` (amended), `docs/releases/v0.5.1.md` (new), and this ledger.
 
 ### Verified
-- **Final runs** (on the final code, workspace version 0.5.1):
+- **Follow-up runs** (at `f5cc56e` and after, on an Apple M2 Pro with 12 cores and 32 GiB, macOS 27.2, QEMU 11.1, warm cache). The machine was not idle: macOS's storage services used about two cores throughout, and the load average was 6–11.
+  - `tools/ci.sh checks` 25 s, `tools/ci.sh miri` 349 s, `tools/ci.sh qemu` 291 s (41 cases), and `tools/ci.sh all` 639 s, all exit 0. The `all` run made 39 clippy runs (the workspace, 37 `qemu-test`/`test-*` features, and `lint-all-cases`), ran 442 host and Miri tests, and passed 41/41 QEMU cases. Archive `5cef773f5225444da5a3cf95e0f04f6a6357303badc62b822529cf542aada9c2`, changed by netd's moved port draw.
+  - `tools/test-serial.sh --release`: 41/41 in 267 s.
+  - **Ubuntu 24.04 container**, from a copy without `target/` (QEMU 8.2.2, Ubuntu's OVMF, cargo-deny 0.20.2, cold): `tools/ci.sh all` exit 0 in 733 s (39 clippy runs, 442 host and Miri tests, 41/41 QEMU cases). `sha256sum target/initramfs.img` gave the same `5cef773f…a9c2`.
+  - **Miri, before and after:** each skipped test timed alone under Miri, with a 900 s limit, before and after the change. The round trip's "after" includes the per-buffer DMA lookup; the other "after" figures were taken before it:
+
+    | Test | Before | After |
+    |---|---|---|
+    | virtio-blk `initialization_negotiates_and_sizes_the_queue` | 141 s | 14 s |
+    | virtio-blk `reads_writes_and_flushes_round_trip` | 251 s | 32 s |
+    | virtio-blk `ranges_and_lengths_are_checked_before_the_device_sees_anything` | 135 s | 15 s |
+    | virtio-blk `malformed_completions_reset_the_device_until_reinitialized` | 40 s | 38 s |
+    | virtio-blk `ring_indices_wrap_around` | over 900 s (stopped) | 14 s |
+    | virtio-core `indices_wrap_and_descriptors_recycle` | 182 s | 1 s |
+
+    Only the two wrap tests drove tens of thousands of requests. `tools/ci.sh miri` took 275 s with the skips and takes 349 s without them. The "13 minutes" and "virtio-blk 672 s" reported in review match Miri's own `finished in` lines, which count its virtual clock, not wall time; virtio-blk's reads 966 s there now.
+  - **Mutation checks of the new tests** (each applied by a script that asserted its match, then restored, with the tree searched afterwards): the port draw's bound removed fails `an_ephemeral_bind_gives_up_after_its_draws` (`Some(60000)` against `None`). `switch_root`'s panic made a return fails `bad-root`: the case panics instead with `switch_root returned from a root that is not a frame`. `Proxy::done` re-added fails the `lint-all-cases` clippy run and passes `--features kernel/test-ipc`.
+- **Final runs of the cleanup** (before the follow-up, workspace version 0.5.1):
   - `cargo clean`, then `tools/ci.sh all` — exit 0 in 658 s: layout ok, fmt, shellcheck, metadata, `cargo deny check` (advisories, bans, licenses, sources ok), 37 clippy runs (the workspace and all 36 `qemu-test`/`test-*` features) with `too-many-arguments-threshold = 3`, 410 host tests, the release image, Miri (23 tests of the VirtIO drivers), and 40/40 QEMU cases. Archive `54791de2b1d373e75c5f2b7873cacdb970ca121d7eadf784c97563e3b462de30`.
   - Warm: `tools/ci.sh checks` 22 s, `tools/ci.sh miri` 277 s, `tools/ci.sh qemu` 250 s.
   - `tools/test-serial.sh --release` — 40/40 in 253 s.
@@ -35,12 +59,12 @@ About 270 files over about 60 commits (`git log v0.5.0..`), each commit one logi
 - **Mutation checks** (one at a time on the final code, each applied by a script that asserted its match, then restored; the tree searched for leftovers afterwards, none):
   - **Caught** (13 fixes, 23 mutations): TCP in-flight (`fin_outstanding`); the PCI upper half (both the early return and the slot skip); `open`'s free-slot check and retired slots counted as free (arena and handle table); the frame freed after a refused kernel and user mapping; MMIO alignment on the offset; `KERNEL_PROCESS_RIGHTS` without ADMIN and `MAX_GRANTS` 3 (build); TLS: a skipped certificate treated as authenticated and the ordering check removed (`tls-client`); HTTP's reason and `Location` rules (three mutations); the ELF page end unchecked; `TCP_PORTS` below `MAX_CONNECTIONS` (build); the late ACK against `snd_nxt`, the `snd_nxt` catch-up, and the FIN test (three); the DHCP held-address guard (renewing and rebinding); `OBJECT_CAPACITY` 65 (build).
   - **virtio-net's receive bound:** re-posting inside the loop with a notification first hung the test; the simulator now fails the test past 100 batches, and the mutation fails in 0.01 s. Re-posting without a notification survives (the simulator acts only on notifications).
-  - **No catching test:** netd's port-draw bound (removing it was not run; netd has no host tests) and `switch_root`'s panic (made a silent return, `spawn` still passed: no caller produces a bad root). `netpeer`'s tests did not catch the TLS mutation (none skips the server's certificate); `tls-client`'s did.
+  - **No catching test at the time** (both have one now, see Follow-up runs): netd's port-draw bound (removing it was not run; netd had no host tests) and `switch_root`'s panic (made a silent return, `spawn` still passed: no caller produces a bad root). `netpeer`'s tests did not catch the TLS mutation (none skips the server's certificate); `tls-client`'s did.
   - **New compile-time checks:** the page-size asserts fail the build when the VirtIO or ELF page size is changed to 8192.
 - **Every crate group was verified when it was cleaned:** its host tests, fmt, clippy (threshold 3), kernel clippy over every feature, and all 40 QEMU cases; the network groups also ran the nine network cases twice, with every `netpeer` log ending in `0 other`.
 
 ### Remaining suppressions
-Every suppression is an `#[expect(…, reason = …)]`; there is no `#[allow]` (126 in all):
+Every suppression is an `#[expect(…, reason = …)]`; there is no `#[allow]` (127 in all):
 
 | Lint | Count | Where |
 |---|---|---|
@@ -48,20 +72,22 @@ Every suppression is an `#[expect(…, reason = …)]`; there is no `#[allow]` (
 | `clippy::indexing_slicing` | 27 | `kernel/src/tests` 21, `drivers/network` 3, `system/networking` 2, `drivers/virtio` 1 |
 | `clippy::too_many_arguments` | 27 | `kernel/src/syscall` 17 (handlers mirroring the syscall's registers), `kernel/src/tests` 9 (the typed syscall wrappers), `kernel/src/memory` 1 (`#[global_allocator]`'s generated `realloc`) |
 | `clippy::let_underscore_must_use` | 13 | deliberate discards: kernel 7, drivers 2, `runtime/native`, `system/networking`, `system/shell`, `system/utilities` 1 each |
-| `dead_code` | 9 | `kernel/src/scheduler` 4, `objects` 2, `arch` 1, `devices` 1, and one crate-wide in `kernel/src/main.rs` for test images (a test image runs one case and leaves 46–100 items unused) |
+| `dead_code` | 9 | `kernel/src/scheduler` 4, `objects` 2, `arch` 1, `devices` 1, and one crate-wide in `kernel/src/main.rs` for single-case test images (a stated deviation, below) |
 | `unsafe_code` | 6 | the crate roots of `kernel`, `drivers/virtio/core`, `drivers/storage/virtio-blk`, `drivers/network/virtio-net`, `runtime/native`, `system/utilities/crash` |
 | `clippy::cast_possible_truncation` | 6 | constant conversions: `drivers/storage` 2, `kernel/src/memory` 2, `drivers/network` 1, `kernel/src/syscall` 1 |
 | `clippy::large_enum_variant` | 3 | `kernel/src/process`, `system/networking`, `system/utilities` |
 | `unconditional_recursion` | 1 | the double-fault test's deliberate stack overflow |
+| `unreachable_code` | 1 | `run_selected_case` under `lint-all-cases`: with every case in one sequence, the fatal ones diverge |
 | `clippy::mut_from_ref` | 1 | `runtime/native` |
 | `clippy::large_stack_arrays` | 1 | `system/networking` |
 | `clippy::wildcard_enum_match_arm` | 1 | `system/networking` |
 
+**The crate-wide `dead_code` expect is a deviation from per-item suppressions.** Measured without it, one test image leaves 44 to 119 items unused, all `dead_code`: 119 for the fault cases and `qemu-test`, 44 for `spawn`, 46 for `input`, and 52 for `shell`. Keeping the shell reachable does not help, because the `shell` image itself leaves 52. Most of these items are test hooks in production modules (`spawn`, `wait`, `thread_slot`, scheduler counters, `filesystem::check`) that some cases use and others don't. Per-item suppressions would mean feature lists on about 60 items, and those lists would drift. The crate-wide expect stays for single-case images instead. `lint-all-cases` builds every case into one image with the expect off, so test code that no case uses fails clippy, and the normal image checks the rest.
+
 The history-label sweep (`grep -rEn --include='*.rs' --include='*.sh' '^\s*(//|#).*(\bM[0-9]{1,2}\b|ADR [0-9]{4})' kernel system drivers runtime protocols tools`) finds one line: `kernel/src/process/services.rs:13`, "(ADR 0024)", kept because it names why there is no broker or naming service.
 
 ### Known limitations
-- **No QEMU-level TLS bypass test:** the bypass is covered by host tests only (`tls-client` caught its mutation; `netpeer`'s tests have no port that skips the server's certificate).
-- **Two fixes have no catching test:** netd's port-draw bound (netd has no host-test harness; a const assertion ties the limits) and `switch_root`'s panic (no caller can produce a bad root).
+- **No QEMU-level TLS bypass test:** the bypass is covered by host tests only. `tls-client` caught its mutation, but `netpeer`'s tests have no port that skips the server's certificate. `rustls` cannot serve one, because in TLS 1.3 it always sends `Certificate` and `CertificateVerify` unless the client resumes with a pre-shared key, and the guest offers none. It would take a purpose-built TLS 1.3 server in `netpeer`. That work was not done: the assistant's safety classifier stopped it during the cleanup and again in the follow-up.
 - **virtio-net's simulator acts only on notifications,** so re-posting inside the receive loop without a notification would pass its tests; re-posting with one now fails them instead of hanging.
 - **Commit `3f957a0`** also carries a readability rewrite of `tools/netpeer/src/main.rs` that its message does not mention.
 - **Behavior changes, all deliberate and listed in their commits:** the TLS, HTTP, DHCP, and TCP fixes above; netd refuses an `OPEN` as `Busy` after 8 port draws; `nc` closes its handle on a malformed `OPEN` reply; `net` reports `InvalidArgument` for an oversized reply; boot-step panic messages name the invariant (`boot order (A1): …`); `netpeer` logs a failed TLS answer write it used to drop.
