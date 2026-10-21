@@ -24,18 +24,12 @@ use net_protocol::{
     ConnectionEntry, ConnectionsReply, MAX_CONNECTIONS, MAX_MESSAGE, OpenReply, Status, TcpState,
     stream,
 };
-use net_stack::{SendError, Sent, Stack, tcp};
+use net_stack::{SendError, Sent, tcp};
 use user_runtime::abi::channel::MAX_HANDLES;
 use user_runtime::abi::{AxiomError, Handle};
 
 use super::{Activity, Service, close_all, ignore_failure};
 
-/// First port of the range local ports are drawn from.
-const EPHEMERAL_BASE: u16 = 49152;
-/// Ports in that range.
-const EPHEMERAL_PORTS: u16 = 16384;
-/// Random ports tried before an open gives up as `Busy`.
-const PORT_ATTEMPTS: usize = 8;
 /// Segments sent for one connection per pass, at most.
 const SEGMENTS_PER_PASS: usize = 8;
 
@@ -260,20 +254,6 @@ fn tcp_status(error: tcp::Error) -> Status {
     }
 }
 
-/// Binds a random local port in the ephemeral range; `None` when
-/// [`PORT_ATTEMPTS`] draws all collide with ports in use.
-fn bind_local_port(rng: &mut Xorshift, stack: &mut Stack) -> Option<u16> {
-    for _ in 0..PORT_ATTEMPTS {
-        let draw = rng.draw() % u64::from(EPHEMERAL_PORTS);
-        let port = EPHEMERAL_BASE + u16::try_from(draw).ok()?;
-        if stack.bind_tcp(port) {
-            return Some(port);
-        }
-    }
-
-    None
-}
-
 impl Service {
     /// Starts an `OPEN`; the reply now if it fails at once.
     pub(super) fn start_open(&mut self, open: &OpenRequest) -> Option<OpenReply> {
@@ -295,7 +275,7 @@ impl Service {
         let Some(id) = self.connections.free_slot() else {
             return refuse(Status::Busy);
         };
-        let Some(local_port) = bind_local_port(&mut self.rng, &mut self.stack) else {
+        let Some(local_port) = self.stack.bind_ephemeral_tcp(|| self.rng.draw()) else {
             return refuse(Status::Busy);
         };
 

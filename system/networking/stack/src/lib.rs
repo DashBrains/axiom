@@ -58,6 +58,10 @@ pub const MAX_UDP_DATA: usize = MAX_FRAME - ethernet::HEADER - ipv4::HEADER - ud
 pub const UDP_PORTS: usize = 8;
 /// TCP ports bound at once (one per connection).
 pub const TCP_PORTS: usize = 4;
+/// Random draws [`Stack::bind_ephemeral_tcp`] makes before it gives up.
+pub const PORT_ATTEMPTS: usize = 8;
+/// First of the dynamic ports (49152–65535) local ports are drawn from.
+const EPHEMERAL_BASE: u16 = 49152;
 
 /// Where frames go: the network device, or a test's capture.
 pub trait Link {
@@ -319,6 +323,19 @@ impl Stack {
             }
             None => false,
         }
+    }
+
+    /// Binds a TCP port in the dynamic range, drawn with `draw`; `None`
+    /// when [`PORT_ATTEMPTS`] draws all collide with ports in use.
+    pub fn bind_ephemeral_tcp(&mut self, mut draw: impl FnMut() -> u64) -> Option<u16> {
+        for _ in 0..PORT_ATTEMPTS {
+            let port = ephemeral_port(draw());
+            if self.bind_tcp(port) {
+                return Some(port);
+            }
+        }
+
+        None
     }
 
     pub fn unbind_tcp(&mut self, port: u16) {
@@ -767,6 +784,14 @@ impl<L: Link> Session<'_, L> {
 fn copy_segment(out: &mut [u8], segment: &[u8]) -> Option<usize> {
     out.get_mut(..segment.len())?.copy_from_slice(segment);
     Some(segment.len())
+}
+
+/// The dynamic port `draw` picks.
+fn ephemeral_port(draw: u64) -> u16 {
+    let [low, high, ..] = draw.to_le_bytes();
+    let ports = u16::MAX - EPHEMERAL_BASE + 1;
+
+    EPHEMERAL_BASE + u16::from_le_bytes([low, high]) % ports
 }
 
 #[cfg(test)]

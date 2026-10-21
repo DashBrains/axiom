@@ -1250,6 +1250,59 @@ fn tcp_segments_reach_bound_ports_and_go_out_resolved() {
     assert!(stack.bind_tcp(50000));
 }
 
+/// A draw that yields `colliding` for the first [`PORT_ATTEMPTS`] calls and
+/// a free port after, counting its calls.
+fn draws_colliding_with(colliding: u16, calls: &mut usize) -> impl FnMut() -> u64 {
+    move || {
+        *calls += 1;
+        let port = if *calls <= PORT_ATTEMPTS {
+            colliding
+        } else {
+            60000
+        };
+        u64::from(port - EPHEMERAL_BASE)
+    }
+}
+
+#[test]
+fn an_ephemeral_bind_gives_up_after_its_draws() {
+    let mut stack = stack();
+    assert!(stack.bind_tcp(50000));
+    let mut calls = 0;
+
+    assert_eq!(
+        stack.bind_ephemeral_tcp(draws_colliding_with(50000, &mut calls)),
+        None
+    );
+    assert_eq!(calls, PORT_ATTEMPTS);
+    assert!(stack.bind_tcp(60000), "nothing else was bound");
+}
+
+#[test]
+fn an_ephemeral_bind_takes_the_first_free_draw() {
+    let mut stack = stack();
+    assert!(stack.bind_tcp(50000));
+    let mut draws = [50000, 50000, 65535]
+        .map(|port| u64::from(port - EPHEMERAL_BASE))
+        .into_iter();
+
+    assert_eq!(
+        stack.bind_ephemeral_tcp(|| draws.next().unwrap()),
+        Some(65535)
+    );
+    assert!(!stack.bind_tcp(65535), "the drawn port is bound");
+}
+
+#[test]
+fn ephemeral_ports_are_dynamic_ports() {
+    for draw in [0, 1, 16383, 16384, u64::from(u16::MAX), u64::MAX] {
+        assert!(ephemeral_port(draw) >= 49152, "{draw}");
+    }
+    assert_eq!(ephemeral_port(0), 49152);
+    assert_eq!(ephemeral_port(16383), 65535);
+    assert_eq!(ephemeral_port(16384), 49152);
+}
+
 #[test]
 fn send_errors_describe_themselves() {
     let messages = [

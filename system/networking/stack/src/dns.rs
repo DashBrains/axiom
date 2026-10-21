@@ -49,7 +49,6 @@ const HEADER: usize = 12;
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const CLASS_IN: u16 = 1;
-const FIRST_PORT: u16 = 49152;
 const TICKS_PER_SECOND: Ticks = 100;
 
 /// A domain name in its dotted, lowercase form.
@@ -494,8 +493,7 @@ impl Resolver {
     /// A source port in 49152–65535 that no query uses.
     fn free_port(&mut self) -> u16 {
         loop {
-            let offset = self.random() % u64::from(u16::MAX - FIRST_PORT + 1);
-            let port = FIRST_PORT + u16::try_from(offset).unwrap_or_default();
+            let port = crate::ephemeral_port(self.random());
             if !self.queries.iter().flatten().any(|q| q.port == port) {
                 return port;
             }
