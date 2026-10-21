@@ -210,6 +210,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-panic") as usize
     + cfg!(feature = "test-page-fault") as usize
     + cfg!(feature = "test-double-fault") as usize
+    + cfg!(feature = "test-bad-root") as usize
     + cfg!(feature = "test-memory") as usize
     + cfg!(feature = "test-heap-oom") as usize
     + cfg!(feature = "test-timer") as usize
@@ -268,6 +269,8 @@ fn run_selected_case() {
     arch::testing::page_fault(0xdeadbeef000);
     #[cfg(feature = "test-double-fault")]
     arch::testing::overflow_stack();
+    #[cfg(feature = "test-bad-root")]
+    arch::testing::activate_bad_root();
     #[cfg(feature = "test-memory")]
     memory::run();
     #[cfg(feature = "test-timer")]

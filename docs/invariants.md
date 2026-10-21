@@ -80,6 +80,8 @@ changing memory, paging, allocation, or interrupt code.
   the kernel's own table (for the kernel thread) or the live address space
   of a scheduled thread's process. A process leaves the scheduler before its
   address space is destroyed (S5), and teardown refuses the active root.
+  A root that is not a page-table frame panics before CR3 is written (the
+  `bad-root` case).
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** `boot::kernel_main` runs `console::init`, then `arch::init`

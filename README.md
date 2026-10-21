@@ -257,6 +257,7 @@ with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`):
 | `panic` | `KERNEL PANIC at …: intentional test panic` | 35 (failure exit) |
 | `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
+| `bad-root` | `KERNEL PANIC at …: switch_root: 0x1001 is not a page-table frame (P7)` | 35 |
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |

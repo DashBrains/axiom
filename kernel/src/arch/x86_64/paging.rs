@@ -532,9 +532,9 @@ impl KernelPageTable {
 ///
 /// # Safety
 ///
-/// `root` must be the kernel's own table or a live address space whose
-/// kernel half matches the kernel's, so the running code, stack, and data
-/// stay mapped across the switch.
+/// A frame-aligned `root` must be the kernel's own table or a live address
+/// space whose kernel half matches the kernel's, so the running code,
+/// stack, and data stay mapped across the switch.
 ///
 /// # Panics
 ///

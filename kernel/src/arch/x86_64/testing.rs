@@ -1,5 +1,5 @@
-//! Deliberate CPU faults for QEMU test images; each is compiled only for
-//! the `test-*` feature that uses it.
+//! Deliberate faults and fatal paths for QEMU test images; each is
+//! compiled only for the `test-*` feature that uses it.
 
 /// Executes `int3`; the breakpoint handler reports it and returns here.
 #[cfg(feature = "test-breakpoint")]
@@ -37,4 +37,14 @@ pub(crate) fn overflow_stack() -> ! {
     }
     recurse(0);
     unreachable!("stack overflow did not fault");
+}
+
+/// Asks the scheduler's switch for a root that is not frame-aligned. Never
+/// returns: `switch_root` panics on it (P7).
+#[cfg(feature = "test-bad-root")]
+pub(crate) fn activate_bad_root() -> ! {
+    // SAFETY: the root is not frame-aligned, so `switch_root` refuses it
+    // before writing CR3.
+    unsafe { super::switch_address_space(0x1001) };
+    unreachable!("switch_root returned from a root that is not a frame");
 }

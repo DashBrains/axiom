@@ -17,7 +17,8 @@ pub(crate) mod serial;
 #[cfg(any(
     feature = "test-breakpoint",
     feature = "test-page-fault",
-    feature = "test-double-fault"
+    feature = "test-double-fault",
+    feature = "test-bad-root"
 ))]
 pub(crate) mod testing;
 
@@ -75,8 +76,9 @@ pub(crate) fn pointer_at<T>(address: u64) -> *mut T {
 ///
 /// # Safety
 ///
-/// `root` must be the kernel's own table or a live address space whose
-/// kernel half matches the kernel's.
+/// As for [`paging::switch_root`]: a frame-aligned `root` must be the
+/// kernel's own table or a live address space whose kernel half matches
+/// the kernel's; any other `root` panics.
 pub(crate) unsafe fn switch_address_space(root: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { paging::switch_root(root) };

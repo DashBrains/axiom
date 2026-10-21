@@ -84,6 +84,7 @@ readonly session_table=(
     'panic|self|batch|-|fat|-|an intentional panic is reported; QEMU exits with failure'
     'page-fault|self|batch|-|fat|-|an unmapped read is reported; QEMU exits with failure'
     'double-fault|self|batch|-|fat|-|a stack overflow is reported through the IST; failure'
+    'bad-root|self|batch|-|fat|-|activating a root that is not a page-table frame panics (P7); failure'
     'memory|self|batch|-|fat|-|heap, refused mappings, device memory, and frame allocator'
     'heap-oom|self|batch|-|fat|-|an oversized allocation takes the fatal path; failure'
     'timer|self|batch|-|fat|-|ticks advance and two tasks share the executor'
@@ -823,6 +824,10 @@ check_case() {
         double-fault)
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC at .+: EXCEPTION: DOUBLE FAULT, ' 1
+            ;;
+        bad-root)
+            expect_status "$status_failure"
+            expect_lines '^KERNEL PANIC at .+: switch_root: 0x1001 is not a page-table frame \(P7\)$' 1
             ;;
         memory)
             expect_status "$status_success"

@@ -11,7 +11,8 @@ pub(crate) use self::x86_64::qemu;
 #[cfg(any(
     feature = "test-breakpoint",
     feature = "test-page-fault",
-    feature = "test-double-fault"
+    feature = "test-double-fault",
+    feature = "test-bad-root"
 ))]
 pub(crate) use self::x86_64::testing;
 pub(crate) use self::x86_64::{
