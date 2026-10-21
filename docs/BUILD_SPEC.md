@@ -943,8 +943,9 @@ What the next plan inherits from M27:
   budget 2 MiB.
 - **Output is the serial console only** (COM1): the framebuffer the
   bootloader maps is unused.
-- **Releases:** v0.1.0 to v0.5.0 are published (v0.2.0 to v0.4.0 after the
-  fact, from release branches); GitHub CI passed on M27.
+- **Releases:** v0.1.0 to v0.5.1 are published (v0.2.0 to v0.4.0 after the
+  fact, from release branches; v0.5.1 is the cleanup, not a milestone);
+  GitHub CI passed on M27 and on the cleanup.
 - **ABI numbering (rule 9):** unchanged by M27: the next syscall is 30,
   the next error code 21, the next object kind 11; the service
   protocol's next operation is 9 and its next status 15.
