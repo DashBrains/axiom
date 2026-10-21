@@ -1,6 +1,7 @@
 # ADR 0031: HTTPS to public sites: the review
 
-- Status: accepted (M27); amends ADR 0029
+- Status: accepted (M27); amends ADR 0029; amended in 0.5.1 (the store and
+  the verifier updated for two advisories)
 - Date: 2026-10-17
 
 ## Context
@@ -89,6 +90,13 @@ roots. No certificate was signed with RSA-PSS or SHA-512.
   never fetched at run time.
 - **Updating** is deliberate: change the pinned version, check the
   difference, and record it here. There are no automatic updates.
+  - *Amended in 0.5.1:* RUSTSEC-2026-0381 and RUSTSEC-2026-0382 (both
+    2026-10) concern intermediates of the emSign ECC Root CA - G3 whose
+    private keys are public. `webpki-roots` 1.0.10 removes that root,
+    the only difference from 1.0.9 (checked by writing both public
+    files: 124 anchors in 56,034 bytes before, 123 in 55,803 after), and
+    `rustls-webpki` 0.103.16, the guest's verifier, rejects paths through
+    those intermediates. Both are pinned at those versions.
 - **Format:** `AXTA` version 2.
   - A 16-bit count, then per anchor its subject, key, and name
     constraints (empty for none), each with a 16-bit length.

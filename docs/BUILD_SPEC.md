@@ -122,7 +122,7 @@ current system provides:
   checks on `crypto-bigint`); chains of up to 5 certificates. `fetch`
   speaks `https://` and fails closed without a clock, entropy, or the
   trust anchors in `/disk/etc/anchors` (N7): Mozilla's store
-  (`webpki-roots` 1.0.9) and the test roots on the interactive volume,
+  (`webpki-roots` 1.0.10) and the test roots on the interactive volume,
   the test roots alone in the tests;
 - a hermetic test network (ADR 0023): QEMU's `dgram` netdev to
   `tools/netpeer`, a host-side peer at `10.0.2.2` that answers ARP and

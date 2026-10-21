@@ -9,11 +9,11 @@ description = "Host tool: the controlled Ethernet peer QEMU's dgram netdev talks
 # The test peer's TLS server: never in the boot archive, so
 # `ring`'s C and assembly do not touch the archive's identity across hosts.
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"] }
-webpki = { package = "rustls-webpki", version = "=0.103.15", default-features = false, features = ["alloc"] }
+webpki = { package = "rustls-webpki", version = "=0.103.16", default-features = false, features = ["alloc"] }
 # The anchors format the guest reads.
 tls-client = { path = "../../system/networking/tls" }
 # Mozilla's root store, for the interactive sessions' anchors.
-webpki-roots = "=1.0.9"
+webpki-roots = "=1.0.10"
 
 [dev-dependencies]
 # The guest's own clients and parsers, run against the servers here.
