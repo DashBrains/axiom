@@ -662,4 +662,38 @@ fn single_byte_corruption_never_panics_or_reads_out_of_bounds() {
     }
 }
 
+#[test]
+fn mount_and_check_errors_describe_themselves() {
+    let mount = [
+        MountError::Io,
+        MountError::NotBootSector,
+        MountError::SectorSize,
+        MountError::ClusterSize,
+        MountError::Layout,
+        MountError::NotFat32,
+        MountError::Truncated,
+        MountError::FatTooSmall,
+        MountError::RootCluster,
+        MountError::Unsupported,
+        MountError::OutOfMemory,
+    ]
+    .map(|error| error.to_string());
+    let check = [
+        CheckError::Io,
+        CheckError::OutOfMemory,
+        CheckError::Corrupted("a loop"),
+    ]
+    .map(|error| error.to_string());
+
+    for (index, message) in mount.iter().enumerate() {
+        assert!(!message.is_empty());
+        assert!(!mount[..index].contains(message), "{message} repeats");
+    }
+    assert_eq!(MountError::NotFat32.to_string(), "not a FAT32 volume");
+    assert_eq!(
+        check,
+        ["a read failed", "out of memory", "corrupted: a loop"]
+    );
+}
+
 mod writes;

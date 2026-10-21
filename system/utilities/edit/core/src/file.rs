@@ -17,6 +17,8 @@
 //! Until step 3 succeeds, the file is untouched; a failed step removes the
 //! temporary file again (and says so if it cannot).
 
+use core::fmt;
+
 use abi::AxiomError;
 use abi::fs::MAX_PATH;
 
@@ -111,6 +113,18 @@ pub enum LoadError {
     Failed(AxiomError),
 }
 
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(size) => write!(f, "too large ({size} bytes)"),
+            Self::IsDirectory => f.write_str("is a directory"),
+            Self::Failed(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl core::error::Error for LoadError {}
+
 /// A length as the file system counts sizes.
 fn size_of_len(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
@@ -199,6 +213,14 @@ pub struct SaveError {
     /// again (its path is [`temp_path`]`(target, n)`).
     pub left_behind: Option<u32>,
 }
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(describe(self.error))
+    }
+}
+
+impl core::error::Error for SaveError {}
 
 impl SaveError {
     const fn at(step: Step, error: AxiomError) -> Self {
@@ -722,5 +744,18 @@ mod tests {
         assert_eq!(messages[0], "no space left on the disk");
         assert_eq!(messages[1], "I/O error, disk now read-only");
         assert_eq!(messages[2], "the disk is read-only");
+    }
+
+    #[test]
+    fn load_and_save_errors_describe_themselves() {
+        assert_eq!(LoadError::TooLarge(9).to_string(), "too large (9 bytes)");
+        assert_eq!(LoadError::IsDirectory.to_string(), "is a directory");
+        assert_eq!(
+            LoadError::Failed(AxiomError::NotFound).to_string(),
+            AxiomError::NotFound.to_string()
+        );
+
+        let save = SaveError::at(Step::Create, AxiomError::AlreadyExists);
+        assert_eq!(save.to_string(), "no free temporary name");
     }
 }

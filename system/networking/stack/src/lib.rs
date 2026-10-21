@@ -168,6 +168,22 @@ pub enum SendError {
     SendFailed,
 }
 
+impl core::fmt::Display for SendError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let message = match self {
+            Self::NotConfigured => "the interface has no address",
+            Self::NoRoute => "no route to the address",
+            Self::Unreachable => "no answer to ARP",
+            Self::Busy => "every ARP entry is being resolved",
+            Self::SendFailed => "the link refused the frame",
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for SendError {}
+
 /// How a packet went out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {

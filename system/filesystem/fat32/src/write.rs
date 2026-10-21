@@ -23,6 +23,7 @@
 //!   is mounted again.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use abi::AxiomError;
 use abi::fs::MAX_NAME;
@@ -61,6 +62,18 @@ pub enum CheckError {
     OutOfMemory,
     Corrupted(&'static str),
 }
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io => f.write_str("a read failed"),
+            Self::OutOfMemory => f.write_str("out of memory"),
+            Self::Corrupted(what) => write!(f, "corrupted: {what}"),
+        }
+    }
+}
+
+impl core::error::Error for CheckError {}
 
 /// What a structural check found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

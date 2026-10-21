@@ -34,6 +34,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt;
 
 use abi::AxiomError;
 use abi::fs::MAX_NAME;
@@ -137,6 +138,28 @@ pub enum MountError {
     /// The sector cache could not be allocated.
     OutOfMemory,
 }
+
+impl fmt::Display for MountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Io => "the boot sector could not be read",
+            Self::NotBootSector => "not a boot sector",
+            Self::SectorSize => "sectors are not 512 bytes",
+            Self::ClusterSize => "the cluster size is not a power of two up to 64 sectors",
+            Self::Layout => "no reserved sectors, or not one or two FATs",
+            Self::NotFat32 => "not a FAT32 volume",
+            Self::Truncated => "the volume is larger than the disk",
+            Self::FatTooSmall => "the FAT cannot hold every cluster",
+            Self::RootCluster => "the root directory's cluster is out of range",
+            Self::Unsupported => "an unsupported version, or no active FAT",
+            Self::OutOfMemory => "no memory for the sector cache",
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for MountError {}
 
 impl From<MountError> for AxiomError {
     fn from(error: MountError) -> Self {

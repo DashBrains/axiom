@@ -1249,3 +1249,21 @@ fn tcp_segments_reach_bound_ports_and_go_out_resolved() {
     stack.unbind_tcp(50000);
     assert!(stack.bind_tcp(50000));
 }
+
+#[test]
+fn send_errors_describe_themselves() {
+    let messages = [
+        SendError::NotConfigured,
+        SendError::NoRoute,
+        SendError::Unreachable,
+        SendError::Busy,
+        SendError::SendFailed,
+    ]
+    .map(|error| error.to_string());
+
+    for (index, message) in messages.iter().enumerate() {
+        assert!(!message.is_empty());
+        assert!(!messages[..index].contains(message), "{message} repeats");
+    }
+    assert_eq!(SendError::Unreachable.to_string(), "no answer to ARP");
+}

@@ -15,10 +15,8 @@
 
 use core::fmt::{self, Write};
 
-use abi::AxiomError;
-
 use crate::Line;
-use crate::file::{Loaded, Path, SaveError, Saved, Step, describe, temp_path};
+use crate::file::{Loaded, Path, SaveError, Saved, describe, temp_path};
 use crate::keys::Key;
 use crate::screen::{self, COLUMNS, Frame, TEXT_ROWS};
 use crate::text::Text;
@@ -340,13 +338,9 @@ impl<'a> Editor<'a> {
     }
 
     fn record_save_failed(&mut self, failure: SaveError) {
-        let what = match (failure.step, failure.error) {
-            (Step::Create, AxiomError::AlreadyExists) => "no free temporary name",
-            (Step::Create | Step::Write | Step::Rename, error) => describe(error),
-        };
         write!(
             self.message,
-            "save failed: {what}; {} is unchanged",
+            "save failed: {failure}; {} is unchanged",
             self.target.as_str()
         );
 
@@ -431,7 +425,10 @@ impl<'a> Editor<'a> {
 
 #[cfg(test)]
 mod tests {
+    use abi::AxiomError;
+
     use super::*;
+    use crate::file::Step;
     use crate::keys::{CTRL_Q, CTRL_S, CTRL_W, Decoder};
 
     /// Feeds raw console bytes; returns the requests made.
