@@ -92,6 +92,19 @@ impl Object {
         Ok(())
     }
 
+    /// The process.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_process(&self) -> Result<&Process, AxiomError> {
+        let Self::Process(process) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(process)
+    }
+
     /// The process, to change it.
     ///
     /// # Errors
@@ -103,6 +116,46 @@ impl Object {
         };
 
         Ok(process)
+    }
+
+    /// The thread.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_thread(&self) -> Result<&Thread, AxiomError> {
+        let Self::Thread(thread) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(thread)
+    }
+
+    /// The thread, to change it.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    #[cfg(feature = "qemu-test")]
+    pub(crate) fn as_thread_mut(&mut self) -> Result<&mut Thread, AxiomError> {
+        let Self::Thread(thread) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(thread)
+    }
+
+    /// The address space.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_address_space(&self) -> Result<&AddressSpace, AxiomError> {
+        let Self::AddressSpace(space) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(space)
     }
 
     /// The open-file description.

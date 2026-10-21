@@ -337,39 +337,24 @@ fn with_handles_taken<R>(
 }
 
 fn process_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Process, AxiomError> {
-    let Object::Process(process) = arena.get(id).map_err(arena_error)? else {
-        return Err(AxiomError::WrongKind);
-    };
-    Ok(process)
+    arena.get(id).map_err(arena_error)?.as_process()
 }
 
 fn process_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Process, AxiomError> {
-    let Object::Process(process) = arena.get_mut(id).map_err(arena_error)? else {
-        return Err(AxiomError::WrongKind);
-    };
-    Ok(process)
+    arena.get_mut(id).map_err(arena_error)?.as_process_mut()
 }
 
 fn thread_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Thread, AxiomError> {
-    let Object::Thread(thread) = arena.get(id).map_err(arena_error)? else {
-        return Err(AxiomError::WrongKind);
-    };
-    Ok(thread)
+    arena.get(id).map_err(arena_error)?.as_thread()
 }
 
 #[cfg(feature = "qemu-test")]
 fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, AxiomError> {
-    let Object::Thread(thread) = arena.get_mut(id).map_err(arena_error)? else {
-        return Err(AxiomError::WrongKind);
-    };
-    Ok(thread)
+    arena.get_mut(id).map_err(arena_error)?.as_thread_mut()
 }
 
 fn space_root(arena: &ObjectArena, id: ObjectId) -> Result<u64, AxiomError> {
-    let Object::AddressSpace(space) = arena.get(id).map_err(arena_error)? else {
-        return Err(AxiomError::WrongKind);
-    };
-    Ok(space.root)
+    Ok(arena.get(id).map_err(arena_error)?.as_address_space()?.root)
 }
 
 /// Gives back a reference taken a moment ago, so it is not the last and
