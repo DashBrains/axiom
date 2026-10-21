@@ -24,7 +24,7 @@
 #![no_std]
 #![no_main]
 
-use http_client::{Error, Event, Head, Parser, Url, UrlError};
+use http_client::{Error, Event, Head, Parser, Scheme, Url, UrlError};
 use net_protocol::{
     CONNECT, MAX_MESSAGE, OpenReply, Request, ResolveReply, Status, VERSION, stream,
 };
@@ -300,10 +300,9 @@ fn fetch(
     let network = job.network.ok_or(Failure::Usage("no network service"))?;
 
     // HTTPS starts only with a clock, random bytes, and anchors.
-    let tls = if parsed.secure {
-        Some(prepare_tls(job, parsed.host)?)
-    } else {
-        None
+    let tls = match parsed.scheme {
+        Scheme::Https => Some(prepare_tls(job, parsed.host)?),
+        Scheme::Http => None,
     };
     let connection = connect_to(network, parsed.host, parsed.port)?;
 

@@ -54,7 +54,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://peer.axiom.test/small.txt"),
         Ok(Url {
-            secure: false,
+            scheme: Scheme::Http,
             host: "peer.axiom.test",
             port: 80,
             path: "/small.txt"
@@ -63,7 +63,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("HTTP://10.0.2.2:8080/a?b=c#frag"),
         Ok(Url {
-            secure: false,
+            scheme: Scheme::Http,
             host: "10.0.2.2",
             port: 8080,
             path: "/a?b=c"
@@ -72,7 +72,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://host"),
         Ok(Url {
-            secure: false,
+            scheme: Scheme::Http,
             host: "host",
             port: 80,
             path: "/"
@@ -81,7 +81,7 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("http://host?q"),
         Ok(Url {
-            secure: false,
+            scheme: Scheme::Http,
             host: "host",
             port: 80,
             path: "?q"
@@ -90,15 +90,15 @@ fn urls_are_parsed_strictly() {
     assert_eq!(
         parse_url("https://host/a"),
         Ok(Url {
-            secure: true,
+            scheme: Scheme::Https,
             host: "host",
             port: 443,
             path: "/a"
         })
     );
     assert_eq!(
-        parse_url("HTTPS://host:8443").map(|u| (u.secure, u.port)),
-        Ok((true, 8443))
+        parse_url("HTTPS://host:8443").map(|u| (u.scheme, u.port)),
+        Ok((Scheme::Https, 8443))
     );
     assert_eq!(parse_url("ftp://host/"), Err(UrlError::UnsupportedScheme));
     assert_eq!(

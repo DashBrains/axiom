@@ -50,11 +50,28 @@ pub const MAX_LOCATION: usize = 200;
 const MAX_REASON: usize = 64;
 const USER_AGENT: &str = "axiom-fetch/0.1";
 
+/// A URL's scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    /// The caller runs TLS under the request.
+    Https,
+}
+
+impl Scheme {
+    /// The port used when the URL names none.
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
 /// An `http://` or `https://` URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Url<'a> {
-    /// `https://`: the caller runs TLS under the request.
-    pub secure: bool,
+    pub scheme: Scheme,
     pub host: &'a str,
     /// 80 or 443 unless given.
     pub port: u16,
@@ -95,10 +112,10 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     }
 
     let (scheme, rest) = text.split_once("://").ok_or(UrlError::Malformed)?;
-    let secure = if scheme.eq_ignore_ascii_case("http") {
-        false
+    let scheme = if scheme.eq_ignore_ascii_case("http") {
+        Scheme::Http
     } else if scheme.eq_ignore_ascii_case("https") {
-        true
+        Scheme::Https
     } else {
         return Err(UrlError::UnsupportedScheme);
     };
@@ -118,7 +135,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
                 .ok_or(UrlError::Malformed)?;
             (host, port)
         }
-        None => (authority, if secure { 443 } else { 80 }),
+        None => (authority, scheme.default_port()),
     };
 
     let host_valid = !host.is_empty()
@@ -136,7 +153,7 @@ pub fn parse_url(text: &str) -> Result<Url<'_>, UrlError> {
     }
 
     Ok(Url {
-        secure,
+        scheme,
         host,
         port,
         path,
@@ -178,9 +195,8 @@ fn write_request_to(writer: &mut Writer<'_>, url: &Url<'_>) -> fmt::Result {
     )?;
 
     // The default port of the scheme is left out.
-    match (url.secure, url.port) {
-        (false, 80) | (true, 443) => {}
-        (_, port) => write!(writer, ":{port}")?,
+    if url.port != url.scheme.default_port() {
+        write!(writer, ":{}", url.port)?;
     }
 
     write!(
