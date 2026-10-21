@@ -296,12 +296,18 @@ impl Task for ShellTask {
 
 /// Runs the shell in a fresh executor, forever.
 pub(crate) fn run() -> ! {
-    // The shell's session begins with the boot services; the network service
-    // only if there is a network device.
+    start_boot_services();
+    run_shell_task()
+}
+
+/// Starts the boot services the shell's session begins with: the network
+/// service only if there is a network device.
+fn start_boot_services() {
     for service in process::services::Service::ALL {
         if !service.available() {
             continue;
         }
+
         match process::services::start(service) {
             Ok(_) => console::write_fmt(format_args!(
                 "Axiom: services: {} started\n",
@@ -313,10 +319,15 @@ pub(crate) fn run() -> ! {
             )),
         }
     }
+}
+
+/// Runs the shell as the kernel executor's task, forever.
+fn run_shell_task() -> ! {
     let mut shell = ShellTask::new();
     let mut executor: Executor<'_, 4> = Executor::new();
     if let Err(error) = executor.spawn(&mut shell) {
         panic!("cannot start the shell task: {error:?}");
     }
+
     executor.run()
 }
