@@ -76,23 +76,17 @@ run_checks() {
 }
 
 # The VirtIO drivers share DMA memory with the device through raw pointers,
-# so their tests also run under Miri. The skipped tests drive tens of
-# thousands of requests through the same ring accesses the others make; Miri
-# would take hours on them, and they still run under `cargo test`.
+# so all their tests also run under Miri. Under `cfg(miri)` the ring-wrap
+# tests make a few hundred requests instead of 65,835, and virtio-blk's
+# simulated disk is smaller; `cargo test` runs the full sizes.
 run_miri() {
     require "rustup component add miri" cargo miri
 
     step "cargo miri test -p virtio-core"
-    cargo miri test -p virtio-core -- \
-        --skip indices_wrap_and_descriptors_recycle
+    cargo miri test -p virtio-core
 
     step "cargo miri test -p virtio-blk"
-    cargo miri test -p virtio-blk -- \
-        --skip initialization_negotiates_and_sizes_the_queue \
-        --skip malformed_completions_reset_the_device \
-        --skip ranges_and_lengths_are_checked \
-        --skip reads_writes_and_flushes_round_trip \
-        --skip ring_indices_wrap_around
+    cargo miri test -p virtio-blk
 
     step "cargo miri test -p virtio-net"
     cargo miri test -p virtio-net

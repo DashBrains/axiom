@@ -123,6 +123,17 @@ impl Device {
         base.wrapping_add((phys & 0xfff) as usize)
     }
 
+    /// The start of a `len`-byte buffer at `phys`, found once rather than
+    /// per byte. The buffer must lie in one test page: the pages are not
+    /// contiguous.
+    fn buffer(&self, phys: u64, len: u32) -> *mut u8 {
+        assert!(
+            (phys & 0xfff) + u64::from(len) <= 0x1000,
+            "a DMA buffer crosses a page"
+        );
+        self.ptr(phys)
+    }
+
     fn read<T: Copy>(&self, phys: u64) -> T {
         // SAFETY: tests map only live, page-aligned test pages.
         unsafe { core::ptr::read_volatile(self.ptr(phys).cast::<T>()) }
@@ -202,8 +213,13 @@ impl Device {
             self.write(addr, 0u8);
             self.write(addr + 1, gso);
             self.write(addr + 10, buffers);
+            let buffer = self.buffer(addr, len);
             for (index, &byte) in frame.iter().enumerate() {
-                self.write(addr + (HEADER_BYTES + index) as u64, byte);
+                // SAFETY: `buffer` checked that the buffer lies in one live
+                // test page, and the frame fits it (asserted above).
+                unsafe {
+                    core::ptr::write_volatile(buffer.wrapping_add(HEADER_BYTES + index), byte)
+                };
             }
             let used: u32 = narrow(HEADER_BYTES + frame.len());
             let normal = Completion::of(head, used);
@@ -235,11 +251,14 @@ impl Device {
                 flags & DESC_WRITE == 0,
                 "transmit buffers are device-readable"
             );
-            let header: [u8; HEADER_BYTES] = core::array::from_fn(|i| self.read(addr + i as u64));
+            let buffer = self.buffer(addr, len);
+            // SAFETY: `buffer` checked that the buffer lies in one live test
+            // page.
+            let byte =
+                |offset: usize| unsafe { core::ptr::read_volatile(buffer.wrapping_add(offset)) };
+            let header: [u8; HEADER_BYTES] = core::array::from_fn(byte);
             assert_eq!(header, [0; HEADER_BYTES], "no offloads requested");
-            let frame = (narrow::<u32, _>(HEADER_BYTES)..len)
-                .map(|offset| self.read(addr + u64::from(offset)))
-                .collect();
+            let frame = (HEADER_BYTES..len as usize).map(byte).collect();
             self.sent.push(frame);
             if self.misbehave != Misbehave::HoldTransmits {
                 self.complete(1, Completion::of(head, 0));

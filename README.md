@@ -327,9 +327,10 @@ licenses, bans, and sources, per `deny.toml`), and
 every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`) and once for all of them together with
 `lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
-kernel` and `tools/build-image.sh --release`. `tools/ci.sh miri` runs the
-VirtIO drivers' host tests under Miri, except the few long ring-wrap tests
-that repeat the same accesses. `tools/ci.sh qemu` runs
+kernel` and `tools/build-image.sh --release`. `tools/ci.sh miri` runs all the
+VirtIO drivers' host tests under Miri, with smaller sizes under `cfg(miri)`:
+the ring-wrap tests go around the ring a few hundred times instead of past
+the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
 
 Measured on an Apple-silicon Mac with a warm cache: `checks` about 25 s,

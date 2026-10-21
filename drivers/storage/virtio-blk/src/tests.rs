@@ -69,6 +69,10 @@ fn low_byte(value: usize) -> u8 {
 
 const NOTIFY_OFF: u16 = 3;
 const MULTIPLIER: u32 = 4;
+/// The disk the setup, round-trip, and range tests use. Under Miri, building
+/// the simulated disk byte by byte dominates their time, so it is smaller
+/// there; the largest transfer still fits.
+const DISK_SECTORS: u64 = if cfg!(miri) { 256 } else { 2048 };
 
 impl Device {
     fn new(capacity: u64) -> Self {
@@ -108,6 +112,17 @@ impl Device {
     fn ptr(&self, phys: u64) -> *mut u8 {
         let base = self.memory[&(phys & !0xfff)];
         base.wrapping_add((phys & 0xfff) as usize)
+    }
+
+    /// The start of a `len`-byte buffer at `phys`, found once rather than
+    /// per byte. The buffer must lie in one test page: the pages are not
+    /// contiguous.
+    fn buffer(&self, phys: u64, len: u32) -> *mut u8 {
+        assert!(
+            (phys & 0xfff) + u64::from(len) <= 0x1000,
+            "a DMA buffer crosses a page"
+        );
+        self.ptr(phys)
     }
 
     fn read<T: Copy>(&self, phys: u64) -> T {
@@ -180,8 +195,16 @@ impl Device {
                     let mut position = to_usize(sector) * SECTOR_SIZE;
                     for &(addr, len, flags) in data {
                         assert!(flags & DESC_WRITE != 0, "read data must be device-writable");
-                        for offset in 0..u64::from(len) {
-                            self.write(addr + offset, self.disk[position]);
+                        let buffer = self.buffer(addr, len);
+                        for offset in 0..len as usize {
+                            // SAFETY: `buffer` checked that the bytes lie in
+                            // one live test page.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    buffer.wrapping_add(offset),
+                                    self.disk[position],
+                                );
+                            }
                             position += 1;
                         }
                         written += len as usize;
@@ -195,8 +218,11 @@ impl Device {
                             flags & DESC_WRITE == 0,
                             "write data must be device-readable"
                         );
-                        for offset in 0..u64::from(len) {
-                            self.disk[position] = self.read(addr + offset);
+                        let buffer = self.buffer(addr, len);
+                        for offset in 0..len as usize {
+                            // SAFETY: as above.
+                            self.disk[position] =
+                                unsafe { core::ptr::read_volatile(buffer.wrapping_add(offset)) };
                             position += 1;
                         }
                     }
@@ -471,9 +497,9 @@ impl Deadline for Counted {
 
 #[test]
 fn initialization_negotiates_and_sizes_the_queue() {
-    let mut rig = Rig::new(2048);
+    let mut rig = Rig::new(DISK_SECTORS);
     let driver = rig.driver().unwrap();
-    assert_eq!(driver.capacity(), 2048);
+    assert_eq!(driver.capacity(), DISK_SECTORS);
     assert_eq!(driver.queue_size(), QUEUE_SIZE);
     assert!(driver.supports_flush() && !driver.read_only());
     let device = rig.device.borrow();
@@ -492,7 +518,7 @@ fn initialization_negotiates_and_sizes_the_queue() {
 
 #[test]
 fn reads_writes_and_flushes_round_trip() {
-    let mut rig = Rig::new(2048);
+    let mut rig = Rig::new(DISK_SECTORS);
     let mut driver = rig.driver().unwrap();
     let mut buffer = vec![0u8; 3 * SECTOR_SIZE];
     driver.read(10, &mut buffer).unwrap();
@@ -509,20 +535,24 @@ fn reads_writes_and_flushes_round_trip() {
     driver.read(100, &mut back).unwrap();
     assert_eq!(back, pattern);
     // The last sector.
-    driver.write(2047, &pattern[..SECTOR_SIZE]).unwrap();
-    assert_eq!(rig.disk(2047, SECTOR_SIZE), pattern[..SECTOR_SIZE]);
+    let last = DISK_SECTORS - 1;
+    driver.write(last, &pattern[..SECTOR_SIZE]).unwrap();
+    assert_eq!(rig.disk(last, SECTOR_SIZE), pattern[..SECTOR_SIZE]);
     assert_eq!(&driver.device_id().unwrap()[..11], b"axiom-data\0");
 }
 
 #[test]
 fn ranges_and_lengths_are_checked_before_the_device_sees_anything() {
-    let mut rig = Rig::new(2048);
+    let mut rig = Rig::new(DISK_SECTORS);
     let mut driver = rig.driver().unwrap();
     let mut sector = [0u8; SECTOR_SIZE];
     let before = driver.requests();
-    assert_eq!(driver.read(2048, &mut sector), Err(Error::OutOfRange));
     assert_eq!(
-        driver.read(2047, &mut [0u8; 2 * SECTOR_SIZE]),
+        driver.read(DISK_SECTORS, &mut sector),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        driver.read(DISK_SECTORS - 1, &mut [0u8; 2 * SECTOR_SIZE]),
         Err(Error::OutOfRange)
     );
     assert_eq!(driver.read(u64::MAX, &mut sector), Err(Error::OutOfRange));
@@ -639,11 +669,23 @@ fn injected_faults_take_the_same_paths() {
     );
 }
 
+/// Requests that take the ring's 16-bit indices past their wrap. Under Miri,
+/// a few hundred go around the ring several times instead: a wrapped index
+/// reaches the same slots (the ring size divides 2^16), and the wrap itself
+/// is checked by `cargo test`.
+fn wrap_rounds() -> u32 {
+    if cfg!(miri) {
+        300
+    } else {
+        u32::from(u16::MAX) + 300
+    }
+}
+
 #[test]
 fn ring_indices_wrap_around() {
     let mut rig = Rig::new(64);
     let mut driver = rig.driver().unwrap();
-    for _ in 0..(u32::from(u16::MAX) + 300) {
+    for _ in 0..wrap_rounds() {
         driver.flush().unwrap();
     }
     let mut sector = [0u8; SECTOR_SIZE];

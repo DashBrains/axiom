@@ -235,10 +235,22 @@ fn forged_completions_are_caught_like_real_ones() {
     assert_eq!(rig.queue.used(), Err(Malformed::UsedId));
 }
 
+/// Rounds that take the ring's 16-bit indices past their wrap. Under Miri,
+/// a few hundred go around the 4-entry ring many times instead: a wrapped
+/// index reaches the same slots (the ring size divides 2^16), and the wrap
+/// itself is checked by `cargo test`.
+fn wrap_rounds() -> u32 {
+    if cfg!(miri) {
+        300
+    } else {
+        u32::from(u16::MAX) + 300
+    }
+}
+
 #[test]
 fn indices_wrap_and_descriptors_recycle() {
     let mut rig = Rig::new(4);
-    for round in 0..(u32::from(u16::MAX) + 300) {
+    for round in 0..wrap_rounds() {
         let head = rig
             .queue
             .add(&[read(0x1000, 16), write(0x2000, round % 100 + 1)])
