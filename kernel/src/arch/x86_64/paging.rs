@@ -23,9 +23,8 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use abi::user;
 
+use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{Frame, FrameAllocator};
-
-const PAGE_SIZE: usize = 4096;
 /// First level-4 index of the kernel (upper canonical) half.
 const KERNEL_HALF: usize = 256;
 const ENTRIES: usize = 512;
@@ -280,13 +279,13 @@ impl KernelPageTable {
 
     /// Runs `fill` on the contents of `frame` through the physical-memory
     /// alias, before the frame is mapped anywhere (invariant U3).
-    pub(crate) fn fill_frame(&mut self, frame: &Frame, fill: impl FnOnce(&mut [u8; PAGE_SIZE])) {
+    pub(crate) fn fill_frame(&mut self, frame: &Frame, fill: impl FnOnce(&mut [u8; FRAME_BYTES])) {
         let alias = self.mapper.phys_offset() + frame.start_address();
         // SAFETY: the physical alias maps all RAM, so `alias` is the frame's
         // 4 KiB. The caller holds the frame's token and has not mapped it yet,
         // so no other reference to this memory exists; `&mut self` also
         // prevents concurrent page-table changes while the borrow lives.
-        let bytes = unsafe { &mut *alias.as_mut_ptr::<[u8; PAGE_SIZE]>() };
+        let bytes = unsafe { &mut *alias.as_mut_ptr::<[u8; FRAME_BYTES]>() };
         fill(bytes);
     }
 
@@ -467,7 +466,7 @@ impl KernelPageTable {
     /// alias (test kernels: the syscall proxy's mailbox). `None` if the page
     /// is not mapped user-accessible.
     #[cfg(feature = "qemu-test")]
-    pub(crate) fn user_page_mut(&mut self, root: u64, virt: u64) -> Option<&mut [u8; PAGE_SIZE]> {
+    pub(crate) fn user_page_mut(&mut self, root: u64, virt: u64) -> Option<&mut [u8; FRAME_BYTES]> {
         let frame = self.user_frame(root, virt)?;
         let alias = self.mapper.phys_offset() + frame;
 
@@ -476,7 +475,7 @@ impl KernelPageTable {
         // address space, and on one CPU no user thread runs while kernel
         // code does; `&mut self` excludes concurrent page-table changes for
         // as long as the borrow lives.
-        Some(unsafe { &mut *alias.as_mut_ptr::<[u8; PAGE_SIZE]>() })
+        Some(unsafe { &mut *alias.as_mut_ptr::<[u8; FRAME_BYTES]>() })
     }
 
     /// Whether `root`'s kernel half is identical to the kernel's (P6).

@@ -17,11 +17,13 @@ use x86_64::structures::gdt::DescriptorFlags;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 
+use crate::memory::frame::FRAME_BYTES;
+
 /// IST slot used by the double-fault handler.
 pub(super) const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 const _: () = assert!(DOUBLE_FAULT_IST_INDEX == 0, "`init` fills TSS slot 0");
 
-const DOUBLE_FAULT_STACK_SIZE: usize = 5 * 4096;
+const DOUBLE_FAULT_STACK_SIZE: usize = 5 * FRAME_BYTES;
 
 #[repr(align(16))]
 #[expect(dead_code, reason = "only the CPU uses this memory, as a stack")]

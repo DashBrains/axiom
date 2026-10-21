@@ -2,10 +2,19 @@
 
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 
+/// Bytes in a frame, as an address offset: one page of the user ABI.
+pub(crate) const FRAME_SIZE: u64 = abi::user::PAGE_SIZE;
 /// Bytes in a frame, as a length.
-pub(crate) const FRAME_BYTES: usize = 4096;
-/// Bytes in a frame, as an address offset.
-pub(crate) const FRAME_SIZE: u64 = FRAME_BYTES as u64;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a page is 4 KiB, which fits any usize"
+)]
+pub(crate) const FRAME_BYTES: usize = FRAME_SIZE as usize;
+
+// The driver and ELF libraries do not depend on the ABI, so the kernel,
+// which hands them its frames and pages, ties their page sizes to it.
+const _: () = assert!(virtio_core::PAGE_SIZE == FRAME_BYTES);
+const _: () = assert!(elf_check::PAGE_SIZE == FRAME_SIZE);
 /// Freed frames kept for reuse. A free beyond this is refused (the frame
 /// leaks), which the statistics report; it never corrupts ownership.
 const FREE_CAPACITY: usize = 1024;
