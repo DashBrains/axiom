@@ -243,6 +243,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-https") as usize
     + cfg!(feature = "test-route") as usize;
 const _: () = match SELECTED_CASES {
+    _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
     _ => panic!("enable at most one test-* feature"),
 };
@@ -257,6 +258,13 @@ pub(crate) fn run() -> ! {
 
 /// Runs the case the build selected. Cases driven over serial or ending in a
 /// fault never return.
+#[cfg_attr(
+    feature = "lint-all-cases",
+    expect(
+        unreachable_code,
+        reason = "every case in one sequence: the fatal ones diverge"
+    )
+)]
 fn run_selected_case() {
     #[cfg(feature = "test-breakpoint")]
     {

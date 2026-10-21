@@ -106,11 +106,6 @@ impl Proxy {
         self.set_word(REQUEST, self.sequence);
     }
 
-    /// Whether the posted syscall has returned.
-    pub(super) fn done(&self) -> bool {
-        self.word(DONE) == self.sequence
-    }
-
     /// The proxy process's scheduler slot.
     pub(super) fn slot(&self) -> usize {
         self.context.slot().expect("proxy slot")

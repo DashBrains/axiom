@@ -80,6 +80,9 @@ test-http = ["qemu-test", "dep:net-protocol"]
 test-clock = ["qemu-test", "dep:net-protocol"]
 test-https = ["qemu-test", "dep:net-protocol"]
 test-route = ["qemu-test", "dep:net-protocol"]
+# Lint only, never booted: with every test-* feature, all cases build into
+# one image, so dead code is checked across the test code (tools/ci.sh).
+lint-all-cases = ["qemu-test"]
 
 [lints]
 workspace = true

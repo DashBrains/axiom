@@ -4,8 +4,9 @@
 #
 # Usage: tools/ci.sh [checks|miri|qemu|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
-#           metadata, dependency policy (cargo-deny), clippy (normal image and
-#           every kernel test feature), host unit tests, release image build
+#           metadata, dependency policy (cargo-deny), clippy (normal image,
+#           every kernel test feature, and all of them at once), host unit
+#           tests, release image build
 #   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
@@ -59,6 +60,13 @@ run_checks() {
         step "cargo clippy --workspace --all-targets --features kernel/$feature"
         cargo clippy --workspace --all-targets --features "kernel/$feature" -- -D warnings
     done
+
+    # One test image leaves most code unused, so dead code in the test code
+    # is checked with every case at once.
+    local all_cases
+    all_cases="kernel/lint-all-cases$(kernel_test_features | sed 's|^|,kernel/|' | tr -d '\n')"
+    step "cargo clippy --workspace --all-targets --features kernel/lint-all-cases,<every test feature>"
+    cargo clippy --workspace --all-targets --features "$all_cases" -- -D warnings
 
     step "cargo test --workspace --exclude kernel"
     cargo test --workspace --exclude kernel

@@ -325,7 +325,8 @@ tools/ci.sh qemu      # QEMU cases only
 licenses, bans, and sources, per `deny.toml`), and
 `cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
 every `qemu-test`/`test-*` kernel feature (read from
-`kernel/Cargo.toml`), then runs `cargo test --workspace --exclude
+`kernel/Cargo.toml`) and once for all of them together with
+`lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
 kernel` and `tools/build-image.sh --release`. `tools/ci.sh miri` runs the
 VirtIO drivers' host tests under Miri, except the few long ring-wrap tests
 that repeat the same accesses. `tools/ci.sh qemu` runs

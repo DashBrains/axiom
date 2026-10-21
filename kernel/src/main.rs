@@ -8,10 +8,11 @@
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 #![no_main]
 #![feature(abi_x86_interrupt)]
-// Each test image runs one case and leaves most services unused; dead code is
-// checked on the normal image, where everything must be reachable.
+// Each test image runs one case and leaves most services unused. Dead code is
+// checked on the normal image, where everything must be reachable, and on
+// `lint-all-cases`, where every case is, so test code no case uses is found.
 #![cfg_attr(
-    feature = "qemu-test",
+    all(feature = "qemu-test", not(feature = "lint-all-cases")),
     expect(
         dead_code,
         reason = "a test image runs one case and leaves most code unused"
