@@ -16,7 +16,7 @@ jobs:
   release:
     name: Verify and publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check tag, version, and release notes
@@ -36,6 +36,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
+      - name: Install cargo-deny 0.20.2 (checksum-pinned release)
+        run: |
+          archive=cargo-deny-0.20.2-x86_64-unknown-linux-musl
+          curl -sSfL -o "$RUNNER_TEMP/deny.tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/$archive.tar.gz"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/deny.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - name: Install ShellCheck 0.11.0 (checksum-pinned release)
+        run: |
+          archive=shellcheck-v0.11.0
+          curl -sSfL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/$archive.linux.x86_64.tar.xz"
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/$archive/shellcheck" /usr/local/bin/shellcheck
       - name: Run every required check and QEMU case
         run: tools/ci.sh all
       - name: Run the QEMU cases against release builds
