@@ -54,6 +54,10 @@ source tools/qemu-env.sh
 readonly status_success=33
 readonly status_failure=35
 
+# The kernel shell's banner names the workspace version, as a pattern.
+workspace_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+readonly banner_pattern="^Axiom ${workspace_version//./\\.}\$"
+
 # One row per session, in run order, as fields separated by `|`:
 #
 #   session      A case's name, or `CASE-N` for its Nth boot after the first.
@@ -834,7 +838,7 @@ check_case() {
             ;;
         shell)
             expect_status 0
-            expect_lines '^Axiom 0\.5\.0$' 1
+            expect_lines "$banner_pattern" 1
             local prompts
             prompts="$(clean_log | grep -a -o -F "$shell_prompt" | wc -l | tr -d ' ')"
             if ((prompts != shell_expected_prompts)); then
