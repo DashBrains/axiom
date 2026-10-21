@@ -237,6 +237,10 @@ It runs:
 - the VirtIO drivers' host tests under Miri (`tools/ci.sh miri`);
 - `tools/test-serial.sh`.
 
+With a warm cache on an Apple-silicon Mac, `checks` takes about 25 s, `miri`
+about 5 min, and `qemu` about 4 min; after `cargo clean`, `tools/ci.sh all`
+takes about 11 min (about 10 min in the Ubuntu 24.04 container).
+
 Also run `tools/test-serial.sh --release`, and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI runner's packages (`qemu-system-x86`,
 `ovmf`) before declaring a milestone complete. QEMU versions differ in

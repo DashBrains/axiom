@@ -43,7 +43,7 @@ looks for RDRAND, which the emulated CPU has (`-cpu qemu64,+rdrand`;
 recovery console:
 
 ```text
-Axiom 0.5.0
+Axiom 0.5.1
 axiom> help
 help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot
 axiom> echo hello
@@ -329,6 +329,11 @@ kernel` and `tools/build-image.sh --release`. `tools/ci.sh miri` runs the
 VirtIO drivers' host tests under Miri, except the few long ring-wrap tests
 that repeat the same accesses. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
+
+Measured on an Apple-silicon Mac with a warm cache: `checks` about 25 s,
+`miri` about 5 min, `qemu` about 4 min (40 cases); `tools/ci.sh all` takes
+about 11 min after `cargo clean`, and about 10 min in the Ubuntu 24.04
+container.
 
 ## Continuous integration and releases
 
