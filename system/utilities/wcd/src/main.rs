@@ -15,11 +15,11 @@
 //!     `AxiomError` code, and the counts are zero.
 //!   - **connect** (slot 0 only): `[1, 2]` and one handle, a channel
 //!     endpoint with `READ` and `WRITE`. No reply: a refused connection
-//!     (no room, or a bad endpoint) is closed, which the client sees as
-//!     `PeerClosed`.
-//! - **Failures:** a client that is gone (`PeerClosed`) is dropped. A
-//!   client that does not read its replies (its queue full: `Busy`) is
-//!   disconnected, so it cannot stall the others. Every received handle is
+//!     (no room, or a bad endpoint: another kind of object, or a channel
+//!     without `READ`) is closed, which the client sees as `PeerClosed`.
+//! - **Failures:** a client that is gone (`PeerClosed`), whose endpoint
+//!   cannot be read, or that does not read its replies (its queue full:
+//!   `Busy`) is disconnected, so it cannot stall or stop the others. Every received handle is
 //!   closed once its request is answered.
 //! - **End:** once slot 0's peer is gone and no client is connected, it
 //!   exits with status 0. A service started at boot keeps slot 0's peer in
@@ -129,13 +129,20 @@ impl Service {
 
         let mut request = [0u8; MAX_BYTES];
         let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let (length, count) = match user_runtime::receive(channel, &mut request, &mut handles) {
-            Ok(received) => received,
-            Err(AxiomError::PeerClosed) => {
+        let received = user_runtime::receive(channel, &mut request, &mut handles);
+        let (length, count) = match (received, source) {
+            (Ok(received), _) => received,
+            (Err(AxiomError::PeerClosed), _) => {
                 self.drop_source(source);
                 return ControlFlow::Continue(());
             }
-            Err(_) => return ControlFlow::Break(EXIT_FAILURE),
+            // A client's endpoint that cannot be read (a device, say)
+            // fails that client alone.
+            (Err(_), Source::Client(index)) => {
+                self.disconnect(index);
+                return ControlFlow::Continue(());
+            }
+            (Err(_), Source::Entry) => return ControlFlow::Break(EXIT_FAILURE),
         };
         let (Some(message), Some(received)) = (request.get(..length), handles.get(..count)) else {
             return ControlFlow::Break(EXIT_FAILURE);
@@ -209,6 +216,7 @@ impl Service {
     /// Takes the endpoint a client sent as its own channel, or refuses it.
     fn accept(&mut self, received: &[Handle]) {
         if let [endpoint] = received
+            && is_waitable(*endpoint)
             && let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none())
         {
             *slot = Some(*endpoint);
@@ -220,6 +228,17 @@ impl Service {
             user_runtime::close_quietly(handle);
         }
     }
+}
+
+/// Whether `endpoint` can join the wait set. `wait_any` refuses the whole
+/// set if one member is of the wrong kind or lacks `READ`, so a client's
+/// endpoint is polled alone before it is kept. A network device also
+/// passes; receiving from it then fails, which drops only that client.
+fn is_waitable(endpoint: Handle) -> bool {
+    matches!(
+        user_runtime::wait_any(&[endpoint], 0),
+        Ok(_) | Err(AxiomError::TimedOut)
+    )
 }
 
 /// The reply to one request that arrived with `handles`.

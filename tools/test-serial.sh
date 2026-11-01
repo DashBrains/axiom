@@ -1335,8 +1335,8 @@ check_case() {
             ;;
         services)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*services: .* ok$' 42
-            expect_lines '^test services: 42 checks passed$' 1
+            expect_lines '^(axiom[$>] )*services: .* ok$' 44
+            expect_lines '^test services: 44 checks passed$' 1
             expect_lines '^1 3 13 disk/notes/todo.txt$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;

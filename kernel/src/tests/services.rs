@@ -13,7 +13,9 @@
 //!   release chain one level deep frees everything.
 //! - **The boot service:** two clients connected at once are served; a
 //!   client killed mid-request, or one that stops reading (disconnected),
-//!   does not stall the others; a connection past the limit is refused;
+//!   does not stall the others; a connect that sends a file or an
+//!   endpoint without `READ` is refused and stops nothing; a connection
+//!   past the limit is refused;
 //!   `wc`, started as `usermode` starts programs, reaches the service with
 //!   no thread left to start one of its own; stopping the service wakes its
 //!   blocked clients with `PeerClosed`.
@@ -372,6 +374,28 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     c.check("the disconnected client keeps the replies it was sent")
         .equals(replies, abi::channel::QUEUE_MESSAGES);
     drop(c3);
+
+    // Connects that send something other than a readable channel.
+    let mut c5 = Client::new(boot, connect);
+    let file =
+        c5.p.open(c5.root, "disk/hello.txt", READ | DUP)
+            .expect("open");
+    c5.p.send(c5.connect, &[1, 2], &[(file, Rights::READ)])
+        .expect("send a file as the endpoint");
+    c5.p.close(file).expect("close");
+    let (mine, theirs) = c5.p.channel().expect("channel");
+    c5.p.send(c5.connect, &[1, 2], &[(theirs, Rights::WRITE)])
+        .expect("send an endpoint without READ");
+    c5.p.close(theirs).expect("close");
+
+    c.check("an endpoint without READ is refused (closed)")
+        .equals(
+            c5.p.receive(mine, 64, 0).map(|_| ()),
+            Err(AxiomError::PeerClosed),
+        );
+    c.check("a file or an unreadable endpoint sent to connect stops nothing")
+        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
+    drop(c5);
 
     // Fill every connection, then one more.
     let mut c4 = Client::new(boot, connect);
