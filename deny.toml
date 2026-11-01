@@ -17,6 +17,11 @@ ignore = [
     { id = "RUSTSEC-2026-0347", reason = "client ECH only; netpeer is a server" },
     { id = "RUSTSEC-2026-0348", reason = "needs the brotli feature, which netpeer does not enable" },
     { id = "RUSTSEC-2026-0349", reason = "the client's recorded key-exchange group; netpeer is a server" },
+    # crypto-bigint 0.5.5 is the guest TLS client's (`fetch`): embedded-tls
+    # 0.19.0, the latest release, needs the RustCrypto 0.13 line (p256,
+    # ecdsa), which needs crypto-bigint 0.5; the fix is only in 0.7.6.
+    # ADR 0031 records the exposure. Drop this when the TLS stack moves on.
+    { id = "RUSTSEC-2026-0387", reason = "no fixed release reachable through embedded-tls 0.19.0; timing of fetch's ephemeral P-256 key; ADR 0031" },
 ]
 
 [licenses]

@@ -97,6 +97,16 @@ roots. No certificate was signed with RSA-PSS or SHA-512.
     files: 124 anchors in 56,034 bytes before, 123 in 55,803 after), and
     `rustls-webpki` 0.103.16, the guest's verifier, rejects paths through
     those intermediates. Both are pinned at those versions.
+  - *Amended in 0.5.2:* RUSTSEC-2026-0387 (2026-10-23): operations in
+    `crypto-bigint` meant to be constant-time can branch on secret
+    values, depending on the compiler and CPU; only 0.7.6 and later are
+    fixed. Here it reaches the ephemeral P-256 key of each handshake
+    (through `p256`'s scalar arithmetic); certificate and RSA checks use
+    public values only. No release reaches a fixed version: `embedded-tls`
+    0.19.0, the latest, requires `p256` 0.13 and `ecdsa` 0.16, which
+    require `crypto-bigint` 0.5, and its newer work is unreleased. The
+    advisory is ignored in `deny.toml` with that reason, until the TLS
+    stack is upgraded or replaced.
 - **Format:** `AXTA` version 2.
   - A 16-bit count, then per anchor its subject, key, and name
     constraints (empty for none), each with a 16-bit length.
