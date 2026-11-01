@@ -1,5 +1,32 @@
 # Axiom status
 
+## 0.5.2 patch (not a milestone)
+Complete: one service fix and one recorded advisory, with no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Release 0.5.2 is prepared for approval (below).
+
+- **`wcd` denial of service** (`7d51adf`): a client could send a file, or a channel endpoint without `READ`, as its CONNECT endpoint; `wcd` kept it, every later `wait_any` failed (`WrongKind`, or the missing right), and the service exited. `accept` now polls the endpoint alone before keeping it, and a client endpoint that cannot be received from (a network device passes the poll) disconnects only that client. Regression: the `services` case sends both bad endpoints and checks the service still serves (42 → 44 checks); without the fix the case hung until its 60 s timeout.
+- **RUSTSEC-2026-0387** (`c57f85e`): `crypto-bigint` 0.5.5, under `tls-client`, has operations meant to be constant-time that can branch on secrets; only 0.7.6 and later are fixed. `embedded-tls` 0.19.0, the latest release, needs `p256` 0.13 and `ecdsa` 0.16, which need `crypto-bigint` 0.5, so no release reaches a fix. Approved by the user as a reasoned exception: `deny.toml` ignores it, and ADR 0031 records the exposure (the ephemeral P-256 key of each handshake). Replacing or upgrading the TLS stack is left for the roadmap.
+
+### Changed
+- `system/utilities/wcd/src/main.rs` — the endpoint check in `accept`, client receive errors disconnect the client, module docs.
+- `kernel/src/tests/services.rs`, `tools/test-serial.sh` — the two new checks and the expected count (44).
+- `deny.toml`, `docs/adr/0031-https-to-public-sites.md` — the advisory exception and its record.
+- `Cargo.toml`, `Cargo.lock` — workspace version 0.5.2; `README.md` (test table and releases table), `docs/releases/v0.5.2.md` (new), this entry.
+
+### Verified
+On an Apple M2 Pro (macOS 27.2, QEMU 11.1, warm cache):
+- `tools/ci.sh all` — exit 0 in 14 min 2 s: every check in `checks` (layout, fmt, shellcheck, metadata, `cargo deny` with advisories, bans, licenses, sources ok, clippy for the image and every QEMU case feature, host tests, release image), 442 host and Miri tests, 41/41 QEMU cases. Archive `7c0d589f627d9c7568c2a1d155b84591116bed3113e8e50ddbba33f67c4412e6`.
+- `tools/test-serial.sh --release` — 41/41 in 4 min 34 s.
+- `tools/test-serial.sh services` with the old `wcd` and the new test — fails (timeout), as expected.
+- Smoke test (`tools/run-qemu.sh`, driven through stdin): banner `Axiom 0.5.2`, `help`, `usermode sh`, `wc disk/notes/todo.txt` through the boot service (`1 3 13`), `exit`, `objects`, `reboot`.
+- **Not run:** the Ubuntu 24.04 container check. The Mac had 5.2 GB free and the check needs about 3 GB (a full disk crashed the machine twice before). The release workflow runs `tools/ci.sh all` on Ubuntu 24.04 when the tag is pushed.
+
+### Known limitations
+- RUSTSEC-2026-0387 stays until the TLS stack moves past the RustCrypto 0.13 line.
+- `wcd` cannot tell a channel from a network device before receiving; a network device is refused at its first receive, not at connect.
+
+### Release
+Ready for approval: version 0.5.2, notes in `docs/releases/v0.5.2.md`, released by pushing the tag `v0.5.2`.
+
 ## Cleanup (not a milestone)
 Complete: a cleanup of the whole codebase after M27, with no new features and no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Release 0.5.1 is prepared for approval (below).
 
