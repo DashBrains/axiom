@@ -1,7 +1,7 @@
 # Axiom status
 
 ## 0.5.2 patch (not a milestone)
-Complete: one service fix and one recorded advisory, with no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Release 0.5.2 is prepared for approval (below).
+Complete: one service fix and one recorded advisory, with no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Released as 0.5.2 (below).
 
 - **`wcd` denial of service** (`7d51adf`): a client could send a file, or a channel endpoint without `READ`, as its CONNECT endpoint; `wcd` kept it, every later `wait_any` failed (`WrongKind`, or the missing right), and the service exited. `accept` now polls the endpoint alone before keeping it, and a client endpoint that cannot be received from (a network device passes the poll) disconnects only that client. Regression: the `services` case sends both bad endpoints and checks the service still serves (42 → 44 checks); without the fix the case hung until its 60 s timeout.
 - **RUSTSEC-2026-0387** (`c57f85e`): `crypto-bigint` 0.5.5, under `tls-client`, has operations meant to be constant-time that can branch on secrets; only 0.7.6 and later are fixed. `embedded-tls` 0.19.0, the latest release, needs `p256` 0.13 and `ecdsa` 0.16, which need `crypto-bigint` 0.5, so no release reaches a fix. Approved by the user as a reasoned exception: `deny.toml` ignores it, and ADR 0031 records the exposure (the ephemeral P-256 key of each handshake). Replacing or upgrading the TLS stack is left for the roadmap.
@@ -18,14 +18,15 @@ On an Apple M2 Pro (macOS 27.2, QEMU 11.1, warm cache):
 - `tools/test-serial.sh --release` — 41/41 in 4 min 34 s.
 - `tools/test-serial.sh services` with the old `wcd` and the new test — fails (timeout), as expected.
 - Smoke test (`tools/run-qemu.sh`, driven through stdin): banner `Axiom 0.5.2`, `help`, `usermode sh`, `wc disk/notes/todo.txt` through the boot service (`1 3 13`), `exit`, `objects`, `reboot`.
-- **Not run:** the Ubuntu 24.04 container check. The Mac had 5.2 GB free and the check needs about 3 GB (a full disk crashed the machine twice before). The release workflow runs `tools/ci.sh all` on Ubuntu 24.04 when the tag is pushed.
+- **Not run:** the Ubuntu 24.04 container check. The Mac had 5.2 GB free and the check needs about 3 GB (a full disk crashed the machine twice before). GitHub CI covers Ubuntu 24.04 instead.
+- **GitHub CI** passed on `95bfd42`: checks 3 min 58 s, Miri 11 min 36 s, QEMU 7 min 7 s.
 
 ### Known limitations
 - RUSTSEC-2026-0387 stays until the TLS stack moves past the RustCrypto 0.13 line.
 - `wcd` cannot tell a channel from a network device before receiving; a network device is refused at its first receive, not at connect.
 
 ### Release
-Ready for approval: version 0.5.2, notes in `docs/releases/v0.5.2.md`, released by pushing the tag `v0.5.2`.
+0.5.2 (`docs/releases/v0.5.2.md`, workspace version 0.5.2): approved and released from `main`. The tag `v0.5.2` is on the commit that records this; the release workflow runs `tools/ci.sh all` and `tools/test-serial.sh --release` again before it publishes the image.
 
 ## Cleanup (not a milestone)
 Complete: a cleanup of the whole codebase after M27, with no new features and no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Release 0.5.1 is prepared for approval (below).
@@ -306,3 +307,4 @@ None is planned: the plan ends at M27 (0.5), and `docs/BUILD_SPEC.md` records th
 - M27 — HTTPS to public sites: complete (commit `b29bf6b`); `BUILD_SPEC.md` then revised for M27 lessons. 0.5 is reached, and no milestone is planned after it: the direction stated after M26 (a proper OS, starting with output beyond the serial console) is recorded as a planning note, not a plan. The next plan inherits HTTPS that works with most public sites (32 of 35 measured), refusing split handshake messages (Meta's, an `embedded-tls` limit), TLS 1.2-only servers, and other suites or groups; Mozilla's store updated only deliberately, with no revocation; unaudited RSA encoding checks; a 64 KiB stack and 120 pages for every program; output on COM1 only, with the bootloader's framebuffer unused; GitHub CI not run since M25; and unchanged next numbers (syscall 30, error 21, kind 11, protocol operation 9, status 15). New notes on test dependencies reaching the target build, running the guest's library against real servers on the host, size probes the compiler cannot fold, mutations that need a hand-built bad case, OpenSSL's odd RSA sizes, fixtures with a capture time, and ABI limits that break a test's setup.
 - Releases (after M27, not a milestone): v0.2.0, v0.3.0, and v0.4.0 published after the fact from `release/0.N` branches, each one release commit (version, `Cargo.lock`, the banner from the crate version, notes) on the commit that reached its horizon (`c8c4b76`, `875ac3a`, `08db02c`), each verified by CI on GitHub before its tag and by a local boot of its image; `main` merges the branches for their notes. v0.5.0 is released from `main`. v0.2.0's notes record M10's console-input defect (fixed in M11), which GitHub's runner did not hit.
 - Cleanup (after M27, not a milestone): the whole codebase cleaned with no new features or ABI change, then a follow-up on the gaps a review found; released as v0.5.1 from `main`.
+- 0.5.2 patch (after the cleanup, not a milestone): the `wcd` denial-of-service fix and RUSTSEC-2026-0387 recorded as an exception; released as v0.5.2 from `main`.
