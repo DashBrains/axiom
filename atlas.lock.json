@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "packs": {
+    "core": {
+      "version": "1.2.0",
+      "sha256": "fccc961e9005b4ee559c750916d415b0eb2a331ab6b91916d4eafe4d1e348b68",
+      "source": "atlas"
+    },
+    "git-hygiene": {
+      "version": "1.0.0",
+      "sha256": "d502c41b117e62690fafc50c61cf20a19035e5d2f8be118349dbea59e84b5eca",
+      "source": "atlas"
+    },
+    "rust": {
+      "version": "1.1.0",
+      "sha256": "5d38713e4488df348c066c9dbed173d29b21dcf83ff22518095e0e0fe4367081",
+      "source": "atlas"
+    },
+    "rust-no-std": {
+      "version": "1.0.0",
+      "sha256": "c4fb788ae82ef48c53ab2a37e79d670140e0e5da444559058ec30ec21446d94e",
+      "source": "atlas"
+    }
+  }
+}

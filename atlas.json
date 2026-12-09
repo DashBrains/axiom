@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "packs": {
+    "core": "1.2.0",
+    "git-hygiene": "1.0.0",
+    "rust": "1.1.0",
+    "rust-no-std": "1.0.0"
+  },
+  "disabled": {
+    "core": [
+      "Safeguards and scope",
+      "Prototypes and shipping",
+      "Spacing within functions",
+      "Files and folders",
+      "Toolchains and scaffolds",
+      "Data and security",
+      "Copy and design work"
+    ]
+  }
+}
