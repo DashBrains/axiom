@@ -19,6 +19,8 @@
 //!   continues.
 //! - **Limits and cancellation:** a third connection is `Busy`; a client
 //!   closing its channel aborts the connection (a RST).
+//! - **Bad channels:** an `OPEN` carrying a directory, or a channel
+//!   without READ, is refused, and the service keeps running.
 //! - **Leaks:** every count returns to its baseline once the service
 //!   stops.
 
@@ -30,15 +32,16 @@
 
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
-use net_protocol::{Status, stream};
+use net_protocol::{Request, Status, stream};
 
+use crate::objects;
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::netclient::{
-    Destination, PATIENCE, PEER, connected, connections, idle, open, read_close, read_data, reply,
-    send_data, wait_configured,
+    Destination, PATIENCE, PEER, connected, connections, encode, idle, open, read_close, read_data,
+    reply, send_data, wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -53,6 +56,14 @@ const INVALID: u16 = 2003;
 const ZERO_WINDOW: u16 = 2004;
 const TIMEOUT: u32 = 500;
 
+/// A client channel to the service, and a directory (a handle that is not
+/// a channel).
+#[derive(Clone, Copy)]
+struct Session {
+    ch: Handle,
+    directory: Handle,
+}
+
 pub(super) fn run() {
     let baseline = counts();
     let mut c = Checks::new("tcp");
@@ -61,8 +72,12 @@ pub(super) fn run() {
         .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
+    let boot = objects::boot_handles().expect("boot handles");
     {
-        let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
+        let (mut p, handles) = Proxy::new(&[
+            (entry, Rights::WRITE),
+            (boot.root, Rights::READ.union(Rights::DUPLICATE)),
+        ]);
         let ch = connected(&mut p, handles[0]).expect("connect");
         wait_configured(&mut p, ch);
 
@@ -70,6 +85,11 @@ pub(super) fn run() {
         loss(&mut c, &mut p, ch);
         backpressure(&mut c, &mut p, ch);
         failures(&mut c, &mut p, ch);
+        let session = Session {
+            ch,
+            directory: handles[1],
+        };
+        not_channels(&mut c, &mut p, session);
         limits(&mut c, &mut p, ch);
         zero_window(&mut c, &mut p, ch);
 
@@ -230,6 +250,34 @@ fn reply_closed(p: &mut Proxy, conn: Handle) -> bool {
     let closed = reply(p, conn) == Err(AxiomError::PeerClosed);
     p.close(conn).expect("close");
     closed
+}
+
+/// `OPEN`s whose handle cannot carry a connection, while the service has
+/// free connections and the port would answer.
+fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { ch, directory } = session;
+    let request = encode(&Request::Open {
+        to: PEER,
+        port: ECHO,
+        timeout: TIMEOUT,
+    });
+    let refused = Ok(Some(Status::BadRequest));
+    let status = |bytes: Vec<u8>| net_protocol::reply_status(&bytes);
+
+    p.send(ch, &request, &[(directory, Rights::READ)])
+        .expect("send a directory as the channel");
+    c.check("an OPEN with a directory is refused")
+        .equals(reply(p, ch).map(status), refused);
+
+    let (mine, theirs) = p.channel().expect("channel");
+    p.send(ch, &request, &[(theirs, Rights::WRITE)])
+        .expect("send a channel without READ");
+    p.close(theirs).expect("close");
+    c.check("an OPEN with a channel without READ is refused, and closed")
+        .equals(
+            (reply(p, ch).map(status), reply_closed(p, mine)),
+            (refused, true),
+        );
 }
 
 fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {

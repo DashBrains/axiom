@@ -22,7 +22,9 @@
 //!   - a failed device is reported (`DeviceFailed`), never waited on.
 //!
 //! Requests carry no handles, except `OPEN`, which carries exactly one:
-//! the service's end of the connection's own channel. Every number is
+//! the service's end of the connection's own channel. A handle that is not
+//! a channel with `READ` is closed: `CONNECT` is refused by that close
+//! (`PeerClosed`), and `OPEN` with `BadRequest`. Every number is
 //! little-endian.
 
 #![cfg_attr(not(test), no_std)]

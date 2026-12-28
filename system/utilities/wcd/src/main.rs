@@ -216,7 +216,7 @@ impl Service {
     /// Takes the endpoint a client sent as its own channel, or refuses it.
     fn accept(&mut self, received: &[Handle]) {
         if let [endpoint] = received
-            && is_waitable(*endpoint)
+            && user_runtime::is_waitable(*endpoint)
             && let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none())
         {
             *slot = Some(*endpoint);
@@ -228,17 +228,6 @@ impl Service {
             user_runtime::close_quietly(handle);
         }
     }
-}
-
-/// Whether `endpoint` can join the wait set. `wait_any` refuses the whole
-/// set if one member is of the wrong kind or lacks `READ`, so a client's
-/// endpoint is polled alone before it is kept. A network device also
-/// passes; receiving from it then fails, which drops only that client.
-fn is_waitable(endpoint: Handle) -> bool {
-    matches!(
-        user_runtime::wait_any(&[endpoint], 0),
-        Ok(_) | Err(AxiomError::TimedOut)
-    )
 }
 
 /// The reply to one request that arrived with `handles`.
