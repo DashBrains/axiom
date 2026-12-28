@@ -3,6 +3,7 @@ name = "net-stack"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "The network service's protocol layers: Ethernet II, ARP, IPv4, and ICMP echo (no_std, allocation-free)"
 
 [dependencies]

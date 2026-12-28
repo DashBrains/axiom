@@ -5,6 +5,7 @@ name = "user-runtime"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license = "MIT OR Apache-2.0"
 description = "no_std runtime for Axiom user programs: entry, syscall wrappers, panic handler"
 # Only ever built for bare-metal x86_64: it contains `int 0x80` and the
 # panic handler that every user program links.

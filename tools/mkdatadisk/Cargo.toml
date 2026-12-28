@@ -3,6 +3,7 @@ name = "mkdatadisk"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Host tool and no_std fixture description for Axiom's disposable test data disk"
 
 [[bin]]

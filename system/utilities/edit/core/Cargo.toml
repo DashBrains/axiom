@@ -3,6 +3,7 @@ name = "edit-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Hardware-independent logic of the Axiom text editor: text buffer, key decoder, screen, saving"
 
 [dependencies]

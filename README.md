@@ -3,8 +3,9 @@
 [![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
 
 A small, bootable Rust operating-system prototype for x86_64 UEFI, run under
-QEMU with a serial console. See [`docs/BUILD_SPEC.md`](docs/BUILD_SPEC.md) for
-the build brief and [`docs/status.md`](docs/status.md) for milestone progress.
+QEMU with a serial console. See [`docs/roadmap.md`](docs/roadmap.md) for the
+path to 1.0, [`docs/BUILD_SPEC.md`](docs/BUILD_SPEC.md) for the build brief,
+and [`docs/status.md`](docs/status.md) for milestone progress.
 
 ## Host prerequisites
 
@@ -432,3 +433,21 @@ tools/ci.sh                 every required check, as run by CI
 .github/workflows/          CI and tag-driven release workflows
 docs/                       architecture, spec, status ledger, invariants, ADRs, release notes
 ```
+
+## License
+
+Copyright 2026 DashBrains
+
+Unless a file or crate states otherwise, Axiom uses these licenses:
+
+- Code uses MPL-2.0 by default ([`LICENSE`](LICENSE)).
+- Crates in `protocols/` and `runtime/native/` use MIT OR Apache-2.0 at your option ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)).
+- Documentation under `docs/` uses CC-BY-4.0 ([`docs/LICENSE`](docs/LICENSE)).
+
+> This Source Code Form is subject to the terms of the Mozilla Public
+> License, v. 2.0. If a copy of the MPL was not distributed with this
+> file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+These licenses do not cover the Axiom name or logo. Third-party crates keep their own licenses.
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to contribute and [`SECURITY.md`](SECURITY.md) for reporting security issues.

@@ -8,7 +8,8 @@
 #   2. each area's second level is one of its documented directories;
 #   3. kernel/src holds only main.rs and subsystem directories, and
 #      kernel/src/arch only known architectures;
-#   4. every Cargo package is a workspace member, and every member exists;
+#   4. every Cargo package is a workspace member, and every member exists
+#      and declares a license;
 #   5. no inline assembly or `x86_64` crate use in the kernel outside arch/.
 #
 # Usage: tools/check-layout.sh   (exit status 1 on any violation)
@@ -49,7 +50,7 @@ contains() {
     return 1
 }
 
-readonly top_files="AGENTS.md CLAUDE.md README.md Cargo.toml Cargo.lock rust-toolchain.toml deny.toml clippy.toml .gitignore .gitattributes atlas.json atlas.lock.json"
+readonly top_files="AGENTS.md CLAUDE.md README.md CONTRIBUTING.md SECURITY.md LICENSE LICENSE-APACHE LICENSE-MIT Cargo.toml Cargo.lock rust-toolchain.toml deny.toml clippy.toml .gitignore .gitattributes atlas.json atlas.lock.json"
 readonly top_dirs=".atlas .cargo .github docs kernel system drivers runtime sdk protocols tools tests"
 readonly kernel_subsystems="arch boot memory scheduler objects capabilities ipc interrupts synchronization syscall process console filesystem devices tests"
 readonly architectures="x86_64 aarch64 riscv64"
@@ -107,7 +108,12 @@ done <<<"$files"
 # Every package is a workspace member and every member is a package.
 members="$(sed -n '/^members = \[/,/^\]/p' Cargo.toml | grep -o '"[^"]*"' | tr -d '"')"
 for member in $members; do
-    [[ -f "$member/Cargo.toml" ]] || fail "workspace member $member has no Cargo.toml"
+    if [[ ! -f "$member/Cargo.toml" ]]; then
+        fail "workspace member $member has no Cargo.toml"
+        continue
+    fi
+    grep -qE '^license(\.workspace)? = ' "$member/Cargo.toml" ||
+        fail "$member/Cargo.toml declares no license"
 done
 while IFS= read -r manifest; do
     [[ -z "$manifest" || "$manifest" == Cargo.toml ]] && continue

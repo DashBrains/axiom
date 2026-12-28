@@ -38,7 +38,8 @@ allow = [
 ]
 confidence-threshold = 0.93
 
-# Workspace crates are `publish = false` and carry no license.
+# Workspace crates are `publish = false`; tools/check-layout.sh checks that
+# each one declares its license.
 [licenses.private]
 ignore = true
 

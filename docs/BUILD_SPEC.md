@@ -167,7 +167,7 @@ preceding milestone.
 | 0.5 | The network beyond the test peer: routing, the real Internet through QEMU's user networking, and HTTPS to public sites (reached) | M26–M27 |
 
 The primary path was user mode, then filesystem, then IPC, then
-networking. What follows M27 is not planned yet.
+networking. `docs/roadmap.md` outlines what follows M27.
 
 ## Non-negotiable rules
 
@@ -1018,12 +1018,11 @@ the final Axiom filesystem. Its weak crash behavior is documented in ADR
 volume is mounted read-only, never repaired. A
 future native filesystem decision requires a separate design and ADR.
 
-### After 0.5: toward a proper OS (stated after M26, not planned)
+### After 0.5: toward a proper OS (stated after M26)
 
 The direction given for what follows the Internet milestones: make the
 kernel a proper operating system, starting with output beyond the serial
-console (a screen). No milestone is planned for it yet; the next plan
-starts by reviewing it against what this one inherits.
+console (a screen). `docs/roadmap.md` now outlines the stages to 1.0.
 
 ### Git removed (after M25)
 
