@@ -1,6 +1,6 @@
 # Axiom architecture
 
-This document describes Axiom 0.5.3 as built. See [DESIGN.md](DESIGN.md) for the target,
+This document describes Axiom as built. See [DESIGN.md](DESIGN.md) for the target,
 [status.md](status.md) for current limitations, and [invariants.md](invariants.md)
 for the rules the implementation preserves. [The ADR index](adr/) records
 design decisions. [The archived ADRs](archive/adr/) record the decisions behind
@@ -13,7 +13,7 @@ separately mapped ring-3 programs. The kernel still runs the VFS, the RAM and
 FAT32 filesystems, the PCI and VirtIO drivers, the ELF loader, and the serial
 recovery shell.
 
-| Component | Responsibility in 0.5.3 |
+| Component | Responsibility |
 | --- | --- |
 | Kernel | Frames and page tables, faults and interrupts, scheduling, kernel objects and handle tables, channel queues, syscall dispatch, and user-memory validation. |
 | Kernel-linked libraries | Path and node operations, RAM and FAT32 filesystems, archive and ELF validation, PCI enumeration, and the VirtIO transport and drivers. Their source directories do not determine their privilege. |
@@ -78,7 +78,10 @@ without consuming data and accepts up to eight endpoints or network device
 handles. The kernel uses relative wait timeouts.
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
-Rust programs. `protocols/network` defines the versioned `netd` protocol.
+Rust programs. `protocols/network` and `protocols/word-count` define the
+network and counting service protocols. They negotiate version 2.0 with
+HELLO, correlate replies to requests, and share allocation-free encoders
+and decoders from `protocols/wire`. See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.
 User-space services talk over channel protocols and cannot link to privileged
@@ -117,7 +120,7 @@ areas, including directories that only appear when they gain code.
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
 | `sdk/` | `c/`, `rust/`, `cpp/` |
-| `protocols/` | `kernel-abi/`, `filesystem/`, `device/`, `process/`, `network/` |
+| `protocols/` | `kernel-abi/`, `filesystem/`, `device/`, `process/`, `network/`, `wire/`, `word-count/` |
 | `tools/` | `boot-image/`, `mkinitramfs/`, `mkdatadisk/`, `mkfatdisk/`, `netpeer/`, `package-manager/`, `debugger/` |
 | `tests/` | `kernel/`, `services/`, `compatibility/`, `integration/` |
 

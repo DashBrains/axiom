@@ -24,7 +24,9 @@
 )]
 
 use abi::{AxiomError, Handle, Rights};
-use net_protocol::{DhcpCounters, DhcpState, DnsCounters, Problem, Request, ResolveReply, Status};
+use net_protocol::{
+    DhcpCounters, DhcpState, DnsCounters, Problem, Reply, Request, ResolveReply, Status,
+};
 
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
@@ -196,10 +198,20 @@ fn refusals(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             resolve(p, ch, "a..b").status,
             resolve(p, ch, "under_score.test").status,
             resolve(p, ch, "-dash.test").status,
-            resolve(p, ch, "").status,
+            invalid_empty_name(p, ch),
         ],
         [Status::BadRequest; 4],
     );
+}
+
+fn invalid_empty_name(p: &mut Proxy, ch: Handle) -> Status {
+    // The encoder refuses an empty name, so write the malformed frame directly.
+    let request = [2, 0, net_protocol::RESOLVE, 200, 0];
+    let bytes = crate::tests::netclient::ask(p, ch, &request).expect("empty name reply");
+
+    ResolveReply::decode(&bytes, 0)
+        .expect("decode refusal")
+        .status
 }
 
 fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
@@ -227,7 +239,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     c.check("and it times out on its own").equals(
         reply(p, ch)
             .ok()
-            .and_then(|bytes| ResolveReply::decode(&bytes))
+            .and_then(|bytes| ResolveReply::decode(&bytes, 0).ok())
             .map(|reply| reply.status),
         Some(Status::TimedOut),
     );

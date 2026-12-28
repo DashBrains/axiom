@@ -1,35 +1,19 @@
-//! `wc <path>`: prints a file's lines, words, and bytes, as counted by the
-//! `wcd` service. It is the service's client:
-//!
-//! 1. it opens the file (`READ` and `DUPLICATE`, so it can pass it on);
-//! 2. it creates a channel and gets the service to serve the other end:
-//!    - if it was given the boot services' connect endpoint (slot 2), it
-//!      sends that end there (a *connect* request), reaching the running
-//!      service without being its parent;
-//!    - otherwise (or if no service answers there), it starts `/bin/wcd`
-//!      itself with that end (`READ` and `WRITE`; the service cannot pass
-//!      it on);
-//! 3. it sends a count request carrying the file with `READ` only;
-//! 4. it prints the reply and closes its end. A service it started then
-//!    ends, and it waits for that.
+//! Counts a file using the boot counting service or a private instance.
+//! Both paths negotiate using word-count before sending the file handle.
 
 #![no_std]
 #![no_main]
 
+use core::num::NonZeroU16;
+
+use user_runtime::abi::channel::FOREVER;
 use user_runtime::abi::fs::NodeKind;
 use user_runtime::abi::process::{self, ExitStatus, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Start, println};
+use user_runtime::{Out, ServiceConnectError, Start, println};
+use word_count::{Count, Counts, Failure as CountFailure, VERSION};
 
 user_runtime::main!(run);
-
-const VERSION: u8 = 1;
-const COUNT: u8 = 1;
-const CONNECT: u8 = 2;
-const REPLY_BYTES: usize = 26;
-
-/// Lines, words, and bytes.
-type Counts = [u64; 3];
 
 fn run(start: &Start) -> u64 {
     let Some(console) = start.console() else {
@@ -56,7 +40,11 @@ fn run(start: &Start) -> u64 {
     user_runtime::close_quietly(file);
 
     match result {
-        Ok([lines, words, bytes]) => {
+        Ok(Counts {
+            lines,
+            words,
+            bytes,
+        }) => {
             println!(out, "{} {} {} {}", lines, words, bytes, path);
             0
         }
@@ -64,8 +52,28 @@ fn run(start: &Start) -> u64 {
             println!(out, "wc: {}: {:?}", path, error);
             1
         }
+        Err(Failure::Channel(AxiomError::PeerClosed)) => {
+            println!(out, "wc: the wcd service is gone");
+            1
+        }
         Err(Failure::Channel(error)) => {
             println!(out, "wc: the wcd service: {:?}", error);
+            1
+        }
+        Err(Failure::Connect(error)) => {
+            println!(out, "wc: the wcd service: {}", error);
+            1
+        }
+        Err(Failure::Unsupported) => {
+            println!(out, "wc: {}: not supported by the service", path);
+            1
+        }
+        Err(Failure::Refused(code)) => {
+            println!(out, "wc: {}: {}", path, code);
+            1
+        }
+        Err(Failure::OutcomeUnknown) => {
+            println!(out, "wc: {}: count outcome unknown", path);
             1
         }
         Err(Failure::Exit(status)) => {
@@ -80,6 +88,10 @@ enum Failure {
     Service(AxiomError),
     /// Starting or talking to the service failed.
     Channel(AxiomError),
+    Connect(ServiceConnectError),
+    Refused(word_count::Outcome),
+    Unsupported,
+    OutcomeUnknown,
     /// The service did not exit cleanly.
     Exit(ExitStatus),
 }
@@ -111,10 +123,10 @@ fn reject_directory(file: Handle) -> Result<(), Failure> {
 /// Asks the service behind the `services` endpoint; `None` if no service
 /// is behind it.
 fn ask_running_service(services: Handle, file: Handle) -> Result<Option<Counts>, Failure> {
-    let client = match user_runtime::connect(services, &[VERSION, CONNECT]) {
+    let client = match user_runtime::connect_service(services, VERSION, FOREVER) {
         Ok(client) => client,
-        Err(AxiomError::PeerClosed) => return Ok(None),
-        Err(error) => return Err(Failure::Channel(error)),
+        Err(ServiceConnectError::Channel(AxiomError::PeerClosed)) => return Ok(None),
+        Err(error) => return Err(Failure::Connect(error)),
     };
     let answer = request(client, file);
     user_runtime::close_quietly(client);
@@ -135,9 +147,14 @@ fn ask_own_service(directory: Handle, file: Handle) -> Result<Counts, Failure> {
         }
     };
 
-    let answer = request(client, file);
-    // Closing our end tells the service to finish.
+    let connection = user_runtime::connect_service(client, VERSION, FOREVER);
+    // The private service has no more potential clients.
     user_runtime::close_quietly(client);
+    let answer = connection.map_err(Failure::Connect).and_then(|channel| {
+        let answer = request(channel, file);
+        user_runtime::close_quietly(channel);
+        answer
+    });
     let status = user_runtime::wait(child);
     user_runtime::close_quietly(child);
 
@@ -163,33 +180,36 @@ fn start_service(directory: Handle, service: Handle) -> Result<Handle, AxiomErro
 
 /// Sends a count request for `file` on `client` and decodes the reply.
 fn request(client: Handle, file: Handle) -> Result<Counts, Failure> {
+    let id = NonZeroU16::new(2).ok_or(Failure::OutcomeUnknown)?;
+    let header = Count::header(id).map_err(|_| Failure::OutcomeUnknown)?;
     let grant = Grant {
         handle: file,
         rights: Rights::READ,
     };
-    user_runtime::send(client, &[VERSION, COUNT], &[grant]).map_err(Failure::Channel)?;
+    let request = header.request_bytes();
+    let call = user_runtime::ServiceCall {
+        request: &request,
+        grants: &[grant],
+        timeout: FOREVER,
+    };
+    let mut reply = [0u8; word_count::MAX_MESSAGE];
+    let (length, count) =
+        user_runtime::request_service(client, call, &mut reply).map_err(|error| match error {
+            user_runtime::ServiceRequestError::Channel(error) => Failure::Channel(error),
+            user_runtime::ServiceRequestError::Gone => Failure::Channel(AxiomError::PeerClosed),
+            user_runtime::ServiceRequestError::OutcomeUnknown => Failure::OutcomeUnknown,
+        })?;
+    let result = Counts::decode(header, reply.get(..length).unwrap_or(&[]), count)
+        .map_err(|_| Failure::OutcomeUnknown)?;
 
-    let mut reply = [0u8; REPLY_BYTES];
-    let (length, _) =
-        user_runtime::receive(client, &mut reply, &mut []).map_err(Failure::Channel)?;
-    if length != REPLY_BYTES {
-        return Err(Failure::Channel(AxiomError::InvalidArgument));
+    match result {
+        Ok(counts) => Ok(counts),
+        Err(outcome) => match CountFailure::from_code(outcome.0) {
+            Some(CountFailure::ReadFailed) => Err(Failure::Service(AxiomError::Io)),
+            Some(CountFailure::BadRequest) => Err(Failure::Service(AxiomError::InvalidArgument)),
+            Some(CountFailure::OutcomeUnknown) => Err(Failure::OutcomeUnknown),
+            Some(CountFailure::Unsupported) => Err(Failure::Unsupported),
+            None => Err(Failure::Refused(outcome)),
+        },
     }
-
-    let [version, status, payload @ ..] = reply;
-    if version != VERSION {
-        return Err(Failure::Channel(AxiomError::InvalidArgument));
-    }
-    if status != 0 {
-        let error = AxiomError::from_code(u32::from(status)).unwrap_or(AxiomError::InvalidArgument);
-        return Err(Failure::Service(error));
-    }
-
-    let mut counts = [0u64; 3];
-    let (words, _) = payload.as_chunks::<8>();
-    for (count, &word) in counts.iter_mut().zip(words) {
-        *count = u64::from_le_bytes(word);
-    }
-
-    Ok(counts)
 }

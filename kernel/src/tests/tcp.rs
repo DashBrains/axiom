@@ -32,7 +32,7 @@
 
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
-use net_protocol::{Request, Status, stream};
+use net_protocol::{OpenReply, Reply, Request, Status, stream};
 
 use crate::objects;
 use crate::process::services::{self, Service};
@@ -54,12 +54,13 @@ const RESET: u16 = 2001;
 const SILENT: u16 = 2002;
 const INVALID: u16 = 2003;
 const ZERO_WINDOW: u16 = 2004;
-const TIMEOUT: u32 = 500;
+const TIMEOUT: u16 = 500;
 
 /// A client channel to the service, and a directory (a handle that is not
 /// a channel).
 #[derive(Clone, Copy)]
 struct Session {
+    entry: Handle,
     ch: Handle,
     directory: Handle,
 }
@@ -86,11 +87,14 @@ pub(super) fn run() {
         backpressure(&mut c, &mut p, ch);
         failures(&mut c, &mut p, ch);
         let session = Session {
+            entry: handles[0],
             ch,
             directory: handles[1],
         };
         not_channels(&mut c, &mut p, session);
-        limits(&mut c, &mut p, ch);
+        limits(&mut c, &mut p, session);
+        no_write(&mut c, &mut p, session);
+        shutdown_order(&mut c, &mut p, ch);
         zero_window(&mut c, &mut p, ch);
 
         services::stop(Service::Network).expect("stop");
@@ -129,7 +133,7 @@ fn exchange(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     c.check("3,000 bytes (three segments) come back exactly")
         .equals(echoed == data, true);
 
-    p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
+    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
     c.check("after our FIN, the peer's: CLOSE Ok, and the channel closes")
         .equals(
             (read_close(p, conn), reply(p, conn).map(|_| ())),
@@ -162,7 +166,7 @@ fn loss(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             (&b"lost once, sent twice"[..], 1),
         );
 
-    p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
+    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
     assert_eq!(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");
 }
@@ -255,14 +259,14 @@ fn reply_closed(p: &mut Proxy, conn: Handle) -> bool {
 /// `OPEN`s whose handle cannot carry a connection, while the service has
 /// free connections and the port would answer.
 fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
-    let Session { ch, directory } = session;
+    let Session { ch, directory, .. } = session;
     let request = encode(&Request::Open {
         to: PEER,
         port: ECHO,
         timeout: TIMEOUT,
     });
     let refused = Ok(Some(Status::BadRequest));
-    let status = |bytes: Vec<u8>| net_protocol::reply_status(&bytes);
+    let status = |bytes: Vec<u8>| OpenReply::decode(&bytes, 0).ok().map(|reply| reply.status);
 
     p.send(ch, &request, &[(directory, Rights::READ)])
         .expect("send a directory as the channel");
@@ -280,7 +284,8 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
         );
 }
 
-fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+fn limits(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let ch = session.ch;
     let (first, a) = open(p, ch, Destination::new(PEER, ECHO, TIMEOUT));
     let (second, b) = open(p, ch, Destination::new(PEER, ECHO, TIMEOUT));
     let (third, extra) = open(p, ch, Destination::new(PEER, ECHO, TIMEOUT));
@@ -305,11 +310,84 @@ fn limits(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
     let aborted = connections(p, ch).counters.aborted;
     p.close(a).expect("close");
+    let observer = connected(p, session.entry).expect("connect observer");
+    let deadline = clock::ticks() + PATIENCE;
+    loop {
+        let snapshot = connections(p, observer);
+        if snapshot.counters.aborted > aborted {
+            c.check("another client sees the remaining connection after the first ends")
+                .equals(
+                    snapshot
+                        .connections
+                        .map(|entry| entry.map(|entry| entry.local_port)),
+                    [Some(second.local_port), None],
+                );
+            break;
+        }
+        assert!(clock::ticks() < deadline, "first connection did not end");
+        idle(1);
+    }
+    p.close(observer).expect("close observer");
     p.close(b).expect("close");
     idle(10);
     wait_idle(p, ch);
     c.check("closing them aborts both, and frees every slot")
         .equals(connections(p, ch).counters.aborted - aborted, 2);
+}
+
+/// A waitable but read-only endpoint fails only its own stream.
+fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let control = connected(p, session.entry).expect("connect second client");
+    let request = encode(&Request::Open {
+        to: PEER,
+        port: ECHO,
+        timeout: TIMEOUT,
+    });
+    let (mine, theirs) = p.channel().expect("channel");
+    p.send(control, &request, &[(theirs, Rights::READ)])
+        .expect("open");
+    p.close(theirs).expect("close");
+    let open = reply(p, control).expect("open reply");
+    assert_eq!(
+        OpenReply::decode(&open, 0).expect("decode open").status,
+        Status::Ok
+    );
+    send_data(p, mine, b"one byte");
+
+    c.check("a stream without WRITE ends on the first delivery")
+        .equals(reply(p, mine).map(|_| ()), Err(AxiomError::PeerClosed));
+    c.check("another client is still served after the stream send fails")
+        .equals(
+            crate::tests::netclient::status(p, session.ch).device_ok,
+            true,
+        );
+    p.close(mine).expect("close stream");
+    p.close(control).expect("close control");
+}
+
+fn shutdown_order(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+    // With the peer's window closed, the service processes SHUTDOWN
+    // while the stream is still open.
+    let target = || Destination::new(PEER, ZERO_WINDOW, TIMEOUT);
+    let (opened, channel) = open(p, ch, target());
+    assert_eq!(opened.status, Status::Ok);
+    send_data(p, channel, b"x");
+    p.send(channel, &stream::shutdown(), &[]).expect("shutdown");
+    p.send(channel, &stream::shutdown(), &[])
+        .expect("late shutdown");
+    c.check("a message after shutdown ends the stream as BadRequest")
+        .equals(read_close(p, channel), Some(Status::BadRequest));
+    p.close(channel).expect("close");
+
+    let (opened, channel) = open(p, ch, target());
+    assert_eq!(opened.status, Status::Ok);
+    let aborted = connections(p, ch).counters.aborted;
+    send_data(p, channel, b"x");
+    p.send(channel, &stream::shutdown(), &[]).expect("shutdown");
+    p.close(channel).expect("close after shutdown");
+    idle(10);
+    c.check("closing after shutdown aborts the connection")
+        .equals(connections(p, ch).counters.aborted - aborted, 1);
 }
 
 fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
@@ -318,12 +396,17 @@ fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (opened, conn) = open(p, ch, Destination::new(PEER, ZERO_WINDOW, TIMEOUT));
     assert_eq!(opened.status, Status::Ok);
 
-    let mut message = alloc::vec![stream::DATA];
-    message.extend_from_slice(&[b'z'; 250]);
+    let mut bytes = [0; net_protocol::MAX_MESSAGE];
+    let length = (stream::Message::Data {
+        bytes: &[b'z'; 250],
+    })
+    .encode(&mut bytes)
+    .expect("encode");
+    let message = &bytes[..length];
 
     let mut accepted = 0;
     let busy = loop {
-        match p.send(conn, &message, &[]) {
+        match p.send(conn, message, &[]) {
             Ok(()) => accepted += 1,
             Err(error) => break error,
         }

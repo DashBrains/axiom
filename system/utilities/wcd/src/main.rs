@@ -1,29 +1,5 @@
-//! `wcd`: the counting service, reached only through channels. Its one
-//! grant (slot 0) is its endpoint; it has no console and no directory, only
-//! the handles clients send it.
-//!
-//! - **Clients:** on slot 0, a client either asks directly (a parent that
-//!   started its own `wcd`), or *connects* by sending one end of a fresh
-//!   channel; it is then served on that channel. Up to [`MAX_CLIENTS`]
-//!   connected clients are served at once: the service waits on slot 0 and
-//!   every client channel together (`wait_any`), and answers one request at
-//!   a time.
-//! - **Protocol** (version 1):
-//!   - **count:** `[1, 1]` and one handle, a file with `READ`. The reply is
-//!     26 bytes: `[1, status]`, then lines, words, and bytes as
-//!     little-endian `u64`s. Status 0 is success; otherwise it is the
-//!     `AxiomError` code, and the counts are zero.
-//!   - **connect** (slot 0 only): `[1, 2]` and one handle, a channel
-//!     endpoint with `READ` and `WRITE`. No reply: a refused connection
-//!     (no room, or a bad endpoint: another kind of object, or a channel
-//!     without `READ`) is closed, which the client sees as `PeerClosed`.
-//! - **Failures:** a client that is gone (`PeerClosed`), whose endpoint
-//!   cannot be read, or that does not read its replies (its queue full:
-//!   `Busy`) is disconnected, so it cannot stall or stop the others. Every received handle is
-//!   closed once its request is answered.
-//! - **End:** once slot 0's peer is gone and no client is connected, it
-//!   exits with status 0. A service started at boot keeps slot 0's peer in
-//!   the kernel, so it runs until it is stopped.
+//! Counts files on channels negotiated through the service's only grant.
+//! See the word-count crate for the format and the effects of COUNT.
 
 #![no_std]
 #![no_main]
@@ -32,14 +8,15 @@ use core::ops::ControlFlow;
 
 use user_runtime::Start;
 use user_runtime::abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
+use user_runtime::abi::fs::NodeKind;
 use user_runtime::abi::{AxiomError, Handle};
+use word_count::{
+    BAD_REQUEST, ClientRoom, Count, Counts, Error, Failure, Hello, HelloReply, RequestHeader,
+    UNSUPPORTED, VERSION,
+};
 
 user_runtime::main!(run);
 
-const VERSION: u8 = 1;
-const COUNT: u8 = 1;
-const CONNECT: u8 = 2;
-const REPLY_BYTES: usize = 26;
 /// Connected clients served at once: every channel but slot 0 in one wait.
 const MAX_CLIENTS: usize = MAX_WAIT - 1;
 
@@ -148,21 +125,15 @@ impl Service {
             return ControlFlow::Break(EXIT_FAILURE);
         };
 
-        if source == Source::Entry && message == [VERSION, CONNECT] {
-            self.accept(received);
-            return ControlFlow::Continue(());
-        }
-
-        let reply = answer(message, received);
-        for &handle in received {
-            user_runtime::close_quietly(handle);
-        }
-
-        // Gone, or not reading: drop it so it stalls no one else.
-        if user_runtime::send(channel, &reply, &[]).is_err()
-            && let Source::Client(index) = source
-        {
-            self.disconnect(index);
+        match source {
+            Source::Entry => self.accept(message, received),
+            Source::Client(index) => {
+                let answered = answer(channel, message, received);
+                close_all(received);
+                if !answered {
+                    self.disconnect(index);
+                }
+            }
         }
 
         ControlFlow::Continue(())
@@ -213,59 +184,87 @@ impl Service {
         user_runtime::close_quietly(handle);
     }
 
-    /// Takes the endpoint a client sent as its own channel, or refuses it.
-    fn accept(&mut self, received: &[Handle]) {
-        if let [endpoint] = received
+    /// Answers on the new channel and keeps it only after successful negotiation.
+    fn accept(&mut self, message: &[u8], received: &[Handle]) {
+        let hello = Hello::decode(message, received.len());
+        if let (Ok(hello), [endpoint]) = (hello, received)
             && user_runtime::is_waitable(*endpoint)
-            && let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none())
         {
-            *slot = Some(*endpoint);
-            return;
+            let slot = self.clients.iter_mut().find(|slot| slot.is_none());
+            let room = if slot.is_some() {
+                ClientRoom::Available
+            } else {
+                ClientRoom::Full
+            };
+            let reply = HelloReply::negotiate(hello, VERSION, room);
+            let sent = user_runtime::send(*endpoint, &reply.encode(hello), &[]);
+            if let (Ok(()), true, Some(slot)) = (sent, reply.accepted(), slot) {
+                *slot = Some(*endpoint);
+                return;
+            }
         }
 
-        // Closing it is the refusal: the client sees PeerClosed.
-        for &handle in received {
-            user_runtime::close_quietly(handle);
-        }
+        close_all(received);
     }
 }
 
-/// The reply to one request that arrived with `handles`.
-fn answer(request: &[u8], handles: &[Handle]) -> [u8; REPLY_BYTES] {
-    let mut reply = [0u8; REPLY_BYTES];
-    let [version, status, payload @ ..] = &mut reply;
-    *version = VERSION;
+fn close_all(handles: &[Handle]) {
+    for &handle in handles {
+        user_runtime::close_quietly(handle);
+    }
+}
 
-    let counted = match (request, handles) {
-        ([VERSION, COUNT], &[file]) => count(file),
-        _ => Err(AxiomError::InvalidArgument),
+/// Returns whether the client's channel can stay open.
+fn answer(endpoint: Handle, message: &[u8], handles: &[Handle]) -> bool {
+    let Ok((header, body)) = RequestHeader::read(message) else {
+        return false;
     };
-    match counted {
-        Ok(counts) => {
-            let (slots, _) = payload.as_chunks_mut::<8>();
-            for (value, slot) in counts.iter().zip(slots) {
-                *slot = value.to_le_bytes();
-            }
+    let mut out = [0; Counts::SIZE];
+    let result = match (Count::decode(header, body, handles.len()), handles) {
+        (Ok(Count), &[file]) => count(file),
+        (Err(Error::UnknownTag), _) => {
+            return user_runtime::send(endpoint, &header.reply_bytes(UNSUPPORTED), &[]).is_ok();
         }
-        Err(error) => {
-            let [code, ..] = error.code().to_le_bytes();
-            *status = code;
+        _ => {
+            return user_runtime::send(endpoint, &header.reply_bytes(BAD_REQUEST), &[]).is_ok();
+        }
+    };
+
+    match result {
+        Ok(counts) => {
+            counts.encode(header, &mut out).is_ok()
+                && user_runtime::send(endpoint, &out, &[]).is_ok()
+        }
+        Err(failure) => {
+            user_runtime::send(endpoint, &header.reply_bytes(failure as u8), &[]).is_ok()
         }
     }
-
-    reply
 }
 
 /// Lines, words, and bytes of the file, read from its current offset.
-fn count(file: Handle) -> Result<[u64; 3], AxiomError> {
+fn count(file: Handle) -> Result<Counts, Failure> {
+    if !user_runtime::stat(file).is_ok_and(|stat| stat.kind == NodeKind::File) {
+        return Err(Failure::BadRequest);
+    }
+
     let mut buffer = [0u8; 1024];
     let (mut lines, mut words, mut bytes) = (0u64, 0u64, 0u64);
     let mut in_word = false;
 
     loop {
-        let length = user_runtime::read(file, &mut buffer)?;
+        let length = user_runtime::read(file, &mut buffer).map_err(|_| {
+            if bytes == 0 {
+                Failure::ReadFailed
+            } else {
+                Failure::OutcomeUnknown
+            }
+        })?;
         if length == 0 {
-            return Ok([lines, words, bytes]);
+            return Ok(Counts {
+                lines,
+                words,
+                bytes,
+            });
         }
 
         for &byte in buffer.get(..length).unwrap_or(&[]) {

@@ -9,12 +9,12 @@
 #![no_main]
 
 use net_protocol::{
-    ArpState, CONNECT, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Request,
-    SeedReply, SeedSource, StatusReply, VERSION,
+    ArpState, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Reply, ReplyError,
+    Request, SeedReply, SeedSource, StatusReply, VERSION,
 };
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Out, Start, print, println};
+use user_runtime::{Out, ServiceConnectError, ServiceRequestError, Start, print, println};
 
 user_runtime::main!(run);
 
@@ -50,46 +50,59 @@ fn run(start: &Start) -> u64 {
             0
         }
         Err(error) => {
-            println!(out, "net: the network service: {:?}", error);
+            match error {
+                Failure::Connect(error) => println!(out, "net: the network service: {}", error),
+                Failure::Request(error) => println!(out, "net: the network service: {}", error),
+                Failure::Reply(error) => println!(out, "net: the network service: {}", error),
+            }
             1
         }
     }
 }
 
+enum Failure {
+    Connect(ServiceConnectError),
+    Request(ServiceRequestError),
+    Reply(ReplyError),
+}
+
 /// Asks the network service for everything on a connection of its own.
-fn fetch(network: Handle) -> Result<Report, AxiomError> {
-    let client = user_runtime::connect(network, &[VERSION, CONNECT])?;
+fn fetch(network: Handle) -> Result<Report, Failure> {
+    let client =
+        user_runtime::connect_service(network, VERSION, PATIENCE).map_err(Failure::Connect)?;
     let report = ask_all(client);
     user_runtime::close_quietly(client);
 
     report
 }
 
-fn ask_all(client: Handle) -> Result<Report, AxiomError> {
+fn ask_all(client: Handle) -> Result<Report, Failure> {
     Ok(Report {
-        config: ask(client, Request::Config, ConfigReply::decode)?,
-        status: ask(client, Request::Status, StatusReply::decode)?,
-        tcp: ask(client, Request::Connections, ConnectionsReply::decode)?,
-        seed: ask(client, Request::Seed, SeedReply::decode)?,
+        config: ask(client, Request::Config)?,
+        status: ask(client, Request::Status)?,
+        tcp: ask(client, Request::Connections)?,
+        seed: ask(client, Request::Seed)?,
     })
 }
 
-/// Sends `request` and decodes the service's reply with `decode`.
-fn ask<T>(
-    client: Handle,
-    request: Request<'_>,
-    decode: fn(&[u8]) -> Option<T>,
-) -> Result<T, AxiomError> {
+fn ask<T: Reply>(client: Handle, request: Request<'_>) -> Result<T, Failure> {
     let mut message = [0u8; MAX_MESSAGE];
-    let length = request.encode(&mut message);
-    user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
-    user_runtime::wait_any(&[client], PATIENCE)?;
-
+    let length = request
+        .encode(&mut message)
+        .map_err(|_| Failure::Request(ServiceRequestError::Channel(AxiomError::InvalidArgument)))?;
     let mut reply = [0u8; MAX_MESSAGE];
-    let (length, _) = user_runtime::receive(client, &mut reply, &mut [])?;
-    let bytes = reply.get(..length).ok_or(AxiomError::InvalidArgument)?;
+    let (length, count) = user_runtime::request_service(
+        client,
+        user_runtime::ServiceCall {
+            request: message.get(..length).unwrap_or(&[]),
+            grants: &[],
+            timeout: PATIENCE,
+        },
+        &mut reply,
+    )
+    .map_err(Failure::Request)?;
 
-    decode(bytes).ok_or(AxiomError::InvalidArgument)
+    T::decode(reply.get(..length).unwrap_or(&[]), count).map_err(Failure::Reply)
 }
 
 fn show(out: &mut Out, report: &Report) {

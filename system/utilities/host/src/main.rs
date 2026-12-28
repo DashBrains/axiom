@@ -10,8 +10,9 @@
 #![no_main]
 
 use net_protocol::{
-    CONNECT, Ipv4, MAX_MESSAGE, MAX_NAME, Problem, Request, ResolveReply, Status, VERSION,
+    Ipv4, MAX_MESSAGE, MAX_NAME, Problem, Reply, ReplyError, Request, ResolveReply, Status, VERSION,
 };
+use user_runtime::ServiceRequestError;
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{Out, Start, println};
@@ -19,9 +20,23 @@ use user_runtime::{Out, Start, println};
 user_runtime::main!(run);
 
 /// The lookup's timeout, in ticks.
-const TIMEOUT: u32 = 500;
+const TIMEOUT: u16 = 500;
 /// How much longer than the timeout to wait for the service's answer.
 const SLACK: u64 = 100;
+
+enum Failure {
+    Request(ServiceRequestError),
+    Reply(ReplyError),
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Request(error) => error.fmt(f),
+            Self::Reply(error) => error.fmt(f),
+        }
+    }
+}
 
 fn run(start: &Start) -> u64 {
     let Some(console) = start.console() else {
@@ -42,10 +57,19 @@ fn run(start: &Start) -> u64 {
         return 1;
     };
 
-    let reply = match lookup(network, name) {
+    let client = match user_runtime::connect_service(network, VERSION, SLACK) {
+        Ok(client) => client,
+        Err(error) => {
+            println!(out, "host: the network service: {}", error);
+            return 1;
+        }
+    };
+    let reply = ask(client, name);
+    user_runtime::close_quietly(client);
+    let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
-            println!(out, "host: the network service: {:?}", error);
+            println!(out, "host: the network service: {}", error);
             return 1;
         }
     };
@@ -61,15 +85,6 @@ fn parse_name(start: &Start) -> Option<&'static str> {
     };
 
     Some(name)
-}
-
-/// Asks the network service for `name` on a connection of its own.
-fn lookup(network: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
-    let client = user_runtime::connect(network, &[VERSION, CONNECT])?;
-    let reply = ask(client, name);
-    user_runtime::close_quietly(client);
-
-    reply
 }
 
 /// Prints the answer or why there is none; returns the exit status.
@@ -94,6 +109,8 @@ fn report(out: &mut Out, name: &str, reply: &ResolveReply) -> u64 {
 fn failure(reply: &ResolveReply) -> Option<&'static str> {
     let reason = match reply.status {
         Status::Ok => return None,
+        Status::OutcomeUnknown => "lookup outcome unknown",
+        Status::Unsupported => "not supported by the service",
         Status::NotFound => "not found",
         Status::NoAddress => "no IPv4 address",
         Status::ServerFailure => "the DNS server failed",
@@ -106,36 +123,34 @@ fn failure(reply: &ResolveReply) -> Option<&'static str> {
             Problem::Oversized => "bad response (oversized)",
             Problem::Malformed | Problem::None => "bad response (malformed)",
         },
-        Status::Unreachable
-        | Status::NoRoute
-        | Status::Busy
-        | Status::Unsupported
-        | Status::Refused
-        | Status::Reset => "the network service refused",
+        Status::Unreachable | Status::NoRoute | Status::Busy | Status::Refused | Status::Reset => {
+            "the network service refused"
+        }
     };
 
     Some(reason)
 }
 
-fn ask(client: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
+fn ask(client: Handle, name: &str) -> Result<ResolveReply, Failure> {
     let mut message = [0u8; MAX_MESSAGE];
     let request = Request::Resolve {
         timeout: TIMEOUT,
         name: name.as_bytes(),
     };
-    let length = request.encode(&mut message);
-    user_runtime::send(client, message.get(..length).unwrap_or(&[]), &[])?;
-    user_runtime::wait_any(&[client], u64::from(TIMEOUT) + SLACK)?;
-
+    let length = request
+        .encode(&mut message)
+        .map_err(|_| Failure::Request(ServiceRequestError::Channel(AxiomError::InvalidArgument)))?;
     let mut reply = [0u8; MAX_MESSAGE];
-    let (length, _) = user_runtime::receive(client, &mut reply, &mut [])?;
-    let bytes = reply.get(..length).unwrap_or(&[]);
-    if let Some(reply) = ResolveReply::decode(bytes) {
-        return Ok(reply);
-    }
+    let (length, count) = user_runtime::request_service(
+        client,
+        user_runtime::ServiceCall {
+            request: message.get(..length).unwrap_or(&[]),
+            grants: &[],
+            timeout: u64::from(TIMEOUT) + SLACK,
+        },
+        &mut reply,
+    )
+    .map_err(Failure::Request)?;
 
-    // A refusal carries only a status.
-    net_protocol::reply_status(bytes)
-        .map(|status| ResolveReply::failed(status, Problem::None))
-        .ok_or(AxiomError::InvalidArgument)
+    ResolveReply::decode(reply.get(..length).unwrap_or(&[]), count).map_err(Failure::Reply)
 }

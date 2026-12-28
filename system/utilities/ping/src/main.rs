@@ -14,10 +14,10 @@
 #![no_std]
 #![no_main]
 
-use net_protocol::{CONNECT, Ipv4, MAX_MESSAGE, PingReply, Request, Status, VERSION};
+use net_protocol::{Ipv4, MAX_MESSAGE, PingReply, Reply, ReplyError, Request, Status, VERSION};
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Out, Start, println};
+use user_runtime::{Out, ServiceRequestError, Start, println};
 
 user_runtime::main!(run);
 
@@ -25,7 +25,7 @@ const DATA_BYTES: usize = 32;
 const DEFAULT_COUNT: u16 = 3;
 const MAX_COUNT: u16 = 10;
 /// Each request's timeout, in ticks.
-const TIMEOUT: u32 = 300;
+const TIMEOUT: u16 = 300;
 /// Ticks between requests.
 const INTERVAL: u64 = 100;
 /// How much longer than the timeout to wait for the service's answer.
@@ -47,6 +47,20 @@ enum Outcome {
     Stop,
 }
 
+enum Failure {
+    Request(ServiceRequestError),
+    Reply(ReplyError),
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Request(error) => error.fmt(f),
+            Self::Reply(error) => error.fmt(f),
+        }
+    }
+}
+
 fn run(start: &Start) -> u64 {
     let Some(console) = start.console() else {
         return 2;
@@ -61,10 +75,10 @@ fn run(start: &Start) -> u64 {
         println!(out, "ping: no network service");
         return 1;
     };
-    let client = match user_runtime::connect(network, &[VERSION, CONNECT]) {
+    let client = match user_runtime::connect_service(network, VERSION, SLACK) {
         Ok(client) => client,
         Err(error) => {
-            println!(out, "ping: the network service: {:?}", error);
+            println!(out, "ping: the network service: {}", error);
             return 1;
         }
     };
@@ -118,7 +132,7 @@ impl Pinger {
             let reply = match self.ask(seq) {
                 Ok(reply) => reply,
                 Err(error) => {
-                    println!(out, "ping: the network service: {:?}", error);
+                    println!(out, "ping: the network service: {}", error);
                     return 1;
                 }
             };
@@ -188,15 +202,16 @@ impl Pinger {
             | Status::BadResponse
             | Status::NoAddress
             | Status::Refused
-            | Status::Reset) => {
-                println!(out, "ping: {}: {:?}", shown, status);
+            | Status::Reset
+            | Status::OutcomeUnknown) => {
+                println!(out, "ping: {}: {}", shown, status);
                 Outcome::Stop
             }
         }
     }
 
     /// One echo request and the service's answer to it.
-    fn ask(&self, seq: u16) -> Result<PingReply, AxiomError> {
+    fn ask(&self, seq: u16) -> Result<PingReply, Failure> {
         let mut message = [0u8; MAX_MESSAGE];
         let request = Request::Ping {
             to: self.address,
@@ -204,24 +219,27 @@ impl Pinger {
             timeout: TIMEOUT,
             data: &self.data,
         };
-        let length = request.encode(&mut message);
-        user_runtime::send(self.client, message.get(..length).unwrap_or(&[]), &[])?;
-        user_runtime::wait_any(&[self.client], u64::from(TIMEOUT) + SLACK)?;
-
+        let length = request.encode(&mut message).map_err(|_| {
+            Failure::Request(ServiceRequestError::Channel(AxiomError::InvalidArgument))
+        })?;
         let mut reply = [0u8; MAX_MESSAGE];
-        let (length, _) = user_runtime::receive(self.client, &mut reply, &mut [])?;
-        let bytes = reply.get(..length).unwrap_or(&[]);
-        if let Some(reply) = PingReply::decode(bytes) {
-            return if reply.seq == seq {
-                Ok(reply)
-            } else {
-                Err(AxiomError::InvalidArgument)
-            };
+        let (length, count) = user_runtime::request_service(
+            self.client,
+            user_runtime::ServiceCall {
+                request: message.get(..length).unwrap_or(&[]),
+                grants: &[],
+                timeout: u64::from(TIMEOUT) + SLACK,
+            },
+            &mut reply,
+        )
+        .map_err(Failure::Request)?;
+        let mut reply =
+            PingReply::decode(reply.get(..length).unwrap_or(&[]), count).map_err(Failure::Reply)?;
+        if reply.status == Status::Ok && reply.seq != seq {
+            return Err(Failure::Request(ServiceRequestError::OutcomeUnknown));
         }
+        reply.seq = seq;
 
-        // A refusal carries only a status.
-        let status = net_protocol::reply_status(bytes).ok_or(AxiomError::InvalidArgument)?;
-
-        Ok(PingReply::failed(status, seq))
+        Ok(reply)
     }
 }

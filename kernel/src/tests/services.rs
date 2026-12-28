@@ -30,6 +30,8 @@
 use abi::channel::{FOREVER, MAX_WAIT};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
+use core::num::NonZeroU16;
+use word_count::{Count, Counts, Hello, HelloReply, HelloStatus, RequestHeader, VERSION};
 
 use crate::arch::ring3::UserReturn;
 use crate::console;
@@ -295,35 +297,53 @@ impl Client {
         }
     }
 
-    /// Connects through the connect endpoint; returns this end of the new
-    /// channel.
-    fn connected(&mut self) -> Result<Handle, AxiomError> {
+    fn send_hello(&mut self, hello: Hello) -> Result<Handle, AxiomError> {
         let (mine, theirs) = self.p.channel()?;
-        let sent = self.p.send(self.connect, &[1, 2], &[(theirs, RW)]);
+        let sent = self.p.send(self.connect, &hello.encode(), &[(theirs, RW)]);
         self.p.close(theirs)?;
-        sent.map(|()| mine)
+        if let Err(error) = sent {
+            self.p.close(mine)?;
+            return Err(error);
+        }
+        Ok(mine)
     }
 
-    /// A count request on `channel` for `path`; the reply's counts, or its
-    /// error status.
+    /// Connects through the connect endpoint; returns this end of the new
+    /// channel after negotiation.
+    fn connected(&mut self) -> Result<Handle, AxiomError> {
+        let mine = self.send_hello(Hello::new(VERSION))?;
+        assert_eq!(self.hello_result(mine)?, HelloStatus::Accepted.into());
+        Ok(mine)
+    }
+
+    fn hello_result(&mut self, channel: Handle) -> Result<word_count::Outcome, AxiomError> {
+        let (bytes, handles) = self.p.receive(channel, 64, 0)?;
+        Ok(
+            HelloReply::decode(Hello::new(VERSION), &bytes, handles.len())
+                .expect("hello reply")
+                .status,
+        )
+    }
+
+    /// A count request on the client's channel.
     fn count(&mut self, channel: Handle, path: &str) -> Result<[u64; 3], u8> {
         let file = self.p.open(self.root, path, READ | DUP).expect("open");
+        let header = count_header();
         self.p
-            .send(channel, &[1, 1], &[(file, Rights::READ)])
+            .send(channel, &header.request_bytes(), &[(file, Rights::READ)])
             .expect("request");
         self.p.close(file).expect("close");
         let reply = self.p.receive(channel, 64, 0).expect("reply").0;
-        if reply[1] != 0 {
-            return Err(reply[1]);
-        }
+        let counts = Counts::decode(header, &reply, 0)
+            .expect("decode reply")
+            .map_err(|outcome| outcome.0)?;
 
-        let mut counts = [0u64; 3];
-        let (words, _) = reply[2..].as_chunks::<8>();
-        for (value, &word) in counts.iter_mut().zip(words.iter()) {
-            *value = u64::from_le_bytes(word);
-        }
-        Ok(counts)
+        Ok([counts.lines, counts.words, counts.bytes])
     }
+}
+
+fn count_header() -> RequestHeader {
+    Count::header(NonZeroU16::new(2).expect("nonzero")).expect("request id")
 }
 
 fn service(c: &mut Checks, boot: &objects::BootHandles) {
@@ -339,11 +359,46 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     c.check("and so is the first")
         .equals(c1.count(x1, "disk/notes/todo.txt"), Ok(todo));
 
+    let wrong_version = Hello::new(word_count::Version {
+        major: VERSION.major + 1,
+        ..VERSION
+    });
+    let refused = c1.send_hello(wrong_version).expect("send hello");
+    let (bytes, handles) = c1.p.receive(refused, 64, 0).expect("refusal");
+    c.check("an incompatible counting HELLO is refused and closed")
+        .equals(
+            (
+                HelloReply::decode(wrong_version, &bytes, handles.len()),
+                c1.p.receive(refused, 64, 0).map(|_| ()),
+            ),
+            (
+                Ok(HelloReply {
+                    status: HelloStatus::Unsupported.into(),
+                    version: VERSION,
+                }),
+                Err(AxiomError::PeerClosed),
+            ),
+        );
+    c1.p.close(refused).expect("close");
+
+    let misdirected = c1.connected().expect("connect");
+    c1.p.send(misdirected, &count_header().reply_bytes(0), &[])
+        .expect("reply in request direction");
+    c.check("a wrong-direction counting message closes only its client")
+        .equals(
+            (
+                c1.p.receive(misdirected, 64, 0).map(|_| ()),
+                c2.count(x2, "disk/notes/todo.txt"),
+            ),
+            (Err(AxiomError::PeerClosed), Ok(todo)),
+        );
+    c1.p.close(misdirected).expect("close");
+
     // Killed mid-request: the request is queued, the client destroyed.
     let file =
         c1.p.open(c1.root, "disk/hello.txt", READ | DUP)
             .expect("open");
-    c1.p.send(x1, &[1, 1], &[(file, Rights::READ)])
+    c1.p.send(x1, &count_header().request_bytes(), &[(file, Rights::READ)])
         .expect("request");
     drop(c1);
     c.check("a client killed mid-request does not stall the others")
@@ -354,7 +409,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let x3 = c3.connected().expect("connect 3");
     let mut sent = 0;
     let refused = loop {
-        match c3.p.send(x3, &[1, 9], &[]) {
+        match c3.p.send(x3, &[3, 0, 9], &[]) {
             Ok(()) => sent += 1,
             Err(AxiomError::Busy) => scheduler::kernel_yield(),
             Err(error) => break error,
@@ -380,12 +435,20 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let file =
         c5.p.open(c5.root, "disk/hello.txt", READ | DUP)
             .expect("open");
-    c5.p.send(c5.connect, &[1, 2], &[(file, Rights::READ)])
-        .expect("send a file as the endpoint");
+    c5.p.send(
+        c5.connect,
+        &Hello::new(VERSION).encode(),
+        &[(file, Rights::READ)],
+    )
+    .expect("send a file as the endpoint");
     c5.p.close(file).expect("close");
     let (mine, theirs) = c5.p.channel().expect("channel");
-    c5.p.send(c5.connect, &[1, 2], &[(theirs, Rights::WRITE)])
-        .expect("send an endpoint without READ");
+    c5.p.send(
+        c5.connect,
+        &Hello::new(VERSION).encode(),
+        &[(theirs, Rights::WRITE)],
+    )
+    .expect("send an endpoint without READ");
     c5.p.close(theirs).expect("close");
 
     c.check("an endpoint without READ is refused (closed)")
@@ -395,6 +458,18 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         );
     c.check("a file or an unreadable endpoint sent to connect stops nothing")
         .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
+
+    // Each answer the service sends to one end arrives at the other, which
+    // is also a client. It must close both instead of answering itself. The
+    // connection limit below shows that both places are free again.
+    let (one, other) = c5.p.channel().expect("channel");
+    for end in [one, other] {
+        c5.p.send(c5.connect, &Hello::new(VERSION).encode(), &[(end, RW)])
+            .expect("connect one end");
+        c5.p.close(end).expect("close");
+    }
+    c.check("both ends of one channel as two clients stop nothing")
+        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
     drop(c5);
 
     // Fill every connection, then one more.
@@ -403,12 +478,17 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     for _ in 1..MAX_CLIENTS {
         held.push(c4.connected().expect("connect"));
     }
-    let extra = c4.connected().expect("send the connect");
+    let extra = c4
+        .send_hello(Hello::new(VERSION))
+        .expect("send the connect");
 
     c.check("a connection past the limit is refused (closed)")
         .equals(
-            c4.p.receive(extra, 64, 0).map(|_| ()),
-            Err(AxiomError::PeerClosed),
+            (
+                c4.hello_result(extra),
+                c4.p.receive(extra, 64, 0).map(|_| ()),
+            ),
+            (Ok(HelloStatus::Busy.into()), Err(AxiomError::PeerClosed)),
         );
     c.check("the connections it has are served")
         .equals(c4.count(held[0], "disk/notes/todo.txt"), Ok(todo));
@@ -422,18 +502,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         fillers.push(Proxy::new(&[]).0);
     }
 
-    let wc = loader::start_program("wc", b"disk/notes/todo.txt").expect("start wc");
-    let deadline = clock::ticks() + 1000;
-    let status = loop {
-        if let Some(status) = process::try_wait(wc).expect("try_wait") {
-            break status;
-        }
-        assert!(clock::ticks() < deadline, "wc did not finish");
-        scheduler::kernel_yield();
-    };
-    process::close(wc).expect("close wc");
-    console::write_str("\n");
-
+    let status = run_wc(b"disk/notes/todo.txt");
     c.check("wc reaches the running service with no thread to start its own")
         .equals(status, UserReturn::Exited(0));
     drop(fillers);
@@ -448,4 +517,24 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     c.check("and later connections find no service")
         .equals(c2.connected().map(|_| ()), Err(AxiomError::PeerClosed));
     drop(c2);
+
+    let status = run_wc(b"disk/big.bin");
+    c.check("wc starts a private service after the boot service stops")
+        .equals(status, UserReturn::Exited(0));
+}
+
+fn run_wc(path: &[u8]) -> UserReturn {
+    let wc = loader::start_program("wc", path).expect("start wc");
+    let deadline = clock::ticks() + 1000;
+    let status = loop {
+        if let Some(status) = process::try_wait(wc).expect("try_wait") {
+            break status;
+        }
+        assert!(clock::ticks() < deadline, "wc did not finish");
+        scheduler::kernel_yield();
+    };
+    process::close(wc).expect("close wc");
+    console::write_str("\n");
+
+    status
 }

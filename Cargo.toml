@@ -11,6 +11,8 @@ members = [
     "kernel/object-arena",
     "protocols/kernel-abi",
     "protocols/network",
+    "protocols/wire",
+    "protocols/word-count",
     "runtime/native",
     "system/device-manager/pci",
     "system/filesystem/fat32",

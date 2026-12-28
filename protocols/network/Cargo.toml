@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license = "MIT OR Apache-2.0"
-description = "The network service's client protocol (version 1): messages, statuses, and IPv4 address text"
+description = "The network service's client protocol (version 2.0): messages, statuses, and IPv4 address text"
 
 [dependencies]
 abi = { path = "../kernel-abi" }
+wire = { path = "../wire" }
 
 [lints]
 workspace = true
