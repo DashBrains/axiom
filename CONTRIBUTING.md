@@ -18,8 +18,8 @@ Run the check script locally before you open a pull request. The script takes on
 Read these documents before changing code:
 
 - [AGENTS.md](AGENTS.md) holds the project coding standards, lint policy, and verification workflow.
-- [docs/BUILD_SPEC.md](docs/BUILD_SPEC.md) defines the non-negotiable rules and regression checks.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#13-source-and-ownership-boundaries) (section 13) defines the source layout and where new files belong.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) defines the non-negotiable rules and regression checks.
+- [Source layout](docs/ARCHITECTURE.md#source-layout) defines where new files belong.
 
 Include tests with every behavior change, and keep every existing host test and QEMU case passing. Write your own implementation. Do not copy or translate code from other operating systems.
 

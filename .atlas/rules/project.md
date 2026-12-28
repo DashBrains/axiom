@@ -1,6 +1,6 @@
 # Project rules
 
-Axiom is a bootable `x86_64` Rust OS developed under QEMU. It combines a `no_std` kernel, ring-3 user programs and services, and host tools. See `Cargo.toml` for workspace settings and `docs/BUILD_SPEC.md` for roadmap state.
+Axiom boots a `no_std` Rust kernel and ring-3 programs on x86-64 QEMU. See `Cargo.toml` for workspace settings and `docs/roadmap.md` for the public roadmap.
 
 Read `rust-toolchain.toml` and `.cargo/config.toml` for the pinned toolchain and target flags; `feature-unification = "package"` keeps host features out of bare-metal builds.
 
@@ -10,24 +10,23 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 
 | Task touches | Document |
 | --- | --- |
-| Milestone or roadmap item | `docs/BUILD_SPEC.md` (milestone, rules, regression checks) |
+| Milestone | Its brief and `docs/DEVELOPMENT.md` |
 | Memory, paging, interrupts, handles, syscalls, scheduling, devices, files, channels, or networking | Matching section of `docs/invariants.md` |
-| New crate or directory, component interface, ABI, or protocol | `docs/ARCHITECTURE.md` (§13 for layout) and `docs/adr/` |
-| QEMU cases, image build, or host scripts | `docs/BUILD_SPEC.md` ("Regression checks", "Engineering notes carried forward") |
+| New crate, directory, interface, ABI, or protocol | `docs/ARCHITECTURE.md` ("Source layout"), `docs/DESIGN.md`, and `docs/adr/` |
+| QEMU, image build, or scripts | `docs/DEVELOPMENT.md` ("Regression checks", "Engineering notes") |
 
 ## Workflow and layout
 
-- BUILD_SPEC "Non-negotiable rules" apply to every change.
-- Implement one milestone per run (BUILD_SPEC rule 2), follow its scope, and never start the next milestone.
+- Follow the non-negotiable rules in `docs/DEVELOPMENT.md`. Implement only the briefed milestone (rule 2) and follow its scope and stop conditions.
 - Inspect code and tests first. If prerequisites are missing or docs contradict the code, stop and report the mismatch instead of implementing missing work.
-- Place every file where `docs/ARCHITECTURE.md` §13 specifies. `tools/check-layout.sh` enforces top-level entries, area directories, workspace membership, and rule 8 (no inline assembly or `x86_64::` outside `kernel/src/arch/`). Stop and propose a layout change if new code fits no documented path.
-- Update `docs/ARCHITECTURE.md` or `docs/invariants.md` and add an ADR in `docs/adr/` for any architectural boundary, invariant, or public ABI change. Update affected docs in the same change and separate verified behavior from proposed design.
+- Follow "Source layout" in `docs/ARCHITECTURE.md`. `tools/check-layout.sh` checks allowed paths, workspace membership, and rule 8. Stop and propose a layout change if code fits no documented path.
+- For any boundary, invariant, or public ABI change, add an ADR in `docs/adr/` and update affected design, architecture, and invariant docs in the same change. Distinguish verified behavior from proposed design.
 - Cite an ADR (`ADR 0018`) or invariant (`V12`) in comments only where needed for a non-obvious constraint.
 - Separate logical steps inside a function (setup, guards, main work, result) with blank lines.
 
 ## Replaced pack rules
 
-- `rust` ("Crates and modules", `<module>.rs` beside `<module>/`) does not apply to kernel subsystems. Kernel subsystems use `kernel/src/<subsystem>/mod.rs` (`docs/ARCHITECTURE.md` §13), with only `main.rs` directly in `kernel/src/` (`tools/check-layout.sh` checks allowed subsystem names and `main.rs`).
+- For kernel subsystems, use `kernel/src/<subsystem>/mod.rs` instead of the `rust` pack module layout. Only `main.rs` sits directly in `kernel/src/`.
 - The `rust` pack's `lib.rs` wiring rule applies to new crates; do not split existing crate roots unless the task asks.
 
 ## Target classes
@@ -45,8 +44,8 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 
 - Interrupt, exception, panic, and early-boot paths are bounded, non-blocking, and allocation-free, and take no lock interrupted code may hold (A5, I1, I3). Handlers acknowledge hardware and update minimal shared state without running task or shell logic.
 - Never yield the CPU while holding a lock (S2), and follow the lock order (A6).
-- Validate every user pointer, syscall number, length, handle, ELF field, device descriptor, packet field, and on-disk field before acting (`docs/BUILD_SPEC.md` rule 4, U6).
-- Ring 3 has no SSE, and boot archives must come from `tools/build-image.sh` for reproducibility (BUILD_SPEC "Engineering notes carried forward").
+- Validate every user pointer, syscall number, length, handle, ELF field, device descriptor, packet field, and on-disk field before acting (`docs/DEVELOPMENT.md` rule 4, U6).
+- Ring 3 has no SSE. Use `tools/build-image.sh` for reproducible boot archives.
 
 ## Lints and dependencies
 
@@ -55,11 +54,11 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 
 ## Working commands and validation
 
-Run targeted checks for what you changed. GitHub CI (`.github/workflows/ci.yml`) runs `tools/ci.sh checks`, `tools/ci.sh miri`, and `tools/ci.sh qemu` on `ubuntu-24.04`. Milestones run `tools/ci.sh all` (BUILD_SPEC "Regression checks"). After changing `tools/*.sh`, exercise the changed scripts through their normal entry points under macOS bash 3.2, because CI runs only on Linux.
+Run targeted checks. CI runs the `checks`, `miri`, and `qemu` targets of `tools/ci.sh` on Ubuntu 24.04. Milestones run `tools/ci.sh all`. Exercise changed scripts through their normal entry points under macOS bash 3.2.
 
 | Command | Checks |
 | --- | --- |
-| `tools/check-layout.sh` | Source layout (`docs/ARCHITECTURE.md` §13) and rule 8 |
+| `tools/check-layout.sh` | Source layout and rule 8 |
 | `cargo fmt --all --check` / `shellcheck tools/*.sh` | Formatting and shell lint |
 | `cargo deny check` | Advisories, bans, licenses, and sources (`deny.toml`) |
 | `cargo clippy --workspace --all-targets [--features kernel/test-<case>] -- -D warnings` | Workspace or one kernel test feature Clippy |

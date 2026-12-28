@@ -21,7 +21,7 @@
 
 extern crate alloc;
 
-// Subsystems; docs/ARCHITECTURE.md §13 says what belongs in each.
+// See "Source layout" in docs/ARCHITECTURE.md for subsystem ownership.
 mod arch;
 mod boot;
 mod console;

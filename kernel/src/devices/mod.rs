@@ -1,11 +1,9 @@
 //! Devices: PCI discovery at boot, the block and network devices the kernel
 //! drives, the wall clock, and the entropy source.
 //!
-//! The kernel-resident pieces are scaffolding until drivers can run as
-//! services (ARCHITECTURE §11): the PCI logic lives in the host-tested
-//! `pci` crate (`system/device-manager`) and the driver in `virtio-blk`
-//! (`drivers/storage`); this module supplies configuration-space access,
-//! MMIO and DMA memory, and a clock.
+//! The kernel links the PCI and VirtIO driver libraries. This module
+//! supplies configuration-space access, MMIO, DMA memory, and a clock.
+//! See "Components and trust boundaries" in docs/ARCHITECTURE.md.
 
 use spin::Mutex;
 

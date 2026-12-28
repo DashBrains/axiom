@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the checks that docs/BUILD_SPEC.md requires before declaring work
+# Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
 # Usage: tools/ci.sh [checks|miri|qemu|all]   (default: all)

@@ -13,7 +13,9 @@
 //!
 //! - **Saving:** the body goes to `file.part`, created anew (never an
 //!   existing file); only a complete response is renamed over `file` and
-//!   synced. Any failure removes `file.part` and leaves `file` as it was.
+//!   synced. A failure before the rename removes `file.part` and leaves
+//!   `file` as it was. If the sync fails, `fetch` reports it, but `file`
+//!   may already hold the new body.
 //! - **Limits:** the URL, the head, and the body are bounded (16 MiB);
 //!   redirects are reported, not followed.
 //! - **Time:** if nothing arrives for [`IDLE`] ticks, it gives up and

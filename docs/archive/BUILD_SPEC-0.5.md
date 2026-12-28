@@ -1,3 +1,5 @@
+> Historical build specification through Axiom 0.5.3. See [DEVELOPMENT.md](../DEVELOPMENT.md) for current instructions.
+
 # Axiom Build Specification
 
 > **Living document.** This file is the current execution plan after the

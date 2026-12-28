@@ -3,9 +3,10 @@
 [![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
 
 A small, bootable Rust operating-system prototype for x86_64 UEFI, run under
-QEMU with a serial console. See [`docs/roadmap.md`](docs/roadmap.md) for the
-path to 1.0, [`docs/BUILD_SPEC.md`](docs/BUILD_SPEC.md) for the build brief,
-and [`docs/status.md`](docs/status.md) for milestone progress.
+QEMU with a serial console. The [architecture](docs/ARCHITECTURE.md) describes
+what runs today, and [status](docs/status.md) tracks releases and limitations.
+See the [design](docs/DESIGN.md) and [roadmap](docs/roadmap.md) for the path to
+1.0, and the [development guide](docs/DEVELOPMENT.md) for the workflow and checks.
 
 ## Host prerequisites
 
@@ -351,12 +352,9 @@ same machine, `tools/ci.sh all` takes about 12 min.
   pushed. The workflow checks that the tag matches the workspace version and
   that `docs/releases/vX.Y.Z.md` exists, runs `tools/ci.sh all` and the
   release-build QEMU cases, and then publishes a GitHub release with the
-  UEFI image and `SHA256SUMS`.
+  UEFI image, `SHA256SUMS`, and both third-party notice files.
 
-To cut a release, bump `version` in `Cargo.toml` if needed and add
-`docs/releases/vX.Y.Z.md`. Push `main`, wait for CI to pass, then push the
-tag with `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and `git push origin vX.Y.Z`.
-The shell's banner prints the workspace version.
+See [Cutting a release](docs/DEVELOPMENT.md#cutting-a-release) for the procedure.
 
 Releases, each with its notes in `docs/releases/`:
 
@@ -377,8 +375,9 @@ reached it; `main` merges those branches for their notes.
 
 ## Layout
 
-The layout follows `docs/ARCHITECTURE.md` §13, and `tools/check-layout.sh`
-enforces it in CI. Directories appear when their first code lands.
+The [Source layout](docs/ARCHITECTURE.md#source-layout) defines where files
+belong. CI enforces it with `tools/check-layout.sh`. Directories appear when
+their first code lands.
 
 ```text
 Cargo.toml                  workspace manifest
@@ -434,7 +433,7 @@ tools/notices.sh            the third-party notices a release ships (cargo-about
 tools/check-layout.sh       source-layout and rule-8 check (first CI step)
 tools/ci.sh                 every required check, as run by CI
 .github/workflows/          CI and tag-driven release workflows
-docs/                       architecture, spec, status ledger, invariants, ADRs, release notes
+docs/                       architecture, design, development, status, invariants, ADRs, release notes
 ```
 
 ## License

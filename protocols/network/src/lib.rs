@@ -81,7 +81,8 @@ pub enum Status {
     TimedOut = 1,
     /// The address is on the local network, but no host answered ARP.
     Unreachable = 2,
-    /// The address is not on the local network (there is no routing).
+    /// No host at the address can be reached: it is off the local network
+    /// and there is no router, or it is an address packets never go to.
     NoRoute = 3,
     /// Every ARP entry is waiting for an answer; try again later.
     Busy = 4,
