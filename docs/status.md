@@ -22,17 +22,20 @@ because reads advance the shared offset. Closing a TCP stream after
 SHUTDOWN now aborts the connection, including if data or the FIN is still
 queued. A message after SHUTDOWN ends the stream with `BadRequest`.
 
-On macOS with the pinned nightly and QEMU 11.1.2,
-`CARGO_INCREMENTAL=0 tools/ci.sh checks` passed in 38 seconds.
-`cargo test -p wire -p word-count -p net-protocol -p net-stack` passed
-81 tests. The 11 guest cases selected for the review changes passed in
-258 seconds with `AXIOM_NET_PORT=47301` and `CARGO_INCREMENTAL=0`.
-The counting service passed 48 checks and the private instance produced
-`391 1955 100000 disk/big.bin`. The `netd` and `tcp` guests passed
-39 and 27 checks. The TCP guest verified that another client sees the
-surviving connection after the first ends. The `netd` and `services` guests
-also connect both ends of one channel as two clients, and other clients are
-still served.
+On macOS with the pinned nightly and QEMU 11.1.2, `tools/ci.sh checks`,
+`tools/test-serial.sh`, and `tools/test-serial.sh --release` passed, with
+all 41 cases in both builds. The host tests of `wire`, `word-count`,
+`net-protocol`, and `net-stack` passed. The `netd`, `tcp`, `services`, and
+`ipc` guests passed 39, 27, 48, and 49 checks. The TCP guest verified that
+another client sees the surviving connection after the first ends. The
+`netd` and `services` guests connect both ends of one channel as two
+clients, and other clients are still served. Without the rule that refuses
+a reply sent to a service, both cases fail.
+
+The interactive smoke test with `tools/run-qemu.sh --release --internet`
+passed: `net`, `ping`, `host` with a known and an unknown name, `fetch` over
+HTTP and HTTPS, `wc`, `nc` to a silent and a refused port, `ls`, the same
+object counts afterwards, and `reboot`.
 
 Scratch mutations verified the original decoder refusal rules and the
 new golden vectors. Each of five field-order changes and two enum
@@ -51,10 +54,8 @@ renumberings failed its intended assertion.
 
 The 903,792-byte release boot archive has SHA-256
 `7c60ee8f74e7ea275951b50e5d05945a73972dcf0f0e5edc411be947a176e220`.
-The full 41-case QEMU sweep and 29 Miri driver tests passed before the
-review changes. Release-mode QEMU, the Ubuntu container, the interactive
-smoke test, and hosted CI are pending. No subsequent milestone has started
-here.
+The Miri driver tests passed before the last changes, which do not touch the
+drivers. The next milestone has not started.
 
 ## Editor save message after 0.5.3
 
