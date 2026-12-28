@@ -70,6 +70,7 @@ Run targeted checks for what you changed. GitHub CI (`.github/workflows/ci.yml`)
 | `tools/ci.sh miri` / `qemu` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`), all QEMU cases, or full sequence |
 | `tools/run-qemu.sh [--release] [--keep-disk] [--net \| --internet]` | Interactive QEMU boot (not a deterministic check) |
 
+- Never weaken a lint, test or CI step to make a check pass.
 - Report preexisting failures separately with their output. Never fix unrelated code or hide a failure.
 - Milestones also run `tools/test-serial.sh --release`, the Ubuntu 24.04 container check, and the interactive smoke test.
 - `.github/workflows/release.yml` triggers on `vX.Y.Z` tags, checks `Cargo.toml` version and `docs/releases/vX.Y.Z.md`, runs `tools/ci.sh all` and `tools/test-serial.sh --release`, and publishes the UEFI image.
