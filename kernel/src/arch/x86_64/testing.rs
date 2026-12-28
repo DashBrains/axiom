@@ -19,7 +19,9 @@ pub(crate) const DEVICE_TEST_ADDRESS: u64 = 0xfed0_0000;
 
 pub(crate) use super::qemu::{ExitCode, exit};
 #[cfg(feature = "test-user-negative")]
-use super::user::{FaultKind, UserReturn};
+use super::user::FaultKind;
+#[cfg(feature = "test-user-negative")]
+use crate::process::UserReturn;
 #[cfg(any(feature = "test-sched", feature = "test-user-negative"))]
 use programs::Program;
 

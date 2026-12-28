@@ -47,7 +47,7 @@ cited below.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
-  in the x86-64 boot adapter asks the bootloader to map physical memory at a dynamic
+  in the x86-64 boot adapter asks the bootloader to map all physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
   a normal build uses it (inside `arch::paging`) only to reach page-table

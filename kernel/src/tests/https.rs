@@ -29,10 +29,10 @@
 
 use abi::Rights;
 
-use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::devices::{entropy, wall_clock};
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::services::{self, Service};
 use crate::tests::checks::Checks;
 use crate::tests::counts;

@@ -18,9 +18,10 @@
 
 use abi::{AxiomError, Rights};
 
+use crate::arch::FaultClass;
 use crate::arch::testing::programs::Program;
-use crate::arch::{FaultClass, user::UserReturn};
 use crate::console::println;
+use crate::process::UserReturn;
 use crate::process::loader::{self, LoadError};
 use crate::process::usermode::UserContext;
 use crate::process::{self, ProgramImage};

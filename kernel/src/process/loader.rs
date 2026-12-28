@@ -23,12 +23,12 @@ use spin::Once;
 use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 
 use crate::arch::paging::UserPage;
-#[cfg(feature = "qemu-test")]
-use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::filesystem::{self, Namespace};
 use crate::memory::{self, UserMapping, to_usize};
 use crate::objects;
+#[cfg(feature = "qemu-test")]
+use crate::process::UserReturn;
 use crate::process::services::Service;
 use crate::process::usermode;
 #[cfg(feature = "qemu-test")]

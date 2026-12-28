@@ -1,12 +1,12 @@
 //! Preemptive round-robin scheduling of user threads and the kernel thread
 //! (invariants S1–S7).
 //!
-//! There are nine threads: one per ring-0 stack slot for user threads, plus
+//! There are nine threads: one per kernel stack slot for user threads, plus
 //! the kernel thread (the boot context, which runs the cooperative executor
 //! and the idle loop).
 //!
 //! - **Preemption:** the timer preempts a user thread only when it
-//!   interrupted ring 3 (S1). Kernel code, including every syscall, is never
+//!   interrupted user mode (S1). Kernel code, including every syscall, is never
 //!   preempted; it gives up the CPU only at explicit points (`yield`, a
 //!   blocking syscall, exit, or the idle loop), holding no lock (S2).
 //! - **The kernel thread:** it is always runnable, so every round-robin cycle
@@ -22,7 +22,8 @@ use abi::AxiomError;
 use object_arena::ObjectId;
 use spin::Mutex;
 
-use crate::arch::user::{self, UserEntry, UserReturn};
+use crate::arch::user::{self, UserEntry};
+use crate::process::UserReturn;
 use crate::process::usermode;
 use crate::{arch, console};
 
@@ -92,7 +93,7 @@ static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler {
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// The running thread, readable without the lock (from the timer).
 static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
-/// Timer ticks taken while each user thread was in ring 3.
+/// Timer ticks taken while each user thread was in user mode.
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -118,7 +119,7 @@ pub(crate) fn init(kernel_root: u64) {
 
 /// A user thread to make runnable.
 pub(crate) struct NewThread<'a> {
-    /// The thread's ring-0 stack slot, which is also its scheduler slot.
+    /// The thread's kernel stack slot, which is also its scheduler slot.
     pub slot: usize,
     pub process: ObjectId,
     /// Root of the process's address space.
@@ -148,7 +149,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
         return Err(AxiomError::Busy);
     }
 
-    // SAFETY: the slot is free, so its ring-0 stack (mapped by
+    // SAFETY: the slot is free, so its kernel stack (mapped by
     // `usermode::init` and owned by this thread's `Thread` object) is not in
     // use by any thread.
     let saved_stack = unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
@@ -282,7 +283,7 @@ pub(crate) fn wake_message_waiters(waiters: u16) {
     }
 }
 
-/// Timer preemption of a user thread that was interrupted in ring 3 (S1).
+/// Timer preemption of a user thread that was interrupted in user mode (S1).
 /// Called with interrupts disabled from the timer entry.
 pub(crate) fn preempt() {
     switch_to_next();
@@ -421,8 +422,8 @@ fn switch_to_next() -> bool {
         cell.fetch_add(1, Ordering::Relaxed);
     }
     if to < USER_THREADS {
-        // SAFETY: the slot's ring-0 stack is mapped and belongs to the thread
-        // being switched in; no ring-3 code runs until that thread resumes.
+        // SAFETY: the slot's kernel stack is mapped and belongs to the thread
+        // being switched in; no user code runs until that thread resumes.
         unsafe { arch::set_kernel_entry_stack(usermode::kernel_stack_top(to)) };
     }
     // SAFETY: `root` is the kernel's table or the live address space of the

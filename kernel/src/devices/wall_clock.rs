@@ -19,6 +19,9 @@ const NONE: u64 = u64::MAX;
 static BOOT_SECONDS: AtomicU64 = AtomicU64::new(NONE);
 static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// Names the clock in the boot log.
+pub(crate) const SOURCE_NAME: &str = "CMOS";
+
 /// Reads the clock and keeps the reading. Runs once at boot, after the
 /// timer starts.
 pub(crate) fn init() -> Result<Civil, cmos_rtc::Error> {

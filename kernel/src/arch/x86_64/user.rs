@@ -18,6 +18,7 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use super::gdt;
 use crate::arch::FaultClass;
+use crate::process::UserReturn;
 
 /// User `RFLAGS`: IF=1 and the reserved bit 1; IOPL=0; AC, NT, TF, DF clear.
 const USER_RFLAGS: u64 = 0x202;
@@ -112,15 +113,6 @@ impl FaultKind {
     }
 }
 
-/// How a user program left ring 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserReturn {
-    /// The program called `exit(code)`.
-    Exited(u64),
-    /// The program raised a CPU exception and was terminated.
-    Fault(UserFault),
-}
-
 /// A contained user fault. Only the backend interprets the machine detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserFault {
@@ -137,19 +129,14 @@ impl UserFault {
         &self.kind
     }
 
+    /// The record `wait` reports today, which carries the CPU vector.
+    pub(crate) const fn wait_status(self) -> abi::process::ExitStatus {
+        abi::process::ExitStatus::Faulted(self.kind.vector())
+    }
+
     #[cfg(feature = "test-user-negative")]
     pub(super) const fn machine_kind(self) -> FaultKind {
         self.kind
-    }
-}
-
-impl UserReturn {
-    /// The ABI record `wait` reports.
-    pub(crate) const fn status(self) -> abi::process::ExitStatus {
-        match self {
-            Self::Exited(code) => abi::process::ExitStatus::Exited(code),
-            Self::Fault(fault) => abi::process::ExitStatus::Faulted(fault.kind.vector()),
-        }
     }
 }
 
@@ -241,11 +228,6 @@ pub(crate) unsafe fn prepare_user_stack(
     unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), destination, INITIAL_FRAME_WORDS) };
 
     Ok(base)
-}
-
-/// Ends the running user thread with `code`. Called by the `exit` syscall.
-pub(crate) fn exit_to_kernel(code: u64) -> ! {
-    crate::scheduler::finish_current(UserReturn::Exited(code))
 }
 
 /// Where and why a CPU exception happened, besides its kind.

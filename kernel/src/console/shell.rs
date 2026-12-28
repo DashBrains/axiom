@@ -15,7 +15,7 @@ use shell_core::{Command, Console, Host, Invocation, Shell};
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use abi::{Handle, ObjectKind};
 
-use crate::arch::user::UserReturn;
+use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
 use crate::scheduler::clock;

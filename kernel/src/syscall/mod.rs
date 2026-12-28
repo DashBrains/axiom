@@ -2,7 +2,7 @@
 //! shares (U6, U7).
 //!
 //! The scheduler records the running process and its address space here on
-//! every switch. Syscalls run on the thread's own ring-0 stack and are never
+//! every switch. Syscalls run on the thread's own kernel stack and are never
 //! preempted (S1); `read`, `sleep`, `wait`, and `receive` block, and
 //! `yield` gives up the CPU, holding no lock (S2).
 
@@ -11,9 +11,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use abi::{AxiomError, Handle, syscall};
 use object_arena::ObjectId;
 
-use crate::arch;
 use crate::devices::{self, entropy};
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error};
+use crate::process::UserReturn;
 use crate::scheduler::{self, Block, clock};
 use user_memory::{MAX_COPY, UserSlice, Write};
 
@@ -54,7 +54,7 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
     };
     match number {
         syscall::WRITE => console::write(process, arg0, arg1, arg2),
-        syscall::EXIT => arch::user::exit_to_kernel(arg0),
+        syscall::EXIT => scheduler::finish_current(UserReturn::Exited(arg0)),
         syscall::CLOSE => handles::close(process, arg0).map(|()| 0),
         syscall::DUPLICATE => handles::duplicate(process, arg0, arg1),
         syscall::YIELD => {
@@ -130,7 +130,7 @@ fn sleep(ticks: u64) -> Result<u64, AxiomError> {
 }
 
 /// `random(pointer, length)`: checks the length, then that a source exists,
-/// then the user memory; fills a buffer on the ring-0 stack and copies it
+/// then the user memory; fills a buffer on the kernel stack and copies it
 /// out only if it filled completely.
 fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length > syscall::MAX_RANDOM {

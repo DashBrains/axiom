@@ -16,10 +16,10 @@ use abi::AxiomError;
 use elf_check::ElfError;
 use initramfs::ArchiveError;
 
-use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::filesystem;
 use crate::memory;
+use crate::process::UserReturn;
 use crate::process::loader::{self, InstallError, LoadError};
 
 use super::to_usize;

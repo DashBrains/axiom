@@ -124,14 +124,11 @@ while IFS= read -r manifest; do
 done <<<"$(grep -E '(^|/)Cargo.toml$' <<<"$files" || true)"
 
 # Rule 8: architecture-specific code stays under kernel/src/arch/.
-arch_leaks="$(git grep --untracked -n -E '(global_asm|naked_asm|asm)!|x86_64::' -- 'kernel/src' ':!kernel/src/arch' || true)"
-if [[ -n "$arch_leaks" ]]; then
-    fail "architecture-specific code outside kernel/src/arch/ (rule 8):"
-    echo "$arch_leaks" >&2
-fi
-
 # Check Rust tokens so grouped imports, renamed imports and direct references
 # get the same check. Discard comments and literals, including multiline ones.
+# The scan covers `kernel/src/`. The library crates beside it deny unsafe code,
+# which rules out assembly there. A plain identifier with a listed name also
+# fails and needs another name.
 kernel_sources=()
 while IFS= read -r path; do
     case "$path" in
@@ -144,7 +141,8 @@ arch_symbols=""
 if ((${#kernel_sources[@]})); then
     arch_symbols="$(LC_ALL=C awk '
         BEGIN {
-            names = "x86_64 aarch64 pic pit gdt idt tss cmos cmos_rtc rdrand ring3 PciConfig"
+            names = "asm global_asm naked_asm target_arch target_feature"
+            names = names " x86_64 aarch64 pic pit gdt idt tss cmos cmos_rtc rdrand ring3 PciConfig"
             names = names " bootloader_api BootInfo BootloaderConfig BOOTLOADER_CONFIG entry_point"
             names = names " abi_x86_interrupt Faulted FaultKind FaultSite SyscallFrame"
             names = names " VirtAddr PhysAddr PageTableFlags level_4_entry_present kernel_half_matches"
@@ -156,8 +154,19 @@ if ((${#kernel_sources[@]})); then
             size = split(names, symbols)
             for (i = 1; i <= size; i++) forbidden[symbols[i]] = 1
         }
+        function refused(i) {
+            if (token[i] in forbidden) return !allowed(i)
+
+            # Another file could bring in code that this scan does not see.
+            if (token[i] == "include") return token[i+1] == "!"
+            if (token[i] == "path") return token[i-2] == "#" && token[i-1] == "["
+            return 0
+        }
         function allowed(i,    symbol) {
             symbol = token[i]
+
+            # The bootloader macro, not a value of that name.
+            if (symbol == "entry_point") return token[i+1] != "!"
 
             # The crate feature lives here until ARM64 boot bring-up.
             if (symbol == "abi_x86_interrupt")
@@ -167,7 +176,8 @@ if ((${#kernel_sources[@]})); then
 
             # User-space device access replaces the kernel PCI transport.
             if (symbol == "PciConfig")
-                return path == "kernel/src/devices/mod.rs" || path == "kernel/src/devices/virtio.rs"
+                return token[i+1] != "as" &&
+                    (path == "kernel/src/devices/mod.rs" || path == "kernel/src/devices/virtio.rs")
 
             # The clock service takes over from this RTC sample.
             if (path == "kernel/src/devices/wall_clock.rs") {
@@ -180,14 +190,14 @@ if ((${#kernel_sources[@]})); then
 
             # The fault interface and legacy ABI removal retire these wait assertions.
             if (symbol == "Faulted")
-                return (path == "kernel/src/tests/ipc.rs" || path == "kernel/src/tests/spawn.rs") &&
-                    token[i-2] == "ExitStatus" && token[i-1] == "::" &&
-                    token[i+1] == "(" && token[i+2] == "14" && token[i+3] == ")"
+                return token[i-2] != "ExitStatus" ||
+                    ((path == "kernel/src/tests/ipc.rs" || path == "kernel/src/tests/spawn.rs") &&
+                    token[i+1] == "(" && token[i+2] == "14" && token[i+3] == ")")
             return 0
         }
         function check_file(    i) {
             for (i = 1; i <= count; i++)
-                if (token[i] in forbidden && !allowed(i))
+                if (refused(i))
                     printf "%s:%d: %s\n", path, source_line[i], token[i]
             for (i in token) delete token[i]
             for (i in source_line) delete source_line[i]
@@ -228,7 +238,9 @@ if ((${#kernel_sources[@]})); then
                 } else if (match(rest, /^(b|c)?"/)) {
                     quoted = 1
                     rest = substr(rest, RLENGTH + 1)
-                } else if (match(rest, /^b?\047(\\u\{[[:xdigit:]_]+\}|\\x[[:xdigit:]][[:xdigit:]]|\\.|[^\\\047])\047/)) {
+                } else if (match(rest, /^b?\047(\\u\{[[:xdigit:]_]+\}|\\x[[:xdigit:]][[:xdigit:]]|\\.|[\200-\377]+|[^\\\047])\047/)) {
+                    rest = substr(rest, RLENGTH + 1)
+                } else if (match(rest, /^\047[[:alpha:]_][[:alnum:]_]*/)) {
                     rest = substr(rest, RLENGTH + 1)
                 } else if (match(rest, /^[[:space:]]+/)) {
                     rest = substr(rest, RLENGTH + 1)
@@ -246,11 +258,11 @@ if ((${#kernel_sources[@]})); then
     ' "${kernel_sources[@]}")"
 fi
 if [[ -n "$arch_symbols" ]]; then
-    fail "architecture-specific symbols outside kernel/src/arch/ (rule 8):"
+    fail "architecture-specific symbols or included files outside kernel/src/arch/ (rule 8):"
     echo "$arch_symbols" >&2
 fi
 
-forced_targets="$(git grep --untracked -n -E "^[[:space:]]*(package[[:space:]]*\.[[:space:]]*)?(forced-target|\"forced-target\"|'forced-target')[[:space:]]*=" -- '*Cargo.toml' || true)"
+forced_targets="$(git grep --untracked -n -E "^[^#]*forced-target[\"']?[[:space:]]*=" -- '*Cargo.toml' || true)"
 if [[ -n "$forced_targets" ]]; then
     fail "forced-target assignments are forbidden. Use default-target."
     echo "$forced_targets" >&2

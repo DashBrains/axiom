@@ -6,9 +6,9 @@
 
 use elf_check::Permissions;
 
-use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::memory;
+use crate::process::UserReturn;
 use crate::process::loader;
 use crate::scheduler::clock;
 

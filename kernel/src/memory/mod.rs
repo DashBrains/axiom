@@ -179,12 +179,12 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         .ok_or(MemoryError::MissingPhysicalMemoryMapping)?;
     let regions = data.regions;
 
-    // SAFETY: the bootloader reports the kernel image, boot info, its page
-    // tables, and stacks as non-usable, so `Usable` frames are unused; MEMORY
-    // is still empty under the lock, so this is the map's only allocator.
+    // SAFETY: `BootData` guarantees that nothing uses a `Usable` region;
+    // MEMORY is still empty under the lock, so this is the map's only
+    // allocator.
     let mut frames = unsafe { FrameAllocator::new(regions) };
-    // SAFETY: BOOTLOADER_CONFIG asks the bootloader to map all physical
-    // memory at `offset`; MEMORY is empty, so no other KernelPageTable exists.
+    // SAFETY: `BootData` guarantees that all physical memory is mapped at
+    // `offset`; MEMORY is empty, so no other KernelPageTable exists.
     let mut page_table = unsafe { KernelPageTable::active(offset) }?;
     heap::init(&mut page_table, &mut frames)?;
 

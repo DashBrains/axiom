@@ -172,10 +172,10 @@ fn refused_mappings() {
 /// Device memory is accessed only at naturally aligned absolute addresses,
 /// wherever a region starts inside its range.
 fn device_memory() {
-    let range = mmio::map(testing::DEVICE_TEST_ADDRESS, FRAME_SIZE).expect("map the HPET");
+    let range = mmio::map(testing::DEVICE_TEST_ADDRESS, FRAME_SIZE).expect("map the test device");
     let registers = range.region(0, 16).expect("region at the base");
     let id = registers.read32(0);
-    assert_ne!(id, u32::MAX, "the HPET answers an aligned read");
+    assert_ne!(id, u32::MAX, "the test device answers an aligned read");
     assert_eq!(
         range.region(4, 12).expect("aligned offset").read32(0),
         registers.read32(4),

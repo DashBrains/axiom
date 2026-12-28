@@ -3,7 +3,7 @@
 //! then lengths and flags, then user memory. Only then does it touch the
 //! file system.
 //!
-//! Paths and data pass through bounded kernel buffers on the thread's ring-0
+//! Paths and data pass through bounded kernel buffers on the thread's kernel
 //! stack. A syscall is never preempted (S1), so each one is atomic with
 //! respect to other threads.
 

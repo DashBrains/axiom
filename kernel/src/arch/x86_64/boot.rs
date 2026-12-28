@@ -23,7 +23,11 @@ static BOOTLOADER_CONFIG: BootloaderConfig = {
 
 entry_point!(start, config = &BOOTLOADER_CONFIG);
 
+/// Hands the bootloader's data to the common boot sequence. The bootloader is
+/// trusted for the memory map, the physical-memory mapping it was configured
+/// to make, and the extent of the archive.
 fn start(info: &'static mut BootInfo) -> ! {
+    let info: &'static BootInfo = info;
     let data = BootData {
         regions: RegionMap(&info.memory_regions),
         physical_memory_offset: info.physical_memory_offset.into_option(),
@@ -55,6 +59,8 @@ impl RegionMap {
     }
 }
 
+/// Memory the bootloader itself uses becomes `KernelReserved`, because the
+/// kernel keeps running on it (P2).
 fn region(region: &LoaderRegion) -> MemoryRegion {
     let kind = if region.kind == LoaderKind::Usable {
         MemoryRegionKind::Usable
@@ -74,8 +80,9 @@ fn region(region: &LoaderRegion) -> MemoryRegion {
 fn boot_archive(info: &BootInfo) -> Option<&'static [u8]> {
     let address = memory::to_usize(info.ramdisk_addr.into_option()?);
     let length = usize::try_from(info.ramdisk_len).ok()?;
-    // SAFETY: the loader permanently maps and reserves this initialized
-    // archive. The kernel only ever reads it (U10).
+    // SAFETY: the bootloader maps the whole archive at a nonzero address in
+    // the kernel's half and reports its frames as reserved, so the bytes stay
+    // valid for the life of the kernel, which only ever reads them (U10).
     let bytes =
         unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance(address), length) };
     Some(bytes)

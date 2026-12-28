@@ -16,16 +16,16 @@
 //!   clients see `PeerClosed` instead of waiting forever. Nothing restarts
 //!   it.
 //!
-//! A service is a user process like any other: it holds a ring-0 stack
+//! A service is a user process like any other: it holds a kernel stack
 //! slot and its pages while it runs.
 
 use abi::{AxiomError, Handle, Rights};
 use spin::Mutex;
 
-use crate::arch::user::UserReturn;
 use crate::console;
 use crate::ipc;
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::loader::{self, LoadError};
 use crate::process::{self, ProgramImage};
 

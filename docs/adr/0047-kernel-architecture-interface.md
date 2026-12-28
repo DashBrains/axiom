@@ -5,8 +5,9 @@
 
 ## Decision
 
-Document the internal contract in `kernel/src/arch/mod.rs`. Select one
-implementation with `cfg(target_arch)`. The first implementation is x86-64.
+Document the internal contract in `kernel/src/arch/mod.rs`, including the
+points where a backend calls common code. Select one implementation with
+`cfg(target_arch)`. A target without one fails to build with that message. The first implementation is x86-64.
 A build checks the exports and their callers for the selected target.
 A trait with associated types would introduce type aliases or generic
 callers for a choice the target already makes. Each implementation needs
@@ -33,8 +34,8 @@ normal locks in kernel lock order and release them before a wait or switch.
 | CPU bring-up | Boot initializes privileged execution, exception entry, and register-state policy once, before the heap. It leaves maskable interrupts off. Early setup uses static storage and takes no lock that an entry path can wait on. | Exception vectors and exception levels replace descriptor and interrupt tables. Each build matches its compiler and user vector-state policy to what the switch saves. |
 | Interrupt control | Boot, the scheduler, and the executor can mask or unmask local IRQs. Standalone operations set the state and do not nest as a save-and-restore pair. The scheduler or executor enters idle with IRQs masked, conditions checked, and no lock held. Enable-and-wait preserves a pending wake. The terminal halt keeps IRQs masked. These operations allocate nothing and take no locks. | Use local IRQ masking and an idle sequence that preserves the same pending wake guarantee. |
 | Timer | Boot starts the timer after exception and scheduler setup. The first start enables IRQ delivery after setup. A repeated start has no effect. The architecture supplies the logical tick frequency. The IRQ reports a tick and a wake, charges user time when applicable, and acknowledges before any preemption. No heap or ordinary locks. | A generic timer and a platform interrupt controller can supply the tick. Counter frequency and interrupt wiring belong to the implementation. |
-| User entry and traps | The scheduler prepares a stopped thread on its own guarded kernel stack from an entry PC, aligned user stack, and ordered argument values. It switches only between live contexts with IRQs masked and locks released. The implementation saves the required context and selects the incoming kernel entry stack before user execution. Syscall entry hands common code a number and ordered arguments and writes back the status and value. Syscall code may be interrupted by IRQs and may block in thread context. Exception entry itself never allocates or waits. | EL0/EL1 stacks, saved PC and status, exception syndrome, and fault-address validity differ. The backend handles argument registers, return instructions, TLS, and vector state. |
-| Address spaces and paging | Memory initializes the active kernel mapping once, creates and destroys user spaces, maps initialized RAM or device pages, and queries access and translations. The memory subsystem owns serialization and supplies physical frames for table updates. The scheduler activates only a known live root, with IRQs masked and no lock held. Activation and bounded queries need no allocation. Reclaim only after users are stopped and old translations are invalid. The backend chooses page geometry, canonical ranges, kernel mapping layout, and the address-to-pointer operation for already validated kernel mappings. Current mappings stay add-only until teardown. | The backend can use separate user and kernel translation roots, different granules and device attributes, and explicit TLB ordering. Current callers still require the existing 4 KiB page agreement. |
+| User entry and traps | The scheduler prepares a stopped thread on its own guarded kernel stack from an entry PC, aligned user stack, and ordered argument values. It switches only between live contexts with IRQs masked and locks released. The implementation saves the required context and selects the incoming kernel entry stack before user execution. Syscall entry hands common code a number and ordered arguments and writes back the status and value. Syscall code may be interrupted by IRQs and may block in thread context. A copy between kernel and user memory runs in thread context, on a range that common code has validated in the running address space. Exception entry itself never allocates or waits. | EL0/EL1 stacks, saved PC and status, exception syndrome, and fault-address validity differ. The backend handles argument registers, return instructions, TLS, and vector state. |
+| Address spaces and paging | Memory initializes the active kernel mapping once, creates and destroys user spaces, maps initialized RAM or device pages, and queries access and translations. The memory subsystem owns serialization and supplies physical frames for table updates. The scheduler activates only a known live root, with IRQs masked and no lock held. Activation and bounded queries need no allocation. Reclaim only after users are stopped and old translations are invalid. The backend chooses page geometry, canonical ranges, kernel mapping layout, and the address-to-pointer operation for already validated kernel mappings. Current mappings stay add-only until teardown. The backend keeps 4 GiB from the start of the managed kernel window free for the heap, kernel stacks, device registers, and DMA memory. | The backend can use separate user and kernel translation roots, different granules and device attributes, and explicit TLB ordering. Current callers still require the existing 4 KiB page agreement. |
 | Console and platform devices | The console initializes the serial port during boot, serializes ordinary writes in thread context, and bounds receive work in the IRQ. Emergency output takes no blocking lock and may interleave. Serial access allocates nothing. The device probe serializes PCI configuration access under its own lock after the timer starts. The wall clock takes a bounded RTC sample in boot or the clock case, then common code advances it by ticks. These machine operations allocate nothing and do not run in IRQ or fault context, apart from console receive and emergency output. | UART, PCI configuration transport, and RTC sources are platform choices. A platform may have no PCI or wall clock. |
 | Entropy | Device code probes for a source during boot. A thread or syscall can request a word. The backend supplies one attempt and the attempt budget. Device code counts attempts and preserves unavailable and exhausted results. A machine attempt allocates nothing and takes no blocking lock. | The platform can supply a different source, diagnostic name, or attempt budget, or report unavailable. |
 | Power | The shell can request reboot. The architecture masks IRQs, issues a bounded reset request, and uses a terminal path if execution continues. It allocates nothing and takes no locks. | The platform supplies the reset operation, such as a firmware call. |
@@ -52,7 +53,8 @@ entry can overwrite machine state. Fault resolution
 can also use the attempted memory access and whether translation or
 permissions failed, where the architecture reports those facts. The x86-64
 adapter keeps the original fault vector, error bits, and diagnostic names
-for the current wait ABI and logs. Today user faults end the current
+for the current wait ABI and logs. Common code owns the result of a user program and the record that ends it.
+Today only guest tests read the class, and user faults end the current
 thread. Kernel faults use the fatal path. A deliberate breakpoint can
 report and return to its caller. The paging interface leaves room for
 staged mapping changes, instruction-cache maintenance, and copies through
@@ -73,13 +75,18 @@ reader. Boot protocol choices for ARM64 are separate.
 
 Use a read-only, kernel-lifetime view of the loader's reserved memory map.
 The adapter exposes the original order and extents and yields Axiom region
-values on demand. Keep usable RAM, loader-owned reserved RAM, and other
-reserved ranges distinct. The allocator must still reject frames
+values on demand. The map must not call memory usable while the kernel
+image, a page table, a stack, boot data, or the archive lies in it. The
+physical-memory offset must reach all physical memory. Common code relies on
+both for memory safety, so every boot adapter has to keep them. Keep usable
+RAM, loader-owned reserved RAM, and other reserved ranges distinct. The allocator must still reject frames
 overlapping any reservation, and MMIO must still reject ranges overlapping
 usable or loader-owned RAM. The memory test probes the original map
 backing and checks frame exhaustion without reuse or reservation overlap.
 Make the archive a kernel-lifetime byte slice over its existing mapping.
-The adapter checks the handoff before it forms views and keeps all loader
+The adapter trusts its loader for the map, the physical-memory mapping, and
+the extent of the archive. A missing mapping stops the boot, and a missing
+archive leaves the kernel without programs. The adapter keeps all loader
 types and unsafe lifetime assumptions local. No heap, lock, map size cap,
 layout cast, or second copy of the RAM contents is needed. A fixed scratch
 array would introduce a map size limit before the frame allocator exists.
@@ -113,24 +120,26 @@ alternate target.
 
 ## Transitional exceptions
 
-Keep the layout check's assembly checks. It checks architecture-only
-paths and identifier tokens outside `arch/`, including imports across
-lines. Match exceptions by exact path and symbol. Text in comments and
-stable serial diagnostics does not authorize a code reference.
+The layout check reads the Rust tokens of `kernel/src/` outside `arch/`. It
+refuses assembly macros, target conditions, included files, and
+architecture-only names, also when an import spans lines or renames them.
+Match exceptions by exact path and symbol. Comments and strings are not
+read, so text such as a serial diagnostic can name a machine part. The check
+finds mistakes. It cannot stop code that hides a name on purpose.
 
 | Exact use | Reason and removal owner |
 | --- | --- |
 | `kernel/Cargo.toml` with unconditional `bootloader_api` and `x86_64` | The pinned Cargo resolver panics with target-specific dependencies for a package with a default or forced target in a mixed workspace build. ARM64 boot bring-up retests the dependency gate with its toolchain. |
 | `kernel/src/main.rs` with `#![feature(abi_x86_interrupt)]` | Rust requires the feature at crate level. ARM64 boot bring-up owns target-gating the attribute. |
 | `kernel/src/devices/mod.rs` and `kernel/src/devices/virtio.rs` with `PciConfig` | The in-kernel PCI probe and VirtIO binding still use this concrete transport. User-space device access owns its replacement. Service cutover and legacy ABI removal retire the callers. |
-| `kernel/src/devices/wall_clock.rs` with `arch::cmos::read` and `cmos_rtc::{Error, read_settled, decode}` | Keep the existing RTC reader and decoder at the wall-clock sampling point. The clock case calls the same sampling operation. Clock service cutover owns the replacement, and legacy ABI removal deletes this path. |
-| `protocols/kernel-abi/src/lib.rs` with `ExitStatus::Faulted(u8)` and its encode, decode, and fixture uses. `kernel/src/tests/ipc.rs` and `kernel/src/tests/spawn.rs` with the existing `ExitStatus::Faulted(14)` assertions. | The current wait ABI carries the x86-64 vector. The x86-64 adapter supplies it at the boundary. The new fault interface owns the replacement, and legacy ABI removal deletes the old record. |
+| `kernel/src/devices/wall_clock.rs` with `arch::cmos::read`, `cmos_rtc::Error`, `cmos_rtc::read_settled`, and `cmos_rtc::decode`, each written as a full path | Keep the existing RTC reader and decoder at the wall-clock sampling point. The clock case calls the same sampling operation. Clock service cutover owns the replacement, and legacy ABI removal deletes this path. |
+| `protocols/kernel-abi/src/lib.rs` with `ExitStatus::Faulted(u8)` and its encode, decode, and fixture uses. `kernel/src/tests/ipc.rs` and `kernel/src/tests/spawn.rs` with the existing `ExitStatus::Faulted(14)` assertions. | The current wait ABI carries the x86-64 vector. The x86-64 adapter supplies it at the boundary. ARM64 has no such number, so its adapter cannot fill this record. The new fault interface owns the replacement, and legacy ABI removal deletes the old record. |
 
 ## Verification
 
 The layout checker must accept an ARM64 directory and reject an unknown
-architecture, an architecture-only multiline import, and a
-`forced-target` assignment. The memory, user entry, fault, scheduler,
+architecture, an architecture-only multiline import, a renamed assembly
+macro, a target condition in common code, and a `forced-target` assignment. The memory, user entry, fault, scheduler,
 console, clock, and device cases must preserve behavior. Repeat the mixed
 workspace check, explicit target selection evidence, and release archive
 comparison after the complete switch on macOS and Ubuntu. ARM64 behavior

@@ -17,9 +17,10 @@
 
 use abi::{AxiomError, Rights, syscall, user};
 
+use crate::arch::testing;
 use crate::arch::testing::programs::Program;
-use crate::arch::{testing, user::UserReturn};
 use crate::console::println;
+use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::usermode::{self, UserContext};
 use crate::scheduler::clock;

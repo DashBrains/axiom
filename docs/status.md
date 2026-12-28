@@ -5,13 +5,14 @@
 Complete. [ADR 0047](adr/0047-kernel-architecture-interface.md) defines
 the target-selected kernel boundary. The x86-64 adapter owns loader entry,
 the boot memory view, machine registers, and platform operations.
-Common code handles boot order, paging policy, syscall validation, and
-fault classes. The current wait record keeps the existing vector.
+Common code handles boot order, paging policy, syscall validation, and the
+end of a user program. Faults have a neutral class, which only the guest
+tests read today. The current wait record keeps the existing vector.
 
 The freestanding manifests use Cargo `default-target`. The image builder
 uses one selected triple for freestanding builds and artifact paths.
-The layout check covers architecture-only identifiers and rejects
-`forced-target`. Resolver 3 remains in use. The two kernel dependencies
+The layout check covers architecture-only identifiers, assembly under any
+name, target conditions, and included files, and rejects `forced-target`. Resolver 3 remains in use. The two kernel dependencies
 stay unconditional until ARM64 boot bring-up retests the Cargo gate.
 Both compiled in a dependency probe for the installed
 `aarch64-apple-darwin` target.

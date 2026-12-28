@@ -19,9 +19,9 @@ use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
-use crate::arch::user::UserReturn;
 use crate::filesystem;
 use crate::ipc::Endpoint;
+use crate::process::UserReturn;
 use crate::process::usermode;
 use crate::{console, memory, scheduler};
 
@@ -250,7 +250,7 @@ pub(crate) struct Process {
     pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
     pub address_space: ObjectId,
     pub thread: ObjectId,
-    /// Its thread's ring-0 stack slot, which is also its scheduler slot.
+    /// Its thread's kernel stack slot, which is also its scheduler slot.
     pub kernel_stack: usize,
     pub state: ProcessState,
 }
@@ -265,18 +265,19 @@ pub(crate) enum ProcessState {
     Finished(UserReturn),
 }
 
-/// A thread's entry state and ring-0 stack slot. Once started, its saved
+/// A thread's entry state and kernel stack slot. Once started, its saved
 /// kernel context lives on that stack and in the scheduler.
 pub(crate) struct Thread {
     pub entry: u64,
     pub stack_top: u64,
-    /// Initial `rdi`..`rcx` (granted handles), `r8`/`r9` (arguments).
+    /// The six entry arguments: four granted handles, then the program's
+    /// argument bytes and their length.
     pub args: [u64; 6],
-    /// Slot in the ring-0 stack pool (`usermode::kernel_stack_top`).
+    /// Slot in the kernel stack pool (`usermode::kernel_stack_top`).
     pub kernel_stack: usize,
 }
 
-/// A user address space: its level-4 table.
+/// A user address space: the root of its page tables.
 pub(crate) struct AddressSpace {
     pub root: u64,
 }

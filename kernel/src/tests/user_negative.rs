@@ -8,11 +8,12 @@ use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use handle_table::Access;
 
 use crate::arch::testing::programs::Program;
-use crate::arch::{FaultClass, testing, user::UserReturn};
+use crate::arch::{FaultClass, testing};
 use crate::console::println;
 use crate::memory;
 use crate::memory::heap::HEAP_START;
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::usermode::{self, CODE_BASE, STACK_PAGES, STACK_TOP, UserContext};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;

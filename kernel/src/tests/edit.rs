@@ -33,11 +33,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fat32::Mode;
 
-use crate::arch::user::UserReturn;
 use crate::console;
 use crate::devices::block;
 use crate::filesystem;
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::{self, loader};
 use crate::scheduler::{self, clock};
 use crate::tests::checks::Checks;

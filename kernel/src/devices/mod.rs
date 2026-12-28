@@ -93,7 +93,7 @@ fn bind_net() {
 
 fn read_wall_clock() {
     match wall_clock::init() {
-        Ok(civil) => println!("Axiom: clock: {civil} UTC (CMOS)"),
+        Ok(civil) => println!("Axiom: clock: {civil} UTC ({})", wall_clock::SOURCE_NAME),
         Err(error) => println!("Axiom: clock: unavailable ({error:?})"),
     }
 }

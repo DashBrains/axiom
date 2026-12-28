@@ -1,8 +1,8 @@
-//! Running user code: the user-window layout, the user stack, and the ring-0
+//! Running user code: the user-window layout, the user stack, and the kernel
 //! stack pool (invariants U1–U12).
 //!
 //! Processes are created by `process::create`, and their threads run under
-//! the scheduler on their own ring-0 stacks; syscalls are in `syscall`.
+//! the scheduler on their own kernel stacks; syscalls are in `syscall`.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -18,13 +18,13 @@ use crate::arch::paging::{KERNEL_MANAGED_START, UserPage};
 #[cfg(feature = "qemu-test")]
 use crate::arch::testing::programs::{self, Program};
 #[cfg(feature = "qemu-test")]
-use crate::arch::user::UserReturn;
-#[cfg(feature = "qemu-test")]
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
 use crate::memory::{self, UserMapping};
 #[cfg(feature = "qemu-test")]
 use crate::objects;
+#[cfg(feature = "qemu-test")]
+use crate::process::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::process::{self, ProgramImage, loader::LoadError};
 
@@ -44,13 +44,13 @@ pub(crate) const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
 const KERNEL_STACK_BASE: u64 = KERNEL_MANAGED_START + 0x4000_0000;
 const KERNEL_STACK_STRIDE: u64 = 0x1_0000;
 const KERNEL_STACK_PAGES: u64 = 4;
-/// Threads that can exist at once (one ring-0 stack each).
+/// Threads that can exist at once (one kernel stack each).
 pub(crate) const KERNEL_STACK_SLOTS: usize = 8;
 
-/// Bitmask of ring-0 stack slots in use.
+/// Bitmask of kernel stack slots in use.
 static KERNEL_STACKS_USED: AtomicU8 = AtomicU8::new(0);
 
-/// Prepares ring-3 support: checks that the kernel's own table leaves the
+/// Prepares user execution: checks that the kernel's own table leaves the
 /// user window unused (U1), and maps the guarded kernel stack
 /// pool. Runs once, after memory and objects, before any address space is
 /// created (the pool must exist before the kernel half freezes, P6).
@@ -67,14 +67,14 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     Ok(())
 }
 
-/// Top of the ring-0 stack in `slot`.
+/// Top of the kernel stack in `slot`.
 pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
     KERNEL_STACK_BASE
         + slot as u64 * KERNEL_STACK_STRIDE
         + (KERNEL_STACK_PAGES + 1) * user::PAGE_SIZE
 }
 
-/// Reserves a ring-0 stack slot for a new thread.
+/// Reserves a kernel stack slot for a new thread.
 pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
     let mut used = KERNEL_STACKS_USED.load(Ordering::Acquire);
     loop {
@@ -94,14 +94,14 @@ pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
     }
 }
 
-/// Returns a ring-0 stack slot (its thread is destroyed).
+/// Returns a kernel stack slot (its thread is destroyed).
 pub(crate) fn free_kernel_stack(slot: usize) {
     if slot < KERNEL_STACK_SLOTS {
         KERNEL_STACKS_USED.fetch_and(!(1 << slot), Ordering::AcqRel);
     }
 }
 
-/// Ring-0 stack slots in use.
+/// Kernel stack slots in use.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_stacks_in_use() -> u32 {
     KERNEL_STACKS_USED.load(Ordering::Acquire).count_ones()
