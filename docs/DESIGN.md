@@ -388,9 +388,9 @@ the root resources. The supervisor gives each service only what the system
 manifest names, and each program passes on only what it holds.
 
 A few operations need no handle, because they touch nobody else's state.
-Reading the monotonic clock and drawing random numbers are the main ones.
-Whether wall-clock time is one too is open. The full list is short, closed, and
-written in the ABI. Nothing else is ambient, so the handles
+Reading the clocks, including wall-clock time, and drawing random numbers are
+the main ones. The full list is short, closed, and written in
+[ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md). Nothing else is ambient, so the handles
 a process holds answer the question "what is this program allowed to do?"
 
 ### Revocation
@@ -454,9 +454,11 @@ libaxiom (native system library)
 ```
 
 Native programs enter the kernel through `libaxiom-kernel`, a small library
-that the kernel supplies and the loader maps into each program. Its versioned
+that the kernel supplies and maps into each program. Its versioned
 symbols are the stable contract. System call numbers stay behind it, so they
 can differ between architectures.
+[ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md) defines the library
+and the ABI version that each program records.
 
 The kernel ABI is relatively small.
 
@@ -609,8 +611,10 @@ The kernel mediates the transfer of explicitly delegated handles and
 capabilities. It also tells the receiver who sent a message. That label names
 only the direct sender, and it grants nothing.
 
-Whether sending a handle takes it away from the sender by default is an ABI
-choice with its own ADR.
+Sending a handle takes it away from the sender, and a copy is an explicit
+request. Only one handle can receive from each channel end.
+[ADR 0046](adr/0046-handles-and-messages.md) defines these rules and the call
+that sends a request and waits for its reply.
 
 ### Performance compared with Linux
 
@@ -828,7 +832,13 @@ address_space.map(
 Two processes can share the same memory object through separate mappings,
 with different access rights. A copy-on-write child of an object shares its
 pages until one side writes to them. A mapping is writable or executable, not
-both at once.
+both at once. A program may create executable memory only if its launcher
+allows it.
+
+A system call that reads or writes user memory takes effect at once or not at
+all. It holds no page while it waits for one, so a pager that never answers
+cannot delay a revocation. [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
+defines memory objects, mappings, and these rules.
 
 ### Application allocators
 
@@ -1189,8 +1199,9 @@ kernel cannot make lost network sessions magically reappear.
 The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, the supervisor opens an emergency
-console. It is an ordinary user-space program with recovery commands. The
-kernel itself keeps only its panic message and serial output.
+console. It is an ordinary user-space program with recovery commands. It reads
+its input through a user-space serial driver. The kernel itself keeps only its
+panic message and serial output.
 
 ---
 

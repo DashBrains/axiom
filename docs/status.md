@@ -1,5 +1,32 @@
 # Axiom status
 
+## M29a kernel interface decisions, part 1
+
+Complete. This is a documentation change. It accepts three records that
+define the new kernel interface before any of it is built.
+
+- [ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md) gives the
+  kernel ABI a version, defines the library through which programs enter the
+  kernel, lists what the one break removes, and widens handles to 64 bits.
+- [ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines memory objects,
+  mappings, and how a system call reads and writes user memory that can change
+  or be absent.
+- [ADR 0046](adr/0046-handles-and-messages.md) makes a sent handle move, allows
+  one receiver for each channel end, and defines `channel_call`. It ends the
+  known stall in `netd` and `wcd` once it is built.
+
+The design, the record index, the roadmap, and the security policy refer to
+them. No code, invariant, or public ABI value changed, and no dependency was
+added.
+
+A compile check on the pinned toolchain confirmed the record sizes and offsets
+for x86-64 and for `aarch64-apple-darwin`. Nothing else in the records has been
+built or run. The rules for several CPUs and for ARM64 are unverified. Each
+record lists its open decisions with a deadline and the tests that must prove
+it. The next milestones for these records have not started.
+
+`tools/check-layout.sh` and a check of every link in the documents passed.
+
 ## M28 service wire format
 
 Complete. [ADR 0043](adr/0043-service-message-format.md) defines
@@ -56,6 +83,13 @@ The 903,792-byte release boot archive has SHA-256
 `7c60ee8f74e7ea275951b50e5d05945a73972dcf0f0e5edc411be947a176e220`.
 The Miri driver tests passed before the last changes, which do not touch the
 drivers. The next milestone has not started.
+
+In an Ubuntu 24.04 container, `tools/ci.sh all` passed its checks and Miri, and
+40 of 41 QEMU cases. `edit` failed because the disk returned an I/O error on the
+first save. It then passed six times on this change and six times on the revision
+before it. The cause is not proven. One disk request that took longer than the
+kernel's limit of one second would explain it. All 41 cases passed on the hosted
+runners.
 
 ## Editor save message after 0.5.3
 

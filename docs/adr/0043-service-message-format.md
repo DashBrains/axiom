@@ -93,7 +93,8 @@ handle it does not keep. The current kernel exposes waitability, which
 checks read access, but has no query for arbitrary rights. If a transferred
 endpoint lacks write access, the first send fails and the service ends
 only that connection. A kernel query for handle kind and rights belongs
-to the ABI work. See [ADR 0033](0033-kernel-abi-transition.md).
+to the ABI work. [ADR 0046](0046-handles-and-messages.md) defines it, and it
+is not built yet.
 
 ### Streams
 
