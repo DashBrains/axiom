@@ -160,6 +160,18 @@ fn assert_nested_codes() {
         };
     }
     pin!(ArpState: Reachable = 1, Incomplete = 2, Failed = 3);
+    assert_eq!(
+        DropReason::ALL.map(|reason| (reason.index(), reason.name())),
+        [
+            (0, "not-for-us"),
+            (1, "unsupported"),
+            (2, "truncated"),
+            (3, "malformed"),
+            (4, "checksum"),
+            (5, "length"),
+            (6, "fragment"),
+        ]
+    );
     pin!(DhcpState: Init = 0, Selecting = 1, Requesting = 2, Bound = 3, Renewing = 4, Rebinding = 5);
     pin!(TcpState:
         Closed = 0, SynSent = 1, Established = 2, FinWait1 = 3, FinWait2 = 4,
@@ -239,7 +251,7 @@ fn check_golden_value(name: &str, bytes: &[u8]) {
                 prefix: 24,
                 router: [10, 0, 2, 2],
                 dns: [10, 0, 2, 3],
-                server: [10, 0, 2, 2],
+                server: [10, 0, 2, 4],
                 lease: 3600,
                 remaining: 3599,
                 dhcp: DhcpCounters {

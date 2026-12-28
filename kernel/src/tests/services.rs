@@ -460,7 +460,8 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
 
     // Each answer the service sends to one end arrives at the other, which
-    // is also a client. It must close both instead of answering itself.
+    // is also a client. It must close both instead of answering itself. The
+    // connection limit below shows that both places are free again.
     let (one, other) = c5.p.channel().expect("channel");
     for end in [one, other] {
         c5.p.send(c5.connect, &Hello::new(VERSION).encode(), &[(end, RW)])

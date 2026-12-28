@@ -51,7 +51,8 @@ major, or a minor above its own. An accepted connection uses the minor
 the client proposed. The service sends only events and outcomes of
 that minor version. Any nonzero outcome is a refusal, including a
 number the client has never seen. The service closes the new endpoint
-after a refusal without starting work.
+after a refusal without starting work. If the channel closes and no answer
+to HELLO was queued, the client reports that the service is gone.
 
 Clients may queue requests before the reply. They wait for acceptance
 before transferring another endpoint, so the kernel can first remove
@@ -131,7 +132,8 @@ channel, it closes the channel if the header is too short, the id is
 zero, or the operation is in the reply direction. It answers an unknown
 operation with `Unsupported` and a known operation with invalid fields
 or handles with `BadRequest`. HELLO on an established channel gets
-`BadRequest`. A client closes its channel on a malformed reply. If a
+`BadRequest`. A client closes its channel on a malformed reply and treats
+the outcome as unknown. If a
 request send finds a closed peer, the client drains the reply queue
 first. When that send queued nothing and there is no reply, the service
 is gone.

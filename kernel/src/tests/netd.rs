@@ -470,7 +470,9 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
         .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
 
     // Each answer the service sends to one end arrives at the other, which
-    // is also a client. It must close both instead of answering itself.
+    // is also a client. It must close both instead of answering itself. A
+    // service that does not still answers this client, but it never gets to
+    // the network device, so the next ping times out.
     let (one, other) = p.channel().expect("channel");
     for end in [one, other] {
         p.send(entry, &Hello::new(VERSION).encode(), &[(end, RW)])
