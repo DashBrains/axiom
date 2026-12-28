@@ -1,0 +1,49 @@
+# Axiom roadmap
+
+Axiom 1.0 aims to be a usable everyday operating system on a capability microkernel. The goal is to install it, update it, recover it, browse the web in a sandboxed browser, develop software, and run servers such as nginx and Ruby on Rails with PostgreSQL.
+
+This roadmap is a plan under review. It carries no dates, and release numbers can change.
+
+## Current state
+
+Today, Axiom 0.5.2 is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
+
+| Release | Completed work |
+| --- | --- |
+| [0.1](releases/v0.1.0.md) | UEFI boot, serial shell, memory management, timer, and typed handles. |
+| [0.2](releases/v0.2.0.md) | Preemptible user programs loaded from validated ELF images. |
+| [0.3](releases/v0.3.0.md) | User shell and utilities, writable FAT32 storage that survives reboot, and a text editor. |
+| [0.4](releases/v0.4.0.md) | Channel IPC, a user-space network service, and HTTP and HTTPS downloads. |
+| [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md) and [0.5.2](releases/v0.5.2.md) fixes. |
+
+## Stages toward 1.0
+
+| Stage | Name | Scope |
+| --- | --- | --- |
+| 0 | Foundations | Define every service message once, record the design decisions for the new kernel interface, achieve a first ARM64 boot, and display panic messages on screen. |
+| 1 | Mechanisms | Add shared memory, threads, several CPUs, device access from user space, and a first static Linux program to test the design. |
+| 2 | Service boundary | Move drivers, filesystems, and process loading out of the kernel, then change the kernel interface once and freeze it. |
+| 3 | Safe to keep | Add ext4-compatible storage with snapshots, accounts, IPv6, an installer, updates with rollback, recovery, and local backup. |
+| 4 | Linux and Server | Build a user-space Linux service with Alpine Linux packages to run nginx, SSH, a firewall, PostgreSQL, and Ruby on Rails. |
+| 5 | Desktop | Build Axiom's own display service and compositor with Linux apps in windows, a sandboxed browser, sound, and software-rendered games. |
+| 6 | Hardware, ARM64 and trust | Add NVMe, USB, power management, Server and Desktop on ARM64, verified boot, and disk encryption. |
+| 7 | Qualify 1.0 | Test every 1.0 feature, execute long runs and fault tests, and complete a security review. |
+
+## Reference hardware and scope limits
+
+QEMU is the reference test machine for x86-64 and ARM64. Axiom 1.0 makes no claim about any physical machine that was not tested.
+
+Axiom 1.0 will not include:
+
+- macOS, Windows, iOS, or Android app compatibility
+- 32-bit architectures
+- Apple hardware
+- RISC-V
+
+Stretch goals that may land if time allows:
+
+- GPU acceleration
+- Wi-Fi and Bluetooth
+- Multiple displays
+- A screen reader
+- A physical ARM64 board

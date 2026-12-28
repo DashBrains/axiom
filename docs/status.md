@@ -1,5 +1,26 @@
 # Axiom status
 
+## Licenses and public documents (not a milestone)
+Complete: the repository has licenses and the documents a public repository needs. No change to the code, the ABI, on-disk formats, or protocols.
+
+- **Licenses:** MPL-2.0 for every crate by default, MIT OR Apache-2.0 for `protocols/*` and `runtime/native`, and CC-BY-4.0 for the documentation. Contributions are signed off under the DCO. There is no contributor license agreement.
+- **Dependencies:** `serde` 1.0.230 and `serde_json` 1.0.157, used only by the host tool `boot-image` through `bootloader`, replace versions that were yanked or had advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+
+### Changed
+- `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `docs/LICENSE` (new), the `license` field in every `Cargo.toml`, `README.md` (License section).
+- `CONTRIBUTING.md`, `SECURITY.md`, `docs/roadmap.md` (new).
+- `tools/check-layout.sh`, `docs/ARCHITECTURE.md` §13: the new top-level files, and a failure for a crate that declares no license.
+- `docs/BUILD_SPEC.md`: points to `docs/roadmap.md` for what follows M27.
+
+### Verified
+- `tools/check-layout.sh` passes, and fails when one crate's `license` field is removed.
+- `cargo metadata` reports a license for all 47 crates (44 MPL-2.0, 3 MIT OR Apache-2.0), and `cargo deny check licenses` passes.
+- The full suite runs in GitHub CI on the pull request.
+
+### Known limitations
+- Source files carry no license header. The license is in each crate's manifest and in `README.md`.
+- Release images do not yet include the notices of the third-party crates they link.
+
 ## 0.5.2 patch (not a milestone)
 Complete: one service fix and one recorded advisory, with no change to the ABI, syscall numbers, on-disk formats, or wire and service protocols. Released as 0.5.2 (below).
 

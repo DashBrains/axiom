@@ -1,0 +1,32 @@
+# Contributing to Axiom
+
+One person maintains Axiom, and the project is still an early prototype. Open a GitHub issue to discuss a large change before you write code.
+
+## Setup and checks
+
+Install the host prerequisites listed in [README.md](README.md#host-prerequisites). Running `tools/ci.sh checks` also requires `cargo-deny` 0.20.2 and ShellCheck.
+
+Run the check script locally before you open a pull request. The script takes one of four targets:
+
+- `tools/ci.sh checks` checks source layout, formatting, shell scripts with ShellCheck, workspace metadata, dependency policy with `cargo-deny`, Clippy across the workspace and every kernel test feature, host unit tests, and the release image build.
+- `tools/ci.sh miri` runs the VirtIO driver host tests (`virtio-core`, `virtio-blk`, `virtio-net`) under Miri.
+- `tools/ci.sh qemu` runs every automated QEMU test case through `tools/test-serial.sh`.
+- `tools/ci.sh all` runs `checks`, `miri`, and `qemu` in order.
+
+## Code standards and layout
+
+Read these documents before changing code:
+
+- [AGENTS.md](AGENTS.md) holds the project coding standards, lint policy, and verification workflow.
+- [docs/BUILD_SPEC.md](docs/BUILD_SPEC.md) defines the non-negotiable rules and regression checks.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#13-source-and-ownership-boundaries) (section 13) defines the source layout and where new files belong.
+
+Include tests with every behavior change, and keep every existing host test and QEMU case passing. Write your own implementation. Do not copy or translate code from other operating systems.
+
+## Commits and licensing
+
+Use Conventional Commit subjects such as `feat`, `fix`, `refactor`, `test`, or `docs` followed by a colon and a short summary.
+
+Axiom requires no contributor license agreement. Instead, sign off every commit under the [Developer Certificate of Origin](https://developercertificate.org) by passing `-s` to `git commit`. Signing off certifies that you wrote the work or have the right to submit it under the repository license.
+
+You license your contributions under the license of the files you change. See the [License](README.md#license) section of `README.md` for the per-directory licenses.
