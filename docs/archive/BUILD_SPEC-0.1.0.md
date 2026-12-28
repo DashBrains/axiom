@@ -25,7 +25,7 @@ acceptance criteria to be run and recorded in `docs/status.md`.
 
 ## Current planning horizon
 
-**Axiom 0.1 is reached** (M0–M6, commit `a9415ac`; the readiness check is
+**Axiom 0.1 is reached** (M0–M6, commit `f5a736c`; the readiness check is
 recorded in `docs/status.md`). The kernel boots under UEFI in QEMU, prints
 diagnostics, and runs a serial shell with seven commands:
 
@@ -261,13 +261,13 @@ The original instructions are in Git history: M0–M3 in
 
 | Milestone | Commit | Result | Record |
 |---|---|---|---|
-| M0 — reproducible scaffold | `3f655f5` | Pinned nightly, workspace, `boot-image`, `tools/run-qemu.sh` | ADR 0001 |
-| M1 — serial boot proof | `1fb7770` | COM1 writer, `Axiom: booted`, test-mode QEMU exit, `tools/test-serial.sh` | ADR 0002 |
-| M2 — exceptions and panic | `91aafc1` | GDT/TSS with IST, IDT (breakpoint, page fault, double fault), allocation-free panic path, locked console | ADR 0003 |
-| M3 — memory foundation | `efc81cc` | Usable-only frame allocator with `Frame` tokens, add-only paging, 256 KiB heap, `memory::stats()` | ADR 0004, `invariants.md` F/P/A |
-| M4 — timer and executor | `6145e1f` | PIC/PIT at 100 Hz, atomic-only IRQ handler, `clock`, round-robin executor with a lossless `sti; hlt` idle | ADR 0005, invariants I1–I7 |
-| M5 — serial shell | `4c11799` | `shell-core` (27 host tests), polled input, six commands, 8042 `reboot`, interactive `shell` case | ADR 0006, invariants C1–C4 |
-| M6 — objects and handles | `a9415ac` | `abi`, `handle-table` (19 host tests), boot objects, `objects` command, fresh-clone 0.1 check | ADR 0007, invariants H1–H7 |
+| M0 — reproducible scaffold | `ef14dd6` | Pinned nightly, workspace, `boot-image`, `tools/run-qemu.sh` | ADR 0001 |
+| M1 — serial boot proof | `886d4ba` | COM1 writer, `Axiom: booted`, test-mode QEMU exit, `tools/test-serial.sh` | ADR 0002 |
+| M2 — exceptions and panic | `5cbae16` | GDT/TSS with IST, IDT (breakpoint, page fault, double fault), allocation-free panic path, locked console | ADR 0003 |
+| M3 — memory foundation | `138a5bd` | Usable-only frame allocator with `Frame` tokens, add-only paging, 256 KiB heap, `memory::stats()` | ADR 0004, `invariants.md` F/P/A |
+| M4 — timer and executor | `c671ca9` | PIC/PIT at 100 Hz, atomic-only IRQ handler, `clock`, round-robin executor with a lossless `sti; hlt` idle | ADR 0005, invariants I1–I7 |
+| M5 — serial shell | `f4b44f3` | `shell-core` (27 host tests), polled input, six commands, 8042 `reboot`, interactive `shell` case | ADR 0006, invariants C1–C4 |
+| M6 — objects and handles | `f5a736c` | `abi`, `handle-table` (19 host tests), boot objects, `objects` command, fresh-clone 0.1 check | ADR 0007, invariants H1–H7 |
 
 Checks that must stay green:
 - the host unit tests (`cargo test --workspace --exclude kernel`, 46 tests at
@@ -662,7 +662,7 @@ prerequisites, run one command, see the serial shell in QEMU, execute all seven
 basic commands, and run the complete scripted test suite verifying boot,
 exceptions, memory, task progress, shell interaction, and handle validation.
 
-This was met at `a9415ac`, with the readiness check recorded in
+This was met at `f5a736c`, with the readiness check recorded in
 `docs/status.md`. Tagging that commit (for example `v0.1.0`) is left to the
 maintainer. The next release boundary (0.2) is not defined yet. The proposal
 is "M7 + M8: a user program loads, runs, and is contained", to be confirmed

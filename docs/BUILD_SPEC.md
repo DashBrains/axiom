@@ -857,27 +857,27 @@ carried forward" in `docs/archive/BUILD_SPEC-0.1.0.md`.
 
 | Milestone | Outcome | State |
 |---|---|---|
-| M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Complete (`4122abf`) |
-| M8 | Workspace-built static ELF `hello` loaded from ramdisk | Complete (`e92a6ef`) |
-| M9 | First-class process/address-space objects and per-process resources | Complete (`fce992f`) |
-| M10 | Preemptive user scheduling and blocking waits | Complete (`c8c4b76`) |
-| M11 | VFS and writable RAM filesystem with file-handle syscalls | Complete (`0527fad`) |
-| M12 | Initramfs userland, program lookup, and user-space shell/tools | Complete (`65df41a`) |
-| M13 | PCI discovery, DMA primitives, and VirtIO block device | Complete (`42d3b24`) |
-| M14 | Read-only FAT32 on a separate data disk | Complete (`9102f07`) |
-| M15 | Writable FAT32 with persistence and recovery rules | Complete (`3e09cae`) |
-| M16 | User-space text editor | Complete (`875ac3a`) |
-| M17 | Channel IPC with handle transfer, proven by a user-space service | Complete (`7add3af`) |
-| M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Complete (`fe1d04c`) |
-| M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Complete (`aa71e47`) |
-| M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Complete (`411a303`) |
-| M21 | Network service: UDP, DHCP, and DNS | Complete (`a877b74`) |
-| M22 | Network service: TCP client | Complete (`b499c62`) |
-| M23 | HTTP client and curl-like user program | Complete (`08bbd77`) |
-| M24 | Wall-clock time and entropy for user space | Complete (`f63d5d8`) |
-| M25 | TLS, certificate validation, and HTTPS | Complete (`08db02c`) |
-| M26 | Reaching the Internet: routing and QEMU's user networking | Complete (`f0fad03`) |
-| M27 | HTTPS to public sites | Complete (`b29bf6b`) |
+| M7 | Ring 3, contained faults, and validated `int 0x80` syscalls | Complete (`54c666b`) |
+| M8 | Workspace-built static ELF `hello` loaded from ramdisk | Complete (`4a3d45e`) |
+| M9 | First-class process/address-space objects and per-process resources | Complete (`68059de`) |
+| M10 | Preemptive user scheduling and blocking waits | Complete (`0b97f12`) |
+| M11 | VFS and writable RAM filesystem with file-handle syscalls | Complete (`9ac0b7b`) |
+| M12 | Initramfs userland, program lookup, and user-space shell/tools | Complete (`cab037d`) |
+| M13 | PCI discovery, DMA primitives, and VirtIO block device | Complete (`276f478`) |
+| M14 | Read-only FAT32 on a separate data disk | Complete (`021e55c`) |
+| M15 | Writable FAT32 with persistence and recovery rules | Complete (`e6a07fc`) |
+| M16 | User-space text editor | Complete (`6ab4a09`) |
+| M17 | Channel IPC with handle transfer, proven by a user-space service | Complete (`bfa516b`) |
+| M18 | Waiting on several channels, endpoint transfer, and a multi-client service | Complete (`7cd4baf`) |
+| M19 | VirtIO network device, bounded packet buffers, and frames for a user-space service | Complete (`3583232`) |
+| M20 | Network service: Ethernet, ARP, IPv4, and ICMP (`ping`) | Complete (`4d3e4b2`) |
+| M21 | Network service: UDP, DHCP, and DNS | Complete (`444ce33`) |
+| M22 | Network service: TCP client | Complete (`0e65e14`) |
+| M23 | HTTP client and curl-like user program | Complete (`e17cc9a`) |
+| M24 | Wall-clock time and entropy for user space | Complete (`cf57ece`) |
+| M25 | TLS, certificate validation, and HTTPS | Complete (`d70116a`) |
+| M26 | Reaching the Internet: routing and QEMU's user networking | Complete (`75538b2`) |
+| M27 | HTTPS to public sites | Complete (`21d829d`) |
 
 ---
 
