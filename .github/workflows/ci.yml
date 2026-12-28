@@ -19,7 +19,7 @@ env:
 jobs:
   checks:
     name: Format, lint, unit tests, release image
-    runs-on: ubuntu-24.04
+    runs-on: boat-small
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +33,8 @@ jobs:
             "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/$archive.tar.gz"
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/deny.tgz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP"
-          install -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          install -D -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install ShellCheck 0.11.0 (checksum-pinned release)
         run: |
           archive=shellcheck-v0.11.0
@@ -46,7 +47,7 @@ jobs:
 
   miri:
     name: Miri (VirtIO drivers)
-    runs-on: ubuntu-24.04
+    runs-on: boat-small
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +58,7 @@ jobs:
 
   qemu:
     name: QEMU tests
-    runs-on: ubuntu-24.04
+    runs-on: boat-small
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
