@@ -15,6 +15,16 @@ with it. `cargo test -p edit-core`, Clippy for `edit-core`, formatting, and
 makes the storage fail between a rename and its sync. There are no new
 dependencies, and the kernel ABI is unchanged.
 
+## Documentation corrections
+
+Complete. A review of the restructured documents against the code corrected
+the invariants on boot order, physical memory, open FAT32 nodes, network
+replies, and what a failed save leaves behind. The archive index now links each
+old ADR to the active records that restate it. The roadmap names more of the
+1.0 scope and what is planned after it. ADR numbers 0043 to 0047 are reserved.
+Only documents changed. The layout check, formatting, `atlas doctor`, and the
+relative link check pass.
+
 ## Documentation restructure
 
 Complete. Axiom now has separate documents for the [implemented architecture](ARCHITECTURE.md),

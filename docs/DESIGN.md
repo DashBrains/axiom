@@ -116,9 +116,10 @@ Apple Macs.
 
 ARM64 is an equal target, not a later port. The kernel has one architecture
 interface, and each architecture implements it in its own directory. The
-objects, rights, errors and service protocols are the same on both. Only the
-entry convention, the register state, the fault details and the page sizes
-differ. Programs ask for the page size and never assume it.
+objects, rights, errors and service protocols are the same on both. What
+differs stays behind that interface, such as the entry convention, the
+register state, the fault details, cache maintenance and the page sizes.
+Programs ask for the page size and never assume it.
 
 New work usually runs on x86-64 first. A release claims an architecture only
 for what was tested on it, and a claim about a physical machine needs a test on
@@ -387,8 +388,9 @@ the root resources. The supervisor gives each service only what the system
 manifest names, and each program passes on only what it holds.
 
 A few operations need no handle, because they touch nobody else's state.
-Reading a clock and drawing random numbers are the main ones. The full list is
-short, closed, and written in the ABI. Nothing else is ambient, so the handles
+Reading the monotonic clock and drawing random numbers are the main ones.
+Whether wall-clock time is one too is open. The full list is short, closed, and
+written in the ABI. Nothing else is ambient, so the handles
 a process holds answer the question "what is this program allowed to do?"
 
 ### Revocation
@@ -756,8 +758,8 @@ Axiom begins with a small collection of explicit scheduling classes.
 | Background | Low-priority maintenance |
 | Idle | Opportunistic workloads |
 
-The scheduler supports multiple CPU cores, NUMA awareness, CPU affinity, and
-priority inheritance where needed. Axiom promises no hard real-time guarantee
+The scheduler supports multiple CPU cores and CPU affinity. NUMA awareness and
+priority inheritance are goals without a planned release. Axiom promises no hard real-time guarantee
 before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never

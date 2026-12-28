@@ -50,8 +50,9 @@ cited below.
   (in `boot/mod.rs`) asks the bootloader to map all physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
-  the kernel uses it (inside `arch::paging`) only to reach page-table frames
-  and to initialize a freshly allocated frame before it is mapped (U3).
+  a normal build uses it (inside `arch::paging`) only to reach page-table
+  frames and to initialize a freshly allocated frame before it is mapped (U3).
+  Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
   mappings stay exactly as the bootloader created them.
@@ -97,10 +98,11 @@ cited below.
   `scheduler::init` (the boot context becomes the kernel thread). It then
   records the boot ramdisk and installs its programs in `/bin`
   (`process::loader`, R2), prints the banner and memory summary, and calls
-  `arch::start_timer`, which enables interrupts. Last comes `devices::init`
-  (the PCI scan and the block device, D4), which needs ticks to bound its
-  requests, and then `filesystem::mount_disk` (the FAT32 volume at
-  `/disk`, V7). Nothing allocates before
+  `arch::start_timer`, which enables interrupts. Last come `devices::init`
+  (the PCI scan, the block and network devices, D4, the clock, and the
+  entropy source), which needs ticks to bound its requests, then
+  `objects::register_net_device` if there is a network device, and then `filesystem::mount_disk` (the
+  FAT32 volume at `/disk`, V7). Nothing allocates before
   `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
@@ -186,12 +188,6 @@ cited below.
   - A vector without an IDT entry faults. From CPL 0, that ends in the panic
     path. From CPL 3, it is contained (U8); gates other than 0x80 have DPL 0,
     so `int n` from ring 3 raises a contained #GP.
-- **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
-  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
-  the running thread's own guarded ring-0 stack, set on every switch.
-  Syscalls run with interrupts enabled; they may take normal locks, because
-  the timer never preempts ring 0 (S1) and no thread gives up the CPU while
-  holding one (S2).
 - **I7 — Nothing keeps FPU/SSE state.** The kernel target
   (`x86_64-unknown-none`) uses soft-float and no red zone, so handlers and
   context switches need not save SIMD registers, and they cannot corrupt data
@@ -199,6 +195,12 @@ cited below.
   set; `CR4.OSFXSR`, `OSXMMEXCPT`, `OSXSAVE` clear), so ring 3 cannot create
   such state either: its x87 use raises #NM and SSE use #UD, both contained
   (U8). Checked by the `sched` case.
+- **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
+  exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
+  the running thread's own guarded ring-0 stack, set on every switch.
+  Syscalls run with interrupts enabled; they may take normal locks, because
+  the timer never preempts ring 0 (S1) and no thread gives up the CPU while
+  holding one (S2).
 
 ## Console and shell
 
@@ -527,7 +529,8 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   - Every FAT copy is updated, and FSInfo's counts are marked unknown.
 - **V13 — Open nodes on the disk are not removed or moved.** `unlink`,
   `rmdir`, and `rename` (as source or target) of a pinned node on `/disk`
-  are `Busy`. Directories stay a tree (V6): a directory is never moved
+  are `Busy`. At most 64 distinct nodes can be open on the volume; opening
+  another is `Busy` too. Directories stay a tree (V6): a directory is never moved
   beneath itself, and `..` follows a move.
 - **V14 — Failures are refusals, never guesses.**
   - Space is checked before the first change, so `NoSpace` changes
@@ -767,9 +770,10 @@ host tests check N7.
   each way, and fixed frame and message buffers. The service's state is
   one static, never built on the stack. Unsolicited
   ARP messages refresh entries but never create them.
-- **N3 — Every request is answered once, and nothing spins.** Each
-  request gets exactly one reply, by its deadline at the latest. A client
-  that is gone or does not read is dropped. A failed device answers
+- **N3 — Every request is answered once, and nothing spins.** The service
+  sends each request exactly one reply, by its deadline at the latest. If
+  the reply cannot be queued, because the client is gone or does not read,
+  the client is dropped without it. A failed device answers
   requests with `DeviceFailed` and leaves the wait set; it is probed every
   second, never polled in a loop.
 - **N4 — Configuration and names come only from matching, valid
@@ -795,8 +799,10 @@ host tests check N7.
   - Retransmissions and window probes back off and are bounded (5 in a
     row, then `TimedOut`); `TIME-WAIT` lasts 2 s. Every connection ends,
     and its slot and port are freed.
-  - A client gets exactly one `CLOSE` per connection, after all its
-    data, unless the device fails or the address is lost.
+  - A client that keeps reading gets exactly one `CLOSE` per connection,
+    after all its data. If the device fails, the address is lost, or the
+    client's queue is full when the connection is dropped, the channel can
+    close without one.
 - **N6 — HTTP responses are untrusted, and a save is whole or absent**
   (M23, ADR 0027).
   - `http-client` parses incrementally under fixed limits: a 4 KiB head,
@@ -808,7 +814,8 @@ host tests check N7.
     connection.
   - `fetch` writes only to a new `file.part`. It renames that over `file`
     and syncs only after a complete 2xx response; otherwise it removes
-    `file.part`, and `file` is unchanged.
+    `file.part`, and `file` is unchanged. A storage failure during or after
+    the rename is reported, and `file` may then hold the new body.
   - Every wait in `fetch` has a bound, and a stalled server ends in
     `timed out` and an aborted connection.
 - **N7 — HTTPS fails closed, and certificates are `rustls-webpki`'s

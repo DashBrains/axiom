@@ -35,7 +35,8 @@ transaction, with bounded parsing and lookup time. Each TCP receive accepts
 only in-order bytes within its window and retries within a bound. On-link
 IPv4 traffic resolves the destination by ARP. Off-link traffic resolves the
 configured on-link router. A failed device leaves the service's active
-wait set and is probed on a timer.
+wait set. The service checks on a timer whether it works again, but nothing
+resets or reinitializes it.
 
 ## Until replaced
 
