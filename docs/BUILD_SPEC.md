@@ -236,6 +236,8 @@ It runs:
 - `cargo test --workspace --exclude kernel`;
 - `tools/build-image.sh --release`, which builds the user programs (always
   release), packs them into the boot archive, and ships it as the ramdisk;
+- `tools/notices.sh`, which writes the third-party notices a release ships
+  and fails on a license `about.toml` does not accept;
 - the VirtIO drivers' host tests under Miri (`tools/ci.sh miri`);
 - `tools/test-serial.sh`.
 
@@ -943,10 +945,10 @@ What the next plan inherits from M27:
   budget 2 MiB.
 - **Output is the serial console only** (COM1): the framebuffer the
   bootloader maps is unused.
-- **Releases:** v0.1.0 to v0.5.2 are published (v0.2.0 to v0.4.0 after the
-  fact, from release branches; v0.5.1 is the cleanup and v0.5.2 a patch,
-  neither a milestone); GitHub CI passed on M27, the cleanup, and the
-  patch.
+- **Releases:** v0.1.0 to v0.5.3 are published (v0.2.0 to v0.4.0 after the
+  fact, from release branches; v0.5.1 is the cleanup, and v0.5.2 and v0.5.3
+  are patches, none of them a milestone); GitHub CI passed on M27, the
+  cleanup, and the patches.
 - **ABI numbering (rule 9):** unchanged by M27: the next syscall is 30,
   the next error code 21, the next object kind 11; the service
   protocol's next operation is 9 and its next status 15.
