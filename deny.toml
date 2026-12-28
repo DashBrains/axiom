@@ -8,15 +8,7 @@ all-features = false
 # Every RustSec advisory fails the check, unmaintained crates included.
 unmaintained = "all"
 yanked = "deny"
-# rustls 0.23.45 is only `netpeer`'s TLS *server* (host-only, never in the
-# boot archive), built without default features. These advisories are
-# client-side or need the `brotli` feature. Fixed in rustls 0.23.46; drop
-# these when it is updated.
 ignore = [
-    { id = "RUSTSEC-2026-0346", reason = "client session values only; netpeer is a server" },
-    { id = "RUSTSEC-2026-0347", reason = "client ECH only; netpeer is a server" },
-    { id = "RUSTSEC-2026-0348", reason = "needs the brotli feature, which netpeer does not enable" },
-    { id = "RUSTSEC-2026-0349", reason = "the client's recorded key-exchange group; netpeer is a server" },
     # crypto-bigint 0.5.5 is the guest TLS client's (`fetch`): embedded-tls
     # 0.19.0, the latest release, needs the RustCrypto 0.13 line (p256,
     # ecdsa), which needs crypto-bigint 0.5; the fix is only in 0.7.6.
