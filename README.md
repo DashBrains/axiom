@@ -220,7 +220,8 @@ edit and move; **Ctrl-S** saves, **Ctrl-W** saves under another name,
 a prompt. It edits ASCII text up to 64 KiB on an 80x24 VT100 terminal. A
 save writes a temporary file, renames it over the original, and syncs; if
 anything fails (a full disk, an I/O error, a read-only disk), the status
-line says which, the file is unchanged, and the buffer is kept. Lookups on the volume ignore case,
+line says which and the buffer is kept. The file is unchanged, unless the
+storage fails during or after the rename; then the status line says so. Lookups on the volume ignore case,
 but names keep the case they were created with. Every `sh` command leaves
 the volume synced. The kernel shell's `reboot` syncs too. A volume left
 unsynced (QEMU killed while a file was open for writing) mounts read-only

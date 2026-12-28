@@ -338,9 +338,14 @@ impl<'a> Editor<'a> {
     }
 
     fn record_save_failed(&mut self, failure: SaveError) {
+        let (file_state, temp_state) = if failure.may_have_replaced() {
+            ("may have been replaced", "may have left")
+        } else {
+            ("is unchanged", "left")
+        };
         write!(
             self.message,
-            "save failed: {failure}; {} is unchanged",
+            "save failed: {failure}; {} {file_state}",
             self.target.as_str()
         );
 
@@ -348,7 +353,7 @@ impl<'a> Editor<'a> {
             .left_behind
             .and_then(|n| temp_path(self.target.as_str(), n));
         if let Some(temp) = left_behind {
-            write!(self.message, " (left {})", temp.as_str());
+            write!(self.message, " ({temp_state} {})", temp.as_str());
         }
     }
 
@@ -583,6 +588,27 @@ mod tests {
         assert_eq!(e.mode(), Mode::SaveAs);
         assert_eq!(type_bytes(&mut e, b"a.txt\r"), [Request::Save]);
         assert_eq!(e.target(), "a.txt");
+    }
+
+    #[test]
+    fn a_save_that_may_have_replaced_the_file_says_so() {
+        let mut buffer = [0u8; 64];
+        let mut e = editor(&mut buffer, b"x");
+        type_bytes(&mut e, b"y");
+        type_bytes(&mut e, &[CTRL_S]);
+
+        e.saved(Err(SaveError {
+            step: Step::Rename,
+            error: AxiomError::Io,
+            left_behind: Some(0),
+        }));
+
+        assert!(e.dirty(), "an unconfirmed save keeps the buffer dirty");
+        assert_eq!(
+            e.message(),
+            "save failed: I/O error, disk now read-only; notes.txt may have been replaced \
+             (may have left .edit-0.tmp)"
+        );
     }
 
     #[test]
