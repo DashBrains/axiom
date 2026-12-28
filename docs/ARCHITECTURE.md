@@ -336,6 +336,11 @@ tools/                 host tools (one crate per directory) and *.sh scripts
 tests/                 host-driven tests that span components
   kernel/  services/  compatibility/  integration/
 docs/                  architecture, build plan, ADRs, invariants, status
+LICENSE                MPL-2.0, for every crate that does not say otherwise
+LICENSE-APACHE, LICENSE-MIT  for the crates under protocols/ and runtime/native/
+docs/LICENSE           CC-BY-4.0, for the documentation
+CONTRIBUTING.md        how to build, check and submit a change
+SECURITY.md            how to report a vulnerability
 .atlas/                project-specific Atlas rules for coding agents
 atlas.json             Atlas pack selection and configuration
 atlas.lock.json        pinned Atlas pack versions and hashes

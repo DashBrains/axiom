@@ -3,6 +3,7 @@ name = "elf-check"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "no_std validation of static ELF64 x86_64 executables for the Axiom loader"
 
 [dependencies]

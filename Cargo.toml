@@ -54,6 +54,7 @@ members = [
 version = "0.5.2"
 edition = "2024"
 publish = false
+license = "MPL-2.0"
 
 # Every crate inherits these with `[lints] workspace = true`. CI denies
 # warnings. Crates that need unsafe opt out of `unsafe_code` once, at the

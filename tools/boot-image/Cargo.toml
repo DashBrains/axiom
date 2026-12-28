@@ -3,6 +3,7 @@ name = "boot-image"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Host tool that wraps the Axiom kernel ELF into a UEFI disk image"
 
 [dependencies]

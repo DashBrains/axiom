@@ -3,6 +3,7 @@ name = "fat32"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "no_std read-only FAT32 backend for the Axiom VFS, validating every on-disk structure"
 
 [dependencies]

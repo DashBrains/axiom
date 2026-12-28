@@ -3,6 +3,7 @@ name = "virtio-net"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "no_std VirtIO 1.x network driver core: bounded RX/TX buffer pools, validated frames"
 
 [features]

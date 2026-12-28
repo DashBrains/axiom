@@ -5,6 +5,7 @@ name = "user-fetch"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "fetch: gets an http:// URL through the network service, to the console or a file"
 # Built for bare-metal x86_64 like the kernel, but linked as a non-PIE
 # ET_EXEC placed in the user window (see link.ld and build.rs).

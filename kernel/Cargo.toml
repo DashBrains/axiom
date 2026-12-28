@@ -5,6 +5,7 @@ name = "kernel"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 # Always build the kernel for bare-metal x86_64, even in workspace-wide
 # commands that build host crates for the host triple.
 forced-target = "x86_64-unknown-none"

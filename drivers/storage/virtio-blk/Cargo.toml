@@ -3,6 +3,7 @@ name = "virtio-blk"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "no_std VirtIO 1.x block driver core: PCI transport, split virtqueue, validated completions"
 
 [features]
