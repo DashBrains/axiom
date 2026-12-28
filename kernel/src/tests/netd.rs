@@ -16,7 +16,9 @@
 //!   answered.
 //! - **The protocol:** malformed requests are refused and the client is
 //!   still served; clients are served at once; the 5th connection is
-//!   refused; a client that goes away or does not read is dropped.
+//!   refused; a client that goes away or does not read is dropped; a
+//!   connect that sends something other than a readable channel is refused
+//!   and stops nothing.
 //! - **The device:** an injected failure is reported (`DeviceFailed`)
 //!   without the service spinning, and it recovers once the kernel
 //!   re-initializes the device.
@@ -32,10 +34,12 @@
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
-    ArpEntry, ArpState, DropReason, MAX_MESSAGE, PING, PingReply, Request, STATUS, Status, VERSION,
+    ArpEntry, ArpState, CONNECT, DropReason, MAX_MESSAGE, PING, PingReply, Request, STATUS, Status,
+    VERSION,
 };
 
 use crate::devices::net;
+use crate::objects;
 use crate::process::services::{self, Service};
 use crate::scheduler;
 use crate::tests::checks::Checks;
@@ -46,11 +50,13 @@ use crate::tests::netclient::{
 };
 use crate::tests::proxy::Proxy;
 
-/// The service's entry endpoint, and the client channel connected through it.
+/// The service's entry endpoint, the client channel connected through it,
+/// and a directory (a handle that is not a channel).
 #[derive(Clone, Copy)]
 struct Session {
     entry: Handle,
     ch: Handle,
+    directory: Handle,
 }
 
 /// What a successful ping is checked on (its time varies).
@@ -72,15 +78,25 @@ pub(super) fn run() {
         .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
+    let boot = objects::boot_handles().expect("boot handles");
     {
-        let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
-        let entry = handles[0];
+        let (mut p, handles) = Proxy::new(&[
+            (entry, Rights::WRITE),
+            (boot.root, Rights::READ.union(Rights::DUPLICATE)),
+        ]);
+        let (entry, directory) = (handles[0], handles[1]);
         let ch = connected(&mut p, entry).expect("connect");
 
         arp_and_icmp(&mut c, &mut p, ch);
         malformed(&mut c, &mut p, ch);
         protocol(&mut c, &mut p, ch);
-        clients(&mut c, &mut p, Session { entry, ch });
+        let session = Session {
+            entry,
+            ch,
+            directory,
+        };
+        not_channels(&mut c, &mut p, session);
+        clients(&mut c, &mut p, session);
         device(&mut c, &mut p, ch);
 
         c.check("the peer is told to quit").equals(
@@ -375,8 +391,34 @@ fn protocol(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         .equals(status(p, ch).device_ok, true);
 }
 
+/// Connects that send something other than a readable channel, while the
+/// service has free client slots.
+fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session {
+        entry,
+        ch,
+        directory,
+    } = session;
+
+    p.send(entry, &[VERSION, CONNECT], &[(directory, Rights::READ)])
+        .expect("send a directory as the endpoint");
+    c.check("a directory sent to connect stops nothing")
+        .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
+
+    let (mine, theirs) = p.channel().expect("channel");
+    p.send(entry, &[VERSION, CONNECT], &[(theirs, Rights::WRITE)])
+        .expect("send an endpoint without READ");
+    p.close(theirs).expect("close");
+    c.check("an endpoint without READ is refused (closed)")
+        .equals(reply(p, mine).map(|_| ()), Err(AxiomError::PeerClosed));
+    p.close(mine).expect("close");
+
+    c.check("and stops nothing")
+        .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
+}
+
 fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
-    let Session { entry, ch } = session;
+    let Session { entry, ch, .. } = session;
 
     // A second process's client is answered while the first waits for ARP.
     let (mut p2, handles) = Proxy::new(&[(

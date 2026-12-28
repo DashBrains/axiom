@@ -262,6 +262,9 @@ impl Service {
             Some(OpenReply::failed(status))
         };
 
+        if !user_runtime::is_waitable(open.channel) {
+            return refuse(Status::BadRequest);
+        }
         if self.device.is_failed() {
             return refuse(Status::DeviceFailed);
         }

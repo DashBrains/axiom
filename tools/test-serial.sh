@@ -1095,8 +1095,8 @@ check_case() {
         netd)
             expect_status "$status_success"
             expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, ' 1
-            expect_lines '^(axiom[$>] )*netd: .* ok$' 29
-            expect_lines '^test netd: 29 checks passed$' 1
+            expect_lines '^(axiom[$>] )*netd: .* ok$' 32
+            expect_lines '^test netd: 32 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side: what it answered, what it saw, and nothing
             # malformed or unexpected from the guest.
@@ -1274,8 +1274,8 @@ check_case() {
             ;;
         tcp)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*tcp: .* ok$' 20
-            expect_lines '^test tcp: 20 checks passed$' 1
+            expect_lines '^(axiom[$>] )*tcp: .* ok$' 22
+            expect_lines '^test tcp: 22 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side of every connection.
             expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 3

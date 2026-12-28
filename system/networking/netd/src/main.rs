@@ -683,7 +683,9 @@ impl Service {
         let free = self.clients.iter_mut().find(|slot| slot.is_none());
 
         match (message.get(..length), received, free) {
-            (Some([VERSION, CONNECT]), &[endpoint], Some(slot)) => {
+            (Some([VERSION, CONNECT]), &[endpoint], Some(slot))
+                if user_runtime::is_waitable(endpoint) =>
+            {
                 *slot = Some(Client {
                     endpoint,
                     activity: Activity::Idle,

@@ -341,6 +341,7 @@ LICENSE-APACHE, LICENSE-MIT  for the crates under protocols/ and runtime/native/
 docs/LICENSE           CC-BY-4.0, for the documentation
 CONTRIBUTING.md        how to build, check and submit a change
 SECURITY.md            how to report a vulnerability
+about.toml             licenses accepted in a release's third-party notices
 .atlas/                project-specific Atlas rules for coding agents
 atlas.json             Atlas pack selection and configuration
 atlas.lock.json        pinned Atlas pack versions and hashes

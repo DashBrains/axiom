@@ -673,6 +673,16 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
     count_from(index)
 }
 
+/// Whether `handle` can join a [`wait_any`] set, which refuses the whole
+/// set if one member is of the wrong kind or lacks `READ`.
+///
+/// A service checks a handle a client sent with this before keeping it. A
+/// network device also passes; receiving a message from it then fails.
+#[must_use]
+pub fn is_waitable(handle: Handle) -> bool {
+    matches!(wait_any(&[handle], 0), Ok(_) | Err(AxiomError::TimedOut))
+}
+
 /// Hands one Ethernet frame to the network device.
 ///
 /// # Errors

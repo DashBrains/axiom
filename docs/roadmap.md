@@ -6,7 +6,7 @@ This roadmap is a plan under review. It carries no dates, and release numbers ca
 
 ## Current state
 
-Today, Axiom 0.5.2 is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
+Today, Axiom 0.5.3 is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
 
 | Release | Completed work |
 | --- | --- |
@@ -14,7 +14,7 @@ Today, Axiom 0.5.2 is a prototype that boots in QEMU on x86-64 with a serial con
 | [0.2](releases/v0.2.0.md) | Preemptible user programs loaded from validated ELF images. |
 | [0.3](releases/v0.3.0.md) | User shell and utilities, writable FAT32 storage that survives reboot, and a text editor. |
 | [0.4](releases/v0.4.0.md) | Channel IPC, a user-space network service, and HTTP and HTTPS downloads. |
-| [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md) and [0.5.2](releases/v0.5.2.md) fixes. |
+| [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
 
 ## Stages toward 1.0
 

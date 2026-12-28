@@ -6,7 +6,7 @@
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, and all of them at once), host unit
-#           tests, release image build
+#           tests, release image build, third-party notices (cargo-about)
 #   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
@@ -73,6 +73,10 @@ run_checks() {
 
     step "tools/build-image.sh --release"
     tools/build-image.sh --release
+
+    step "tools/notices.sh"
+    require "cargo install cargo-about --locked --version 0.9.3 --features cli" cargo-about
+    tools/notices.sh
 }
 
 # The VirtIO drivers share DMA memory with the device through raw pointers,

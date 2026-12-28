@@ -44,6 +44,14 @@ jobs:
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/deny.tgz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP"
           install -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - name: Install cargo-about 0.9.3 (checksum-pinned release)
+        run: |
+          archive=cargo-about-0.9.3-x86_64-unknown-linux-musl
+          curl -sSfL -o "$RUNNER_TEMP/about.tgz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$archive.tar.gz"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/about.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/about.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$archive/cargo-about" "$HOME/.cargo/bin/cargo-about"
       - name: Install ShellCheck 0.11.0 (checksum-pinned release)
         run: |
           archive=shellcheck-v0.11.0
@@ -60,6 +68,7 @@ jobs:
         run: |
           mkdir dist
           cp target/axiom-uefi-release.img "dist/axiom-$GITHUB_REF_NAME-x86_64-uefi.img"
+          cp target/notices/THIRD-PARTY-NOTICES.txt target/notices/RUST-LIBRARY-NOTICES.html dist/
           (cd dist && sha256sum -- * > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Publish the GitHub release
