@@ -640,8 +640,11 @@ cases check these rules.
     temporary file created exclusively beside the target (never an
     existing name, in any case).
   - It replaces the target only by a rename, after the whole buffer is
-    written; any failure leaves the target as it was, and removes the
-    temporary file or names it.
+    written. A failure before the rename leaves the target as it was, and
+    removes the temporary file or names it.
+  - The rename also syncs. A storage failure there can leave the new
+    contents in place without confirmed durability (V14), and the editor
+    says that the file may have been replaced.
   - Its buffer is a fixed 64 KiB region: a larger file is not opened, and
     inserts beyond it are refused. Checked by `edit-core`'s host tests and
     the `edit` QEMU case.

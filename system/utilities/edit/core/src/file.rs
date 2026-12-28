@@ -14,8 +14,10 @@
 //!    closed it after loading);
 //! 4. sync, and report whether that succeeded.
 //!
-//! Until step 3 succeeds, the file is untouched; a failed step removes the
-//! temporary file again (and says so if it cannot).
+//! Until step 3 starts, the file is untouched. A storage failure during the
+//! rename can come after it replaced the file
+//! ([`SaveError::may_have_replaced`]). A failed step removes the temporary
+//! file again (and says so if it cannot).
 
 use core::fmt;
 
@@ -204,7 +206,7 @@ pub enum Step {
     Rename,
 }
 
-/// A failed save: the file is as it was.
+/// A failed save: the file is as it was, unless [`Self::may_have_replaced`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveError {
     pub step: Step,
@@ -229,6 +231,13 @@ impl SaveError {
             error,
             left_behind: None,
         }
+    }
+
+    /// Whether the new contents may already be in place. The rename also
+    /// syncs, so a storage failure there can follow the replacement (V14);
+    /// any other refusal changes nothing.
+    pub fn may_have_replaced(&self) -> bool {
+        self.step == Step::Rename && matches!(self.error, AxiomError::Io | AxiomError::Corrupted)
     }
 }
 
@@ -278,8 +287,9 @@ struct TempFile<F> {
 ///
 /// # Errors
 ///
-/// A [`SaveError`] naming the [`Step`] that failed; the file is as it was,
-/// and `left_behind` says if the temporary file could not be removed.
+/// A [`SaveError`] naming the [`Step`] that failed; the file is as it was
+/// unless [`SaveError::may_have_replaced`], and `left_behind` says if the
+/// temporary file could not be removed.
 pub fn save<S: Storage>(storage: &mut S, target: &str, bytes: &[u8]) -> Result<Saved, SaveError> {
     let name = target.rsplit('/').next().unwrap_or("");
     if name.is_empty() || name == "." || name == ".." {
@@ -293,10 +303,11 @@ pub fn save<S: Storage>(storage: &mut S, target: &str, bytes: &[u8]) -> Result<S
             .map_err(|error| SaveError::at(Step::Rename, error))
     });
     if let Err(mut error) = installed {
-        error.left_behind = storage
-            .unlink(temp.path.as_str())
-            .err()
-            .map(|_| temp.attempt);
+        error.left_behind = match storage.unlink(temp.path.as_str()) {
+            // `NotFound`: the rename took it before it failed.
+            Ok(()) | Err(AxiomError::NotFound) => None,
+            Err(_) => Some(temp.attempt),
+        };
         return Err(error);
     }
 
@@ -404,6 +415,8 @@ mod tests {
         /// Fail writes once this many bytes are in the file.
         fail_write_after: Option<(usize, AxiomError)>,
         fail_rename: Option<AxiomError>,
+        /// Rename the file, then fail, as when the rename's own sync fails.
+        fail_after_rename: Option<AxiomError>,
         fail_unlink: Option<AxiomError>,
         fail_sync: Option<AxiomError>,
         syncs: usize,
@@ -502,7 +515,7 @@ mod tests {
                 .ok_or(AxiomError::NotFound)?;
             let key = self.key(to);
             self.files.insert(key, data);
-            Ok(())
+            self.fail_after_rename.map_or(Ok(()), Err)
         }
 
         fn unlink(&mut self, path: &str) -> Result<(), AxiomError> {
@@ -706,6 +719,29 @@ mod tests {
         let error = save(&mut fake, "dir/a.txt", b"zz").unwrap_err();
         assert_eq!(error.left_behind, Some(0));
         assert_eq!(fake.files["dir/a.txt"], b"old contents");
+    }
+
+    #[test]
+    fn a_storage_failure_in_the_rename_leaves_the_outcome_unknown() {
+        for (error, unknown) in [
+            (AxiomError::Io, true),
+            (AxiomError::Corrupted, true),
+            (AxiomError::Busy, false),
+        ] {
+            let mut fake = fake();
+            if unknown {
+                fake.fail_after_rename = Some(error);
+            } else {
+                fake.fail_rename = Some(error);
+            }
+
+            let failure = save(&mut fake, "dir/a.txt", b"new").unwrap_err();
+            assert_eq!((failure.step, failure.error), (Step::Rename, error));
+            assert_eq!(failure.may_have_replaced(), unknown, "{error:?}");
+            assert_eq!(fake.files["dir/a.txt"] == b"new", unknown);
+            assert_eq!(names(&fake), ["dir/a.txt"]);
+            assert_eq!(failure.left_behind, None, "no temporary file to name");
+        }
     }
 
     #[test]

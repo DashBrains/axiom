@@ -1,5 +1,20 @@
 # Axiom status
 
+## Editor save message after 0.5.3
+
+Complete. When the storage failed during the final rename of a save, `edit`
+said that the file was unchanged. The kernel's `rename` applies the change and
+then syncs, so the new contents could already be in place. `edit` now says that
+the file may have been replaced. It also no longer names a temporary file that
+the rename had already moved.
+
+The change is in `system/utilities/edit/core/src/file.rs` and `editor.rs`, with
+R6 and the README corrected. Two new host tests failed before the fix and pass
+with it. `cargo test -p edit-core`, Clippy for `edit-core`, formatting, and
+`tools/test-serial.sh edit editor` pass on macOS with QEMU 11.1. No QEMU case
+makes the storage fail between a rename and its sync. There are no new
+dependencies, and the kernel ABI is unchanged.
+
 ## Documentation restructure
 
 Complete. Axiom now has separate documents for the [implemented architecture](ARCHITECTURE.md),
