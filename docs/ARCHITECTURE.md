@@ -336,6 +336,12 @@ tools/                 host tools (one crate per directory) and *.sh scripts
 tests/                 host-driven tests that span components
   kernel/  services/  compatibility/  integration/
 docs/                  architecture, build plan, ADRs, invariants, status
+.atlas/                project-specific Atlas rules for coding agents
+atlas.json             Atlas pack selection and configuration
+atlas.lock.json        pinned Atlas pack versions and hashes
+.gitattributes         disables line-ending normalization on Atlas files
+AGENTS.md              generated coding-agent instructions synced by Atlas
+CLAUDE.md              imports AGENTS.md for Claude Code
 ```
 
 **Rules.**
