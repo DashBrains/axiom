@@ -27,7 +27,7 @@
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console;
 use crate::objects;
 use crate::process::services::{self, Service};

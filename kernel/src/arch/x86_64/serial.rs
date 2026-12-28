@@ -3,7 +3,7 @@
 //! A `SerialPort` holds nothing but the port base, and every access is port
 //! I/O, so two handles writing at once can only interleave bytes; they cannot
 //! corrupt memory. Normal code goes through the locked `console`; exception
-//! and panic paths may use [`SerialPort::com1_emergency`].
+//! and panic paths may use [`SerialPort::unlocked`].
 
 use core::fmt;
 
@@ -46,7 +46,7 @@ impl SerialPort {
     ///
     /// Call at most once, before any other COM1 access. No other code may use
     /// COM1 while it is being reprogrammed.
-    pub(crate) unsafe fn com1() -> Self {
+    pub(crate) unsafe fn initialize() -> Self {
         let port = Self { base: COM1_BASE };
         let [divisor_low, divisor_high] = BAUD_DIVISOR.to_le_bytes();
 
@@ -62,15 +62,15 @@ impl SerialPort {
         port
     }
 
-    /// Returns a COM1 handle without reinitializing the UART, for exception
-    /// and panic paths that must not wait for the console lock.
+    /// Returns a COM1 handle without reinitializing the UART, for receive IRQs and
+    /// emergency output without taking the console lock.
     ///
     /// # Safety
     ///
     /// COM1 port I/O cannot violate memory safety, but the caller accepts
     /// that output may interleave with another handle's, or be garbled if
     /// COM1 is still being initialized.
-    pub(crate) unsafe fn com1_emergency() -> Self {
+    pub(crate) unsafe fn unlocked() -> Self {
         Self { base: COM1_BASE }
     }
 

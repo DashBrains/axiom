@@ -3,46 +3,49 @@
 //! `kernel_main` brings up each subsystem once, in dependency order, then
 //! hands the boot context to the test runner or the kernel shell.
 
-use bootloader_api::BootInfo;
-use bootloader_api::config::{BootloaderConfig, Mapping};
-
 use crate::console::println;
 use crate::process::{loader, usermode};
 use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
 
-/// Asks the bootloader to map all physical memory, which the paging code uses
-/// to reach page tables (docs/invariants.md P1), and to place every mapping it
-/// chooses (kernel image, stack, boot info, framebuffer, physical alias) in
-/// the upper half below level-4 entry 510. The lower half is left for the user
-/// window, and entry 510 for kernel-managed mappings.
-pub(crate) static BOOTLOADER_CONFIG: BootloaderConfig = {
-    let mut config = BootloaderConfig::new_default();
-    config.mappings.physical_memory = Some(Mapping::Dynamic);
-    config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
-    config.mappings.dynamic_range_end = Some(memory::KERNEL_MANAGED_START - 1);
-    config
-};
+/// Physical memory that the boot environment hands to the kernel.
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryRegion {
+    pub start: u64,
+    pub end: u64,
+    pub kind: MemoryRegionKind,
+}
 
-/// The kernel entry point, called once by the bootloader.
-pub(crate) fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    let boot_info: &'static BootInfo = boot_info;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryRegionKind {
+    Usable,
+    KernelReserved,
+    OtherReserved,
+}
 
+pub(crate) struct BootData {
+    pub regions: arch::RegionMap,
+    pub physical_memory_offset: Option<u64>,
+    pub archive: Option<&'static [u8]>,
+}
+
+/// The common kernel entry point, called once by the architecture.
+pub(crate) fn kernel_main(data: BootData) -> ! {
     console::init();
     arch::init();
-    init_memory(boot_info);
+    init_memory(&data);
     init_filesystem();
     init_objects();
     init_usermode();
     init_scheduler();
-    install_boot_programs(boot_info);
+    install_boot_programs(data.archive);
     announce_boot();
     start_timer_and_devices();
     mount_disk();
     run()
 }
 
-fn init_memory(boot_info: &'static BootInfo) {
-    if let Err(error) = memory::init(boot_info) {
+fn init_memory(data: &BootData) {
+    if let Err(error) = memory::init(data) {
         panic!("boot order (A1): memory initialization failed: {error:?}");
     }
 }
@@ -72,8 +75,8 @@ fn init_scheduler() {
     }
 }
 
-fn install_boot_programs(boot_info: &'static BootInfo) {
-    loader::init(boot_info);
+fn install_boot_programs(archive: Option<&'static [u8]>) {
+    loader::init(archive);
     loader::install_boot_programs();
 }
 

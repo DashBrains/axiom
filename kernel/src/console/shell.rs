@@ -15,7 +15,7 @@ use shell_core::{Command, Console, Host, Invocation, Shell};
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use abi::{Handle, ObjectKind};
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
 use crate::scheduler::clock;
@@ -171,9 +171,11 @@ fn reap_child(kernel: &mut Kernel) {
         Ok(UserReturn::Exited(code)) => {
             console::write_fmt(format_args!("\nusermode: exited with {code}\n"));
         }
-        Ok(UserReturn::Faulted { kind, rip, .. }) => {
+        Ok(UserReturn::Fault(fault)) => {
+            let name = fault.diagnostic_name();
+            let ip = fault.instruction_pointer;
             console::write_fmt(format_args!(
-                "\nusermode: terminated by {kind:?} at {rip:#x}\n"
+                "\nusermode: terminated by {name:?} at {ip:#x}\n"
             ));
         }
         Err(error) => console::write_fmt(format_args!("\nusermode: {error:?}\n")),

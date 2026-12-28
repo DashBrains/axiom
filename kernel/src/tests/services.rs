@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU16;
 use word_count::{Count, Counts, Hello, HelloReply, HelloStatus, RequestHeader, VERSION};
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console;
 use crate::ipc;
 use crate::objects;

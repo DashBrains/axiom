@@ -14,11 +14,11 @@ use handle_table::Access;
 
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
-use crate::arch::paging::UserPage;
+use crate::arch::paging::{KERNEL_MANAGED_START, UserPage};
 #[cfg(feature = "qemu-test")]
-use crate::arch::ring3::UserReturn;
+use crate::arch::testing::programs::{self, Program};
 #[cfg(feature = "qemu-test")]
-use crate::arch::ring3::programs::{self, Program};
+use crate::arch::user::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::console;
 use crate::memory::frame::FRAME_BYTES;
@@ -39,11 +39,9 @@ pub(crate) const STACK_PAGES: u64 = abi::process::STACK_PAGES;
 /// The stack's guard page and the stack itself, which no program segment
 /// may use.
 pub(crate) const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
-/// Level-4 entry holding the user window (U1).
-const USER_LEVEL_4_INDEX: u16 = 1;
-/// Ring-0 stack pool (`RSP0`): kernel-managed region, 1 GiB in. Slot `n`
+/// The kernel stack pool starts 1 GiB into the managed window. Slot `n`
 /// starts at `BASE + n * STRIDE` with a guard page, followed by its pages.
-const KERNEL_STACK_BASE: u64 = memory::KERNEL_MANAGED_START + 0x4000_0000;
+const KERNEL_STACK_BASE: u64 = KERNEL_MANAGED_START + 0x4000_0000;
 const KERNEL_STACK_STRIDE: u64 = 0x1_0000;
 const KERNEL_STACK_PAGES: u64 = 4;
 /// Threads that can exist at once (one ring-0 stack each).
@@ -53,11 +51,11 @@ pub(crate) const KERNEL_STACK_SLOTS: usize = 8;
 static KERNEL_STACKS_USED: AtomicU8 = AtomicU8::new(0);
 
 /// Prepares ring-3 support: checks that the kernel's own table leaves the
-/// user window's level-4 entry unused (U1), and maps the guarded ring-0 stack
+/// user window unused (U1), and maps the guarded kernel stack
 /// pool. Runs once, after memory and objects, before any address space is
 /// created (the pool must exist before the kernel half freezes, P6).
 pub(crate) fn init() -> Result<(), AxiomError> {
-    if memory::level_4_entry_present(USER_LEVEL_4_INDEX)? {
+    if !memory::user_window_unmapped()? {
         return Err(AxiomError::Busy);
     }
     for slot in 0..KERNEL_STACK_SLOTS as u64 {
@@ -223,10 +221,10 @@ impl UserContext {
         self.run_at(CODE_BASE + programs::offset(program), args)
     }
 
-    /// Runs the program from `rip` with `args` in `rdi`, `rsi`, `rdx`, `rcx`
+    /// Runs the program from `entry` with four entry arguments
     /// until it exits or faults. The process is destroyed when this returns.
-    pub(crate) fn run_at(self, rip: u64, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
-        process::configure(self.process, rip, args)?;
+    pub(crate) fn run_at(self, entry: u64, args: [u64; 4]) -> Result<UserReturn, AxiomError> {
+        process::configure(self.process, entry, args)?;
         process::wait(self.process)
     }
 

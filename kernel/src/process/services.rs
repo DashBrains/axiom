@@ -22,7 +22,7 @@
 use abi::{AxiomError, Handle, Rights};
 use spin::Mutex;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console;
 use crate::ipc;
 use crate::objects;

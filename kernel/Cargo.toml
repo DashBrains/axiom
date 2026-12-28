@@ -6,9 +6,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-# Always build the kernel for bare-metal x86_64, even in workspace-wide
-# commands that build host crates for the host triple.
-forced-target = "x86_64-unknown-none"
+# Default to bare-metal x86-64 while workspace host tools use the host triple.
+default-target = "x86_64-unknown-none"
 
 [[bin]]
 name = "kernel"
@@ -20,7 +19,6 @@ bench = false
 abi = { path = "../protocols/kernel-abi" }
 elf-check = { path = "../system/process/elf-check" }
 initramfs = { path = "../system/process/initramfs" }
-bootloader_api = "=0.11.17"
 handle-table = { path = "handle-table" }
 object-arena = { path = "object-arena" }
 message-queue = { path = "message-queue" }
@@ -39,6 +37,9 @@ shell-core = { path = "../system/shell/core" }
 vfs = { path = "../system/filesystem/vfs" }
 fat32 = { path = "../system/filesystem/fat32" }
 spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
+
+# Cargo #12108 blocks target-gating these dependencies in mixed builds.
+bootloader_api = "=0.11.17"
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 
 [features]

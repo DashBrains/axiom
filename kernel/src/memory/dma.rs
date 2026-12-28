@@ -5,10 +5,10 @@
 //! pages are permanent (kernel paging only adds mappings) and stay owned by
 //! the driver that allocated them, which pins them for every request.
 
-use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
-use crate::arch::paging::KernelPage;
+use super::{FRAME_SIZE, MEMORY, MemoryError};
+use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage};
 
-/// The DMA window: level-4 entry 510, 3 GiB in.
+/// DMA starts 3 GiB into the managed kernel mapping window.
 pub(crate) const DMA_BASE: u64 = KERNEL_MANAGED_START + 0xc000_0000;
 /// 1 MiB at most.
 pub(crate) const DMA_PAGES: u64 = 256;

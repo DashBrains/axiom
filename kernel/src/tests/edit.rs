@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fat32::Mode;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console;
 use crate::devices::block;
 use crate::filesystem;

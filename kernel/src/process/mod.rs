@@ -18,7 +18,7 @@ use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
 use object_arena::{Arena, ObjectId};
 
-use crate::arch::ring3::{UserEntry, UserReturn};
+use crate::arch::user::{UserEntry, UserReturn};
 use crate::memory;
 use crate::objects::{
     self, AddressSpace, Delegation, Object, Process, ProcessState, Thread, arena_error,
@@ -399,8 +399,8 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
     let root = space_root(arena, space)?;
     let thread = thread_ref(arena, thread)?;
     let entry = UserEntry {
-        rip: thread.entry,
-        rsp: thread.stack_top,
+        instruction_pointer: thread.entry,
+        stack_pointer: thread.stack_top,
         args: thread.args,
     };
     let kernel_stack = thread.kernel_stack;

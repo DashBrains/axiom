@@ -7,7 +7,7 @@
 
 use spin::Mutex;
 
-use crate::arch::PciConfig;
+use crate::arch::{self, PciConfig};
 use crate::console::println;
 
 pub(crate) mod block;
@@ -100,9 +100,12 @@ fn read_wall_clock() {
 
 fn find_entropy_source() {
     if entropy::init() {
-        println!("Axiom: entropy: RDRAND");
+        println!("Axiom: entropy: {}", arch::entropy::SOURCE_NAME);
     } else {
-        println!("Axiom: entropy: none (no RDRAND)");
+        println!(
+            "Axiom: entropy: none ({})",
+            arch::entropy::MISSING_SOURCE_NAME
+        );
     }
 }
 

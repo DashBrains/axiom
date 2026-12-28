@@ -253,7 +253,7 @@ const _: () = match SELECTED_CASES {
 pub(crate) fn run() -> ! {
     run_selected_case();
 
-    arch::qemu::exit(arch::qemu::ExitCode::Success)
+    arch::testing::exit(arch::testing::ExitCode::Success)
 }
 
 /// Runs the case the build selected. Cases driven over serial or ending in a
@@ -274,7 +274,7 @@ fn run_selected_case() {
     #[cfg(feature = "test-panic")]
     panic!("intentional test panic");
     #[cfg(feature = "test-page-fault")]
-    arch::testing::page_fault(0xdeadbeef000);
+    arch::testing::page_fault();
     #[cfg(feature = "test-double-fault")]
     arch::testing::overflow_stack();
     #[cfg(feature = "test-bad-root")]

@@ -9,8 +9,8 @@
 
 use abi::Rights;
 
-use crate::arch::ring3::UserReturn;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::console::shell::ShellTask;
 use crate::process::usermode::UserContext;

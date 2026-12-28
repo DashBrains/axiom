@@ -16,8 +16,8 @@
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{
-    FrameAllocator as TableFrameSource, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
-    PhysFrame, Size4KiB,
+    FrameAllocator as TableFrameSource, Mapper, OffsetPageTable, Page, PageSize, PageTable,
+    PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -28,6 +28,12 @@ use crate::memory::{Frame, FrameAllocator};
 /// First level-4 index of the kernel (upper canonical) half.
 const KERNEL_HALF: usize = 256;
 const ENTRIES: usize = 512;
+const USER_WINDOW_INDEX: u16 = 1;
+
+/// Base page geometry used by the frame allocator and user ABI.
+pub(crate) const PAGE_SIZE: u64 = Size4KiB::SIZE;
+/// Start of the managed kernel mapping window, at level-4 entry 510.
+pub(crate) const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
 
 /// Permissions of a page mapped into the user window (invariant U2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,14 +95,14 @@ pub enum MapError {
     /// The page is already mapped; existing mappings are never replaced.
     AlreadyMapped,
     /// A huge page already covers the address.
-    HugePage,
+    LargerMapping,
     /// No frame was left for an intermediate page table.
     OutOfFrames,
     /// The page to unmap is not mapped.
     NotMapped,
     /// A new kernel-half level-4 entry was requested after address spaces
     /// started sharing the kernel half (P6).
-    KernelHalfFrozen,
+    KernelMappingsFrozen,
     /// The address space is the active one, or the kernel's own.
     InUse,
 }
@@ -104,7 +110,7 @@ pub enum MapError {
 fn map_to_error(error: MapToError<Size4KiB>) -> MapError {
     match error {
         MapToError::FrameAllocationFailed => MapError::OutOfFrames,
-        MapToError::ParentEntryHugePage => MapError::HugePage,
+        MapToError::ParentEntryHugePage => MapError::LargerMapping,
         MapToError::PageAlreadyMapped(_) => MapError::AlreadyMapped,
     }
 }
@@ -169,8 +175,8 @@ impl KernelPageTable {
     /// # Errors
     ///
     /// [`MapError::InvalidAddress`] if the address is not canonical and
-    /// page-aligned; [`MapError::KernelHalfFrozen`],
-    /// [`MapError::AlreadyMapped`], [`MapError::HugePage`], or
+    /// page-aligned; [`MapError::KernelMappingsFrozen`],
+    /// [`MapError::AlreadyMapped`], [`MapError::LargerMapping`], or
     /// [`MapError::OutOfFrames`] as the page table refuses the mapping.
     pub(crate) fn map_data_page(
         &mut self,
@@ -263,13 +269,18 @@ impl KernelPageTable {
         let creates_entry =
             usize::from(index) >= KERNEL_HALF && !self.level_4_entry_present(u16::from(index));
         if self.kernel_half_frozen && creates_entry {
-            return Err(MapError::KernelHalfFrozen);
+            return Err(MapError::KernelMappingsFrozen);
         }
         Ok(())
     }
 
+    /// Whether the kernel's own table leaves the user window unused (U1).
+    pub(crate) fn user_window_unmapped(&self) -> bool {
+        !self.level_4_entry_present(USER_WINDOW_INDEX)
+    }
+
     /// Whether level-4 entry `index` of the kernel's own table is present.
-    pub(crate) fn level_4_entry_present(&self, index: u16) -> bool {
+    fn level_4_entry_present(&self, index: u16) -> bool {
         self.mapper
             .level_4_table()
             .iter()
@@ -329,7 +340,7 @@ impl KernelPageTable {
     ///
     /// [`MapError::InUse`] for the kernel's own table;
     /// [`MapError::InvalidAddress`] outside the user window or for an
-    /// unaligned page; [`MapError::AlreadyMapped`], [`MapError::HugePage`],
+    /// unaligned page; [`MapError::AlreadyMapped`], [`MapError::LargerMapping`],
     /// or [`MapError::OutOfFrames`] as the page table refuses the mapping.
     pub(crate) fn map_user_page(
         &mut self,
@@ -480,7 +491,7 @@ impl KernelPageTable {
 
     /// Whether `root`'s kernel half is identical to the kernel's (P6).
     #[cfg(feature = "qemu-test")]
-    pub(crate) fn kernel_half_matches(&self, root: u64) -> bool {
+    pub(crate) fn kernel_mappings_match(&self, root: u64) -> bool {
         let offset = self.mapper.phys_offset();
         // SAFETY: `root` is an address-space level-4 table reached through
         // the physical alias; the shared borrow of `self` keeps it unchanged.

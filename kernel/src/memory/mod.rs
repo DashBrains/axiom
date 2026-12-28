@@ -8,25 +8,20 @@ pub(crate) mod frame;
 pub(crate) mod heap;
 pub(crate) mod mmio;
 
-use bootloader_api::BootInfo;
-use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use spin::Mutex;
 
+use crate::arch::RegionMap;
 use crate::arch::paging::{
     KernelPage, KernelPageTable, MapError, Reclaimed, UserAccess, UserFrameMapping, UserPage,
 };
+use crate::boot::{BootData, MemoryRegionKind};
 use frame::{FRAME_BYTES, FRAME_SIZE};
 pub(crate) use frame::{Frame, FrameAllocator};
 
-/// Start of the kernel-managed region: level-4 entry 510. The bootloader's
-/// dynamic range ends just below it.
-pub(crate) const KERNEL_MANAGED_START: u64 = 0xffff_ff00_0000_0000;
-
-/// A `u64` address or size as a `usize`. The kernel targets x86_64 only,
-/// where the two are the same width.
+/// A `u64` address or size as a `usize` on the kernel's 64-bit targets.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "usize is 64 bits wide on the only target"
+    reason = "usize is 64 bits wide on kernel targets"
 )]
 pub(crate) const fn to_usize(value: u64) -> usize {
     const { assert!(size_of::<usize>() == size_of::<u64>()) };
@@ -73,9 +68,9 @@ impl From<MapError> for abi::AxiomError {
             MapError::InvalidOffset
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
-            | MapError::HugePage
+            | MapError::LargerMapping
             | MapError::NotMapped
-            | MapError::KernelHalfFrozen => Self::InvalidArgument,
+            | MapError::KernelMappingsFrozen => Self::InvalidArgument,
             MapError::InUse => Self::Busy,
         }
     }
@@ -88,9 +83,9 @@ impl From<MapError> for MemoryError {
             MapError::InvalidOffset
             | MapError::InvalidAddress
             | MapError::AlreadyMapped
-            | MapError::HugePage
+            | MapError::LargerMapping
             | MapError::NotMapped
-            | MapError::KernelHalfFrozen
+            | MapError::KernelMappingsFrozen
             | MapError::InUse => Self::Map(error),
         }
     }
@@ -148,7 +143,7 @@ impl core::fmt::Display for MemoryStats {
 pub(crate) const MAX_ADDRESS_SPACES: usize = 16;
 
 struct Memory {
-    regions: &'static [MemoryRegion],
+    regions: RegionMap,
     frames: FrameAllocator,
     page_table: KernelPageTable,
     /// Roots of live address spaces; only these (and the kernel's own
@@ -173,17 +168,16 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// Builds the frame allocator from the boot memory map, takes over the
 /// active page table, and maps and initializes the heap. Runs once, before
 /// any heap allocation.
-pub(crate) fn init(boot_info: &'static BootInfo) -> Result<(), MemoryError> {
+pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
     let mut memory = MEMORY.lock();
     if memory.is_some() {
         return Err(MemoryError::AlreadyInitialized);
     }
 
-    let offset = boot_info
+    let offset = data
         .physical_memory_offset
-        .into_option()
         .ok_or(MemoryError::MissingPhysicalMemoryMapping)?;
-    let regions: &'static [MemoryRegion] = &boot_info.memory_regions;
+    let regions = data.regions;
 
     // SAFETY: the bootloader reports the kernel image, boot info, its page
     // tables, and stacks as non-usable, so `Usable` frames are unused; MEMORY
@@ -251,16 +245,16 @@ pub(crate) fn translate(virt: u64) -> Option<u64> {
 
 /// The bootloader memory map.
 #[cfg(any(feature = "test-memory", feature = "test-block"))]
-pub(crate) fn regions() -> Result<&'static [MemoryRegion], MemoryError> {
+pub(crate) fn regions() -> Result<RegionMap, MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory.as_ref().ok_or(MemoryError::NotInitialized)?.regions)
 }
 
-/// Whether level-4 entry `index` is present in the active page table.
-pub(crate) fn level_4_entry_present(index: u16) -> Result<bool, MemoryError> {
+/// Whether the initial kernel page table leaves the user window unused.
+pub(crate) fn user_window_unmapped() -> Result<bool, MemoryError> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref().ok_or(MemoryError::NotInitialized)?;
-    Ok(memory.page_table.level_4_entry_present(index))
+    Ok(memory.page_table.user_window_unmapped())
 }
 
 /// Maps `pages` fresh kernel data pages starting one page above `base`,
@@ -320,7 +314,7 @@ pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError>
     Ok(reclaimed)
 }
 
-/// Physical address of the kernel's own level-4 table.
+/// Root of the kernel's own address space.
 pub(crate) fn kernel_root() -> Result<u64, MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory
@@ -353,13 +347,13 @@ pub(crate) fn with_user_page(
     memory.page_table.user_page_mut(root, virt).map(f)
 }
 
-/// Whether the live address space `root` shares the kernel's kernel half.
+/// Whether the live address space shares the required kernel mappings.
 #[cfg(feature = "qemu-test")]
-pub(crate) fn kernel_half_matches(root: u64) -> bool {
+pub(crate) fn kernel_mappings_match(root: u64) -> bool {
     let memory = MEMORY.lock();
-    memory
-        .as_ref()
-        .is_some_and(|memory| memory.is_space(root) && memory.page_table.kernel_half_matches(root))
+    memory.as_ref().is_some_and(|memory| {
+        memory.is_space(root) && memory.page_table.kernel_mappings_match(root)
+    })
 }
 
 /// Where a user page goes and how it is mapped.

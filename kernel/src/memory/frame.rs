@@ -1,9 +1,10 @@
 //! Physical frame allocator over the bootloader memory map.
 
-use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
+use crate::arch::RegionMap;
+use crate::boot::MemoryRegionKind;
 
 /// Bytes in a frame, as an address offset: one page of the user ABI.
-pub(crate) const FRAME_SIZE: u64 = abi::user::PAGE_SIZE;
+pub(crate) const FRAME_SIZE: u64 = crate::arch::paging::PAGE_SIZE;
 /// Bytes in a frame, as a length.
 #[expect(
     clippy::cast_possible_truncation,
@@ -13,6 +14,7 @@ pub(crate) const FRAME_BYTES: usize = FRAME_SIZE as usize;
 
 // The driver and ELF libraries do not depend on the ABI, so the kernel,
 // which hands them its frames and pages, ties their page sizes to it.
+const _: () = assert!(abi::user::PAGE_SIZE == FRAME_SIZE);
 const _: () = assert!(virtio_core::PAGE_SIZE == FRAME_BYTES);
 const _: () = assert!(elf_check::PAGE_SIZE == FRAME_SIZE);
 /// Freed frames kept for reuse. A free beyond this is refused (the frame
@@ -64,7 +66,7 @@ pub(crate) enum FreeError {
 /// returns physical frame 0 or a frame that overlaps any non-usable region,
 /// even if the map's regions overlap.
 pub(crate) struct FrameAllocator {
-    regions: &'static [MemoryRegion],
+    regions: RegionMap,
     /// Index of the region currently being consumed.
     region: usize,
     /// Lowest address in `regions[region]` not yet considered.
@@ -84,7 +86,7 @@ impl FrameAllocator {
     ///
     /// Memory in `Usable` regions must be unused by anything else, and at
     /// most one `FrameAllocator` may exist for this memory map.
-    pub(crate) unsafe fn new(regions: &'static [MemoryRegion]) -> Self {
+    pub(crate) unsafe fn new(regions: RegionMap) -> Self {
         Self {
             regions,
             region: 0,

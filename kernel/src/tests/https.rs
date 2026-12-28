@@ -29,7 +29,7 @@
 
 use abi::Rights;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::devices::{entropy, wall_clock};
 use crate::objects;
@@ -96,7 +96,11 @@ pub(super) fn run() {
     println!(
         "test https: {} checks passed ({})",
         c.passed(),
-        if present { "RDRAND" } else { "no RDRAND" }
+        if present {
+            crate::arch::entropy::SOURCE_NAME
+        } else {
+            crate::arch::entropy::MISSING_SOURCE_NAME
+        }
     );
 }
 
@@ -198,7 +202,7 @@ fn fail_closed(c: &mut Checks) {
         .equals(without_clock, [FAILED, OK]);
 
     // Every attempt at fetch's first draw fails: `random` is Busy.
-    entropy::fail_next(entropy::RETRIES);
+    entropy::fail_next(crate::arch::entropy::ATTEMPTS_PER_WORD);
     let without_random = exit("https://peer.axiom.test/small.txt");
     entropy::fail_next(0);
     c.check("with random failing, HTTPS refuses before connecting")

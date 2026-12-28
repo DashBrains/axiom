@@ -141,7 +141,10 @@ fn basics(c: &mut Checks, p: &mut Proxy, root: Handle) {
         );
     c.check("a receive buffer outside the user window is refused")
         .equals(
-            p.call(syscall::RECEIVE, [raw(b), 0xffff_8000_0000_0000, 8, 0, 0]),
+            p.call(
+                syscall::RECEIVE,
+                [raw(b), crate::arch::testing::KERNEL_TEST_ADDRESS, 8, 0, 0],
+            ),
             Err(AxiomError::InvalidArgument),
         );
     c.check("send on a directory handle is WrongKind")

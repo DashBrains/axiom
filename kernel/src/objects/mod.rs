@@ -19,7 +19,7 @@ use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::filesystem;
 use crate::ipc::Endpoint;
 use crate::process::usermode;

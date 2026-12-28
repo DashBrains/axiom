@@ -123,9 +123,7 @@ fn binding(c: &mut Checks) {
     let regions = memory::regions().expect("memory map");
     let ram = regions
         .iter()
-        .find(|r| {
-            r.kind == bootloader_api::info::MemoryRegionKind::Usable && r.end - r.start >= 0x2000
-        })
+        .find(|r| r.kind == crate::boot::MemoryRegionKind::Usable && r.end - r.start >= 0x2000)
         .expect("a usable region");
     let mmio_before = memory::stats().expect("stats").mmio_pages;
 

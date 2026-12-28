@@ -5,6 +5,11 @@
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 
+/// Attempts per 64-bit value from Intel's RDRAND guidance.
+pub(crate) const ATTEMPTS_PER_WORD: u32 = 10;
+pub(crate) const SOURCE_NAME: &str = "RDRAND";
+pub(crate) const MISSING_SOURCE_NAME: &str = "no RDRAND";
+
 /// CPUID leaf 1, ECX bit 30: RDRAND is available.
 const CPUID_RDRAND: u32 = 1 << 30;
 

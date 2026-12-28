@@ -1,4 +1,4 @@
-# The kernel (forced to x86_64-unknown-none) and host tools share crates such
+# The kernel (defaulting to x86_64-unknown-none) and host tools share crates such
 # as `bitflags`. With workspace-wide feature unification, host-only features
 # like `std` leak into the kernel's copy. Resolve features per package instead.
 [unstable]

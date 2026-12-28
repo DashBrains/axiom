@@ -6,7 +6,7 @@
 
 use elf_check::Permissions;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::memory;
 use crate::process::loader;

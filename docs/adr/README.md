@@ -47,6 +47,7 @@ records the choice. Tests and the status log record implementation evidence.
 | [0044](0044-kernel-abi-version-and-entry-library.md) | Kernel ABI version, entry library, and the one break |
 | [0045](0045-memory-objects-and-user-copy.md) | Memory objects, mappings, and user copy |
 | [0046](0046-handles-and-messages.md) | Handles and messages |
+| [0047](0047-kernel-architecture-interface.md) | Kernel architecture interface |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
@@ -55,10 +56,8 @@ active records.
 ## Upcoming records
 
 The [foundations stage](../roadmap.md#stages-toward-10) leaves these
-details for separate ADRs. Number 0047 is reserved, because this work runs in
-parallel:
+details for separate ADRs:
 
-- 0047: the interface between the kernel and its architectures.
 - Jobs and quotas, revocation, exceptions, and the audit-visible ABI.
 - System manifest and ownership of settings, and service lifecycle.
 - Event log and audit contracts.

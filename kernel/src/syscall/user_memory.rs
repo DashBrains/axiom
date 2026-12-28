@@ -12,8 +12,8 @@ use core::sync::atomic::Ordering;
 use abi::{AxiomError, syscall, user};
 
 use super::CURRENT_ROOT;
+use crate::arch;
 use crate::arch::paging::UserAccess;
-use crate::arch::ring3;
 use crate::memory;
 
 /// The longest slice [`UserSlice::new`] accepts, as a kernel buffer size.
@@ -174,7 +174,7 @@ impl UserSlice<Read> {
         // window and is mapped user-readable in the running process's
         // address space, `address` that the copy stays inside it, and the
         // pages stay mapped until the syscall returns (U6, U7).
-        unsafe { ring3::copy_from_user(source, destination) };
+        unsafe { arch::user::copy_from_user(source, destination) };
         Ok(())
     }
 
@@ -210,7 +210,7 @@ impl UserSlice<Write> {
         // window and is mapped user-writable in the running process's
         // address space, `address` that the copy stays inside it, and the
         // pages stay mapped until the syscall returns (U6, U7).
-        unsafe { ring3::copy_to_user(destination, source) };
+        unsafe { arch::user::copy_to_user(destination, source) };
         Ok(())
     }
 }

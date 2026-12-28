@@ -5,8 +5,8 @@
 
 use alloc::boxed::Box;
 
-use crate::arch::ring3::UserReturn;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::memory;
 use crate::process::usermode::{self, UserContext};

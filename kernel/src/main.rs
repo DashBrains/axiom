@@ -39,10 +39,6 @@ mod tests;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bootloader_api::entry_point;
-
-entry_point!(boot::kernel_main, config = &boot::BOOTLOADER_CONFIG);
-
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
 /// Disables interrupts, prints the panic message and location without
@@ -62,7 +58,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
 
     #[cfg(feature = "qemu-test")]
-    arch::qemu::exit(arch::qemu::ExitCode::Failure);
+    arch::testing::exit(arch::testing::ExitCode::Failure);
     #[cfg(not(feature = "qemu-test"))]
     arch::halt_forever();
 }

@@ -18,6 +18,8 @@ Today, [Axiom 0.5.3](status.md#053-today) is a prototype that boots in QEMU on x
 
 The development tree uses [one message format](adr/0043-service-message-format.md) for networking and counting. ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. None of it is built yet.
 
+The x86-64 kernel uses a [shared architecture interface](adr/0047-kernel-architecture-interface.md) for boot, user entry, interrupts, paging, and platform operations. The first ARM64 boot is ahead.
+
 ## Stages toward 1.0
 
 See the [design](DESIGN.md) for the target architecture.

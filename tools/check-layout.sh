@@ -10,7 +10,8 @@
 #      kernel/src/arch only known architectures;
 #   4. every Cargo package is a workspace member, and every member exists
 #      and declares a license;
-#   5. no inline assembly or `x86_64` crate use in the kernel outside arch/.
+#   5. no inline assembly or architecture-only symbols outside arch/;
+#   6. freestanding packages use overridable Cargo target defaults.
 #
 # Usage: tools/check-layout.sh   (exit status 1 on any violation)
 set -euo pipefail
@@ -127,6 +128,132 @@ arch_leaks="$(git grep --untracked -n -E '(global_asm|naked_asm|asm)!|x86_64::' 
 if [[ -n "$arch_leaks" ]]; then
     fail "architecture-specific code outside kernel/src/arch/ (rule 8):"
     echo "$arch_leaks" >&2
+fi
+
+# Check Rust tokens so grouped imports, renamed imports and direct references
+# get the same check. Discard comments and literals, including multiline ones.
+kernel_sources=()
+while IFS= read -r path; do
+    case "$path" in
+        kernel/src/arch/*) ;;
+        kernel/src/*.rs) [[ ! -f "$path" ]] || kernel_sources+=("$path") ;;
+    esac
+done <<<"$files"
+
+arch_symbols=""
+if ((${#kernel_sources[@]})); then
+    arch_symbols="$(LC_ALL=C awk '
+        BEGIN {
+            names = "x86_64 aarch64 pic pit gdt idt tss cmos cmos_rtc rdrand ring3 PciConfig"
+            names = names " bootloader_api BootInfo BootloaderConfig BOOTLOADER_CONFIG entry_point"
+            names = names " abi_x86_interrupt Faulted FaultKind FaultSite SyscallFrame"
+            names = names " VirtAddr PhysAddr PageTableFlags level_4_entry_present kernel_half_matches"
+            names = names " KernelHalfFrozen HugePage com1 com1_emergency COM1 RDRAND HPET_BASE"
+            names = names " not_present_user_data LoadSs BadStack X87 InvalidOpcode InvalidTss"
+            names = names " GeneralProtection StackSegment DeviceNotAvailable"
+            names = names " rip rsp rsp0 RSP0 cr2 cr3 CR2 CR3 rflags rax rbx rcx rdx rsi rdi rbp"
+            names = names " r8 r9 r10 r11 r12 r13 r14 r15 iretq int3 invlpg"
+            size = split(names, symbols)
+            for (i = 1; i <= size; i++) forbidden[symbols[i]] = 1
+        }
+        function allowed(i,    symbol) {
+            symbol = token[i]
+
+            # The crate feature lives here until ARM64 boot bring-up.
+            if (symbol == "abi_x86_interrupt")
+                return path == "kernel/src/main.rs" && token[i-5] == "#" && token[i-4] == "!" &&
+                    token[i-3] == "[" && token[i-2] == "feature" && token[i-1] == "(" &&
+                    token[i+1] == ")" && token[i+2] == "]"
+
+            # User-space device access replaces the kernel PCI transport.
+            if (symbol == "PciConfig")
+                return path == "kernel/src/devices/mod.rs" || path == "kernel/src/devices/virtio.rs"
+
+            # The clock service takes over from this RTC sample.
+            if (path == "kernel/src/devices/wall_clock.rs") {
+                if (symbol == "cmos")
+                    return token[i-2] == "arch" && token[i-1] == "::" &&
+                        token[i+1] == "::" && token[i+2] == "read"
+                if (symbol == "cmos_rtc")
+                    return token[i+1] == "::" && token[i+2] ~ /^(Error|read_settled|decode)$/
+            }
+
+            # The fault interface and legacy ABI removal retire these wait assertions.
+            if (symbol == "Faulted")
+                return (path == "kernel/src/tests/ipc.rs" || path == "kernel/src/tests/spawn.rs") &&
+                    token[i-2] == "ExitStatus" && token[i-1] == "::" &&
+                    token[i+1] == "(" && token[i+2] == "14" && token[i+3] == ")"
+            return 0
+        }
+        function check_file(    i) {
+            for (i = 1; i <= count; i++)
+                if (token[i] in forbidden && !allowed(i))
+                    printf "%s:%d: %s\n", path, source_line[i], token[i]
+            for (i in token) delete token[i]
+            for (i in source_line) delete source_line[i]
+            count = 0
+        }
+        FNR == 1 {
+            check_file()
+            path = FILENAME
+            block = quoted = 0
+            raw_end = ""
+        }
+        {
+            rest = $0
+            while (length(rest)) {
+                if (block) {
+                    if (!match(rest, /\/\*|\*\//)) break
+                    block += (substr(rest, RSTART, 2) == "/*" ? 1 : -1)
+                    rest = substr(rest, RSTART + 2)
+                } else if (raw_end != "") {
+                    closing = index(rest, raw_end)
+                    if (!closing) break
+                    rest = substr(rest, closing + length(raw_end))
+                    raw_end = ""
+                } else if (quoted) {
+                    if (!match(rest, /^([^"\\]|\\.)*"/)) break
+                    rest = substr(rest, RLENGTH + 1)
+                    quoted = 0
+                } else if (rest ~ /^\/\//) {
+                    break
+                } else if (rest ~ /^\/\*/) {
+                    block = 1
+                    rest = substr(rest, 3)
+                } else if (match(rest, /^(b|c)?r#*"/)) {
+                    raw_end = substr(rest, 1, RLENGTH)
+                    gsub(/[^#]/, "", raw_end)
+                    raw_end = "\"" raw_end
+                    rest = substr(rest, RLENGTH + 1)
+                } else if (match(rest, /^(b|c)?"/)) {
+                    quoted = 1
+                    rest = substr(rest, RLENGTH + 1)
+                } else if (match(rest, /^b?\047(\\u\{[[:xdigit:]_]+\}|\\x[[:xdigit:]][[:xdigit:]]|\\.|[^\\\047])\047/)) {
+                    rest = substr(rest, RLENGTH + 1)
+                } else if (match(rest, /^[[:space:]]+/)) {
+                    rest = substr(rest, RLENGTH + 1)
+                } else {
+                    match(rest, /^(r#)?[[:alpha:]_][[:alnum:]_]*|^[0-9][[:alnum:]_]*|^::|^./)
+                    word = substr(rest, 1, RLENGTH)
+                    rest = substr(rest, RLENGTH + 1)
+                    sub(/^r#/, "", word)
+                    token[++count] = word
+                    source_line[count] = FNR
+                }
+            }
+        }
+        END { check_file() }
+    ' "${kernel_sources[@]}")"
+fi
+if [[ -n "$arch_symbols" ]]; then
+    fail "architecture-specific symbols outside kernel/src/arch/ (rule 8):"
+    echo "$arch_symbols" >&2
+fi
+
+forced_targets="$(git grep --untracked -n -E "^[[:space:]]*(package[[:space:]]*\.[[:space:]]*)?(forced-target|\"forced-target\"|'forced-target')[[:space:]]*=" -- '*Cargo.toml' || true)"
+if [[ -n "$forced_targets" ]]; then
+    fail "forced-target assignments are forbidden. Use default-target."
+    echo "$forced_targets" >&2
 fi
 
 if ((failures > 0)); then

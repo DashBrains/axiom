@@ -1,5 +1,35 @@
 # Axiom status
 
+## M30 kernel architecture interface
+
+Complete. [ADR 0047](adr/0047-kernel-architecture-interface.md) defines
+the target-selected kernel boundary. The x86-64 adapter owns loader entry,
+the boot memory view, machine registers, and platform operations.
+Common code handles boot order, paging policy, syscall validation, and
+fault classes. The current wait record keeps the existing vector.
+
+The freestanding manifests use Cargo `default-target`. The image builder
+uses one selected triple for freestanding builds and artifact paths.
+The layout check covers architecture-only identifiers and rejects
+`forced-target`. Resolver 3 remains in use. The two kernel dependencies
+stay unconditional until ARM64 boot bring-up retests the Cargo gate.
+Both compiled in a dependency probe for the installed
+`aarch64-apple-darwin` target.
+
+On arm64 macOS with QEMU 11.1.2, `tools/ci.sh checks` and
+`tools/ci.sh miri` passed. The `memory`, `user`, and `block` guests passed
+in a scratch copy. `tools/test-serial.sh` and
+`tools/test-serial.sh --release` each passed all 41 cases. The layout
+mutations detected an unsupported architecture, a multiline import,
+a direct architecture symbol, and a `forced-target` assignment.
+The image builder rejected an unsupported target before creating output.
+
+Both release image commands produced a 903,792-byte boot archive equal to
+the one from `d8bb20d`, with SHA-256
+`7c60ee8f74e7ea275951b50e5d05945a73972dcf0f0e5edc411be947a176e220`.
+Ubuntu was not run here. The interactive smoke test is pending. ARM64 boot
+bring-up has not started.
+
 ## M29a kernel interface decisions, part 1
 
 Complete. This is a documentation change. It accepts three records that

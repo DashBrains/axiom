@@ -17,7 +17,6 @@ use alloc::vec::Vec;
 
 use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, SERVICES_SLOT};
 use abi::{AxiomError, Handle, Rights, user};
-use bootloader_api::BootInfo;
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use initramfs::{Archive, ArchiveError};
 use spin::Once;
@@ -25,7 +24,7 @@ use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 
 use crate::arch::paging::UserPage;
 #[cfg(feature = "qemu-test")]
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::filesystem::{self, Namespace};
 use crate::memory::{self, UserMapping, to_usize};
@@ -61,26 +60,10 @@ impl From<AxiomError> for LoadError {
 static RAMDISK: Once<&'static [u8]> = Once::new();
 
 /// Records the boot ramdisk, if any. Runs once, at boot.
-pub(crate) fn init(boot_info: &'static BootInfo) {
-    let (Some(address), length) = (boot_info.ramdisk_addr.into_option(), boot_info.ramdisk_len)
-    else {
-        return;
-    };
-    let Ok(length) = usize::try_from(length) else {
-        return;
-    };
-
-    // SAFETY: the bootloader mapped `[address, address + length)` read/write
-    // in the kernel's half and reports its frames as non-usable, so the frame
-    // allocator never hands them out and the mapping lives as long as the
-    // kernel. The kernel only ever reads it (U10).
-    let ramdisk = unsafe {
-        core::slice::from_raw_parts(
-            core::ptr::with_exposed_provenance(to_usize(address)),
-            length,
-        )
-    };
-    RAMDISK.call_once(|| ramdisk);
+pub(crate) fn init(archive: Option<&'static [u8]>) {
+    if let Some(bytes) = archive {
+        RAMDISK.call_once(|| bytes);
+    }
 }
 
 /// The boot ramdisk: the initramfs archive.

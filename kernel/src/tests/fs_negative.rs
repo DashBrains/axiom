@@ -268,7 +268,11 @@ fn paths(c: &mut Checks, p: &mut Proxy, rw: Handle) {
     for (name, pointer, length) in [
         ("an unmapped path pointer", user::WINDOW_START, 4),
         ("an overflowing path range", u64::MAX - 1, 4),
-        ("a kernel-half path pointer", 0xffff_8000_0000_0000, 4),
+        (
+            "a kernel-half path pointer",
+            crate::arch::testing::KERNEL_TEST_ADDRESS,
+            4,
+        ),
     ] {
         c.check(&format!("{name} is InvalidArgument")).equals(
             p.call(

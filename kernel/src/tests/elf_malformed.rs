@@ -16,7 +16,7 @@ use abi::AxiomError;
 use elf_check::ElfError;
 use initramfs::ArchiveError;
 
-use crate::arch::ring3::UserReturn;
+use crate::arch::user::UserReturn;
 use crate::console::println;
 use crate::filesystem;
 use crate::memory;
@@ -72,7 +72,13 @@ pub(super) fn run() {
     );
     check(
         "segment outside the user window",
-        &|bytes| write_u64(bytes, first_load + 16, 0xffff_8000_0001_0000),
+        &|bytes| {
+            write_u64(
+                bytes,
+                first_load + 16,
+                crate::arch::testing::KERNEL_TEST_ADDRESS + 0x1_0000,
+            )
+        },
         ElfError::OutsideWindow,
     );
     check(

@@ -17,12 +17,12 @@ use spin::Mutex;
 
 use super::frame::{FRAME_SIZE, FrameAllocator};
 use super::{MemoryError, to_usize};
-use crate::arch::paging::{KernelPage, KernelPageTable};
+use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage, KernelPageTable};
 
 /// Virtual base of the heap: the start of the kernel-managed region
-/// (level-4 entry 510), which the bootloader is configured never to use. A
+/// which the boot adapter reserves for kernel mappings. A
 /// collision would still fail with `AlreadyMapped` instead of replacing.
-pub(crate) const HEAP_START: u64 = super::KERNEL_MANAGED_START;
+pub(crate) const HEAP_START: u64 = KERNEL_MANAGED_START;
 /// 4 MiB, mapped once at boot. Sized for the RAM file system's data budget
 /// (`filesystem::LIMITS`, 2 MiB) plus everything else, such as a program's
 /// image while it loads; the file system enforces its own limits well below

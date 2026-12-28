@@ -22,7 +22,7 @@ use abi::AxiomError;
 use object_arena::ObjectId;
 use spin::Mutex;
 
-use crate::arch::ring3::{self, UserEntry, UserReturn};
+use crate::arch::user::{self, UserEntry, UserReturn};
 use crate::process::usermode;
 use crate::{arch, console};
 
@@ -151,8 +151,8 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     // SAFETY: the slot is free, so its ring-0 stack (mapped by
     // `usermode::init` and owned by this thread's `Thread` object) is not in
     // use by any thread.
-    let rsp = unsafe { ring3::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
-    store(&CONTEXTS, slot, rsp);
+    let saved_stack = unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
+    store(&CONTEXTS, slot, saved_stack);
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
     if let Some(flag) = MESSAGE_WAKE.get(slot) {
@@ -436,8 +436,8 @@ fn switch_to_next() -> bool {
     };
     // SAFETY: interrupts are disabled; `save` is the current thread's cell,
     // and `next` holds a stack pointer saved by `switch_context` or prepared
-    // by `prepare_user_stack` for a thread that is not running. RSP0 and CR3
-    // are set for it above.
-    unsafe { ring3::switch_context(save.as_ptr(), next.load(Ordering::Acquire)) };
+    // by `prepare_user_stack` for a thread that is not running. The kernel
+    // entry stack and address space are set for it above.
+    unsafe { user::switch_context(save.as_ptr(), next.load(Ordering::Acquire)) };
     true
 }

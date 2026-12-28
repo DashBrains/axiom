@@ -47,7 +47,7 @@ cited below.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
-  (in `boot/mod.rs`) asks the bootloader to map all physical memory at a dynamic
+  in the x86-64 boot adapter asks the bootloader to map physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
   a normal build uses it (inside `arch::paging`) only to reach page-table
@@ -79,10 +79,10 @@ cited below.
     each new table. Those point at the same lower-level tables, so kernel
     mappings added under existing entries appear everywhere.
   - Once the first address space exists, `map_data_page` refuses to create a
-    new kernel-half level-4 entry (`KernelHalfFrozen`).
+    new kernel-half level-4 entry (`KernelMappingsFrozen`).
   - Address spaces do not receive entry 0 (the bootloader's identity
     mappings) or any other user-half kernel entry.
-  - Checked by the `process` case (`kernel_half_matches`).
+  - Checked by the `process` case (`kernel_mappings_match`).
 - **P7 — Only known roots are activated.** The scheduler loads CR3 only with
   the kernel's own table (for the kernel thread) or the live address space
   of a scheduled thread's process. A process leaves the scheduler before its
@@ -91,7 +91,9 @@ cited below.
   `bad-root` case).
 ## Allocator initialization and failure
 
-- **A1 — Boot order.** `boot::kernel_main` runs `console::init`, then `arch::init`
+- **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
+  map view, physical-memory offset, and archive bytes before heap setup.
+  `boot::kernel_main` then runs `console::init` followed by `arch::init`
   (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `filesystem::init`
   (the empty RAM file system), `objects::init` (which pins the root for its
   boot handle), `usermode::init` (the ring-0 stack pool), and
@@ -666,7 +668,7 @@ and `abi` host tests and the `block`, `shell`, `net`, and `clock` QEMU
 cases check these rules.
 
 - **D1 — Device memory is never RAM.** `memory::mmio::map` refuses ranges
-  that are misaligned, overflow, or overlap any `Usable` or `Bootloader`
+  that are misaligned, overflow, or overlap any `Usable` or `KernelReserved`
   region, so device memory never comes from, or goes to, the frame
   allocator.
   - Mappings are uncached, writable, no-execute, kernel-only, and

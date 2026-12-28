@@ -18,8 +18,8 @@
 
 use abi::{AxiomError, Rights};
 
-use crate::arch::ring3::programs::Program;
-use crate::arch::ring3::{FaultKind, UserReturn};
+use crate::arch::testing::programs::Program;
+use crate::arch::{FaultClass, user::UserReturn};
 use crate::console::println;
 use crate::process::loader::{self, LoadError};
 use crate::process::usermode::UserContext;
@@ -48,14 +48,11 @@ pub(super) fn run() {
         assert_eq!(counts(), baseline, "cycle {cycle}: after a clean exit");
 
         let faulting = UserContext::new().expect("embedded process");
-        let result = faulting.run(Program::InvalidOpcode, [0; 4]);
+        let result = faulting.run(Program::InvalidInstruction, [0; 4]);
         assert!(
             matches!(
                 result,
-                Ok(UserReturn::Faulted {
-                    kind: FaultKind::InvalidOpcode,
-                    ..
-                })
+                Ok(UserReturn::Fault(fault)) if fault.class == FaultClass::InvalidInstruction
             ),
             "cycle {cycle}: {result:?}"
         );
@@ -85,7 +82,7 @@ pub(super) fn run() {
         .entry
         & !0xfff;
     assert_ne!(root_a, root_b);
-    assert!(memory::kernel_half_matches(root_a) && memory::kernel_half_matches(root_b));
+    assert!(memory::kernel_mappings_match(root_a) && memory::kernel_mappings_match(root_b));
     let frame_a = memory::user_frame(root_a, entry_page).expect("mapped in A");
     let frame_b = memory::user_frame(root_b, entry_page).expect("mapped in B");
     assert_ne!(frame_a, frame_b, "user pages are per address space");
