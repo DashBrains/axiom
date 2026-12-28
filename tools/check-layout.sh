@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Enforce the source layout in docs/ARCHITECTURE.md §13, and rule 8
-# (architecture-specific code stays under kernel/src/arch/).
+# Enforce "Source layout" in docs/ARCHITECTURE.md and rule 8 in
+# docs/DEVELOPMENT.md (architecture-specific code stays under kernel/src/arch/).
 #
 # Checks every file Git tracks or would track (untracked files that are not
 # ignored count too, so a misplaced new file fails before it is committed):
@@ -25,13 +25,13 @@ fail() {
 }
 
 # Allowed second-level directories per area (space-separated). Keep in sync
-# with docs/ARCHITECTURE.md §13.
+# with "Source layout" in docs/ARCHITECTURE.md.
 allowed_in() {
     case "$1" in
         kernel) echo "src handle-table object-arena message-queue cmos-rtc" ;;
-        system) echo "supervisor process filesystem networking identity device-manager logging shell utilities" ;;
+        system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
-        runtime) echo "native libc posix linux-compat" ;;
+        runtime) echo "native libc posix" ;;
         sdk) echo "c rust cpp" ;;
         protocols) echo "kernel-abi filesystem device process network" ;;
         tools) echo "boot-image mkinitramfs mkdatadisk mkfatdisk netpeer package-manager debugger" ;;
@@ -53,7 +53,7 @@ contains() {
 readonly top_files="AGENTS.md CLAUDE.md README.md CONTRIBUTING.md SECURITY.md LICENSE LICENSE-APACHE LICENSE-MIT Cargo.toml Cargo.lock rust-toolchain.toml deny.toml about.toml clippy.toml .gitignore .gitattributes atlas.json atlas.lock.json"
 readonly top_dirs=".atlas .cargo .github docs kernel system drivers runtime sdk protocols tools tests"
 readonly kernel_subsystems="arch boot memory scheduler objects capabilities ipc interrupts synchronization syscall process console filesystem devices tests"
-readonly architectures="x86_64 aarch64 riscv64"
+readonly architectures="x86_64 aarch64"
 
 files="$(git ls-files --cached --others --exclude-standard)"
 
@@ -130,7 +130,7 @@ if [[ -n "$arch_leaks" ]]; then
 fi
 
 if ((failures > 0)); then
-    echo "layout: $failures violation(s); see docs/ARCHITECTURE.md §13" >&2
+    echo "layout: $failures violation(s); see 'Source layout' in docs/ARCHITECTURE.md" >&2
     exit 1
 fi
 echo "layout: ok"

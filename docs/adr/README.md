@@ -1,0 +1,68 @@
+# Architecture decision records
+
+An architecture decision record (ADR) explains a choice that future
+maintainers and callers need to understand. It states the rule, why Axiom
+chose it, what it costs, and how to check it. [Axiom design](../DESIGN.md)
+describes the target. [Architecture](../ARCHITECTURE.md) and
+[Invariants](../invariants.md) describe the current implementation.
+
+Write an ADR before changing an architectural boundary, an invariant, or
+a public ABI. This includes a public layout, syscall number, object kind,
+right, or error code that user code already consumes. Record a change to a
+public service protocol or other durable compatibility contract the same
+way. Keep the affected design, architecture, and invariants current with
+the change. See [Development](../DEVELOPMENT.md).
+
+## Template
+
+Use the next unused number and a short subject in the filename. Include:
+
+1. Title, status, and date.
+2. Decision and its scope. Identify any part that is still planned.
+3. Context, reason for the choice, and relevant rejected alternatives.
+4. Consequences, including what a named future change will replace.
+5. Invariants, tests, evidence still needed, and links to earlier decisions.
+
+Use **proposed** for a decision under review, **accepted** for an approved
+decision, and **superseded** for one replaced by a later accepted ADR.
+Link the records in both directions when superseding a decision. Acceptance
+records the choice. Tests and the status log record implementation evidence.
+
+## Active records
+
+| ADR | Decision |
+| --- | --- |
+| [0032](0032-privileged-kernel-and-core-services.md) | Privileged kernel and core services |
+| [0033](0033-kernel-abi-transition.md) | One kernel ABI transition before 1.0 |
+| [0034](0034-architecture-boundary-and-kernel-execution.md) | Target architectures and kernel execution |
+| [0035](0035-boot-artifacts-and-program-validation.md) | Boot artifacts and program validation |
+| [0036](0036-file-authority-and-storage.md) | File authority and storage |
+| [0037](0037-device-access-and-dma.md) | Device access and DMA ownership |
+| [0038](0038-user-space-networking.md) | User-space networking and application protocols |
+| [0039](0039-https-clock-and-entropy.md) | HTTPS authentication, clock, and entropy |
+| [0040](0040-qualification-and-release-evidence.md) | Qualification and release evidence |
+| [0041](0041-editions-and-linux-compatibility.md) | Editions and Linux compatibility |
+| [0042](0042-component-licensing.md) | Licenses by component class |
+
+[Archived records 0001–0031](../archive/adr/README.md) retain their
+numbers and original decisions. The archive index traces them to the
+active records.
+
+## Upcoming records
+
+The [foundations stage](../roadmap.md#stages-toward-10) leaves these
+details for separate ADRs:
+
+- Service wire format and derived encoders.
+- Kernel ABI shape and versioning, including the entry library and the
+  clock call.
+- Memory objects, mappings, page faults during user copy, and pagers.
+- Handle and message contracts, including transfer, readiness, and
+  attribution.
+- Jobs and quotas, revocation, exceptions, and the audit-visible ABI.
+- System manifest and ownership of settings, and service lifecycle.
+- Event log and audit contracts.
+
+The architecture interface, driver-framework license, ARM64 boot path,
+Base-with-Linux package set, SSH account mapping, desktop toolkit, and
+native portals also have decisions left to record.

@@ -6,7 +6,7 @@ This roadmap is a plan under review. It carries no dates, and release numbers ca
 
 ## Current state
 
-Today, Axiom 0.5.3 is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
+Today, [Axiom 0.5.3](status.md#053-today) is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
 
 | Release | Completed work |
 | --- | --- |
@@ -17,6 +17,8 @@ Today, Axiom 0.5.3 is a prototype that boots in QEMU on x86-64 with a serial con
 | [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
 
 ## Stages toward 1.0
+
+See the [design](DESIGN.md) for the target architecture.
 
 | Stage | Name | Scope |
 | --- | --- | --- |

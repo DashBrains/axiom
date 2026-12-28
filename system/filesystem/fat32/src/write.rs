@@ -15,7 +15,7 @@
 //!   marks the entry before freeing clusters. A crash can then leave lost
 //!   clusters, a chain longer than its file's size (refused as `Corrupted`
 //!   by the reader), or a renamed file under both names, but never data
-//!   reached through freed clusters (`docs/adr/0018-*` lists every window).
+//!   reached through freed clusters (ADR 0018 lists every window).
 //! - **Refusals:** anything that would need more clusters than are free is
 //!   `NoSpace` before it changes anything. A corrupt chain is refused, not
 //!   repaired. Renaming or removing an open node is `Busy`. A failed disk

@@ -4,6 +4,12 @@ Rules that kernel code must preserve. Each names the code that enforces it
 and the test that checks it, where one exists. Review this file before
 changing memory, paging, allocation, or interrupt code.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the current system,
+[DEVELOPMENT.md](DEVELOPMENT.md) for development rules and checks,
+[DESIGN.md](DESIGN.md) for long-term direction, [adr/](adr/) for current
+decisions, and [archive/adr/](archive/adr/) for archived ADRs 0001 to 0031
+cited below.
+
 ## Physical frame ownership
 
 - **F1 — Only usable frames are handed out.** `memory::FrameAllocator`
@@ -265,8 +271,8 @@ changing memory, paging, allocation, or interrupt code.
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing a handle never revokes other handles to the same object.
   The boot objects (console, shell task, heap, and the root directory) are
-  held by the kernel table and never destroyed. ARCHITECTURE.md §4 step 5 (revocation) is not
-  implemented.
+  held by the kernel table and never destroyed. Revocation
+  ([DESIGN.md](DESIGN.md#revocation)) is not implemented.
 ## User mode
 
 Established in M7 (ADR 0009). The `user` and `user-negative` QEMU cases and
@@ -375,7 +381,7 @@ and `handles` QEMU cases check these rules.
   (READ to start or wait, ADMIN to configure or delegate), a user parent's
   handle (READ only: wait; ADR 0015), and, while its thread runs, the
   `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
-  running process's own table (rule 5).
+  running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
   the new process on success, or released on failure. This holds for the

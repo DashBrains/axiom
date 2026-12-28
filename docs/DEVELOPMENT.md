@@ -1,0 +1,436 @@
+# Developing Axiom
+
+Read [AGENTS.md](../AGENTS.md) and the latest entry in [status.md](status.md)
+before changing code. [ARCHITECTURE.md](ARCHITECTURE.md) describes the running
+system and its source layout. [DESIGN.md](DESIGN.md) describes the target.
+[invariants.md](invariants.md) records guarantees the code must preserve.
+The [roadmap](roadmap.md) gives the public milestone summary.
+
+## Non-negotiable rules
+
+1. Keep every completed QEMU case and host test green.
+2. Implement only one milestone per run.
+3. Every `unsafe` block has a nearby `SAFETY:` comment naming its invariant.
+4. Validate user pointers, syscall numbers, lengths, handles, ELF fields,
+   device descriptors, packet fields, and on-disk fields before use.
+5. Resolve user-visible handles only through the calling process's handle
+   table. Handle values are identifiers. Never pass raw kernel pointers as
+   authority.
+6. Rights never increase through duplication, transfer, or process creation.
+7. Interrupt, exception, panic, and early-boot paths do not allocate or take
+   locks that normal code can hold when interrupted.
+8. Keep architecture-specific mechanisms under `kernel/src/arch/`, in one
+   directory per architecture and behind narrow interfaces.
+9. Public ABI layouts, syscall numbers, object kinds, rights, and error codes
+   require an ADR to change once user code consumes them.
+10. Optimize after a reproducible benchmark. Prefer the simplest mechanism
+    whose correctness can be tested.
+11. Use a separate data image for disk tests. Never use the UEFI boot image as
+    a writable test filesystem.
+12. Keep co-author trailers and agent or model attribution out of commits.
+
+## Milestone workflow
+
+Milestone briefs are maintained outside this repository. Give the person or
+agent doing the work a brief with the prerequisites, scope, acceptance tests,
+and stop conditions. Start a fresh coding-agent session for a milestone.
+Inspect the code and tests first. Stop and mark the milestone blocked when a
+prerequisite is missing or the brief contradicts the implementation. Do not
+begin another milestone to fill the gap.
+
+Record material boundary and invariant changes in an [ADR](adr/). Give the
+evidence or requirement, alternatives, decision, and verification. Update the
+design, architecture, or invariants that the decision affects. State which
+behavior is proposed and which has been verified.
+
+Document and uphold each unsafe operation's local preconditions. For every
+service protocol, state its version, ownership rules, backpressure,
+cancellation, peer-death handling, and relevant timeouts. Give
+security-sensitive designs a threat model that covers inputs, arithmetic,
+resource exhaustion, DMA, side channels, and confused-deputy risks as
+applicable. Require explicit rights for privileged inspection and define
+how hardened builds can restrict it.
+Run the acceptance and regression checks and record the evidence and remaining
+limits in [status.md](status.md). Mark the next milestone unstarted there.
+
+After acceptance, review the remaining briefs against the evidence and revise
+their scopes before beginning the next milestone. Split work that cannot be
+reviewed and tested independently. Preserve superseded plans in history and
+decision rationale in ADRs. Prepare the version and notes for approval when a
+milestone completes a release horizon.
+
+## Regression checks
+
+Run `tools/ci.sh all` for each milestone. CI runs the same checks in three
+Ubuntu 24.04 jobs:
+
+- `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
+  `shellcheck tools/*.sh`, `cargo metadata --no-deps`, and `cargo deny check`.
+  It runs workspace Clippy with warnings denied for the normal image, each
+  kernel test feature, and all cases together with `lint-all-cases`. It then
+  runs `cargo test --workspace --exclude kernel`, builds the release image,
+  and generates third-party notices against `about.toml`.
+- `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
+  `virtio-net` under Miri. The wrap tests use fewer requests there, and the
+  simulated block disk is smaller.
+- `tools/ci.sh qemu` runs `tools/test-serial.sh`. Cases have guest success
+  and failure criteria and a host timeout.
+
+Also run `tools/test-serial.sh --release` and repeat `tools/ci.sh all` in an
+Ubuntu 24.04 container with the CI packages `qemu-system-x86` and `ovmf`.
+On a Mac, exercise changed scripts through their normal entry points under
+bash 3.2 because CI covers Linux. Boot the normal image with
+`tools/run-qemu.sh`, drive the shell through stdin, and end with `reboot`.
+Record this as an interactive smoke test.
+
+A prior warm-cache run on an Apple M2 Pro took about 25 seconds for checks,
+6 minutes for Miri, and 5 minutes for QEMU. A cold Ubuntu 24.04 container run
+took about 12 minutes for the full set. See the
+[historical status log](archive/status-0.5.md) for the run details.
+
+The serial runner writes a line to stdout as each case finishes:
+
+```text
+RESULT case=NAME result=pass|fail boots=N status=S seconds=T [reason=TEXT]
+```
+
+`boots` counts the boots that ran. `status` is the last QEMU exit status or
+`none` if QEMU never ran. `seconds` is wall time. Failures append the first
+reason with newlines replaced by spaces. The network cases use UDP ports
+47201 for QEMU and 47202 for `netpeer`. Set `AXIOM_NET_PORT` to move the pair
+to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
+for both the test runner and `tools/run-qemu.sh --net`. Use separate
+checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
+within each checkout.
+
+### Adding a QEMU case
+
+1. Add `test-<name> = ["qemu-test"]` in `kernel/Cargo.toml`. Include it in the
+   case count and dispatch in `kernel/src/tests/mod.rs`, plus the feature lists
+   for the syscall proxy and `counts()` if used.
+2. Use `ExitCode::Success` for success (host status 33). Expected fatal cases
+   use the panic path (35). A guest `reboot` under `-no-reboot` exits with 0.
+3. Add the case to `session_table` and `check_case` in `tools/test-serial.sh`.
+   The table selects the image, driver, link, disk, CPU, and description.
+   Later boots use `CASE-N` rows. Interactive cases use `shell_steps` or a
+   dedicated step list that `drive_guest` calls. Use `wait_for_count` for the
+   correct `axiom> ` or `axiom$ ` prompt.
+4. Assert exact lines or counts, with a deterministic timeout. TCG emulates
+   time and every image starts the timer. Keep wall time out of assertions.
+   Prompts have no newline, so a subsequent line can start with one or more
+   prompts. Match it with `^(axiom[$>] )*` before the assertion text.
+5. Update the [README test table](../README.md#automated-qemu-tests). Ensure
+   CI covers the new case. Its Clippy and QEMU steps read the manifest and
+   session table, respectively.
+
+## Cutting a release
+
+1. Update the workspace version in `Cargo.toml` and the lockfile if needed.
+   Add `docs/releases/vX.Y.Z.md` and prepare a `release:` commit for approval.
+2. After approval, land the release commit on `main` and confirm CI passed
+   on that revision. Create an annotated tag there with
+   `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and push it with
+   `git push origin vX.Y.Z`.
+3. The tag triggers `.github/workflows/release.yml`. It checks the tag, version,
+   and notes, runs `tools/ci.sh all` and `tools/test-serial.sh --release`, and
+   publishes the UEFI image, `SHA256SUMS`, `THIRD-PARTY-NOTICES.txt`, and
+   `RUST-LIBRARY-NOTICES.html`. Check that the workflow completed and published
+   all four assets. The shell banner prints the workspace version.
+
+## Engineering notes
+
+These notes cover the implementation through 0.5.3. The
+[0.1 build specification](archive/BUILD_SPEC-0.1.0.md) records earlier lessons.
+
+### Build and tools
+
+- The pinned toolchain is in `rust-toolchain.toml`. Keep per-package feature
+  unification in `.cargo/config.toml` so host-only features stay out of bare
+  metal. Test dependencies can still change target features in a workspace
+  build. Put independent comparisons that need `std` or conflicting features
+  in a host-only crate such as `netpeer`. Run workspace Clippy and tests.
+- Use a `user-<name>` crate with `forced-target = "x86_64-unknown-none"`,
+  `user-runtime`, and `user_runtime::main!`. Its `build.rs` passes
+  `-T link.ld --no-pie -znorelro --strip-all` with `rustc-link-arg-bins`.
+  This makes only the program `ET_EXEC` and keeps the kernel a static PIE.
+  RELRO can share a page with `.bss`, which the loader rejects. Unstripped
+  symbol names hash the checkout path. Bare-metal-only crates use
+  `forced-target` and `test = false` so workspace tests work on ARM64 hosts.
+- Register new programs in the `programs` list in `tools/build-image.sh` and
+  in the README program table. Archive names drop the `user-` prefix.
+  Programs always build in release. Debug programs would consume most of
+  the RAM filesystem's data budget.
+- Build reproducible archives through `tools/build-image.sh`. rustc can
+  translate `/rustc/<commit>/...` panic locations into a machine-local
+  toolchain path when `rust-src` is installed. The target rustflags keep
+  the untranslated form. Recheck the flag after toolchain changes. Cargo's
+  `trim-paths` changed `edit`'s code only on Linux and was rejected.
+- Cargo mixes host triples into build-script and proc-macro crate metadata.
+  Those hashes propagate to dependent symbols and can change rustc's ordering
+  of generic instances. `tools/rustc-stable-metadata.sh` supplies stable
+  metadata for target crates. The image build also remaps cargo-home paths
+  from registry panic locations. Cargo does not fingerprint the wrapper.
+  After editing it, rebuild with a clean `target/x86_64-unknown-none`. If
+  archives differ, compare each program, its strings, and its disassembly.
+- Ring 3 has no x87 or SIMD. AES, GHASH, and SHA-2 use portable backends.
+  Some SIMD paths fail to compile for the soft-float target. Check target
+  disassembly for `xmm`, `ymm`, `pclmul`, `aesenc`, `sha1rnds4`, and
+  `sha256rnds2` when adding a dependency that can select these instructions.
+- On the pinned nightly, `__cpuid` is safe and atomic `fetch_update` is
+  deprecated in favor of `try_update`. Adding an ABI error code can break
+  exhaustive matches such as the editor's error text table. Update callers
+  so each program can choose its message.
+- Keep host scripts compatible with macOS bash 3.2. Avoid `timeout(1)`,
+  associative arrays, fractional `read -t`, and `source <(...)`. Guard empty
+  arrays under `set -u` and use `grep -a` on transcripts. Under
+  `set -euo pipefail`, a no-match `grep` or a pipeline closed early by
+  `head` can stop the script. Handle those expected statuses explicitly.
+  Calling a function in an `||` list suppresses its normal `errexit` behavior.
+- The normal image and `lint-all-cases` check for dead code. Single-case
+  images need a crate-wide `expect(dead_code)` because each leaves dozens
+  of test hooks or production paths unused. The cleanup measured 44 to
+  119 unused items per feature. Per-item feature lists would cover about
+  60 items and would have to track every case.
+- Use a scratch index and `git write-tree` and `git commit-tree` to snapshot
+  uncommitted work for a fresh-clone check without changing the real index.
+  Check available disk space before running the Ubuntu container (about 3 GB).
+  Copy the source and Git metadata without `target/` and install Git for
+  `git ls-files`. Copied target timestamps can fool Cargo into reusing stale
+  artifacts. Compare `sha256sum target/initramfs.img` across hosts and clean
+  up the temporary copy and cargo home after the check.
+
+### Memory, processes, IPC, and the console
+
+- Level-4 entry 0 holds the bootloader's identity mappings, including the
+  GDT and context-switch pages. Leave it untouched. Entry 1 is the user
+  window `[0x80_0000_0000, 0x80_4000_0000)`. Entries 256 through 509 hold
+  the bootloader's dynamic mappings, including the kernel image at
+  `0xffff_8000_0000_0000`, stack and guard, boot info, framebuffer, physical
+  alias, and ramdisk. Entry 510 holds the kernel heap at
+  `0xffff_ff00_0000_0000`, the ring-0 stack pool 1 GiB above it, and the MMIO
+  and DMA windows. The first user address space freezes the kernel half's
+  top-level entries. Map new kernel areas under existing entries or before
+  that point. The kernel's own root never maps user pages.
+- User-reachable exception vectors 0, 1, 3 through 8, 10 through 14, 16, 17,
+  and 19 have handlers that contain ring-3 faults and panic on kernel
+  faults. Only `int 0x80` is a DPL-3 gate. QEMU TCG does not raise #SS on
+  non-canonical stack addresses. QEMU 11.1 raised #GP in the test and 8.2
+  raised #PF. Assert containment across versions. To exercise #SS itself,
+  `test-user-negative` adds a not-present stack segment.
+- Kernel code, including syscalls, runs until an explicit switch point.
+  Block or yield only with locks released. Reap a user thread's ring-0 stack
+  from the kernel thread after switching away. Keep syscall scratch buffers
+  within the 16 KiB kernel stack budget. Current paths use at most two
+  256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
+- Process grants occupy `rdi`, `rsi`, `rdx`, and `rcx`. Argument bytes use
+  `r8` and `r9`. The shells use slot 0 for console and slot 1 for the base
+  directory. The two service endpoints fill the remaining slots.
+  `process::services::Service` lists a service's program, availability,
+  and grants. A new service also needs a way for clients to reach it.
+  Zero-length user buffers skip address validation. An empty Rust slice may
+  have a dangling non-null pointer.
+- Programs use a 64 KiB stack and at most 120 pages of ELF segments including
+  BSS. Count the pages from the program headers. Claim static
+  `user_runtime::Region` storage once. BSS costs pages, while a nonzero
+  static initializer costs file bytes. Preserve the ABI rule when changing
+  stack or program limits. Raising the page limit to 128 would put the
+  `spawn` case's oversize file beyond RamFs's 512 KiB file limit.
+- Large service state belongs in a constant static initialized in place.
+  `Option::insert(value)` and `*self = Self::new()` first build the value
+  on the stack. `netd` uses `Static::new(Service::EMPTY)` and resets a
+  `tcp::Connection` field by field. Measure stack requirements at the
+  greatest allowed path depth. The original HTTPS case hit the user
+  guard page at 16 KiB, failed at 20 KiB, and passed at 24 KiB in that
+  measurement. The later, deeper case failed at 44 KiB and passed at 48 KiB.
+- The foreground child or thread that blocked on console input keeps its
+  claim until reaped or killed. The kernel shell reads nothing while it
+  owns input. Shells handle one line per poll. COM1 initialization clears
+  the UART FIFOs, so wait for the first prompt before sending input.
+  Test ordering with `console::inject_input` because prompt-driven tests
+  hide races. The editor draws immediately when a key produces a message
+  so further keys in the same read do not erase it before display.
+- Transfer copies authority. Close the sender's copy before expecting
+  `PeerClosed` when the receiver closes its copy. An endpoint sent just
+  after connecting can get `Busy` while its peer still sits in the
+  connect queue. Retry briefly, as `nc` does, or make a plain request
+  first. ABI timeouts stay relative even though programs can read ticks.
+- Channel send has no wake for space becoming free. A service with queued
+  output can retry each tick. A blocked cancellation can go unnoticed
+  until another timeout when the service does not read that channel.
+
+### Storage and devices
+
+- Inspect QEMU's `info pci` after OVMF assigns BARs. Keep driver logic in
+  host-tested crates and simulate DMA by physical address. Test each
+  acceptance and rejection. Put QEMU fault hooks behind the driver's
+  `testing` feature. Compare simulated device behavior with QEMU. Early
+  `virtio-net` expected `num_buffers == 1` but QEMU wrote zero without
+  mergeable buffers. The dropped-frame counter exposed it. Keep counters
+  visible in boot diagnostics or the `devices` command.
+- Driver requests use tick deadlines, so start the timer before probing.
+  A block request can stall its caller up to one second. Take leak
+  baselines after initialization, including 10 block DMA pages, 18 NIC
+  DMA pages when attached, and the window page tables. Fill and measure
+  the entire receive pool before draining it to catch a lost re-post.
+  Virtqueue descriptor 0 is valid within a chain. Track chain lengths in
+  driver memory without reading back the device-visible descriptor table.
+- The namespace is `Mounted<RamFs, Fat32<BlockDisk>>`. A node ID's top byte
+  tags the volume. Backends keep it zero. Always resolve paths beneath
+  granted directories. The VFS node interface defaults to `Unsupported`
+  for unimplemented mutations. RamFs caps nodes at 128, data at 2 MiB,
+  file size at 512 KiB, and directory entries at 64. Paths, names, and
+  depth are bounded at 256 bytes, 64 bytes, and 16 components.
+- RamFs reserves fallibly before mutation. Check its tree with
+  `RamFs::check` after filesystem tests. `/bin` occupies space at boot
+  and appears in root listings. Compare usage to that baseline.
+- The filesystem lock order is `FS`, then `BLOCK`. Place large caches on
+  the heap with fallible allocation. An 8 KiB inline cache copied in a
+  debug build double-faulted the boot stack. Indexed listings rescan from
+  the start and cost quadratic time. Cap FAT32 directories at 4,096
+  slots so even a looping directory returns.
+- Test FAT32 with images from the independent `fatfs` implementation and
+  with a disk that panics on out-of-bounds reads. Include invalid entries
+  at chain boundaries. `fatfs` can miscount FSInfo free space, put
+  long-name entries before `.` and `..`, and use the root cluster number
+  instead of 0 in a child's `..`. Compare entries by name and count free
+  space with `fat32`. Accept both root-parent encodings.
+- Sync at explicit `sync`, last close of a written description, namespace
+  changes on `/disk`, and kernel-shell reboot. Closing only logs a sync
+  failure. Call and check `sync` when durability matters. FAT32 refuses
+  unlink or rename of an open node and rename over an open target with
+  `Busy`. RamFs allows open-file unlink and rename.
+- A failed FAT32 write or flush, or `Io` or `Corrupted` after the first
+  change, degrades the volume. An unclean remount is read-only. Refuse
+  mutations there before lookup. For deterministic write failures, use
+  `block::fail_writes` in the test image. Actual device failures can also
+  fail reads, so caches can change where an operation stops. Test truncate
+  to zero and removal of long-name entries directly. Random structural
+  checks missed those paths.
+- Each QEMU case gets an isolated data-disk attachment. Only a case's
+  later boots reuse its writable image. `block` and `shell` use the
+  writable block fixture. FAT cases with mutations use dedicated writable
+  images. The common FAT fixture is built once per run and shared
+  read-only. Its hash must match across hosts. Extra files require a
+  separate disk kind such as `fat-tls`. They change listings and free
+  cluster counts. In nearly full images, never truncate `filler.bin`.
+- OVMF can write `NvVars` onto the first writable FAT volume. Give every
+  boot a fresh variable-store copy with `prepare_firmware_vars`. The
+  template lives beside the code image or comes from `OVMF_VARS`.
+  Firmware maps can change when the QEMU CPU model changes. Assert
+  kernel properties instead of fixed firmware region and frame counts.
+
+### Guest tests and mutation checks
+
+- Use the embedded `proxy` under `ring3::programs` to exercise real ring-3
+  pointers, syscalls, and handles. Hand-written user test code lives there.
+  Proxy `post` starts a blocking call and `finish` collects it. Check
+  `scheduler::state` with a deadline before acting through another proxy
+  or the kernel. Use `ipc::kernel_pair` for paired endpoints and
+  `process::close_in` to end a proxy's child. A lost wake hangs `finish`
+  until the harness's 60-second timeout.
+- `tests::counts` tracks frames in use, user pages, address spaces, live
+  objects by kind, kernel handles, ring-0 stack slots, and filesystem
+  nodes, data, and pins. Compare after each cycle. To test an exhausted
+  arena, insert `Object::Heap` placeholders until one slot remains, then
+  release them. Update `Object`, `Object::kind`, finalization and its
+  bounded release batch, `tests::counts` as appropriate, `ObjectKind::ALL`,
+  the frozen-number test, and the shell's `objects` counters for a new kind.
+- Run actual binaries with `loader::start_program`. For console tests,
+  inject chunks only into an empty ring (255 bytes usable). Poll
+  `process::try_wait` around `scheduler::kernel_yield` with a tick deadline.
+  Check that the program consumed all input. Print a newline after it
+  exits if it may have left a partial line. Check saved files through the
+  proxy and with host `mkfatdisk --list` and `--check` on a writable fixture.
+- Test images start no boot services by default. To test one, call
+  `services::start` and give a proxy its connect endpoint. For programs
+  using slot 3, start both services. Check idleness using the service's
+  process, `process::thread_slot`, and `scheduler::switch_ins`, compared
+  with a busy baseline. To prove a client used an existing service,
+  leave it one stack slot so starting its own would fail. In interactive
+  images the boot services count toward `objects` and `mem`.
+- `case_boots` counts boots. Each session has its own log and
+  `check_case` branch. Interactive sessions can use the `disk` image.
+  Kernel tests use their case image. Between boots, `host_check` checks
+  structural and clean state and `host_lists` checks names and sizes.
+  `drive_session` sends CR-terminated lines. Use `r:TEXT>>KEYS` for raw
+  keys followed by a new occurrence of TEXT, and `q:KEYS` to end a user
+  program. Full-screen programs repeat status text. Use `expect_seen`
+  and account for preceding escape sequences when matching a line.
+- Tests pin the RTC to `2024-02-29T12:00:00,clock=vm`. `date` prints a
+  leap-day timestamp, and RTC and PIT follow guest time even on a busy
+  host. Interactive boots use the host clock. Keep test certificates
+  valid at the pinned date and for interactive tests. `clock-2` boots the
+  same image without RDRAND and checks the unavailable path. For later
+  boots that must not keep a writable disk, select the disk kind before
+  the fallback `keep` rule. Use injected RDRAND failures to test exhausted
+  retries and report paths covered only through injection.
+- Break each newly tested invariant once, check that the test fails,
+  restore the tree, and log the result. A pair of redundant checks can
+  mask a mutation. Check both directions of a count or lifetime rule.
+  Verify the mutation actually matches and changes behavior. A surviving
+  mutation can expose a fixture that never builds the relevant input.
+  A panic can expose an unchecked boundary, as with an HTTP size limit
+  raised past its buffer. Use checked slicing even when a limit applies.
+- Run mutations alone and keep the source stable during side copies and
+  full checks. Search for mutation text and compare the restored archive
+  with a clean build. Assert each scripted replacement matched. Split
+  long runs if the host tool has a timeout. Use a whole-process-group
+  timeout for hangs so the test binary dies with the runner. QEMU once
+  ignored the watchdog's SIGTERM on macOS. Set an outer timeout and
+  investigate logs that stop growing.
+
+### Network tests and clients
+
+- The serial runner uses `prepare_network_args` and the session table to
+  attach the NIC and start `netpeer` before QEMU. Case options include
+  `--lease` and `--dns`. The runner sends a quit frame behind queued data so
+  the peer handles those frames and logs totals. It kills the peer if that
+  send fails. Check `target/test-netpeer-<session>.log` with
+  `expect_peer_lines`. `expect_clean_peer` rejects `bad`, `unexpected`, and
+  `other` lines. Interactive `--net` uses `target/netpeer.log`.
+- OVMF sometimes sends IPv6 neighbor solicitations before the guest
+  resets the NIC. This happens on both Linux and macOS. Neither `romfile=`
+  nor PXE switches stopped it. The peer logs pre-guest foreign frames
+  separately. Repeat new networking cases on Ubuntu.
+- `netpeer` embeds test commands in the guest's own traffic. It handles
+  `axiom:` echo data before returning the echo reply. The ordered dgram
+  link and `netd`'s frame processing ensure earlier frames precede the
+  reply. DNS query names similarly select test responses. When the peer
+  plays multiple hosts, qualify the remote host's log lines and keep
+  the original peer's patterns. Have the peer check destination MACs
+  and ARP next hops since the guest cannot inspect what the peer saw.
+- DHCP, DNS, and TCP use explicit time in host-tested state machines.
+  Keep sending in the service. Malformed fixtures should differ from a
+  valid packet by one defect, so an earlier validation cannot mask the
+  check. Do not retry at or beyond a deadline. Assert counts only where
+  timer order is deterministic. When adding a capability, review tests
+  for the former refusal and preserve the reason for each assertion.
+- Short cases do not exercise long timers. An ARP expiry (60 seconds)
+  coinciding with a transfer exposed a lost TCP window update only in
+  smoke testing. Reproduce with a shorter timer in scratch builds that
+  still allows retransmission. Re-owe segments that could not be sent
+  and have no retransmission timer. A peer that sends must probe a shut
+  window. Accept legal races such as data in flight when a reset arrives.
+- Use real programs against the controlled peer for smoke testing.
+  Treat public Internet runs as interactive evidence. Remote sites
+  fail independently. Drive the serial session with timed CR-terminated
+  input, then Ctrl-A x to quit, under a process-group timeout.
+- Measure actual server behavior with the guest's choices before changing
+  bounds. A host `openssl s_client -showcerts` probe showed the chain length
+  limit firing before issuer validation. A scratch host crate can run
+  the guest library over a `std` socket with trace logging to diagnose
+  record handling. Keep those features outside the workspace.
+- Compile code-size probes with runtime input, including input lengths,
+  and consume their results. Volatile reads and writes kept earlier
+  probes from disappearing under optimization. Confirm this in
+  disassembly. Test the verifier with inputs that exercise each validation
+  step. OpenSSL rounded a requested 2,049-bit key down to 2,048 bits.
+  The fixture uses an 8n+1-bit key made in a scratch crate that
+  `tools/netpeer/certs/make.sh` preserves.
+- Generate and commit the test PKI deliberately. Its random keys would
+  otherwise change fixtures. A host test compares the anchors to `ca.der`.
+  Current test windows run from 2024-01-01 to 2036-01-01. Verify captured
+  public certificate fixtures at their capture time.
+- `fetch` opens `file.part` exclusively, completes the response, renames
+  it over the destination, and syncs. Its error path removes the temporary
+  file when possible. Use the same pattern for downloaded files.

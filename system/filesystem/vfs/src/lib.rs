@@ -2,7 +2,8 @@
 //! path resolution beneath a base directory, open-file descriptions, and one
 //! backend, the bounded in-memory [`RamFs`].
 //!
-//! The layers mirror the eventual service split (ARCHITECTURE §10):
+//! See "Files and channels" in docs/ARCHITECTURE.md for how the kernel
+//! uses these layers:
 //! - [`FileSystem`] is the node protocol a file-system service would speak:
 //!   operations on node ids and single names, never on paths. A backend may
 //!   leave mutating operations unimplemented; they then return
