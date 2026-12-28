@@ -1,0 +1,381 @@
+# ADR 0044: Kernel ABI version, entry library, and the one break
+
+- Status: accepted
+- Date: 2026-12-28
+
+## Decision and scope
+
+The kernel ABI has a version. Each program records the version it was
+built for, and the loader refuses a program it cannot serve. New calls are
+added beside the present 29 calls until one release removes the old ones
+and freezes the rest as version 2.0. From the candidate onward, programs
+reach the new calls only through a library that the kernel supplies.
+
+All of this is planned. The table names the work that builds each part.
+
+| Part | Built by |
+| --- | --- |
+| Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
+| Routing of a foreign program's traps | First static Linux program, Mechanisms stage |
+| Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
+| New source for `time` | Move of the clock to a service, Service boundary stage |
+| Removal of the old calls, version 2.0, freeze | Kernel interface break, Service boundary stage |
+
+[ADR 0033](0033-kernel-abi-transition.md) sets the order of the transition.
+This record adds the rules it left open. The stages are in the
+[roadmap](../roadmap.md).
+
+## Version rules
+
+A version is `major.minor`, two `u16` values, published as constants in
+`protocols/kernel-abi`.
+
+| Version | Meaning |
+| --- | --- |
+| 1.0 | The 29 calls that exist today. They keep their numbers and meaning until the break. |
+| 1.n, n above 0 | 1.0 plus provisional calls. Every change to a provisional call or record raises the minor. A later minor can change or drop it. |
+| Candidate | The first 1.n that is complete for what exists then |
+| 2.0 | The last 1.n without the old calls. Frozen. |
+| 2.n | 2.0 plus additions |
+
+Versions after the candidate may add to it, and may correct it from
+evidence, until 2.0. The break itself adds nothing. The evidence for the
+freeze must come from the last 1.n. If it does not support that version, the
+freeze waits. Release notes mark every provisional call.
+
+### Where a program records its version
+
+The program file carries one ELF note in a `PT_NOTE` segment.
+
+| Offset | Field | Size | Value |
+| --- | --- | --- | --- |
+| 0 | Name size | `u32` | 6 |
+| 4 | Descriptor size | `u32` | 8 |
+| 8 | Type | `u32` | 1 |
+| 12 | Name | 8 bytes | `Axiom`, a zero byte, and two zero bytes of padding |
+| 20 | Major | `u16` | Major version |
+| 22 | Minor | `u16` | Minor version |
+| 24 | Flags | `u32` | 0 |
+
+The ABI crate emits the note, so a program records the version of the crate
+it was built with. A file can hold other notes beside it. The parser follows
+these rules:
+
+- It reads every `PT_NOTE` segment with the alignment that the segment declares,
+  4 or 8. The values 0 and 1 count as 4. Any other value is an error.
+- Offsets count from the start of the segment. Each segment must lie inside the
+  file, and each header, name, and descriptor inside its segment. This also
+  holds for notes that are ignored. Padding after the last descriptor can be
+  missing.
+- A note whose name begins with the five bytes `Axiom` must match the table in
+  every field except the two version numbers, and must lie in a segment with
+  4-byte alignment. Otherwise it is an error.
+- Every other note is ignored.
+
+`elf-check` holds the one parser. The image packer, the kernel's bootstrap,
+and the process loader all use it. The linker scripts of the present programs
+discard every note, so they must keep this one. The packer refuses a program
+without a note, except archived programs it is given by name. A lost note
+therefore stops the build.
+
+### What the loader does
+
+The loader reads the note from the file before it maps anything. A launcher
+that starts a foreign program selects that mode first, and none of these
+rules apply.
+
+| Note | Result |
+| --- | --- |
+| An error under the rules above, or two Axiom notes in the file, also in different segments | `InvalidImage` |
+| No Axiom note | The program is version 1.0. |
+| 1.0, and this kernel has the version 1.0 calls | Accepted |
+| 1.0, and this kernel does not have them | `AbiMismatch` |
+| 1.n with n above 0, and the kernel has the same version | Accepted |
+| 2.n, and the kernel has major 2 and minor n or higher | Accepted |
+| Any other version | `AbiMismatch` |
+
+`AbiMismatch` is error code 21. A refused program creates nothing. The kernel's
+`spawn` returns the code alone, and the kernel prints both versions on the
+console. The process loader that replaces `spawn` returns both versions as
+fields of its failed reply. A runtime built for 1.0 does not know code 21 and
+shows it as `InvalidArgument`.
+
+### Provisional calls before the candidate
+
+Until the candidate, provisional calls use the trap and registers of version 1,
+with numbers from 64 up. Only a program with a 1.n note reaches them. A 1.0
+program gets `InvalidArgument`, as for any unknown number. The candidate removes
+these numbers. A 1.n program may also use the old calls until the break.
+
+## Entry library
+
+`libaxiom-kernel` is a small ELF shared object that is part of the kernel
+image. It has one read-only segment and one executable segment. It has no
+writable data, no relocations, no thread-local storage, and no state.
+
+- **Contract.** The exported symbols are the ABI. Trap instructions,
+  registers, and call numbers are private to the kernel and its library, and
+  can differ between architectures and releases.
+- **Names.** A symbol is `axiom_` plus the operation, such as
+  `axiom_channel_send`. Its ELF symbol version is `AXIOM_PROVISIONAL` before
+  the freeze, `AXIOM_2.0` for the frozen set, and `AXIOM_2.n` for one added in
+  2.n. The ABI crate holds the version name, so the freeze needs a rebuild and
+  no source change. A name never changes meaning. A replacement gets a new
+  name.
+- **Calling.** A function takes up to six integer arguments in the C
+  convention of the architecture. It returns two `u64` values, `status` and
+  `value`, as a C structure. Both supported conventions return that structure
+  in two registers.
+- **Mapping.** The note decides. The kernel maps the whole library into each
+  process whose program was built for the candidate or a later version, at an
+  address it chooses near the top of the native range. No handle to the library
+  exists, so no program can ask for another mapping of it. Unmap and permission
+  changes return `AccessDenied`.
+- **Kernel version.** The library carries the version note above. A program
+  or a loader reads the kernel's version from it.
+- **Static programs.** The first argument register at program entry holds the
+  address of the library's ELF header, see [Program start](#program-start). The
+  runtime uses the dynamic entries `DT_HASH`, `DT_SYMTAB`, `DT_STRTAB`,
+  `DT_VERSYM`, `DT_VERDEF`, and `DT_VERDEFNUM`, checks each name and version, and
+  fills a table of addresses before `main`. If a symbol is missing, the runtime
+  executes an invalid instruction and the program ends with a fault. The version
+  check makes that a defect in the program or the kernel.
+- **Dynamic programs.** They use the same symbols. `DT_SONAME` is
+  `libaxiom-kernel.so.2`.
+
+A trap instruction inside the library's executable segment reaches the new calls.
+One at any other address reaches the numbers of version 1, and after the
+break it raises the invalid instruction fault. The CPU saves the address after
+the trap instruction. The kernel subtracts the length of the instruction and
+checks the result, so the address of the instruction itself decides. The check
+keeps call numbers private. It is not an authority check. Handles and rights
+decide what a call can do.
+
+A process bound for foreign execution has no entry library. None of its
+trap instructions reach a native call. The process decides the route, never the
+instruction. How such a trap is delivered is a separate record.
+
+### Program start
+
+| Program | Argument registers at entry | Entry library |
+| --- | --- | --- |
+| 1.0, and 1.n from before the candidate | The four grants, then the address and length of the argument bytes, as today | None |
+| Built for the candidate or later | First the library's ELF header, then the address of a `StartData` record. The others are 0. | Mapped |
+
+`StartData` is 48 bytes on the new program's stack. It is provisional. The
+record on delegated process control can replace it before the candidate.
+
+| Offset | Field | Size |
+| --- | --- | --- |
+| 0 | Four grants, 0 for each one not given | 4 `Handle` |
+| 32 | Address of the argument bytes | `u64` |
+| 40 | Length of the argument bytes | `u64` |
+
+An archived 1.0 program therefore starts the same way on every release until the
+break. `spawn` fills in either form, whatever the version of its caller.
+
+### Native trap instruction
+
+ARM64 uses `svc #0`. On x86-64 native programs start with `int 0x80`, which
+works today. `syscall` needs a second hand-written entry that switches stacks
+itself, and Axiom needs that entry for Linux programs in any case. No
+measurement on Axiom compares them yet.
+
+The performance work at the end of the Mechanisms stage measures both, using
+an entry that exists only in test builds. The candidate work repeats this
+through the library and decides. If the results are close, Axiom keeps one
+path for native and foreign programs instead of the faster one. The library
+hides the instruction, so the choice changes no program.
+
+## Records, errors, and additions
+
+These rules apply to every new call.
+
+- **Handles.** A handle is an opaque `u64` in every new record, result, and
+  call. The record tables of ADR 0045 and [ADR 0046](0046-handles-and-messages.md)
+  write this type as `Handle`. Until the break the kernel issues only values
+  that fit in 32 bits, so the old calls and records keep working.
+- **Records.** Fields have fixed widths, little-endian order, and natural
+  alignment inside the record. The type is `#[repr(C)]` with no hidden padding.
+  A layout test pins its size and offsets. The kernel copies bytes, so a
+  pointer to a record needs no alignment.
+- **Rights and kinds.** Both are `u32` in records. Present values keep their
+  bits and numbers.
+- **Unknown input.** An unknown right or flag, or a reserved input field that is
+  not zero, returns `InvalidArgument`.
+- **Unknown output.** A program ignores reserved output fields. It keeps the raw
+  number of an unknown kind, right, or error code, and guesses no meaning.
+- **Results.** Status 0 is success. On failure, `value` is 0. Codes 1 to 127
+  mean the call had no effect. Codes 128 and up mean an effect is possible and
+  the caller has to check. The old file calls do not follow this split.
+- **No effect.** In all three records this means no effect that a program can
+  observe, except memory use and which pages are in memory.
+- **Architecture.** Generic records name no register, vector, or page size.
+  Register state, fault detail, and thread-local setup live in
+  `abi::arch::<architecture>`. A program reads the page size from the kernel.
+
+| Change after 2.0 | Class |
+| --- | --- |
+| A new call or record | Addition, new minor |
+| A new object kind, right, flag, or error code, or a use for a reserved field, if every operation that was valid keeps its result and old programs still decode it | Addition, new minor |
+| Anything else, such as a changed size, offset, meaning, or default, a removed call, or a new error for input that used to work | Break, needs a new major |
+
+Numbers of error codes, kinds, and rights are never reused. The break
+renumbers calls only.
+
+## What the break removes
+
+| Version 1 calls | At the break |
+| --- | --- |
+| `open`, `seek`, `truncate`, `stat`, `readdir`, `mkdir`, `unlink`, `rmdir`, `rename`, `sync` | Removed. The filesystem protocol replaces them. |
+| `net_send`, `net_receive`, `net_info` | Removed. The network driver protocol replaces them. |
+| `spawn` | Removed. The process loader replaces it. |
+| `wait` | Removed with its exit record. The process-control calls replace it. |
+| `channel`, `send`, `receive` | Removed. See ADR 0046. |
+| `read`, `write` | Removed. See the console rule below. |
+| `wait_any` | Open, see the table of open decisions. |
+| `exit`, `close`, `duplicate`, `yield`, `sleep`, `ticks`, `time`, `random` | Kept as library functions with private numbers. |
+
+The break also removes the `File`, `Directory`, and `NetDevice` kinds, the
+published trap vector and call numbers, the version 1 entry registers,
+the rule that closing the last process handle ends the process, the build
+switch, and the legacy boot profile.
+
+These error codes retire with the calls that return them. Their numbers stay
+unused.
+
+| Codes | Returned only by |
+| --- | --- |
+| 9 `NotDirectory`, 10 `IsDirectory`, 11 `NotEmpty`, 12 `NoSpace`, 13 `InvalidPath`, 17 `Corrupted` | File calls |
+| 16 `Io` | File and network device calls |
+| 15 `InvalidImage`, 21 `AbiMismatch` | `spawn`. The process loader's protocol has its own outcomes for both. |
+
+There are no compatibility shims. A version 1 program is refused, never
+translated. Until the break, the old kernel code stays behind one build
+switch, and archived version 1.0 programs must keep running on each release.
+The old calls get no new feature. They only
+learn to check and pass on the new right `TRANSFER`, see ADR 0046.
+
+Release notes for each minor list additions and changed provisional calls.
+The notes for 2.0 list every removed call, its replacement, and the steps to
+migrate a program.
+
+**Console.** The general `read` and `write` calls go at the break. The candidate
+has `console_write(console, pointer, length)`, which needs a `Console` handle
+with `WRITE`. It sends all of up to 1,024 bytes to the kernel's serial output and
+returns the length, or it returns an error and sends nothing. There is no call
+to read input. A user-space serial driver supplies input, and ordinary programs
+use channels for both directions.
+
+## Calls that need no handle
+
+A call needs no handle only if it touches the caller's own state, reads one
+of the two clocks, draws random bytes, or creates a new object that is
+charged to the caller. The list is closed. A later record that adds such a
+call must extend it.
+
+| Call | Reason |
+| --- | --- |
+| `exit`, `yield`, `sleep` | Act on the caller |
+| `ticks`, `time`, `random` | Read or draw a value that no other program owns |
+| `channel`, and `channel_create` in ADR 0046 | Create an object |
+| `memory_create`, `address_space_self` in [ADR 0045](0045-memory-objects-and-user-copy.md) | Create an object, or a handle to the caller's own address space |
+
+**`ticks` guarantees** the count of ticks since boot. One tick is 1/100
+second on every architecture, whatever timer the hardware has, because
+service protocols express deadlines in ticks. The count never goes back. If
+one thread reads it and then causes another thread to read it, the second
+value is not smaller, on any CPU. It does not follow changes to the wall
+clock.
+
+**`time` stays a call without a handle** after the clock moves to a service.
+It returns whole seconds of UTC since the Unix epoch, computed by the kernel as
+the monotonic clock plus an offset. The value can jump in either direction, so
+a program never uses it for a deadline. It returns `Unavailable` while no offset
+is set. It also returns `Unavailable` when a policy for a group of programs hides
+the date. No such policy exists yet. Naming the result now makes one an addition.
+
+The kernel sets the offset at boot, as today, until the clock moves to its
+service. The legacy boot profile keeps that until the break. Afterward only the
+time service sets the offset, through a clock object, and the kernel keeps
+the last offset if that service ends.
+
+## Alternatives
+
+| Alternative | Why not |
+| --- | --- |
+| Stable call numbers, as today | They turn registers and trap instructions into a contract on each architecture. |
+| A table of function pointers instead of ELF symbols | Smaller to read for a static program, but a dynamic linker would need a second contract. |
+| A program maps the library through a handle | A second mapping would need its own refusals, and a loader could supply the wrong file. |
+| 32-bit handles for good | A slot is retired after 65,535 uses. With today's 16 slots a process can receive 1,048,560 handles in its life, and then every receive fails. Larger tables only delay that. |
+| A size field at the front of each record | Lets one record grow, but every call must then handle each size it ever had. |
+| Accept any 1.n program with a lower minor | Provisional calls would become promises before they are tested. |
+| Compatibility shims after the break | They would keep the file and network paths in the kernel. |
+| `time` as a request to the time service | Each file time or certificate check would need a grant and a message. The value gives no power over another program. |
+| A kernel call that reads the console | It keeps an input driver, its buffer, and the claim on input in the kernel. |
+
+Zircon also supplies its calls as an ELF library with a symbol contract and
+checks the calling address, see its
+[vDSO document](https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/concepts/kernel/vdso.md).
+Linux gives programs a kernel library with versioned symbols, see
+[vdso(7)](https://man7.org/linux/man-pages/man7/vdso.7.html).
+
+## Consequences
+
+- The page that holds the library and the symbol lookup are a cost for each
+  program. The candidate work records the page count.
+- Every program is rebuilt for each provisional minor and once more for 2.0.
+- Two entry paths exist until the break. Tests must cover both.
+- The limit of 65,535 uses for each handle slot stays until the break. A process
+  that reaches it gets `OutOfMemory`.
+- The rule on published numbers in [Development](../DEVELOPMENT.md) changes at
+  the candidate. From then on it covers symbols, records, kinds, rights, and
+  error codes, not call numbers.
+
+## Open decisions
+
+| Decision | Owner | Deadline |
+| --- | --- | --- |
+| Native trap instruction on x86-64 | Candidate work, from the measurements | In the candidate |
+| Clock object kind, its set call, the range of the offset, when a new offset takes effect, and the policy that hides the date | Wait set and timer record | Before the candidate |
+| Resolution of both clocks, and the clock during system sleep | Wait set and timer record | Before the candidate |
+| `wait_any`, and `channel_wait` of ADR 0046, kept beside wait sets or removed | Wait set and timer record | Before the candidate |
+| Final start data of a program, in place of `StartData` | Delegated process control record | Before the candidate |
+| How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
+
+## Invariants, tests, and evidence
+
+[Invariants](../invariants.md) that change: H1 and H3 for the handle width, U4
+for the entry registers, U6 for traps and unknown calls, U10 and U11 for the
+note check, R1 and R2 for the packer, R3 and R5 for program start, C1 for
+console input, and A1 for the clock at boot.
+
+| Test | Shows |
+| --- | --- |
+| Host tests of the note parser: each row of the loader table, truncation at every byte, and a wrong value in each fixed field | The stated result, and never a fallback to 1.0 for a damaged Axiom note |
+| Host tests of the note parser: a name without its zero byte, an Axiom note in a segment with alignment 8, and two Axiom notes in one segment and in two | `InvalidImage` |
+| Host tests of the note parser: build-id and property notes with alignment 4 and 8 beside a valid Axiom note, and one of them damaged | Accepted, then `InvalidImage` |
+| An archived 1.0 program that uses its first grant, and a candidate program that finds a symbol and uses the same grant, on one kernel | Both work. The first has no library in its address space. |
+| Packing a program without a note | The packer refuses it, and accepts a named archived one |
+| Guest start of programs with no note, 1.0, the exact minor, and a different minor | The accepted and refused cases, with unchanged object counts after a refusal |
+| A call number from 64 up from a 1.0 and a 1.n program | `InvalidArgument` for the first, the call for the second |
+| Layout test per public record | Size and offsets on both architectures |
+| Candidate fixture built outside the source tree | Finds each symbol, reads the kernel's version, and receives each documented error. It runs again, rebuilt, on 2.0. |
+| Unmap, partial unmap, and permission change of the library | `AccessDenied`, and the library still works |
+| Trap from outside the library | Reaches only version 1 before the break, and faults after it |
+| Trap instruction that ends exactly where the executable segment starts, and one that ends exactly where it ends | Outside the library, and inside it |
+| Archived 1.0 programs | Run on each release until the break. Then the loader refuses them and reports both versions. |
+| `time` before and after the offset is set, and after a jump back | `Unavailable`, the set value, and an unaffected `ticks` |
+| `console_write` without `WRITE`, with a bad buffer, and with too many bytes | The stated error and no output |
+
+Before the freeze, the ABI document names the test that exercised each
+frozen guarantee on each architecture.
+
+A compile check on the pinned toolchain confirmed the size and offsets of the
+note and of `StartData`, and that the two-value result uses `rax` and `rdx` on
+`x86_64-unknown-none` and `x0` and `x1` on `aarch64-apple-darwin`. The
+freestanding ARM64 target is unchecked. Nothing else here has been built or run.
+
+This record extends ADR 0033 and [ADR 0035](0035-boot-artifacts-and-program-validation.md).
+It revisits [0007](../archive/adr/0007-abi-and-handle-table.md) and
+[0009](../archive/adr/0009-ring-3-and-syscall-boundary.md).

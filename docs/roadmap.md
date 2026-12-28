@@ -16,7 +16,7 @@ Today, [Axiom 0.5.3](status.md#053-today) is a prototype that boots in QEMU on x
 | [0.4](releases/v0.4.0.md) | Channel IPC, a user-space network service, and HTTP and HTTPS downloads. |
 | [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
 
-The development tree uses [one message format](adr/0043-service-message-format.md) for networking and counting.
+The development tree uses [one message format](adr/0043-service-message-format.md) for networking and counting. ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. None of it is built yet.
 
 ## Stages toward 1.0
 

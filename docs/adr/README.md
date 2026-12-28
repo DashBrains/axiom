@@ -44,6 +44,9 @@ records the choice. Tests and the status log record implementation evidence.
 | [0041](0041-editions-and-linux-compatibility.md) | Editions and Linux compatibility |
 | [0042](0042-component-licensing.md) | Licenses by component class |
 | [0043](0043-service-message-format.md) | Service message format and derived encoders |
+| [0044](0044-kernel-abi-version-and-entry-library.md) | Kernel ABI version, entry library, and the one break |
+| [0045](0045-memory-objects-and-user-copy.md) | Memory objects, mappings, and user copy |
+| [0046](0046-handles-and-messages.md) | Handles and messages |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
@@ -52,14 +55,9 @@ active records.
 ## Upcoming records
 
 The [foundations stage](../roadmap.md#stages-toward-10) leaves these
-details for separate ADRs. The numbers shown are reserved, because this
-work runs in parallel:
+details for separate ADRs. Number 0047 is reserved, because this work runs in
+parallel:
 
-- 0044: kernel ABI shape and versioning, including the entry library and the
-  clock call.
-- 0045: memory objects, mappings, page faults during user copy, and pagers.
-- 0046: handle and message contracts, including transfer, readiness, and
-  attribution.
 - 0047: the interface between the kernel and its architectures.
 - Jobs and quotas, revocation, exceptions, and the audit-visible ABI.
 - System manifest and ownership of settings, and service lifecycle.

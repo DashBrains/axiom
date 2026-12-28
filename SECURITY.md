@@ -16,8 +16,8 @@ The project offers no bug bounty and makes no response-time commitment.
 
 A malicious local program can still stall `netd` or `wcd` by keeping
 a copy of a transferred receive endpoint. Other clients can then wait
-without limit. Until the kernel interface changes, run only programs
-you trust.
+without limit. [ADR 0046](docs/adr/0046-handles-and-messages.md) defines the
+kernel change that ends this. Until it is built, run only programs you trust.
 
 In the development tree, version 2 of both protocols closes a client
 channel when it receives a reply in the request direction. The `netd`
