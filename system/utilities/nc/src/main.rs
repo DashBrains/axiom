@@ -13,16 +13,16 @@
 #![no_main]
 
 use net_protocol::{
-    CONNECT, MAX_MESSAGE, OpenReply, Problem, Request, ResolveReply, Status, VERSION, stream,
+    MAX_MESSAGE, OpenReply, Reply, ReplyError, Request, ResolveReply, Status, VERSION, stream,
 };
 use user_runtime::abi::process::{self, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Start, println};
+use user_runtime::{Out, ServiceRequestError, Start, println};
 
 user_runtime::main!(run);
 
 /// Ticks to wait for the connection (and for a lookup).
-const TIMEOUT: u32 = 500;
+const TIMEOUT: u16 = 500;
 /// How much longer than a timeout to wait for the service's answer.
 const SLACK: u64 = 100;
 /// Ticks to keep retrying data the service has no room for yet.
@@ -39,24 +39,14 @@ struct Arguments<'a> {
 enum Failure {
     /// The service could not be talked to.
     Service(AxiomError),
+    Request(ServiceRequestError),
+    Reply(ReplyError),
     /// The service could not resolve the host.
     Lookup(Status),
     /// The connection was refused or ended in failure.
     Connection(Status),
     /// The connection's channel broke.
     Stream(AxiomError),
-}
-
-/// One reply message from the service.
-struct Reply {
-    bytes: [u8; MAX_MESSAGE],
-    length: usize,
-}
-
-impl Reply {
-    fn bytes(&self) -> &[u8] {
-        self.bytes.get(..self.length).unwrap_or(&[])
-    }
 }
 
 fn run(start: &Start) -> u64 {
@@ -73,10 +63,10 @@ fn run(start: &Start) -> u64 {
         println!(out, "nc: no network service");
         return 1;
     };
-    let control = match user_runtime::connect(network, &[VERSION, CONNECT]) {
+    let control = match user_runtime::connect_service(network, VERSION, SLACK) {
         Ok(control) => control,
         Err(error) => {
-            println!(out, "nc: the network service: {:?}", error);
+            println!(out, "nc: the network service: {}", error);
             return 1;
         }
     };
@@ -138,6 +128,8 @@ fn report(out: &mut Out, failure: &Failure, arguments: &Arguments<'_>) {
     let Arguments { host, port, .. } = *arguments;
 
     match failure {
+        Failure::Request(error) => println!(out, "nc: the network service: {}", error),
+        Failure::Reply(error) => println!(out, "nc: the network service: {}", error),
         Failure::Service(error) => println!(out, "nc: the network service: {:?}", error),
         Failure::Lookup(status) => println!(out, "nc: {}: {}", host, why(*status)),
         Failure::Connection(status) => println!(out, "nc: {} {}: {}", host, port, why(*status)),
@@ -148,6 +140,8 @@ fn report(out: &mut Out, failure: &Failure, arguments: &Arguments<'_>) {
 fn why(status: Status) -> &'static str {
     match status {
         Status::Refused => "connection refused",
+        Status::OutcomeUnknown => "connection outcome unknown",
+        Status::Unsupported => "not supported by the service",
         Status::Reset => "connection reset",
         Status::TimedOut => "timed out",
         Status::Unreachable => "unreachable",
@@ -157,11 +151,7 @@ fn why(status: Status) -> &'static str {
         Status::NoAddress => "no IPv4 address",
         Status::NotConfigured => "no address yet (DHCP)",
         Status::DeviceFailed => "the network device has failed",
-        Status::Ok
-        | Status::BadRequest
-        | Status::Unsupported
-        | Status::ServerFailure
-        | Status::BadResponse => "failed",
+        Status::Ok | Status::BadRequest | Status::ServerFailure | Status::BadResponse => "failed",
     }
 }
 
@@ -172,7 +162,7 @@ fn resolve_host(control: Handle, host: &str) -> Result<[u8; 4], Failure> {
         return Ok(address);
     }
 
-    let reply = resolve(control, host).map_err(Failure::Service)?;
+    let reply = resolve(control, host)?;
     if reply.status != Status::Ok {
         return Err(Failure::Lookup(reply.status));
     }
@@ -197,21 +187,16 @@ fn send_text(connection: Handle, text: &str) -> Result<(), AxiomError> {
     }
     send_data(connection, b"\n")?;
 
-    send_patiently(connection, &[stream::SHUTDOWN])
+    send_patiently(connection, &stream::shutdown())
 }
 
 /// Sends one `DATA` message carrying `data` (at most `MAX_DATA - 1` bytes).
 fn send_data(connection: Handle, data: &[u8]) -> Result<(), AxiomError> {
     let mut message = [0u8; MAX_MESSAGE];
-    let [tag, body @ ..] = &mut message;
-    *tag = stream::DATA;
-    body.get_mut(..data.len())
-        .ok_or(AxiomError::InvalidArgument)?
-        .copy_from_slice(data);
-
-    let sent = message
-        .get(..=data.len())
-        .ok_or(AxiomError::InvalidArgument)?;
+    let length = (stream::Message::Data { bytes: data })
+        .encode(&mut message)
+        .map_err(|_| AxiomError::InvalidArgument)?;
+    let sent = message.get(..length).ok_or(AxiomError::InvalidArgument)?;
 
     send_patiently(connection, sent)
 }
@@ -222,18 +207,16 @@ fn receive_until_close(out: &mut Out, connection: Handle) -> Result<Status, Axio
     let mut message = [0u8; MAX_MESSAGE];
 
     loop {
-        let (length, _) = match user_runtime::receive(connection, &mut message, &mut []) {
+        let (length, count) = match user_runtime::receive_service(connection, &mut message) {
             Ok(received) => received,
-            Err(AxiomError::PeerClosed) => return Ok(Status::Reset),
+            Err(AxiomError::PeerClosed) => return Ok(Status::OutcomeUnknown),
             Err(error) => return Err(error),
         };
-
-        match message.get(..length) {
-            Some([stream::DATA, data @ ..]) => out.put(data),
-            Some(&[stream::CLOSE, code]) => {
-                return Ok(Status::from_code(code).unwrap_or(Status::BadRequest));
-            }
-            _ => return Err(AxiomError::InvalidArgument),
+        let bytes = message.get(..length).unwrap_or(&[]);
+        match stream::Message::from_service(bytes, count, stream::InputState::Open) {
+            Ok(stream::Message::Data { bytes }) => out.put(bytes),
+            Ok(stream::Message::Close { status }) => return Ok(status),
+            Ok(stream::Message::Shutdown) | Err(_) => return Err(AxiomError::InvalidArgument),
         }
     }
 }
@@ -257,55 +240,36 @@ fn grant(handle: Handle) -> Grant {
     }
 }
 
-/// Asks the service and waits for its one reply.
-fn ask(control: Handle, request: Request<'_>, grants: &[Grant]) -> Result<Reply, AxiomError> {
-    let mut message = [0u8; MAX_MESSAGE];
-    let length = request.encode(&mut message);
-    send_request(control, message.get(..length).unwrap_or(&[]), grants)?;
-    user_runtime::wait_any(&[control], u64::from(TIMEOUT) + SLACK)?;
+/// Sends one control request and takes its correlated reply.
+fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Result<T, Failure> {
+    let mut message = [0; MAX_MESSAGE];
+    let length = request
+        .encode(&mut message)
+        .map_err(|_| Failure::Service(AxiomError::InvalidArgument))?;
+    let mut reply = [0; MAX_MESSAGE];
+    let (length, count) = user_runtime::request_service(
+        control,
+        user_runtime::ServiceCall {
+            request: message.get(..length).unwrap_or(&[]),
+            grants,
+            timeout: u64::from(TIMEOUT) + SLACK,
+        },
+        &mut reply,
+    )
+    .map_err(Failure::Request)?;
 
-    let mut bytes = [0u8; MAX_MESSAGE];
-    let (length, _) = user_runtime::receive(control, &mut bytes, &mut [])?;
-
-    Ok(Reply { bytes, length })
+    T::decode(reply.get(..length).unwrap_or(&[]), count).map_err(Failure::Reply)
 }
 
-/// Sends a request, retrying while `Busy` if it carries an endpoint.
-///
-/// Until the service has taken our connect message, our channel's other end
-/// is itself in a queue, and an endpoint cannot be sent to it yet (the
-/// transfer rules, invariant X5).
-fn send_request(control: Handle, request: &[u8], grants: &[Grant]) -> Result<(), AxiomError> {
-    let deadline = user_runtime::ticks() + SLACK;
-
-    loop {
-        match user_runtime::send(control, request, grants) {
-            Err(AxiomError::Busy) if !grants.is_empty() && user_runtime::ticks() < deadline => {
-                user_runtime::sleep(1);
-            }
-            result => return result,
-        }
-    }
-}
-
-fn resolve(control: Handle, name: &str) -> Result<ResolveReply, AxiomError> {
+fn resolve(control: Handle, name: &str) -> Result<ResolveReply, Failure> {
     let request = Request::Resolve {
         timeout: TIMEOUT,
         name: name.as_bytes(),
     };
-    let reply = ask(control, request, &[])?;
-    let bytes = reply.bytes();
-    if let Some(reply) = ResolveReply::decode(bytes) {
-        return Ok(reply);
-    }
-
-    // A refusal carries only a status.
-    net_protocol::reply_status(bytes)
-        .map(|status| ResolveReply::failed(status, Problem::None))
-        .ok_or(AxiomError::InvalidArgument)
+    ask(control, request, &[])
 }
 
-/// Opens a connection to `address`: its channel, or why there is none.
+/// Opens a connection and owns its handle until the service accepts it.
 fn open(control: Handle, address: [u8; 4], port: u16) -> Result<Handle, Failure> {
     let (mine, theirs) = user_runtime::channel().map_err(Failure::Service)?;
     let request = Request::Open {
@@ -313,29 +277,15 @@ fn open(control: Handle, address: [u8; 4], port: u16) -> Result<Handle, Failure>
         port,
         timeout: TIMEOUT,
     };
-
-    let asked = ask(control, request, &[grant(theirs)]);
+    let asked: Result<OpenReply, Failure> = ask(control, request, &[grant(theirs)]);
     user_runtime::close_quietly(theirs);
 
-    match asked.and_then(|reply| open_status(&reply)) {
-        Ok(Status::Ok) => Ok(mine),
-        Ok(status) => {
-            user_runtime::close_quietly(mine);
-            Err(Failure::Connection(status))
-        }
-        Err(error) => {
-            user_runtime::close_quietly(mine);
-            Err(Failure::Service(error))
-        }
-    }
-}
+    let failure = match asked {
+        Ok(reply) if reply.status == Status::Ok => return Ok(mine),
+        Ok(reply) => Failure::Connection(reply.status),
+        Err(failure) => failure,
+    };
+    user_runtime::close_quietly(mine);
 
-/// The status in the service's answer to `OPEN`.
-fn open_status(reply: &Reply) -> Result<Status, AxiomError> {
-    let bytes = reply.bytes();
-
-    OpenReply::decode(bytes)
-        .map(|reply| reply.status)
-        .or_else(|| net_protocol::reply_status(bytes))
-        .ok_or(AxiomError::InvalidArgument)
+    Err(failure)
 }

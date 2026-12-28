@@ -34,8 +34,8 @@
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
-    ArpEntry, ArpState, CONNECT, DropReason, MAX_MESSAGE, PING, PingReply, Request, STATUS, Status,
-    VERSION,
+    ArpEntry, ArpState, DropReason, Hello, HelloStatus, MAX_MESSAGE, PING, PingReply, Reply,
+    Request, STATUS, Status, VERSION,
 };
 
 use crate::devices::net;
@@ -89,12 +89,12 @@ pub(super) fn run() {
 
         arp_and_icmp(&mut c, &mut p, ch);
         malformed(&mut c, &mut p, ch);
-        protocol(&mut c, &mut p, ch);
         let session = Session {
             entry,
             ch,
             directory,
         };
+        protocol(&mut c, &mut p, session);
         not_channels(&mut c, &mut p, session);
         clients(&mut c, &mut p, session);
         device(&mut c, &mut p, ch);
@@ -345,7 +345,8 @@ fn malformed(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     );
 }
 
-fn protocol(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+fn protocol(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { entry, ch, .. } = session;
     let mut long = encode(&Request::Ping {
         to: PEER,
         seq: 1,
@@ -354,23 +355,67 @@ fn protocol(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     });
     long.resize(long.len() + net_protocol::MAX_PING_DATA + 1, 0);
 
-    c.check("requests of another version, short, or too long are refused")
-        .equals(
-            [
-                ask(p, ch, &[2, STATUS]),
-                ask(p, ch, &[VERSION, PING, 10, 0]),
-                ask(p, ch, &long),
-                ask(p, ch, &[VERSION, 42]),
-                ask(p, ch, &[]),
-            ],
-            [
-                Ok(net_protocol::refusal(STATUS, Status::Unsupported).to_vec()),
-                Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
-                Ok(net_protocol::refusal(PING, Status::BadRequest).to_vec()),
-                Ok(net_protocol::refusal(42, Status::BadRequest).to_vec()),
-                Ok(net_protocol::refusal(0, Status::BadRequest).to_vec()),
-            ],
-        );
+    c.check(
+        "correlated requests distinguish bad fields, unknown operations, and HELLO on a client",
+    )
+    .equals(
+        [
+            ask(p, ch, &[2, 0, PING, 10, 0]),
+            ask(p, ch, &long),
+            ask(p, ch, &[2, 0, 42]),
+            ask(p, ch, &Hello::new(VERSION).encode()),
+        ],
+        [
+            Ok([2, 0, 131, Status::BadRequest as u8].to_vec()),
+            Ok([2, 0, 131, Status::BadRequest as u8].to_vec()),
+            Ok([2, 0, 170, Status::Unsupported as u8].to_vec()),
+            Ok([1, 0, 128, Status::BadRequest as u8].to_vec()),
+        ],
+    );
+
+    for (label, bytes) in [
+        ("short correlations close the client", &[][..]),
+        ("zero ids close the client", &[0, 0, STATUS][..]),
+        (
+            "replies sent to the service close the client",
+            &[2, 0, 130, 0][..],
+        ),
+    ] {
+        let channel = connected(p, entry).expect("connect");
+        c.check(label)
+            .equals(ask(p, channel, bytes), Err(AxiomError::PeerClosed));
+        p.close(channel).expect("close");
+    }
+
+    for version in [
+        net_protocol::Version {
+            protocol: 2,
+            ..VERSION
+        },
+        net_protocol::Version {
+            major: VERSION.major + 1,
+            ..VERSION
+        },
+        net_protocol::Version {
+            minor: VERSION.minor + 1,
+            ..VERSION
+        },
+    ] {
+        let channel = crate::tests::netclient::send_hello(p, entry, version).expect("send hello");
+        let hello = crate::tests::netclient::receive_hello(p, channel, Hello::new(version));
+        c.check("an incompatible HELLO returns the service version and closes")
+            .equals(
+                (hello, reply(p, channel)),
+                (
+                    Ok(net_protocol::HelloReply {
+                        status: HelloStatus::Unsupported.into(),
+                        version: VERSION,
+                    }),
+                    Err(AxiomError::PeerClosed),
+                ),
+            );
+        p.close(channel).expect("close");
+    }
 
     let (a, b) = p.channel().expect("channel");
     p.send(ch, &encode(&Request::Status), &[(b, RW)])
@@ -381,7 +426,7 @@ fn protocol(c: &mut Checks, p: &mut Proxy, ch: Handle) {
         .equals(
             (reply(p, ch), reply(p, a).map(|_| ())),
             (
-                Ok(net_protocol::refusal(STATUS, Status::BadRequest).to_vec()),
+                Ok([2, 0, 130, Status::BadRequest as u8].to_vec()),
                 Err(AxiomError::PeerClosed),
             ),
         );
@@ -400,20 +445,39 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
         directory,
     } = session;
 
-    p.send(entry, &[VERSION, CONNECT], &[(directory, Rights::READ)])
-        .expect("send a directory as the endpoint");
+    p.send(
+        entry,
+        &Hello::new(VERSION).encode(),
+        &[(directory, Rights::READ)],
+    )
+    .expect("send a directory as the endpoint");
     c.check("a directory sent to connect stops nothing")
         .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
 
     let (mine, theirs) = p.channel().expect("channel");
-    p.send(entry, &[VERSION, CONNECT], &[(theirs, Rights::WRITE)])
-        .expect("send an endpoint without READ");
+    p.send(
+        entry,
+        &Hello::new(VERSION).encode(),
+        &[(theirs, Rights::WRITE)],
+    )
+    .expect("send an endpoint without READ");
     p.close(theirs).expect("close");
     c.check("an endpoint without READ is refused (closed)")
         .equals(reply(p, mine).map(|_| ()), Err(AxiomError::PeerClosed));
     p.close(mine).expect("close");
 
     c.check("and stops nothing")
+        .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
+
+    // Each answer the service sends to one end arrives at the other, which
+    // is also a client. It must close both instead of answering itself.
+    let (one, other) = p.channel().expect("channel");
+    for end in [one, other] {
+        p.send(entry, &Hello::new(VERSION).encode(), &[(end, RW)])
+            .expect("connect one end");
+        p.close(end).expect("close");
+    }
+    c.check("both ends of one channel as two clients stop nothing")
         .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
 }
 
@@ -454,7 +518,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
     c.check("and the first gets its answer later").equals(
         reply(p, ch)
             .ok()
-            .and_then(|bytes| PingReply::decode(&bytes))
+            .and_then(|bytes| PingReply::decode(&bytes, 0).ok())
             .map(|r| r.status),
         Some(Status::Unreachable),
     );
@@ -467,9 +531,15 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
     for &channel in &more {
         assert!(status(p, channel).device_ok);
     }
-    let seventh = connected(p, entry).expect("connect");
-    c.check("a 5th connection is refused")
-        .equals(reply(p, seventh).map(|_| ()), Err(AxiomError::PeerClosed));
+    let seventh = crate::tests::netclient::send_hello(p, entry, VERSION).expect("connect");
+    let negotiated = crate::tests::netclient::receive_hello(p, seventh, Hello::new(VERSION));
+    c.check("a 5th connection is refused").equals(
+        (
+            negotiated.map(|hello| hello.status),
+            reply(p, seventh).map(|_| ()),
+        ),
+        (Ok(HelloStatus::Busy.into()), Err(AxiomError::PeerClosed)),
+    );
     p.close(seventh).expect("close");
 
     // A client that leaves with a ping in progress cancels it.
@@ -495,13 +565,21 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
 
     // A client that does not read its replies is disconnected.
     let deaf = more.pop().expect("a client");
-    for _ in 0..4 {
-        p.send(deaf, &encode(&Request::Status), &[]).expect("send");
+    for id in 2..6 {
+        let mut bytes = [0; MAX_MESSAGE];
+        let length = Request::Status
+            .encode_for(core::num::NonZeroU16::new(id).expect("nonzero"), &mut bytes)
+            .expect("encode status");
+        p.send(deaf, &bytes[..length], &[]).expect("send");
     }
 
     // Its queue now holds 4 replies; the 5th request's reply has no room.
     idle(20);
-    p.send(deaf, &encode(&Request::Status), &[]).expect("send");
+    let mut bytes = [0; MAX_MESSAGE];
+    let length = Request::Status
+        .encode_for(core::num::NonZeroU16::new(6).expect("nonzero"), &mut bytes)
+        .expect("encode status");
+    p.send(deaf, &bytes[..length], &[]).expect("send");
     idle(20);
     let mut replies = 0;
     let end = loop {

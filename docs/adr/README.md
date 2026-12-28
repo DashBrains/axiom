@@ -43,6 +43,7 @@ records the choice. Tests and the status log record implementation evidence.
 | [0040](0040-qualification-and-release-evidence.md) | Qualification and release evidence |
 | [0041](0041-editions-and-linux-compatibility.md) | Editions and Linux compatibility |
 | [0042](0042-component-licensing.md) | Licenses by component class |
+| [0043](0043-service-message-format.md) | Service message format and derived encoders |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
@@ -54,7 +55,6 @@ The [foundations stage](../roadmap.md#stages-toward-10) leaves these
 details for separate ADRs. The numbers shown are reserved, because this
 work runs in parallel:
 
-- 0043: service wire format and derived encoders.
 - 0044: kernel ABI shape and versioning, including the entry library and the
   clock call.
 - 0045: memory objects, mappings, page faults during user copy, and pagers.

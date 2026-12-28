@@ -41,7 +41,7 @@ use super::low_byte;
 /// The host behind the router (TEST-NET-1).
 const FAR: [u8; 4] = [192, 0, 2, 80];
 const ECHO: u16 = 7;
-const TIMEOUT: u32 = 500;
+const TIMEOUT: u16 = 500;
 
 pub(super) fn run() {
     let baseline = counts();
@@ -129,7 +129,7 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     c.check("2,000 bytes come back from it exactly")
         .equals(echoed == data, true);
 
-    p.send(conn, &[stream::SHUTDOWN], &[]).expect("shutdown");
+    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
     c.check("and it closes cleanly")
         .equals(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");

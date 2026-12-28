@@ -33,7 +33,7 @@ allowed_in() {
         drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native libc posix" ;;
         sdk) echo "c rust cpp" ;;
-        protocols) echo "kernel-abi filesystem device process network" ;;
+        protocols) echo "kernel-abi filesystem device process network wire word-count" ;;
         tools) echo "boot-image mkinitramfs mkdatadisk mkfatdisk netpeer package-manager debugger" ;;
         tests) echo "kernel services compatibility integration" ;;
         *) echo "" ;;

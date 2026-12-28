@@ -18,6 +18,7 @@ test = false
 bench = false
 
 [dependencies]
+word-count = { path = "../../../protocols/word-count" }
 user-runtime = { path = "../../../runtime/native" }
 
 [lints]

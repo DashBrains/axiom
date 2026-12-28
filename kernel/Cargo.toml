@@ -29,8 +29,8 @@ pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
 virtio-core = { path = "../drivers/virtio/core" }
 virtio-net = { path = "../drivers/network/virtio-net" }
-# The network service's protocol, for the network test cases only
-# (the kernel itself never speaks it).
+# Service protocols for guest test cases only.
+word-count = { path = "../protocols/word-count", optional = true }
 net-protocol = { path = "../protocols/network", optional = true }
 # The test data disk fixture, for the `block` case only.
 mkdatadisk = { path = "../tools/mkdatadisk", optional = true }
@@ -71,8 +71,8 @@ test-fat = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-disk = ["qemu-test"]
 test-fat-write = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-edit = ["qemu-test"]
-test-ipc = ["qemu-test"]
-test-services = ["qemu-test"]
+test-ipc = ["qemu-test", "dep:word-count"]
+test-services = ["qemu-test", "dep:word-count"]
 test-net = ["qemu-test", "virtio-net/testing"]
 test-netd = ["qemu-test", "virtio-net/testing", "dep:net-protocol"]
 test-dns = ["qemu-test", "dep:net-protocol"]

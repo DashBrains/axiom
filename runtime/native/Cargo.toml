@@ -17,6 +17,7 @@ doctest = false
 bench = false
 
 [dependencies]
+wire = { path = "../../protocols/wire" }
 abi = { path = "../../protocols/kernel-abi" }
 
 [lints]

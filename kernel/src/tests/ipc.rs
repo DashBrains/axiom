@@ -32,6 +32,8 @@ use abi::channel::{MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
 use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
+use core::num::NonZeroU16;
+use word_count::{Count, Counts, Hello, HelloReply, HelloStatus, UNSUPPORTED, VERSION};
 
 use crate::ipc;
 use crate::objects::{self, Object};
@@ -313,31 +315,53 @@ fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
             .expect("spawn wcd");
         p.close(program).expect("close");
         p.close(service).expect("close");
-        (client, child)
+        let (mine, theirs) = p.channel().expect("client channel");
+        let hello = Hello::new(VERSION);
+        p.send(
+            client,
+            &hello.encode(),
+            &[(theirs, Rights::READ | Rights::WRITE)],
+        )
+        .expect("send hello");
+        p.close(theirs).expect("close");
+        p.close(client).expect("close");
+        let (reply, handles) = p.receive(mine, 64, 0).expect("hello reply");
+        assert_eq!(
+            HelloReply::decode(hello, &reply, handles.len())
+                .expect("decode hello")
+                .status,
+            HelloStatus::Accepted.into(),
+        );
+        (mine, child)
     };
 
+    let count = Count::header(NonZeroU16::new(2).expect("nonzero")).expect("request");
+    let request = count.request_bytes();
     let (client, child) = start(p);
     let file = p
         .open(root, "disk/notes/todo.txt", READ | DUP)
         .expect("open");
-    p.send(client, &[1, 1], &[(file, Rights::READ)])
+    p.send(client, &request, &[(file, Rights::READ)])
         .expect("request");
     let reply = p.receive(client, 64, 0).expect("reply").0;
-    let mut counts = [0u64; 3];
-    let (words, _) = reply[2..].as_chunks::<8>();
-    for (value, &word) in counts.iter_mut().zip(words.iter()) {
-        *value = u64::from_le_bytes(word);
-    }
     c.check("the service counts a transferred file").equals(
-        (reply.len(), reply[0], reply[1], counts),
-        (26, 1, 0, [1, 3, 13]),
+        (reply.len(), Counts::decode(count, &reply, 0)),
+        (
+            Counts::SIZE,
+            Ok(Ok(Counts {
+                lines: 1,
+                words: 3,
+                bytes: 13,
+            })),
+        ),
     );
 
-    p.send(client, &[1, 9], &[]).expect("bad request");
-    c.check("a bad request gets an error reply").equals(
-        p.receive(client, 64, 0).map(|(reply, _)| reply[1]),
-        Ok(u8::try_from(AxiomError::InvalidArgument.code()).expect("an error code fits a byte")),
-    );
+    p.send(client, &[3, 0, 9], &[]).expect("unknown operation");
+    c.check("an unknown operation gets a correlated refusal")
+        .equals(
+            p.receive(client, 64, 0).map(|(reply, _)| reply),
+            Ok([3, 0, 137, UNSUPPORTED].to_vec()),
+        );
 
     p.close(client).expect("close client");
     c.check("the service ends cleanly when its client closes")
@@ -346,7 +370,7 @@ fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
 
     // The client is gone before the reply.
     let (client, child) = start(p);
-    p.send(client, &[1, 1], &[(file, Rights::READ)])
+    p.send(client, &request, &[(file, Rights::READ)])
         .expect("request");
     p.close(client).expect("close client");
     c.check("and when its client is gone before the reply")

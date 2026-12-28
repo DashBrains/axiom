@@ -1,10 +1,22 @@
 use super::*;
 
+fn decode_request(bytes: &[u8], handles: usize) -> Result<Request<'_>, Error> {
+    let (header, body) = RequestHeader::read(bytes)?;
+    Request::decode_body(header, body, handles)
+}
+
+fn reply_bytes<R: Reply>(reply: &R) -> Vec<u8> {
+    let mut bytes = [0; MAX_MESSAGE];
+    let header = serial_header(R::OPERATION).unwrap();
+    let length = reply.encode_for(header, &mut bytes).unwrap();
+    bytes[..length].to_vec()
+}
+
 #[test]
 fn requests_round_trip() {
     let mut out = [0u8; MAX_MESSAGE];
-    let length = Request::Status.encode(&mut out);
-    assert_eq!(Request::decode(&out[..length]), Ok(Request::Status));
+    let length = Request::Status.encode(&mut out).unwrap();
+    assert_eq!(decode_request(&out[..length], 0), Ok(Request::Status));
 
     let data = [7u8; MAX_PING_DATA];
     let ping = Request::Ping {
@@ -13,76 +25,86 @@ fn requests_round_trip() {
         timeout: 300,
         data: &data,
     };
-    let length = ping.encode(&mut out);
-    assert_eq!(length, 12 + MAX_PING_DATA);
-    assert_eq!(Request::decode(&out[..length]), Ok(ping));
-    assert_eq!(&out[..12], &[1, 3, 10, 0, 2, 2, 0x34, 0x12, 44, 1, 0, 0]);
+    let length = ping.encode(&mut out).unwrap();
+    assert_eq!(length, PING_HEADER + MAX_PING_DATA);
+    assert_eq!(decode_request(&out[..length], 0), Ok(ping));
+    assert_eq!(
+        &out[..PING_HEADER],
+        &[2, 0, 3, 10, 0, 2, 2, 0x34, 0x12, 44, 1]
+    );
 }
 
 #[test]
-fn encoding_cuts_off_data_and_names_that_do_not_fit() {
-    let mut out = [0u8; MAX_MESSAGE];
-
-    let data = [7u8; MAX_PING_DATA + 10];
+fn encoding_refuses_data_and_names_that_do_not_fit() {
+    let mut out = [0; MAX_MESSAGE];
+    let data = [7; MAX_PING_DATA + 10];
     let ping = Request::Ping {
         to: [10, 0, 2, 2],
         seq: 1,
         timeout: 10,
         data: &data,
     };
-    let length = ping.encode(&mut out);
-    assert_eq!(length, PING_HEADER + MAX_PING_DATA);
+    assert_eq!(ping.encode(&mut out), Err(Error::TooLong));
 
     let name = [b'a'; MAX_NAME + 10];
     let resolve = Request::Resolve {
         timeout: 10,
         name: &name,
     };
-    let length = resolve.encode(&mut out);
+    assert_eq!(resolve.encode(&mut out), Err(Error::TooLong));
+    let resolve = Request::Resolve {
+        timeout: 10,
+        name: &name[..MAX_NAME],
+    };
+    let length = resolve.encode(&mut out).unwrap();
     assert_eq!(length, RESOLVE_HEADER + MAX_NAME);
-    assert_eq!(length, MAX_MESSAGE);
-    assert_eq!(
-        Request::decode(&out[..length]),
-        Ok(Request::Resolve {
-            timeout: 10,
-            name: &name[..MAX_NAME],
-        })
-    );
+    assert_eq!(length, MAX_MESSAGE - 1);
+    assert_eq!(decode_request(&out[..length], 0), Ok(resolve));
 }
 
 #[test]
 fn malformed_requests_are_refused() {
-    let ping = |timeout: u32, data: usize| {
-        let mut out = vec![1, PING, 10, 0, 2, 2, 1, 0];
+    let ping = |timeout: u16, data: usize| {
+        let mut out = vec![2, 0, PING, 10, 0, 2, 2, 1, 0];
         out.extend_from_slice(&timeout.to_le_bytes());
         out.resize(out.len() + data, 0);
         out
     };
-    assert!(Request::decode(&ping(1, 0)).is_ok());
-    assert!(Request::decode(&ping(MAX_PING_TIMEOUT, MAX_PING_DATA)).is_ok());
+    assert!(decode_request(&ping(1, 0), 0).is_ok());
+    assert!(decode_request(&ping(MAX_PING_TIMEOUT, MAX_PING_DATA), 0).is_ok());
 
-    for bad in [
-        vec![],
-        vec![1],
-        vec![1, STATUS, 0],
-        vec![1, CONNECT],
-        vec![1, 99],
-        vec![1, PING, 10, 0, 2, 2, 1, 0, 1, 0, 0],
-        ping(0, 0),
-        ping(MAX_PING_TIMEOUT + 1, 0),
-        ping(1, MAX_PING_DATA + 1),
+    for (bad, error) in [
+        (vec![], Error::Short),
+        (vec![2], Error::Short),
+        (vec![2, 0, STATUS, 0], Error::Trailing),
+        (vec![2, 0, 1], Error::UnknownTag),
+        (vec![2, 0, 99], Error::UnknownTag),
+        (vec![2, 0, PING, 10, 0, 2, 2, 1, 0, 1], Error::Short),
+        (ping(0, 0), Error::InvalidValue),
+        (ping(MAX_PING_TIMEOUT + 1, 0), Error::InvalidValue),
+        (ping(1, MAX_PING_DATA + 1), Error::TooLong),
     ] {
-        assert_eq!(Request::decode(&bad), Err(Status::BadRequest), "{bad:?}");
+        assert_eq!(decode_request(&bad, 0), Err(error), "{bad:?}");
     }
 
-    assert_eq!(Request::decode(&[2, STATUS]), Err(Status::Unsupported));
-    assert_eq!(op_of(&[2, STATUS]), STATUS);
-    assert_eq!(refusal(PING, Status::BadRequest), [1, PING, 6]);
+    assert_eq!(decode_request(&[2, 0, 0], 0), Err(Error::InvalidValue));
     assert_eq!(
-        reply_status(&refusal(PING, Status::BadRequest)),
-        Some(Status::BadRequest)
+        decode_request(&[2, 0, 130, 0], 0),
+        Err(Error::WrongDirection)
     );
-    assert_eq!(reply_status(&[2, PING, 0]), None);
+    assert_eq!(decode_request(&[0, 0, STATUS], 0), Err(Error::InvalidValue));
+    assert_eq!(decode_request(&[2, 0, STATUS], 1), Err(Error::WrongHandles));
+    let header = serial_header(PING).unwrap();
+    let refused = header.reply_bytes(Status::BadRequest as u8);
+    assert_eq!(refused, [2, 0, 131, 6]);
+    assert_eq!(
+        PingReply::decode(&refused, 0).unwrap().status,
+        Status::BadRequest
+    );
+    assert_eq!(
+        PingReply::decode(&[3, 0, 131, 0], 0),
+        Err(ReplyError::Malformed(Error::WrongReply))
+    );
 }
 
 #[test]
@@ -95,20 +117,26 @@ fn ping_replies_round_trip() {
         length: 32,
         matched: true,
     };
-    assert_eq!(PingReply::decode(&reply.encode()), Some(reply));
+    let encoded = reply_bytes(&reply);
+    assert_eq!(PingReply::decode(&encoded, 0), Ok(reply));
 
-    let failed = PingReply::failed(Status::Unreachable, 9);
-    assert_eq!(PingReply::decode(&failed.encode()), Some(failed));
+    let failed = PingReply::failed(Status::Unreachable, 0);
+    assert_eq!(PingReply::decode(&reply_bytes(&failed), 0), Ok(failed));
 
-    let mut bad = reply.encode();
-    bad[12] = 2;
-    assert_eq!(PingReply::decode(&bad), None);
+    let mut bad = encoded.clone();
+    bad[13] = 2;
+    assert_eq!(
+        PingReply::decode(&bad, 0),
+        Err(ReplyError::Malformed(Error::InvalidValue))
+    );
 
-    bad = reply.encode();
+    bad = encoded.clone();
     bad[2] = 200;
-    assert_eq!(PingReply::decode(&bad), None);
-
-    assert_eq!(PingReply::decode(&reply.encode()[..12]), None);
+    assert_eq!(
+        PingReply::decode(&bad, 0),
+        Err(ReplyError::Malformed(Error::WrongReply))
+    );
+    assert!(PingReply::decode(&encoded[..13], 0).is_err());
 }
 
 #[test]
@@ -149,18 +177,22 @@ fn status_replies_round_trip() {
     };
 
     let mut out = [0u8; MAX_MESSAGE];
-    let length = reply.encode(&mut out);
-    assert_eq!(StatusReply::decode(&out[..length]), Some(reply));
-    assert_eq!(StatusReply::decode(&out[..length - 1]), None);
+    let length = reply
+        .encode_for(serial_header(STATUS).unwrap(), &mut out)
+        .unwrap();
+    assert_eq!(StatusReply::decode(&out[..length], 0), Ok(reply));
+    assert!(StatusReply::decode(&out[..length - 1], 0).is_err());
 
     let mut full = reply;
     full.arp = [arp[0]; MAX_ARP];
-    let length = full.encode(&mut out);
+    let length = full
+        .encode_for(serial_header(STATUS).unwrap(), &mut out)
+        .unwrap();
     assert!(length <= MAX_MESSAGE);
-    assert_eq!(StatusReply::decode(&out[..length]), Some(full));
+    assert_eq!(StatusReply::decode(&out[..length], 0), Ok(full));
 
     out[length - 1] = 9;
-    assert_eq!(StatusReply::decode(&out[..length]), None);
+    assert!(StatusReply::decode(&out[..length], 0).is_err());
 }
 
 #[test]
@@ -194,33 +226,33 @@ fn addresses_parse_strictly() {
 #[test]
 fn config_and_resolve_requests_round_trip_and_are_checked() {
     let mut out = [0u8; MAX_MESSAGE];
-    let length = Request::Config.encode(&mut out);
-    assert_eq!(Request::decode(&out[..length]), Ok(Request::Config));
+    let length = Request::Config.encode(&mut out).unwrap();
+    assert_eq!(decode_request(&out[..length], 0), Ok(Request::Config));
 
     let name = [b'a'; MAX_NAME];
     let resolve = Request::Resolve {
         timeout: 200,
         name: &name,
     };
-    let length = resolve.encode(&mut out);
-    assert_eq!(length, 6 + MAX_NAME);
-    assert_eq!(Request::decode(&out[..length]), Ok(resolve));
+    let length = resolve.encode(&mut out).unwrap();
+    assert_eq!(length, RESOLVE_HEADER + MAX_NAME);
+    assert_eq!(decode_request(&out[..length], 0), Ok(resolve));
 
-    let request = |timeout: u32, name: &[u8]| {
-        let mut out = vec![1, RESOLVE];
+    let request = |timeout: u16, name: &[u8]| {
+        let mut out = vec![2, 0, RESOLVE];
         out.extend_from_slice(&timeout.to_le_bytes());
         out.extend_from_slice(name);
         out
     };
-    for bad in [
-        request(200, b""),
-        request(0, b"x"),
-        request(MAX_PING_TIMEOUT + 1, b"x"),
-        request(200, &[b'a'; MAX_NAME + 1]),
-        vec![1, CONFIG, 0],
-        vec![1, RESOLVE, 1, 0, 0],
+    for (bad, expected) in [
+        (request(200, b""), Error::InvalidValue),
+        (request(0, b"x"), Error::InvalidValue),
+        (request(MAX_PING_TIMEOUT + 1, b"x"), Error::InvalidValue),
+        (request(200, &[b'a'; MAX_NAME + 1]), Error::TooLong),
+        (vec![2, 0, CONFIG, 0], Error::Trailing),
+        (vec![2, 0, RESOLVE, 1, 0], Error::InvalidValue),
     ] {
-        assert_eq!(Request::decode(&bad), Err(Status::BadRequest), "{bad:?}");
+        assert_eq!(decode_request(&bad, 0), Err(expected), "{bad:?}");
     }
 }
 
@@ -233,14 +265,46 @@ fn resolve_and_config_replies_round_trip() {
         cached: true,
         problem: Problem::None,
     };
-    assert_eq!(ResolveReply::decode(&reply.encode()), Some(reply));
+    assert_eq!(ResolveReply::decode(&reply_bytes(&reply), 0), Ok(reply));
 
     let bad = ResolveReply::failed(Status::BadResponse, Problem::Malformed);
-    assert_eq!(ResolveReply::decode(&bad.encode()), Some(bad));
+    assert_eq!(ResolveReply::decode(&reply_bytes(&bad), 0), Ok(bad));
 
-    let mut broken = reply.encode();
-    broken[12] = 9;
-    assert_eq!(ResolveReply::decode(&broken), None);
+    let mut broken = reply_bytes(&reply);
+    assert_eq!(broken.len(), 13);
+    broken.push(Problem::Malformed as u8);
+    assert_eq!(
+        ResolveReply::decode(&broken, 0),
+        Err(ReplyError::Malformed(Error::Trailing))
+    );
+    assert_eq!(
+        ResolveReply::decode(&[2, 0, 133, 11, 0], 0),
+        Err(ReplyError::Malformed(Error::InvalidValue)),
+    );
+    assert_eq!(
+        ResolveReply::decode(&[2, 0, 133, 11, 9], 0),
+        Err(ReplyError::Malformed(Error::InvalidValue)),
+    );
+    let header = serial_header(RESOLVE).unwrap();
+    let mut out = [0; MAX_MESSAGE];
+    let bad_pair = ResolveReply::failed(Status::BadResponse, Problem::None);
+    assert_eq!(
+        bad_pair.encode_for(header, &mut out),
+        Err(Error::InvalidValue)
+    );
+    let bad_success = ResolveReply {
+        problem: Problem::Oversized,
+        ..reply
+    };
+    assert_eq!(
+        bad_success.encode_for(header, &mut out),
+        Err(Error::InvalidValue)
+    );
+    let bad_failure = ResolveReply::failed(Status::TimedOut, Problem::Truncated);
+    assert_eq!(
+        bad_failure.encode_for(header, &mut out),
+        Err(Error::InvalidValue)
+    );
 
     for code in 8..=14 {
         assert_eq!(Status::from_code(code).map(|s| s as u8), Some(code));
@@ -271,13 +335,13 @@ fn resolve_and_config_replies_round_trip() {
         },
         dns_counters,
     };
-    let encoded = config.encode();
+    let encoded = reply_bytes(&config);
     assert!(encoded.len() <= MAX_MESSAGE);
-    assert_eq!(ConfigReply::decode(&encoded), Some(config));
+    assert_eq!(ConfigReply::decode(&encoded, 0), Ok(config));
 
     let mut broken = encoded;
-    broken[3] = 6;
-    assert_eq!(ConfigReply::decode(&broken), None);
+    broken[4] = 6;
+    assert!(ConfigReply::decode(&broken, 0).is_err());
 
     assert!(DhcpState::Renewing.configured() && !DhcpState::Requesting.configured());
 }
@@ -290,21 +354,33 @@ fn open_and_connections_round_trip_and_are_checked() {
         port: 7,
         timeout: 500,
     };
-    let length = open.encode(&mut out);
-    assert_eq!(&out[..length], &[1, OPEN, 10, 0, 2, 2, 7, 0, 0xf4, 1, 0, 0]);
-    assert_eq!(Request::decode(&out[..length]), Ok(open));
+    let length = open.encode(&mut out).unwrap();
+    assert_eq!(&out[..length], &[2, 0, OPEN, 10, 0, 2, 2, 7, 0, 0xf4, 1]);
+    assert_eq!(decode_request(&out[..length], 1), Ok(open));
 
-    let length = Request::Connections.encode(&mut out);
-    assert_eq!(Request::decode(&out[..length]), Ok(Request::Connections));
+    let length = Request::Connections.encode(&mut out).unwrap();
+    assert_eq!(decode_request(&out[..length], 0), Ok(Request::Connections));
 
-    for bad in [
-        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 1, 0, 0],
-        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 1, 0, 0, 0, 0],
-        vec![1, OPEN, 10, 0, 2, 2, 0, 0, 1, 0, 0, 0],
-        vec![1, OPEN, 10, 0, 2, 2, 7, 0, 0, 0, 0, 0],
-        vec![1, CONNECTIONS, 0],
+    for (bad, handles, expected) in [
+        (vec![2, 0, OPEN, 10, 0, 2, 2, 7, 0, 1], 1, Error::Short),
+        (
+            vec![2, 0, OPEN, 10, 0, 2, 2, 7, 0, 1, 0, 0],
+            1,
+            Error::Trailing,
+        ),
+        (
+            vec![2, 0, OPEN, 10, 0, 2, 2, 0, 0, 1, 0],
+            1,
+            Error::InvalidValue,
+        ),
+        (
+            vec![2, 0, OPEN, 10, 0, 2, 2, 7, 0, 0, 0],
+            1,
+            Error::InvalidValue,
+        ),
+        (vec![2, 0, CONNECTIONS, 0], 0, Error::Trailing),
     ] {
-        assert_eq!(Request::decode(&bad), Err(Status::BadRequest), "{bad:?}");
+        assert_eq!(decode_request(&bad, handles), Err(expected), "{bad:?}");
     }
 
     let reply = OpenReply {
@@ -312,39 +388,39 @@ fn open_and_connections_round_trip_and_are_checked() {
         local_port: 49200,
         mss: 1460,
     };
-    assert_eq!(OpenReply::decode(&reply.encode()), Some(reply));
+    assert_eq!(OpenReply::decode(&reply_bytes(&reply), 0), Ok(reply));
+    let failed = OpenReply::failed(Status::Refused);
     assert_eq!(
-        OpenReply::decode(&OpenReply::failed(Status::Refused).encode()).map(|r| r.status),
-        Some(Status::Refused)
+        OpenReply::decode(&reply_bytes(&failed), 0).map(|r| r.status),
+        Ok(Status::Refused)
     );
 
-    let length = Request::Seed.encode(&mut out);
-    assert_eq!(&out[..length], &[1, SEED]);
-    assert_eq!(Request::decode(&out[..length]), Ok(Request::Seed));
-    assert_eq!(Request::decode(&[1, SEED, 0]), Err(Status::BadRequest));
+    let length = Request::Seed.encode(&mut out).unwrap();
+    assert_eq!(&out[..length], &[2, 0, SEED]);
+    assert_eq!(decode_request(&out[..length], 0), Ok(Request::Seed));
+    assert_eq!(decode_request(&[2, 0, SEED, 0], 0), Err(Error::Trailing));
 
     for source in [SeedSource::Entropy, SeedSource::Predictable] {
         let reply = SeedReply { source };
-        assert_eq!(SeedReply::decode(&reply.encode()), Some(reply));
+        assert_eq!(SeedReply::decode(&reply_bytes(&reply), 0), Ok(reply));
     }
     assert_eq!(
-        SeedReply {
+        reply_bytes(&SeedReply {
             source: SeedSource::Entropy
-        }
-        .encode(),
-        [1, SEED, 0, 1]
+        }),
+        [2, 0, 136, 0, 1]
     );
 
     for bad in [
-        &[1, SEED, 0, 0][..],
-        &[1, SEED, 0, 3],
-        &[1, SEED, 0],
-        &[1, SEED, 0, 1, 0],
-        &[1, SEED, 6, 1],
-        &[2, SEED, 0, 1],
-        &[1, STATUS, 0, 1],
+        &[2, 0, 136, 0, 0][..],
+        &[2, 0, 136, 0, 3],
+        &[2, 0, 136, 0],
+        &[2, 0, 136, 0, 1, 0],
+        &[2, 0, 136, 6, 1],
+        &[3, 0, 136, 0, 1],
+        &[2, 0, 130, 0, 1],
     ] {
-        assert_eq!(SeedReply::decode(bad), None, "{bad:?}");
+        assert!(SeedReply::decode(bad, 0).is_err(), "{bad:?}");
     }
 
     assert_eq!(Status::from_code(14), Some(Status::Reset));
@@ -380,43 +456,39 @@ fn connections_replies_round_trip_and_are_checked() {
             }),
         ],
     };
-    let length = connections.encode(&mut out);
-    assert_eq!(ConnectionsReply::decode(&out[..length]), Some(connections));
+    let length = connections
+        .encode_for(serial_header(CONNECTIONS).unwrap(), &mut out)
+        .unwrap();
+    assert_eq!(ConnectionsReply::decode(&out[..length], 0), Ok(connections));
 
     let empty = ConnectionsReply {
         counters: TcpCounters::default(),
         connections: [None; MAX_CONNECTIONS],
     };
-    let length = empty.encode(&mut out);
-    assert_eq!(ConnectionsReply::decode(&out[..length]), Some(empty));
+    let length = empty
+        .encode_for(serial_header(CONNECTIONS).unwrap(), &mut out)
+        .unwrap();
+    assert_eq!(ConnectionsReply::decode(&out[..length], 0), Ok(empty));
 
     out[length - 1] = 3;
-    assert_eq!(ConnectionsReply::decode(&out[..length]), None);
+    assert!(ConnectionsReply::decode(&out[..length], 0).is_err());
 }
 
 #[test]
 fn replies_with_missing_or_extra_bytes_are_refused() {
-    let mut out = [0u8; MAX_MESSAGE];
-
-    let length = StatusReply {
+    let status = reply_bytes(&StatusReply {
         mac: [2; 6],
         address: [10, 0, 2, 15],
         prefix: 24,
         device_ok: true,
         counters: Counters::default(),
         arp: [None; MAX_ARP],
-    }
-    .encode(&mut out);
-    let status = out[..length].to_vec();
-
-    let length = ConnectionsReply {
+    });
+    let connections = reply_bytes(&ConnectionsReply {
         counters: TcpCounters::default(),
         connections: [None; MAX_CONNECTIONS],
-    }
-    .encode(&mut out);
-    let connections = out[..length].to_vec();
-
-    let config = ConfigReply {
+    });
+    let config = reply_bytes(&ConfigReply {
         state: DhcpState::Bound,
         address: [10, 0, 2, 15],
         prefix: 24,
@@ -427,46 +499,40 @@ fn replies_with_missing_or_extra_bytes_are_refused() {
         remaining: 1,
         dhcp: DhcpCounters::default(),
         dns_counters: DnsCounters::default(),
-    }
-    .encode();
+    });
 
     type Decodes = fn(&[u8]) -> bool;
-
     let cases: [(&str, Vec<u8>, Decodes); 7] = [
         (
             "ping",
-            PingReply::failed(Status::TimedOut, 1).encode().to_vec(),
-            |bytes| PingReply::decode(bytes).is_some(),
+            reply_bytes(&PingReply::failed(Status::TimedOut, 0)),
+            |bytes| PingReply::decode(bytes, 0).is_ok(),
         ),
         (
             "resolve",
-            ResolveReply::failed(Status::NotFound, Problem::None)
-                .encode()
-                .to_vec(),
-            |bytes| ResolveReply::decode(bytes).is_some(),
+            reply_bytes(&ResolveReply::failed(Status::NotFound, Problem::None)),
+            |bytes| ResolveReply::decode(bytes, 0).is_ok(),
         ),
         (
             "open",
-            OpenReply::failed(Status::Refused).encode().to_vec(),
-            |bytes| OpenReply::decode(bytes).is_some(),
+            reply_bytes(&OpenReply::failed(Status::Refused)),
+            |bytes| OpenReply::decode(bytes, 0).is_ok(),
         ),
         (
             "seed",
-            SeedReply {
+            reply_bytes(&SeedReply {
                 source: SeedSource::Entropy,
-            }
-            .encode()
-            .to_vec(),
-            |bytes| SeedReply::decode(bytes).is_some(),
+            }),
+            |bytes| SeedReply::decode(bytes, 0).is_ok(),
         ),
         ("status", status, |bytes| {
-            StatusReply::decode(bytes).is_some()
+            StatusReply::decode(bytes, 0).is_ok()
         }),
         ("connections", connections, |bytes| {
-            ConnectionsReply::decode(bytes).is_some()
+            ConnectionsReply::decode(bytes, 0).is_ok()
         }),
-        ("config", config.to_vec(), |bytes| {
-            ConfigReply::decode(bytes).is_some()
+        ("config", config, |bytes| {
+            ConfigReply::decode(bytes, 0).is_ok()
         }),
     ];
 
@@ -485,7 +551,7 @@ fn statuses_describe_themselves() {
     fn is_error<E: core::error::Error>(_: &E) {}
 
     let mut seen = Vec::new();
-    for code in 0..=14 {
+    for &code in Status::CODES {
         let status = Status::from_code(code).unwrap();
         is_error(&status);
 
@@ -497,4 +563,39 @@ fn statuses_describe_themselves() {
     }
 
     assert_eq!(Status::Refused.to_string(), "connection refused");
+}
+
+#[test]
+fn arp_entries_with_an_unreachable_mac_are_refused() {
+    let bytes = [10, 0, 2, 2, 2, 0, 0, 0, 0, 1, 3];
+    assert_eq!(
+        ArpEntry::read(&mut Reader::new(&bytes)),
+        Err(Error::InvalidValue)
+    );
+    let entry = ArpEntry {
+        address: [10, 0, 2, 2],
+        mac: [2, 0, 0, 0, 0, 1],
+        state: ArpState::Failed,
+    };
+    let mut out = [0; 11];
+    assert_eq!(
+        entry.write(&mut Writer::new(&mut out)),
+        Err(Error::InvalidValue)
+    );
+}
+
+#[test]
+fn outcome_text_keeps_unknown_codes() {
+    assert_eq!(
+        Status::Unsupported.to_string(),
+        "not supported by the service"
+    );
+    assert_eq!(
+        ReplyError::Refused(Outcome(42)).to_string(),
+        "request refused (outcome 42)"
+    );
+    assert_eq!(
+        ReplyError::Refused(Outcome(255)).to_string(),
+        "request outcome unknown (outcome 255)"
+    );
 }

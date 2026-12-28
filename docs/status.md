@@ -1,5 +1,61 @@
 # Axiom status
 
+## M28 service wire format
+
+Complete. [ADR 0043](adr/0043-service-message-format.md) defines
+one format for the network and counting services. Their clients now
+negotiate version 2.0 with HELLO and correlate replies on each channel.
+Released version 1 clients and services use different message layouts.
+
+`protocols/wire/` supplies bounded field codecs and the shared headers.
+`protocols/network/` and `protocols/word-count/` each keep a number
+inventory and golden vectors. `runtime/native/` handles HELLO and the
+synchronous request lifecycle. The network and counting service programs,
+utilities, and their guest fixtures use the typed messages. The kernel
+uses the new crates only in test images. No registry dependency was added.
+
+Each service checks handles before work where the kernel supports a
+check. A transferred stream endpoint without `WRITE` may pass the
+waitability check. Its first failed send ends only that connection.
+A failed count after reading some of a file reports an unknown outcome
+because reads advance the shared offset. Closing a TCP stream after
+SHUTDOWN now aborts the connection, including if data or the FIN is still
+queued. A message after SHUTDOWN ends the stream with `BadRequest`.
+
+On macOS with the pinned nightly and QEMU 11.1.2,
+`CARGO_INCREMENTAL=0 tools/ci.sh checks` passed in 38 seconds.
+`cargo test -p wire -p word-count -p net-protocol -p net-stack` passed
+81 tests. The 11 guest cases selected for the review changes passed in
+258 seconds with `AXIOM_NET_PORT=47301` and `CARGO_INCREMENTAL=0`.
+The counting service passed 48 checks and the private instance produced
+`391 1955 100000 disk/big.bin`. The `netd` and `tcp` guests passed
+39 and 27 checks. The TCP guest verified that another client sees the
+surviving connection after the first ends. The `netd` and `services` guests
+also connect both ends of one channel as two clients, and other clients are
+still served.
+
+Scratch mutations verified the original decoder refusal rules and the
+new golden vectors. Each of five field-order changes and two enum
+renumberings failed its intended assertion.
+
+| Program | Starting revision | Final release image |
+| --- | ---: | ---: |
+| `fetch` | 116 | 117 |
+| `netd` | 24 | 25 |
+| `net` | 7 | 8 |
+| `host` | 5 | 6 |
+| `ping` | 5 | 7 |
+| `nc` | 6 | 8 |
+| `wc` | 5 | 6 |
+| `wcd` | 4 | 4 |
+
+The 903,792-byte release boot archive has SHA-256
+`7c60ee8f74e7ea275951b50e5d05945a73972dcf0f0e5edc411be947a176e220`.
+The full 41-case QEMU sweep and 29 Miri driver tests passed before the
+review changes. Release-mode QEMU, the Ubuntu container, the interactive
+smoke test, and hosted CI are pending. No subsequent milestone has started
+here.
+
 ## Editor save message after 0.5.3
 
 Complete. When the storage failed during the final rename of a save, `edit`

@@ -595,11 +595,14 @@ enum FileRequest {
 }
 ```
 
-Each message has one Rust definition, and its encoder and strict decoder are
-derived from it. One wire format covers every service protocol. Each protocol
-carries a version and states what a client sees when a request is cancelled,
-refused, or cut off by a restart. An interface description language can come
-later, when a second language needs one.
+Each message has one Rust definition. [ADR 0043](adr/0043-service-message-format.md)
+defines derived encoders and strict decoders for native channel services.
+The client and service agree on a protocol and version once when they
+connect. Operation outcomes distinguish failures without an effect from
+failures that require the caller to check what happened. Each protocol
+states what a client sees when a request is cancelled, refused, or cut
+off by a restart. A second language can motivate an interface
+description later.
 
 A service cannot automatically access every object belonging to its client.
 The kernel mediates the transfer of explicitly delegated handles and

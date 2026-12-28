@@ -1,7 +1,4 @@
-//! `netd`: the network service. It holds the kernel's frame handle and runs
-//! the protocol layers in user space (`net-stack`: Ethernet, ARP, IPv4,
-//! ICMP, UDP, TCP, and the DHCP and DNS clients), serving clients over
-//! channels (`net-protocol`, version 1).
+//! `netd`: the user-space network service and its channel protocol peers.
 //!
 //! - **Grants:** slot 0 is its end of the connect channel (`READ` and
 //!   `WRITE`), slot 1 the `NetDevice` handle (`READ` and `WRITE`, no
@@ -39,9 +36,9 @@
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use net_protocol::{
-    ArpEntry, CONNECT, ConfigReply, MAX_ARP, MAX_CONNECTIONS, MAX_MESSAGE, MAX_PING_DATA,
-    PingReply, Problem, Request, ResolveReply, SeedReply, SeedSource, Status, StatusReply,
-    TcpCounters, VERSION,
+    ArpEntry, ClientRoom, ConfigReply, Hello, HelloReply, MAX_ARP, MAX_CONNECTIONS, MAX_MESSAGE,
+    MAX_PING_DATA, PingReply, Problem, Reply, Request, RequestHeader, ResolveReply, SeedReply,
+    SeedSource, Status, StatusReply, TcpCounters, VERSION,
 };
 use net_stack::dhcp::{self, Change, Destination};
 use net_stack::dns::{self, Failure, Name, Outcome, Resolver};
@@ -157,6 +154,7 @@ enum Activity {
 #[derive(Clone, Copy)]
 struct Client {
     endpoint: Handle,
+    header: Option<RequestHeader>,
     activity: Activity,
 }
 
@@ -295,7 +293,7 @@ struct Message<'a> {
 struct LookupRequest<'a> {
     client: usize,
     name: &'a [u8],
-    timeout: u32,
+    timeout: u16,
     now: u64,
 }
 
@@ -517,7 +515,7 @@ impl Service {
                     data,
                 };
                 if let Some((index, reply)) = match_ping(&mut self.clients, &echo, now) {
-                    self.reply(index, &reply.encode());
+                    self.reply(index, &reply);
                 }
             }
             Event::Datagram {
@@ -667,7 +665,7 @@ impl Service {
         }
 
         client.activity = Activity::Idle;
-        self.reply(slot, &reply.encode());
+        self.reply(slot, &reply);
     }
 
     /// Takes a connect request on the connect endpoint. False once its
@@ -680,21 +678,29 @@ impl Service {
         };
 
         let received = handles.get(..count).unwrap_or(&[]);
-        let free = self.clients.iter_mut().find(|slot| slot.is_none());
-
-        match (message.get(..length), received, free) {
-            (Some([VERSION, CONNECT]), &[endpoint], Some(slot))
-                if user_runtime::is_waitable(endpoint) =>
-            {
+        let hello = Hello::decode(message.get(..length).unwrap_or(&[]), count);
+        if let (Ok(hello), &[endpoint]) = (hello, received)
+            && user_runtime::is_waitable(endpoint)
+        {
+            let free = self.clients.iter_mut().find(|slot| slot.is_none());
+            let room = if free.is_some() {
+                ClientRoom::Available
+            } else {
+                ClientRoom::Full
+            };
+            let reply = HelloReply::negotiate(hello, VERSION, room);
+            let sent = user_runtime::send(endpoint, &reply.encode(hello), &[]);
+            if let (Ok(()), true, Some(slot)) = (sent, reply.accepted(), free) {
                 *slot = Some(Client {
                     endpoint,
+                    header: None,
                     activity: Activity::Idle,
                 });
+                return true;
             }
-            // Closing it is the refusal: the client sees PeerClosed.
-            _ => close_all(received),
         }
 
+        close_all(received);
         true
     }
 
@@ -722,50 +728,39 @@ impl Service {
 
     /// Answers a client's message, or starts its request.
     fn answer(&mut self, index: usize, message: &Message<'_>) {
-        let decoded = Request::decode(message.bytes);
-
-        // `OPEN` carries exactly one handle: the connection's channel. No
-        // other request carries any.
-        if let (Ok(Request::Open { to, port, timeout }), &[channel]) = (decoded, message.handles) {
-            let open = connections::OpenRequest {
-                client: index,
-                channel,
-                to,
-                port,
-                timeout,
-                now: message.now,
-            };
-            if let Some(reply) = self.start_open(&open) {
-                self.reply(index, &reply.encode());
-            }
+        let Ok((header, body)) = RequestHeader::read(message.bytes) else {
+            close_all(message.handles);
+            self.disconnect(index);
             return;
-        }
+        };
 
-        close_all(message.handles);
-        let request = match decoded {
-            Ok(request)
-                if message.handles.is_empty() && !matches!(request, Request::Open { .. }) =>
-            {
-                request
-            }
-            decoded => {
-                let status = decoded.err().unwrap_or(Status::BadRequest);
-                let operation = net_protocol::op_of(message.bytes);
-                self.reply(index, &net_protocol::refusal(operation, status));
+        let request = Request::decode_body(header, body, message.handles.len());
+        let Some(Some(client)) = self.clients.get_mut(index) else {
+            close_all(message.handles);
+            return;
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                close_all(message.handles);
+                let status = if error == net_protocol::Error::UnknownTag {
+                    Status::Unsupported
+                } else {
+                    Status::BadRequest
+                };
+                if user_runtime::send(client.endpoint, &header.reply_bytes(status as u8), &[])
+                    .is_err()
+                {
+                    self.disconnect(index);
+                }
                 return;
             }
         };
+        client.header = Some(header);
 
         match request {
-            Request::Status => {
-                let mut out = [0u8; MAX_MESSAGE];
-                let length = self.status().encode(&mut out);
-                self.reply(index, out.get(..length).unwrap_or(&[]));
-            }
-            Request::Config => {
-                let reply = self.config(message.now);
-                self.reply(index, &reply.encode());
-            }
+            Request::Status => self.reply(index, &self.status()),
+            Request::Config => self.reply(index, &self.config(message.now)),
             Request::Ping {
                 to,
                 seq,
@@ -800,22 +795,31 @@ impl Service {
                     now: message.now,
                 };
                 if let Some(reply) = self.start_lookup(&lookup) {
-                    self.reply(index, &reply.encode());
+                    self.reply(index, &reply);
                 }
             }
-            Request::Connections => {
-                let mut out = [0u8; MAX_MESSAGE];
-                let length = self.connections_reply().encode(&mut out);
-                self.reply(index, out.get(..length).unwrap_or(&[]));
-            }
-            Request::Seed => {
-                let reply = SeedReply {
+            Request::Connections => self.reply(index, &self.connections_reply()),
+            Request::Seed => self.reply(
+                index,
+                &SeedReply {
                     source: self.seed_source,
-                };
-                self.reply(index, &reply.encode());
+                },
+            ),
+            Request::Open { to, port, timeout } => {
+                if let &[channel] = message.handles {
+                    let open = connections::OpenRequest {
+                        client: index,
+                        channel,
+                        to,
+                        port,
+                        timeout,
+                        now: message.now,
+                    };
+                    if let Some(reply) = self.start_open(&open) {
+                        self.reply(index, &reply);
+                    }
+                }
             }
-            // Started above, with its handle, or refused.
-            Request::Open { .. } => {}
         }
     }
 
@@ -901,7 +905,7 @@ impl Service {
 
         let seq = ping.seq;
         client.activity = Activity::Idle;
-        self.reply(index, &PingReply::failed(status, seq).encode());
+        self.reply(index, &PingReply::failed(status, seq));
     }
 
     /// Time and device state move every request on: timeouts, a failed
@@ -942,7 +946,7 @@ impl Service {
         };
 
         client.activity = Activity::Idle;
-        self.reply(index, &PingReply::failed(status, ping.seq).encode());
+        self.reply(index, &PingReply::failed(status, ping.seq));
     }
 
     /// Checks whether a failed device works again (after a reset by the
@@ -1001,12 +1005,22 @@ impl Service {
 
     /// Sends a reply; a client that is gone or not reading is
     /// disconnected, so it stalls no one else.
-    fn reply(&mut self, index: usize, bytes: &[u8]) {
-        let Some(Some(client)) = self.clients.get(index) else {
+    fn reply<R: Reply>(&mut self, index: usize, reply: &R) {
+        let Some(Some(client)) = self.clients.get_mut(index) else {
             return;
         };
-
-        if user_runtime::send(client.endpoint, bytes, &[]).is_err() {
+        let Some(header) = client.header.take() else {
+            return;
+        };
+        let mut out = [0; MAX_MESSAGE];
+        // An unencodable reply is a service bug. Close rather than send a partial reply.
+        let bytes = reply
+            .encode_for(header, &mut out)
+            .ok()
+            .and_then(|length| out.get(..length));
+        let sent =
+            bytes.is_some_and(|bytes| user_runtime::send(client.endpoint, bytes, &[]).is_ok());
+        if !sent {
             self.disconnect(index);
         }
     }

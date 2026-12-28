@@ -604,6 +604,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   after slot 2), and `sh` passes them on. When a service ends, the kernel
   closes its process and its connect endpoint, so its clients see
   `PeerClosed`. Kernel-test images start none unless a test does.
+- **X8 — The counting and network connect endpoints only accept HELLO.**
+  Requests and replies use correlated ids after negotiation. The service
+  closes an individual client that sends an uncorrelatable or
+  wrong-direction message. It answers correlated requests with invalid
+  fields or handles with `BadRequest` and releases refused handles.
+  [ADR 0043](adr/0043-service-message-format.md) defines the format.
 
 ## Programs and user spawn
 
@@ -771,11 +777,11 @@ host tests check N7.
   one static, never built on the stack. Unsolicited
   ARP messages refresh entries but never create them.
 - **N3 — Every request is answered once, and nothing spins.** The service
-  sends each request exactly one reply, by its deadline at the latest. If
-  the reply cannot be queued, because the client is gone or does not read,
-  the client is dropped without it. A failed device answers
-  requests with `DeviceFailed` and leaves the wait set; it is probed every
-  second, never polled in a loop.
+  attempts one correlated reply for each valid request by its deadline.
+  If the reply cannot be queued, it drops that client. A failed device
+  normally answers `DeviceFailed`. If an interrupted OPEN may have already
+  reached the remote host, it answers `OutcomeUnknown`. The failed device
+  leaves the wait set and the service probes it once a second.
 - **N4 — Configuration and names come only from matching, valid
   answers.**
   - A DHCP reply counts only for the current transaction ID and our
@@ -803,6 +809,9 @@ host tests check N7.
     after all its data. If the device fails, the address is lost, or the
     client's queue is full when the connection is dropped, the channel can
     close without one.
+  - The client sends shutdown at most once and sends no data afterward.
+    The service aborts on a wrong-direction or malformed stream message.
+    A failed send on an endpoint without `WRITE` ends only that connection.
 - **N6 — HTTP responses are untrusted, and a save is whole or absent**
   (M23, ADR 0027).
   - `http-client` parses incrementally under fixed limits: a 4 KiB head,

@@ -1,0 +1,10 @@
+request.hello|0
+request.count|1
+hello.ok|0
+hello.busy|4
+hello.unsupported|7
+reply.ok|0
+reply.read_failed|2
+reply.bad_request|6
+reply.unsupported|7
+reply.outcome_unknown|128

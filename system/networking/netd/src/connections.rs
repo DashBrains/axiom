@@ -87,8 +87,8 @@ pub(super) struct Slot {
     remote: [u8; 4],
     port: u16,
     local_port: u16,
-    /// The client sent `SHUTDOWN`.
-    shut: bool,
+    /// Whether the client may still send data.
+    input: stream::InputState,
     /// Data waits for room in the client's queue.
     blocked: bool,
 }
@@ -104,7 +104,7 @@ impl Slot {
         remote: [0; 4],
         port: 0,
         local_port: 0,
-        shut: false,
+        input: stream::InputState::Open,
         blocked: false,
     };
 
@@ -118,16 +118,16 @@ impl Slot {
         self.remote = open.to;
         self.port = open.port;
         self.local_port = local_port;
-        self.shut = false;
+        self.input = stream::InputState::Open;
         self.blocked = false;
     }
 
-    /// Whether the service waits for the client's data on the channel.
+    /// Watches the client even after SHUTDOWN to catch a late message or close.
     pub(super) fn readable(&self) -> bool {
         self.active
             && self.phase == Phase::Open
-            && !self.shut
-            && self.tcp.send_space() >= stream::MAX_DATA
+            && (self.input == stream::InputState::Finished
+                || self.tcp.send_space() >= stream::MAX_DATA)
     }
 
     pub(super) fn next_deadline(&self) -> Option<u64> {
@@ -228,7 +228,7 @@ pub(super) struct OpenRequest {
     pub(super) channel: Handle,
     pub(super) to: [u8; 4],
     pub(super) port: u16,
-    pub(super) timeout: u32,
+    pub(super) timeout: u16,
     pub(super) now: u64,
 }
 
@@ -388,6 +388,9 @@ impl Service {
         }
 
         self.deliver(id);
+        if !self.connections[id].active {
+            return;
+        }
         self.pump(id, now);
         self.end_if_done(id, now);
     }
@@ -444,20 +447,25 @@ impl Service {
     /// Delivers received data while the client's queue has room.
     fn deliver(&mut self, id: SlotId) {
         let mut message = [0u8; MAX_MESSAGE];
-        if let Some(kind) = message.first_mut() {
-            *kind = stream::DATA;
-        }
+        let mut chunk = [0u8; stream::MAX_DATA];
 
         loop {
             let connection = &mut self.connections[id];
             connection.blocked = false;
 
-            let n = connection.tcp.peek(message.split_at_mut(1).1);
-            if n == 0 {
+            let n = connection.tcp.peek(&mut chunk);
+            let Some(bytes) = chunk.get(..n).filter(|bytes| !bytes.is_empty()) else {
                 return;
-            }
+            };
+            let Some(data) = (stream::Message::Data { bytes })
+                .encode(&mut message)
+                .ok()
+                .and_then(|length| message.get(..length))
+            else {
+                self.abort(id);
+                return;
+            };
 
-            let data = message.get(..1 + n).unwrap_or(&[]);
             match user_runtime::send(connection.channel, data, &[]) {
                 Ok(()) => connection.tcp.consume(n),
                 Err(AxiomError::Busy) => {
@@ -486,13 +494,14 @@ impl Service {
         close_all(handles.get(..count).unwrap_or(&[]));
 
         let connection = &mut self.connections[id];
-        match (message.get(..length), count) {
-            (Some([stream::DATA, data @ ..]), 0) if !data.is_empty() => {
-                connection.tcp.send(data);
+        let bytes = message.get(..length).unwrap_or(&[]);
+        match stream::Message::from_client(bytes, count, connection.input) {
+            Ok(stream::Message::Data { bytes }) => {
+                connection.tcp.send(bytes);
             }
-            (Some([stream::SHUTDOWN]), 0) => {
+            Ok(stream::Message::Shutdown) => {
                 connection.tcp.shutdown();
-                connection.shut = true;
+                connection.input = stream::InputState::Finished;
             }
             _ => {
                 ignore_failure(user_runtime::send(
@@ -520,7 +529,8 @@ impl Service {
             connection.tcp.abort(&mut self.segment);
 
             match connection.phase {
-                Phase::Resolving | Phase::Connecting => self.fail_open(id, status),
+                Phase::Resolving => self.fail_open(id, status),
+                Phase::Connecting => self.fail_open(id, Status::OutcomeUnknown),
                 Phase::Open => {
                     self.end_now(id, status);
                     self.free(id);
@@ -578,12 +588,11 @@ impl Service {
         }
 
         let sent = user_runtime::send(connection.channel, &stream::close(status), &[]);
-        if sent == Err(AxiomError::Busy) {
-            connection.blocked = true;
-            return;
+        match sent {
+            Ok(()) => self.close_channel(id, status),
+            Err(AxiomError::Busy) => connection.blocked = true,
+            Err(_) => self.abort(id),
         }
-
-        self.close_channel(id, status);
     }
 
     /// Like [`Service::end`], but does not wait for room: the `CLOSE` is
@@ -649,7 +658,7 @@ impl Service {
         }
 
         client.activity = Activity::Idle;
-        self.reply(owner, &reply.encode());
+        self.reply(owner, reply);
     }
 
     /// Frees a slot: its port, and its counters into the totals.
@@ -686,11 +695,8 @@ impl Service {
         counters.invalid = self.tcp_retired.invalid;
 
         let mut connections = [None; MAX_CONNECTIONS];
-        for (entry, slot) in connections.iter_mut().zip(self.connections.iter()) {
-            if !slot.active {
-                continue;
-            }
-
+        let active = self.connections.iter().filter(|slot| slot.active);
+        for (entry, slot) in connections.iter_mut().zip(active) {
             let live = slot.tcp.counters();
             counters.retransmissions = counters.retransmissions.wrapping_add(live.retransmissions);
             counters.segments_in = counters.segments_in.wrapping_add(live.segments_in);

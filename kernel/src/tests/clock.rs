@@ -25,7 +25,7 @@
 
 use abi::{AxiomError, syscall, user};
 use alloc::vec::Vec;
-use net_protocol::{SEED, SeedReply, SeedSource, VERSION};
+use net_protocol::{Reply, Request, SeedReply, SeedSource};
 
 use crate::arch;
 use crate::console::println;
@@ -222,11 +222,16 @@ fn seed(c: &mut Checks, want: SeedSource) {
     let entry = services::connect(Service::Network).expect("connect endpoint");
     let (mut net, handles) = Proxy::new(&[(entry, abi::Rights::WRITE)]);
     let channel = connected(&mut net, handles[0]).expect("connect");
-    let reply = ask(&mut net, channel, &[VERSION, SEED]).expect("seed");
+    let reply = ask(
+        &mut net,
+        channel,
+        &crate::tests::netclient::encode(&Request::Seed),
+    )
+    .expect("seed");
 
     c.check("the network service reports where its identifiers come from")
         .equals(
-            SeedReply::decode(&reply).map(|reply| reply.source),
+            SeedReply::decode(&reply, 0).ok().map(|reply| reply.source),
             Some(want),
         );
 
