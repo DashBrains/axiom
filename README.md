@@ -451,6 +451,6 @@ Unless a file or crate states otherwise, Axiom uses these licenses:
 > License, v. 2.0. If a copy of the MPL was not distributed with this
 > file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-These licenses do not cover the Axiom name or logo. Third-party crates keep their own licenses.
+These licenses do not cover the Axiom name or logo. Third-party crates keep their own licenses. `tools/notices.sh` lists them, and each release ships that list.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to contribute and [`SECURITY.md`](SECURITY.md) for reporting security issues.

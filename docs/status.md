@@ -4,14 +4,14 @@
 Complete: one service fix, and third-party notices with each release. No change to the ABI, syscall numbers, on-disk formats, or the message layouts of the wire and service protocols.
 
 - **`netd` denial of service** (`7fd0702`): a client could send a file, a directory, or a channel endpoint without `READ` with `CONNECT` or `OPEN`. `netd` kept it, every later `wait_any` failed, and the service exited. `netd` now polls the handle alone before keeping it. A bad `CONNECT` is closed, and a bad `OPEN` gets `BadRequest`. This is the defect 0.5.2 fixed in `wcd`; the review that found it had named both services, and 0.5.2 missed `netd`. The check is now `user_runtime::is_waitable`, used by both.
-- **Third-party notices:** `tools/notices.sh` writes `THIRD-PARTY-NOTICES.txt` and `RUST-LIBRARY-NOTICES.html`, and the release workflow publishes them beside the image. CI runs the script too, so a license that `about.toml` does not accept fails before a tag. It also reads the bootloader's UEFI stage, which has its own lockfile and which `cargo deny check` does not see. That stage links one MPL-2.0 crate, `ucs2` 0.3.3.
+- **Third-party notices:** `tools/notices.sh` writes `THIRD-PARTY-NOTICES.txt` and `RUST-LIBRARY-NOTICES.html`, and the release workflow publishes them beside the image. CI runs the script too, so a license that `about.toml` does not accept fails before a tag. It also reads the bootloader's UEFI stage, which has its own lockfile and which `cargo deny check` does not see. That stage links one MPL-2.0 crate, `ucs2` 0.3.3. The script adds what cargo-about cannot find: the bootloader's MIT copyright line, the license of its embedded font (`docs/licenses/noto-sans-mono-OFL.txt`), and that of `compiler_builtins`. It fails on a crate without a license file that it does not know.
 - **New tool:** cargo-about 0.9.3 (2026-10-26), from a checksum-pinned release in CI. It is from the authors of cargo-deny and is not a dependency of any crate.
 
 ### Changed
 - `system/networking/netd/src/main.rs`, `connections.rs`, `system/utilities/wcd/src/main.rs`, `runtime/native/src/lib.rs`: the shared check and its two uses in `netd`.
 - `protocols/network/src/lib.rs`: the module docs say how a bad handle is refused.
 - `kernel/src/tests/netd.rs` (29 to 32 checks), `kernel/src/tests/tcp.rs` (20 to 22), `tools/test-serial.sh`.
-- `about.toml`, `tools/notices.sh` (new), `tools/ci.sh`, `tools/check-layout.sh`, `.github/workflows/`, `docs/ARCHITECTURE.md` §13, `CONTRIBUTING.md`.
+- `about.toml`, `tools/notices.sh`, `docs/licenses/` (new), `SECURITY.md`, `tools/ci.sh`, `tools/check-layout.sh`, `.github/workflows/`, `docs/ARCHITECTURE.md` §13, `CONTRIBUTING.md`.
 - `Cargo.toml`, `Cargo.lock`: workspace version 0.5.3; `README.md`, `docs/BUILD_SPEC.md`, `docs/roadmap.md`, `docs/releases/v0.5.3.md` (new), this entry.
 
 ### Verified
@@ -19,11 +19,13 @@ On an Apple M2 Pro (macOS 27.2, QEMU 11.1):
 - `tools/test-serial.sh netd tcp` with the new checks and the old `netd`: both fail, at "a directory sent to connect stops nothing" and "an OPEN with a directory is refused".
 - With the fix, `tools/test-serial.sh netd tcp services` passes, and `tools/test-serial.sh --release` passes 41/41.
 - Clippy with warnings denied for the `netd`, `tcp`, and `services` features, `cargo fmt --all --check`, `shellcheck tools/*.sh`, `tools/check-layout.sh`.
-- `tools/notices.sh` under macOS bash 3.2, also with an empty cargo home: the same notices both times.
+- `tools/notices.sh` under macOS bash 3.2, also with an empty cargo home: the same notices both times. It exits with 1 when a crate without a license file is not in its list.
 - The rest of `tools/ci.sh` runs in GitHub CI on the pull request.
 - **Not run:** the interactive smoke test and the Ubuntu 24.04 container check. GitHub CI covers Ubuntu 24.04.
 
 ### Known limitations
+- One client can still stall `netd` or `wcd` (found in review, not reproduced). `receive` has no form that returns at once, so a client that keeps a copy of the end it gave away can take the message between `wait_any` and `receive`. A client can also connect both ends of one channel, and the service then answers its own refusals while `wait_any` returns the first ready entry. The fixes need a nonblocking `receive` and endpoint identity, which belong to the next ABI. `SECURITY.md` records both.
+- `cargo deny` does not check the UEFI stage's lockfile, which `bootloader` 0.11.17 fixes. That stage links `xmas-elf` 0.8.0 (RUSTSEC-2025-0018, an out-of-bounds read in its hash-table API on a malformed ELF; the stage parses only Axiom's own kernel) and unmaintained or yanked crates.
 - A network device handle passes the check. Receiving a message from it then fails, which drops only that client or connection.
 - Nine entries in the notices are for crates that ship no license file. They show the standard license text with a placeholder for the copyright line.
 
