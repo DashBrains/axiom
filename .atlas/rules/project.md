@@ -65,7 +65,7 @@ Run targeted checks. CI runs the `checks`, `miri`, and `qemu` targets of `tools/
 | `cargo test -p <crate>` | One crate's host tests (`cargo test --workspace --exclude kernel` for all) |
 | `tools/build-image.sh [--release] [--test] [--test-case NAME]` | Release user programs, initramfs, and UEFI image |
 | `tools/test-serial.sh [--release] [CASE...]` | Named or all QEMU cases (`AXIOM_NET_PORT` shifts UDP 47201/47202) |
-| `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image |
+| `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image, third-party notices |
 | `tools/ci.sh miri` / `qemu` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`), all QEMU cases, or full sequence |
 | `tools/run-qemu.sh [--release] [--keep-disk] [--net \| --internet]` | Interactive QEMU boot (not a deterministic check) |
 

@@ -51,18 +51,20 @@ active records.
 ## Upcoming records
 
 The [foundations stage](../roadmap.md#stages-toward-10) leaves these
-details for separate ADRs:
+details for separate ADRs. The numbers shown are reserved, because this
+work runs in parallel:
 
-- Service wire format and derived encoders.
-- Kernel ABI shape and versioning, including the entry library and the
+- 0043: service wire format and derived encoders.
+- 0044: kernel ABI shape and versioning, including the entry library and the
   clock call.
-- Memory objects, mappings, page faults during user copy, and pagers.
-- Handle and message contracts, including transfer, readiness, and
+- 0045: memory objects, mappings, page faults during user copy, and pagers.
+- 0046: handle and message contracts, including transfer, readiness, and
   attribution.
+- 0047: the interface between the kernel and its architectures.
 - Jobs and quotas, revocation, exceptions, and the audit-visible ABI.
 - System manifest and ownership of settings, and service lifecycle.
 - Event log and audit contracts.
 
-The architecture interface, driver-framework license, ARM64 boot path,
+The driver-framework license, ARM64 boot path,
 Base-with-Linux package set, SSH account mapping, desktop toolkit, and
 native portals also have decisions left to record.

@@ -36,7 +36,9 @@ Putting compatibility inside the Axiom kernel would expand privileged
 policy and tie it to Linux behavior. Keeping the handlers independent
 of syscall transport lets the project compare modes without rewriting
 the service. Independent environments give each service group or desktop
-user a separate authority boundary.
+user a separate authority boundary. A lighter mode in which environments
+share a service process would be a weaker guarantee, and Axiom must label it
+as one.
 
 ## Consequences
 
@@ -45,6 +47,8 @@ rollback precede the full Linux service. Base can qualify without Linux.
 Server and Desktop have separate workflow gates. A browser used to qualify
 Desktop must keep its sandbox enabled. The SSH login mapping, the
 Linux GUI bridge choice, and the Base-with-Linux package set remain open.
+The bridge is chosen after the same workload has run over both X11 and
+Wayland.
 
 ## Evidence
 
