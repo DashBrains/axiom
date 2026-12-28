@@ -25,8 +25,8 @@ See the [design](DESIGN.md) for the target architecture.
 | 0 | Foundations | Define every service message once, record the design decisions for the new kernel interface, achieve a first ARM64 boot, and display panic messages on screen. |
 | 1 | Mechanisms | Add shared memory, threads, several CPUs, device access from user space, and a first static Linux program to test the design. |
 | 2 | Service boundary | Move drivers, filesystems, and process loading out of the kernel, limit device memory access with an IOMMU, add paging, then change the kernel interface once and freeze it. |
-| 3 | Safe to keep | Add ext4-compatible storage with snapshots, NVMe and SATA disks, USB keyboards and storage, accounts, IPv6, an installer, updates with rollback, recovery, and local backup. |
-| 4 | Linux and Server | Build a user-space Linux service with Alpine Linux packages to run nginx, SSH, a firewall, PostgreSQL, and Ruby on Rails. |
+| 3 | Safe to keep | Add ext4-compatible storage with snapshots, NVMe and SATA disks, USB keyboards and storage, accounts, IPv6, an installer, updates with rollback, recovery, local backup, and export of the audit trail to another machine. |
+| 4 | Linux and Server | Build a user-space Linux service with Alpine Linux packages to run nginx, SSH, a firewall, PostgreSQL, and Ruby on Rails. Add swap, handling of low memory, and basic debugging of Linux programs. |
 | 5 | Desktop | Build Axiom's own display service and compositor with Linux apps in windows, a sandboxed browser, everyday applications, sound, and software-rendered games. |
 | 6 | Hardware, ARM64 and trust | Add USB hubs and hotplug, more device drivers, power management, Server and Desktop on ARM64, verified boot, and disk encryption. |
 | 7 | Qualify 1.0 | Test every 1.0 feature, execute long runs and fault tests, and complete a security review. |
@@ -41,6 +41,13 @@ Axiom 1.0 will not include:
 - 32-bit architectures
 - Apple hardware
 - RISC-V
+
+Planned after 1.0:
+
+- Printing
+- VPN
+- Containers and virtual machine hosting
+- A translated interface
 
 Stretch goals that may land if time allows:
 
