@@ -1160,7 +1160,7 @@ Kernel initialization
           v
 System Supervisor
           |
-          +-- Event Log and Audit
+          +-- Audit and Event Log
           +-- Process Loader
           +-- Device Manager and drivers
           +-- Volumes, filesystems and Namespace
@@ -1183,16 +1183,20 @@ For example:
 
 ```toml
 [service.network]
-binary = "/system/services/network"
-requires = ["device-manager"]
-grants = ["network-device"]
+program = "netd"
+provides = { network = 28, network-config = 4 }
+uses = ["log", "audit", "drivers"]
 restart = "on-failure"
+memory = "2M"
+client_room = "24K"
 ```
 
-The supervisor launches services in dependency order, passes their initial
-capabilities, and monitors their health. The same manifest drives the image
-build, so a missing dependency is found on the build machine and not at boot.
-An ADR decides the format.
+A grant is also the dependency, except for the few that a service can do without
+at its start. The supervisor launches services in dependency order, gives each
+exactly the grants in its entry, and restarts what ends. A tool checks the same
+manifest when the image is built, so a missing dependency is found on the build
+machine and not at boot. [ADR 0051](adr/0051-system-manifest-and-settings.md)
+defines the format.
 
 ### When a service fails
 
@@ -1204,15 +1208,16 @@ The restarted service is a new instance, and nothing pretends otherwise:
 - Its clients see a closed channel, and they reconnect.
 - A request that changes something is never blindly repeated. The client
   learns that the outcome is unknown.
-- Restarts are limited in rate.
+- A service that keeps failing is started five times and then stays stopped,
+  until an administrator starts it. The rest of the system goes on.
 
 Recovery still depends on reconstructing connections and service state. The
 kernel cannot make lost network sessions magically reappear.
 
 The supervisor is the exception. If it dies, the system has failed.
 
-If an essential service cannot start, the supervisor opens an emergency
-console. It is an ordinary user-space program with recovery commands. It reads
+If an essential service cannot start, or fails for good later, the supervisor
+opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
 its input through a user-space serial driver. The kernel itself keeps only its
 panic message and serial output.
 
@@ -1346,7 +1351,9 @@ someone is. What they can do is still a set of handles.
 A **session** starts at login with the handles that policy gives that account.
 The session has its own job and revocation domain. Logging out revokes
 everything it was granted, and waits for a limited time until the kernel and
-the services have finished with it.
+the services have finished with it. If they have not by then, or if it is not
+certain, the logout ends as not confirmed. The outcome is audited if there is
+room.
 
 There is no all-powerful user account that applications can become.
 Administration uses scoped elevation, which grants one named action on one
@@ -1383,13 +1390,16 @@ Two core services stand behind it, because their duties conflict:
 
 - The **event log** holds ordinary channels. Under a flood it drops events and
   counts what it dropped. It never blocks the system.
-- The **audit service** holds the protected security channel. It records who
-  used which authority on which resource, in a chain where a changed or missing
-  record shows.
+- The **audit service** holds the protected security channel. It records who gave
+  or took away which authority, and who changed what in the system, in a chain
+  where a changed record shows, and a missing one before the newest.
 
-Audit covers a closed list of security-relevant actions, such as granting,
-delegating and revoking authority, elevation, and device assignment. An ADR
-fixes the list. Passing a handle in an ordinary message is not one of them. A
+Audit covers a closed list of security-relevant actions, such as the start of
+each component with its grants, sessions, elevation, device assignment, and the
+end of any of these. [ADR 0053](adr/0053-event-log-and-audit.md) fixes the list.
+Passing a handle in an ordinary message, starting a program inside a session, and
+reading or writing a file are not on it. When a program withdraws rights that it
+made for itself, only the number of such cases is recorded. A
 record names the direct actor as the kernel knows it. What a service says about
 someone else is stored as a claim.
 
@@ -1397,16 +1407,23 @@ Space for a record is reserved before the action takes effect. If audit cannot
 record, Axiom refuses actions that grant or widen authority, and privileged
 changes. Other work continues, and the losses are counted. An administrator can
 choose a strict mode that refuses everything audited. The only exceptions are
-early boot, before storage exists, the audit service's own restart and storage
-work, and acts that only take authority away or end a program. The record of
-such an act waits in the kernel until audit can take it.
+the audit service's own start and storage work, the emergency console while
+audit cannot record, and acts that only take authority away or end a program. The
+kernel keeps the record of such an act until audit can take it, or only counts it
+if it happened inside a session or a service. What a service reports about an end
+can be lost when there is no room, and the loss is counted. A part of the store
+and of the kernel's queue is kept for repairs. As long as both have room, a
+machine with a full store can restart its services, and an administrator can log
+in and free the rest. When the part of the store is full, whoever filled it, the
+emergency console opens.
 
 An attacker who controls the whole machine could rebuild the chain. The trail
 can therefore be exported to another machine, which keeps its own copy.
 
 One use is a program acting on a person's behalf, such as an AI agent. Its
 handles say what it is allowed to do, revocation stops it, and the audit trail
-says what it did.
+says which rights it was given and when they ended. It does not list each file
+that the program read.
 
 ---
 
@@ -1424,7 +1441,9 @@ kernel, the core services, and the drivers.
 One state machine covers both this fallback and rollback protection, so they
 cannot contradict each other. A power cut at any moment leaves a generation
 that boots. User data is not part of a generation and is never rolled back with
-it. Which service owns each system setting is open.
+it. Neither are settings. The service that uses a setting owns it, and it writes a
+format that every generation which can still start is able to read
+([ADR 0051](adr/0051-system-manifest-and-settings.md)).
 
 Native applications come as signed packages. Alpine's package manager, `apk`,
 works only inside Linux environments and never touches the native system. An

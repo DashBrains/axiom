@@ -51,18 +51,15 @@ records the choice. Tests and the status log record implementation evidence.
 | [0048](0048-jobs-and-quotas.md) | Jobs and quotas |
 | [0049](0049-revocation-domains.md) | Revocation domains |
 | [0050](0050-exceptions-and-foreign-execution.md) | Exceptions and foreign execution |
+| [0051](0051-system-manifest-and-settings.md) | System manifest and settings |
+| [0052](0052-service-lifecycle.md) | Service lifecycle |
+| [0053](0053-event-log-and-audit.md) | Event log and audit |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
 active records.
 
 ## Upcoming records
-
-The [foundations stage](../roadmap.md#stages-toward-10) leaves these
-details for separate ADRs:
-
-- System manifest and ownership of settings, and service lifecycle.
-- Event log and audit contracts.
 
 The driver-framework license, ARM64 boot path,
 Base-with-Linux package set, SSH account mapping, desktop toolkit, and

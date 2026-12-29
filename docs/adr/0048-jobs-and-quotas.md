@@ -195,14 +195,16 @@ jobs are not part of the ABI. There is no promise of hard real time.
 ### Policy
 
 A policy is a set of bits, fixed when the job is created. A child cannot have a bit that
-its parent lacks. The root has both.
+its parent lacks. The root has all of them.
 
 | Bit | Allows a process of the job |
 | --- | --- |
 | 0 | To create `EXECUTE` with `memory_create` or `memory_create_in` |
 | 1 | To create a process for foreign execution, see ADR 0050 |
+| 2 | Nothing. Certain operations on objects that this job pays for are recorded, see [ADR 0053](0053-event-log-and-audit.md). |
+| 3 | To use the last places of the audit queue. Only for jobs whose processes do recovery alone. How the kernel tells recovery apart is open until the audit work, see ADR 0053. |
 
-The bit of the **calling** process counts. A loader has bit 0, so the programs it starts
+For the bits 0, 1, and 3 the bit of the **calling** process counts. A loader has bit 0, so the programs it starts
 do not need it for their own code. A language runtime that generates code needs a job
 with the bit. Handles that already carry `EXECUTE` keep working. A program of version
 1.0 cannot name `EXECUTE`, so nothing changes for it.
@@ -241,6 +243,7 @@ Pointers follow ADR 0045.
 | `job_create` below the eighth level | `Unsupported` |
 | A charge does not fit | `QuotaExceeded`, error code 26 |
 | No memory in the machine, or a handle table at its largest size | `OutOfMemory` |
+| `job_create` with a policy bit, or a `job_set` that raises a value, that has to be recorded, and there is no room for the record | `AuditUnavailable`, see [ADR 0053](0053-event-log-and-audit.md) |
 
 `job_set`, `job_info`, and `job_kill` need no memory and work on an ended job.
 
@@ -315,7 +318,9 @@ memory without a call, when it writes to a page that must be copied first. The k
 then reports a memory access fault, with one cause for a job without room and another
 for a machine without memory. The fault goes to the port of the thread, of the process,
 and then of each job outward. A foreign process has only its own port. A handler ends
-something or raises a limit, and then resumes the thread, which tries the page again. If
+something or raises a limit, and then resumes the thread, which tries the page again.
+Raising a limit can be refused for lack of room for its audit record, see ADR 0053. Then
+the handler ends something. If
 nobody handles the fault, the process ends. No other mechanism exists for this.
 
 A handler must have its own memory limit, outside the limit it relieves, with room at
@@ -388,10 +393,8 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 | --- | --- | --- |
 | How copy-on-write frames, pages from a pager, and shared file pages are charged. Three cases must hold. A child made from a read-only handle does not make the parent's job pay for a second copy. A child that keeps the frames of an ended parent pays for them. One client that maps a large file does not use up the filesystem service's limit. This includes whether a Linux `fork` fails at once or a program ends later. | Paging work | Before the freeze |
 | A warning before a limit is reached | Memory pressure work | With that work, as an addition |
-| How much of the audit queue one job can hold | Audit record | Before that work |
 | The bit that hides the date from a job | Wait set and timer record | Before the candidate |
 | The right to mark an address space resident | Paging work | Before the freeze |
-| How much room each service has at every limit that it shares, including what earlier instances left | System manifest record | Before the supervisor work |
 | The CPU numbers that are not part of the ABI, and the size of the reserve | Jobs work, from measurements | With its tests |
 | Native programs that outlive the environment that started them: a separate job from the start, or a call that moves a job | Environment manager record | Before that work |
 

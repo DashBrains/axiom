@@ -197,6 +197,7 @@ a fault skips. A report that could not be delivered stays at the port.
 | A page that is not mapped, or does not allow the access | `AccessDenied` |
 | A page that cannot be supplied | `PageUnavailable` |
 | **Resources.** `fault_port_create`, a page of an output buffer or of the stopped process that must be copied first, or no ticket number left | `QuotaExceeded`, `OutOfMemory` |
+| `fault_bind` of a port that has to be recorded, and there is no room for the record | `AuditUnavailable` |
 
 ## The life of a stop
 
@@ -372,22 +373,26 @@ there is no room for its record. The operation had no effect.
 - **Order.** It is the last check of all, after quota and memory, so a caller without
   the right learns nothing about audit. The kernel reserves the room in the hold in
   which the operation takes effect, never afterward.
-- **Closed list.** The audit record lists the operations that can return it. They grant
-  or widen authority, or are privileged changes. Resuming a thread, `close`, and
-  `handle_replace` without a domain are not among them. A service that audits its own
+- **Closed list.** [ADR 0053](0053-event-log-and-audit.md) lists the operations that can
+  return it. They grant or widen authority, or are privileged changes. Resuming a thread,
+  `close`, `handle_replace`, and `fault_bind` with the port 0 are not among them. A service that audits its own
   operations reports the same condition in its protocol, before it changes anything.
 - **Never refused, in any mode.** Revoking a domain, killing a job, ending a process,
   and closing or narrowing a handle only take authority away. They never return this
   error, also not in strict mode. Room for one record, of the first revocation or end,
-  is part of the domain, job, or process from its creation. The record waits there until
+  is part of the domain, job, or process from its creation, if the policy of the job that
+  pays for it asks for records. Otherwise the end is only counted, in the closest
+  job at or above the paying one whose own end is recorded, or in the root if that job
+  was killed before, see ADR 0053. The record waits there until
   audit has confirmed that it is in a store that survives the end of the audit service,
   and the object stays until then. Only a crash of the machine or a loss of power can
   lose it.
 - **Old calls**, as ADR 0048 defines them, return `Unavailable` instead, because 1.0
   programs do not know code 28.
 
-Until the audit service exists, no call returns this code, and no object keeps such a
-record.
+Until the audit work of ADR 0053 is built, no call returns this code, and no object keeps
+such a record. From then on it is returned also while no audit service runs, when the
+queue is full.
 
 ## Changes to earlier records
 
@@ -429,7 +434,6 @@ record.
 | Floating-point and vector registers of a stopped thread, for `fork`, signal handlers, and debuggers | Threads work for the format, first static Linux program for the call | Before the candidate |
 | One port for each foreign thread, and a call that answers and receives | Linux routing record, from measurements | Before the candidate |
 | Bits of `pstate` that ARM64 programs own beyond the four | ARM64 user mode | Before the freeze |
-| The closed list of audited operations | Audit record | Before that work |
 | `syscall` for native programs | Kernel interface candidate, see ADR 0044 | In the candidate |
 
 ## Invariants, tests, and evidence

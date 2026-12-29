@@ -156,11 +156,14 @@ count, or capacity is 0 is neither read nor written.
 | `HandleTransfer` | 16 | handle `Handle`, operation `u32` (0 move, 1 copy, 2 move lent memory, 3 copy lent memory), rights `u32`. The receiver gets exactly these rights, or 0 if the handle arrives dead. The kernel refuses what cannot be lent from the start. Until revocation domains exist, 2 does what 0 does, and 3 what 1 does. |
 | `ReceivedHandle` | 16 | handle `Handle`, kind `u32`, rights `u32` |
 | `MessageInfo` | 32 | byte count `u32`, handle count `u32`, sender label `u64`, two reserved `u64` |
-| `WaitEntry` | 16 | endpoint `Handle`, condition `u32` (1 ready to receive, 2 ready to send), reserved `u32` |
-| `HandleInfo` | 32 | kind `u32`, rights `u32`, label `u64`, `max_bytes` `u32`, `max_handles` `u32`, flags `u32` (1 the handle has a guard), reserved `u32` |
+| `WaitEntry` | 16 | endpoint `Handle`, condition `u32` (1 ready to receive, 2 ready to send, 3 the other end has no reader left), reserved `u32` |
+| `HandleInfo` | 32 | kind `u32`, rights `u32`, label `u64`, `max_bytes` `u32`, `max_handles` `u32`, flags `u32` (1 the handle has a guard, 2 the other end of a new channel has no reader left), reserved `u32` |
 
-In `HandleInfo`, the label is that of the process or the thread for a handle to one, and
-the two limits are those of a channel. Both are 0 for every other kind.
+In `HandleInfo`, the label is that of the process, thread, job, or domain for a handle to
+one, and the two limits are those of a channel. Both are 0 for every other kind. Flag 2
+is set when a send to the other end would return `PeerClosed`, because it has no reader.
+Messages can still wait in this end's own queue. For an endpoint made by the old
+`channel` the flag is always clear.
 
 ### Failures
 
@@ -213,7 +216,8 @@ the receiver would have got, one after another, after it has released the lock.
 | `channel_create` without room for the channel or its two handles, in the job or at all | `QuotaExceeded`, `OutOfMemory` |
 | `handle_info` with a stale or a dead handle, or a bad pointer | `InvalidHandle`, `Revoked`, `InvalidArgument` |
 | `channel_wait` with a count of 0 or above 8, a bad pointer, an unknown condition, or a nonzero reserved field | `InvalidArgument` |
-| `channel_wait` with a stale or dead handle, one that is no channel, or one without `READ` to receive or `WRITE` to send | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
+| `channel_wait` with a stale or dead handle, one that is no channel, or one without `READ` to receive or `WRITE` for the other conditions | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
+| `channel_wait` with condition 3 for an endpoint made by the old `channel` | `Unsupported` |
 | `channel_wait` when no entry is ready at the deadline | `TimedOut` |
 
 The rule against cycles stays. An endpoint enters a queue only if it is not
@@ -250,6 +254,7 @@ arrives gets the guards of the handle that received it.
 | --- | --- |
 | Ready to receive, in `channel_wait` and `wait_any` | A message is queued, or the other end has no writer left |
 | Ready to send, in `channel_wait` | The other queue has room, or the other end has no reader left |
+| The other end has no reader left, in `channel_wait` | That |
 | A `channel_call` that waits for its reply | See [results](#results) |
 | Any other wait | A handle it uses is closed, moved, or revoked. It returns the error of that handle. |
 
@@ -266,9 +271,9 @@ that at the next send.
 
 ## Sender label
 
-Each process and each thread gets a label when it is created, from one count. It is a
-nonzero `u64` that is never used again until the system restarts. After the last one,
-creating a process or a thread fails with `OutOfMemory`. Label 0 means the kernel. A
+Each process, thread, job, and domain gets a label when it is created, from one count. It
+is a nonzero `u64` that is never used again until the system restarts. After the last one,
+creating any of them fails with `OutOfMemory`. Label 0 means the kernel. A
 process cannot choose or change its label.
 
 The kernel stores the label of the sending process with the message. It
