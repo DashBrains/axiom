@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RUSTC_WRAPPER for `tools/build-image.sh`: make `-C metadata` of the
-# x86_64-unknown-none crates the same on every host.
+# crates for the selected freestanding target the same on every host.
 #
 # Cargo mixes the host triple into the metadata of host units (build
 # scripts, proc macros), and from there into every crate that depends on
@@ -27,7 +27,7 @@ for arg in "$@"; do
     fi
     prev="$arg"
 done
-if [[ "$target" != "x86_64-unknown-none" ]]; then
+if [[ -z "$target" || "$target" != "${AXIOM_IMAGE_TARGET:-}" ]]; then
     exec "$rustc" "$@"
 fi
 

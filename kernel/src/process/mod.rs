@@ -12,13 +12,13 @@
 //! process handle is closed, which also removes a still-running thread from
 //! the scheduler (kill).
 
-use abi::process::{MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
+use abi::process::{ExitStatus, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
 use object_arena::{Arena, ObjectId};
 
-use crate::arch::ring3::{UserEntry, UserReturn};
+use crate::arch::user::{UserEntry, UserFault};
 use crate::memory;
 use crate::objects::{
     self, AddressSpace, Delegation, Object, Process, ProcessState, Thread, arena_error,
@@ -29,6 +29,25 @@ use loader::LoadError;
 pub(crate) mod loader;
 pub(crate) mod services;
 pub(crate) mod usermode;
+
+/// How a user program ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserReturn {
+    /// The program called `exit(code)`.
+    Exited(u64),
+    /// The program faulted and was terminated.
+    Fault(UserFault),
+}
+
+impl UserReturn {
+    /// The ABI record `wait` reports.
+    pub(crate) const fn status(self) -> ExitStatus {
+        match self {
+            Self::Exited(code) => ExitStatus::Exited(code),
+            Self::Fault(fault) => fault.wait_status(),
+        }
+    }
+}
 
 /// Rights on the kernel's handle to a spawned process: what a parent gets,
 /// plus ADMIN to configure the process and delegate into it.
@@ -140,9 +159,8 @@ impl Drop for Partial {
 /// Creates a process from `image`, delegating each `(handle, rights)` grant
 /// from the kernel's table into its handle table (the source handle needs
 /// `DUPLICATE` and every granted right; H4), and returns the kernel's handle
-/// to it. The i-th granted handle is passed to the program in the i-th
-/// argument register (`rdi`, `rsi`, `rdx`, `rcx`). The process does not run
-/// until `start` (or `wait`).
+/// to it. The i-th granted handle is the program's i-th entry argument. The
+/// process does not run until `start` (or `wait`).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn spawn(
     image: ProgramImage<'_>,
@@ -151,7 +169,7 @@ pub(crate) fn spawn(
     spawn_with_args(image, grants, &[])
 }
 
-/// `spawn`, with argument bytes for the program (`r8`, `r9`).
+/// `spawn`, with argument bytes for the program (entry arguments five and six).
 pub(crate) fn spawn_with_args(
     image: ProgramImage<'_>,
     grants: &[(Handle, Rights)],
@@ -399,8 +417,8 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
     let root = space_root(arena, space)?;
     let thread = thread_ref(arena, thread)?;
     let entry = UserEntry {
-        rip: thread.entry,
-        rsp: thread.stack_top,
+        instruction_pointer: thread.entry,
+        stack_pointer: thread.stack_top,
         args: thread.args,
     };
     let kernel_stack = thread.kernel_stack;
@@ -464,7 +482,7 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
     }
 }
 
-/// The ring-0 stack slot (and scheduler slot) of the process's thread (test
+/// The kernel stack slot (and scheduler slot) of the process's thread (test
 /// kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
@@ -511,7 +529,7 @@ fn with_process<R>(
     })
 }
 
-/// Sets where a not-yet-run process starts and its initial `rdi`..`rcx`.
+/// Sets where a not-yet-run process starts and its first four entry arguments.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(), AxiomError> {
     let [a0, a1, a2, a3] = args;

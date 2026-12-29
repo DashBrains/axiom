@@ -130,8 +130,8 @@ impl<'a, const N: usize> Executor<'a, N> {
 /// Waits for a reason to run another round: runs user threads if any can
 /// run (returning when the kernel thread's turn comes round again),
 /// otherwise sleeps until an interrupt. The wake flag is checked with
-/// interrupts disabled, and `sti; hlt` re-enables them together with the
-/// halt, so a wake that races the check is never lost.
+/// interrupts disabled, and the architecture re-enables them together with
+/// the wait, so a wake that races the check is never lost.
 fn idle() {
     arch::disable_interrupts();
     if WAKE.swap(false, Ordering::Acquire) {

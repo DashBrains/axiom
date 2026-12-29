@@ -1,5 +1,94 @@
-//! Deliberate faults and fatal paths for QEMU test images; each is
-//! compiled only for the `test-*` feature that uses it.
+//! Platform fixtures and termination for QEMU test images.
+
+pub(crate) mod programs;
+
+/// Address outside the user window for buffer and ELF validation cases.
+#[cfg(any(
+    feature = "test-clock",
+    feature = "test-elf-malformed",
+    feature = "test-fs-negative",
+    feature = "test-ipc",
+    feature = "test-sched",
+    feature = "test-spawn"
+))]
+pub(crate) const KERNEL_TEST_ADDRESS: u64 = 0xffff_8000_0000_0000;
+
+/// HPET register range on the QEMU q35 machine.
+#[cfg(feature = "test-memory")]
+pub(crate) const DEVICE_TEST_ADDRESS: u64 = 0xfed0_0000;
+
+pub(crate) use super::qemu::{ExitCode, exit};
+#[cfg(feature = "test-user-negative")]
+use super::user::FaultKind;
+#[cfg(feature = "test-user-negative")]
+use crate::process::UserReturn;
+#[cfg(any(feature = "test-sched", feature = "test-user-negative"))]
+use programs::Program;
+
+#[cfg(feature = "test-sched")]
+pub(crate) const DISABLED_VECTOR_CASES: [(Program, crate::arch::FaultClass); 2] = [
+    (Program::Simd, crate::arch::FaultClass::InvalidInstruction),
+    (
+        Program::X87,
+        crate::arch::FaultClass::UnavailableExecutionState,
+    ),
+];
+
+#[cfg(feature = "test-user-negative")]
+pub(crate) const INVALID_STACK: Program = Program::BadStack;
+
+#[cfg(feature = "test-user-negative")]
+pub(crate) struct InstructionFault {
+    pub program: Program,
+    pub argument: u64,
+    pub label: &'static str,
+    expected: FaultKind,
+}
+
+#[cfg(feature = "test-user-negative")]
+impl InstructionFault {
+    pub(crate) fn check(&self, result: Result<UserReturn, abi::AxiomError>) {
+        match result {
+            Ok(UserReturn::Fault(fault)) => assert_eq!(fault.machine_kind(), self.expected),
+            other => panic!("expected {:?}, got {other:?}", self.expected),
+        }
+    }
+}
+
+#[cfg(feature = "test-user-negative")]
+#[expect(
+    clippy::expect_used,
+    reason = "the not-present test segment is required for this case"
+)]
+pub(crate) fn instruction_faults() -> [InstructionFault; 4] {
+    let selector = super::gdt::not_present_user_data().expect("test segment");
+    [
+        InstructionFault {
+            program: Program::InvalidInstruction,
+            argument: 0,
+            label: "#UD contained",
+            expected: FaultKind::InvalidOpcode,
+        },
+        InstructionFault {
+            program: Program::Privileged,
+            argument: 0,
+            label: "#GP (privileged instruction) contained",
+            expected: FaultKind::GeneralProtection,
+        },
+        InstructionFault {
+            program: Program::DivideByZero,
+            argument: 0,
+            label: "#DE contained",
+            expected: FaultKind::DivideError,
+        },
+        InstructionFault {
+            program: Program::LoadSs,
+            argument: u64::from(selector),
+            label: "#SS (not-present stack segment) contained",
+            expected: FaultKind::StackSegment,
+        },
+    ]
+}
 
 /// Executes `int3`; the breakpoint handler reports it and returns here.
 #[cfg(feature = "test-breakpoint")]
@@ -10,7 +99,9 @@ pub(crate) fn breakpoint() {
 /// Reads from an unmapped virtual address. Never returns: the page-fault
 /// handler is fatal.
 #[cfg(feature = "test-page-fault")]
-pub(crate) fn page_fault(addr: u64) -> ! {
+pub(crate) fn page_fault() -> ! {
+    let addr = 0xdeadbeef000_u64;
+
     // SAFETY: the load targets an unmapped page, so it faults before any
     // memory is read; the page-fault handler never returns, so execution does
     // not continue past this point with an undefined destination register.

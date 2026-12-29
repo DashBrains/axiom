@@ -1,5 +1,5 @@
-//! Kernel console: the COM1 serial writer behind a spin lock, and a
-//! lock-free input ring filled by the COM1 receive interrupt.
+//! Kernel console: the platform serial writer behind a spin lock, and a
+//! lock-free input ring filled by the serial receive interrupt.
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
 //! paths use [`force_write_fmt`], which never waits for it. Input has a
@@ -18,13 +18,13 @@ use crate::arch::serial::SerialPort;
 
 static CONSOLE: Mutex<Option<SerialPort>> = Mutex::new(None);
 
-/// Initializes COM1. Later calls do nothing.
+/// Initializes the serial port. Later calls do nothing.
 pub(crate) fn init() {
     let mut console = CONSOLE.lock();
     if console.is_none() {
         // SAFETY: the lock is held and the console is uninitialized, so this
-        // is the only initialization of COM1 and no locked writer exists yet.
-        *console = Some(unsafe { SerialPort::com1() });
+        // is the only initialization of the port and no locked writer exists yet.
+        *console = Some(unsafe { SerialPort::initialize() });
     }
 }
 
@@ -53,12 +53,12 @@ static INPUT_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Bytes taken per receive interrupt, bounding the handler's work.
 const BYTES_PER_INTERRUPT: usize = 32;
 
-/// Called only by the COM1 receive interrupt handler: moves received bytes
+/// Called only by the serial receive interrupt handler: moves received bytes
 /// into the input ring. Lock-free and allocation-free (I1).
 pub(crate) fn receive_interrupt() {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.
-    let mut port = unsafe { SerialPort::com1_emergency() };
+    let mut port = unsafe { SerialPort::unlocked() };
     for _ in 0..BYTES_PER_INTERRUPT {
         let Some(byte) = port.try_read_byte() else {
             break;
@@ -83,7 +83,7 @@ fn push_input(byte: u8) {
     INPUT_HEAD.store(next, Ordering::Release);
 }
 
-/// Adds bytes to the input ring as if they had arrived on COM1 (test
+/// Adds bytes to the input ring as if they had arrived on the serial port (test
 /// kernels with no serial input). Interrupts are disabled meanwhile, so the
 /// receive handler cannot produce at the same time.
 #[cfg(any(feature = "test-sched", feature = "test-spawn", feature = "test-edit"))]
@@ -130,10 +130,11 @@ pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
         port.write_args(args);
         return;
     }
-    // SAFETY: COM1 port I/O touches no memory. The lock holder (if any) is
-    // suspended beneath this exception on the single CPU, so the worst case
-    // is interleaved or garbled output, which this path accepts.
-    let mut port = unsafe { SerialPort::com1_emergency() };
+    // SAFETY: serial output touches no memory the kernel uses. The lock
+    // holder (if any) is suspended beneath this exception on the single CPU,
+    // so the worst case is interleaved or garbled output, which this path
+    // accepts.
+    let mut port = unsafe { SerialPort::unlocked() };
     port.write_args(args);
 }
 

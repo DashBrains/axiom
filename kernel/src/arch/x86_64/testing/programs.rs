@@ -1,0 +1,341 @@
+//! Position-independent test programs embedded in test kernels. Each entry
+//! is an assembly symbol. Real programs are loaded from the boot archive.
+
+use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE, YIELD};
+
+core::arch::global_asm!(
+    ".pushsection .rodata.axiom_user_code, \"a\"",
+    ".balign 16",
+    ".global axiom_user_start",
+    "axiom_user_start:",
+    "axiom_user_hello_msg:",
+    ".ascii \"hello from ring 3\\n\"",
+    "axiom_user_hello_msg_end:",
+    "axiom_user_got:",
+    ".ascii \"got: \"",
+    ".balign 16",
+    // hello(console): write the message, exit(7), or exit(100 + status).
+    ".global axiom_user_hello",
+    "axiom_user_hello:",
+    "lea rsi, [rip + axiom_user_hello_msg]",
+    "lea rdx, [rip + axiom_user_hello_msg_end]",
+    "sub rdx, rsi",
+    "mov eax, {write}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz 2f",
+    "mov edi, 7",
+    "jmp 3f",
+    "2:",
+    "lea rdi, [rax + 100]",
+    "3:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // probe(number, a0, a1, a2): make one syscall, exit(status).
+    ".global axiom_user_probe",
+    "axiom_user_probe:",
+    "mov rax, rdi",
+    "mov rdi, rsi",
+    "mov rsi, rdx",
+    "mov rdx, rcx",
+    "int 0x80",
+    "mov rdi, rax",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // spin(iterations >= 1): busy loop in ring 3, then exit(0).
+    ".global axiom_user_spin",
+    "axiom_user_spin:",
+    "4:",
+    "dec rdi",
+    "jnz 4b",
+    "xor edi, edi",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".global axiom_user_invalid_opcode",
+    "axiom_user_invalid_opcode:",
+    "ud2",
+    ".global axiom_user_privileged",
+    "axiom_user_privileged:",
+    "hlt",
+    "ud2",
+    ".global axiom_user_divide_by_zero",
+    "axiom_user_divide_by_zero:",
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "mov eax, 1",
+    "div ecx",
+    "ud2",
+    ".global axiom_user_bad_stack",
+    "axiom_user_bad_stack:",
+    "movabs rsp, 0x8000000000000000",
+    "push rax",
+    "ud2",
+    // load_ss(selector): loads SS from `di`.
+    ".global axiom_user_load_ss",
+    "axiom_user_load_ss:",
+    "mov ss, di",
+    "ud2",
+    // load(address) / store(address) / jump(address), then exit(0xdead)
+    // if no fault happened.
+    ".global axiom_user_load",
+    "axiom_user_load:",
+    "mov rax, qword ptr [rdi]",
+    "jmp 5f",
+    ".global axiom_user_store",
+    "axiom_user_store:",
+    "mov qword ptr [rdi], rax",
+    "jmp 5f",
+    ".global axiom_user_jump",
+    "axiom_user_jump:",
+    "jmp rdi",
+    "5:",
+    "mov edi, 0xdead",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // dup_write(console, rights): duplicate(console, rights), then write
+    // the hello message through the copy; exit(write status), or
+    // exit(100 + duplicate status) if duplicate failed.
+    ".global axiom_user_dup_write",
+    "axiom_user_dup_write:",
+    "mov eax, {duplicate}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz 6f",
+    "mov rdi, rdx",
+    "lea rsi, [rip + axiom_user_hello_msg]",
+    "lea rdx, [rip + axiom_user_hello_msg_end]",
+    "sub rdx, rsi",
+    "mov eax, {write}",
+    "int 0x80",
+    "mov rdi, rax",
+    "jmp 7f",
+    "6:",
+    "lea rdi, [rax + 100]",
+    "7:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // close_twice(handle): close it twice, then write through it; exit
+    // with the three statuses packed as first | second << 8 | write << 16.
+    ".global axiom_user_close_twice",
+    "axiom_user_close_twice:",
+    "mov rbx, rdi",
+    "mov eax, {close}",
+    "int 0x80",
+    "mov r12, rax",
+    "mov rdi, rbx",
+    "mov eax, {close}",
+    "int 0x80",
+    "mov r13, rax",
+    "mov rdi, rbx",
+    "lea rsi, [rip + axiom_user_hello_msg]",
+    "mov edx, 5",
+    "mov eax, {write}",
+    "int 0x80",
+    "mov r14, rax",
+    "mov rdi, r12",
+    "shl r13, 8",
+    "or rdi, r13",
+    "shl r14, 16",
+    "or rdi, r14",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // reader(console): read until a newline (or 64 bytes), then write
+    // "got: " and the bytes back; exit(byte count), or exit(100 + status).
+    ".global axiom_user_reader",
+    "axiom_user_reader:",
+    "mov rbx, rdi",
+    "sub rsp, 64",
+    "xor r12d, r12d",
+    "8:",
+    "mov rdi, rbx",
+    "lea rsi, [rsp + r12]",
+    "mov edx, 64",
+    "sub rdx, r12",
+    "mov eax, {read}",
+    "int 0x80",
+    "test rax, rax",
+    "jnz 9f",
+    "add r12, rdx",
+    "cmp r12, 64",
+    "jae 10f",
+    "cmp byte ptr [rsp + r12 - 1], 10",
+    "jne 8b",
+    "10:",
+    "mov rdi, rbx",
+    "lea rsi, [rip + axiom_user_got]",
+    "mov edx, 5",
+    "mov eax, {write}",
+    "int 0x80",
+    "mov rdi, rbx",
+    "mov rsi, rsp",
+    "mov rdx, r12",
+    "mov eax, {write}",
+    "int 0x80",
+    "mov rdi, r12",
+    "jmp 11f",
+    "9:",
+    "lea rdi, [rax + 100]",
+    "11:",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // sleeper(ticks): sleep, then exit(sleep status).
+    ".global axiom_user_sleeper",
+    "axiom_user_sleeper:",
+    "mov eax, {sleep}",
+    "int 0x80",
+    "mov rdi, rax",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    // SIMD and x87 use: #UD and #NM while disabled for ring 3.
+    ".global axiom_user_simd",
+    "axiom_user_simd:",
+    "xorps xmm0, xmm0",
+    "ud2",
+    ".global axiom_user_x87",
+    "axiom_user_x87:",
+    "fninit",
+    "ud2",
+    // proxy(mailbox): runs syscalls on request (test kernels drive it).
+    // Mailbox words: 0 request sequence (written by the kernel), 1 done
+    // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
+    // With nothing requested, it yields.
+    ".global axiom_user_proxy",
+    "axiom_user_proxy:",
+    "mov rbx, rdi",
+    "12:",
+    "mov rax, [rbx]",
+    "cmp rax, [rbx + 8]",
+    "jne 13f",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "jmp 12b",
+    "13:",
+    "mov rax, [rbx + 16]",
+    "mov rdi, [rbx + 24]",
+    "mov rsi, [rbx + 32]",
+    "mov rdx, [rbx + 40]",
+    "mov r10, [rbx + 48]",
+    "mov r8, [rbx + 56]",
+    "int 0x80",
+    "mov [rbx + 64], rax",
+    "mov [rbx + 72], rdx",
+    "mov rax, [rbx]",
+    "mov [rbx + 8], rax",
+    "jmp 12b",
+    ".global axiom_user_end",
+    "axiom_user_end:",
+    ".popsection",
+    write = const WRITE,
+    exit = const EXIT,
+    close = const CLOSE,
+    duplicate = const DUPLICATE,
+    read = const READ,
+    sleep = const SLEEP,
+    yield_ = const YIELD,
+);
+
+unsafe extern "C" {
+    static axiom_user_start: u8;
+    static axiom_user_end: u8;
+    static axiom_user_hello: u8;
+    static axiom_user_probe: u8;
+    static axiom_user_spin: u8;
+    static axiom_user_invalid_opcode: u8;
+    static axiom_user_privileged: u8;
+    static axiom_user_divide_by_zero: u8;
+    static axiom_user_bad_stack: u8;
+    static axiom_user_load_ss: u8;
+    static axiom_user_dup_write: u8;
+    static axiom_user_close_twice: u8;
+    static axiom_user_reader: u8;
+    static axiom_user_sleeper: u8;
+    static axiom_user_simd: u8;
+    static axiom_user_x87: u8;
+    static axiom_user_proxy: u8;
+    static axiom_user_load: u8;
+    static axiom_user_store: u8;
+    static axiom_user_jump: u8;
+}
+
+/// An entry point in the program image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Program {
+    /// `hello(console)`: writes "hello from ring 3", exits 7.
+    Hello,
+    /// `probe(number, a0, a1, a2)`: one syscall, exits with its status.
+    Probe,
+    /// `spin(iterations)`: loops in ring 3, exits 0.
+    Spin,
+    InvalidInstruction,
+    /// Executes `hlt` (#GP in ring 3).
+    Privileged,
+    DivideByZero,
+    /// Pushes onto a non-canonical stack: #SS on hardware, #GP under
+    /// QEMU TCG.
+    BadStack,
+    /// Loads SS with the selector in `rdi`.
+    LoadSs,
+    /// `dup_write(console, rights)`: duplicate, then write through the copy.
+    DupWrite,
+    /// `close_twice(handle)`: close twice, then write; packed statuses.
+    CloseTwice,
+    /// `reader(console)`: read a line, echo it as "got: …", exit(count).
+    Reader,
+    /// `sleeper(ticks)`: sleep, then exit(status).
+    Sleeper,
+    /// Executes an SSE instruction (#UD while SIMD is disabled).
+    Simd,
+    /// Executes an x87 instruction (#NM while SIMD is disabled).
+    X87,
+    /// `proxy(mailbox)`: makes the syscalls the kernel posts to the
+    /// mailbox page, forever.
+    Proxy,
+    /// Reads 8 bytes at the address in `rdi`.
+    Load,
+    /// Writes 8 bytes at the address in `rdi`.
+    Store,
+    /// Jumps to the address in `rdi`.
+    Jump,
+}
+
+/// The whole program image.
+pub(crate) fn image() -> &'static [u8] {
+    let start = &raw const axiom_user_start;
+    let end = &raw const axiom_user_end;
+    // SAFETY: the two symbols delimit the bytes emitted by the
+    // `global_asm!` block above, in this binary's read-only data.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+
+/// Offset of `program`'s entry point from the start of the image.
+pub(crate) fn offset(program: Program) -> u64 {
+    let symbol = match program {
+        Program::Hello => &raw const axiom_user_hello,
+        Program::Probe => &raw const axiom_user_probe,
+        Program::Spin => &raw const axiom_user_spin,
+        Program::InvalidInstruction => &raw const axiom_user_invalid_opcode,
+        Program::Privileged => &raw const axiom_user_privileged,
+        Program::DivideByZero => &raw const axiom_user_divide_by_zero,
+        Program::BadStack => &raw const axiom_user_bad_stack,
+        Program::LoadSs => &raw const axiom_user_load_ss,
+        Program::DupWrite => &raw const axiom_user_dup_write,
+        Program::CloseTwice => &raw const axiom_user_close_twice,
+        Program::Reader => &raw const axiom_user_reader,
+        Program::Sleeper => &raw const axiom_user_sleeper,
+        Program::Simd => &raw const axiom_user_simd,
+        Program::X87 => &raw const axiom_user_x87,
+        Program::Proxy => &raw const axiom_user_proxy,
+        Program::Load => &raw const axiom_user_load,
+        Program::Store => &raw const axiom_user_store,
+        Program::Jump => &raw const axiom_user_jump,
+    };
+    (symbol as usize - &raw const axiom_user_start as usize) as u64
+}

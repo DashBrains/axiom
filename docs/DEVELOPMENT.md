@@ -149,13 +149,19 @@ These notes cover the implementation through 0.5.3. The
   metal. Test dependencies can still change target features in a workspace
   build. Put independent comparisons that need `std` or conflicting features
   in a host-only crate such as `netpeer`. Run workspace Clippy and tests.
-- Use a `user-<name>` crate with `forced-target = "x86_64-unknown-none"`,
+- Use a `user-<name>` crate with `default-target = "x86_64-unknown-none"`,
   `user-runtime`, and `user_runtime::main!`. Its `build.rs` passes
   `-T link.ld --no-pie -znorelro --strip-all` with `rustc-link-arg-bins`.
   This makes only the program `ET_EXEC` and keeps the kernel a static PIE.
   RELRO can share a page with `.bss`, which the loader rejects. Unstripped
-  symbol names hash the checkout path. Bare-metal-only crates use
-  `forced-target` and `test = false` so workspace tests work on ARM64 hosts.
+  symbol names hash the checkout path. Bare-metal-only crates set
+  `default-target` and `test = false` so mixed workspace commands can
+  build host tools on ARM64 hosts. Use Cargo `--target` to override the
+  package default. The layout check rejects `forced-target`.
+- Build an x86-64 image with `tools/build-image.sh` or pass
+  `--target x86_64-unknown-none` explicitly. The script uses the same triple
+  for freestanding builds and artifact paths. It runs the packers for the
+  host and rejects unsupported image targets before it writes artifacts.
 - Register new programs in the `programs` list in `tools/build-image.sh` and
   in the README program table. Archive names drop the `user-` prefix.
   Programs always build in release. Debug programs would consume most of
@@ -321,7 +327,7 @@ These notes cover the implementation through 0.5.3. The
 
 ### Guest tests and mutation checks
 
-- Use the embedded `proxy` under `ring3::programs` to exercise real ring-3
+- Use the embedded `proxy` under `arch::testing::programs` to exercise real user
   pointers, syscalls, and handles. Hand-written user test code lives there.
   Proxy `post` starts a blocking call and `finish` collects it. Check
   `scheduler::state` with a deadline before acting through another proxy

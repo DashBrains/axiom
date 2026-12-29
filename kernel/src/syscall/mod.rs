@@ -1,8 +1,8 @@
-//! System calls: the `int 0x80` dispatcher and the helpers every syscall
+//! System calls: the dispatcher and the helpers every syscall
 //! shares (U6, U7).
 //!
 //! The scheduler records the running process and its address space here on
-//! every switch. Syscalls run on the thread's own ring-0 stack and are never
+//! every switch. Syscalls run on the thread's own kernel stack and are never
 //! preempted (S1); `read`, `sleep`, `wait`, and `receive` block, and
 //! `yield` gives up the CPU, holding no lock (S2).
 
@@ -11,9 +11,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use abi::{AxiomError, Handle, syscall};
 use object_arena::ObjectId;
 
-use crate::arch::ring3::{self, SyscallFrame};
 use crate::devices::{self, entropy};
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error};
+use crate::process::UserReturn;
 use crate::scheduler::{self, Block, clock};
 use user_memory::{MAX_COPY, UserSlice, Write};
 
@@ -36,68 +36,55 @@ pub(crate) fn set_running(process: u32, root: u64) {
     CURRENT_ROOT.store(root, Ordering::Release);
 }
 
-/// `int 0x80` dispatcher, called by the entry stub on the thread's ring-0
-/// stack with interrupts enabled. The timer never preempts it (S1); it may
-/// give up the CPU only where it holds no lock (S2). Writes the status to
-/// `rax` and the value to `rdx`.
-pub(crate) fn handle(frame: &mut SyscallFrame) {
-    let (status, value) = match dispatch(frame) {
+/// Dispatches a decoded user call on the running thread's kernel stack.
+/// IRQs may run during a call. The timer leaves the call running (S1),
+/// and the call releases every lock before yielding (S2).
+pub(crate) fn handle(number: u64, args: [u64; 5]) -> (u64, u64) {
+    match dispatch(number, args) {
         Ok(value) => (syscall::STATUS_OK, value),
         Err(error) => (u64::from(error.code()), 0),
-    };
-    frame.rax = status;
-    frame.rdx = value;
+    }
 }
 
-fn dispatch(frame: &SyscallFrame) -> Result<u64, AxiomError> {
-    if !frame.is_from_user() {
-        return Err(AxiomError::InvalidArgument);
-    }
+fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+    let [arg0, arg1, arg2, arg3, arg4] = args;
     let process = match CURRENT_PROCESS.load(Ordering::Acquire) {
         0 => return Err(AxiomError::Busy),
         raw => ObjectId::from_raw(raw),
     };
-    match frame.rax {
-        syscall::WRITE => console::write(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::EXIT => ring3::exit_to_kernel(frame.rdi),
-        syscall::CLOSE => handles::close(process, frame.rdi).map(|()| 0),
-        syscall::DUPLICATE => handles::duplicate(process, frame.rdi, frame.rsi),
+    match number {
+        syscall::WRITE => console::write(process, arg0, arg1, arg2),
+        syscall::EXIT => scheduler::finish_current(UserReturn::Exited(arg0)),
+        syscall::CLOSE => handles::close(process, arg0).map(|()| 0),
+        syscall::DUPLICATE => handles::duplicate(process, arg0, arg1),
         syscall::YIELD => {
             scheduler::yield_now();
             Ok(0)
         }
-        syscall::READ => console::read(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::SLEEP => sleep(frame.rdi),
-        syscall::OPEN => fs::open(process, frame.rdi, frame.rsi, frame.rdx, frame.r10),
-        syscall::SEEK => fs::seek(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::TRUNCATE => fs::truncate(process, frame.rdi, frame.rsi),
-        syscall::STAT => fs::stat(process, frame.rdi, frame.rsi),
-        syscall::READDIR => fs::readdir(process, frame.rdi, frame.rsi, frame.rdx, frame.r10),
-        syscall::MKDIR => fs::mkdir(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::UNLINK => fs::unlink(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::RMDIR => fs::rmdir(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::RENAME => fs::rename(
-            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
-        ),
-        syscall::SPAWN => process::spawn(
-            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
-        ),
-        syscall::WAIT => process::wait(process, frame.rdi, frame.rsi),
-        syscall::SYNC => fs::sync(process, frame.rdi),
+        syscall::READ => console::read(process, arg0, arg1, arg2),
+        syscall::SLEEP => sleep(arg0),
+        syscall::OPEN => fs::open(process, arg0, arg1, arg2, arg3),
+        syscall::SEEK => fs::seek(process, arg0, arg1, arg2),
+        syscall::TRUNCATE => fs::truncate(process, arg0, arg1),
+        syscall::STAT => fs::stat(process, arg0, arg1),
+        syscall::READDIR => fs::readdir(process, arg0, arg1, arg2, arg3),
+        syscall::MKDIR => fs::mkdir(process, arg0, arg1, arg2),
+        syscall::UNLINK => fs::unlink(process, arg0, arg1, arg2),
+        syscall::RMDIR => fs::rmdir(process, arg0, arg1, arg2),
+        syscall::RENAME => fs::rename(process, arg0, arg1, arg2, arg3, arg4),
+        syscall::SPAWN => process::spawn(process, arg0, arg1, arg2, arg3, arg4),
+        syscall::WAIT => process::wait(process, arg0, arg1),
+        syscall::SYNC => fs::sync(process, arg0),
         syscall::CHANNEL => ipc::channel(process),
-        syscall::SEND => ipc::send(
-            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
-        ),
-        syscall::RECEIVE => ipc::receive(
-            process, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8,
-        ),
-        syscall::WAIT_ANY => ipc::wait_any(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::NET_SEND => net::send(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::NET_RECEIVE => net::receive(process, frame.rdi, frame.rsi, frame.rdx),
-        syscall::NET_INFO => net::info(process, frame.rdi, frame.rsi),
+        syscall::SEND => ipc::send(process, arg0, arg1, arg2, arg3, arg4),
+        syscall::RECEIVE => ipc::receive(process, arg0, arg1, arg2, arg3, arg4),
+        syscall::WAIT_ANY => ipc::wait_any(process, arg0, arg1, arg2),
+        syscall::NET_SEND => net::send(process, arg0, arg1, arg2),
+        syscall::NET_RECEIVE => net::receive(process, arg0, arg1, arg2),
+        syscall::NET_INFO => net::info(process, arg0, arg1),
         syscall::TICKS => Ok(clock::ticks()),
         syscall::TIME => devices::wall_clock::now().ok_or(AxiomError::Unavailable),
-        syscall::RANDOM => random(frame.rdi, frame.rsi),
+        syscall::RANDOM => random(arg0, arg1),
         _ => Err(AxiomError::InvalidArgument),
     }
 }
@@ -143,7 +130,7 @@ fn sleep(ticks: u64) -> Result<u64, AxiomError> {
 }
 
 /// `random(pointer, length)`: checks the length, then that a source exists,
-/// then the user memory; fills a buffer on the ring-0 stack and copies it
+/// then the user memory; fills a buffer on the kernel stack and copies it
 /// out only if it filled completely.
 fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length > syscall::MAX_RANDOM {

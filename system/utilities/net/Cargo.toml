@@ -9,7 +9,7 @@ license.workspace = true
 description = "net: prints the network service's address, lease, servers, and counters"
 # Built for bare-metal x86_64 like the kernel, but linked as a non-PIE
 # ET_EXEC placed in the user window (see link.ld and build.rs).
-forced-target = "x86_64-unknown-none"
+default-target = "x86_64-unknown-none"
 
 [[bin]]
 name = "user-net"

@@ -17,9 +17,10 @@
 
 use abi::{AxiomError, Rights, syscall, user};
 
-use crate::arch::ring3::programs::Program;
-use crate::arch::ring3::{FaultKind, UserReturn};
+use crate::arch::testing;
+use crate::arch::testing::programs::Program;
 use crate::console::println;
+use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::usermode::{self, UserContext};
 use crate::scheduler::clock;
@@ -293,7 +294,7 @@ fn read_validation() {
         status(AxiomError::InvalidArgument)
     );
     assert_eq!(
-        probe_read(Rights::READ, 0xffff_8000_0000_0000, 8),
+        probe_read(Rights::READ, testing::KERNEL_TEST_ADDRESS, 8),
         status(AxiomError::InvalidArgument)
     );
 
@@ -310,13 +311,10 @@ fn read_validation() {
 }
 
 fn simd_policy() {
-    for (program, expected) in [
-        (Program::Simd, FaultKind::InvalidOpcode),
-        (Program::X87, FaultKind::DeviceNotAvailable),
-    ] {
+    for (program, expected) in testing::DISABLED_VECTOR_CASES {
         let context = UserContext::new().expect("context");
         match context.run(program, [0; 4]) {
-            Ok(UserReturn::Faulted { kind, .. }) => assert_eq!(kind, expected),
+            Ok(UserReturn::Fault(fault)) => assert_eq!(fault.class, expected),
             other => panic!("{program:?} not contained as {expected:?}: {other:?}"),
         }
     }

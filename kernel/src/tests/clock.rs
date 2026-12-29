@@ -46,7 +46,6 @@ const PINNED: u64 = 1_709_208_000;
 const BOOT_BOUND: u64 = 300;
 /// The proxy maps its mailbox, data, and path pages, and nothing after.
 const UNMAPPED: u64 = MAILBOX + 5 * user::PAGE_SIZE;
-const KERNEL_ADDRESS: u64 = 0xffff_8000_0000_0000;
 const PATTERN: u8 = 0xA5;
 
 pub(super) fn run() {
@@ -75,7 +74,11 @@ pub(super) fn run() {
     println!(
         "test clock: {} checks passed ({})",
         c.passed(),
-        if present { "RDRAND" } else { "no RDRAND" }
+        if present {
+            arch::entropy::SOURCE_NAME
+        } else {
+            arch::entropy::MISSING_SOURCE_NAME
+        }
     );
 }
 
@@ -101,9 +104,7 @@ fn time(c: &mut Checks, p: &mut Proxy) {
             Ok(true),
         );
 
-    let fresh = cmos_rtc::read_settled(arch::cmos::read)
-        .and_then(|reading| cmos_rtc::decode(&reading))
-        .map(|(_, seconds)| seconds);
+    let fresh = wall_clock::sample().map(|(_, seconds)| seconds);
     let now = p.call(syscall::TIME, [0; 5]).unwrap_or(0);
     let drift = fresh.map(|fresh| now.cast_signed() - fresh.cast_signed());
 
@@ -168,7 +169,7 @@ fn random(c: &mut Checks, p: &mut Proxy) {
             [
                 call_random(p, user::WINDOW_START, 8),
                 call_random(p, usermode::CODE_BASE, 8),
-                call_random(p, KERNEL_ADDRESS, 8),
+                call_random(p, arch::testing::KERNEL_TEST_ADDRESS, 8),
                 call_random(p, partial, 16),
             ],
             untouched(p, partial, 8),
@@ -177,14 +178,14 @@ fn random(c: &mut Checks, p: &mut Proxy) {
     );
 
     mark(p, DATA, 16);
-    entropy::fail_next(entropy::RETRIES);
+    entropy::fail_next(arch::entropy::ATTEMPTS_PER_WORD);
     c.check("a source with nothing ready for 10 attempts is Busy, with nothing written")
         .equals(
             (call_random(p, DATA, 16), untouched(p, DATA, 16)),
             (Err(AxiomError::Busy), true),
         );
 
-    entropy::fail_next(entropy::RETRIES - 1);
+    entropy::fail_next(arch::entropy::ATTEMPTS_PER_WORD - 1);
     c.check("9 failed attempts are retried, and the 10th fills the buffer")
         .equals(
             (call_random(p, DATA, 8), untouched(p, DATA, 8)),

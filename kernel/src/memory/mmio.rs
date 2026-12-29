@@ -1,11 +1,10 @@
 //! Device memory (D1): uncached, permanent mappings of device registers in
 //! a dedicated kernel window, and bounds-checked volatile access to them.
 
-use super::{FRAME_SIZE, KERNEL_MANAGED_START, MEMORY, MemoryError};
-use crate::arch::paging::DevicePage;
+use super::{FRAME_SIZE, MEMORY, MemoryError};
+use crate::arch::paging::{DevicePage, KERNEL_MANAGED_START};
 
-/// The MMIO window: level-4 entry 510, 2 GiB in (the heap is at its start,
-/// the ring-0 stack pool 1 GiB in, the DMA window 3 GiB in).
+/// MMIO starts 2 GiB into the managed kernel mapping window.
 pub(crate) const MMIO_BASE: u64 = KERNEL_MANAGED_START + 0x8000_0000;
 /// 64 MiB of mappings at most.
 pub(crate) const MMIO_PAGES: u64 = 16 * 1024;
@@ -20,7 +19,7 @@ pub(crate) struct MmioRange {
 
 /// Maps `[phys, phys + len)` of device memory, uncached. Refuses ranges
 /// that are not page-aligned, overflow, overlap RAM (any `Usable` or
-/// `Bootloader` region), or do not fit the window (D1).
+/// `KernelReserved` region), or do not fit the window (D1).
 pub(crate) fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
     let end = phys.checked_add(len).ok_or(MemoryError::NotDeviceMemory)?;
     if len == 0 || !phys.is_multiple_of(FRAME_SIZE) {
@@ -31,8 +30,8 @@ pub(crate) fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let overlaps_ram = memory.regions.iter().any(|region| {
-        use bootloader_api::info::MemoryRegionKind::{Bootloader, Usable};
-        matches!(region.kind, Usable | Bootloader) && region.start < end && phys < region.end
+        use crate::boot::MemoryRegionKind::{KernelReserved, Usable};
+        matches!(region.kind, Usable | KernelReserved) && region.start < end && phys < region.end
     });
     if overlaps_ram {
         return Err(MemoryError::NotDeviceMemory);

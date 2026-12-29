@@ -7,12 +7,13 @@
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user};
 use handle_table::Access;
 
-use crate::arch::ring3::programs::Program;
-use crate::arch::ring3::{self, FaultKind, UserReturn};
+use crate::arch::testing::programs::Program;
+use crate::arch::{FaultClass, testing};
 use crate::console::println;
 use crate::memory;
 use crate::memory::heap::HEAP_START;
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::usermode::{self, CODE_BASE, STACK_PAGES, STACK_TOP, UserContext};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
@@ -147,41 +148,18 @@ fn handles(c: &mut Checks) {
 }
 
 fn faults(c: &mut Checks) {
-    expect_fault(
-        run_program(Program::InvalidOpcode, 0),
-        FaultKind::InvalidOpcode,
-        None,
-    );
-    c.pass("#UD contained");
-
-    expect_fault(
-        run_program(Program::Privileged, 0),
-        FaultKind::GeneralProtection,
-        None,
-    );
-    c.pass("#GP (privileged instruction) contained");
-
-    expect_fault(
-        run_program(Program::DivideByZero, 0),
-        FaultKind::DivideError,
-        None,
-    );
-    c.pass("#DE contained");
-
-    let selector = ring3::not_present_user_data().expect("test segment");
-    expect_fault(
-        run_program(Program::LoadSs, u64::from(selector)),
-        FaultKind::StackSegment,
-        None,
-    );
-    c.pass("#SS (not-present stack segment) contained");
+    for probe in testing::instruction_faults() {
+        probe.check(run_program(probe.program, probe.argument));
+        c.pass(probe.label);
+    }
 
     // A non-canonical stack access raises #SS on hardware, #GP under QEMU
     // 11.1 TCG, and a page fault under QEMU 8.2 TCG. The property under test
     // is containment, so any fault kind passes; the report says which one.
-    match run_program(Program::BadStack, 0) {
-        Ok(UserReturn::Faulted { kind, .. }) => {
-            println!("user-negative: non-canonical stack reported as {kind:?}");
+    match run_program(testing::INVALID_STACK, 0) {
+        Ok(UserReturn::Fault(fault)) => {
+            let name = fault.diagnostic_name();
+            println!("user-negative: non-canonical stack reported as {name:?}");
         }
         other => panic!("non-canonical stack not contained: {other:?}"),
     }
@@ -189,28 +167,28 @@ fn faults(c: &mut Checks) {
 
     expect_fault(
         run_program(Program::Load, UNMAPPED_USER),
-        FaultKind::PageFault,
+        FaultClass::MemoryAccess,
         Some(UNMAPPED_USER),
     );
     c.pass("#PF on an unmapped user page contained");
 
     expect_fault(
         run_program(Program::Load, HEAP_START),
-        FaultKind::PageFault,
+        FaultClass::MemoryAccess,
         Some(HEAP_START),
     );
     c.pass("#PF on a kernel page contained");
 
     expect_fault(
         run_program(Program::Store, CODE_BASE),
-        FaultKind::PageFault,
+        FaultClass::MemoryAccess,
         Some(CODE_BASE),
     );
     c.pass("#PF on a write to user code (W^X) contained");
 
     expect_fault(
         run_program(Program::Jump, STACK_PAGE),
-        FaultKind::PageFault,
+        FaultClass::MemoryAccess,
         Some(STACK_PAGE),
     );
     c.pass("#PF on executing the user stack (NX) contained");
@@ -218,7 +196,7 @@ fn faults(c: &mut Checks) {
     let guard = STACK_TOP - (STACK_PAGES + 1) * user::PAGE_SIZE;
     expect_fault(
         run_program(Program::Load, guard),
-        FaultKind::PageFault,
+        FaultClass::MemoryAccess,
         Some(guard),
     );
     c.pass("#PF on the stack guard page contained");
@@ -295,17 +273,15 @@ fn run_program(program: Program, argument: u64) -> Result<UserReturn, AxiomError
     UserContext::new()?.run(program, [argument, 0, 0, 0])
 }
 
-fn expect_fault(result: Result<UserReturn, AxiomError>, expected: FaultKind, address: Option<u64>) {
+fn expect_fault(
+    result: Result<UserReturn, AxiomError>,
+    expected: FaultClass,
+    address: Option<u64>,
+) {
     match result {
-        Ok(UserReturn::Faulted {
-            kind,
-            address: fault_address,
-            ..
-        }) => {
-            assert_eq!(kind, expected);
-            if let Some(address) = address {
-                assert_eq!(fault_address, address, "fault address");
-            }
+        Ok(UserReturn::Fault(fault)) => {
+            assert_eq!(fault.class, expected);
+            assert_eq!(fault.address, address, "fault address");
         }
         other => panic!("expected {expected:?}, got {other:?}"),
     }

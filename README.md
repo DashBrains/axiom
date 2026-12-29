@@ -386,10 +386,10 @@ their first code lands.
 Cargo.toml                  workspace manifest
 rust-toolchain.toml         pinned nightly toolchain
 .cargo/config.toml          per-package feature resolution (see ADR 0001)
-kernel/                     the kernel crate (always built for x86_64-unknown-none)
-  src/main.rs               crate root: modules, entry point, panic handler
-  src/arch/x86_64/          GDT/TSS/IDT, paging, PIC/PIT, serial, ring 3, context switch, CMOS, RDRAND
-  src/boot/                 bootloader configuration and initialization order
+kernel/                     the kernel crate (built for x86_64-unknown-none by default)
+  src/main.rs               crate root: modules, panic handler
+  src/arch/x86_64/          bootloader entry, GDT/TSS/IDT, paging, PIC/PIT, serial, ring 3, context switch, CMOS, RDRAND
+  src/boot/                 boot data and initialization order
   src/memory/               frames, kernel paging, heap
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
   src/objects/              object arena, kernel handles, object lifetimes

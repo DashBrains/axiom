@@ -1,22 +1,91 @@
-//! Architecture boundary. Everything architecture-specific lives below here;
-//! only x86_64 is supported.
+//! Machine operations for the selected kernel target. Common code owns
+//! scheduling, memory policy, and ABI validation. See ADR 0047.
+//!
+//! A backend exports the items below. It also calls common code at these
+//! points, and nowhere else decides what the kernel does next:
+//!
+//! | Call | Made by | State |
+//! | --- | --- | --- |
+//! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
+//! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ | IRQs masked |
+//! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
+//! | `console::receive_interrupt`, then `scheduler::task::wake` | Serial IRQ | IRQs masked |
+//! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
+//! | `scheduler::finish_current` | Fault taken in user mode | IRQs masked, no lock held |
+//! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
 
+#[cfg(target_arch = "x86_64")]
 mod x86_64;
+#[cfg(target_arch = "x86_64")]
+use self::x86_64 as machine;
 
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("the kernel has no architecture backend for this target");
+
+/// The boot adapter supplies a read-only, kernel-lifetime region map.
+/// Reading it needs no allocation or locks.
+pub(crate) use self::machine::boot::RegionMap;
+
+/// Boot calls this once, before the heap. It masks IRQs, sets up privileged
+/// execution, and leaves IRQs masked.
+pub(crate) use self::machine::init;
+
+/// Set local IRQ state. The calls take no lock, allocate nothing, and do not
+/// nest as a save-and-restore pair. The scheduler and the executor start
+/// enable-and-wait with IRQs masked, their wake condition checked, and no
+/// lock held. A wake that is already pending still ends the wait.
+pub(crate) use self::machine::{disable_interrupts, enable_interrupts, enable_interrupts_and_wait};
+
+/// Boot starts the logical tick after `init` and scheduler setup. The first
+/// call enables IRQs, and later calls do nothing. The IRQ acknowledges
+/// hardware before any preemption and allocates nothing.
+pub(crate) use self::machine::{TICK_HZ, start_timer};
+
+/// Entry and context switch use mapped per-thread stacks. The scheduler
+/// selects the entry stack and a live address space with IRQs off and no
+/// locks held. `user` also copies between kernel and user memory, for
+/// ranges that common code has validated in the running address space.
+pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
+
+/// Memory serializes page-table updates and supplies owned frames. Only
+/// task or boot code updates mappings. The backend keeps 4 GiB from
+/// `paging::KERNEL_MANAGED_START` free for the heap, kernel stacks, device
+/// registers, and DMA memory. Pointer conversion needs a validated kernel
+/// mapping before dereference.
+pub(crate) use self::machine::{paging, pointer_at};
+
+/// Boot initializes the serial port. The console serializes ordinary writes.
+/// Receive and emergency access use no heap or blocking lock.
+pub(crate) use self::machine::serial;
+/// The probe serializes PCI configuration access. Clock sampling runs on
+/// the boot or test thread. Neither operation allocates or runs in an IRQ.
+pub(crate) use self::machine::{cmos, pci_config::PciConfig};
+
+/// Boot probes the source. Later attempts are valid only if it is present.
+/// Each attempt is bounded and uses no heap or locks.
+pub(crate) use self::machine::entropy;
+
+/// The panic handler stops the CPU here, in any state. The call masks IRQs,
+/// never returns, takes no lock, and allocates nothing.
 #[cfg(not(feature = "qemu-test"))]
-pub(crate) use self::x86_64::halt_forever;
-pub(crate) use self::x86_64::pci_config::PciConfig;
+pub(crate) use self::machine::halt_forever;
+/// The recovery shell resets the machine. The call masks IRQs, never
+/// returns, takes no lock, and allocates nothing.
+pub(crate) use self::machine::reboot;
+
+/// Test images use these fixtures from task context. The panic handler also
+/// calls `exit`, in any state, so it takes no lock and allocates nothing.
 #[cfg(feature = "qemu-test")]
-pub(crate) use self::x86_64::qemu;
-#[cfg(any(
-    feature = "test-breakpoint",
-    feature = "test-page-fault",
-    feature = "test-double-fault",
-    feature = "test-bad-root"
-))]
-pub(crate) use self::x86_64::testing;
-pub(crate) use self::x86_64::{
-    TICK_HZ, cmos, disable_interrupts, enable_interrupts, enable_interrupts_and_wait, init, paging,
-    pointer_at, rdrand, reboot, ring3, serial, set_kernel_entry_stack, start_timer,
-    switch_address_space,
-};
+pub(crate) use self::machine::testing;
+
+/// Common classes for faults taken during user execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultClass {
+    MemoryAccess,
+    Protection,
+    InvalidInstruction,
+    UnavailableExecutionState,
+    Arithmetic,
+    Debug,
+    Alignment,
+}

@@ -15,7 +15,7 @@
 use abi::{AxiomError, Handle, Rights, syscall, user};
 
 use crate::arch::paging::UserPage;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
 use crate::memory::{self, UserMapping};
 use crate::process::usermode::UserContext;
 use crate::scheduler;

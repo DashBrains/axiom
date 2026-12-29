@@ -11,9 +11,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use abi::user;
-use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 
 use crate::arch::paging::{MapError, UserPage};
+use crate::arch::{RegionMap, testing};
+use crate::boot::MemoryRegionKind;
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
@@ -22,9 +23,6 @@ use crate::memory::{self, MemoryError, UserMapping, mmio};
 use super::{low_byte, to_usize};
 
 static DATA_PROBE: u64 = 0xA710;
-
-/// The HPET's registers on the q35 machine the cases run on.
-const HPET_BASE: u64 = 0xfed0_0000;
 
 pub(super) fn run() {
     heap();
@@ -174,10 +172,10 @@ fn refused_mappings() {
 /// Device memory is accessed only at naturally aligned absolute addresses,
 /// wherever a region starts inside its range.
 fn device_memory() {
-    let range = mmio::map(HPET_BASE, FRAME_SIZE).expect("map the HPET");
+    let range = mmio::map(testing::DEVICE_TEST_ADDRESS, FRAME_SIZE).expect("map the test device");
     let registers = range.region(0, 16).expect("region at the base");
     let id = registers.read32(0);
-    assert_ne!(id, u32::MAX, "the HPET answers an aligned read");
+    assert_ne!(id, u32::MAX, "the test device answers an aligned read");
     assert_eq!(
         range.region(4, 12).expect("aligned offset").read32(0),
         registers.read32(4),
@@ -229,7 +227,7 @@ fn frames() {
         ("kernel code", run as fn() as usize as u64),
         ("kernel data", &raw const DATA_PROBE as u64),
         ("kernel stack", &raw const stack_probe as u64),
-        ("boot info", regions.as_ptr() as u64),
+        ("boot info", regions.backing_address()),
     ]
     .map(|(name, virt)| {
         let phys = memory::translate(virt).expect("reserved probe mapped") & !(FRAME_SIZE - 1);
@@ -294,7 +292,7 @@ fn mark(seen: &mut [u64], frame: u64) -> bool {
     fresh
 }
 
-fn in_usable_region(regions: &[MemoryRegion], start: u64) -> bool {
+fn in_usable_region(regions: RegionMap, start: u64) -> bool {
     regions.iter().any(|region| {
         region.kind == MemoryRegionKind::Usable
             && region.start <= start
@@ -302,7 +300,7 @@ fn in_usable_region(regions: &[MemoryRegion], start: u64) -> bool {
     })
 }
 
-fn overlaps_reserved(regions: &[MemoryRegion], start: u64) -> bool {
+fn overlaps_reserved(regions: RegionMap, start: u64) -> bool {
     regions.iter().any(|region| {
         region.kind != MemoryRegionKind::Usable
             && region.start < start + FRAME_SIZE

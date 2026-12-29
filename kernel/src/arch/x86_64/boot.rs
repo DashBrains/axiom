@@ -1,0 +1,89 @@
+//! Adapts the bootloader handoff to the kernel's boot data.
+
+use bootloader_api::config::{BootloaderConfig, Mapping};
+use bootloader_api::info::{MemoryRegion as LoaderRegion, MemoryRegionKind as LoaderKind};
+use bootloader_api::{BootInfo, entry_point};
+
+use super::paging::KERNEL_MANAGED_START;
+use crate::boot::{self, BootData, MemoryRegion, MemoryRegionKind};
+use crate::memory;
+
+/// Asks the bootloader to map all physical memory, which the paging code uses
+/// to reach page tables (docs/invariants.md P1), and to place every mapping it
+/// chooses (kernel image, stack, boot info, framebuffer, physical alias) in
+/// the upper half below level-4 entry 510. The lower half is left for the user
+/// window, and entry 510 for kernel-managed mappings.
+static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
+    config.mappings.dynamic_range_end = Some(KERNEL_MANAGED_START - 1);
+    config
+};
+
+entry_point!(start, config = &BOOTLOADER_CONFIG);
+
+/// Hands the bootloader's data to the common boot sequence. The bootloader is
+/// trusted for the memory map, the physical-memory mapping it was configured
+/// to make, and the extent of the archive.
+fn start(info: &'static mut BootInfo) -> ! {
+    let info: &'static BootInfo = info;
+    let data = BootData {
+        regions: RegionMap(&info.memory_regions),
+        physical_memory_offset: info.physical_memory_offset.into_option(),
+        archive: boot_archive(info),
+    };
+    boot::kernel_main(data)
+}
+
+/// Read-only view of the full, permanently mapped boot memory map.
+#[derive(Clone, Copy)]
+pub(crate) struct RegionMap(&'static [LoaderRegion]);
+
+impl RegionMap {
+    pub(crate) fn get(self, index: usize) -> Option<MemoryRegion> {
+        self.0.get(index).map(region)
+    }
+
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = MemoryRegion> {
+        self.0.iter().map(region)
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn backing_address(self) -> u64 {
+        self.0.as_ptr().addr() as u64
+    }
+}
+
+/// Memory the bootloader itself uses becomes `KernelReserved`, because the
+/// kernel keeps running on it (P2).
+fn region(region: &LoaderRegion) -> MemoryRegion {
+    let kind = if region.kind == LoaderKind::Usable {
+        MemoryRegionKind::Usable
+    } else if region.kind == LoaderKind::Bootloader {
+        MemoryRegionKind::KernelReserved
+    } else {
+        MemoryRegionKind::OtherReserved
+    };
+
+    MemoryRegion {
+        start: region.start,
+        end: region.end,
+        kind,
+    }
+}
+
+fn boot_archive(info: &BootInfo) -> Option<&'static [u8]> {
+    let address = memory::to_usize(info.ramdisk_addr.into_option()?);
+    let length = usize::try_from(info.ramdisk_len).ok()?;
+    // SAFETY: the bootloader maps the whole archive at a nonzero address in
+    // the kernel's half and reports its frames as reserved, so the bytes stay
+    // valid for the life of the kernel, which only ever reads them (U10).
+    let bytes =
+        unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance(address), length) };
+    Some(bytes)
+}

@@ -2,7 +2,7 @@
 //!
 //! Each validates in the usual order (U6): the handle through the caller's
 //! own table (slot, generation, kind `NetDevice`, rights), then lengths,
-//! then user memory. Frames pass through a bounded buffer on the ring-0
+//! then user memory. Frames pass through a bounded buffer on the kernel
 //! stack; neither call blocks.
 
 use abi::net::{Info, MAX_FRAME, MIN_FRAME};

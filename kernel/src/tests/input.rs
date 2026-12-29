@@ -9,10 +9,10 @@
 
 use abi::Rights;
 
-use crate::arch::ring3::UserReturn;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
 use crate::console::println;
 use crate::console::shell::ShellTask;
+use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::scheduler::clock;
 use crate::scheduler::task::Executor;

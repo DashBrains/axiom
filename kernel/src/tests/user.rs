@@ -5,10 +5,10 @@
 
 use alloc::boxed::Box;
 
-use crate::arch::ring3::UserReturn;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
 use crate::console::println;
 use crate::memory;
+use crate::process::UserReturn;
 use crate::process::usermode::{self, UserContext};
 use crate::scheduler::clock;
 
@@ -24,9 +24,9 @@ pub(super) fn run() {
     let exit = context
         .run(Program::Spin, [SPIN_ITERATIONS, 0, 0, 0])
         .expect("run spin");
-    let ticks_in_ring3 = clock::ticks() - before;
+    let ticks_in_user = clock::ticks() - before;
     assert_eq!(exit, UserReturn::Exited(0));
-    assert!(ticks_in_ring3 > 0, "no timer tick while spinning in ring 3");
+    assert!(ticks_in_user > 0, "no timer tick while spinning in ring 3");
 
     // Still responsive: the heap works, another program runs, time advances.
     let value = Box::new(0x5eed_u64);
@@ -40,7 +40,7 @@ pub(super) fn run() {
 
     let stats = memory::stats().expect("memory stats");
     println!(
-        "test user: ok, {ticks_in_ring3} timer ticks taken in ring 3, kernel responsive after 3 user programs ({} frames allocated)",
+        "test user: ok, {ticks_in_user} timer ticks taken in ring 3, kernel responsive after 3 user programs ({} frames allocated)",
         stats.allocated_frames
     );
 }

@@ -1,5 +1,54 @@
 # Axiom status
 
+## M30 kernel architecture interface
+
+Complete. [ADR 0047](adr/0047-kernel-architecture-interface.md) defines
+the target-selected kernel boundary. The x86-64 adapter owns loader entry,
+the boot memory view, machine registers, and platform operations.
+Common code handles boot order, paging policy, syscall validation, and the
+end of a user program. Faults have a neutral class, which only the guest
+tests read today. The current wait record keeps the existing vector.
+
+The freestanding manifests use Cargo `default-target`. The image builder
+uses one selected triple for freestanding builds and artifact paths.
+The layout check covers architecture-only identifiers, assembly under any
+name, target conditions, and included files, and rejects `forced-target`.
+Resolver 3 remains in use. The two kernel dependencies stay unconditional
+until ARM64 boot bring-up retests the Cargo gate. No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2:
+
+- `tools/ci.sh checks` and `tools/ci.sh miri` passed.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed all
+  41 cases.
+- The interactive smoke test in the release image passed: files, name lookup,
+  ping, HTTP and HTTPS downloads, refused and timed-out connections, exit, and
+  reboot.
+- The layout check gave the right answer for 26 scratch changes, on macOS and
+  with the `mawk` of Ubuntu 24.04. They include a renamed assembly macro, an
+  import across lines, a target condition, a `forced-target` assignment, and
+  correct code that uses similar names.
+- `cargo check --workspace --all-targets -vv` built host tools for the host
+  and freestanding crates for `x86_64-unknown-none`. With an explicit
+  `aarch64-apple-darwin` target, Cargo selected that target for `user-hello`,
+  and both unconditional dependencies compiled in a separate probe.
+- `tools/build-image.sh --release`, with and without
+  `--target x86_64-unknown-none`, produced the same 903,792-byte boot archive
+  as `d8bb20d`, with SHA-256
+  `7c60ee8f74e7ea275951b50e5d05945a73972dcf0f0e5edc411be947a176e220`. An
+  unsupported target was refused before any output was written.
+
+In an Ubuntu 24.04 container on arm64, `tools/ci.sh checks`, `tools/ci.sh miri`,
+and all 41 debug cases passed, and the archive had the same SHA-256 before and
+after the change. That run used the first version of this change. The later
+edits moved the end of a user program into common code, tightened the layout
+check, and corrected comments and documents.
+
+Known limits: the kernel has one backend, and nothing here has run on ARM64.
+The layout check finds mistakes and cannot stop code that hides a name on
+purpose. The emergency serial output can still wait without limit if the UART
+stops. The next milestone, the ARM64 boot, has not started.
+
 ## M29a kernel interface decisions, part 1
 
 Complete. This is a documentation change. It accepts three records that

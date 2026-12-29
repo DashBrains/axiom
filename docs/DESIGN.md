@@ -121,6 +121,12 @@ differs stays behind that interface, such as the entry convention, the
 register state, the fault details, cache maintenance and the page sizes.
 Programs ask for the page size and never assume it.
 
+The x86-64 kernel implements this boundary today. Its boot adapter supplies
+Axiom boot data to shared initialization. Common code owns policy, including
+which address space runs, when its frames can be reclaimed, and how a syscall
+validates its arguments. The architecture supplies the corresponding machine
+operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
+
 New work usually runs on x86-64 first. A release claims an architecture only
 for what was tested on it, and a claim about a physical machine needs a test on
 that machine.

@@ -6,9 +6,9 @@
 
 use abi::{AxiomError, Rights, syscall};
 
-use crate::arch::ring3::UserReturn;
-use crate::arch::ring3::programs::Program;
+use crate::arch::testing::programs::Program;
 use crate::objects;
+use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::tests::checks::Checks;
 

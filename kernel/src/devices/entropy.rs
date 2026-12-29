@@ -1,16 +1,12 @@
-//! The entropy source: RDRAND, when the CPU has it. `random` reports it.
+//! The platform entropy source, when available. `random` reports it.
 //!
 //! Bytes pass through as the CPU gives them: there is no pool, no mixing,
-//! and no fallback. A CPU without RDRAND has no source (`Unavailable`),
-//! and one that has no value ready after [`RETRIES`] attempts fails the
-//! request (`Busy`).
+//! and no fallback. A machine without a source returns `Unavailable`,
+//! and one that exhausts its attempt budget returns `Busy`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch;
-
-/// Attempts per 64-bit value: Intel's guidance for RDRAND.
-pub(crate) const RETRIES: u32 = 10;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
@@ -18,13 +14,13 @@ static PRESENT: AtomicBool = AtomicBool::new(false);
 pub(crate) enum EntropyError {
     /// No source on this machine.
     Unavailable,
-    /// The source had nothing ready for [`RETRIES`] attempts.
+    /// The source had nothing ready within its attempt budget.
     Failed,
 }
 
 /// Looks for the source; returns whether there is one. Runs once at boot.
 pub(crate) fn init() -> bool {
-    let present = arch::rdrand::present();
+    let present = arch::entropy::present();
     PRESENT.store(present, Ordering::Release);
     present
 }
@@ -50,11 +46,11 @@ pub(crate) fn fill(buffer: &mut [u8]) -> Result<(), EntropyError> {
 
 /// One value, within the retry bound.
 fn value() -> Result<u64, EntropyError> {
-    for _ in 0..RETRIES {
+    for _ in 0..arch::entropy::ATTEMPTS_PER_WORD {
         if injected_failure() {
             continue;
         }
-        if let Some(value) = arch::rdrand::attempt() {
+        if let Some(value) = arch::entropy::attempt() {
             return Ok(value);
         }
     }

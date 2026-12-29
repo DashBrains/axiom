@@ -1,8 +1,10 @@
-//! x86_64 support: COM1 serial output, descriptor tables, exception and IRQ
-//! handlers, the PIC/PIT timer, paging, interrupt control, halting, the CMOS
-//! registers and RDRAND, and QEMU test exit.
+//! x86_64 support: the bootloader adapter, COM1 serial output, descriptor
+//! tables, exception and IRQ handlers, user entry, the PIC/PIT timer, paging,
+//! interrupt control, halting, the CMOS registers and RDRAND, and QEMU tests.
 
+pub(super) mod boot;
 pub(crate) mod cmos;
+pub(crate) mod entropy;
 mod gdt;
 mod interrupts;
 pub(crate) mod paging;
@@ -10,17 +12,11 @@ pub(super) mod pci_config;
 mod pic;
 mod pit;
 #[cfg(feature = "qemu-test")]
-pub(crate) mod qemu;
-pub(crate) mod rdrand;
-pub(crate) mod ring3;
+mod qemu;
 pub(crate) mod serial;
-#[cfg(any(
-    feature = "test-breakpoint",
-    feature = "test-page-fault",
-    feature = "test-double-fault",
-    feature = "test-bad-root"
-))]
+#[cfg(feature = "qemu-test")]
 pub(crate) mod testing;
+pub(crate) mod user;
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};

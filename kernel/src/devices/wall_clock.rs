@@ -1,4 +1,4 @@
-//! The wall clock: the CMOS real-time clock, read once at boot, plus the
+//! The wall clock: the platform real-time clock, read once at boot, plus the
 //! timer ticks since. `time` reports it.
 //!
 //! The clock is whatever the machine (under QEMU, the host) set. There is
@@ -19,16 +19,24 @@ const NONE: u64 = u64::MAX;
 static BOOT_SECONDS: AtomicU64 = AtomicU64::new(NONE);
 static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// Names the clock in the boot log.
+pub(crate) const SOURCE_NAME: &str = "CMOS";
+
 /// Reads the clock and keeps the reading. Runs once at boot, after the
 /// timer starts.
 pub(crate) fn init() -> Result<Civil, cmos_rtc::Error> {
-    let reading = cmos_rtc::read_settled(arch::cmos::read)?;
-    let (civil, seconds) = cmos_rtc::decode(&reading)?;
+    let (civil, seconds) = sample()?;
 
     BOOT_TICKS.store(clock::ticks(), Ordering::Relaxed);
     BOOT_SECONDS.store(seconds, Ordering::Release);
 
     Ok(civil)
+}
+
+/// Takes a fresh sample on the boot or clock test thread.
+pub(crate) fn sample() -> Result<(Civil, u64), cmos_rtc::Error> {
+    let reading = cmos_rtc::read_settled(arch::cmos::read)?;
+    cmos_rtc::decode(&reading)
 }
 
 /// Test kernels only: while set, the clock reads as invalid (QEMU's RTC

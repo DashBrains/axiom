@@ -15,7 +15,7 @@ use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::gdt::DOUBLE_FAULT_IST_INDEX;
 use super::pic;
-use super::ring3::{self, FaultKind, FaultSite, SyscallFrame};
+use super::user::{self, FaultKind, FaultSite, SyscallFrame};
 use crate::console;
 use crate::scheduler::clock;
 use crate::scheduler::task;
@@ -58,8 +58,7 @@ pub(super) fn init() {
         // dispatcher, restores them, and `iretq`s. DPL 3 lets ring 3 invoke
         // it; a trap gate keeps interrupts enabled during syscalls.
         let syscall_gate = unsafe {
-            idt[abi::syscall::VECTOR]
-                .set_handler_addr(VirtAddr::new(ring3::syscall_entry_address()))
+            idt[abi::syscall::VECTOR].set_handler_addr(VirtAddr::new(user::syscall_entry_address()))
         };
         syscall_gate
             .set_privilege_level(PrivilegeLevel::Ring3)
@@ -108,10 +107,10 @@ fn exception(frame: &InterruptStackFrame, kind: FaultKind, error: u64) {
     if from_user(frame) {
         let site = FaultSite {
             rip: frame.instruction_pointer.as_u64(),
-            address: 0,
+            address: None,
             error,
         };
-        ring3::contain_fault(kind, site);
+        user::contain_fault(kind, site);
     }
 
     panic!(
@@ -164,10 +163,10 @@ extern "x86-interrupt" fn page_fault_handler(
     if from_user(&frame) {
         let site = FaultSite {
             rip: frame.instruction_pointer.as_u64(),
-            address: Cr2::read_raw(),
+            address: Some(Cr2::read_raw()),
             error: error.bits(),
         };
-        ring3::contain_fault(FaultKind::PageFault, site);
+        user::contain_fault(FaultKind::PageFault, site);
     }
 
     match Cr2::read() {

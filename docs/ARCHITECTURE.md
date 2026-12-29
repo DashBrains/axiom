@@ -32,6 +32,14 @@ DMA buffers. QEMU's user networking provides Internet access in
 
 ## Execution and authority
 
+Common kernel code calls the target-selected interface in
+`kernel/src/arch/mod.rs`. The x86-64 implementation owns page-table entries,
+machine registers, and interrupt and trap entry. The scheduler selects a live
+address space and prepares user entry through that interface. Syscall dispatch
+receives a call number and ordered arguments. User faults have architecture-neutral
+classes. The x86-64 adapter supplies the vector carried by the current wait record.
+[Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
+
 The kernel owns physical frames and page tables. Each process has a separate
 user address space and shares the supervisor-only kernel half. The loader
 validates static ELF segment ranges and permissions and maps a guarded user
@@ -90,8 +98,10 @@ kernel internals.
 ## Boot and service lifecycle
 
 1. UEFI starts the bootloader, which maps the kernel, boot information, and
-   ramdisk. The kernel initializes COM1, x86-64 interrupt state, memory, the RAM
-   filesystem, the object arena, the ring-0 stack pool, and the scheduler.
+   ramdisk. The x86-64 adapter passes the common boot sequence a read-only
+   memory map view, the physical-memory offset, and the archive. The common
+   sequence initializes COM1, x86-64 interrupt state, memory, the RAM
+   filesystem, the object arena, the kernel stack pool, and the scheduler.
 2. The kernel installs validated archive programs into `/bin`, enables the
    timer, scans PCI, and binds available VirtIO devices. It reads CMOS for
    wall-clock time and detects RDRAND for entropy. It then attempts the FAT32
@@ -130,8 +140,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 
 | Kernel subsystem | Responsibility |
 | --- | --- |
-| `arch/` | Architecture-specific mechanisms, one directory per architecture. The check allows `x86_64/` and `aarch64/`. Only `x86_64/` exists today. |
-| `boot/` | Bootloader configuration and initialization order. |
+| `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. Only `x86_64/` has an implementation. |
+| `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
 | `memory/` | Frames, paging policy, and heap. |
 | `scheduler/` | Thread scheduling, timer ticks, and cooperative tasks. |
 | `objects/` | Object arena, handles, and object lifetime. |
@@ -165,5 +175,6 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   and make each one a workspace member. The workspace has no catch-all
   `crates/` area.
 - `tools/check-layout.sh` checks tracked and unignored files, allowed paths,
-  workspace membership, license declarations, and kernel assembly and
-  `x86_64` crate placement. It runs first in `tools/ci.sh checks`.
+  workspace membership, and license declarations. It enforces kernel assembly
+  and architecture symbol placement with the documented exceptions. It also
+  rejects `forced-target` assignments. It runs first in `tools/ci.sh checks`.

@@ -442,7 +442,14 @@ fn refusals(c: &mut Checks, p: &mut Proxy, handles: Handles) {
         );
     c.check("a kernel-half arguments pointer is InvalidArgument")
         .equals(
-            call(p, hello, PATH_A, 0, 0xffff_8000_0000_0000, 4),
+            call(
+                p,
+                hello,
+                PATH_A,
+                0,
+                crate::arch::testing::KERNEL_TEST_ADDRESS,
+                4,
+            ),
             Err(AxiomError::InvalidArgument),
         );
 

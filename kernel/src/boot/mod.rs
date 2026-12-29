@@ -1,48 +1,65 @@
-//! Boot: the bootloader configuration and the initialization order (A1).
+//! Boot: the data an architecture hands over and the initialization order (A1).
 //!
 //! `kernel_main` brings up each subsystem once, in dependency order, then
 //! hands the boot context to the test runner or the kernel shell.
-
-use bootloader_api::BootInfo;
-use bootloader_api::config::{BootloaderConfig, Mapping};
 
 use crate::console::println;
 use crate::process::{loader, usermode};
 use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
 
-/// Asks the bootloader to map all physical memory, which the paging code uses
-/// to reach page tables (docs/invariants.md P1), and to place every mapping it
-/// chooses (kernel image, stack, boot info, framebuffer, physical alias) in
-/// the upper half below level-4 entry 510. The lower half is left for the user
-/// window, and entry 510 for kernel-managed mappings.
-pub(crate) static BOOTLOADER_CONFIG: BootloaderConfig = {
-    let mut config = BootloaderConfig::new_default();
-    config.mappings.physical_memory = Some(Mapping::Dynamic);
-    config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
-    config.mappings.dynamic_range_end = Some(memory::KERNEL_MANAGED_START - 1);
-    config
-};
+/// One range of physical memory, `start` inclusive and `end` exclusive.
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryRegion {
+    pub start: u64,
+    pub end: u64,
+    pub kind: MemoryRegionKind,
+}
 
-/// The kernel entry point, called once by the bootloader.
-pub(crate) fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    let boot_info: &'static BootInfo = boot_info;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryRegionKind {
+    /// RAM that nothing uses. The frame allocator hands it out.
+    Usable,
+    /// RAM that holds boot-time data the kernel keeps, such as the kernel
+    /// image, page tables, stacks, and the archive. Neither the frame
+    /// allocator nor a device mapping may take it.
+    KernelReserved,
+    /// Anything else, such as firmware memory and device registers.
+    OtherReserved,
+}
 
+/// What the architecture hands to the common boot sequence. `memory::init`
+/// relies on these guarantees for its `unsafe` calls, so every boot adapter
+/// has to keep them for the life of the kernel.
+pub(crate) struct BootData {
+    /// The memory map. No `Usable` region holds the kernel image, a page
+    /// table in use, a stack, boot data, or the archive.
+    pub regions: arch::RegionMap,
+    /// Where the kernel's page table maps all physical memory: physical
+    /// address `p` at `offset + p`, writable and never changed. `None` if
+    /// the boot environment made no such mapping, and then boot fails.
+    pub physical_memory_offset: Option<u64>,
+    /// The boot archive, mapped for the life of the kernel and never written.
+    pub archive: Option<&'static [u8]>,
+}
+
+/// The common kernel entry point, called once by the architecture.
+pub(crate) fn kernel_main(data: BootData) -> ! {
     console::init();
     arch::init();
-    init_memory(boot_info);
+    init_memory(&data);
     init_filesystem();
     init_objects();
     init_usermode();
     init_scheduler();
-    install_boot_programs(boot_info);
+    install_boot_programs(data.archive);
     announce_boot();
     start_timer_and_devices();
     mount_disk();
     run()
 }
 
-fn init_memory(boot_info: &'static BootInfo) {
-    if let Err(error) = memory::init(boot_info) {
+fn init_memory(data: &BootData) {
+    if let Err(error) = memory::init(data) {
         panic!("boot order (A1): memory initialization failed: {error:?}");
     }
 }
@@ -72,8 +89,8 @@ fn init_scheduler() {
     }
 }
 
-fn install_boot_programs(boot_info: &'static BootInfo) {
-    loader::init(boot_info);
+fn install_boot_programs(archive: Option<&'static [u8]>) {
+    loader::init(archive);
     loader::install_boot_programs();
 }
 

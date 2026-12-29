@@ -11,6 +11,8 @@
 #              next one (default: 47201). Use a different value for each of
 #              several runs at once.
 
+readonly AXIOM_DEFAULT_TARGET="x86_64-unknown-none"
+
 find_ovmf() {
     local candidates=()
     if command -v brew >/dev/null 2>&1; then
@@ -161,7 +163,7 @@ prepare_internet_args() {
 build_fat_disk() {
     local disk=$1
     shift
-    local extras=("bin/hello=target/x86_64-unknown-none/release/user-hello")
+    local extras=("bin/hello=target/$AXIOM_DEFAULT_TARGET/release/user-hello")
     if [[ "${1:-}" == --anchors ]]; then
         extras+=("etc/anchors=tools/netpeer/certs/anchors")
         shift
