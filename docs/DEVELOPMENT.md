@@ -139,7 +139,7 @@ within each checkout.
 
 ## Engineering notes
 
-These notes cover the implementation through 0.5.3. The
+These notes cover the implementation through 0.6.0. The
 [0.1 build specification](archive/BUILD_SPEC-0.1.0.md) records earlier lessons.
 
 ### Build and tools

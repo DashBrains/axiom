@@ -6,7 +6,7 @@ This roadmap is a plan under review. It carries no dates, and release numbers ca
 
 ## Current state
 
-Today, [Axiom 0.5.3](status.md#053-today) is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
+Today, [Axiom 0.6.0](status.md#060-today) is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
 
 | Release | Completed work |
 | --- | --- |
@@ -15,10 +15,11 @@ Today, [Axiom 0.5.3](status.md#053-today) is a prototype that boots in QEMU on x
 | [0.3](releases/v0.3.0.md) | User shell and utilities, writable FAT32 storage that survives reboot, and a text editor. |
 | [0.4](releases/v0.4.0.md) | Channel IPC, a user-space network service, and HTTP and HTTPS downloads. |
 | [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
+| [0.6](releases/v0.6.0.md) | One message format for the network and counting services, and one interface for the machine-specific kernel code. |
 
-The development tree uses [one message format](adr/0043-service-message-format.md) for networking and counting. ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. None of it is built yet.
+ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. None of it is built yet.
 
-The x86-64 kernel uses a [shared architecture interface](adr/0047-kernel-architecture-interface.md) for boot, user entry, interrupts, paging, and platform operations. The first ARM64 boot is ahead.
+The [interface for machine-specific code](adr/0047-kernel-architecture-interface.md) has one implementation, for x86-64. The first ARM64 boot is ahead.
 
 ## Stages toward 1.0
 

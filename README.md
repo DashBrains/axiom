@@ -45,7 +45,7 @@ looks for RDRAND, which the emulated CPU has (`-cpu qemu64,+rdrand`;
 recovery console:
 
 ```text
-Axiom 0.5.3
+Axiom 0.6.0
 axiom> help
 help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot
 axiom> echo hello
@@ -371,6 +371,7 @@ Releases, each with its notes in `docs/releases/`:
 | v0.5.1 | — | A codebase cleanup: bug and security fixes, stricter checks |
 | v0.5.2 | — | A patch: a `wcd` denial-of-service fix, a recorded TLS advisory |
 | v0.5.3 | — | A patch: the same fix in `netd`, licenses, third-party notices |
+| v0.6.0 | M28, M29a, M30 | One message format for services, the design of the new kernel interface, one interface for machine-specific code |
 
 v0.2.0 to v0.4.0 were released after the fact (on 2026-10-17), each from a
 `release/0.N` branch with one release commit on the milestone commit that

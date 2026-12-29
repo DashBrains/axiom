@@ -1,5 +1,28 @@
 # Axiom status
 
+## 0.6.0 release
+
+Prepared, not published. The workspace version is 0.6.0. The release contains
+the message format of the network and counting services, the interface for
+machine-specific kernel code, the corrected save message of `edit`, and the
+records for the new kernel interface. The [release notes](releases/v0.6.0.md)
+describe them. The changes add no registry dependency to the system.
+
+Checks on arm64 macOS with QEMU 11.1.2:
+
+- `tools/ci.sh checks` passed.
+- `tools/test-serial.sh --release` passed all 41 cases.
+- The interactive smoke test in the release image passed: files, name lookup,
+  ping, HTTP and HTTPS downloads, refused and timed-out connections, exit, and
+  reboot.
+- The release boot archive has 903,792 bytes and the SHA-256
+  `ec4a96d34c822993ab25fc342d1bb19e9c0f3c6a7c9e9b49155861338a83b9ab`. Only the
+  version number changed it. With version 0.5.3 the same tree gives the hash
+  that the M30 entry records.
+
+The release workflow repeats the full check set and the release cases when the
+tag is pushed. The next milestone, the ARM64 boot, has not started.
+
 ## M29b kernel interface decisions, part 2, first half
 
 In progress. This is a documentation change. It accepts three records before
@@ -226,12 +249,13 @@ gone. The guest does not use `rustls`, and the 0.5.3 image is unaffected.
 `cargo deny check` and the 46 `netpeer` tests passed, and CI passed on the
 change.
 
-## 0.5.3 today
+## 0.6.0 today
 
-[Axiom 0.5.3 is released](https://github.com/DashBrains/axiom/releases/tag/v0.5.3).
-The tag `v0.5.3` marks commit `855c986`. The release workflow published the
-x86-64 UEFI image, `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html`,
-and `SHA256SUMS`. See the [release notes](releases/v0.5.3.md).
+This section describes Axiom 0.6.0. The [release notes](releases/v0.6.0.md)
+list what changed since [0.5.3](https://github.com/DashBrains/axiom/releases/tag/v0.5.3),
+whose tag marks commit `855c986`. The release workflow publishes the x86-64
+UEFI image, `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html`, and
+`SHA256SUMS` when the tag is pushed.
 
 Axiom boots in QEMU with a serial recovery shell. The kernel runs validated
 static ELF programs in ring 3, preempts them, and contains their faults.
@@ -242,8 +266,9 @@ terminal. User-space `netd` provides DHCP, DNS, ping, outbound TCP, and one
 default route. `fetch` handles HTTP and HTTPS, including public sites when a
 data disk supplies trust anchors. The current ABI's last assigned syscall
 is 29, error is 20, and object kind is 10. The last `netd` protocol operation
-is 8 and status is 14. The replacement ABI's exact shape remains open in
-the [ADR index](adr/README.md).
+is 8. Its last status is 14, and 128 means an unknown outcome. The
+[ADR index](adr/README.md) lists the accepted records for the replacement ABI,
+which is not built.
 
 ### Current limitations
 

@@ -19,11 +19,11 @@ a copy of a transferred receive endpoint. Other clients can then wait
 without limit. [ADR 0046](docs/adr/0046-handles-and-messages.md) defines the
 kernel change that ends this. Until it is built, run only programs you trust.
 
-In the development tree, version 2 of both protocols closes a client
+Since 0.6.0, version 2 of both protocols closes a client
 channel when it receives a reply in the request direction. The `netd`
 and `services` guests check this rule and confirm that another client
-can still get an answer. The released 0.5.3 services can still stall
-while answering their own replies. See
+can still get an answer. The 0.5.3 services can stall while answering
+their own replies. See
 [ADR 0043](docs/adr/0043-service-message-format.md).
 
 `fetch` connects over HTTPS with `embedded-tls` 0.19.0, which depends on `crypto-bigint` 0.5.5. Some operations in that version that should take constant time can depend on secret values (RUSTSEC-2026-0387). In Axiom this affects the P-256 key that `fetch` creates for each connection. No released version of `embedded-tls` can use the fixed `crypto-bigint` 0.7.6. [ADR 0031](docs/archive/adr/0031-https-to-public-sites.md) has the details.
