@@ -48,6 +48,9 @@ records the choice. Tests and the status log record implementation evidence.
 | [0045](0045-memory-objects-and-user-copy.md) | Memory objects, mappings, and user copy |
 | [0046](0046-handles-and-messages.md) | Handles and messages |
 | [0047](0047-kernel-architecture-interface.md) | Kernel architecture interface |
+| [0048](0048-jobs-and-quotas.md) | Jobs and quotas |
+| [0049](0049-revocation-domains.md) | Revocation domains |
+| [0050](0050-exceptions-and-foreign-execution.md) | Exceptions and foreign execution |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
@@ -58,7 +61,6 @@ active records.
 The [foundations stage](../roadmap.md#stages-toward-10) leaves these
 details for separate ADRs:
 
-- Jobs and quotas, revocation, exceptions, and the audit-visible ABI.
 - System manifest and ownership of settings, and service lifecycle.
 - Event log and audit contracts.
 

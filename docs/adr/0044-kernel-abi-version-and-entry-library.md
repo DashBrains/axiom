@@ -208,8 +208,12 @@ These rules apply to every new call.
 - **Results.** Status 0 is success. On failure, `value` is 0. Codes 1 to 127
   mean the call had no effect. Codes 128 and up mean an effect is possible and
   the caller has to check. The old file calls do not follow this split.
-- **No effect.** In all three records this means no effect that a program can
-  observe, except memory use and which pages are in memory.
+- **No effect.** In all three records this means no effect that a program can observe,
+  except memory use and which pages are in memory. One more exception is
+  `fault_receive`, whose result `Busy` can change where a later fault of the caller
+  goes, see [ADR 0050](0050-exceptions-and-foreign-execution.md). A running thread can
+  also use a page of an unfinished map before a revocation or a `job_kill` takes the
+  page back, see ADRs 0045 and 0048.
 - **Architecture.** Generic records name no register, vector, or page size.
   Register state, fault detail, and thread-local setup live in
   `abi::arch::<architecture>`. A program reads the page size from the kernel.
@@ -254,7 +258,9 @@ There are no compatibility shims. A version 1 program is refused, never
 translated. Until the break, the old kernel code stays behind one build
 switch, and archived version 1.0 programs must keep running on each release.
 The old calls get no new feature. They only
-learn to check and pass on the new right `TRANSFER`, see ADR 0046.
+learn to check and pass on the new right `TRANSFER`, see ADR 0046. They report later
+conditions, such as a quota, with the codes of 1.0. A kept call does so only through the
+version 1 trap. Through the library it returns the new code.
 
 Release notes for each minor list additions and changed provisional calls.
 The notes for 2.0 list every removed call, its replacement, and the steps to
@@ -280,6 +286,8 @@ call must extend it.
 | `ticks`, `time`, `random` | Read or draw a value that no other program owns |
 | `channel`, and `channel_create` in ADR 0046 | Create an object |
 | `memory_create`, `address_space_self` in [ADR 0045](0045-memory-objects-and-user-copy.md) | Create an object, or a handle to the caller's own address space |
+| `domain_create` without a parent in [ADR 0049](0049-revocation-domains.md), `fault_port_create` in [ADR 0050](0050-exceptions-and-foreign-execution.md) | Create an object |
+| `fault_bind` with the target 0 and the port 0 in ADR 0050 | Ends a binding of the caller |
 
 **`ticks` guarantees** the count of ticks since boot. One tick is 1/100
 second on every architecture, whatever timer the hardware has, because
@@ -314,9 +322,9 @@ the last offset if that service ends.
 | `time` as a request to the time service | Each file time or certificate check would need a grant and a message. The value gives no power over another program. |
 | A kernel call that reads the console | It keeps an input driver, its buffer, and the claim on input in the kernel. |
 
-Zircon also supplies its calls as an ELF library with a symbol contract and
-checks the calling address, see its
-[vDSO document](https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/concepts/kernel/vdso.md).
+Zircon also supplies its calls as an ELF library with a symbol contract and checks the
+calling address, see its [vDSO
+document](https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/concepts/kernel/vdso.md).
 Linux gives programs a kernel library with versioned symbols, see
 [vdso(7)](https://man7.org/linux/man-pages/man7/vdso.7.html).
 
@@ -360,7 +368,7 @@ console input, and A1 for the clock at boot.
 | Guest start of programs with no note, 1.0, the exact minor, and a different minor | The accepted and refused cases, with unchanged object counts after a refusal |
 | A call number from 64 up from a 1.0 and a 1.n program | `InvalidArgument` for the first, the call for the second |
 | Layout test per public record | Size and offsets on both architectures |
-| Candidate fixture built outside the source tree | Finds each symbol, reads the kernel's version, and receives each documented error. It runs again, rebuilt, on 2.0. |
+| Candidate fixture built outside the source tree | Finds each symbol, reads the kernel's version, and receives each documented error that this kernel can return. `AuditUnavailable` is tested with the audit service. It runs again, rebuilt, on 2.0. |
 | Unmap, partial unmap, and permission change of the library | `AccessDenied`, and the library still works |
 | Trap from outside the library | Reaches only version 1 before the break, and faults after it |
 | Trap instruction that ends exactly where the executable segment starts, and one that ends exactly where it ends | Outside the library, and inside it |
@@ -376,6 +384,7 @@ note and of `StartData`, and that the two-value result uses `rax` and `rdx` on
 `x86_64-unknown-none` and `x0` and `x1` on `aarch64-apple-darwin`. The
 freestanding ARM64 target is unchecked. Nothing else here has been built or run.
 
-This record extends ADR 0033 and [ADR 0035](0035-boot-artifacts-and-program-validation.md).
-It revisits [0007](../archive/adr/0007-abi-and-handle-table.md) and
+This record extends ADR 0033 and [ADR
+0035](0035-boot-artifacts-and-program-validation.md). It revisits
+[0007](../archive/adr/0007-abi-and-handle-table.md) and
 [0009](../archive/adr/0009-ring-3-and-syscall-boundary.md).

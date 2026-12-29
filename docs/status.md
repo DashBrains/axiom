@@ -1,5 +1,35 @@
 # Axiom status
 
+## M29b kernel interface decisions, part 2, first half
+
+In progress. This is a documentation change. It accepts three records before
+any of them is built. The records for the system manifest, the service
+lifecycle, and the event log and audit have not started.
+
+- [ADR 0048](adr/0048-jobs-and-quotas.md) puts every process in a job, charges
+  what the kernel allocates for it, limits memory and CPU time, and defines how
+  a job is killed.
+- [ADR 0049](adr/0049-revocation-domains.md) defines how a grant and everything
+  derived from it is revoked at once, and when no CPU and no device still uses
+  it. A service confirms its own part.
+- [ADR 0050](adr/0050-exceptions-and-foreign-execution.md) defines fault
+  handlers, the execution of programs whose system calls a service answers, the
+  final exit record, and the error for an audit log without room.
+
+Three rules of the design change. A holder can pass a handle on with the same
+guards or with more. What a program loader, namespace service, or device manager
+set up for others survives its restart. Strict audit mode never refuses an act
+that only takes authority away or ends a program. ADRs 0044 to 0047 are updated
+where the new records add an error, a guard, or an exception.
+
+No code, invariant, or public ABI value changed, and no dependency was added. A
+compile check on the pinned toolchain confirmed the record sizes and offsets for
+x86-64 and for `aarch64-apple-darwin`. Nothing else in the records has been built
+or run. The rules for several CPUs, devices, and ARM64 are unverified. Each
+record lists its open decisions with a deadline and the tests that must prove it.
+
+`tools/check-layout.sh` and a check of every link in the documents passed.
+
 ## M30 kernel architecture interface
 
 Complete. [ADR 0047](adr/0047-kernel-architecture-interface.md) defines

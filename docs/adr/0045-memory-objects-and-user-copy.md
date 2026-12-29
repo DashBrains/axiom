@@ -79,13 +79,13 @@ Until the shared memory work, no memory object leaves its process. The old
 lifts this makes every path into another process check `TRANSFER`, so a creator
 that left the right out can rely on it from the first day.
 
-**Executable memory.** Any program may ask for `EXECUTE` in `memory_create`. The
-policy of its job decides, and refuses by default with `AccessDenied`. A
-launcher allows it for a program that needs it. The policy arrives before the
-candidate. Until then no program is refused. It applies where the right is
-created. Afterward the handle carries the permission, as with every other right.
-Two views of one object, one to write and one to execute, need a handle
-with both rights, so they need the same permission.
+**Executable memory.** Any program may ask for `EXECUTE` in `memory_create`, or in
+`memory_create_in` of ADR 0048, which charges another job. The policy of its own job
+decides, and refuses by default with `AccessDenied`. A launcher allows it for a program
+that needs it. The policy arrives before the candidate. Until then no program is
+refused. It applies where the right is created. Afterward the handle carries the
+permission, as with every other right. Two views of one object, one to write and one to
+execute, need a handle with both rights, so they need the same permission.
 
 **Pages that depend on a pager.** `memory_info` sets a flag if any page of the
 object may have to come from a pager. The flag is fixed at creation, and a
@@ -181,13 +181,13 @@ If several rows apply, the call returns the first.
 
 | Failure | Result |
 | --- | --- |
-| A handle argument is stale, has the wrong kind, or lacks the right | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| A handle argument is stale, dead, has the wrong kind, or lacks the right | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | Zero length, a value that is not a multiple of the page size, overflow, or a range outside the address space | `InvalidArgument` |
 | An unknown permission, right, or flag, a nonzero reserved field, or a bad pointer | `InvalidArgument` |
 | Flag 1 in a map without a fixed address | `InvalidArgument` |
 | Write or execute without read, in `permissions` or `maximum`, or write with execute in `permissions` | `InvalidArgument` |
 | `permissions` above `maximum` in a map | `AccessDenied` |
-| The object handle in `MapRequest` is stale, has the wrong kind, or lacks a right that `maximum` needs | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| The object handle in `MapRequest` is stale, dead, has the wrong kind, or lacks a right that `maximum` needs | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | `EXECUTE` refused by the job policy | `AccessDenied` |
 | A range outside the object, or an object that a [resident](#pagers-stay-resident) address space cannot map | `InvalidArgument` |
 | Any change to the entry library's mapping | `AccessDenied` |
@@ -196,6 +196,7 @@ If several rows apply, the call returns the first.
 | Unmap with a free page in the range, or protect with a page that is not mapped | `NotFound` |
 | Protect above the maximum of a mapping | `AccessDenied` |
 | Protect that adds write to a mapping that a resident address space cannot write | `InvalidArgument` |
+| No room in a job for a charge | `QuotaExceeded` |
 | No frames, no free range of that length, no handle slot, or no room for the bookkeeping | `OutOfMemory` |
 
 Every call that takes a pointer can also return the results under
@@ -225,10 +226,13 @@ for a range so large that its page-table writes need several holds of the lock.
 A change that takes no access away skips steps 2 and 3. That is the only
 shortcut. A change that fits into one hold of the lock needs no mark.
 
-While a range is marked, a map, protect, unmap, or query of it waits without the
-lock, and so does a fault or a call buffer in it. The kernel never picks an address
-in it. The hardware does not know the mark, so another thread can already use pages
-that a map has written, and pages that an unmap has not reached yet.
+While a range is marked, a map, reserve, protect, unmap, or query of it waits without
+the lock, and so does a fault or a call buffer in it. A mapping with a revoked guard
+counts as an unmap that is not finished, except that a call buffer in it is refused and
+a thread that faults in it gets the fault, see [ADR 0049](0049-revocation-domains.md).
+The kernel never picks an address in it. The hardware does not know the mark, so another
+thread can already use pages that a map has written, and pages that an unmap has not
+reached yet.
 
 The address space owns the change with its reserves, not the calling thread. If the
 thread is ended in between, the change still finishes.
@@ -242,6 +246,12 @@ has, or would get, wins over a change that is not finished:
 | Map | The kernel takes back what it wrote, by steps 2 and 3. The range is again what it was before. The call returns the error of the revoked handle. |
 | Protect | The mapping with that guard goes away, and its range is free. The rest of the change finishes. The call returns 0, as if the revocation had come right after it. |
 | Unmap | It finishes as asked. |
+
+If the job of the address space is killed, a prepared change is taken back by steps 2
+and 3, and a caller in another job gets `NotFound`. If only the job of the caller is
+killed, the change finishes. See [ADR 0048](0048-jobs-and-quotas.md). A running thread
+of the address space can use a page before it is taken back, which is an exception to
+the no-effect rule of ADR 0044.
 
 If a CPU faults on an old translation, the kernel resolves the fault and the program
 does not see it.
@@ -265,7 +275,9 @@ change.
 
 A process bound for foreign execution gets at most the lower half of the user
 addresses that the CPU mode in use allows. That half ends at 2^46 on x86-64
-with four-level tables and at 2^47 on ARM64 with 48-bit addresses. The upper
+with four-level tables and at 2^47 on ARM64 with 48-bit addresses. It starts at 0x10000
+or lower, because static Linux programs load near the start. Its last page cannot be
+mapped, so the address after any instruction is still inside the range. The upper
 half is reserved from the first foreign process, so that a later execution mode
 can place a supervising service there without moving the program.
 
@@ -376,7 +388,7 @@ The operation that takes the lock first wins.
 | Unmap, or a protect that removes the needed access, before the authorization point | The call returns `InvalidArgument` and has no effect. |
 | A new mapping at the address, or a copy-on-write snapshot, before the point | The next round uses what is mapped then. |
 | Revocation of a guard of the buffer's mapping before the point | The mapping is gone. The call returns `InvalidArgument`. |
-| Revocation or close of a handle the call names before the point | The call returns the handle's error, `InvalidHandle` unless the revocation record defines another. |
+| Revocation or close of a handle the call names before the point | The call returns the handle's error, `Revoked` or `InvalidHandle`. An old call returns `InvalidHandle` for both. |
 | Any of these after the point | The call completes. Its bytes are in the object. The other operation then takes effect. |
 
 A waiting call holds nothing that unmap, protect, close, or revoke has to wait
@@ -394,9 +406,9 @@ removes the registration.
 | --- | --- |
 | The page arrives | It starts the next round. The program sees no difference. |
 | The mapping of any buffer of the call changes or goes away, not only of the one it waits for | It starts the next round, and step 1 decides. |
-| Any handle the call needs is closed, moved, or revoked | It starts the next round, and step 1 decides. |
+| Any handle the call needs is closed, moved, or revoked, or the ticket of ADR 0050 that it names becomes void | It starts the next round, and step 1 decides. |
 | The pager refuses the page, fails, or ends | `PageUnavailable`, error code 22, no effect |
-| No memory for a copy-on-write copy | `OutOfMemory`, no effect |
+| No memory for a copy-on-write copy, or no room in the job that pays for it | `OutOfMemory` or `QuotaExceeded`, no effect. An old call returns `OutOfMemory` for both. |
 | The deadline of the call passes | `TimedOut`, no effect |
 | The thread or process is ended | The call never returns and has no effect |
 
@@ -490,9 +502,8 @@ object handle.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Who is charged for a copied page, and what a thread sees when its own write finds no memory | Paging work, with the job record | Before the freeze |
+| Who is charged for a copied page, within the cases that [ADR 0048](0048-jobs-and-quotas.md) names. What a thread sees is decided in ADR 0050. | Paging work | Before the freeze |
 | Pager protocol, pager deadlines, and a file that ends inside a page | Paging work | Before the freeze |
-| Whether the address space handle a loader gets for a new process carries a guard. If it does, revoking the loader removes its program's mappings. | Delegated process control and revocation records | Before the candidate |
 | Limits on pages and time in the progress rule | Memory pressure work | With its tests |
 
 ## Invariants, tests, and evidence
