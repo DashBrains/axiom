@@ -3,8 +3,9 @@
 # with the FAT32 data volume (target/fat-disk.img) as a writable VirtIO
 # block device, mounted at /disk.
 #
-# Usage: tools/run-qemu.sh [--release] [--keep-disk] [--net | --internet]
+# Usage: tools/run-qemu.sh [--arch ARCH] [--release] [--keep-disk] [--net | --internet]
 #                          [-- extra QEMU args...]
+#   --arch ARCH x86_64 (default) or aarch64. ARM64 has serial output only.
 #   --keep-disk  boot the data volume left by the previous run (what it
 #                wrote persists) instead of a fresh one
 #   --net        attach a VirtIO NIC whose only neighbor is tools/netpeer
@@ -15,8 +16,8 @@
 #                no test uses it
 # Quit QEMU with Ctrl-A then X.
 #
-# Environment: QEMU, OVMF_CODE, OVMF_VARS, AXIOM_NET_PORT (see
-# tools/qemu-env.sh).
+# Environment: QEMU, OVMF_CODE, OVMF_VARS, and AXIOM_NET_PORT for x86-64.
+# QEMU_AARCH64, AAVMF_CODE, and AAVMF_VARS for ARM64. See tools/qemu-env.sh.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,14 +25,23 @@ cd "$repo_root"
 # shellcheck source=tools/qemu-env.sh
 source tools/qemu-env.sh
 
+arch=x86_64
 build_args=()
 qemu_extra=()
 keep_disk=0
 net=0
 internet=0
-usage="usage: $0 [--release] [--keep-disk] [--net | --internet] [-- extra QEMU args...]"
+usage="usage: $0 [--arch ARCH] [--release] [--keep-disk] [--net | --internet] [-- extra QEMU args...]"
 while (($#)); do
     case "$1" in
+        --arch)
+            if (($# < 2)); then
+                echo "$usage" >&2
+                exit 2
+            fi
+            arch="$2"
+            shift
+            ;;
         --release) build_args+=(--release) ;;
         --keep-disk) keep_disk=1 ;;
         --net) net=1 ;;
@@ -54,9 +64,26 @@ if ((net && internet)); then
     exit 2
 fi
 
-resolve_qemu_env
+image_target_for_arch "$arch" >/dev/null
+if [[ "$arch" == aarch64 ]]; then
+    if ((keep_disk || net || internet)); then
+        echo "error: ARM64 does not provide a data disk or guest network" >&2
+        exit 2
+    fi
+    build_args+=(--arch "$arch")
+fi
+resolve_qemu_env "$arch"
 
 image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} | tail -n 1)"
+prepare_boot_drive "$arch" "$image"
+if [[ "$arch" == aarch64 ]]; then
+    prepare_firmware_vars target/aarch64-vars.fd
+    echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
+    "$qemu" "${qemu_machine_args[@]}" "${qemu_cpu_args[@]}" "${firmware_vars_args[@]}" \
+        "${boot_drive_args[@]}" -nographic ${qemu_extra[@]+"${qemu_extra[@]}"}
+    exit
+fi
+
 # The FAT32 data volume, writable: fresh for every run unless kept.
 if ((keep_disk)) && [[ -f target/fat-disk.img ]]; then
     prepare_data_disk keep target/fat-disk.img "$image"
@@ -85,7 +112,7 @@ echo "booting $image with $ovmf_code (quit: Ctrl-A X)" >&2
     "${qemu_machine_args[@]}" \
     "${qemu_cpu_args[@]}" \
     "${firmware_vars_args[@]}" \
-    -drive "format=raw,file=$image" \
+    "${boot_drive_args[@]}" \
     "${data_disk_args[@]}" \
     ${net_args[@]+"${net_args[@]}"} \
     -nographic \

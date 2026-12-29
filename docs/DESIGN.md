@@ -127,6 +127,11 @@ which address space runs, when its frames can be reclaimed, and how a syscall
 validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
+The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
+architecture-local entry, serial, and exception code on QEMU. Shared
+initialization begins once the ARM64 adapter supplies the memory map and
+mappings. ADR 0054 defines this transition.
+
 New work usually runs on x86-64 first. A release claims an architecture only
 for what was tested on it, and a claim about a physical machine needs a test on
 that machine.

@@ -2,8 +2,8 @@
 # It reads the workspace and the bootloader's UEFI stage, which `bootloader`
 # builds from its own lockfile, so `cargo deny check` never sees that stage.
 
-# `deny.toml` holds the policy for the workspace. The UEFI stage adds two:
-# MPL-2.0 (`ucs2`) and Unicode-DFS-2016 (an older `unicode-ident`).
+# The x86-64 UEFI stage needs MPL-2.0 (`ucs2`) and Unicode-DFS-2016
+# (older `unicode-ident`). `deny.toml` checks the whole workspace.
 accepted = [
     "MIT",
     "Apache-2.0",

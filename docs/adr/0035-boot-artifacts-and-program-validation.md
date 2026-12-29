@@ -9,7 +9,9 @@ Keep host image tools separate from freestanding programs. Build through
 `tools/build-image.sh` with the pinned toolchain and resolve target features
 per package so host-only features cannot enter the bare-metal build. For the
 x86-64 prototype, a separate host tool wraps the kernel and ramdisk in a UEFI
-image using the pinned bootloader.
+image using the pinned bootloader. The same host tool creates a GPT image
+with the Axiom UEFI loader and its kernel on the ARM64 system partition.
+ADR 0054 defines the ARM64 image and loader.
 
 Build the programs in the release profile. The boot archive has one canonical
 encoding, and the supported host builds must produce identical archive bytes
@@ -37,7 +39,7 @@ validates executable files again when spawned. See
 
 ## Until replaced
 
-- The architecture interface makes the freestanding build target selectable. The common loader replaces the current x86-64 UEFI packaging path.
+- Axiom already uses its own loader for ARM64. The common loader work moves x86-64 to that path.
 - The supervisor and the user-space process loader take over normal program installation and start. The kernel retains the supervisor bootstrap.
 - Thread-local storage support extends the static loader. The Linux service adds its own loader for dynamic Linux programs.
 

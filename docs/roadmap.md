@@ -19,7 +19,10 @@ Today, [Axiom 0.6.0](status.md#060-today) is a prototype that boots in QEMU on x
 
 ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. ADRs [0051](adr/0051-system-manifest-and-settings.md), [0052](adr/0052-service-lifecycle.md), and [0053](adr/0053-event-log-and-audit.md) define the system manifest, service lifecycle, and audit. None of it is built yet.
 
-The [interface for machine-specific code](adr/0047-kernel-architecture-interface.md) has one implementation, for x86-64. The first ARM64 boot is ahead.
+The development tree also boots Axiom's own ARM64 UEFI loader and kernel
+on QEMU. The ARM64 canary exercises entry, serial output, and exceptions.
+The [architecture interface](adr/0047-kernel-architecture-interface.md)
+defines what the ARM64 memory work needs before it can run common kernel code.
 
 ## Stages toward 1.0
 

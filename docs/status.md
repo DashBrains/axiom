@@ -1,5 +1,100 @@
 # Axiom status
 
+## M31 ARM64 boot canary
+
+Complete. Axiom's UEFI loader boots the
+soft-float ARM64 kernel from a GPT disk on QEMU `virt-8.2`. The loader
+validates and relocates the position-independent ELF, exits boot services,
+and passes a 16-byte handoff. The kernel initializes its stack and vectors,
+prints through PL011, and can report and return from a breakpoint. Its test
+images use semihosting under TCG. The ordinary image prints and halts.
+ADR 0054 defines the handoff and the temporary exception to the common boot
+sequence in ADR 0047.
+
+The loader reports a pre-exit failure before cleanup and restores the
+firmware's page attributes before freeing kernel pages. The ARM64 runner
+has its own emulator and firmware overrides. The release workflow boots
+the canary in its optimized profile.
+
+- `kernel/loader/`, `kernel/loader/core/`, and `kernel/boot-handoff/` own
+  the UEFI application, host-tested ELF and firmware-exit policy, and
+  shared record. `kernel/src/arch/aarch64/` owns the entry, serial, exception,
+  and exit code. The kernel crate root selects the common modules for
+  x86-64 and uses the architecture emergency writer for ARM64 panics.
+- The host image tool writes the ARM64 EFI system partition. The build and
+  QEMU scripts select the architecture, and CI checks both ARM64 targets
+  and runs `boot`, `breakpoint`, and `panic` on ARM64.
+- The loader pins `uefi` 0.42.0 (MIT or Apache-2.0) for UEFI file, memory,
+  and protocol calls. Its new lockfile entries are `uefi-raw` 0.18.0 and
+  `uefi-macros` 0.20.0 (MIT or Apache-2.0), for raw firmware calls and the
+  entry macro, `uguid` 2.2.1 (MIT or Apache-2.0) for firmware identifiers,
+  `ptr_meta` and `ptr_meta_derive` 0.3.2 (MIT) for protocol pointers, and
+  `ucs2` 0.3.3 (MPL-2.0) for firmware strings. `deny.toml` names the
+  `ucs2` exception. The ESP builder reuses `gpt` 3.1.0 and `fatfs` 0.3.6
+  (both MIT).
+
+The ARM64 memory work starts with these x86-64 dependencies outside
+`kernel/src/arch/`.
+
+| Area | Cost to support ARM64 |
+| --- | --- |
+| `kernel/src/main.rs`, `kernel/Cargo.toml`, and `tools/check-layout.sh` | The crate-root gates are local. Dependency selection spans Cargo's mixed workspace resolver. Grouping the x86-64 dependencies under a target condition reproduced its panic, so the ARM64 build still reports unused Cargo manifest dependencies. |
+| `kernel/src/boot`, `console`, `memory`, `process`, `scheduler`, `syscall`, `filesystem`, `ipc`, and `objects` | These modules are gated while the common boot sequence requires memory and paging. The large work is the platform implementation for paging, switching contexts, and entering user mode. |
+| `kernel/src/devices/` and `kernel/cmos-rtc/` | PCI and VirtIO bind a PC configuration transport. Wall-clock sampling uses CMOS, and the block fixture assumes a separate q35 boot disk. New transports, clock input, and guest fixtures cross those interfaces. |
+| `kernel/src/tests/` and `system/shell/sh/` | Wait assertions and shell fault output consume x86-64 vectors. Other tests use x86-64 register names, FP traps, CMOS and RDRAND inputs, or fixtures behind `arch::testing`. The new ABI and ARM64 fixtures own the transition. |
+| `protocols/kernel-abi/`, `runtime/native/`, and user manifests | The legacy ABI encodes x86-64 trap and register conventions, address ranges, and faults. The runtime uses SysV entry, `int 0x80`, and `ud2`. ARM64 needs a paired entry ABI and runtime. Cargo already selects all 21 user programs for an explicit ARM64 target. |
+| `system/process/elf-check/`, `tools/mkinitramfs/`, and user linker scripts | Kernel program loading and the host packer share x86-64 ELF validation. A second user ABI needs matching validation and linker conventions. |
+| Image, QEMU, and release tooling | The ARM64 canary already selects its own ESP, firmware, and emulator. The shared loader and release work must still replace the x86-64 bootloader stage and define how to ship an ARM64 image. |
+
+Local checks on QEMU 11.1.2 and bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 453 host tests and third-party
+  notices. `cargo test -p loader-core -p boot-handoff` passed all 24 tests.
+  All 36 ELF and exit-loop mutations caused tests to fail. The earlier
+  `tools/ci.sh miri` run passed all 29 driver tests.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed
+  all 41 x86-64 cases. `tools/test-serial.sh --arch aarch64 boot breakpoint panic`
+  and `tools/test-serial.sh --arch aarch64 --release boot breakpoint panic`
+  each passed all three ARM64 cases. The serial runs used
+  `CARGO_INCREMENTAL=0` to limit disk use.
+- `shasum -a 256 target/initramfs.img` matched the 903,792-byte x86-64
+  release archive with SHA-256
+  `ec4a96d34c822993ab25fc342d1bb19e9c0f3c6a7c9e9b49155861338a83b9ab`.
+- `tools/build-image.sh --arch aarch64 --release` and
+  `tools/build-image.sh --target aarch64-unknown-none-softfloat --release`
+  produced byte-identical EFI loaders, kernel ELFs, and disks in two
+  separate build directories. The PE timestamp and debug directory are
+  zero. `tools/build-image.sh --target riscv64gc-unknown-none-elf`
+  returned 2 before writing artifacts.
+- Returning 33 on panic failed the panic case. Setting the vector base one
+  page too high failed the breakpoint case. Both changes were reverted.
+  QEMU also exercised the handoff and missing-breakpoint diagnostics,
+  failure reporting before cleanup, reset on a loader panic or cleanup
+  failure, stale key exhaustion, missing and damaged kernel files, refusal
+  at EL2, and the one-time halt diagnostic without semihosting.
+- The interactive smoke test of the x86-64 release image passed: files,
+  name lookup, ping, HTTP and HTTPS downloads, refused and timed-out
+  connections, exit, and reboot. `tools/run-qemu.sh --arch aarch64` printed
+  the boot banner once and ended with Ctrl-A then X.
+
+In an Ubuntu 24.04 container with `qemu-system-x86`, `ovmf`,
+`qemu-system-arm`, and `qemu-efi-aarch64`:
+
+- `tools/ci.sh checks` and `tools/ci.sh miri` passed. The first run then
+  filled the disk, so `tools/ci.sh qemu`, `tools/test-serial.sh --release`,
+  and `tools/test-serial.sh --arch aarch64 --release boot breakpoint panic`
+  ran again in a second container and passed.
+- The x86-64 release archive had the same SHA-256. Two fresh ARM64 release
+  builds gave the same loader, kernel, and disk as each other and as macOS.
+
+This canary covers early serial and exception behavior on QEMU. It inherits
+the firmware's temporary identity mapping. The firmware with a memory
+attribute protocol, real boards, and common ARM64 memory, device, and user
+execution paths remain unverified. The notices configuration selects
+x86-64 targets. Cargo-about still includes the loader's unconditional
+dependencies in its workspace output. The next work, showing the boot
+log and panic on the framebuffer, has not started.
+
 ## 0.6.0 release
 
 [Axiom 0.6.0](https://github.com/DashBrains/axiom/releases/tag/v0.6.0) is

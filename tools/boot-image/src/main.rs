@@ -2,21 +2,31 @@
 //!
 //! Usage: `boot-image <kernel-elf> <output-image> [--ramdisk <file>]`
 //!
+//! With `--loader <file>`, write the ARM64 loader and kernel to a GPT ESP.
+//!
 //! With `--ramdisk`, the bootloader loads `<file>` into memory and reports it
 //! to the kernel in `BootInfo`.
+
+mod esp;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: boot-image <kernel-elf> <output-image> [--ramdisk <file>]";
+const USAGE: &str =
+    "usage: boot-image <kernel-elf> <output-image> [--ramdisk <file> | --loader <file>]";
+
+enum BootFiles {
+    Legacy { ramdisk: Option<PathBuf> },
+    Arm64 { loader: PathBuf },
+}
 
 /// What to build: the kernel, where to write the image, and an optional
 /// ramdisk for the bootloader to load.
 struct Request {
     kernel: PathBuf,
     output: PathBuf,
-    ramdisk: Option<PathBuf>,
+    boot: BootFiles,
 }
 
 impl Request {
@@ -26,12 +36,21 @@ impl Request {
             [kernel, output] => Some(Self {
                 kernel: kernel.into(),
                 output: output.into(),
-                ramdisk: None,
+                boot: BootFiles::Legacy { ramdisk: None },
             }),
             [kernel, output, flag, ramdisk] if flag == "--ramdisk" => Some(Self {
                 kernel: kernel.into(),
                 output: output.into(),
-                ramdisk: Some(ramdisk.into()),
+                boot: BootFiles::Legacy {
+                    ramdisk: Some(ramdisk.into()),
+                },
+            }),
+            [kernel, output, flag, loader] if flag == "--loader" => Some(Self {
+                kernel: kernel.into(),
+                output: output.into(),
+                boot: BootFiles::Arm64 {
+                    loader: loader.into(),
+                },
             }),
             _ => None,
         }
@@ -39,14 +58,23 @@ impl Request {
 }
 
 fn write_image(request: &Request) -> Result<(), String> {
-    let mut boot = bootloader::UefiBoot::new(&request.kernel);
-    if let Some(ramdisk) = &request.ramdisk {
-        boot.set_ramdisk(ramdisk);
-    }
+    let result = match &request.boot {
+        BootFiles::Legacy { ramdisk } => {
+            let mut boot = bootloader::UefiBoot::new(&request.kernel);
+            if let Some(ramdisk) = ramdisk {
+                boot.set_ramdisk(ramdisk);
+            }
+            boot.create_disk_image(&request.output)
+                .map_err(|error| format!("{error:#}"))
+        }
+        BootFiles::Arm64 { loader } => {
+            esp::write(&request.output, loader, &request.kernel).map_err(|error| error.to_string())
+        }
+    };
 
-    boot.create_disk_image(&request.output).map_err(|error| {
+    result.map_err(|error| {
         format!(
-            "failed to build UEFI image from {}: {error:#}",
+            "failed to build UEFI image from {}: {error}",
             request.kernel.display()
         )
     })

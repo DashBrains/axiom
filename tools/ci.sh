@@ -68,6 +68,19 @@ run_checks() {
     step "cargo clippy --workspace --all-targets --features kernel/lint-all-cases,<every test feature>"
     cargo clippy --workspace --all-targets --features "$all_cases" -- -D warnings
 
+    step "cargo clippy -p axiom-loader --target aarch64-unknown-uefi"
+    cargo clippy -p axiom-loader --target aarch64-unknown-uefi -- -D warnings
+
+    local arm_features arm_args
+    for arm_features in "" qemu-test test-breakpoint test-panic; do
+        arm_args=()
+        if [[ -n "$arm_features" ]]; then
+            arm_args=(--features "$arm_features")
+        fi
+        step "cargo clippy -p kernel --target aarch64-unknown-none-softfloat ${arm_args[*]+${arm_args[*]}}"
+        cargo clippy -p kernel --target aarch64-unknown-none-softfloat ${arm_args[@]+"${arm_args[@]}"} -- -D warnings
+    done
+
     step "cargo test --workspace --exclude kernel"
     cargo test --workspace --exclude kernel
 
@@ -99,6 +112,9 @@ run_miri() {
 run_qemu() {
     step "tools/test-serial.sh"
     tools/test-serial.sh
+
+    step "tools/test-serial.sh --arch aarch64 boot breakpoint panic"
+    tools/test-serial.sh --arch aarch64 boot breakpoint panic
 }
 
 case "${1:-all}" in

@@ -13,9 +13,16 @@ separately mapped ring-3 programs. The kernel still runs the VFS, the RAM and
 FAT32 filesystems, the PCI and VirtIO drivers, the ELF loader, and the serial
 recovery shell.
 
+On ARM64 QEMU `virt-8.2`, Axiom's UEFI loader boots an EL1 kernel with an
+interim handoff. That kernel initializes its stack and vectors, prints over
+PL011, and can report and return from a breakpoint. Its test images also
+report panic and exit QEMU. The common boot sequence requires memory and
+paging support, so the canary uses a short architecture entry (ADR 0054).
+
 | Component | Responsibility |
 | --- | --- |
 | Kernel | Frames and page tables, faults and interrupts, scheduling, kernel objects and handle tables, channel queues, syscall dispatch, and user-memory validation. |
+| ARM64 loader | Validates the kernel ELF from the loader volume, loads and relocates it, exits UEFI boot services, and passes the handoff header. |
 | Kernel-linked libraries | Path and node operations, RAM and FAT32 filesystems, archive and ELF validation, PCI enumeration, and the VirtIO transport and drivers. Their source directories do not determine their privilege. |
 | User runtime and programs | A `no_std` runtime with syscall wrappers, a user shell, and static ELF utilities. `fetch` runs HTTP, TLS, and certificate validation in its own process. |
 | `wcd` | A user process that counts lines, words, and bytes from a handle a client transfers over a channel. |
@@ -125,7 +132,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
@@ -140,7 +147,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 
 | Kernel subsystem | Responsibility |
 | --- | --- |
-| `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. Only `x86_64/` has an implementation. |
+| `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. The `aarch64/` adapter implements entry, emergency serial, exceptions, halt, and QEMU test exit. |
 | `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
 | `memory/` | Frames, paging policy, and heap. |
 | `scheduler/` | Thread scheduling, timer ticks, and cooperative tasks. |
@@ -160,6 +167,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   sits directly under `kernel/src/`. Keep kernel assembly and architecture
   crate imports under `kernel/src/arch/` behind narrow interfaces.
   [Development rule 8](DEVELOPMENT.md#non-negotiable-rules) covers this boundary.
+  The check permits the crate-root target conditions that select the x86-64
+  interrupt ABI, common modules and their test lint, and the emergency panic
+  writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs` and `fat32`. `system/process/` owns
   `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
