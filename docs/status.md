@@ -2,7 +2,8 @@
 
 ## 0.6.0 release
 
-Prepared, not published. The workspace version is 0.6.0. The release contains
+[Axiom 0.6.0](https://github.com/DashBrains/axiom/releases/tag/v0.6.0) is
+published. The workspace version is 0.6.0. The release contains
 the message format of the network and counting services, the interface for
 machine-specific kernel code, the corrected save message of `edit`, and the
 records for the new kernel interface. The [release notes](releases/v0.6.0.md)
@@ -20,14 +21,12 @@ Checks on arm64 macOS with QEMU 11.1.2:
   version number changed it. With version 0.5.3 the same tree gives the hash
   that the M30 entry records.
 
-The release workflow repeats the full check set and the release cases when the
-tag is pushed. The next milestone, the ARM64 boot, has not started.
+The release workflow repeated the full check set and the release cases when the
+tag was pushed, and passed. The next milestone, the ARM64 boot, has not started.
 
-## M29b kernel interface decisions, part 2, first half
+## M29b kernel interface decisions, part 2
 
-In progress. This is a documentation change. It accepts three records before
-any of them is built. The records for the system manifest, the service
-lifecycle, and the event log and audit have not started.
+Complete. This documentation change accepts six records before any is built.
 
 - [ADR 0048](adr/0048-jobs-and-quotas.md) puts every process in a job, charges
   what the kernel allocates for it, limits memory and CPU time, and defines how
@@ -38,20 +37,38 @@ lifecycle, and the event log and audit have not started.
 - [ADR 0050](adr/0050-exceptions-and-foreign-execution.md) defines fault
   handlers, the execution of programs whose system calls a service answers, the
   final exit record, and the error for an audit log without room.
+- [ADR 0051](adr/0051-system-manifest-and-settings.md) defines the build-checked
+  system manifest and keeps each service's settings across a system rollback.
+- [ADR 0052](adr/0052-service-lifecycle.md) defines component start, limited
+  restarts, and how a service confirms it has finished with gone clients.
+- [ADR 0053](adr/0053-event-log-and-audit.md) defines one event format, an event
+  log that drops and counts floods, and an audit service that refuses a closed
+  list of operations without room but never refuses an act that only removes
+  authority.
 
-Three rules of the design change. A holder can pass a handle on with the same
-guards or with more. What a program loader, namespace service, or device manager
-set up for others survives its restart. Strict audit mode never refuses an act
-that only takes authority away or ends a program. ADRs 0044 to 0047 are updated
-where the new records add an error, a guard, or an exception.
+The [design](DESIGN.md) adopts these rules. A holder passes a handle on with the
+same guards or more, and what a broker sets up for others survives its restart.
+The manifest format replaces the old example. An essential service that fails
+for good opens the emergency console. A logout that services do not confirm ends
+as "not confirmed". Audit records who got or lost which right and who changed
+the system, not file reads or program starts inside a session, and only counts a
+program's own withdrawals. Strict audit mode never refuses an act that only
+takes authority away or ends a program. The emergency console works while audit
+cannot record. Axiom keeps part of the audit store and kernel queue for repairs.
+ADRs 0043 to 0050 add the new rules, results, guards, exceptions, and names.
+
+Two parts wait for the work that builds them, with rules fixed now. One is how a
+logout gathers proof that every service has finished. The other is recovery from
+a full audit store, including how the kernel tells recovery from ordinary work.
+ADR 0053 keeps the second open until the audit service is built, before the
+kernel interface is frozen.
 
 No code, invariant, or public ABI value changed, and no dependency was added. A
-compile check on the pinned toolchain confirmed the record sizes and offsets for
-x86-64 and for `aarch64-apple-darwin`. Nothing else in the records has been built
-or run. The rules for several CPUs, devices, and ARM64 are unverified. Each
-record lists its open decisions with a deadline and the tests that must prove it.
-
-`tools/check-layout.sh` and a check of every link in the documents passed.
+compile check on the pinned toolchain confirmed record sizes and offsets for
+x86-64 and `aarch64-apple-darwin`, and nothing else in the records was built or
+run. Multi-CPU, device, and ARM64 rules are unverified. `tools/check-layout.sh`
+and a check of every link in the documents passed. The next work, the ARM64
+boot, has not started.
 
 ## M30 kernel architecture interface
 

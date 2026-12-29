@@ -39,8 +39,10 @@ make a request safe to repeat.
 
 A HELLO request sends the new channel's far endpoint as its only handle.
 Its body is the protocol number as a `u16`, the major as a `u8`, and the
-minor as a `u8`. The shared registry assigns 1 to networking and 2 to
-counting. The compiler rejects duplicates in the registry. Values from
+minor as a `u8`. The shared registry assigns 1 to networking, 2 to
+counting, 3 to control of a service, 4 to the service directory
+([ADR 0052](0052-service-lifecycle.md)), 5 to events, and 6 to audit
+([ADR 0053](0053-event-log-and-audit.md)). The compiler rejects duplicates in the registry. Values from
 0x8000 are reserved for external protocols.
 
 The connect endpoint is only for HELLO. The service sends the reply on
@@ -119,7 +121,9 @@ messages carry no request id.
 | 128 to 255 | Failure with a possible or known effect the client needs to check. |
 
 Shared codes are 0 `Ok`, 1 `TimedOut`, 4 `Busy`, 6 `BadRequest`,
-7 `Unsupported`, and 128 `OutcomeUnknown`. A service uses `TimedOut`
+7 `Unsupported`, 127 `AuditUnavailable`, and 128 `OutcomeUnknown`. A service
+returns 127 when an operation must be audited and there is no room for its
+record, see [ADR 0053](0053-event-log-and-audit.md). A service uses `TimedOut`
 only when it can keep the operation from taking effect. A status on
 stream close describes why the connection ended and is not an operation
 outcome. Clients interpret unknown outcome codes by range. A client that
@@ -129,8 +133,9 @@ It repeats a request only when its definition permits a retry.
 A service drops messages and closes unused handles on the shared
 connect endpoint when the message is not a usable HELLO. It never sends
 a reply on or closes the shared endpoint because of such a message. On a client's
-channel, it closes the channel if the header is too short, the id is
-zero, or the operation is in the reply direction. It answers an unknown
+channel, it takes no further request if the header is too short, the id is
+zero, or the operation is in the reply direction. It closes the channel
+when it has finished with the older requests. It answers an unknown
 operation with `Unsupported` and a known operation with invalid fields
 or handles with `BadRequest`. HELLO on an established channel gets
 `BadRequest`. A client closes its channel on a malformed reply and treats
@@ -165,12 +170,16 @@ an older major before its peers can be installed independently.
 - State whether replies can arrive out of order and whether and how a
   request can be cancelled. By default, replies arrive in order.
   Closing a channel cancels what can still be cancelled and leaves the
-  rest unknown.
+  rest unknown. So does giving up the reader. A client that keeps a
+  writer can then wait until the service closes its end. A service does
+  that only after it has finished with everything that came through the
+  channel, see [ADR 0052](0052-service-lifecycle.md#what-a-service-does).
 - State the largest deadline for each operation. Deadlines are relative
   ticks.
 - Allocate known partial-result codes starting at 129. Include progress
   fields where the client needs them.
-- Give a resource with its own lifetime its own channel by default.
+- Give a resource with its own lifetime its own channel by default. The
+  client makes it and sends one end.
   Queue or object limits may justify sharing a channel. Use memory
   objects for bulk transfer.
 - Check the largest message size at compile time.

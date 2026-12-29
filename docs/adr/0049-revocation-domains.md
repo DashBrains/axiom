@@ -153,7 +153,10 @@ code of running programs, and one of the namespace service would close every ope
 A grant that only the broker itself may use therefore has no `TRANSFER`, so it ends with
 the kill of the job. Results that are meant to outlive the broker, such as an open file
 or the grants of a driver, are named apart. The system manifest record has to check
-both. A connection that the broker opens itself has `TRANSFER` at first. The broker
+both. A client makes every channel between itself and a service, see
+[ADR 0051](0051-system-manifest-and-settings.md#guards). So memory that it lends there gets
+no guard if neither the buffer nor the sending end has one. A service that passes such
+memory on lends it again. A connection that the broker opens itself has `TRANSFER` at first. The broker
 takes it away with `handle_replace`, and it is trusted for that.
 
 ### Order of checks
@@ -320,7 +323,7 @@ set or reads it with `domain_info`. `PeerClosed` is no evidence for it.
 
 **It says nothing about services.** A service can still work on a request that it
 accepted before the mark, or can have passed the work to another service. Only services
-know this. The service lifecycle record defines how a service confirms that it has
+know this. [ADR 0052](0052-service-lifecycle.md) defines how a service confirms that it has
 finished, how long the one who asks waits, and what happens to a service that stays
 silent. A driver restart needs only the kernel's part. A logout needs both.
 
@@ -347,6 +350,8 @@ then stays out of use. Without an IOMMU the kernel depends on the confirmation. 
 profile is weaker, and the boot log says so.
 
 If there is no confirmation and no IOMMU, or if step 3 fails, the domain is **stuck**.
+It shows this state only after withdrawing is finished and every CPU has confirmed it, so
+only the device is left.
 Its frames are not used again. The charge for each frame moves once from the job that
 paid for it to the account of the kernel, and so does each pin that counted in the job
 of the driver. `DomainInfo` goes on showing them. The end of the process and of its job
@@ -360,8 +365,8 @@ state.
 | Case | Steps |
 | --- | --- |
 | Restart of a driver | The supervisor revokes the domain of the old instance, kills its job, and waits until the domain is quiesced. Then it starts a new instance with new grants. |
-| Restart of a broker | The supervisor kills its job and starts a new instance. Programs, open files, and drivers that it set up go on. |
-| Logout | The session manager revokes the domain of the session, waits for the services and for the kernel, and kills the job of the session. |
+| Restart of a broker | The supervisor revokes the domain of the instance, which guards only memory that the broker made for clients, kills its job, and starts a new instance. Programs, open files, and drivers that it set up go on. |
+| Logout | The session manager revokes the domain of the session, waits for the kernel and then for the services, and kills the job of the session. |
 | Taking one permission from a running program | Its owner revokes the domain of that grant. |
 
 A program start shows why the second row works. The loader reads the file over a
@@ -414,8 +419,6 @@ handles. The mappings carry no guard that ends with the loader.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Which grants get a guard for the instance or the session, and the check of the rules for brokers | System manifest record | Before the supervisor work |
-| How a service confirms that it has finished, also with lent memory, with a time limit and a result for silence | Service lifecycle record | Before the supervisor work |
 | How a wait set reports an entry whose handle died | Wait set and timer record | Before this work |
 | Time limit and reset of a device, and a device that stays out of use | Device access record | Before that work |
 | How process handles travel | Delegated process control record | With that work |
