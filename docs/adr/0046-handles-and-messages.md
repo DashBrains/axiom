@@ -53,10 +53,15 @@ memory object can travel, which comes before the new channels. The receiver's
 rights are a subset of the source's, and the sender can leave out `TRANSFER` to
 stop the receiver from passing the handle on.
 
-A transferred handle keeps every revocation guard of its source. A handle that is
-revoked while it is queued still arrives, and each use of it fails. The message is
-not lost. A moved memory object handle does not remove the sender's mapping, so a
-receiver must not assume that the content is stable.
+A transferred handle keeps every revocation guard of its source. It also gets those of
+the endpoint handle it is sent through and those of the reader that receives it, unless
+it is lent. In a reply, the reader's guards are those at the arrival. See [ADR
+0049](0049-revocation-domains.md). A handle that is revoked while it is queued, or that
+would need a fifth guard, still arrives with rights 0, and each use of it returns
+`Revoked`. With a fifth guard the kernel lets go of the object in the same hold, so an
+endpoint loses its reader at once. The message is not lost. A moved memory object handle
+does not remove the sender's mapping, so a receiver must not assume that the content is
+stable.
 
 A kind can travel in a message only when a record states that its queued
 references cannot form a cycle. Channel endpoints, memory objects, and the
@@ -148,14 +153,14 @@ count, or capacity is 0 is neither read nor written.
 | Record | Size | Fields in order |
 | --- | --- | --- |
 | `ChannelPair` | 16 | first `Handle`, second `Handle` |
-| `HandleTransfer` | 16 | handle `Handle`, operation `u32` (0 move, 1 copy), rights `u32`. The receiver gets exactly these rights. |
+| `HandleTransfer` | 16 | handle `Handle`, operation `u32` (0 move, 1 copy, 2 move lent memory, 3 copy lent memory), rights `u32`. The receiver gets exactly these rights, or 0 if the handle arrives dead. The kernel refuses what cannot be lent from the start. Until revocation domains exist, 2 does what 0 does, and 3 what 1 does. |
 | `ReceivedHandle` | 16 | handle `Handle`, kind `u32`, rights `u32` |
 | `MessageInfo` | 32 | byte count `u32`, handle count `u32`, sender label `u64`, two reserved `u64` |
 | `WaitEntry` | 16 | endpoint `Handle`, condition `u32` (1 ready to receive, 2 ready to send), reserved `u32` |
-| `HandleInfo` | 32 | kind `u32`, rights `u32`, label `u64`, `max_bytes` `u32`, `max_handles` `u32`, reserved `u64` |
+| `HandleInfo` | 32 | kind `u32`, rights `u32`, label `u64`, `max_bytes` `u32`, `max_handles` `u32`, flags `u32` (1 the handle has a guard), reserved `u32` |
 
-In `HandleInfo`, the label is that of the process for a process handle, and the
-two limits are those of a channel. Both are 0 for every other kind.
+In `HandleInfo`, the label is that of the process or the thread for a handle to one, and
+the two limits are those of a channel. Both are 0 for every other kind.
 
 ### Failures
 
@@ -166,18 +171,18 @@ If several rows of a table apply, the call returns the first. The rows follow th
 
 | Failure of `channel_send` | Result |
 | --- | --- |
-| Stale handle, wrong kind, no `WRITE` | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| Stale or dead handle, wrong kind, no `WRITE` | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | An endpoint made by the old `channel` | `Unsupported` |
 | More bytes or handles than the channel allows, an unknown operation or right, or a bad buffer | `InvalidArgument` |
 | One handle value listed twice | `InvalidArgument` |
-| A listed handle is stale | `InvalidHandle` |
+| A listed handle is stale or dead | `InvalidHandle`, `Revoked` |
 | A listed handle names the sending endpoint or the destination, through any handle value | `InvalidArgument` |
-| A listed handle lacks `TRANSFER`, `DUPLICATE` for a copy, or a requested right, or asks to copy a reader | `AccessDenied` |
-| A listed handle has a kind that cannot travel, or is an endpoint made by the old `channel` | `Unsupported` |
+| A listed handle lacks `TRANSFER`, `DUPLICATE` for a copy, or a requested right, asks to copy a reader or a fault port with `READ`, or asks to move the receiver of a fault port, whatever rights it names | `AccessDenied` |
+| A listed handle has a kind that cannot travel, is an endpoint made by the old `channel`, would need a fifth guard, or is lent and is not normal memory or names `EXECUTE` | `Unsupported` |
 | The other end has no reader | `PeerClosed` |
 | Ordinary message only: the queue is full | `Busy` |
 | Ordinary message, or a reply that fits: a listed endpoint cannot be queued now, see below | `TransferBlocked`, error code 24 |
-| Ordinary message only: no memory | `OutOfMemory` |
+| Ordinary message only: no room in the job of the channel, or no memory | `QuotaExceeded`, `OutOfMemory` |
 
 After the row on the reader, and in the same hold of the lock, the kernel decides
 what the message is. [Matching a reply](#matching-a-reply) explains the terms.
@@ -195,20 +200,20 @@ the receiver would have got, one after another, after it has released the lock.
 
 | Failure of `channel_receive` | Result |
 | --- | --- |
-| Stale handle, wrong kind, no `READ` | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| Stale or dead handle, wrong kind, no `READ` | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | An endpoint made by the old `channel` | `Unsupported` |
 | A bad buffer | `InvalidArgument` |
 | The queue is empty | `PeerClosed` if the other end has no writer, otherwise `Busy` |
 | The message does not fit the caller's buffers | `BufferTooSmall`, error code 23 |
-| The caller's table has no room for the handles | `OutOfMemory` |
+| The caller's table has no room for the handles, in its job or at all | `QuotaExceeded`, `OutOfMemory` |
 
 | Failure of the other calls | Result |
 | --- | --- |
 | `channel_create` with `max_bytes` of 0, a value above a limit, or a bad pointer | `InvalidArgument` |
-| `channel_create` without room for the channel or its two handles | `OutOfMemory` |
-| `handle_info` with a stale handle, or a bad pointer | `InvalidHandle`, `InvalidArgument` |
+| `channel_create` without room for the channel or its two handles, in the job or at all | `QuotaExceeded`, `OutOfMemory` |
+| `handle_info` with a stale or a dead handle, or a bad pointer | `InvalidHandle`, `Revoked`, `InvalidArgument` |
 | `channel_wait` with a count of 0 or above 8, a bad pointer, an unknown condition, or a nonzero reserved field | `InvalidArgument` |
-| `channel_wait` with a stale handle, one that is no channel, or one without `READ` to receive or `WRITE` to send | `InvalidHandle`, `WrongKind`, `AccessDenied` |
+| `channel_wait` with a stale or dead handle, one that is no channel, or one without `READ` to receive or `WRITE` to send | `InvalidHandle`, `Revoked`, `WrongKind`, `AccessDenied` |
 | `channel_wait` when no entry is ready at the deadline | `TimedOut` |
 
 The rule against cycles stays. An endpoint enters a queue only if it is not
@@ -222,9 +227,12 @@ endpoint.
 
 ### Readiness and closure
 
-An end can lose its reader and its writers separately. Handles in queues and in
-replies count, but a revoked handle does not. Neither can come back, because
-rights never grow.
+An end can lose its reader and its writers separately. Handles in queues and in replies
+count. A revoked reader stops counting at once. A revoked last writer, and a revoked
+endpoint in a queue, stop counting when the kernel has withdrawn them, shortly after.
+Until then a receive returns `Busy`, a transfer can return `TransferBlocked`, and a new
+`channel_call` moves its handles and ends with `OutcomeUnknown`, see [ADR
+0049](0049-revocation-domains.md). Neither can come back, because rights never grow.
 
 | State of the other end | A send to it | A receive when the queue is empty | A new `channel_call` |
 | --- | --- | --- | --- |
@@ -234,7 +242,9 @@ rights never grow.
 | Neither | `PeerClosed` | `PeerClosed` | `PeerClosed` |
 
 An old channel has no such states. As today, its end is closed when its last handle
-goes.
+goes. A revoked handle goes when it is withdrawn. Until then a `send` to that end
+follows its usual rules, and what it queues is dropped with the end. A handle that
+arrives gets the guards of the handle that received it.
 
 | Wait | Ends when |
 | --- | --- |
@@ -256,8 +266,9 @@ that at the next send.
 
 ## Sender label
 
-Each process gets a label when it is created. It is a nonzero `u64` that is
-never used again until the system restarts. Label 0 means the kernel. A
+Each process and each thread gets a label when it is created, from one count. It is a
+nonzero `u64` that is never used again until the system restarts. After the last one,
+creating a process or a thread fails with `OutOfMemory`. Label 0 means the kernel. A
 process cannot choose or change its label.
 
 The kernel stores the label of the sending process with the message. It
@@ -387,9 +398,9 @@ Once the request is queued, every failure is `OutcomeUnknown`.
 | The other end has no reader or no writer | `PeerClosed` | None |
 | Any other failure from the `channel_send` table | That error | None |
 | 16 calls outstanding or abandoned | `TooManyCalls`, error code 25 | None |
-| No memory, or no slots for the reply handles | `OutOfMemory` | None |
+| No room in a job, no memory, or no slots for the reply handles | `QuotaExceeded`, `OutOfMemory` | None |
 | The deadline passes before the request is queued | `TimedOut` | None |
-| Before the reply arrives: the deadline passes, the other end loses its reader or its last writer, or the caller's handle is closed, moved, or revoked | `OutcomeUnknown`, error code 128 | Unknown |
+| Before the reply arrives: the deadline passes, the other end loses its reader or its last writer, or the caller's handle is closed, moved, or revoked. A `handle_replace` that keeps `READ` does not end the call. | `OutcomeUnknown`, error code 128 | Unknown |
 | The reply is larger than the caller allowed, a reply buffer is no longer writable or cannot be supplied, or the deadline passes while delivery waits for a page | `OutcomeUnknown`. The reply is dropped and its handles closed. | Unknown |
 | The calling thread ends | The call never returns | Unknown |
 
@@ -500,11 +511,8 @@ single-use reply capabilities, see the
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| How to narrow the rights of a reader, or add a guard to it, without making a second one | Revocation record | Before the candidate |
-| The error for a revoked handle, and what a receive reports for one | Revocation record | Before that work |
 | The unit of the timeouts of `channel_call` and `channel_wait` | Wait set and timer record | Before the candidate |
 | How process and address space handles travel | Delegated process control record | With that work |
-| Charges for queued bytes and handles, and for the reply memory of a call | Job record | Before that work |
 
 ## Invariants, tests, and evidence
 
@@ -539,6 +547,7 @@ stay.
 | Late, second, unknown, and oversized replies with a moved endpoint inside, to a caller whose queue is full and to one whose endpoint is itself queued | The send returns 0, never `Busy` or `TransferBlocked`. The service has lost the handle, it is closed, and no entry is stuck. |
 | A reply that fits, with an endpoint that cannot be queued | `TransferBlocked`. The service keeps its handles and can send the reply again. |
 | A call to an end that never had, or has just lost, its last writer, by close, move without `WRITE`, revoke, and process end | `PeerClosed` with no effect before the request, `OutcomeUnknown` after it. With a writer still in a queue the call waits. |
+| The last writer is revoked, and a call comes before and after the kernel has withdrawn it | Before, the call is queued, its handles move, and it ends with `OutcomeUnknown`. After, `PeerClosed`, and the caller keeps its handles. |
 | An absent reply buffer, with a pager that refuses, one that never answers, and an unmap | `OutcomeUnknown`, never a code below 128 |
 | A reply just before, at, and after the deadline, with the caller scheduled only afterward | Before it the reply is delivered. At it and after it `OutcomeUnknown`. |
 | Many calls in one thread with replies of no handles, with failed deliveries, and with an endpoint that moves between arrival and delivery | Slots, memory, and queue counts return to the baseline after each call |

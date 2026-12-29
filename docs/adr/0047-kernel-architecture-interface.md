@@ -47,7 +47,8 @@ trap instruction address and ordered program arguments.
 entry library and program start use them.
 
 Common fault classes describe memory access, protection, invalid
-instruction, unavailable execution state, arithmetic, debug, and alignment.
+instruction, unavailable execution state, arithmetic, debug, alignment, and
+other. ADR 0050 gives them the numbers 1 to 8 in this order.
 The adapter records the trap PC and any valid fault address before nested
 entry can overwrite machine state. Fault resolution
 can also use the attempted memory access and whether translation or
@@ -133,7 +134,7 @@ finds mistakes. It cannot stop code that hides a name on purpose.
 | `kernel/src/main.rs` with `#![feature(abi_x86_interrupt)]` | Rust requires the feature at crate level. ARM64 boot bring-up owns target-gating the attribute. |
 | `kernel/src/devices/mod.rs` and `kernel/src/devices/virtio.rs` with `PciConfig` | The in-kernel PCI probe and VirtIO binding still use this concrete transport. User-space device access owns its replacement. Service cutover and legacy ABI removal retire the callers. |
 | `kernel/src/devices/wall_clock.rs` with `arch::cmos::read`, `cmos_rtc::Error`, `cmos_rtc::read_settled`, and `cmos_rtc::decode`, each written as a full path | Keep the existing RTC reader and decoder at the wall-clock sampling point. The clock case calls the same sampling operation. Clock service cutover owns the replacement, and legacy ABI removal deletes this path. |
-| `protocols/kernel-abi/src/lib.rs` with `ExitStatus::Faulted(u8)` and its encode, decode, and fixture uses. `kernel/src/tests/ipc.rs` and `kernel/src/tests/spawn.rs` with the existing `ExitStatus::Faulted(14)` assertions. | The current wait ABI carries the x86-64 vector. The x86-64 adapter supplies it at the boundary. ARM64 has no such number, so its adapter cannot fill this record. The new fault interface owns the replacement, and legacy ABI removal deletes the old record. |
+| `protocols/kernel-abi/src/lib.rs` with `ExitStatus::Faulted(u8)` and its encode, decode, and fixture uses. `kernel/src/tests/ipc.rs` and `kernel/src/tests/spawn.rs` with the existing `ExitStatus::Faulted(14)` assertions. | The current wait ABI carries the x86-64 vector. The x86-64 adapter supplies it at the boundary. ARM64 has no such number, so its adapter cannot fill this record. `ExitInfo` of ADR 0050 replaces it, and legacy ABI removal deletes the old record. The old record exists on x86-64 only. It keeps 13 for a breakpoint, and 255 for an end that it cannot name. |
 
 ## Verification
 

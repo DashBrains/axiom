@@ -408,8 +408,9 @@ part of the kernel, through **revocation domains**.
   domain on every use of the handle.
 - Domains form a hierarchy. Revoking a domain also revokes every domain below
   it.
-- A holder can delegate a revocable handle again only into a sub-domain of its
-  own, so passing a handle on never escapes revocation.
+- A holder can delegate a revocable handle with the same guards or with more,
+  and never with fewer, so passing a handle on never escapes revocation. To
+  take back one copy later, the holder adds a domain of its own first.
 - A handle carries a small, fixed set of guards. One can follow the life of a
   service and another the life of a login session.
 - A revoked domain never comes back to life.
@@ -417,11 +418,15 @@ part of the kernel, through **revocation domains**.
 Revoking stops new use at once. Queued handles arrive dead, and mappings made
 through revoked handles are removed. Work already in progress is a separate
 question, so there is a second, explicit signal called **quiesced**. It means
-that no CPU, device or service still acts on the old grant. Driver restart and
-logout wait for it. A closed connection alone never implies it.
+that no CPU and no device still acts on the old grant. The kernel cannot know
+whether a service has finished, so each service confirms that itself. A driver
+restart waits for the kernel, and logout waits for both. A closed connection
+alone never implies either.
 
 A service-owned resource is reached through a channel, so the same mechanism
-covers files, sockets and windows. Revocation does not erase data that was
+covers files, sockets and windows. Whatever a program receives through a
+guarded connection gets its guards. Memory that a client only lends to a
+service is the exception. Revocation does not erase data that was
 already copied, and it does not undo work that was already done.
 
 The races between revoking and using a handle are specified in an ADR, which is
@@ -752,8 +757,9 @@ Every page, object, handle and queued byte is charged to a job. Jobs nest, and
 a child job cannot exceed its parent.
 
 The kernel reserves the charge before an operation takes effect. A job that
-reaches a limit gets a specific error, and its neighbors keep working. Limits
-are hard. Interrupt and context-switch paths never allocate, so they use memory
+reaches a limit gets a specific error, and its neighbors keep working as long
+as their limits fit together into that of the parent. Limits are hard.
+Interrupt and context-switch paths never allocate, so they use memory
 reserved in advance.
 
 Jobs also carry CPU and memory limits for a whole Linux environment, with a
@@ -1193,7 +1199,8 @@ An ADR decides the format.
 A crashed service is restarted without restarting the entire operating system.
 The restarted service is a new instance, and nothing pretends otherwise:
 
-- Its old grants are revoked, and its devices are quiesced.
+- The grants that only it used end with it, and its devices are quiesced. What
+  it set up for others, such as an open file or a running program, can go on.
 - Its clients see a closed channel, and they reconnect.
 - A request that changes something is never blindly repeated. The client
   learns that the outcome is unknown.
@@ -1338,7 +1345,8 @@ someone is. What they can do is still a set of handles.
 
 A **session** starts at login with the handles that policy gives that account.
 The session has its own job and revocation domain. Logging out revokes
-everything it was granted and waits until it is quiesced.
+everything it was granted, and waits for a limited time until the kernel and
+the services have finished with it.
 
 There is no all-powerful user account that applications can become.
 Administration uses scoped elevation, which grants one named action on one
@@ -1389,8 +1397,9 @@ Space for a record is reserved before the action takes effect. If audit cannot
 record, Axiom refuses actions that grant or widen authority, and privileged
 changes. Other work continues, and the losses are counted. An administrator can
 choose a strict mode that refuses everything audited. The only exceptions are
-early boot, before storage exists, and the audit service's own restart and
-storage work.
+early boot, before storage exists, the audit service's own restart and storage
+work, and acts that only take authority away or end a program. The record of
+such an act waits in the kernel until audit can take it.
 
 An attacker who controls the whole machine could rebuild the chain. The trail
 can therefore be exported to another machine, which keeps its own copy.
