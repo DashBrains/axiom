@@ -29,6 +29,7 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.93
+exceptions = [{ crate = "ucs2@0.3.3", allow = ["MPL-2.0"] }]
 
 # Workspace crates are `publish = false`; tools/check-layout.sh checks that
 # each one declares its license.

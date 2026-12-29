@@ -95,7 +95,7 @@ fn install_boot_programs(archive: Option<&'static [u8]>) {
 }
 
 fn announce_boot() {
-    println!("Axiom: booted");
+    println!("{}", crate::BOOT_BANNER);
 
     match memory::stats() {
         Ok(stats) => println!("Axiom: memory {stats}"),

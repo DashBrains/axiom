@@ -2,8 +2,10 @@
 
 [![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
 
-A small, bootable Rust operating-system prototype for x86_64 UEFI, run under
-QEMU with a serial console. The [architecture](docs/ARCHITECTURE.md) describes
+A small Rust operating-system prototype for x86-64 UEFI under QEMU with a
+serial console. The ARM64 canary boots Axiom's own UEFI loader on QEMU
+`virt` and exercises kernel entry, serial output, exceptions, and panic.
+The [architecture](docs/ARCHITECTURE.md) describes
 what runs today, and [status](docs/status.md) tracks releases and limitations.
 See the [design](docs/DESIGN.md) and [roadmap](docs/roadmap.md) for the path to
 1.0, and the [development guide](docs/DEVELOPMENT.md) for the workflow and checks.
@@ -13,16 +15,18 @@ See the [design](docs/DESIGN.md) and [roadmap](docs/roadmap.md) for the path to
 | Tool | Version verified | Notes |
 |---|---|---|
 | rustup | 1.29.1 | Installs the pinned toolchain automatically from `rust-toolchain.toml` |
-| Rust toolchain | `nightly-2026-09-27` (rustc 1.101.0-nightly 75a75c3e0 2026-09-26, cargo 1.101.0-nightly 3d7cf6e93 2026-09-25) | Components: `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`; target: `x86_64-unknown-none` |
+| Rust toolchain | `nightly-2026-09-27` (rustc 1.101.0-nightly 75a75c3e0 2026-09-26, cargo 1.101.0-nightly 3d7cf6e93 2026-09-25) | Components: `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`; targets: `x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, `aarch64-unknown-uefi` |
 | QEMU | 11.1.1 (`qemu-system-x86_64`) | macOS: `brew install qemu`; Debian/Ubuntu: `apt install qemu-system-x86` |
 | x86_64 UEFI firmware | edk2 `edk2-x86_64-code.fd` bundled with QEMU 11.1.1 | Linux: `apt install ovmf`; or point `OVMF_CODE` at any OVMF code image |
+| ARM64 QEMU and UEFI firmware | QEMU 11.1.2, `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` | macOS: `brew install qemu`. Ubuntu: `apt install qemu-system-arm qemu-efi-aarch64` |
 | bash | 3.2+ | For `tools/*.sh` |
 
 Network access is needed on the first build: the `bootloader` crate's build
 script fetches and compiles the UEFI bootloader stage from crates.io.
 
 Verified host: macOS (Apple silicon, Darwin 27.2.0). The run script also looks
-for firmware at common Linux OVMF paths.
+for x86-64 OVMF at common Linux paths and ARM64 AAVMF at the Ubuntu package
+paths.
 
 ## Build and run
 
@@ -237,29 +241,39 @@ Options:
   left.
 - `tools/run-qemu.sh --net` for the NIC and `netpeer`, or `--internet` for
   the NIC on QEMU's user networking (the real Internet, outbound only).
-- `OVMF_CODE=/path/to/OVMF_CODE.fd` to override firmware detection, and
-  `OVMF_VARS=/path/to/OVMF_VARS.fd` for its variable-store template.
-- `tools/build-image.sh [--release] [--test] [--test-case NAME]` builds the
+- For x86-64, set `QEMU`, `OVMF_CODE`, or `OVMF_VARS` to override the
+  emulator, firmware code, or variable-store template.
+- For ARM64, set `QEMU_AARCH64`, `AAVMF_CODE`, or `AAVMF_VARS` for the
+  same overrides.
+- `tools/build-image.sh [--arch ARCH] [--release] [--test] [--test-case NAME]` builds the
   image without booting it; `--test` enables the kernel's `qemu-test`
   feature, and `--test-case NAME` enables `test-NAME`.
 
 ## Automated QEMU tests
 
 ```sh
-tools/test-serial.sh              # all cases
-tools/test-serial.sh boot panic   # selected cases
+tools/test-serial.sh                               # all x86-64 cases
+tools/test-serial.sh boot panic                    # selected x86-64 cases
+tools/test-serial.sh --arch aarch64 boot breakpoint panic
 ```
 
-Each case builds its own test-mode image (`target/axiom-uefi-debug-test*.img`),
+ARM64 runs the first three cases in the table. Its images include only the
+loader and kernel. The runner uses QEMU `virt-8.2` under TCG, enables
+semihosting for the test exit, and writes logs to
+`target/test-serial-aarch64-CASE.log`. Run `tools/run-qemu.sh --arch aarch64`
+to watch a normal image print its banner and halt. Press Ctrl-A then X to
+quit QEMU.
+
+On x86-64, each case builds its own test-mode image (`target/axiom-uefi-debug-test*.img`),
 boots it with QEMU's `isa-debug-exit` device, and checks the serial log
 (`target/test-serial-CASE.log`) and QEMU's exit status. Every case runs
 with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`):
 
 | Case | Expected serial output | QEMU status |
 |---|---|---|
-| `boot` | exactly one `Axiom: booted` | 33 (success) |
-| `breakpoint` | `EXCEPTION: BREAKPOINT at 0x…`, then `test breakpoint: returned` | 33 |
-| `panic` | `KERNEL PANIC at …: intentional test panic` | 35 (failure exit) |
+| `boot` | Exactly one `Axiom: booted` on both architectures | 33 (success) |
+| `breakpoint` | `EXCEPTION: BREAKPOINT at 0x…`, then `test breakpoint: returned`, on both architectures | 33 |
+| `panic` | `KERNEL PANIC at …: intentional test panic` on both architectures | 35 (failure exit) |
 | `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
 | `bad-root` | `KERNEL PANIC at …: switch_root: 0x1001 is not a page-table frame (P7)` | 35 |
@@ -389,7 +403,10 @@ rust-toolchain.toml         pinned nightly toolchain
 .cargo/config.toml          per-package feature resolution (see ADR 0001)
 kernel/                     the kernel crate (built for x86_64-unknown-none by default)
   src/main.rs               crate root: modules, panic handler
-  src/arch/x86_64/          bootloader entry, GDT/TSS/IDT, paging, PIC/PIT, serial, ring 3, context switch, CMOS, RDRAND
+  src/arch/x86_64/           bootloader entry, GDT/TSS/IDT, paging, PIC/PIT, serial, ring 3, context switch, CMOS, RDRAND
+  src/arch/aarch64/         EL1 entry, PL011, vector table, and QEMU test exit
+  loader/                   ARM64 UEFI application with a host-tested loader core
+  boot-handoff/             loader-to-kernel record
   src/boot/                 boot data and initialization order
   src/memory/               frames, kernel paging, heap
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor

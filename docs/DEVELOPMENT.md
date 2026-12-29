@@ -67,21 +67,25 @@ Ubuntu 24.04 jobs:
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck tools/*.sh`, `cargo metadata --no-deps`, and `cargo deny check`.
   It runs workspace Clippy with warnings denied for the normal image, each
-  kernel test feature, and all cases together with `lint-all-cases`. It then
+  x86-64 kernel test feature, and all x86-64 cases together with
+  `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
+  normal and three test configurations. It then
   runs `cargo test --workspace --exclude kernel`, builds the release image,
   and generates third-party notices against `about.toml`.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
   `virtio-net` under Miri. The wrap tests use fewer requests there, and the
   simulated block disk is smaller.
-- `tools/ci.sh qemu` runs `tools/test-serial.sh`. Cases have guest success
-  and failure criteria and a host timeout.
+- `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
+  Cases have guest success and failure criteria and a host timeout.
 
 Also run `tools/test-serial.sh --release` and repeat `tools/ci.sh all` in an
-Ubuntu 24.04 container with the CI packages `qemu-system-x86` and `ovmf`.
+Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
+`qemu-system-arm`, and `qemu-efi-aarch64`. Also run the ARM64 release cases.
 On a Mac, exercise changed scripts through their normal entry points under
 bash 3.2 because CI covers Linux. Boot the normal image with
 `tools/run-qemu.sh`, drive the shell through stdin, and end with `reboot`.
-Record this as an interactive smoke test.
+For the ARM64 interactive smoke test, run `tools/run-qemu.sh --arch aarch64`,
+observe the banner, and quit QEMU with Ctrl-A then X. Record both smoke tests.
 
 A prior warm-cache run on an Apple M2 Pro took about 25 seconds for checks,
 6 minutes for Miri, and 5 minutes for QEMU. A cold Ubuntu 24.04 container run
@@ -102,6 +106,23 @@ to that port and the next one for parallel runs. `tools/qemu-env.sh` reads it
 for both the test runner and `tools/run-qemu.sh --net`. Use separate
 checkouts for simultaneous runs. Images, logs, and FIFOs use fixed paths
 within each checkout.
+
+### ARM64 boot cases
+
+```sh
+tools/test-serial.sh --arch aarch64 boot breakpoint panic
+tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+```
+
+`tools/build-image.sh --arch aarch64` builds the UEFI loader and the
+soft-float kernel. It puts both on one GPT EFI system partition. The ARM64
+runner uses QEMU `virt-8.2`, Cortex-A72, TCG and a fresh copy of the firmware
+variable store for each boot. It enables semihosting for trusted test images
+built by the script. An ordinary ARM64 image prints its banner and halts.
+The ARM64 serial logs use the prefix `target/test-serial-aarch64-`.
+Set `QEMU_AARCH64`, `AAVMF_CODE`, or `AAVMF_VARS` to override the ARM64
+emulator, firmware code, or variable-store template. The x86-64 runner reads
+`QEMU`, `OVMF_CODE`, and `OVMF_VARS` for those overrides.
 
 ### Adding a QEMU case
 
@@ -162,6 +183,7 @@ These notes cover the implementation through 0.6.0. The
   `--target x86_64-unknown-none` explicitly. The script uses the same triple
   for freestanding builds and artifact paths. It runs the packers for the
   host and rejects unsupported image targets before it writes artifacts.
+  `--target aarch64-unknown-none-softfloat` selects the ARM64 image explicitly.
 - Register new programs in the `programs` list in `tools/build-image.sh` and
   in the README program table. Archive names drop the `user-` prefix.
   Programs always build in release. Debug programs would consume most of

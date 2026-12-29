@@ -42,8 +42,11 @@ spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex"
 bootloader_api = "=0.11.17"
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+boot-handoff = { path = "boot-handoff" }
+
 [features]
-# Test images: exit QEMU through isa-debug-exit instead of halting.
+# Test images: exit QEMU through the architecture test hook instead of halting.
 qemu-test = []
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]

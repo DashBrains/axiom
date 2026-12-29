@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot test-mode images headless and check their serial output.
 #
-# Usage: tools/test-serial.sh [--release] [CASE...]
+# Usage: tools/test-serial.sh [--arch ARCH] [--release] [CASE...]
 #
 # The cases (default: all, in table order) and the sessions that make each
 # one up are defined once, in `session_table` below: how a session is
@@ -12,7 +12,7 @@
 # Every case also fails if the build fails, QEMU runs past the timeout, or
 # the boot banner does not appear exactly once. Serial logs (the full
 # transcript for the interactive sessions) are kept at
-# target/test-serial-SESSION.log.
+# target/test-serial-SESSION.log, with aarch64- before ARM64 session names.
 #
 # Interactive sessions talk to the guest through QEMU's `pipe` chardev:
 # input goes through a FIFO (target/test-serial-SESSION.in) and output is
@@ -40,7 +40,8 @@
 #   AXIOM_NET_PORT      UDP port of QEMU's end of the test network; netpeer
 #                       uses the next one (default: 47201). Use a different
 #                       value for each of several runs at once.
-#   QEMU, OVMF_CODE, OVMF_VARS
+#   QEMU, OVMF_CODE, OVMF_VARS (x86-64)
+#   QEMU_AARCH64, AAVMF_CODE, AAVMF_VARS (ARM64)
 #                       see tools/qemu-env.sh
 set -euo pipefail
 
@@ -49,8 +50,8 @@ cd "$repo_root"
 # shellcheck source=tools/qemu-env.sh
 source tools/qemu-env.sh
 
-# isa-debug-exit maps a guest write of v to host status (v << 1) | 1, so the
-# kernel's ExitCode::Success (0x10) becomes 33 and ExitCode::Failure (0x11) 35.
+# x86-64's isa-debug-exit maps 0x10 and 0x11 to 33 and 35.
+# ARM64 semihosting supplies those two host statuses directly.
 readonly status_success=33
 readonly status_failure=35
 
@@ -78,7 +79,7 @@ readonly banner_pattern="^Axiom ${workspace_version//./\\.}\$"
 #                disk, which later boots reopen with `keep`.
 #   cpu          `-` for the default model (with RDRAND), or a `-cpu` model.
 #   description  One line, last, and without `|`.
-readonly session_table=(
+readonly x86_session_table=(
     'boot|plain|batch|-|fat|-|exactly one boot banner; QEMU exits with success'
     'breakpoint|self|batch|-|fat|-|int3 is reported and returns'
     'panic|self|batch|-|fat|-|an intentional panic is reported; QEMU exits with failure'
@@ -127,6 +128,42 @@ readonly session_table=(
     'ping|disk|ping|peer|fat-tls|-|ping, net, host, nc, and fetch through sh and the network service'
 )
 
+arch=x86_64
+build_args=()
+cases=()
+while (($#)); do
+    case "$1" in
+        --arch)
+            if (($# < 2)); then
+                echo "error: --arch needs an architecture" >&2
+                exit 2
+            fi
+            arch="$2"
+            shift
+            ;;
+        --release) build_args+=(--release) ;;
+        *) cases+=("$1") ;;
+    esac
+    shift
+done
+image_target_for_arch "$arch" >/dev/null
+
+log_arch=""
+exit_args=(-device "isa-debug-exit,iobase=0xf4,iosize=0x04")
+if [[ "$arch" == aarch64 ]]; then
+    build_args+=(--arch "$arch")
+    log_arch="aarch64-"
+    exit_args=(-semihosting-config "enable=on,target=native")
+    session_table=(
+        'boot|plain|batch|-|-|-|exactly one boot banner; QEMU exits with success'
+        'breakpoint|self|batch|-|-|-|BRK is reported and returns'
+        'panic|self|batch|-|-|-|an intentional panic is reported; QEMU exits with failure'
+    )
+else
+    session_table=("${x86_session_table[@]}")
+fi
+readonly session_table
+
 # Whether the table has a session named $1.
 has_session() {
     local row
@@ -174,15 +211,9 @@ for session_row in "${session_table[@]}"; do
 done
 readonly all_cases
 
-build_args=()
-cases=()
-for arg in "$@"; do
-    if [[ "$arg" == --release ]]; then
-        build_args+=(--release)
-    elif is_case "$arg"; then
-        cases+=("$arg")
-    else
-        echo "usage: $0 [--release] [${all_cases[*]}]..." >&2
+for arg in ${cases[@]+"${cases[@]}"}; do
+    if ! is_case "$arg"; then
+        echo "usage: $0 [--arch ARCH] [--release] [${all_cases[*]}]..." >&2
         exit 2
     fi
 done
@@ -202,9 +233,11 @@ if ! [[ "$step_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 readonly shell_prompt="axiom> "
 
-resolve_qemu_env
-# The shared FAT32 volume is rebuilt once per run (attach_data_disk).
-rm -f target/test-fat-disk.img
+resolve_qemu_env "$arch"
+if [[ "$arch" == x86_64 ]]; then
+    # The shared FAT32 volume is rebuilt once per run (attach_data_disk).
+    rm -f target/test-fat-disk.img
+fi
 
 qemu_pid=""
 watchdog_pid=""
@@ -312,8 +345,12 @@ run_qemu() {
         exec 4<>"$pipe_base.in"
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
     fi
-    attach_data_disk "$image"
-    prepare_firmware_vars "target/test-ovmf-vars-$session.fd"
+    data_disk_args=()
+    if [[ "$session_disk" != - ]]; then
+        attach_data_disk "$image"
+    fi
+    prepare_firmware_vars "target/test-${log_arch}ovmf-vars-$session.fd"
+    prepare_boot_drive "$arch" "$image"
 
     # The network sessions get a VirtIO NIC whose only neighbor is netpeer,
     # over QEMU's dgram netdev on 127.0.0.1.
@@ -333,13 +370,13 @@ run_qemu() {
         "${cpu_args[@]}" \
         -rtc base=2024-02-29T12:00:00,clock=vm \
         "${firmware_vars_args[@]}" \
-        -drive "format=raw,file=$image" \
-        "${data_disk_args[@]}" \
+        "${boot_drive_args[@]}" \
+        ${data_disk_args[@]+"${data_disk_args[@]}"} \
         ${net_args[@]+"${net_args[@]}"} \
         -display none \
         -monitor none \
         "${serial_args[@]}" \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        "${exit_args[@]}" \
         </dev/null &
     qemu_pid=$!
     (
@@ -801,6 +838,20 @@ host_lists() {
 
 check_case() {
     expect_lines '^Axiom: booted$' 1
+    if [[ "$arch" == aarch64 ]]; then
+        local diagnostic="" diagnostic_line banner_line
+        case "$session" in
+            breakpoint) diagnostic='^EXCEPTION: BREAKPOINT at ' ;;
+            panic) diagnostic='^KERNEL PANIC at ' ;;
+        esac
+        if [[ -n "$diagnostic" ]]; then
+            diagnostic_line="$(first_line "$diagnostic")"
+            banner_line="$(first_line '^Axiom: booted$')"
+            if ((diagnostic_line > 0 && diagnostic_line < banner_line)); then
+                fail_case "kernel diagnostic came before the boot banner"
+            fi
+        fi
+    fi
     case "$session" in
         boot)
             expect_status "$status_success"
@@ -1435,7 +1486,7 @@ run_session() {
     local image
     load_session "$session"
     set_image_args
-    log="target/test-serial-$session.log"
+    log="target/test-serial-${log_arch}$session.log"
     status=none
 
     if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then

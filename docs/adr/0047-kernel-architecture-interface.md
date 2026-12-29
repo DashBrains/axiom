@@ -72,7 +72,10 @@ Move the loader entry macro and configuration into the x86-64 adapter.
 It passes Axiom boot data to the single common boot sequence before memory
 initialization. The data holds the memory map view, physical-memory offset,
 and optional read-only archive. Later work adds each field with its first
-reader. Boot protocol choices for ARM64 are separate.
+reader. ADR 0054 defines the separate ARM64 protocol. The initial ARM64 adapter
+checks a short handoff header and bypasses the common boot sequence while
+the memory map and paging support are absent. The ARM64 memory work
+removes this transitional exception.
 
 Use a read-only, kernel-lifetime view of the loader's reserved memory map.
 The adapter exposes the original order and extents and yields Axiom region
@@ -91,7 +94,9 @@ archive leaves the kernel without programs. The adapter keeps all loader
 types and unsafe lifetime assumptions local. No heap, lock, map size cap,
 layout cast, or second copy of the RAM contents is needed. A fixed scratch
 array would introduce a map size limit before the frame allocator exists.
-A second boot sequence would duplicate initialization order.
+The transitional ARM64 entry only checks the header and exercises early
+machine operations. It does not implement a second initialization order
+for shared subsystems.
 
 ## Target selection
 
@@ -100,8 +105,9 @@ Keep `x86_64-unknown-none` as each freestanding package's Cargo
 still build for the host in an ordinary mixed workspace invocation. Target
 gating for `bootloader_api` and `x86_64` is planned. Pinned Cargo panics
 when it resolves those gated dependencies in a mixed workspace build with
-either a default or a forced package target. Keep resolver 3 and the two
-dependencies unconditional until ARM64 boot bring-up can retest the gate.
+either a default or a forced package target. ARM64 boot bring-up reproduced
+the resolver panic. Keep resolver 3 and the two dependencies unconditional
+until a pinned toolchain includes the Cargo fix.
 [Cargo issue 12108](https://github.com/rust-lang/cargo/issues/12108)
 
 The image builder accepts `--target`
@@ -130,8 +136,8 @@ finds mistakes. It cannot stop code that hides a name on purpose.
 
 | Exact use | Reason and removal owner |
 | --- | --- |
-| `kernel/Cargo.toml` with unconditional `bootloader_api` and `x86_64` | The pinned Cargo resolver panics with target-specific dependencies for a package with a default or forced target in a mixed workspace build. ARM64 boot bring-up retests the dependency gate with its toolchain. |
-| `kernel/src/main.rs` with `#![feature(abi_x86_interrupt)]` | Rust requires the feature at crate level. ARM64 boot bring-up owns target-gating the attribute. |
+| `kernel/Cargo.toml` with unconditional `bootloader_api` and `x86_64` | ARM64 boot bring-up reproduced the mixed-workspace resolver panic. Revisit the dependency gate when a pinned toolchain includes the Cargo fix. |
+| `kernel/src/main.rs` with target conditions on the interrupt ABI feature, x86-64 modules and test lint, and the two panic-writer imports | Rust requires the interrupt ABI feature at crate level. The ARM64 canary uses the architecture emergency writer before it can run the common boot sequence or tests. The ARM64 memory work owns the transition. |
 | `kernel/src/devices/mod.rs` and `kernel/src/devices/virtio.rs` with `PciConfig` | The in-kernel PCI probe and VirtIO binding still use this concrete transport. User-space device access owns its replacement. Service cutover and legacy ABI removal retire the callers. |
 | `kernel/src/devices/wall_clock.rs` with `arch::cmos::read`, `cmos_rtc::Error`, `cmos_rtc::read_settled`, and `cmos_rtc::decode`, each written as a full path | Keep the existing RTC reader and decoder at the wall-clock sampling point. The clock case calls the same sampling operation. Clock service cutover owns the replacement, and legacy ABI removal deletes this path. |
 | `protocols/kernel-abi/src/lib.rs` with `ExitStatus::Faulted(u8)` and its encode, decode, and fixture uses. `kernel/src/tests/ipc.rs` and `kernel/src/tests/spawn.rs` with the existing `ExitStatus::Faulted(14)` assertions. | The current wait ABI carries the x86-64 vector. The x86-64 adapter supplies it at the boundary. ARM64 has no such number, so its adapter cannot fill this record. `ExitInfo` of ADR 0050 replaces it, and legacy ABI removal deletes the old record. The old record exists on x86-64 only. It keeps 13 for a breakpoint, and 255 for an end that it cannot name. |

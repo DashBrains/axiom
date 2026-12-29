@@ -142,6 +142,16 @@ cited below.
   taken alone or after `OBJECTS` (D6). The boot services' `RUNNING` lock
   comes before `OBJECTS` (`services::reap` polls the service under it).
 
+- **A7 — ARM64 canary entry.** The loader exits UEFI boot services and enters
+  the ARM64 kernel at EL1 with all interrupts masked. The firmware's
+  interim 4 KiB identity mapping keeps the relocated kernel, the handoff
+  page in `x0`, and QEMU's PL011 registers accessible. The kernel clears BSS,
+  sets its own stack and vector base, and checks the version-zero header
+  before printing the boot banner. The canary has no allocator. Its
+  exception and panic paths use lock-free serial writes with bounded
+  polling. The ARM64 `boot`, `breakpoint`, and `panic` tests exercise this
+  entry (ADR 0054).
+
 ## Interrupt context
 
 - **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**

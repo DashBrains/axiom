@@ -13,38 +13,55 @@
 //! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
 //! | `scheduler::finish_current` | Fault taken in user mode | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
+//!
+//! The initial ARM64 kernel uses only emergency serial, exception and test
+//! exit support. Its entry bypasses common boot until it can supply the memory
+//! map and mappings required by ADR 0047.
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+use self::aarch64 as machine;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use self::machine::force_write_fmt;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
 use self::x86_64 as machine;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("the kernel has no architecture backend for this target");
 
 /// The boot adapter supplies a read-only, kernel-lifetime region map.
 /// Reading it needs no allocation or locks.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::boot::RegionMap;
 
 /// Boot calls this once, before the heap. It masks IRQs, sets up privileged
 /// execution, and leaves IRQs masked.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::init;
 
 /// Set local IRQ state. The calls take no lock, allocate nothing, and do not
 /// nest as a save-and-restore pair. The scheduler and the executor start
 /// enable-and-wait with IRQs masked, their wake condition checked, and no
 /// lock held. A wake that is already pending still ends the wait.
-pub(crate) use self::machine::{disable_interrupts, enable_interrupts, enable_interrupts_and_wait};
+pub(crate) use self::machine::disable_interrupts;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait};
 
 /// Boot starts the logical tick after `init` and scheduler setup. The first
 /// call enables IRQs, and later calls do nothing. The IRQ acknowledges
 /// hardware before any preemption and allocates nothing.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{TICK_HZ, start_timer};
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no
 /// locks held. `user` also copies between kernel and user memory, for
 /// ranges that common code has validated in the running address space.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
 
 /// Memory serializes page-table updates and supplies owned frames. Only
@@ -52,17 +69,21 @@ pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, use
 /// `paging::KERNEL_MANAGED_START` free for the heap, kernel stacks, device
 /// registers, and DMA memory. Pointer conversion needs a validated kernel
 /// mapping before dereference.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{paging, pointer_at};
 
 /// Boot initializes the serial port. The console serializes ordinary writes.
 /// Receive and emergency access use no heap or blocking lock.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::serial;
 /// The probe serializes PCI configuration access. Clock sampling runs on
 /// the boot or test thread. Neither operation allocates or runs in an IRQ.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{cmos, pci_config::PciConfig};
 
 /// Boot probes the source. Later attempts are valid only if it is present.
 /// Each attempt is bounded and uses no heap or locks.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::entropy;
 
 /// The panic handler stops the CPU here, in any state. The call masks IRQs,
@@ -71,6 +92,7 @@ pub(crate) use self::machine::entropy;
 pub(crate) use self::machine::halt_forever;
 /// The recovery shell resets the machine. The call masks IRQs, never
 /// returns, takes no lock, and allocates nothing.
+#[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::reboot;
 
 /// Test images use these fixtures from task context. The panic handler also
@@ -79,6 +101,7 @@ pub(crate) use self::machine::reboot;
 pub(crate) use self::machine::testing;
 
 /// Common classes for faults taken during user execution.
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FaultClass {
     MemoryAccess,

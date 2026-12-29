@@ -30,10 +30,10 @@ jobs:
             echo "::error::missing release notes docs/releases/$GITHUB_REF_NAME.md"
             exit 1
           fi
-      - name: Install QEMU and OVMF
+      - name: Install QEMU and UEFI firmware
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - name: Install cargo-deny 0.20.2 (checksum-pinned release)
@@ -64,6 +64,8 @@ jobs:
         run: tools/ci.sh all
       - name: Run the QEMU cases against release builds
         run: tools/test-serial.sh --release
+      - name: Run the ARM64 QEMU cases against release builds
+        run: tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
       - name: Package
         run: |
           mkdir dist

@@ -2,16 +2,48 @@
 # Shared QEMU and UEFI firmware discovery for tools/*.sh. Source, don't run.
 #
 # Environment:
-#   OVMF_CODE  Path to an x86_64 UEFI firmware code image (auto-detected if unset).
-#   OVMF_VARS  Path to its variable-store template (default: the matching
-#              vars image beside OVMF_CODE).
-#   QEMU       QEMU binary to use (default: qemu-system-x86_64).
+#   QEMU, OVMF_CODE, OVMF_VARS
+#              x86-64 emulator, firmware code, and variable-store template.
+#   QEMU_AARCH64, AAVMF_CODE, AAVMF_VARS
+#              ARM64 emulator, firmware code, and variable-store template.
+#              Defaults are qemu-system-<architecture> and the installed
+#              firmware with its matching variable store.
 #   AXIOM_NET_PORT
 #              UDP port of QEMU's end of the test network; netpeer uses the
 #              next one (default: 47201). Use a different value for each of
 #              several runs at once.
 
 readonly AXIOM_DEFAULT_TARGET="x86_64-unknown-none"
+readonly AXIOM_ARM64_TARGET="aarch64-unknown-none-softfloat"
+
+image_target_for_arch() {
+    case "$1" in
+        x86_64) echo "$AXIOM_DEFAULT_TARGET" ;;
+        aarch64) echo "$AXIOM_ARM64_TARGET" ;;
+        *)
+            echo "error: unsupported architecture '$1' (supported: x86_64 aarch64)" >&2
+            return 2
+            ;;
+    esac
+}
+
+find_aavmf() {
+    local candidates=() path
+    if command -v brew >/dev/null 2>&1; then
+        candidates+=("$(brew --prefix qemu 2>/dev/null)/share/qemu/edk2-aarch64-code.fd")
+    fi
+    candidates+=(
+        /usr/share/AAVMF/AAVMF_CODE.fd
+        /usr/share/qemu/edk2-aarch64-code.fd
+    )
+    for path in "${candidates[@]}"; do
+        if [[ -f "$path" ]]; then
+            echo "$path"
+            return 0
+        fi
+    done
+    return 1
+}
 
 find_ovmf() {
     local candidates=()
@@ -35,14 +67,13 @@ find_ovmf() {
     return 1
 }
 
-# The variable-store template beside $ovmf_code: edk2's
-# edk2-i386-vars.fd pairs with edk2-x86_64-code.fd, and OVMF's
-# OVMF_VARS*.fd with OVMF_CODE*.fd.
-find_ovmf_vars() {
+# Finds the variable-store template beside the firmware code, including the
+# different names used by Homebrew edk2 and distro OVMF/AAVMF packages.
+find_firmware_vars() {
     local dir name candidate
     dir="$(dirname "$ovmf_code")"
     name="$(basename "$ovmf_code")"
-    for candidate in "${name/x86_64-code/i386-vars}" "${name/CODE/VARS}" "${name/code/vars}"; do
+    for candidate in "${name/x86_64-code/i386-vars}" "${name/aarch64-code/arm-vars}" "${name/CODE/VARS}" "${name/code/vars}"; do
         if [[ "$candidate" != "$name" && -f "$dir/$candidate" ]]; then
             echo "$dir/$candidate"
             return 0
@@ -71,46 +102,75 @@ resolve_net_ports() {
 # error. The CPU is QEMU's default model with RDRAND added: the kernel's
 # entropy source, which TCG emulates from the host's random numbers.
 resolve_qemu_env() {
-    resolve_net_ports
+    local arch="$1" find_code=find_ovmf cpu
+    local qemu_override=QEMU code_override=OVMF_CODE vars_override=OVMF_VARS
+    if [[ "$arch" == aarch64 ]]; then
+        find_code=find_aavmf
+        qemu_override=QEMU_AARCH64
+        code_override=AAVMF_CODE
+        vars_override=AAVMF_VARS
+    else
+        resolve_net_ports
+    fi
 
-    qemu="${QEMU:-qemu-system-x86_64}"
+    qemu="${!qemu_override:-qemu-system-$arch}"
     if ! command -v "$qemu" >/dev/null 2>&1; then
         echo "error: $qemu not found; install QEMU (see README.md)" >&2
         exit 1
     fi
 
-    ovmf_code="${OVMF_CODE:-}"
+    ovmf_code="${!code_override:-}"
     if [[ -z "$ovmf_code" ]]; then
-        if ! ovmf_code="$(find_ovmf)"; then
-            echo "error: x86_64 UEFI firmware not found; set OVMF_CODE (see README.md)" >&2
+        if ! ovmf_code="$("$find_code")"; then
+            echo "error: $arch UEFI firmware not found; set $code_override (see README.md)" >&2
             exit 1
         fi
     fi
     if [[ ! -f "$ovmf_code" ]]; then
-        echo "error: OVMF_CODE=$ovmf_code does not exist" >&2
+        echo "error: $code_override=$ovmf_code does not exist" >&2
         exit 1
     fi
-    ovmf_vars="${OVMF_VARS:-}"
+    ovmf_vars="${!vars_override:-}"
     if [[ -z "$ovmf_vars" ]]; then
-        if ! ovmf_vars="$(find_ovmf_vars)"; then
-            echo "error: no UEFI variable store beside $ovmf_code; set OVMF_VARS (see README.md)" >&2
+        if ! ovmf_vars="$(find_firmware_vars)"; then
+            echo "error: no UEFI variable store beside $ovmf_code; set $vars_override (see README.md)" >&2
             exit 1
         fi
     fi
     if [[ ! -f "$ovmf_vars" ]]; then
-        echo "error: OVMF_VARS=$ovmf_vars does not exist" >&2
+        echo "error: $vars_override=$ovmf_vars does not exist" >&2
         exit 1
     fi
 
+    if [[ "$arch" == aarch64 ]]; then
+        qemu_machine_args=(-machine "virt-8.2,virtualization=off" -accel tcg -nic none)
+        cpu=cortex-a72
+    else
+        qemu_machine_args=(-machine q35)
+        cpu="qemu64,+rdrand"
+    fi
     # shellcheck disable=SC2034 # read by the scripts that source this file
-    qemu_machine_args=(
-        -machine q35
+    qemu_cpu_args=(-cpu "$cpu")
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    qemu_machine_args+=(
         -m 256M
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
         -no-reboot
     )
-    # shellcheck disable=SC2034 # read by the scripts that source this file
-    qemu_cpu_args=(-cpu "qemu64,+rdrand")
+}
+
+# Sets the attachment for the generated UEFI boot image.
+prepare_boot_drive() {
+    local arch=$1 image=$2
+    if [[ "$arch" == aarch64 ]]; then
+        boot_drive_args=(
+            -drive "if=none,id=boot,format=raw,readonly=on,file=$image"
+            -device "virtio-blk-pci,drive=boot"
+        )
+    else
+        # shellcheck disable=SC2034 # read by the scripts that source this file
+        boot_drive_args=(-drive "format=raw,file=$image")
+    fi
 }
 
 # Gives one boot a fresh copy of the firmware's variable store at $1: sets

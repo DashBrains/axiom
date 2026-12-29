@@ -29,7 +29,7 @@ fail() {
 # with "Source layout" in docs/ARCHITECTURE.md.
 allowed_in() {
     case "$1" in
-        kernel) echo "src handle-table object-arena message-queue cmos-rtc" ;;
+        kernel) echo "src boot-handoff handle-table loader object-arena message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native libc posix" ;;
@@ -125,10 +125,11 @@ done <<<"$(grep -E '(^|/)Cargo.toml$' <<<"$files" || true)"
 
 # Rule 8: architecture-specific code stays under kernel/src/arch/.
 # Check Rust tokens so grouped imports, renamed imports and direct references
-# get the same check. Discard comments and literals, including multiline ones.
-# The scan covers `kernel/src/`. The library crates beside it deny unsafe code,
-# which rules out assembly there. A plain identifier with a listed name also
-# fails and needs another name.
+# get the same check. Discard comments and literals except the target and
+# feature names used in the exact crate-root conditions below.
+# The scan covers `kernel/src/`. The separate UEFI application in
+# `kernel/loader/` owns its firmware and machine operations. The kernel
+# libraries deny unsafe code. A plain identifier with a listed name also fails.
 kernel_sources=()
 while IFS= read -r path; do
     case "$path" in
@@ -162,17 +163,48 @@ if ((${#kernel_sources[@]})); then
             if (token[i] == "path") return token[i-2] == "#" && token[i-1] == "["
             return 0
         }
+        function matches(start, expected,    parts, size, j) {
+            size = split(expected, parts, " ")
+            for (j = 1; j <= size; j++)
+                if (token[start+j-1] != parts[j]) return 0
+            return 1
+        }
         function allowed(i,    symbol) {
             symbol = token[i]
 
             # The bootloader macro, not a value of that name.
             if (symbol == "entry_point") return token[i+1] != "!"
 
-            # The crate feature lives here until ARM64 boot bring-up.
-            if (symbol == "abi_x86_interrupt")
-                return path == "kernel/src/main.rs" && token[i-5] == "#" && token[i-4] == "!" &&
-                    token[i-3] == "[" && token[i-2] == "feature" && token[i-1] == "(" &&
-                    token[i+1] == ")" && token[i+2] == "]"
+            if (path == "kernel/src/main.rs") {
+                # Only x86-64 needs the interrupt ABI feature.
+                if (symbol == "abi_x86_interrupt")
+                    return matches(i-11, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]")
+
+                if (symbol == "target_arch") {
+                    if (matches(i-5, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]"))
+                        return 1
+
+                    # The common boot modules and QEMU test fixtures need the
+                    # architecture operations that ARM64 memory work will add.
+                    if (matches(i-4, "# [ cfg ( target_arch = \"x86_64\" ) ]")) {
+                        if (matches(i+5, "extern crate alloc ;")) return 1
+                        if (token[i+5] == "mod" && token[i+7] == ";" &&
+                            token[i+6] ~ /^(boot|console|devices|filesystem|ipc|memory|objects|process|scheduler|syscall)$/)
+                            return 1
+                        if (matches(i+5, "use console :: force_write_fmt ;")) return 1
+                    }
+                    if (matches(i-6, "# [ cfg ( all ( target_arch = \"x86_64\" , feature = \"qemu-test\" ) ) ] mod tests ;"))
+                        return 1
+
+                    # Single-case x86-64 images leave common code unused.
+                    if (matches(i-7, "# ! [ cfg_attr ( all ( target_arch = \"x86_64\" , feature = \"qemu-test\" , not ( feature = \"lint-all-cases\" ) ) , expect ( dead_code , reason = ) ) ]"))
+                        return 1
+
+                    # The ARM64 panic path has only the emergency writer.
+                    if (matches(i-4, "# [ cfg ( target_arch = \"aarch64\" ) ] use arch :: force_write_fmt ;"))
+                        return 1
+                }
+            }
 
             # User-space device access replaces the kernel PCI transport.
             if (symbol == "PciConfig")
@@ -234,6 +266,12 @@ if ((${#kernel_sources[@]})); then
                     raw_end = substr(rest, 1, RLENGTH)
                     gsub(/[^#]/, "", raw_end)
                     raw_end = "\"" raw_end
+                    rest = substr(rest, RLENGTH + 1)
+                } else if (token[count] == "=" &&
+                            ((token[count-1] == "target_arch" && match(rest, /^"(x86_64|aarch64)"/)) ||
+                             (token[count-1] == "feature" && match(rest, /^"(qemu-test|lint-all-cases)"/)))) {
+                    token[++count] = substr(rest, 1, RLENGTH)
+                    source_line[count] = FNR
                     rest = substr(rest, RLENGTH + 1)
                 } else if (match(rest, /^(b|c)?"/)) {
                     quoted = 1

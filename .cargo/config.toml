@@ -24,3 +24,21 @@ rustflags = [
     "--cfg", "aes_force_soft",
     "--cfg", "polyval_force_soft",
 ]
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-Ztranslate-remapped-path-to-local-path=no",
+    "-Crelocation-model=pic",
+    "-Clink-arg=-pie",
+    "-Clink-arg=--no-dynamic-linker",
+    "-Clink-arg=-z",
+    "-Clink-arg=max-page-size=4096",
+    "-Clink-arg=-Tkernel/src/arch/aarch64/link.ld",
+]
+
+[target.aarch64-unknown-uefi]
+rustflags = [
+    "-Ztranslate-remapped-path-to-local-path=no",
+    "-Clink-arg=/timestamp:0",
+    "-Clink-arg=/debug:none",
+]
