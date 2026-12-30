@@ -785,7 +785,8 @@ impl Walk<'_> {
                     let child = le32(&bytes, at);
                     let length = usize::from(le16(&bytes, at + 4));
                     let name = &bytes[at + 8..at + 8 + usize::from(bytes[at + 6])];
-                    ensure!(length >= 8 + name.len(), "directory {number} entry");
+                    let whole = length >= 8 + name.len() && length.is_multiple_of(4);
+                    ensure!(whole, "directory {number} entry");
                     at += length;
                     if child == 0 {
                         continue;
@@ -804,8 +805,13 @@ impl Walk<'_> {
                         found.push(child);
                     }
                     let name = name.to_vec();
-                    self.tree.names.insert((number, name), child);
+                    let twice = self.tree.names.insert((number, name), child);
+                    ensure!(twice.is_none(), "directory {number} has a name twice");
                 }
+                ensure!(
+                    at == end || end < layout.block - 12,
+                    "directory {number} end"
+                );
             }
         }
         ensure!(dots == 2, "directory {number} has {dots} dots");

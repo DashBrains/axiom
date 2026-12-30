@@ -455,24 +455,26 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// # Errors
     ///
-    /// `Unsupported` if the index has more than 32 blocks between its root and
-    /// the leaves. Else as for [`Self::create`].
+    /// Nothing changes after an error, and the scans stay. `NotDirectory`,
+    /// `Protected`, and `Unsupported` if the index has more than 32 blocks
+    /// between its root and the leaves. Damaged metadata and every failure but
+    /// that of a single read freeze the volume.
     pub fn drop_index(&mut self, directory: Handle, now: Timestamp) -> Result<(), WriteError> {
         self.start_change(now)?;
         let done = self.remove_index(directory, now);
-        self.finish_operation(done, now)?;
-        self.data_waits = true;
+        self.data_waits |= self.finish_operation(done, now)?;
         self.scans.directory_changed(directory);
 
         Ok(())
     }
 
-    fn remove_index(&mut self, directory: Handle, now: Timestamp) -> Result<(), WriteError> {
+    /// Returns false if the directory has no index.
+    fn remove_index(&mut self, directory: Handle, now: Timestamp) -> Result<bool, WriteError> {
         let mut budget = Budget::with(INDEX_VISITS);
         let inode = self.directory(directory, &mut budget)?;
         check_content_change(&inode, &self.reader.sb.geometry)?;
         if !inode.is_indexed() {
-            return Ok(());
+            return Ok(false);
         }
         let seed = inode.seed.ok_or(WriteError::Corrupted(inode.corrupt()))?;
         let mut work = Work {
@@ -519,7 +521,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         #[cfg(test)]
         self.note_visits(&budget);
 
-        Ok(())
+        Ok(true)
     }
 }
 

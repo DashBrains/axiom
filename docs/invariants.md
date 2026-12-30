@@ -1111,7 +1111,8 @@ plant.
   directories from the places of its scans. A scan for a name or for entries
   ends when the entries of its directory change or when the directory is
   removed. A scan for the way to the root ends when any directory gets another
-  parent, or when one of its two directories is removed. The number of an ended
+  parent, or when one of its two directories is removed. A step of `release` also
+  ends the scans of its directory. The number of an ended
   scan is never used again in a mount. A directory loses its last name only
   after a scan found it empty, and gets another parent only after a scan found
   the parent outside of it. A change that is refused changes nothing, and its

@@ -10,7 +10,7 @@ use super::super::entries::INDEX_VISITS;
 use super::super::free::Work;
 use super::super::names::NewNode;
 use super::super::orphans::Usage;
-use super::super::volume::SyncScope;
+use super::super::volume::{Progress, SyncScope};
 use super::bytes::{crc, le16, le32, put16, put32};
 use super::directories::{check_costs, index_volume, long_name};
 use super::disk::{Image, span};
@@ -321,13 +321,13 @@ fn a_wrong_parent_in_an_index_is_damage() {
 }
 
 /// Gives the directory `deep` an index with this many blocks between the root
-/// and the leaves, on the deepest tree.
+/// and the leaves, on the deepest tree. Without any, the tree has only its root.
 fn indexed_directory(whole: &Image, interiors: usize) -> Image {
     let mut image = whole.clone();
     let layout = Layout::read(&image);
     let [number, file] = ["deep", "empty"].map(|name| number_of(&image, name));
     let seed = layout.inode_seed(number, &layout.record(&image, number));
-    let blocks = plant_full_end(&mut image, number, 5);
+    let blocks = plant_full_end(&mut image, number, if interiors > 0 { 5 } else { 0 });
     let leaves: Vec<_> = (interiors + 1..blocks.len()).collect();
     let shares: Vec<_> = (0..interiors)
         .map(|index| {
@@ -358,17 +358,18 @@ fn indexed_directory(whole: &Image, interiors: usize) -> Image {
     for (logical, &block) in blocks.iter().enumerate() {
         let bytes = if logical == 0 {
             let children: Vec<_> = (1..=interiors).collect();
-            let mut bytes = index(32, &children);
+            let children = if interiors > 0 { &children } else { &leaves };
+            let mut bytes = index(32, children);
             let dots = [(&b"."[..], number, 2), (&b".."[..], 2, 2)];
             put_records(&mut bytes[..36], &dots);
             put16(&mut bytes, 16, u16::try_from(layout.block - 12).unwrap());
             bytes[28] = 1;
             bytes[29] = 8;
-            bytes[30] = 1;
+            bytes[30] = u8::from(interiors > 0);
             let limit = (layout.block - 32 - 8) / 8;
             put16(&mut bytes, 32, u16::try_from(limit).unwrap());
-            put16(&mut bytes, 34, u16::try_from(interiors).unwrap());
-            seal_index(&mut bytes, seed, (32, interiors));
+            put16(&mut bytes, 34, u16::try_from(children.len()).unwrap());
+            seal_index(&mut bytes, seed, (32, children.len()));
             bytes
         } else if let Some(children) = shares.get(logical - 1) {
             let mut bytes = index(8, children);
@@ -393,6 +394,73 @@ fn indexed_directory(whole: &Image, interiors: usize) -> Image {
     settle(&mut image);
 
     image.flatten()
+}
+
+/// The root of the index names the leaves itself.
+#[test]
+fn a_small_index_goes_too() {
+    let mut life = Life::new(indexed_directory(&volume_with_directory(), 0), 510);
+    life.open().unwrap();
+    let deep = life.planted_root("deep");
+    refused(&mut life, WriteError::Indexed, |life| {
+        life.create((deep, b"new"), NewNode::File)
+    });
+    life.drop_index(deep).unwrap();
+    assert_eq!(life.names["drop index"].credits, 2);
+    life.create((deep, b"new"), NewNode::File).unwrap();
+    life.list(deep).unwrap();
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+}
+
+/// A block between the root and the leaves gets no new checksum over damage.
+#[test]
+fn a_damaged_index_stays() {
+    let whole = indexed_directory(&volume_with_directory(), 8);
+    let walked = walk(&whole).unwrap();
+    let layout = Layout::read(&whole);
+    let block = layout.blocks_of(&whole, number_of(&whole, "deep"))[2];
+    let mut image = whole.clone();
+    image.edit(span(block * layout.block, layout.block), |bytes| {
+        bytes[20] ^= 1;
+    });
+    let mut life = Life::damaged(&image, &walked, 511);
+    life.open().unwrap();
+    let deep = life.planted_root("deep");
+    let damage = Corruption::Directory(block as u64);
+    assert_eq!(life.drop_index(deep), Err(WriteError::Corrupted(damage)));
+}
+
+/// The new block of the directory needs a node. One block is free, and another
+/// one only after a commit.
+#[test]
+fn a_directory_gets_the_blocks_that_wait() {
+    let image = full_directory(&volume_with_directory(), 0);
+    let mut life = Life::new(image, 512);
+    life.open().unwrap();
+    life.volume.as_mut().unwrap().reserved_blocks = 0;
+    let root = life.root();
+    let free = |life: &Life| life.volume.as_ref().unwrap().stats().free_blocks;
+    let target = [b'x'; 100];
+    let mut links = 0;
+    while free(&life) > 1 {
+        let name = format!("{links}");
+        life.create((root, name.as_bytes()), NewNode::Symlink(&target))
+            .unwrap();
+        links += 1;
+    }
+    life.sync(SyncScope::All).unwrap();
+    let gone = life.remove((root, b"0"), Usage::Unused).unwrap().unwrap();
+    while life.release(gone).unwrap() == Progress::More {}
+    let volume = life.volume.as_ref().unwrap();
+    assert_eq!((free(&life), volume.space.all_usable()), (2, 1));
+
+    let deep = life.planted_root("deep");
+    life.create((deep, &long_name(9999)), NewNode::File)
+        .unwrap();
+    assert_eq!(free(&life), 0);
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
 }
 
 #[test]

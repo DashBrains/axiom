@@ -9,7 +9,7 @@ use super::super::WriteError;
 use super::super::names::{Create, Link, NewNode, Remove, Rename};
 use super::super::orphans::Usage;
 use super::super::scan::{Answer, Question, ScanId};
-use super::super::volume::SyncScope;
+use super::super::volume::{Progress, SyncScope};
 use super::super::write::Reserve;
 use super::directories::{index_volume, long_name};
 use super::files::volume;
@@ -490,6 +490,51 @@ fn a_listing_survives_the_end_of_an_index() {
                 life.create((id, &long_name(1)), NewNode::File).unwrap();
             }
         });
+    }
+}
+
+#[test]
+fn the_end_of_an_index_ends_the_scans_of_its_directory() {
+    let mut life = Life::new(index_volume(), 605);
+    life.open().unwrap();
+    let id = life.planted_root("index");
+    let name = life.names_in(id).pop().unwrap();
+    let root = life.root();
+    let own = [
+        life.find((id, &name)).unwrap(),
+        life.find((id, b"free")).unwrap(),
+        life.find_empty(id).unwrap(),
+    ];
+    let other = life.find((root, b"free")).unwrap();
+    life.drop_index(id).unwrap();
+    let volume = life.volume.as_mut().unwrap();
+    for scan in own {
+        assert_eq!(volume.continue_scan(scan), Err(WriteError::Stale));
+    }
+    assert_eq!(volume.continue_scan(other), Ok(Answer::Missing));
+}
+
+/// A directory without a name can still be scanned, until its blocks go.
+#[test]
+fn a_release_ends_the_scans_of_a_directory() {
+    let mut tree = Tree::new("list-1k");
+    let life = &mut tree.life;
+    life.remove((tree.a, b"sub"), Usage::InUse).unwrap();
+    let directory = life.handle(tree.sub);
+    let done = life.find_empty(tree.sub).unwrap();
+    let volume = life.volume.as_mut().unwrap();
+    let begun = [
+        Question::Empty { directory },
+        Question::Find {
+            directory,
+            name: b"x",
+        },
+    ]
+    .map(|question| volume.scan(question).unwrap());
+    assert_eq!(life.release(tree.sub), Ok(Progress::More));
+    let volume = life.volume.as_mut().unwrap();
+    for scan in [done, begun[0], begun[1]] {
+        assert_eq!(volume.continue_scan(scan), Err(WriteError::Stale));
     }
 }
 

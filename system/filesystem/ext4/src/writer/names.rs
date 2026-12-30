@@ -90,6 +90,14 @@ pub struct Rename {
     pub now: Timestamp,
 }
 
+impl Rename {
+    fn scans(&self) -> impl Iterator<Item = ScanId> + use<> {
+        [Some(self.from), Some(self.to), self.empty, self.ancestry]
+            .into_iter()
+            .flatten()
+    }
+}
+
 /// Where a new entry goes.
 #[expect(
     clippy::large_enum_variant,
@@ -264,13 +272,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.start_change(change.now)?;
         let done = self.move_name(&change);
         let done = self.finish_operation(done, change.now)?;
-        let scans = [
-            Some(change.from),
-            Some(change.to),
-            change.empty,
-            change.ancestry,
-        ];
-        for scan in scans.into_iter().flatten() {
+        for scan in change.scans() {
             self.scans.end(scan);
         }
         let Some(renamed) = done else {
@@ -433,6 +435,9 @@ impl<D: BlockWrite> WritableVolume<D> {
         &mut self,
         remove: &Remove,
     ) -> Result<(Handle, Option<Handle>, Option<Handle>), WriteError> {
+        for scan in [Some(remove.scan), remove.empty].into_iter().flatten() {
+            self.check_scan(scan)?;
+        }
         let named = self.named(remove.scan)?;
         let target = named.target()?;
         let mut budget = Budget::for_change();
@@ -474,6 +479,9 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Returns `None` if both names lead to the same file.
     fn move_name(&mut self, change: &Rename) -> Result<Option<Renamed>, WriteError> {
+        for scan in change.scans() {
+            self.check_scan(scan)?;
+        }
         let from = self.named(change.from)?;
         let to = self.named(change.to)?;
         let moved = from.target()?;
@@ -484,6 +492,9 @@ impl<D: BlockWrite> WritableVolume<D> {
             None
         };
         if replaced.is_some_and(|target| target.file == moved.file) {
+            if change.empty.is_some() || change.ancestry.is_some() {
+                return Err(WriteError::WrongScan);
+            }
             return Ok(None);
         }
 
@@ -662,16 +673,17 @@ impl<D: BlockWrite> WritableVolume<D> {
         let Some(links) = directory.metadata.links else {
             return Ok(None);
         };
+        let damage = WriteError::Corrupted(directory.corrupt());
+        let new = i32::from(links) + change;
+        if links < 2 || new < 2 {
+            return Err(damage);
+        }
         if change == 0 || planted(Mistake::KeepLinksOfParent) {
             return Ok(None);
         }
-        let damage = WriteError::Corrupted(directory.corrupt());
-        let links = i32::from(links) + change;
-        if links < 2 {
-            return Err(damage);
-        }
-        if links <= i32::from(MOST_LINKS) {
-            return u16::try_from(links).map(Some).map_err(|_| damage);
+        // Another system can have counted further. It still counts down.
+        if change < 0 || new <= i32::from(MOST_LINKS) {
+            return u16::try_from(new).map(Some).map_err(|_| damage);
         }
 
         let features = self.reader.sb.info.features;
@@ -703,16 +715,17 @@ impl<D: BlockWrite> WritableVolume<D> {
             return Ok(());
         }
         let left = self.blocks_left_by(reserve);
-        if self.space.totals().free_blocks < left + least {
+        if least > 0 && self.space.totals().free_blocks < left + least {
             return Err(WriteError::NoSpace);
         }
 
         self.release_space(most, now)
     }
 
-    /// Checks that an operation with new blocks left the reserve.
+    /// Checks that an operation with new blocks left the reserve. Nodes for a
+    /// block that the directory already had can take from it.
     fn keep_reserve(&self, (own, room): (u64, &Room), reserve: Reserve) -> Result<(), WriteError> {
-        let takes = own > 0 || matches!(room, Room::New(_));
+        let takes = own > 0 || matches!(room, Room::New(growth) if growth.least > 0);
         if takes && self.space.totals().free_blocks < self.blocks_left_by(reserve) {
             return Err(WriteError::NoSpace);
         }

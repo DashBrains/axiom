@@ -63,7 +63,7 @@ Decisions:
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 332 tests, 243 of them in the library of
+- `cargo test -p ext4 -p mkext4` passed 342 tests, 253 of them in the library of
   `ext4`. These take 17 seconds with four threads.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy -p ext4 -- -D warnings`,
@@ -74,8 +74,8 @@ Checks on arm64 macOS with the pinned Rust toolchain:
   `perl -c tools/mkext4/fixtures/crash.pl` passed.
 - `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` or
   `debugfs` got 15,082 disks of the crash tests.
-- Each of 59 checks of the new code was removed or weakened once. A test failed
-  for 58 of them. The last one only refuses earlier what a later check refuses
+- Each of 75 checks of the new code was removed or weakened once. A test failed
+  for 74 of them. The last one only refuses earlier what a later check refuses
   too.
 
 Known limits: a new name in an indexed directory needs `drop_index`, and another

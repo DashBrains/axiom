@@ -537,7 +537,7 @@ impl Life {
         node.changed = stamp(now);
         if links != 0 && node.links != 1 {
             node.links = u16::try_from(i32::from(node.links) + links).unwrap();
-            if node.links > MOST_LINKS {
+            if links > 0 && node.links > MOST_LINKS {
                 let features = le32(&self.start().bytes(1024, 1024), 0x64);
                 assert_ne!(features & FEATURE_DIR_NLINK, 0);
                 node.links = 1;

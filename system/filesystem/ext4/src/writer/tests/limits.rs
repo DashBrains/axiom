@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 
 use super::super::insert::joins;
+use super::super::names::NewNode;
 use super::super::orphans::Usage;
 use super::super::volume::{Handle, Progress, SyncScope, VolumeStats, Waiting};
 use super::super::write::{ReadFrom, Reserve, SetSize, WriteAt, WriteStep};
@@ -744,11 +745,17 @@ fn a_read_that_loses_writes_gives_no_bytes() {
     life.open().unwrap();
     let id = life.planted("flat");
     life.write_all(id, (0, 100)).unwrap();
+    let target = [b't'; 100];
+    let link = life
+        .create((life.root(), b"link"), NewNode::Symlink(&target))
+        .unwrap();
+    life.read_link(link, &target).unwrap();
     let volume = life.volume.as_mut().unwrap();
     let damage = Cause::Corrupted(Corruption::Inode(id.number.0));
     volume.reader.device.io.freeze(damage);
     life.read_bytes(id, (0, 100)).unwrap();
     life.drive.plan(life.drive.total(), Fault::SucceedsAndLoses);
     assert_eq!(life.read_bytes(id, (0, 100)), Err(WriteError::Device));
+    assert_eq!(life.read_link(link, &target), Err(WriteError::Device));
     assert!(life.drive.lost());
 }

@@ -539,3 +539,16 @@ fn names_need_space_only_for_new_blocks() {
 fn an_index_goes_before_a_new_name() {
     every_cut_is_legal("indexed", "index-1k", indexed);
 }
+
+/// Nothing goes with it, so `fdatasync` has nothing to commit.
+#[test]
+fn a_missing_index_is_no_change() {
+    let mut life = Life::new(super::files::volume("list-1k"), 306);
+    life.open().unwrap();
+    let root = life.root();
+    life.sync(SyncScope::All).unwrap();
+    life.change(root, NOTHING).unwrap();
+    life.drop_index(root).unwrap();
+    life.sync(SyncScope::Data).unwrap();
+    assert_ne!(life.volume.as_ref().unwrap().waiting().changes, 0);
+}

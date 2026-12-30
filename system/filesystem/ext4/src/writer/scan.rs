@@ -341,7 +341,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(())
     }
 
-    fn check_scan(&self, scan: ScanId) -> Result<(), WriteError> {
+    pub(super) fn check_scan(&self, scan: ScanId) -> Result<(), WriteError> {
         if scan.mount != self.reader.mount {
             return Err(WriteError::WrongVolume);
         }

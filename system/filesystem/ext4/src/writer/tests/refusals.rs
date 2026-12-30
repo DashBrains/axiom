@@ -14,14 +14,14 @@ use super::bytes::{le16, le32, put16, put32};
 use super::directories::long_name;
 use super::disk::{Image, span};
 use super::files::{
-    NOBLE, change_record, change_superblock, free_blocks, number_of, put_tail, settle, unpack,
-    volume,
+    HUGE, NOBLE, change_record, change_superblock, free_blocks, number_of, put_tail, settle,
+    unpack, volume,
 };
 use super::life::Life;
 use super::limits::state;
 use super::names::{At, NewFile};
 use super::walk::{Layout, walk};
-use crate::{Corruption, InodeId, Timestamp};
+use crate::{Corruption, InodeId, Timestamp, Unsupported};
 
 fn opened(image: Image, stream: u64) -> Life {
     let mut life = Life::new(image, stream);
@@ -88,9 +88,11 @@ fn protected_files_and_lists_refuse_names() {
     for name in [&b"immutable"[..], b"appending", b"other"] {
         life.create((root, name), NewNode::Directory).unwrap();
     }
+    let two = life.create((root, b"two"), NewNode::File).unwrap();
+    life.link((root, b"names"), two).unwrap();
     life.unmount().unwrap();
     image = life.drive.image().flatten();
-    for (name, flag) in [("immutable", 0x10), ("appending", 0x20)] {
+    for (name, flag) in [("immutable", 0x10), ("appending", 0x20), ("two", 0x10)] {
         let number = number_of(&image, name);
         change_record(&mut image, number, |record| record[0x20] |= flag);
     }
@@ -116,11 +118,14 @@ fn protected_files_and_lists_refuse_names() {
             life.rename([(root, name.as_bytes()), (other, b"x")], Usage::InUse)
         });
     }
-    for name in ["fixed", "append"] {
+    for name in ["fixed", "append", "two"] {
         let id = life.planted_root(name);
         refused(&mut life, protected, |life| life.link((root, b"x"), id));
         refused(&mut life, protected, |life| {
             life.rename([(root, b"empty"), (root, name.as_bytes())], Usage::InUse)
+        });
+        refused(&mut life, protected, |life| {
+            life.remove((root, name.as_bytes()), Usage::InUse)
         });
     }
 
@@ -161,6 +166,8 @@ fn a_change_takes_only_its_own_scans() {
     let taken = find(&mut life, (root, b"c"));
     let apart = life.find_apart(a, b).unwrap();
     let below = life.find_apart(a, a).unwrap();
+    let mut second = opened(volume("list-1k"), 705);
+    let foreign = second.find((second.root(), b"empty")).unwrap();
     let volume = life.volume.as_mut().unwrap();
     let question = Question::Find {
         directory: volume.root(),
@@ -213,6 +220,10 @@ fn a_change_takes_only_its_own_scans() {
     ] {
         assert_eq!(volume.remove(remove(scan, empty)), Err(error));
     }
+    let elsewhere_mounted = Err(WriteError::WrongVolume);
+    for (scan, empty) in [(foreign, None), (named, Some(foreign))] {
+        assert_eq!(volume.remove(remove(scan, empty)), elsewhere_mounted);
+    }
 
     let rename = |from, to, [empty, ancestry]: [Option<ScanId>; 2]| Rename {
         from,
@@ -255,6 +266,17 @@ fn a_change_takes_only_its_own_scans() {
         (
             rename(directory, other, [Some(empty_b), Some(apart)]),
             wrong,
+        ),
+        // Two names of one file need none either.
+        (rename(named, named, [Some(empty_b), None]), wrong),
+        (rename(named, named, [None, Some(apart)]), wrong),
+        (
+            rename(named, named, [Some(foreign), None]),
+            WriteError::WrongVolume,
+        ),
+        (
+            rename(named, elsewhere, [None, Some(foreign)]),
+            WriteError::WrongVolume,
         ),
     ] {
         assert_eq!(volume.rename(change), Err(error), "{change:?}");
@@ -374,6 +396,7 @@ fn a_directory_with_many_directories_loses_its_count() {
             life.rename([(root, b"moved"), (many, b"a")], Usage::InUse)
                 .unwrap();
             assert_eq!(links(&mut life), Some(65_000));
+            counts_down(&whole, &tree);
             continue;
         }
 
@@ -390,6 +413,115 @@ fn a_directory_with_many_directories_loses_its_count() {
         life.remove((root, b"many"), Usage::InUse).unwrap();
         life.unmount().unwrap();
         life.open().unwrap();
+        life.unmount().unwrap();
+        assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+    }
+}
+
+/// A directory with a count that is too high for Axiom loses directories, and
+/// gets no more. One with a count of 1 is damaged without `dir_nlink`.
+fn counts_down(image: &Image, tree: &super::walk::Tree) {
+    const DIR_NLINK: u32 = 0x20;
+    let with_count = |links| {
+        let mut image = with_links(image, &[("many", links)]);
+        change_superblock(&mut image, |sb| {
+            let features = le32(sb, 0x64) & !DIR_NLINK;
+            put32(sb, 0x64, features);
+        });
+        image
+    };
+    let image = with_count(65_002);
+    let mut life = Life::with_tree(image.clone(), with_model(tree, &image), 721);
+    life.open().unwrap();
+    let many = life.planted_root("many");
+    refused(&mut life, WriteError::TooManyLinks, |life| {
+        life.create((many, b"b"), NewNode::Directory)
+    });
+    life.remove((many, b"old"), Usage::InUse).unwrap();
+    assert_eq!(life.tree().nodes[&many.number.0].links, 65_001);
+    life.create((many, b"file"), NewNode::File).unwrap();
+
+    let image = with_count(1);
+    for node in [NewNode::Directory, NewNode::File] {
+        let mut life = Life::with_tree(image.clone(), with_model(tree, &image), 722);
+        life.open().unwrap();
+        let damage = WriteError::Corrupted(Corruption::Inode(many.number.0));
+        assert_eq!(life.create((many, b"b"), node), Err(damage));
+    }
+}
+
+/// Another parent changes the content of a directory, and another name does not.
+#[test]
+fn a_directory_with_journaled_data_keeps_its_parent() {
+    const JOURNAL_DATA: u32 = 0x4000;
+    let mut life = opened(volume("list-1k"), 724);
+    let root = life.root();
+    for name in [b"d", b"e"] {
+        life.create((root, name), NewNode::Directory).unwrap();
+    }
+    life.unmount().unwrap();
+    let mut image = life.drive.image().flatten();
+    let number = number_of(&image, "d");
+    change_record(&mut image, number, |record| {
+        put32(record, 0x20, le32(record, 0x20) | JOURNAL_DATA);
+    });
+    let mut life = opened(image, 725);
+    let other = life.planted_root("e");
+    let unsupported = WriteError::Unsupported(Unsupported::InodeFlags(JOURNAL_DATA));
+    refused(&mut life, unsupported, |life| {
+        life.rename([(root, b"d"), (other, b"d")], Usage::InUse)
+    });
+    life.rename([(root, b"d"), (root, b"f")], Usage::InUse)
+        .unwrap();
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+}
+
+/// The inode counts whole blocks and not sectors.
+#[test]
+fn a_directory_that_counts_blocks_grows() {
+    let mut life = opened(volume("list-1k"), 726);
+    let root = life.root();
+    life.create((root, b"d"), NewNode::Directory).unwrap();
+    life.unmount().unwrap();
+    let mut image = life.drive.image().flatten();
+    let number = number_of(&image, "d");
+    change_record(&mut image, number, |record| {
+        put32(record, 0x20, le32(record, 0x20) | HUGE);
+        put32(record, 0x1c, 1);
+    });
+    let mut life = opened(image, 727);
+    let [d, file] = ["d", "empty"].map(|name| life.planted_root(name));
+    for number in 0..4 {
+        life.link((d, &long_name(number)), file).unwrap();
+    }
+    assert_eq!(life.tree().nodes[&d.number.0].size, 2048);
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+}
+
+/// A full block has no room for the new name, even without the old one.
+#[test]
+fn a_longer_name_makes_a_directory_grow() {
+    for old in [&b"a"[..], b"b"] {
+        let mut life = opened(volume("list-1k"), 723);
+        let root = life.root();
+        let d = life.create((root, b"d"), NewNode::Directory).unwrap();
+        for name in [b"a", b"b"] {
+            life.create((d, name), NewNode::File).unwrap();
+        }
+        let file = life.planted_root("empty");
+        for number in 0..3 {
+            life.link((d, &long_name(number)), file).unwrap();
+        }
+        let id = life.at((d, old)).unwrap();
+        let free = |life: &Life| life.volume.as_ref().unwrap().stats().free_blocks;
+        let before = free(&life);
+        life.rename([(d, old), (d, &long_name(9))], Usage::InUse)
+            .unwrap();
+        assert_eq!(free(&life), before - 1);
+        assert_eq!(life.at((d, &long_name(9))), Some(id));
+        life.list(d).unwrap();
         life.unmount().unwrap();
         assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
     }
@@ -757,11 +889,17 @@ fn a_directory_uses_a_block_behind_its_end() {
         let file = life.planted_root("empty");
         let free = |life: &Life| life.volume.as_ref().unwrap().stats().free_blocks;
         let before = free(&life);
-        for number in 0..5 {
+        // The block is not free, so the reserve does not matter.
+        let reserved = life.volume.as_ref().unwrap().reserved_blocks;
+        life.volume.as_mut().unwrap().reserved_blocks = before + 1;
+        for number in 0..6 {
             life.link((d, &long_name(number)), file).unwrap();
         }
         assert_eq!(free(&life), before);
-        life.link((d, &long_name(5)), file).unwrap();
+        refused(&mut life, WriteError::NoSpace, |life| {
+            life.link((d, &long_name(6)), file)
+        });
+        life.volume.as_mut().unwrap().reserved_blocks = reserved;
         life.link((d, &long_name(6)), file).unwrap();
         assert_eq!(free(&life), before - 1);
         life.list(d).unwrap();
@@ -769,6 +907,53 @@ fn a_directory_uses_a_block_behind_its_end() {
         life.unmount().unwrap();
         assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
     }
+}
+
+/// The root of the tree has four entries, and the last one has two unwritten
+/// blocks behind the end. To use one takes a node, and that can come from the
+/// reserve.
+#[test]
+fn a_node_for_a_block_behind_the_end_can_take_the_reserve() {
+    let mut life = opened(volume("list-1k"), 728);
+    let root = life.root();
+    let d = life.create((root, b"d"), NewNode::Directory).unwrap();
+    life.unmount().unwrap();
+    let mut image = life.drive.image().flatten();
+    let layout = Layout::read(&image);
+    let free = free_blocks(&image);
+    let start = layout.blocks_of(&image, d.number.0)[0] + 1;
+    let far: Vec<_> = free
+        .windows(2)
+        .filter(|pair| pair[0] > start && pair[1] == pair[0] + 1)
+        .step_by(3)
+        .take(3)
+        .map(|pair| pair[0])
+        .collect();
+    change_record(&mut image, d.number.0, |record| {
+        put16(record, 0x2a, 4);
+        for (index, (&block, length)) in far.iter().zip([32769, 32769, 32770]).enumerate() {
+            let entry = 0x28 + 24 + 12 * index;
+            put32(record, entry, 1 + u32::try_from(index).unwrap());
+            put16(record, entry + 4, length);
+            put16(record, entry + 6, 0);
+            put32(record, entry + 8, u32::try_from(block).unwrap());
+        }
+        let units = u32::try_from(layout.block / 512 * 5).unwrap();
+        put32(record, 0x1c, units);
+    });
+    settle(&mut image);
+
+    let mut life = opened(image.flatten(), 729);
+    let file = life.planted_root("empty");
+    let free = |life: &Life| life.volume.as_ref().unwrap().stats().free_blocks;
+    let before = free(&life);
+    life.volume.as_mut().unwrap().reserved_blocks = before + 1;
+    for number in 0..10 {
+        life.link((d, &long_name(number)), file).unwrap();
+    }
+    assert_eq!(free(&life), before - 1);
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
 }
 
 /// A file without a name takes none, and neither does a directory.

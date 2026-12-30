@@ -95,6 +95,11 @@ fn fills(name: &str, capacity: usize) {
     assert_eq!(life.orphans.len(), capacity);
     let more = next();
     refuses(&mut life, |life| life.unlink(more, Usage::Unused).map(drop));
+    let directory = life.lost_found();
+    let names = [refused, more].map(|name| (directory, name.as_bytes()));
+    refuses(&mut life, |life| {
+        life.rename(names, Usage::Unused).map(drop)
+    });
 
     // The place that a removal frees is the next one that is taken.
     assert_eq!(life.release(last), Ok(Progress::Done));

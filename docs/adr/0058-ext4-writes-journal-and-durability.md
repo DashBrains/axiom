@@ -471,7 +471,8 @@ A scan ends when
 
 - a change used it and succeeded, or the caller calls `end_scan`, which it must do for every other scan;
 - a 65th scan starts and takes the place that was idle longest;
-- its directory changed or was removed, or for ancestry any directory got another parent.
+- its directory changed, was removed, or lost blocks in `release`, or for ancestry any directory got
+  another parent.
 
 An ended number gives `Stale`. A change without a scan that it needs, or with one that is not complete or
 had another question, gives `WrongScan`. It ends no scan if it fails. A scan that finds damage gives
@@ -507,7 +508,8 @@ change that uses it gives `Indexed`.
 - **Create.** Inode, first block if needed, entry, and counters in one operation.
 - **Hard link.** Not for a directory or a file without a name, and at most 65,000 links.
 - **Directory links.** 2 plus the subdirectories. Above 65,000, 1 with `dir_nlink`, else `TooManyLinks`.
-  A value of 1 stays.
+  A value of 1 stays. A higher count of another system goes down as usual, and one below 2 without
+  `dir_nlink` is `Corrupted`.
 - **Remove a directory.** Needs an `Empty` scan. The parent loses a link. If `..` does not name the parent,
   or the link count is neither 2 nor 1, the directory is `Corrupted`.
 - **Rename.** One operation. It replaces an entry by changing its inode number and type in place. Two
