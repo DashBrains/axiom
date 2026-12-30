@@ -858,6 +858,39 @@ of them. It protects inode 8 and the addresses needed to find the journal. Its
 overlay validates the primary superblock, group descriptors, and orphan file in
 the state that replay would leave them.
 
+## Writing ext4
+
+Established with ADR 0058, for a writer that no service uses yet. The crash
+tests of the `ext4` crate cut the power at every write and flush of a mix of
+calls. They fail when one of these rules is broken in the way that the tests
+plant.
+
+- **V21. Metadata goes home only from the log.** A block outside the journal
+  is written only while a mount would find the same bytes in a durable
+  transaction. This holds for the superblock too. Its recovery flag and
+  `orphan_present` always change together.
+- **V22. A commit has two flushes.** The first makes the images durable before
+  the commit block is written, and the second makes the commit block durable.
+  The log is emptied only after the home blocks are durable.
+- **V23. No log takes an older record.** Each header that empties the log has a
+  UUID that no earlier log had, because its counter rises by one. A block of
+  the log is written once under one UUID, except by the flag transaction. The
+  last value of the counter is kept for the unmount. A volume that has no other
+  value left takes no change before it is mounted again.
+- **V24. A failure stops all writes.** After a failed write or flush, or a
+  request that lost earlier writes, the volume is frozen. It repeats nothing,
+  writes nothing, and every change and `sync` fails. Reads go on. A read that
+  fails without a loss changes nothing. Damaged metadata also freezes the
+  volume. If the device works, the log has the earlier changes and the mark for
+  errors then. Else the call reports the failure of the device.
+- **V25. A refused volume is unchanged.** All checks and allocations come
+  before the first write, and they see the volume as it will be after the
+  replay. After the first write only the device can fail. A mount can stop
+  between any two writes and be repeated.
+- **V26. Changes use fixed memory.** One operation changes at most 48 blocks,
+  one transaction has at most 128, and at most 256 wait in memory. The mount
+  allocates the buffers for all of them. A change allocates nothing.
+
 ## Channels
 
 Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The

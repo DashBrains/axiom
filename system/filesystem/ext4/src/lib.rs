@@ -16,14 +16,25 @@ mod extent;
 mod features;
 mod geometry;
 mod inode;
-// The recovery planner has no production caller until the write path is wired.
+// Only the private writer uses the journal.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "private recovery planner exercised by unit tests")
+    expect(dead_code, reason = "private, and exercised by unit tests")
 )]
 mod journal;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "private, and exercised by unit tests")
+)]
+mod mistake;
 mod superblock;
 mod volume;
+// Private until it has every operation, so its tests are unit tests.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "private, and exercised by unit tests")
+)]
+mod writer;
 
 pub use attribute::{AttributeAt, AttributeName, AttributePosition, AttributeStep};
 pub use directory::{DirEntry, DirPosition, DirStep, Lookup, LookupQuery};

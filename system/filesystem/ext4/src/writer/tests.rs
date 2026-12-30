@@ -1,0 +1,21 @@
+//! Crash tests of the writer. The device, the walk, the model, and the other
+//! system share no code with the library.
+
+extern crate std;
+
+mod audit;
+mod bytes;
+mod cuts;
+mod directed;
+mod disk;
+mod faults;
+mod files;
+mod foreign;
+mod journal;
+mod life;
+mod mistakes;
+mod recovery;
+mod rules;
+mod simulation;
+mod tools;
+mod walk;

@@ -1093,10 +1093,14 @@ written for Axiom. Alpine needs links, owners and permissions, and existing
 Linux tools can check the result. The [ext4 profile](adr/0056-ext4-feature-profile.md)
 specifies which features the reader accepts and refuses. The library inspects
 volume health and mounts clean volumes for bounded, read-only access to ext4
-metadata and file data. A private recovery planner validates ext4 journal
-transactions and returns the images a replay would apply, as [ADR
-0058](adr/0058-ext4-writes-journal-and-durability.md) decides for the writer. FAT32 and exFAT serve
-removable drives and boot partitions.
+metadata and file data.
+
+A private writer follows [ADR 0058](adr/0058-ext4-writes-journal-and-durability.md). It opens a
+volume that is clean or that Axiom left behind, replays the journal, and takes over a clean volume
+of another system. It changes modes, owners, and times. A change goes to the journal first, and
+`sync` makes it durable. After a failed write or flush the volume stays readable and refuses every
+change until the next mount. The writer cannot create, write, or remove files yet, so no program can
+use it. FAT32 and exFAT serve removable drives and boot partitions.
 
 A native Axiom filesystem can come later. These are the foundational
 properties to consider:

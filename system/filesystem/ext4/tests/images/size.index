@@ -1,3 +1,7 @@
+crash-file-1k.sparse 8388608 444 20548
+crash-file-4k.sparse 8388608 303 44822
+crash-list-1k.sparse 8388608 142 11749
+crash-list-4k.sparse 8388608 131 35687
 dirty-4k.sparse 8388608 41 9423
 frag-2k.sparse 8388608 45 7279
 index-1k.sparse 16777216 380 185907

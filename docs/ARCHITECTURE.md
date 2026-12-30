@@ -265,7 +265,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
   library inspects and mounts ext4 volumes through a read-only device trait.
   Its private `journal/` module identifies pending work, scans committed
-  transactions and checks the resulting block images through an overlay.
+  transactions and checks the resulting block images through an overlay. It
+  also encodes the records that Axiom adds. The private `writer` module owns
+  the device while a volume is writable: changed blocks, the log, the flags in
+  the superblock, and recovery. Its crash tests in `writer/tests/` have their
+  own parser, journal reader, and model.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
   `system/device-manager/pci` owns PCI enumeration and the validation and

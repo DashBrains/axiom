@@ -1,0 +1,159 @@
+use core::fmt;
+
+use crate::journal::Refusal;
+use crate::{Corruption, Error, Unsupported};
+
+/// What froze a volume. Every later change and sync names the first cause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Cause {
+    /// A request failed, or earlier writes may be lost.
+    Device,
+    Corrupted(Corruption),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Device => f.write_str("the ext4 device failed"),
+            Self::Corrupted(cause) => cause.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for Cause {}
+
+/// Why a volume cannot be opened for writing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenError {
+    /// The device cannot make completed writes durable.
+    NoFlush,
+    ReadOnlyDevice,
+    InvalidTime,
+    /// Files wait to be removed or shortened, which needs the operations that
+    /// free blocks.
+    Orphans,
+    Refused(Refusal),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::NoFlush => "the device cannot make ext4 writes durable",
+            Self::ReadOnlyDevice => "the ext4 device is read-only",
+            Self::InvalidTime => "the time does not fit an ext4 volume",
+            Self::Orphans => "unfinished removals on an ext4 volume are not supported",
+            Self::Refused(cause) => return cause.fmt(f),
+        };
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for OpenError {}
+
+impl From<Refusal> for OpenError {
+    fn from(cause: Refusal) -> Self {
+        Self::Refused(cause)
+    }
+}
+
+impl From<Cause> for OpenError {
+    fn from(cause: Cause) -> Self {
+        Self::Refused(match cause {
+            Cause::Device => Refusal::Device,
+            Cause::Corrupted(corruption) => Refusal::Metadata(corruption),
+        })
+    }
+}
+
+/// Why a call on a writable volume failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriteError {
+    /// A read failed and nothing changed, or the volume is frozen now.
+    Device,
+    /// The change was not made. The volume is frozen now.
+    Corrupted(Corruption),
+    /// The volume is frozen until it is mounted again.
+    ReadOnly(Cause),
+    /// The log is used up. A clean unmount and a mount renew it.
+    RemountNeeded,
+    /// The handle belongs to another mount.
+    WrongVolume,
+    /// The inode is free, or it holds another file now.
+    Stale,
+    /// The inode is marked as immutable or append-only.
+    Protected,
+    InvalidTime,
+    /// Bits outside the permission and special bits.
+    InvalidMode,
+    Unsupported(Unsupported),
+    /// The mode of an inode with an access list cannot change.
+    AccessList,
+    /// The inode has no room for the complete times.
+    SmallInode,
+    /// The operation needed more blocks than one may change.
+    TooLarge,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Device => "the ext4 device failed",
+            Self::Corrupted(cause) => return cause.fmt(f),
+            Self::ReadOnly(cause) => {
+                return write!(
+                    f,
+                    "the ext4 volume is read-only until the next mount: {cause}"
+                );
+            }
+            Self::RemountNeeded => "the ext4 volume must be mounted again before a change",
+            Self::WrongVolume => "the ext4 handle belongs to another mount",
+            Self::Stale => "the ext4 inode no longer holds this file",
+            Self::Protected => "the ext4 inode is protected from changes",
+            Self::InvalidTime => "the time does not fit an ext4 volume",
+            Self::InvalidMode => "the mode has bits outside the permission bits",
+            Self::Unsupported(cause) => return cause.fmt(f),
+            Self::AccessList => "changing the mode of an ext4 access list is not supported",
+            Self::SmallInode => "the ext4 inode has no room for complete times",
+            Self::TooLarge => "the ext4 change needs too many blocks",
+        };
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for WriteError {}
+
+impl From<Cause> for WriteError {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Device => Self::Device,
+            Cause::Corrupted(corruption) => Self::Corrupted(corruption),
+        }
+    }
+}
+
+impl WriteError {
+    /// An error of the reader for an inode that a handle names.
+    pub(super) fn from_inode_read(error: Error) -> Self {
+        match error {
+            Error::Corrupted(cause) => Self::Corrupted(cause),
+            Error::Unsupported(cause) => Self::Unsupported(cause),
+            Error::NotFound => Self::Stale,
+            Error::WrongVolume => Self::WrongVolume,
+            // Reading an inode by number gives none of the others.
+            Error::Device
+            | Error::NotDirectory
+            | Error::NotFile
+            | Error::NotSymlink
+            | Error::InvalidName
+            | Error::InvalidPosition
+            | Error::BufferTooSmall { .. } => Self::Device,
+        }
+    }
+}
+
+/// A failed unmount. The device holds a volume that a mount recovers.
+#[derive(Debug)]
+pub(crate) struct UnmountError<D> {
+    pub(crate) device: D,
+    pub(crate) error: WriteError,
+}

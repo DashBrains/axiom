@@ -1,17 +1,19 @@
-use crate::descriptor::BitmapQuery;
+use alloc::vec::Vec;
+
 use crate::disk_bytes::Bytes;
 use crate::features::{NEEDS_RECOVERY, ORPHAN_FILE, ORPHAN_PRESENT};
 use crate::geometry::Geometry;
 use crate::inode::InodeLocation;
+use crate::mistake::{Mistake, planted};
 use crate::superblock::Superblock;
 use crate::{BlockRead, Corruption};
 
 use super::locations::{
-    ExtentFile, GroupDescriptor, Groups, InodeRecord, Locations, descriptor_block, inode_record,
-    inode_visible, read_inode,
+    GroupDescriptor, GroupNumbers, Groups, Locations, descriptor_block, inode_record, inode_visible,
 };
-use super::scan::Overlay;
-use super::{JOURNAL_INODE, Refusal, SuperblockState, read_block};
+use super::orphans::CheckedOrphans;
+use super::scan::{Images, Overlay};
+use super::{JOURNAL_INODE, Refusal, SuperblockState, VISITS, read_block};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum RecoveryFlags {
@@ -19,10 +21,23 @@ pub(super) enum RecoveryFlags {
     Clear,
 }
 
+/// What the superblock and the orphan file say after the replay.
+#[derive(Clone, Copy)]
+pub(super) struct Outcome {
+    pub(super) flags: RecoveryFlags,
+    /// True if an entry of either form waits.
+    pub(super) orphans: bool,
+}
+
+pub(super) struct AfterReplay {
+    pub(super) outcome: Outcome,
+    pub(super) orphan_file: Option<Locations>,
+}
+
 pub(super) struct Protected<'a> {
     pub(super) groups: Groups<'a>,
     pub(super) checksum: SuperblockState,
-    pub(super) home: &'a Superblock<'a>,
+    pub(super) home: Superblock<'a>,
     pub(super) inode_location: InodeLocation,
     pub(super) home_inode: &'a [u8],
     pub(super) inode_table: u64,
@@ -32,6 +47,9 @@ pub(super) struct Protected<'a> {
 impl Protected<'_> {
     pub(super) fn check_image(&self, target: u64, bytes: &[u8]) -> Result<(), Refusal> {
         let geo = &self.groups.sb.geometry;
+        if planted(Mistake::LogMovesJournal) {
+            return Ok(());
+        }
         if !(geo.first_data_block..geo.block_count).contains(&target)
             || self.locations.protect(target)
         {
@@ -55,7 +73,7 @@ impl Protected<'_> {
 
         if target == geo.first_data_block {
             let image = superblock_in(bytes, geo)?;
-            if !same_identity(self.home, &image) {
+            if !same_identity(&self.home, &image) {
                 return Err(Refusal::Corrupted);
             }
         }
@@ -63,15 +81,16 @@ impl Protected<'_> {
         Ok(())
     }
 
-    pub(super) fn after_replay(
+    /// Checks the superblock as it will be after the replay. Also returns the
+    /// inode number of the orphan file, if there is one.
+    pub(super) fn superblock_after_replay(
         &self,
-        overlay: &mut Overlay<'_, impl BlockRead>,
-        block: &mut [u8],
-    ) -> Result<RecoveryFlags, Refusal> {
+        images: &Images,
+    ) -> Result<(Outcome, Option<u32>), Refusal> {
         let sb = self.groups.sb;
         let torn = self.checksum == SuperblockState::Torn;
         let geo = &sb.geometry;
-        let image = match overlay.images.get(geo.first_data_block) {
+        let image = match images.get(geo.first_data_block) {
             Some(bytes) => superblock_in(bytes, geo)?,
             None if torn => return Err(Refusal::Corrupted),
             None => Superblock(self.home.0),
@@ -83,37 +102,75 @@ impl Protected<'_> {
         if state & 2 != 0 {
             return Err(Refusal::HasErrors);
         }
-        if state & 4 != 0 {
+        if state & 4 != 0 && !planted(Mistake::StateBitIsClean) {
             return Err(Refusal::NeedsRecovery);
         }
         if !image.checksum_matches()
-            || (has_orphan_file && orphan_present != needs_recovery)
+            || orphan_present != (has_orphan_file && needs_recovery)
             || (has_orphan_file && image.le32::<0xe8>() != 0)
         {
             return Err(Refusal::Corrupted);
         }
 
-        let orphan = if has_orphan_file {
-            let orphan = orphan_file(
-                overlay,
-                OrphanFile {
-                    groups: self.groups,
-                    number: image.le32::<0x280>(),
-                },
-                block,
-            )?;
-            if orphan.overlaps(self.locations) {
+        let orphans = image.le32::<0xe8>() != 0;
+        let flags = if needs_recovery || orphan_present {
+            RecoveryFlags::Set
+        } else {
+            if state & 1 == 0 || orphans {
                 return Err(Refusal::Corrupted);
             }
-            Some(orphan)
-        } else {
-            None
+            RecoveryFlags::Clear
         };
+        let outcome = Outcome { flags, orphans };
+        let number = image.le32::<0x280>();
 
+        Ok((outcome, has_orphan_file.then_some(number)))
+    }
+
+    /// Adds what the orphan file holds to the outcome.
+    pub(super) fn with_orphan_file(
+        &self,
+        outcome: Outcome,
+        file: CheckedOrphans,
+    ) -> Result<AfterReplay, Refusal> {
+        let CheckedOrphans { locations, entries } = file;
+        let left_behind = entries && outcome.flags == RecoveryFlags::Clear;
+        if left_behind || locations.overlaps(self.locations) {
+            return Err(Refusal::Corrupted);
+        }
+
+        Ok(AfterReplay {
+            outcome: Outcome {
+                orphans: outcome.orphans || entries,
+                ..outcome
+            },
+            orphan_file: Some(locations),
+        })
+    }
+
+    /// Checks the next group descriptors and adds their numbers. Returns true
+    /// after the last group.
+    pub(super) fn descriptors_after_replay(
+        &self,
+        overlay: &mut Overlay<'_, impl BlockRead>,
+        pass: DescriptorPass<'_>,
+    ) -> Result<bool, Refusal> {
+        let DescriptorPass {
+            after,
+            numbers,
+            block,
+        } = pass;
+        let geo = &self.groups.sb.geometry;
         let mut loaded = None;
-        for group in 0..geo.group_count {
+        let mut visits = 0;
+        let first = u32::try_from(numbers.len()).map_err(|_| Refusal::Corrupted)?;
+        for group in first..geo.group_count {
             let physical = descriptor_block(geo, group);
             if loaded != Some(physical) {
+                if visits == VISITS {
+                    return Ok(false);
+                }
+                visits += 1;
                 read_block(overlay, physical, block)?;
                 loaded = Some(physical);
             }
@@ -123,22 +180,21 @@ impl Protected<'_> {
                 return Err(Refusal::Metadata(Corruption::Descriptor(physical)));
             }
             outside_descriptor(self.locations, geo, &descriptor)?;
-            if let Some(orphan) = &orphan {
+            if let Some(orphan) = &after.orphan_file {
                 outside_descriptor(orphan, geo, &descriptor)?;
             }
+            numbers.push(descriptor.numbers);
         }
 
-        let flags = if needs_recovery || orphan_present {
-            RecoveryFlags::Set
-        } else {
-            if state & 1 == 0 || image.le32::<0xe8>() != 0 {
-                return Err(Refusal::Corrupted);
-            }
-            RecoveryFlags::Clear
-        };
-
-        Ok(flags)
+        Ok(true)
     }
+}
+
+pub(super) struct DescriptorPass<'a> {
+    pub(super) after: &'a AfterReplay,
+    /// The numbers of the groups before the next one, with room for all.
+    pub(super) numbers: &'a mut Vec<GroupNumbers>,
+    pub(super) block: &'a mut [u8],
 }
 
 pub(super) fn outside_descriptor(
@@ -160,82 +216,10 @@ pub(super) fn outside_descriptor(
     Ok(())
 }
 
-struct OrphanFile<'a> {
-    groups: Groups<'a>,
-    number: u32,
-}
-
-fn orphan_file(
-    device: &mut impl BlockRead,
-    file: OrphanFile<'_>,
-    block: &mut [u8],
-) -> Result<Locations, Refusal> {
-    let OrphanFile { groups, number } = file;
-    let sb = groups.sb;
-    let geo = &sb.geometry;
-    let invalid = Refusal::Metadata(Corruption::Inode(number));
-    if !(geo.first_unreserved_inode..=geo.inode_count).contains(&number) {
-        return Err(invalid);
-    }
-
-    let group = (number - 1) / geo.inodes_per_group;
-    let index = (number - 1) % geo.inodes_per_group;
-    read_block(device, descriptor_block(geo, group), block)?;
-    let descriptor = groups.descriptor_at(group, block)?.descriptor;
-    read_block(device, descriptor.inode_bitmap, block)?;
-    let allocated = descriptor
-        .allocated(
-            block,
-            BitmapQuery {
-                checksums: sb.checksums,
-                inodes_per_group: geo.inodes_per_group,
-                index,
-                wide: true,
-                checked: false,
-            },
-        )
-        .map_err(|_| invalid)?;
-    if !allocated {
-        return Err(invalid);
-    }
-
-    let inode = read_inode(
-        device,
-        InodeRecord {
-            sb,
-            descriptor: &descriptor,
-            number,
-        },
-        block,
-    )?;
-    let locations = Locations::read(
-        device,
-        geo,
-        ExtentFile {
-            inode: &inode,
-            max_runs: 512,
-            max_blocks: 512,
-            outside_profile: invalid,
-        },
-    )?;
-    let seed = inode.seed.ok_or(invalid)?;
-    let length = u32::try_from(locations.blocks()).map_err(|_| invalid)?;
-    for logical in 0..length {
-        let physical = locations.physical(logical).ok_or(invalid)?;
-        read_block(device, physical, block)?;
-        let (entries, tail) = block.split_at_checked(block.len() - 8).ok_or(invalid)?;
-        let magic = Bytes(tail).u32(0);
-        let checksum = Bytes(tail).u32(4);
-        let expected = seed.orphan_block(physical, entries);
-        if magic != Some(0x0b10_ca04) || checksum != Some(expected) {
-            return Err(invalid);
-        }
-    }
-
-    Ok(locations)
-}
-
-fn superblock_in<'a>(bytes: &'a [u8], geo: &Geometry) -> Result<Superblock<'a>, Refusal> {
+pub(crate) fn superblock_in<'a>(
+    bytes: &'a [u8],
+    geo: &Geometry,
+) -> Result<Superblock<'a>, Refusal> {
     let offset = if geo.block_size == 1024 { 0 } else { 1024 };
     let record = bytes
         .get(offset..)
@@ -246,6 +230,11 @@ fn superblock_in<'a>(bytes: &'a [u8], geo: &Geometry) -> Result<Superblock<'a>, 
 }
 
 fn same_identity(home: &Superblock<'_>, image: &Superblock<'_>) -> bool {
+    let changing = if home.le32::<0x5c>() & ORPHAN_FILE == 0 {
+        0
+    } else {
+        ORPHAN_PRESENT
+    };
     let equal_fields = [
         0x00..0x08,   // Inode and block counts
         0x14..0x36,   // Block and group geometry, mount identity used by the mark
@@ -267,5 +256,6 @@ fn same_identity(home: &Superblock<'_>, image: &Superblock<'_>) -> bool {
         .all(|field| home.0.get(field.clone()) == image.0.get(field))
         && home.le32::<0x5c>() == image.le32::<0x5c>()
         && home.le32::<0x60>() & !NEEDS_RECOVERY == image.le32::<0x60>() & !NEEDS_RECOVERY
-        && home.le32::<0x64>() & !ORPHAN_PRESENT == image.le32::<0x64>() & !ORPHAN_PRESENT
+        && home.le32::<0x64>() & !changing == image.le32::<0x64>() & !changing
+        && !(planted(Mistake::OrphanFlagIsIdentity) && home.le32::<0x64>() != image.le32::<0x64>())
 }
