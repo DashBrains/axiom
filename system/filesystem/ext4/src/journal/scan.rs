@@ -3,6 +3,7 @@ use core::ops::Range;
 
 use crate::checksum::crc32c;
 use crate::disk_bytes::Bytes;
+use crate::mistake::{Mistake, planted};
 use crate::{BlockRead, DeviceError};
 
 use super::format::{
@@ -12,9 +13,9 @@ use super::format::{
 use super::locations::Locations;
 use super::{Refusal, read_block};
 
-const MAX_TRANSACTION_IMAGES: u32 = 128;
+pub(crate) const MAX_TRANSACTION_IMAGES: u32 = 128;
 const MAX_TRANSACTION_DESCRIPTORS: u32 = 3;
-const MAX_IMAGES: usize = 256;
+pub(crate) const MAX_IMAGES: usize = 256;
 const LOG_VISITS: u32 = 64;
 
 pub(super) struct Scan {
@@ -36,6 +37,11 @@ impl Scan {
             committed_end: 1,
             bad_tags: false,
         }
+    }
+
+    /// The number after the last complete transaction.
+    pub(super) fn next_sequence(&self) -> u32 {
+        self.sequence
     }
 
     /// Returns the first block past the last complete transaction, or asks
@@ -77,7 +83,9 @@ impl Scan {
                     self.descriptors += 1;
                 }
                 Some(COMMIT) => {
-                    if block_checksum(seed, block, 0x10) != be32(block, 0x10) {
+                    if block_checksum(seed, block, 0x10) != be32(block, 0x10)
+                        && !planted(Mistake::IgnoreCommitChecksum)
+                    {
                         return self.finish();
                     }
                     if !has_commit_word(block) {
@@ -180,7 +188,7 @@ impl Replay {
                 {
                     return Err(Refusal::Log);
                 }
-                if tag.escaped {
+                if tag.escaped && !planted(Mistake::IgnoreEscapes) {
                     block
                         .first_chunk_mut::<4>()
                         .ok_or(Refusal::Log)?
@@ -211,9 +219,9 @@ impl Replay {
 }
 
 #[derive(Debug)]
-pub(super) struct Image {
-    pub(super) block: u64,
-    pub(super) bytes: Vec<u8>,
+pub(crate) struct Image {
+    pub(crate) block: u64,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -222,6 +230,7 @@ pub(super) struct Images(Vec<Image>);
 impl Images {
     pub(super) fn insert(&mut self, block: u64, bytes: &[u8]) -> Result<(), Refusal> {
         let index = match self.0.binary_search_by_key(&block, |image| image.block) {
+            Ok(_) if planted(Mistake::IgnoreOrder) => return Ok(()),
             Ok(index) => {
                 let image = self.0.get_mut(index).ok_or(Refusal::Log)?;
                 image.bytes.copy_from_slice(bytes);

@@ -12,7 +12,7 @@ use crate::{BlockRead, Corruption, Inode, InodeNumber, Kind};
 
 use super::{Refusal, read_block};
 
-pub(super) struct Locations {
+pub(crate) struct Locations {
     blocks: u64,
     runs: Vec<ExtentRun>,
     nodes: Vec<u64>,
@@ -86,7 +86,7 @@ impl Locations {
         self.blocks
     }
 
-    pub(super) fn physical(&self, logical: u32) -> Option<u64> {
+    pub(crate) fn physical(&self, logical: u32) -> Option<u64> {
         let logical = u64::from(logical);
         let index = self.runs.partition_point(|run| run.logical.end <= logical);
         let run = self.runs.get(index)?;
@@ -278,18 +278,24 @@ pub(super) struct Groups<'a> {
     pub(super) per_flex: u32,
 }
 
+/// The free counts of one group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GroupNumbers {
+    pub(crate) free_blocks: u32,
+    pub(crate) free_inodes: u32,
+}
+
 pub(super) struct GroupDescriptor {
     pub(super) descriptor: Descriptor,
     pub(super) block: u64,
-    free_blocks: u32,
-    free_inodes: u32,
+    pub(super) numbers: GroupNumbers,
 }
 
 impl GroupDescriptor {
     pub(super) fn check_counts(&self, group: u32, geo: &Geometry) -> Result<(), Refusal> {
         let range = geo.group_range(group);
-        if u64::from(self.free_blocks) > range.end - range.start
-            || self.free_inodes > geo.inodes_per_group
+        if u64::from(self.numbers.free_blocks) > range.end - range.start
+            || self.numbers.free_inodes > geo.inodes_per_group
         {
             return Err(Refusal::Metadata(Corruption::Descriptor(self.block)));
         }
@@ -344,8 +350,10 @@ impl Groups<'_> {
         Ok(GroupDescriptor {
             descriptor,
             block,
-            free_blocks,
-            free_inodes,
+            numbers: GroupNumbers {
+                free_blocks,
+                free_inodes,
+            },
         })
     }
 }

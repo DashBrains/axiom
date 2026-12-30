@@ -15,6 +15,27 @@ const INDEX: &[u8] = include_bytes!("../../tests/images/index-1k.sparse");
 const FOREIGN_V3: &[u8] = include_bytes!("../../tests/images/journal-v3-1k.sparse");
 const DIRTY: &[u8] = include_bytes!("../../tests/images/dirty-4k.sparse");
 
+#[derive(Debug)]
+struct CheckedImages {
+    state: State,
+    images: Vec<Image>,
+}
+
+fn prepare(device: &mut Disk) -> Result<CheckedImages, Refusal> {
+    let mut planner = Planner::new(device)?;
+    loop {
+        match planner.step(device)? {
+            Planning::More(next) => planner = next,
+            Planning::Done(plan) => {
+                return Ok(CheckedImages {
+                    state: plan.state,
+                    images: plan.images,
+                });
+            }
+        }
+    }
+}
+
 struct Disk {
     bytes: Vec<u8>,
     block_size: usize,

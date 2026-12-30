@@ -295,6 +295,8 @@ A commit writes descriptors and images to the log, flushes, writes the commit bl
 data went to its home before that. The first flush is needed. Without the images of a commit block,
 `e2fsck` replays a part and exits with 1 (tested).
 
+A commit without changed blocks writes nothing. No recovery accepts a commit block without images.
+
 A checkpoint commits, writes all changed blocks to their homes, flushes, writes the header with a new
 UUID, start 1, and the number after the last transaction, and flushes. A commit that leaves fewer than
 132 free log blocks is followed by a checkpoint.
@@ -698,6 +700,8 @@ the version.
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
 only with text from a short list of exact lines: for volumes with `orphan_file`, and for the directed
 first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`.
+For a commit block torn across sectors, `e2fsck` prints `Journal transaction <number> was corrupt, replay
+was aborted.` and exits with 0. The files are right, because `sync` had not returned.
 
 **Mistakes that must fail**, each a switch in the test build:
 
