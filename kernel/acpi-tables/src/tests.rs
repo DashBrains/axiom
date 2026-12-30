@@ -9,7 +9,7 @@ use self::captured::{
 use crate::interrupt::{InterruptOverride, IsaRoute};
 use crate::{
     Error, Fadt, IoApic, IoApicRoute, Madt, Mcfg, McfgAllocation, Polarity, RSDP_HEADER_BYTES,
-    RSDP_LEGACY_BYTES, RsdpLegacy, SDT_HEADER_BYTES, SdtHeader, Trigger, Xsdt,
+    RSDP_LEGACY_BYTES, RsdpLegacy, SDT_HEADER_BYTES, SdtHeader, TableSearch, Trigger, Xsdt,
 };
 
 fn rsdp_address(bytes: &[u8]) -> Result<u64, Error> {
@@ -434,6 +434,44 @@ fn first_readable_header_wins_even_when_its_body_is_bad() {
         Fadt::parse(&location.header, &bad_table),
         Err(Error::Checksum)
     );
+}
+
+#[test]
+fn a_search_looks_at_every_entry() {
+    let search = |tables: &[Option<&[u8]>]| {
+        let addresses: Vec<_> = (1..).take(tables.len()).collect();
+        let bytes = xsdt_with(&[&[0], addresses.as_slice()].concat());
+        let read = |address| {
+            let table = tables[usize::try_from(address).unwrap() - 1];
+            table.map(SdtHeader::read).transpose()
+        };
+        let search = xsdt(&bytes).unwrap().find_all(Mcfg::SIGNATURE, read);
+        let TableSearch {
+            first,
+            is_repeated,
+            has_unreadable,
+        } = search.unwrap();
+        (
+            first.map(|location| location.address),
+            is_repeated,
+            has_unreadable,
+        )
+    };
+    let [fadt, mcfg] = [Some(FADT.as_slice()), Some(MCFG.as_slice())];
+
+    assert_eq!(search(&[]), (None, false, false));
+    assert_eq!(search(&[fadt, fadt]), (None, false, false));
+    assert_eq!(search(&[fadt, mcfg]), (Some(2), false, false));
+    assert_eq!(search(&[mcfg, fadt, mcfg]), (Some(1), true, false));
+    assert_eq!(search(&[None, fadt]), (None, false, true));
+    assert_eq!(search(&[None, mcfg]), (Some(2), false, true));
+    assert_eq!(search(&[mcfg, None]), (Some(1), false, true));
+
+    let bytes = xsdt_with(&[1]);
+    let failed = xsdt(&bytes)
+        .unwrap()
+        .find_all(Mcfg::SIGNATURE, |_| Err::<Option<_>, _>("no memory"));
+    assert_eq!(failed, Err("no memory"));
 }
 
 #[test]
@@ -1051,6 +1089,48 @@ fn every_port_field_of_the_fadt_counts() {
 }
 
 #[test]
+fn an_extended_block_has_every_byte_that_an_access_touches() {
+    // The bits, the first of them, the access size, and the length.
+    for (bits, first_bit, access_size, length) in [
+        (8, 0, 0, 1),
+        (8, 8, 0, 2),
+        (8, 1, 1, 2),
+        (255, 255, 0, 64),
+        (8, 0, 2, 2),
+        (8, 0, 3, 4),
+        (8, 0, 4, 8),
+        (8, 0, 5, 8),
+        (8, 0, 255, 8),
+        (0, 0, 3, 4),
+    ] {
+        let mut bytes = sdt(Fadt::SIGNATURE, 268);
+        bytes[116..120].copy_from_slice(&[1, bits, first_bit, access_size]);
+        bytes[120..122].copy_from_slice(&0x5000_u16.to_le_bytes());
+        assert_eq!(
+            ports(&bytes).unwrap(),
+            core::slice::from_ref(&(0x5000..0x5000 + length)),
+            "{bits} bits from {first_bit}, access size {access_size}"
+        );
+    }
+}
+
+#[test]
+fn an_old_address_without_a_length_takes_the_extended_one() {
+    let mut bytes = sdt(Fadt::SIGNATURE, 268);
+    bytes[76..80].copy_from_slice(&0x608_u32.to_le_bytes());
+    let old_only = bytes.clone();
+    bytes[208..210].copy_from_slice(&[1, 32]);
+    bytes[212..214].copy_from_slice(&0x704_u16.to_le_bytes());
+    assert_eq!(ports(&bytes).unwrap(), [0x608..0x60c, 0x704..0x708]);
+
+    // The extended address is empty, or names memory.
+    let error = Err(Error::FadtPortBlock(0x608));
+    assert_eq!(ports(&old_only), error);
+    bytes[208] = 0;
+    assert_eq!(ports(&bytes), error);
+}
+
+#[test]
 fn odd_port_blocks_are_an_error_and_keep_the_timer() {
     let odd = |offset: usize, port: u32, length: u8| {
         let mut bytes = FADT.to_vec();
@@ -1064,7 +1144,9 @@ fn odd_port_blocks_are_an_error_and_keep_the_timer() {
     const GENERAL_EVENTS: usize = 80;
 
     assert_eq!(odd(GENERAL_EVENTS, 0xfff0, 16), Ok(()));
-    for (port, length) in [(0xfff1, 16), (0x1_0000, 1), (u32::MAX, 16), (0x620, 0)] {
+    // The captured table has an extended address, which gives the length.
+    assert_eq!(odd(GENERAL_EVENTS, 0x620, 0), Ok(()));
+    for (port, length) in [(0xfff1, 16), (0x1_0000, 1), (u32::MAX, 16)] {
         assert_eq!(
             odd(GENERAL_EVENTS, port, length),
             Err(Error::FadtPortBlock(u64::from(port))),

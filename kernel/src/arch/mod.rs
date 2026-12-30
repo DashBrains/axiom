@@ -142,15 +142,17 @@ pub(crate) use self::machine::pci_config::PciConfig as ConfigAccess;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::firmware_ranges;
 
-/// The ranges of [`firmware_ranges`]. `None` stands for a table that is
-/// missing, unreadable, or odd, and nothing that depends on it is allowed.
+/// The ranges of [`firmware_ranges`]. `None` stands for a table that cannot
+/// be used, and nothing that depends on it is allowed.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(crate) struct FirmwareRanges {
     /// Memory-mapped configuration space and the interrupt controllers. A
-    /// machine without the table for the first has only the second.
+    /// machine without the table for the first is ordinary and has only the
+    /// second.
     pub(crate) controllers: Option<Vec<Range<u64>>>,
-    /// The I/O ports that the firmware uses itself.
+    /// The I/O ports that the firmware uses itself. `None` also if there is no
+    /// table that names them.
     pub(crate) ports: Option<Vec<Range<u32>>>,
 }
 

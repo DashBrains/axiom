@@ -98,8 +98,9 @@ mod messages {
     pub(super) fn edu() {
         let (function, registers) = fixture(0x1234, 0x11e8, EDU_IRQ_ACK + 4);
         registers.write32(EDU_IRQ_ACK, u32::MAX);
-        messages::verify_missing_msix_leaves_endpoint_quiet(function);
-        let interrupt = messages::enable(function, messages::Mode::Msi).expect("enable EDU MSI");
+        messages::verify_missing_msix_leaves_endpoint_quiet(function.address);
+        let interrupt =
+            messages::enable(function.address, messages::Mode::Msi).expect("enable EDU MSI");
         assert_eq!(interrupt.deliveries(), 0);
 
         for expected in 1..=2 {
@@ -141,7 +142,7 @@ mod messages {
         assert!(registers.read32(ICR) != u32::MAX);
 
         let mut interrupt =
-            messages::enable(function, messages::Mode::Msix).expect("enable e1000e MSI-X");
+            messages::enable(function.address, messages::Mode::Msix).expect("enable e1000e MSI-X");
         assert_eq!(interrupt.deliveries(), 0);
         registers.write32(IVAR, OTHER_VECTOR_ZERO_VALID);
         registers.write32(IMS, OTHER_CAUSE);

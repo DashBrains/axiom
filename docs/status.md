@@ -11,14 +11,16 @@ The boot reads the settings of each function and measures its BARs once, before 
 driver uses one. Decoding is off for these few accesses. The picture on the screen
 stays, because the display reads its own memory. Interrupts are masked meanwhile, so no
 write to the screen is lost. The block and network drivers claim their functions, and a
-second claim fails. The function behind the boot screen belongs to the kernel.
+second claim fails. A reset owns its function until it ends. The function behind the boot
+screen belongs to the kernel.
 
 Changed files:
 
 - `system/device-manager/pci/` measures BARs, takes a survey of a function, checks groups,
   pages, and ports, and has the steps of a reset. The scan says when it was cut. The
   function `bar`, which probed a BAR at any time, is gone.
-- `kernel/acpi-tables/` gives the memory ranges of MCFG and the port blocks of the FADT.
+- `kernel/acpi-tables/` gives the memory ranges of MCFG and the port blocks of the FADT,
+  and can look for a table among all entries of the root table.
 - `kernel/src/devices/registry.rs` and `reset.rs` are new. `mod.rs`, `block.rs`, `net.rs`,
   `virtio.rs`, and `message_interrupts.rs` take functions and ranges from the registry.
 - `kernel/src/arch/` reports the ranges of the firmware tables and gives configuration
@@ -35,19 +37,36 @@ Decisions:
   more.
 - The boot log says `devices: no IOMMU in use`. It says nothing about trusted drivers
   before there are any.
-- A BAR that cannot be measured, on any function, refuses all pages and ports. A host
-  bridge with a used BAR counts as such, because turning it off could stop the machine.
+- A BAR that cannot be measured, on any function, refuses the pages and ports of all other
+  functions. A host bridge with a used BAR counts as such, because turning it off could
+  stop the machine. So does a BAR whose address is no multiple of its size, and a function
+  with an Enhanced Allocation capability.
+- If a function keeps a decoding bit, only its registers of that kind are unknown, and only
+  those with an address.
+- A 64-bit BAR is as large as the lowest address bit that the device takes. Devices can
+  have fixed bits above those that they decode.
 - A machine whose MCFG or FADT cannot be used boots as before. The checks then refuse all
-  pages or all ports.
+  pages or all ports. More than one of either table counts as one that cannot be used. A
+  machine without an MCFG is ordinary, and one without an FADT gives out no ports.
+- RAM, firmware memory, and the screen are never given out. Another reserved range refuses
+  a page only if it does not contain the whole BAR, because some firmware reserves the
+  whole window of the bus.
+- The boot log names the first function whose ranges are not known, with the reason, and
+  says if MCFG or the FADT cannot be used.
+- The waits of a reset end after 103 ticks. A tick that runs 1% fast then leaves the device
+  a full second.
 - If no measured BAR holds the boot screen, the kernel keeps every display function.
 - No dependency was added.
 
 Changed expectations: `boot` also looks for the line about the IOMMU. The `pci` tests use
-the new interface and keep their expected values.
+the new interface and keep their expected values, except for the names of two errors. A
+64-bit BAR in the last slot is `NoUpperHalf` instead of `BadIndex`. A BAR whose address is no
+multiple of its size is refused when it is measured, and not when the MSI-X table is looked
+for.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p pci` passed 58 tests, and `cargo test -p acpi-tables` 34.
+- `cargo test -p pci` passed 74 tests, and `cargo test -p acpi-tables` 37.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
   `kernel/lint-all-cases` and all kernel test features together, and with
   `test-device-reset`, `test-apic`, `test-block`, `test-memory`, and `test-panic` alone.
@@ -55,7 +74,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
   `git diff --check`, `tools/build-image.sh --release`, and `tools/check-vector-use.sh` on
   the release kernel passed.
-- With ports from 48701 up, `device-reset` (35 checks), `boot`, `shell`, `userland`,
+- With ports from 48701 up, `device-reset` (39 checks), `boot`, `shell`, `userland`,
   `block`, `net`, `apic`, `memory`, and `framebuffer-boot` passed in debug, and
   `device-reset` and `boot` in release. The ARM64 `boot` case passed.
 - The other cases and hosted CI were not run.
@@ -68,6 +87,12 @@ Limits:
 - The registry is x86-64 only, because ARM64 does not use PCI yet.
 - No case boots with more than 128 functions, or with an MCFG or FADT that cannot be used.
   Host tests cover the parsers and the checks, but not the code in the kernel between them.
+- A BAR that the firmware itself uses while the system runs is not found, if the memory map
+  reserves a range around it.
+- The size of a resizable BAR is not saved. After a reset that changes it, the kernel keeps
+  the old length. A later step can measure again after the reset.
+- Firmware that works from system management mode can find the decoding of a device off
+  while the boot measures its BARs.
 
 The next step, objects and calls for devices, has not started.
 

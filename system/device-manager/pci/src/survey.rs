@@ -21,6 +21,11 @@ const ROM_ADDRESS: u32 = !0x7ff;
 const CAP_POWER: u8 = 0x01;
 const CAP_EXPRESS: u8 = 0x10;
 const CAP_ADVANCED: u8 = 0x13;
+const CAP_ENHANCED_ALLOCATION: u8 = 0x14;
+/// How long the capability for conventional devices says that it is.
+const ADVANCED_LENGTH: u8 = 6;
+
+const HEADER_CARDBUS: u8 = 2;
 
 /// The measured base address registers of one function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +48,21 @@ impl Bars {
     /// everything behind it. The caller sees to that.
     ///
     /// Two kinds of functions get no write at all. A bridge whose registers
-    /// all read 0 has nothing to measure. A host bridge keeps its decoding,
-    /// because the memory of the machine can lie behind it.
+    /// name no address has nothing to measure. A host bridge keeps its
+    /// decoding, because the memory of the machine can lie behind it.
+    ///
+    /// A function can have a fixed decoding bit. If it is no bridge, then only
+    /// the registers of that kind are unknown, and only those with an address.
     pub fn measure(config: &mut impl ConfigSpace, function: &Function) -> Self {
-        let Some(header) = Header::read(config, function) else {
+        let Some(mut header) = Header::read(config, function) else {
             return Self::unknown(BarError::UnknownHeader);
         };
-        if function.class == CLASS_BRIDGE {
-            if !header.is_in_use(config) {
+        if header.has_enhanced_allocation(config) {
+            return Self::unknown(BarError::EnhancedAllocation);
+        }
+        let is_bridge = function.class == CLASS_BRIDGE;
+        if is_bridge {
+            if !header.is_in_use() {
                 return Self::NONE;
             }
             if function.subclass == SUBCLASS_HOST {
@@ -63,10 +75,11 @@ impl Bars {
         if saved & DECODING != 0 {
             set_command(config, address, saved & !DECODING);
         }
-        let bars = if command(config, address) & DECODING == 0 {
-            header.measure(config)
-        } else {
+        header.fixed = command(config, address) & DECODING;
+        let bars = if is_bridge && header.fixed != 0 {
             Self::unknown(BarError::NotMeasured)
+        } else {
+            header.measure(config)
         };
         if saved & DECODING != 0 {
             set_command(config, address, saved);
@@ -101,6 +114,11 @@ impl Bars {
         self.slots.iter().copied().chain(core::iter::once(self.rom))
     }
 
+    /// Why not all ranges of the function are known, if so.
+    pub fn first_error(&self) -> Option<BarError> {
+        self.all().find_map(Result::err)
+    }
+
     pub(crate) fn rom(&self) -> Result<Bar, BarError> {
         self.rom
     }
@@ -114,13 +132,48 @@ impl Bars {
     }
 }
 
-/// Where a header has its BARs.
+/// The BARs of a header as they are before the measurement.
 struct Header {
     address: Address,
-    /// How many slots from the first one.
+    header_type: u8,
+    /// The registers that hold BARs, from the first one.
+    values: [u32; BAR_COUNT as usize],
+    /// How many of them there are.
     bars: u8,
-    /// The register of the expansion ROM, only if that is enabled.
-    rom: Option<Register>,
+    /// The register of the expansion ROM and its value, only if the ROM is
+    /// enabled.
+    rom: Option<(Register, u32)>,
+    /// The decoding bits that stay on.
+    fixed: u16,
+}
+
+/// A slot in which a BAR begins.
+struct Slot {
+    index: u8,
+    value: u32,
+    /// The value of the next slot, if the BAR has 64 bits and there is one.
+    upper: Option<u32>,
+}
+
+impl Slot {
+    /// Whether the register holds an address, and not only the bits that tell
+    /// its type.
+    fn has_address(&self) -> bool {
+        if self.value & 1 == 1 {
+            self.value & !0x3 != 0
+        } else {
+            self.value & !0xf != 0 || self.upper.is_some_and(|value| value != 0)
+        }
+    }
+
+    /// The command bit that makes the function answer to this BAR.
+    fn decoding(&self) -> u16 {
+        if self.value & 1 == 1 {
+            COMMAND_IO
+        } else {
+            COMMAND_MEMORY
+        }
+    }
 }
 
 impl Header {
@@ -133,44 +186,105 @@ impl Header {
             2 => (1, None),
             _ => return None,
         };
-        let rom = rom.filter(|&register| config.read32(register) & ROM_ENABLE != 0);
+        let mut values = [0; BAR_COUNT as usize];
+        for (index, value) in (0..bars).zip(&mut values) {
+            *value = config.read32(address.register(BAR0 + index * 4));
+        }
+        let rom = rom
+            .map(|register| (register, config.read32(register)))
+            .filter(|(_, value)| value & ROM_ENABLE != 0);
 
-        Some(Self { address, bars, rom })
+        Some(Self {
+            address,
+            header_type: function.header_type,
+            values,
+            bars,
+            rom,
+            fixed: 0,
+        })
     }
 
-    fn bar(&self, index: u8) -> Register {
-        self.address.register(BAR0 + index * 4)
+    /// Whether the function names ranges outside of its BARs.
+    fn has_enhanced_allocation(&self, config: &mut impl ConfigSpace) -> bool {
+        // A CardBus bridge has its list at another place, and the capability
+        // is not defined for it.
+        if self.header_type == HEADER_CARDBUS {
+            return false;
+        }
+        let mut list = [Capability { id: 0, offset: 0 }; MAX_CAPABILITIES];
+        let count = capabilities(config, self.address, &mut list);
+        list.iter()
+            .take(count)
+            .any(|capability| capability.id == CAP_ENHANCED_ALLOCATION)
     }
 
-    fn is_in_use(&self, config: &mut impl ConfigSpace) -> bool {
-        self.rom.is_some() || (0..self.bars).any(|index| config.read32(self.bar(index)) != 0)
+    /// Every slot in which a BAR begins. The upper half of a 64-bit BAR holds
+    /// an address that can look like any BAR, so it is skipped and never
+    /// decoded by itself.
+    fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        let mut values = (0..self.bars).zip(self.values);
+        core::iter::from_fn(move || {
+            let (index, value) = values.next()?;
+            let upper = if is_wide(value) {
+                values.next().map(|(_, upper)| upper)
+            } else {
+                None
+            };
+            Some(Slot {
+                index,
+                value,
+                upper,
+            })
+        })
     }
 
-    /// Probes every BAR and the ROM. Decoding is off.
+    fn is_in_use(&self) -> bool {
+        self.rom_has_address() || self.slots().any(|slot| slot.has_address())
+    }
+
+    fn rom_has_address(&self) -> bool {
+        self.rom.is_some_and(|(_, value)| value & ROM_ADDRESS != 0)
+    }
+
+    /// Probes every BAR and the ROM, except those that the function still
+    /// answers to.
     fn measure(&self, config: &mut impl ConfigSpace) -> Bars {
         let mut bars = Bars::NONE;
-
-        let mut index = 0;
-        while index < self.bars {
-            // The upper half of a 64-bit BAR holds an address that can look
-            // like any BAR, so it is skipped and never decoded by itself.
-            let is_wide = is_wide(config.read32(self.bar(index)));
-            let result = if is_wide && index + 1 >= self.bars {
-                Err(BarError::BadIndex)
-            } else {
-                decode(config, self.address, index)
-            };
-            if let Some(slot) = bars.slots.get_mut(usize::from(index)) {
-                *slot = result;
+        for slot in self.slots() {
+            if let Some(bar) = bars.slots.get_mut(usize::from(slot.index)) {
+                *bar = self.measure_bar(config, &slot);
             }
-            index += if is_wide { 2 } else { 1 };
         }
+        bars.rom = self.measure_rom(config);
 
-        if let Some(register) = self.rom {
-            let (value, mask) = probe_mask(config, register, ROM_ADDRESS);
-            bars.rom = decode_rom(value, mask);
-        }
         bars
+    }
+
+    fn measure_bar(&self, config: &mut impl ConfigSpace, slot: &Slot) -> Result<Bar, BarError> {
+        if is_wide(slot.value) && slot.upper.is_none() {
+            return Err(BarError::NoUpperHalf);
+        }
+        if self.fixed != 0 && !slot.has_address() {
+            return Ok(Bar::None);
+        }
+        if self.fixed & slot.decoding() != 0 {
+            return Err(BarError::NotMeasured);
+        }
+        decode(config, self.address, slot.index)
+    }
+
+    fn measure_rom(&self, config: &mut impl ConfigSpace) -> Result<Bar, BarError> {
+        let Some((register, _)) = self.rom else {
+            return Ok(Bar::None);
+        };
+        if self.fixed != 0 && !self.rom_has_address() {
+            return Ok(Bar::None);
+        }
+        if self.fixed & COMMAND_MEMORY != 0 {
+            return Err(BarError::NotMeasured);
+        }
+        let (value, mask) = probe_mask(config, register, ROM_ADDRESS);
+        decode_rom(value, mask)
     }
 }
 
@@ -290,6 +404,7 @@ impl Survey {
             // Bit 0 announces the pending bit, which the reset waits for.
             find(list, CAP_ADVANCED, 8)
                 .ok()?
+                .filter(|offset| read8(config, address, offset + 2) >= ADVANCED_LENGTH)
                 .filter(|offset| read8(config, address, offset + 3) & 0b11 == 0b11)
                 .map(ResetMethod::Advanced)
         });

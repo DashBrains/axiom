@@ -1,11 +1,12 @@
 //! Conventional PCI message capabilities, validated before programming.
 
 use core::fmt;
+use core::ops::Range;
 
 use crate::{
     Address, BAR_COUNT, Bar, BarError, Bars, CAPABILITIES_POINTER, COMMAND, COMMAND_BUS_MASTER,
-    COMMAND_INTX_DISABLE, COMMAND_MEMORY, ConfigSpace, Function, Register, STATUS_CAPABILITIES,
-    command, low_byte, read8, read16, set_command,
+    COMMAND_INTX_DISABLE, COMMAND_MEMORY, ConfigSpace, Function, PAGE, Register,
+    STATUS_CAPABILITIES, command, low_byte, read8, read16, set_command,
 };
 
 const CAP_MSI: u8 = 0x05;
@@ -341,6 +342,13 @@ pub struct BarRegion {
     pub bytes: usize,
 }
 
+impl BarRegion {
+    fn pages(&self) -> Option<Range<u64>> {
+        let end = self.physical.checked_add(self.bytes as u64)?;
+        Some(self.physical & !(PAGE - 1)..end.checked_next_multiple_of(PAGE)?)
+    }
+}
+
 /// Physical regions an MSI-X capability uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsixLayout {
@@ -371,6 +379,21 @@ pub struct Msix {
     pending: u32,
 }
 
+impl MsixLayout {
+    /// The whole pages to map for the table and for the pending bits. If the
+    /// two share a page, both are the same range, and one mapping is enough.
+    /// `None` if a page ends behind the last address.
+    pub fn pages(&self) -> Option<[Range<u64>; 2]> {
+        let table = self.table.pages()?;
+        let pending = self.pending.pages()?;
+        if table.start < pending.end && pending.start < table.end {
+            let both = table.start.min(pending.start)..table.end.max(pending.end);
+            return Some([both.clone(), both]);
+        }
+        Some([table, pending])
+    }
+}
+
 impl Msix {
     /// Checks both physical ranges against the measured BARs of the function.
     ///
@@ -388,7 +411,7 @@ impl Msix {
             };
 
             let offset = u64::from(field & !7);
-            if base == 0 || !base.is_multiple_of(size) || offset + bytes as u64 > size {
+            if base == 0 || offset + bytes as u64 > size {
                 return Err(MessageError::InvalidBarRegion);
             }
             Ok(BarRegion {

@@ -1719,8 +1719,8 @@ check_case() {
             ;;
         device-reset)
             expect_status "$status_success"
-            expect_lines '^device-reset: .* ok$' 35
-            expect_lines '^test device-reset: 35 checks passed$' 1
+            expect_lines '^device-reset: .* ok$' 39
+            expect_lines '^test device-reset: 39 checks passed$' 1
             ;;
         spawn)
             expect_status "$status_success"

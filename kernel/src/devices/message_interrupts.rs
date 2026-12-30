@@ -1,5 +1,7 @@
 //! Kernel-owned PCI message setup under the configuration lock.
 
+use core::ops::Range;
+
 use pci::{
     BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixSetup, MsixTable,
     Survey,
@@ -8,8 +10,7 @@ use pci::{
 use super::registry::{self, Owner, OwnerError};
 use crate::arch::{self, InterruptMessage, MessageInterrupt, MessageInterruptError};
 use crate::memory::MemoryError;
-use crate::memory::frame::FRAME_SIZE;
-use crate::memory::mmio::{self, MmioRegion};
+use crate::memory::mmio::{self, MmioRange, MmioRegion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
@@ -32,26 +33,80 @@ enum Source {
     Msix(MessageTable),
 }
 
-/// The mapped MSI-X table and pending bits of one function. The registry
-/// makes it once and keeps it.
+/// The mapped pages of the MSI-X table and the pending bits of one function.
+/// The registry keeps them, each from the moment that it is made, so a setup
+/// that fails after the first one leaves nothing that a later one maps again.
+#[derive(Default)]
+pub(super) struct MessageMaps {
+    table: Option<Pages>,
+    /// Pages of the pending bits alone. If they share one with the table,
+    /// `table` holds both.
+    pending: Option<Pages>,
+}
+
+impl MessageMaps {
+    fn message_table(&mut self, survey: &Survey) -> Result<MessageTable, SetupError> {
+        let unusable = SetupError::Pci(MessageError::InvalidBarRegion);
+        let (capability, layout) = survey.msix().ok_or(unusable)?;
+        let [table_pages, pending_pages] = layout.pages().ok_or(unusable)?;
+
+        let shares_pages = table_pages == pending_pages;
+        let table = Pages::map_once(&mut self.table, table_pages)?;
+        let pending = if shares_pages {
+            table
+        } else {
+            Pages::map_once(&mut self.pending, pending_pages)?
+        };
+        Ok(MessageTable {
+            capability,
+            table: table.region(layout.table)?,
+            pending: pending.region(layout.pending)?,
+        })
+    }
+}
+
+/// Mapped pages of device memory.
 #[derive(Clone, Copy)]
-pub(super) struct MessageTable {
+struct Pages {
+    physical: u64,
+    mapping: MmioRange,
+}
+
+impl Pages {
+    fn map(range: Range<u64>) -> Result<Self, SetupError> {
+        let mapping =
+            mmio::map(range.start, range.end - range.start).map_err(SetupError::Memory)?;
+        Ok(Self {
+            physical: range.start,
+            mapping,
+        })
+    }
+
+    /// The pages in `slot`, which are always the same for one function. Maps
+    /// them if that did not happen yet.
+    fn map_once(slot: &mut Option<Self>, range: Range<u64>) -> Result<Self, SetupError> {
+        match slot {
+            Some(pages) => Ok(*pages),
+            None => Ok(*slot.insert(Self::map(range)?)),
+        }
+    }
+
+    fn region(&self, region: BarRegion) -> Result<Region, SetupError> {
+        region
+            .physical
+            .checked_sub(self.physical)
+            .and_then(|offset| self.mapping.region(offset, region.bytes))
+            .map(Region)
+            .ok_or(SetupError::Memory(MemoryError::NotDeviceMemory))
+    }
+}
+
+/// The MSI-X table and pending bits of one function.
+#[derive(Clone, Copy)]
+struct MessageTable {
     capability: Msix,
     table: Region,
     pending: Region,
-}
-
-impl MessageTable {
-    fn map(survey: &Survey) -> Result<Self, SetupError> {
-        let (capability, layout) = survey
-            .msix()
-            .ok_or(SetupError::Pci(MessageError::InvalidBarRegion))?;
-        Ok(Self {
-            capability,
-            table: Region::map(layout.table).map_err(SetupError::Memory)?,
-            pending: Region::map(layout.pending).map_err(SetupError::Memory)?,
-        })
-    }
 }
 
 /// A device's active message source. Disabling it consumes this handle but
@@ -116,22 +171,16 @@ impl DeviceInterrupt {
 /// claimed. The caller has quiesced its device-specific sources and DMA,
 /// and keeps them quiet until this returns successfully. On refusal, an
 /// endpoint's INTx and bus mastering stay off.
-pub(crate) fn enable(function: pci::Function, mode: Mode) -> Result<DeviceInterrupt, SetupError> {
-    let address = function.address;
+pub(crate) fn enable(address: pci::Address, mode: Mode) -> Result<DeviceInterrupt, SetupError> {
     registry::with_device(address, Owner::Kernel, |device| {
         let config = device.config;
-        let capabilities = MessageCapabilities::quiet(config, function).map_err(SetupError::Pci)?;
+        let capabilities =
+            MessageCapabilities::quiet(config, device.survey.function).map_err(SetupError::Pci)?;
         let mut source = match mode {
             Mode::Msi => Source::Msi(capabilities.msi.ok_or(SetupError::MissingCapability)?),
             Mode::Msix => {
                 capabilities.msix.ok_or(SetupError::MissingCapability)?;
-                let table = match *device.message_table {
-                    Some(table) => table,
-                    None => *device
-                        .message_table
-                        .insert(MessageTable::map(device.survey)?),
-                };
-                Source::Msix(table)
+                Source::Msix(device.message_maps.message_table(device.survey)?)
             }
         };
         let binding = arch::message_interrupt().map_err(SetupError::Bind)?;
@@ -162,19 +211,6 @@ pub(crate) fn enable(function: pci::Function, mode: Mode) -> Result<DeviceInterr
 #[derive(Clone, Copy)]
 struct Region(MmioRegion);
 
-impl Region {
-    fn map(region: BarRegion) -> Result<Self, MemoryError> {
-        let page = region.physical & !(FRAME_SIZE - 1);
-        let offset = region.physical - page;
-        let len = offset + region.bytes as u64;
-
-        mmio::map(page, len)?
-            .region(offset, region.bytes)
-            .map(Self)
-            .ok_or(MemoryError::NotDeviceMemory)
-    }
-}
-
 impl MsixTable for Region {
     fn read32(&mut self, offset: usize) -> u32 {
         self.0.read32(offset)
@@ -186,8 +222,7 @@ impl MsixTable for Region {
 }
 
 #[cfg(feature = "test-apic")]
-pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(function: pci::Function) {
-    let address = function.address;
+pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(address: pci::Address) {
     let command_bits = pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE;
 
     // EDU has no DMA request running. Write the opposite command bits so
@@ -204,7 +239,7 @@ pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(function: pci::Function)
     });
     assert_eq!(before, Ok(pci::COMMAND_BUS_MASTER));
     assert!(matches!(
-        enable(function, Mode::Msix),
+        enable(address, Mode::Msix),
         Err(SetupError::MissingCapability)
     ));
 
@@ -241,12 +276,10 @@ pub(crate) fn map_test_registers(
             address,
             bits | pci::COMMAND_MEMORY | pci::COMMAND_INTX_DISABLE,
         );
-        Region::map(BarRegion {
-            physical: base,
-            bytes,
-        })
-        .map(|region| region.0)
-        .map_err(SetupError::Memory)
+        mmio::map(base, bytes as u64)
+            .map_err(SetupError::Memory)?
+            .region(0, bytes)
+            .ok_or(SetupError::Memory(MemoryError::NotDeviceMemory))
     })
     .map_err(SetupError::Owner)?
 }

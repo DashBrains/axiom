@@ -5,14 +5,15 @@
 //! has an I/O BAR as well.
 //!
 //! - **Owners:** the kernel has its disk and the screen, and nobody can claim
-//!   or reset them a second time.
+//!   or reset them a second time. A reset owns its function until it ends.
 //! - **Checks:** the registry knows the ranges of the firmware tables and
 //!   answers for the ranges of real devices.
 //! - **Reset:** it is confirmed, puts the settings back, and clears the
 //!   device. The disk then works as before and has its content.
 //! - **Failure:** a hidden confirmation is a failure and not a time limit.
 //!   A later reset still succeeds.
-//! - **Mappings:** the MSI-X table is mapped once.
+//! - **Mappings:** the MSI-X table is mapped once, in one page with its
+//!   pending bits.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -97,7 +98,7 @@ fn express_capability(address: pci::Address) -> u8 {
 fn finish(reset: &mut DeviceReset) -> (Progress, u64) {
     let start = clock::ticks();
     for _ in 0..1000 {
-        match reset.step().expect("nobody claims the disk meanwhile") {
+        match reset.step().expect("the reset owns the disk") {
             Progress::Working => {}
             Progress::Waiting => {
                 arch::disable_interrupts();
@@ -154,7 +155,7 @@ pub(super) fn run() {
 
     rounds(&mut c, &mut disk, &settings);
     failure(&mut c, &mut disk, &settings);
-    claimed_meanwhile(&mut c, modern);
+    owned_meanwhile(&mut c, modern);
     message_table(&mut c, &mut disk);
 
     let settings = Registers::read(transitional).after_reset();
@@ -327,39 +328,54 @@ fn failure(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
     registry::release(address).expect("release the disk");
 }
 
-fn claimed_meanwhile(c: &mut Checks, address: pci::Address) {
+fn owned_meanwhile(c: &mut Checks, address: pci::Address) {
     let mut reset = DeviceReset::new(address).expect("a reset can start");
     assert_eq!(reset.step(), Ok(Progress::Working));
-    registry::claim(address).expect("claim the disk during its reset");
-    c.check("a reset stops when the kernel claims the function")
-        .equals(reset.step(), Err(OwnerError::Busy));
-    registry::release(address).expect("release the disk");
-    c.check("it goes on when the kernel gives the function up")
+    c.check("nobody can claim a function during its reset")
+        .equals(registry::claim(address), Err(OwnerError::Busy));
+    c.check("it cannot be given out").equals(
+        registry::check_group(address),
+        Err(Refusal::Owner(OwnerError::Busy)),
+    );
+    c.check("a second reset cannot start").equals(
+        DeviceReset::new(address).err(),
+        Some(StartError::Owner(OwnerError::Busy)),
+    );
+    c.check("the reset goes on and is confirmed")
         .equals(finish(&mut reset).0, Progress::Confirmed);
+    c.check("then the function is free")
+        .equals(registry::claim(address), Ok(()));
+    registry::release(address).expect("release the disk");
+
+    let mut dropped = DeviceReset::new(address).expect("a reset can start");
+    for _ in 0..2 {
+        assert_eq!(dropped.step(), Ok(Progress::Working));
+    }
+    drop(dropped);
+    c.check("a reset that is dropped frees it too")
+        .equals(self::reset(address), Progress::Confirmed);
 }
 
 fn message_table(c: &mut Checks, disk: &mut SpareDisk) {
-    let function = find("the modern disk", |function| {
-        function.address == disk.address()
-    });
+    let address = disk.address();
     c.check("messages need an owner").equals(
-        messages::enable(function, Mode::Msix).err(),
+        messages::enable(address, Mode::Msix).err(),
         Some(messages::SetupError::Owner(OwnerError::NotClaimed)),
     );
 
-    registry::claim(function.address).expect("claim the disk");
+    registry::claim(address).expect("claim the disk");
     disk.enable().expect("turn decoding on");
     let (before, _) = mapped_pages();
-    let first = messages::enable(function, Mode::Msix).expect("turn MSI-X on");
+    let first = messages::enable(address, Mode::Msix).expect("turn MSI-X on");
     first.disable().expect("turn MSI-X off");
     let (mapped, _) = mapped_pages();
-    c.check("the first use maps the MSI-X table and its pending bits")
-        .equals(mapped - before, 2);
+    c.check("the first use maps the page of the MSI-X table and its pending bits")
+        .equals(mapped - before, 1);
     for _ in 0..2 {
-        let again = messages::enable(function, Mode::Msix).expect("turn MSI-X on again");
+        let again = messages::enable(address, Mode::Msix).expect("turn MSI-X on again");
         again.disable().expect("turn MSI-X off");
     }
     c.check("later ones take that mapping")
         .equals(mapped_pages().0, mapped);
-    registry::release(function.address).expect("release the disk");
+    registry::release(address).expect("release the disk");
 }

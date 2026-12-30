@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::checks::{
-    GroupRefusal, PageRefusal, PageRequest, Platform, PortRefusal, check_group, check_pages,
-    check_ports,
+    GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, check_group,
+    check_pages, check_ports,
 };
 
 const DRIVEN: Address = Address {
@@ -113,12 +113,31 @@ fn functions_that_cannot_be_reset_or_told_apart_are_refused() {
 
     assert_eq!(after(3, 1 << 16), Err(Header));
     assert_eq!(after(3, 0x80 << 16), Err(SeveralFunctions));
-    assert_eq!(after(0xa4 / 4, 3), Err(Power));
+    for state in [1, 2, 3] {
+        assert_eq!(after(0xa4 / 4, state), Err(Power), "D{state}");
+    }
     assert_eq!(after(0x44 / 4, 0), Err(NoReset));
     assert_eq!(after(0x80 / 4, 0xa0_09), Err(NoMsix));
     // The table's BAR without an address, and a table outside of its BAR.
     assert_eq!(after(5, 0), Err(NoMsix));
     assert_eq!(after(0x84 / 4, 0x4000 | 1), Err(NoMsix));
+    // Without the capability, a function is always at full power. One that is
+    // there twice, or cut at the end of configuration space, says nothing.
+    assert_eq!(after(0xa0 / 4, 0x09), Ok(()));
+    assert_eq!(
+        group_after(|disk| {
+            disk.regs[0xa0 / 4] = 0xb0_01;
+            disk.regs[0xb0 / 4] = 0x01;
+        }),
+        Err(Power)
+    );
+    for (offset, expected) in [(0xf8_u8, Ok(())), (0xfc, Err(Power))] {
+        let result = group_after(|disk| {
+            disk.regs[0x80 / 4] = 0x0001_0011 | u32::from(offset) << 8;
+            disk.regs[usize::from(offset / 4)] = 0x01;
+        });
+        assert_eq!(result, expected, "capability at {offset:#x}");
+    }
     // A loop in the list: nothing that it names counts.
     assert_eq!(after(0xa0 / 4, 0x40_01), Err(Power));
 }
@@ -144,7 +163,7 @@ fn a_function_beside_another_one_is_refused_in_both_places() {
 /// The machine around the disk in the page checks.
 struct Machine {
     config: FakeConfig,
-    memory: Vec<Range<u64>>,
+    memory: Vec<Occupied>,
     controllers: Option<Vec<Range<u64>>>,
 }
 
@@ -154,7 +173,10 @@ impl Machine {
         disk(&mut config);
         Self {
             config,
-            memory: Vec::from([0..0xa_0000, 0x10_0000..0x1000_0000]),
+            memory: vec![
+                Occupied::Memory(0..0xa_0000),
+                Occupied::Memory(0x10_0000..0x1000_0000),
+            ],
             controllers: Some(vec![0xe000_0000..0xf000_0000, 0xfee0_0000..0xfee0_1000]),
         }
     }
@@ -275,6 +297,16 @@ fn the_message_table_and_its_pending_bits_stay_with_the_kernel() {
     assert_eq!(machine.pages(1, (0x3000, 0x1000)), page(3));
     assert_eq!(machine.pages(1, (0, 0x4000)), Err(MessageTable));
 
+    // The table begins in the middle of a page, and the pending bits too.
+    for (table, pending) in [(0x1800, 0x3000), (0x3000, 0x1ff8)] {
+        let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
+        disk.regs[0x84 / 4] = table | 1;
+        disk.regs[0x88 / 4] = pending | 1;
+        assert_eq!(machine.pages(1, (0, 0x1000)), page(0));
+        assert_eq!(machine.pages(1, (0x1000, 0x1000)), Err(MessageTable));
+        assert_eq!(machine.pages(1, (0x2000, 0x1000)), page(2));
+    }
+
     // A table that ends in the next page: 257 entries are 4,112 bytes.
     let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
     disk.regs[0x80 / 4] = 0x0100_a011;
@@ -359,7 +391,7 @@ fn pages_of_the_platform_are_refused() {
     let page = REGISTERS + 0x1000;
     for range in [page..page + 1, page + 0xfff..page + 0x1000, 0..u64::MAX] {
         let mut machine = Machine::new();
-        machine.memory.push(range.clone());
+        machine.memory.push(Occupied::Memory(range.clone()));
         assert_eq!(machine.registers(), Err(PageRefusal::Reserved));
 
         let mut machine = Machine::new();
@@ -368,10 +400,174 @@ fn pages_of_the_platform_are_refused() {
     }
     for range in [page - 0x1000..page, page + 0x1000..page + 0x2000] {
         let mut machine = Machine::new();
-        machine.memory.push(range.clone());
+        machine.memory.push(Occupied::Memory(range.clone()));
+        machine.memory.push(Occupied::Reserved(range.clone()));
         machine.controllers.as_mut().unwrap().push(range);
         assert!(machine.registers().is_ok());
     }
+
+    // An empty range inside of the page.
+    let mut machine = Machine::new();
+    let empty = page + 0x800..page + 0x800;
+    machine.memory.push(Occupied::Memory(empty.clone()));
+    machine.memory.push(Occupied::Reserved(empty.clone()));
+    machine.controllers.as_mut().unwrap().push(empty);
+    assert!(machine.registers().is_ok());
+}
+
+#[test]
+fn a_reserved_range_around_the_whole_bar_is_the_window_of_the_bus() {
+    let end = REGISTERS + 0x4000;
+    let page = REGISTERS + 0x1000;
+    for (range, is_refused) in [
+        (REGISTERS..end, false),
+        (0xb0_0000_0000..0xd0_0000_0000, false),
+        // It leaves out one byte of the BAR, although not of the page.
+        (REGISTERS + 1..end, true),
+        (REGISTERS..end - 1, true),
+        (page..page + 1, true),
+        // A part of the BAR, but of another page.
+        (REGISTERS..page, false),
+        (page + 0x1000..end, false),
+    ] {
+        let mut machine = Machine::new();
+        machine.memory.push(Occupied::Reserved(range.clone()));
+        assert_eq!(
+            machine.registers() == Err(PageRefusal::Reserved),
+            is_refused,
+            "{range:x?}"
+        );
+
+        // RAM is refused wherever it overlaps, also around the BAR.
+        if range.contains(&page) {
+            machine.memory.push(Occupied::Memory(range));
+            assert_eq!(machine.registers(), Err(PageRefusal::Reserved));
+        }
+    }
+
+    // A BAR of 256 bytes counts up to the end of its page.
+    for (end, is_refused) in [(0x9000_0100, true), (0x9000_1000, false)] {
+        let mut machine = Machine::new();
+        let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
+        disk.regs[6] = 0x9000_0000;
+        disk.bar_sizes[2] = 0x100;
+        machine.memory.push(Occupied::Reserved(0x8800_0000..end));
+        assert_eq!(
+            machine.pages(2, (0, 0x1000)) == Err(PageRefusal::Reserved),
+            is_refused,
+            "{end:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_last_page_that_ends_behind_the_address_space_is_refused() {
+    let mut machine = Machine::new();
+    let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
+    disk.regs[8] = 0xffff_f00c;
+    disk.regs[9] = u32::MAX;
+    disk.bar_sizes[4] = 0x100;
+    assert_eq!(machine.pages(4, (0, 0x1000)), Err(PageRefusal::NoAddress));
+}
+
+#[test]
+fn two_functions_with_the_same_range_get_nothing() {
+    let mut machine = Machine::new();
+    let twin = machine.config.functions[&(1, 0, 0)].clone();
+    machine.config.functions.insert((2, 0, 0), twin);
+
+    let all = surveys(&mut machine.config);
+    assert_eq!(all[0].bars, all[1].bars);
+    assert_eq!(machine.registers(), Err(PageRefusal::OtherFunction));
+    assert_eq!(
+        ports_in(&all, 0, Some(&[])),
+        Err(PortRefusal::OtherFunction)
+    );
+}
+
+#[test]
+fn a_function_without_a_message_table_gets_no_pages() {
+    let mut machine = Machine::new();
+    let disk = machine.config.functions.get_mut(&(1, 0, 0)).unwrap();
+    disk.regs[0x80 / 4] = 0xa0_09;
+    assert_eq!(machine.registers(), Err(PageRefusal::MessageTable));
+}
+
+/// Each step adds a reason that comes earlier than all before it.
+#[test]
+fn the_first_reason_for_a_page_wins() {
+    use PageRefusal::{MessageTable, NoAddress, NoBar, OtherFunction, Range, Reserved};
+    let mut machine = Machine::new();
+    let table = u64::from(TABLE) + 0x1000;
+    let page = (0x1000, 0x1000);
+    let set = |machine: &mut Machine, index: usize, value: u32| {
+        machine.config.functions.get_mut(&(1, 0, 0)).unwrap().regs[index] = value;
+    };
+
+    set(&mut machine, 0x84 / 4, 0x3000 | 1);
+    machine.memory.push(Occupied::Memory(table..table + 0x1000));
+    assert_eq!(machine.pages(1, page), Err(Reserved));
+    let other = machine
+        .config
+        .add(addr(2, 0, 0), ident(0x1234, 1, 0x02_00_00));
+    other.regs[4] = low32(table);
+    other.bar_sizes[0] = 0x1000;
+    assert_eq!(machine.pages(1, page), Err(OtherFunction));
+    set(&mut machine, 0x84 / 4, 0x1000 | 1);
+    assert_eq!(machine.pages(1, page), Err(MessageTable));
+    assert_eq!(machine.pages(1, (0x1000, 0x800)), Err(Range));
+    machine.controllers = None;
+    assert_eq!(
+        machine.pages(1, (0x1000, 0x800)),
+        Err(PageRefusal::UnknownPlatform)
+    );
+    set(&mut machine, 5, 0);
+    assert_eq!(machine.pages(1, (0x1000, 0x800)), Err(NoAddress));
+    assert_eq!(machine.pages(0, (0x1000, 0x800)), Err(NoBar));
+}
+
+#[test]
+fn the_first_reason_for_ports_wins() {
+    use PortRefusal::{NoBar, OtherFunction, Range, Reserved, UnknownPlatform};
+    let mut config = FakeConfig::default();
+    disk(&mut config);
+    let firmware = Some(core::slice::from_ref(&(0x6000..0x6001)));
+    assert_eq!(ports_in(&surveys(&mut config), 0, firmware), Err(Reserved));
+    let other = config.add(addr(2, 0, 0), ident(0x1234, 1, 0x02_00_00));
+    other.regs[4] = 0x6001;
+    other.bar_sizes[0] = 0x20;
+    let all = surveys(&mut config);
+    assert_eq!(ports_in(&all, 0, firmware), Err(OtherFunction));
+    assert_eq!(ports_in(&all, 0, None), Err(UnknownPlatform));
+    config.functions.get_mut(&(1, 0, 0)).unwrap().regs[4] = 0x0f01;
+    let all = surveys(&mut config);
+    assert_eq!(ports_in(&all, 0, None), Err(Range));
+    assert_eq!(ports_in(&all, 1, None), Err(NoBar));
+}
+
+#[test]
+fn the_first_reason_against_a_function_wins() {
+    use GroupRefusal::{Class, Header, NoMsix, NoReset, Power, ScanCut, SeveralFunctions};
+    let mut config = FakeConfig::default();
+    disk(&mut config);
+    for (index, value, expected) in [
+        (0x44 / 4, 0, NoReset),
+        (0x84 / 4, 0x4001, NoMsix),
+        (0xa4 / 4, 3, Power),
+        (3, 0x80 << 16, SeveralFunctions),
+        (2, 0x05_00_00_00, Class),
+        (3, 0x81 << 16, Header),
+    ] {
+        config.functions.get_mut(&(1, 0, 0)).unwrap().regs[index] = value;
+        assert_eq!(
+            check_group(driven(&surveys(&mut config)), WHOLE),
+            Err(expected)
+        );
+    }
+    assert_eq!(
+        check_group(driven(&surveys(&mut config)), Scan { cut: true, ..WHOLE }),
+        Err(ScanCut)
+    );
 }
 
 #[test]

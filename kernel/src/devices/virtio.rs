@@ -55,9 +55,9 @@ pub(crate) enum SetupError {
     Memory(MemoryError),
 }
 
-/// Claims the function for a driver of the kernel, enables it, and maps the
-/// regions that its VirtIO capabilities name. The device-specific region must
-/// hold `device_config` bytes.
+/// Claims the function for a driver of the kernel, maps the regions that its
+/// VirtIO capabilities name, and then enables it. The device-specific region
+/// must hold `device_config` bytes.
 pub(crate) fn claim(
     address: pci::Address,
     device_config: usize,
@@ -72,7 +72,6 @@ pub(crate) fn claim(
 fn regions(device: Device<'_>, device_config: usize) -> Result<Regions<Region>, SetupError> {
     let Device { config, survey, .. } = device;
     let address = survey.function.address;
-    enable_function(config, address);
     let found = find_capabilities(config, address);
 
     let [Some(common), Some(notify), Some(device)] = [CAP_COMMON, CAP_NOTIFY, CAP_DEVICE]
@@ -85,12 +84,15 @@ fn regions(device: Device<'_>, device_config: usize) -> Result<Regions<Region>, 
         survey,
         mapped: [None; pci::BAR_COUNT as usize],
     };
-    Ok(Regions {
+    let regions = Regions {
         common: bars.region(common, virtio_core::common::LENGTH)?,
         notify: bars.region(notify, 2)?,
         notify_multiplier: notify.notify_multiplier,
         device: bars.region(device, device_config)?,
-    })
+    };
+
+    enable_function(config, address);
+    Ok(regions)
 }
 
 /// Enables a function that the kernel has claimed (test kernels).

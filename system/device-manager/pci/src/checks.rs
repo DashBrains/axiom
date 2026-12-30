@@ -5,9 +5,8 @@
 use core::fmt;
 use core::ops::Range;
 
-use crate::{Bar, BarError, Scan, Survey};
+use crate::{Bar, BarError, PAGE, Scan, Survey};
 
-const PAGE: u64 = 4096;
 /// The first port that direct access may include.
 const FIRST_PORT: u32 = 0x1000;
 const PORTS_END: u32 = 0x1_0000;
@@ -95,12 +94,38 @@ pub struct PageRequest {
     pub length: u64,
 }
 
+/// Memory that somebody uses already.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Occupied {
+    /// RAM, memory of the firmware, or the screen. No page of it is given out.
+    Memory(Range<u64>),
+    /// Device memory of the firmware, or a range that it reserves without
+    /// saying why. Some firmware reserves the whole window that holds the BARs
+    /// of all devices, so a range around the whole BAR says nothing about it.
+    /// Any other one refuses the pages that it overlaps.
+    Reserved(Range<u64>),
+}
+
+impl Occupied {
+    /// Whether it refuses `pages`, which belong to the BAR with the pages
+    /// `whole_bar`.
+    fn refuses(&self, pages: &Range<u64>, whole_bar: &Range<u64>) -> bool {
+        match self {
+            Self::Memory(range) => overlaps(pages, range),
+            Self::Reserved(range) => {
+                let is_window = range.start <= whole_bar.start && whole_bar.end <= range.end;
+                overlaps(pages, range) && !is_window
+            }
+        }
+    }
+}
+
 /// Everything that a function must not share registers or ports with.
 #[derive(Clone, Copy, Debug)]
 pub struct Platform<'a, F, M> {
     /// The surveys of all functions. The one in question may be among them.
     pub functions: F,
-    /// RAM, memory of the firmware, and the screen.
+    /// The memory map of the firmware, and the screen.
     pub memory: M,
     /// Memory-mapped configuration space and the interrupt controllers.
     /// `None` if a table that names them cannot be read.
@@ -126,7 +151,7 @@ pub enum PageRefusal {
     /// A part of a BAR of another function, or of any enabled ROM, or a
     /// function has ranges that are not known.
     OtherFunction,
-    /// RAM, firmware memory, the screen, configuration space, or an interrupt
+    /// Memory that is [`Occupied`], configuration space, or an interrupt
     /// controller.
     Reserved,
 }
@@ -159,7 +184,7 @@ pub fn check_pages<'a>(
     platform: Platform<
         '_,
         impl IntoIterator<Item = &'a Survey>,
-        impl IntoIterator<Item = Range<u64>>,
+        impl IntoIterator<Item = Occupied>,
     >,
 ) -> Result<Range<u64>, PageRefusal> {
     let (base, size) = match survey.bars.get(request.bar) {
@@ -172,9 +197,9 @@ pub fn check_pages<'a>(
     if base == 0 || !base.is_multiple_of(PAGE) {
         return Err(PageRefusal::NoAddress);
     }
-    let last_page_end = size
+    let whole_bar = size
         .checked_next_multiple_of(PAGE)
-        .filter(|&pages| base.checked_add(pages).is_some())
+        .and_then(|bytes| Some(base..base.checked_add(bytes)?))
         .ok_or(PageRefusal::NoAddress)?;
     let controllers = platform.controllers.ok_or(PageRefusal::UnknownPlatform)?;
 
@@ -182,7 +207,7 @@ pub fn check_pages<'a>(
     let is_whole = length != 0 && offset.is_multiple_of(PAGE) && length.is_multiple_of(PAGE);
     let end = offset
         .checked_add(length)
-        .filter(|&end| is_whole && end <= last_page_end)
+        .filter(|&end| is_whole && end <= whole_bar.end - base)
         .ok_or(PageRefusal::Range)?;
 
     // The range is whole pages, so what it overlaps shares a page with it.
@@ -203,12 +228,9 @@ pub fn check_pages<'a>(
     if is_shared {
         return Err(PageRefusal::OtherFunction);
     }
-    let is_reserved = platform
-        .memory
-        .into_iter()
-        .chain(controllers.iter().cloned())
-        .any(|range| overlaps(&pages, &range));
-    if is_reserved {
+    let is_controller = controllers.iter().any(|range| overlaps(&pages, range));
+    let mut memory = platform.memory.into_iter();
+    if is_controller || memory.any(|occupied| occupied.refuses(&pages, &whole_bar)) {
         return Err(PageRefusal::Reserved);
     }
 
@@ -295,6 +317,7 @@ fn others<'a>(
         .flat_map(|other| other.bars.all().map(Result::ok))
 }
 
-fn overlaps<T: PartialOrd>(a: &Range<T>, b: &Range<T>) -> bool {
-    a.start < b.end && b.start < a.end
+/// Whether both ranges contain the same address. An empty range has none.
+fn overlaps<T: Ord + Copy>(a: &Range<T>, b: &Range<T>) -> bool {
+    a.start.max(b.start) < a.end.min(b.end)
 }

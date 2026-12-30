@@ -1248,7 +1248,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     named by its capabilities, and each device region must lie inside its BAR.
     MSI-X maps the table and pending bits only after verifying each physical
     range against its memory BAR and checking that the ranges do not overlap.
-    The registry keeps this mapping, so each function has at most one.
+    The registry keeps the mapping, also if the setup fails later, so no page
+    of them is mapped twice. If both share a page, one mapping holds both.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
@@ -1259,7 +1260,8 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     heap.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
-    validated (`pci`). The boot measures each BAR once, before a driver uses
+    validated (`pci`). A BAR whose address is no multiple of its size is not
+    known. The boot measures each BAR once, before a driver uses
     it, and puts every register back. Decoding is off and interrupts are masked
     meanwhile, so no write to the screen is lost. Drivers, checks, and resets
     use these values and never probe a BAR again.
@@ -1338,18 +1340,26 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The registry (`devices/registry.rs`) has one entry for each function of the
     boot scan. A driver of the kernel claims its function before it touches it,
     and a second claim is `Busy`. The kernel keeps a function whose setup
-    failed.
+    failed. A reset owns its function until it ends or is dropped.
   - The function whose BAR holds the boot screen belongs to the kernel from the
     start. If no measured BAR holds the screen, every display function does.
   - The registry has room for 128 functions. If the scan finds more, the boot
     log says so, and no function passes the check for being given out.
-  - The checks of groups, pages, and ports (`pci`) refuse whatever is not known:
-    a BAR of any function that could not be measured, or a firmware table that
-    is there and cannot be used.
+  - The checks of pages and ports (`pci`) refuse whatever is not known. Pages
+    and ports need the ranges of every other function. An unknown BAR of the
+    function itself refuses only that BAR, and an unknown ROM of it every page.
+    Pages also need an MCFG that is absent or can be used, and ports need an
+    FADT that is there and can be used. More than one of a table counts as one
+    that cannot be used. The boot log names the first function and each table.
+  - RAM, firmware memory, and the screen are never given out. A range that the
+    firmware's memory map reserves otherwise refuses a page only if it does not
+    contain the whole BAR.
 - **D10. A reset counts only if the device shows it (ADR 0060).**
-  - Before the reset the kernel writes the saved BARs and turns MSI-X on with
-    every entry masked, and reads both back. The reset is confirmed if both are
-    gone afterward. The command register and a time limit prove nothing.
+  - Before the reset the kernel writes the saved BARs, turns MSI-X on with the
+    mask bit of the whole function, and reads both back. The reset is confirmed
+    if afterward the BAR of the MSI-X table has no address, MSI-X is off, and
+    the command register has no decoding and no bus mastering. The command
+    register alone and a time limit prove nothing.
   - One step of a reset holds `PCI` and never waits. The kernel does not reset a
     function that it owns.
   - Checked by the `pci` host tests against a made-up device and by the

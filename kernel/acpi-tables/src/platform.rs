@@ -114,8 +114,15 @@ impl PortBlocks {
         for block in &BLOCKS {
             let legacy = u32::from_le_bytes(field(bytes, block.legacy)?);
             let [length] = field(bytes, block.length)?;
-            add(port_block(u64::from(legacy), u32::from(length))?);
-            add(extended_block(bytes, block.extended, u32::from(length))?);
+            let extended = extended_block(bytes, block.extended, u32::from(length))?;
+            // Without a length of its own, the old address has that of the
+            // extended one.
+            let length = match (length, extended) {
+                (0, Some((start, end))) => end - start,
+                _ => u32::from(length),
+            };
+            add(port_block(u64::from(legacy), length)?);
+            add(extended);
         }
         for offset in SINGLE_REGISTERS {
             add(extended_block(bytes, offset, 1)?);
@@ -129,19 +136,29 @@ impl PortBlocks {
     }
 }
 
-/// A generic address with at least `minimum` bytes. `None` if the table ends
-/// before it, if it is empty, or if it is not in I/O space.
+/// A generic address with at least `minimum` bytes, and with all that its
+/// bits or one access touch. `None` if the table ends before it, if it is
+/// empty, or if it is not in I/O space.
 fn extended_block(bytes: &[u8], offset: usize, minimum: u32) -> Result<Option<(u32, u32)>, Error> {
     if bytes.len() <= offset {
         return Ok(None);
     }
-    let [space, bits, _, _, address @ ..] = field::<12>(bytes, offset)?;
+    let [space, bits, first_bit, access_size, address @ ..] = field::<12>(bytes, offset)?;
     if space != 1 {
         return Ok(None);
     }
+    let bytes_of_bits = (u32::from(first_bit) + u32::from(bits)).div_ceil(8);
+    // From 1 for a byte to 4 for eight bytes. Higher values are reserved.
+    let bytes_of_access = match access_size {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4.. => 8,
+    };
     port_block(
         u64::from_le_bytes(address),
-        minimum.max(u32::from(bits).div_ceil(8)),
+        minimum.max(bytes_of_bits).max(bytes_of_access),
     )
 }
 

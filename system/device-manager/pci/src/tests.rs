@@ -4,6 +4,7 @@ use super::*;
 
 mod checks;
 mod reset;
+mod screen;
 mod survey;
 
 /// A fake function: 64 config dwords, plus the size of each BAR (0 = none),
@@ -344,7 +345,7 @@ fn malformed_bars_are_rejected() {
     let a = addr(0, 1, 0);
 
     assert_eq!(bar(&mut config, a, 0), Err(BarError::ReservedType));
-    assert_eq!(bar(&mut config, a, 5), Err(BarError::BadIndex));
+    assert_eq!(bar(&mut config, a, 5), Err(BarError::NoUpperHalf));
 
     // A 64-bit BAR whose base + size overflows.
     let function = config.functions.get_mut(&(0, 1, 0)).unwrap();
@@ -769,8 +770,43 @@ mod messages {
         config.write32(register(0x10), 0x8000_1000);
         assert_eq!(
             layout(&msix, &mut config),
-            Err(MessageError::InvalidBarRegion)
+            Err(MessageError::Bar(BarError::BadSize))
         );
+    }
+
+    #[test]
+    fn a_table_and_pending_bits_in_one_page_need_one_mapping() {
+        let pages = |table: (u64, usize), pending: (u64, usize)| {
+            let region = |(physical, bytes)| BarRegion { physical, bytes };
+            MsixLayout {
+                table: region(table),
+                pending: region(pending),
+            }
+            .pages()
+        };
+
+        assert_eq!(
+            pages((0x8000_0000, 0x20), (0x8000_0800, 8)),
+            Some([0x8000_0000..0x8000_1000, 0x8000_0000..0x8000_1000])
+        );
+        // The pending bits lie in the last page of the table, and then in the
+        // first one, with an end of their own in the page before.
+        assert_eq!(
+            pages((0x8000_1800, 0x1100), (0x8000_2ff0, 8)),
+            Some([0x8000_1000..0x8000_3000, 0x8000_1000..0x8000_3000])
+        );
+        assert_eq!(
+            pages((0x8000_1800, 0x1100), (0x8000_0ff0, 0x20)),
+            Some([0x8000_0000..0x8000_3000, 0x8000_0000..0x8000_3000])
+        );
+        assert_eq!(
+            pages((0x8000_1000, 0x1000), (0x8000_2000, 8)),
+            Some([0x8000_1000..0x8000_2000, 0x8000_2000..0x8000_3000])
+        );
+        // The last page of the address space has no end.
+        let last = u64::MAX - 0xfff;
+        assert_eq!(pages((last, 0x20), (0x8000_0000, 8)), None);
+        assert_eq!(pages((0x8000_0000, 0x20), (last, 8)), None);
     }
 
     #[test]

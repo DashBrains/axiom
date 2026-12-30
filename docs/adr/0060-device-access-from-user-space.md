@@ -119,9 +119,9 @@ passes them. `device_assign` also refuses:
   not know who shares a page or a device number. The boot log says so. The registry has room for 128
   functions.
 
-A function that the kernel owns is `Busy`, before any of these checks. The kernel owns the disk and
+A function that has an owner is `Busy`, before any of these checks. The kernel owns the disk and
 the network card that it drives, and the function whose BAR holds the boot screen, so nobody can
-reset the panic screen.
+reset the panic screen. A reset owns its function too, from its start to its end.
 
 ## Registers
 
@@ -143,10 +143,32 @@ kernel checks each page before it makes the object:
 | Holds a part of the MSI-X table or its pending bits | `AccessDenied` |
 | Holds a part of a BAR of another function, bridges included, or of an enabled expansion ROM | `Unsupported` |
 | Overlaps RAM, firmware memory, the screen, memory-mapped configuration space, or an interrupt controller | `Unsupported` |
+| Overlaps device memory or another reserved range of the firmware's memory map that does not contain the whole BAR, up to the end of its last page | `Unsupported` |
 | Behind the end of the BAR, in its last page | Allowed if no row above applies |
 
 Configuration space comes from the MCFG table and the interrupt controllers from the MADT. If a
-table is there but cannot be read, every register range is `Unsupported`.
+table is there but cannot be read, or if there are two MCFG tables, every register range is
+`Unsupported`.
+
+**Reserved ranges.** Some firmware reports the whole window that holds the BARs of all devices as
+reserved, as a [Lenovo laptop does](https://lkml.indiana.edu/2110.0/06876.html). A reserved range
+around the whole BAR therefore refuses nothing. One that cuts into the BAR or into its last page is
+something else in that page. The consequence is that a BAR which the firmware itself uses while the
+system runs is not found by this row.
+
+**Lengths.** The kernel measures every BAR once, at boot, with the decoding of its function off. If
+the ranges of one function are not known, no page of any other function is given out. That is so for
+a function that names its ranges in an Enhanced Allocation capability, for a host bridge with a BAR
+in use, and for registers that the function answers to although its decoding should be off. Two
+limits remain:
+
+- Firmware that works from system management mode can use a controller in the moment in which its
+  decoding is off, for example for a USB keyboard. The kernel cannot prevent that. Every measurement
+  of a BAR has this risk.
+- The size of a resizable BAR is set in the part of configuration space that the kernel does not
+  reach. A reset can bring back another size, and the kernel then keeps the old length. If the new
+  size is smaller, the kernel gives out pages that the device does not answer to. If it is larger,
+  the old address may not fit, and the reset fails. A later step can measure again after the reset.
 
 **What a mapped register can do.** It can do everything the device can do. A driver can start DMA to
 any address, make the device flood the bus, or read a register that never answers. On some machines
@@ -298,7 +320,7 @@ The ratio is no figure for hardware.
 for a BAR that starts below 0x1000, has more than 256 ports, ends above 0xFFFF, or overlaps an I/O
 BAR of another function, a bridge included, or a port block that the firmware's FADT names. The
 blocks are those for power management, general events, the system command, and the reset. If the
-FADT cannot be read, no BAR opens.
+FADT is missing or cannot be read, or if there are two, no BAR opens.
 
 Each CPU has one bitmap of 8,192 bytes and the closing byte of ones that [the manual asks
 for](https://cdrdv2-public.intel.com/929351/253665-093-sdm-vol-1.pdf). The segment limit of the TSS
@@ -364,10 +386,12 @@ or in the capability for conventional devices. It resets one function and nothin
 1. Turn off bus mastering and decoding. Read the command register back.
 2. **Set the witness.** Write the saved BARs, and turn MSI-X on with the function mask set. Read
    both back.
-3. Wait until the device reports no pending transactions, for at most 1 second. Go on in any case.
+3. Wait until the device reports no pending transactions, for about 1 second at most. Go on in any
+   case.
 4. Start the reset and leave the device alone for at least 100 ms. That is 12 ticks, because the
    first one can be nearly over and the tick can run slightly fast.
-5. Read the vendor and device ID until it is the expected one, for at most 1 second.
+5. Read the vendor and device ID until it is the expected one, for about 1 second at most. Both
+   limits are 103 ticks, so that a tick that runs 1% fast does not cut the second short.
 6. **Confirm.** The BAR with the MSI-X table reads address 0, MSI-X is off, and the command register
    has no decoding and no bus mastering. Only the reset can have made the first two changes.
 7. Write the saved BARs and settings back, with decoding and bus mastering off.
@@ -701,7 +725,7 @@ Every case passes after each step, and each step is right without the later ones
 
 | Step | Content | Needs | Files |
 | --- | --- | --- | --- |
-| 1 | The registry: owners, the cut scan, saved settings, BAR lengths, bridge BARs and ROMs, one mapping of each MSI-X table, memory ranges and port blocks of the firmware tables, the boot log line. The pure parts, which are the steps of the reset and the checks of pages, ports, and groups, go into the `pci` crate, where they have host tests. The kernel only drives them. The kernel claims its disk and network card and does not reset them. The test machine gets disks behind root ports. No call. | | `system/device-manager/pci/`, `kernel/acpi-tables/`, new `kernel/src/devices/registry.rs` and `reset.rs`, `devices/mod.rs`, `block.rs`, `net.rs`, `virtio.rs`, `message_interrupts.rs`, `arch/mod.rs`, `arch/x86_64/interrupts.rs`, `interrupts/firmware.rs`, `arch/aarch64/mod.rs`, `tools/check-layout.sh`, `tools/test-serial.sh` |
+| 1 | The registry: owners, the cut scan, saved settings, BAR lengths, bridge BARs and ROMs, one mapping of each MSI-X table, memory ranges and port blocks of the firmware tables, the boot log lines. The pure parts, which are the steps of the reset and the checks of pages, ports, and groups, go into the `pci` crate, where they have host tests. The kernel only drives them. The kernel claims its disk and network card and does not reset them. The test machine gets disks behind root ports. No call. | | `system/device-manager/pci/`, `kernel/acpi-tables/`, new `kernel/src/devices/registry.rs` and `reset.rs`, `devices/mod.rs`, `block.rs`, `net.rs`, `virtio.rs`, `message_interrupts.rs`, `arch/mod.rs`, `arch/x86_64/interrupts.rs`, `interrupts/firmware.rs`, `arch/aarch64/mod.rs`, `tools/check-layout.sh`, `tools/test-serial.sh` |
 | 2a | Root and device objects, `device_info`, `device_assign`, `device_wait`, the first reset on the kernel thread, the stuck state and its second try, the last handle | 1 | `protocols/kernel-abi/`, `runtime/native/`, new `objects/device.rs`, `objects/mod.rs`, `reaper.rs`, `wait.rs`, new `syscall/device.rs`, `syscall/mod.rs`, `process/`, `scheduler/`, `boot/mod.rs`, `tests/` |
 | 2b | `device_start`, `device_stop`, `device_config_read`, the teardown, bus mastering off at a restart. Decoding and bus mastering stay off. | 2a | `objects/device.rs`, `reaper.rs`, `process/mod.rs`, `syscall/device.rs`, `console/shell.rs`, `arch/x86_64/mod.rs` |
 | 3 | `device_memory`, uncached user mappings, their withdrawal. Decoding comes on. | 2b | `memory/`, `kernel/mapping-table/`, `objects/mod.rs`, `address_space.rs`, `arch/x86_64/paging.rs`, `syscall/memory.rs`, `user_memory.rs`, `device.rs` |
@@ -733,7 +757,7 @@ two of them, each behind its own root port and with `disable-legacy=off`, which 
 
 | Case | Check | Change that must fail it | What QEMU cannot show |
 | --- | --- | --- | --- |
-| `device-reset` | The kernel's disk cannot be claimed twice or reset. Two disks that nobody owns are reset. Each reset is confirmed, the settings are back, the disk has forgotten its queue, and it works again with its content. With a hidden confirmation the reset has failed, and a second one succeeds. The MSI-X table is mapped once. | No owner check, a BAR not restored, a time limit taken for a confirmation, or a table mapped at each use | A device that fails, or that shares a page with another one. The host tests cover them. |
+| `device-reset` | The kernel's disk cannot be claimed twice or reset. Two disks that nobody owns are reset. Each reset is confirmed, and the settings are back. The first disk has forgotten its queue, and it works again with its content. Nobody can claim or reset a function during its reset. With a hidden confirmation the reset has failed, and a second one succeeds. The MSI-X table is mapped once, and in one page with its pending bits. | No owner check, a reset without an owner, a BAR not restored, a time limit taken for a confirmation, or a table mapped at each use | A device that fails, or that shares a page with another one. The host tests cover them. |
 | `udev-blk` | The driver writes and reads the second disk with MSI-X while a program uses `/disk`. Afterward the image has the right content. | A pin that gives a wrong address | |
 | `udev-blk` | The disk is slowed, and the driver is killed with a read under way. The kernel fills the freed frames with a pattern at once. After 4 seconds the pattern is unchanged. | Frames free while bus mastering is on | That the reset and the fence are needed. Bus mastering off is enough there. |
 | `udev-blk` | The kernel records each step of the teardown. The release asserts that steps 1 to 5 of the same teardown came before it, once each and in order, with a confirmed reset. | Any step left out or moved | |
@@ -759,8 +783,8 @@ two of them, each behind its own root port and with `disable-legacy=off`, which 
 | `udev-negative` | A hook makes each group of a change one page. `device_stop` runs while a sibling writes to a register, and in the middle of a map and of a protect of BAR 4. In a second run another sibling calls `exit` meanwhile. No entry is left, and step 3 comes after the change has ended. | A withdrawal that does not wait for a change, or that takes an ended process for a stopped one | |
 | `udev-serial` | The first process passes a copy on, and the receiver takes 300 bytes that arrive at once. A second `interrupt_create`, and `port_read` by another process, are refused. The holder ends, and a second one gets the input. A hook sets a kept error bit before that, and the first value does not show it. | A handler that still takes bytes, no owner check, or old error bits | Lost bytes. QEMU holds the sender back. |
 | `udev-serial` | The holder ends with an unread byte in the receiver, put there by the port's own loopback. The test kernel asserts, before interrupts are on again, that the receiver is empty and that the old console has the byte. | No emptying | The dead line. QEMU can raise it again by itself. |
-| Host tests, `pci` crate | The reset against a made-up device and clock: one that ignores it, one with an ID that comes late, one that lost its BARs in a failed try, pending transactions that end late or never, and the tick on which the 100 ms end. | The command register as the only sign, a witness that is not written, 11 ticks, or no wait for the pending bit | |
-| Host tests, `pci` crate | Each row of the page table and each refused group, with made-up functions, bridges, ROMs, and memory ranges, a cut scan, and a set multi-function bit. Pending bits on their own page. BARs of 256 bytes and without an address. A firmware table that cannot be read. I/O BARs of 512 ports, at the end of the range, and on a port block of the firmware. | One of the checks left out | |
+| Host tests, `pci` crate | The reset against a made-up device and clock: one that ignores it, one with an ID that comes late, one that lost its BARs in a failed try, pending transactions that end late or never, and the tick on which the 100 ms end. The MSI-X table in a 32-bit BAR and in one above 4 GiB. | The command register as the only sign, a witness that is not written, the upper half of an address ignored, 11 ticks, or no wait for the pending bit | |
+| Host tests, `pci` crate | Each row of the page table and each refused group, with made-up functions, bridges, ROMs, and memory ranges, a cut scan, and a set multi-function bit. Pending bits on their own page. BARs of 256 bytes and without an address. A firmware table that cannot be read. Reserved ranges around a BAR and across it. Fixed decoding bits, odd addresses and sizes, and Enhanced Allocation. I/O BARs of 512 ports, at the end of the range, and on a port block of the firmware. | One of the checks left out | |
 | Host tests, `kernel-abi` | Both record layouts | A field at another offset | |
 
 **Checked for this record**, with QEMU 11.1.2 and without Axiom code: data under way lands during

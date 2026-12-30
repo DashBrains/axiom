@@ -17,6 +17,8 @@ const MSI: u8 = 0x80;
 const MSIX: u8 = 0xa0;
 const BARS: [u32; 6] = [0x6001, 0x8000_0000, 0, 0, 0xc, 0xc0];
 const CONTROL: u16 = 0x2810;
+/// Device Control after a reset, before the kernel puts it back.
+const CONTROL_AFTER_RESET: u16 = 0x0810;
 
 /// The clock runs 1% fast, so one of its ticks is shorter than 10 ms.
 const TICK: u64 = 9_900;
@@ -44,6 +46,9 @@ impl Time {
 /// What the device does wrong, or late.
 #[derive(Clone, Copy, Default)]
 struct Faults {
+    /// No fault: the MSI-X table lies in BAR 4, whose address is above 4 GiB
+    /// and has only zeros in its lower half.
+    has_high_table: bool,
     ignores_reset: bool,
     ignores_command: bool,
     /// It drops writes to its BARs, always or after its reset.
@@ -90,8 +95,9 @@ impl Device {
         }
         regs[0x80 / 4] = 0x0001_a005; // MSI, on
         regs[0xa0 / 4] = 0x0001_0011;
-        regs[0xa4 / 4] = 1;
-        regs[0xa8 / 4] = 0x801;
+        let table_bar = if faults.has_high_table { 4 } else { 1 };
+        regs[0xa4 / 4] = table_bar;
+        regs[0xa8 / 4] = 0x800 | table_bar;
         Self {
             time: time.clone(),
             regs,
@@ -139,7 +145,7 @@ impl Device {
             self.regs[0xa0 / 4] &= 0x3fff_ffff;
         }
         self.regs[0x80 / 4] &= !(1 << 16);
-        self.regs[0x48 / 4] = 0x2810;
+        self.regs[0x48 / 4] = u32::from(CONTROL_AFTER_RESET);
     }
 
     fn is_pending(&self) -> bool {
@@ -262,12 +268,19 @@ fn run_with(mut device: Device, survey: &Survey, wait: impl Fn(&Time)) -> Outcom
     panic!("the reset does not end");
 }
 
-/// A run that starts at the last moment of a tick.
+/// The last moment of a tick.
+const START: u64 = 5 * TICK - 1;
+
+/// A run that starts at [`START`].
 fn outcome(method: u8, faults: Faults) -> Outcome {
     let time = Time::default();
-    time.0.set(5 * TICK - 1);
+    time.0.set(START);
     let mut device = Device::new(&time, method, faults);
-    let mut healthy = Device::new(&time, method, Faults::default());
+    let healthy = Faults {
+        has_high_table: faults.has_high_table,
+        ..Faults::default()
+    };
+    let mut healthy = Device::new(&time, method, healthy);
     device.time = time;
     let survey = healthy.survey();
     run(device, &survey)
@@ -318,24 +331,33 @@ fn a_device_that_ignores_the_reset_is_not_confirmed() {
 
 #[test]
 fn each_sign_of_the_old_state_counts() {
-    for faults in [
-        Faults {
-            keeps_bars: true,
+    for has_high_table in [false, true] {
+        let device = Faults {
+            has_high_table,
             ..Faults::default()
-        },
-        Faults {
-            keeps_msix: true,
-            ..Faults::default()
-        },
-        Faults {
-            keeps_command: true,
-            ..Faults::default()
-        },
-    ] {
-        assert_eq!(
-            outcome(EXPRESS, faults).result,
-            Progress::Failed(ResetError::NotCleared)
-        );
+        };
+        assert_eq!(outcome(EXPRESS, device).result, Progress::Confirmed);
+
+        for faults in [
+            Faults {
+                keeps_bars: true,
+                ..device
+            },
+            Faults {
+                keeps_msix: true,
+                ..device
+            },
+            Faults {
+                keeps_command: true,
+                ..device
+            },
+        ] {
+            assert_eq!(
+                outcome(EXPRESS, faults).result,
+                Progress::Failed(ResetError::NotCleared),
+                "table above 4 GiB: {has_high_table}"
+            );
+        }
     }
 }
 
@@ -411,7 +433,8 @@ fn a_device_may_come_back_late_but_not_too_late() {
         result, elapsed, ..
     } = outcome(EXPRESS, silence(60_000));
     assert_eq!(result, Progress::Failed(ResetError::NoAnswer));
-    assert!((1_080 * MILLISECOND..1_150 * MILLISECOND).contains(&elapsed));
+    // 100 ms of silence, and then one second.
+    assert!((1_100 * MILLISECOND..1_150 * MILLISECOND).contains(&elapsed));
 }
 
 /// Every wait lasts 5 seconds, longer than each limit.
@@ -447,8 +470,8 @@ fn the_reset_waits_for_transactions_but_not_forever() {
         let never = outcome(method, pending(60_000));
         assert_eq!(never.result, Progress::Confirmed);
         assert!(never.device.was_pending);
-        let began = never.device.reset_at.unwrap();
-        assert!((1_000 * MILLISECOND..1_100 * MILLISECOND).contains(&began));
+        let waited = never.device.reset_at.unwrap() - START;
+        assert!((1_000 * MILLISECOND..1_030 * MILLISECOND).contains(&waited));
     }
 }
 

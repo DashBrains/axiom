@@ -23,20 +23,22 @@
 mod checks;
 mod message;
 mod reset;
+mod screen;
 mod survey;
 
 use core::fmt;
 use core::ops::Range;
 
 pub use checks::{
-    GroupRefusal, PageRefusal, PageRequest, Platform, PortRefusal, check_group, check_pages,
-    check_ports,
+    GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, check_group,
+    check_pages, check_ports,
 };
 pub use message::{
     BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixLayout, MsixSetup,
     MsixTable,
 };
 pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
+pub use screen::Screen;
 pub use survey::{Bars, Settings, Survey};
 
 /// Location of one PCI function.
@@ -91,6 +93,9 @@ pub trait ConfigSpace {
     /// Writes one aligned word at its byte offset, without writing its neighbor.
     fn write16(&mut self, register: Register, value: u16);
 }
+
+/// The size of the pages that registers are mapped in.
+const PAGE: u64 = 4096;
 
 const VENDOR_ID: u8 = 0x00;
 const COMMAND: u8 = 0x04;
@@ -275,27 +280,35 @@ impl Bar {
 /// Why a BAR could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarError {
-    /// Index 6 or more, or a 64-bit BAR starting in the last slot.
+    /// Index 6 or more.
     BadIndex,
+    /// A 64-bit BAR starts in the last slot.
+    NoUpperHalf,
     /// A memory BAR with a reserved type (1 or 3).
     ReservedType,
-    /// The size probe returned an impossible mask, or base + size overflows.
+    /// The size probe returned an impossible mask, the address is no multiple
+    /// of the size, or the end overflows.
     BadSize,
     /// The header has a type whose BARs are not known.
     UnknownHeader,
     /// Measuring needs decoding off, and this function must not lose it or
     /// did not turn it off.
     NotMeasured,
+    /// The function names ranges in an Enhanced Allocation capability, which
+    /// is not read.
+    EnhancedAllocation,
 }
 
 impl fmt::Display for BarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadIndex => f.write_str("no such BAR"),
+            Self::NoUpperHalf => f.write_str("64-bit BAR has no upper half"),
             Self::ReservedType => f.write_str("BAR has a reserved memory type"),
-            Self::BadSize => f.write_str("BAR size is impossible"),
+            Self::BadSize => f.write_str("BAR address or size is impossible"),
             Self::UnknownHeader => f.write_str("header type has unknown BARs"),
             Self::NotMeasured => f.write_str("BAR cannot be measured"),
+            Self::EnhancedAllocation => f.write_str("Enhanced Allocation is not read"),
         }
     }
 }
@@ -363,14 +376,12 @@ fn decode_io(low: &BarDword) -> Result<Bar, BarError> {
         return Ok(Bar::None);
     }
 
+    let base = low.original & !0x3;
     let size = (!mask).wrapping_add(1) & 0xffff;
-    if size == 0 || !size.is_power_of_two() {
+    if !size.is_power_of_two() || !base.is_multiple_of(size) || base.checked_add(size).is_none() {
         return Err(BarError::BadSize);
     }
-    Ok(Bar::Io {
-        base: low.original & !0x3,
-        size,
-    })
+    Ok(Bar::Io { base, size })
 }
 
 fn decode_memory_32(low: &BarDword) -> Result<Bar, BarError> {
@@ -399,19 +410,24 @@ fn decode_memory_64(
         return Ok(Bar::None);
     }
 
+    // A device can have fixed address bits above those that it decodes, so
+    // only the lowest bit that stuck says something about the size.
     check(Bar::Memory {
         base: (u64::from(high_original) << 32) | u64::from(low.original & !0xf),
-        size: (!mask).wrapping_add(1),
+        size: mask.isolate_lowest_one(),
         prefetchable: low.original & 0x8 != 0,
         is_64: true,
     })
 }
 
-/// Refuses a memory BAR whose size is not a power of two or whose end
-/// overflows.
+/// Refuses a memory BAR whose size is not a power of two, whose address is no
+/// multiple of its size, or whose end overflows. A 32-bit BAR that passes ends
+/// at 4 GiB at most, because its size divides that too.
 fn check(bar: Bar) -> Result<Bar, BarError> {
     if let Bar::Memory { base, size, .. } = bar
-        && (size == 0 || !size.is_power_of_two() || base.checked_add(size).is_none())
+        && (!size.is_power_of_two()
+            || !base.is_multiple_of(size)
+            || base.checked_add(size).is_none())
     {
         return Err(BarError::BadSize);
     }

@@ -1,4 +1,4 @@
-//! The function-level reset of a device that the kernel does not own. The
+//! The function-level reset of a device that nobody owns. The
 //! steps are in `pci::Reset`. This module gives them configuration space and
 //! the clock.
 
@@ -16,49 +16,79 @@ const _: () = assert!(
 /// Why a reset cannot start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartError {
-    /// The function does not exist, or the kernel owns it.
+    /// The function does not exist, or it has an owner.
     Owner(OwnerError),
     /// The function has no reset that the kernel can confirm.
     Unsupported,
 }
 
-/// A reset under way. Whoever has it keeps drivers away from the function
-/// until it is confirmed, and longer if it fails.
+/// A reset under way. The function belongs to it until it ends in any way or
+/// is dropped, so nobody can claim the function or start a second reset.
 pub(crate) struct DeviceReset {
-    address: pci::Address,
-    steps: Reset,
+    state: State,
     #[cfg(feature = "test-device-reset")]
     is_hidden: bool,
 }
 
+enum State {
+    Running { steps: Reset, hold: Hold },
+    Ended(Progress),
+}
+
+/// The ownership of a function during its reset.
+struct Hold(pci::Address);
+
+impl Hold {
+    fn take(address: pci::Address) -> Result<Self, OwnerError> {
+        registry::take(address, Owner::Reset)?;
+        Ok(Self(address))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let result = registry::give_up(self.0, Owner::Reset);
+        debug_assert!(result.is_ok(), "only the hold ends its ownership");
+    }
+}
+
 impl DeviceReset {
     pub(crate) fn new(address: pci::Address) -> Result<Self, StartError> {
+        let hold = Hold::take(address).map_err(StartError::Owner)?;
         let steps =
-            registry::with_device(address, Owner::Nobody, |device| Reset::new(device.survey))
+            registry::with_device(address, Owner::Reset, |device| Reset::new(device.survey))
                 .map_err(StartError::Owner)?
                 .ok_or(StartError::Unsupported)?;
 
         Ok(Self {
-            address,
-            steps,
+            state: State::Running { steps, hold },
             #[cfg(feature = "test-device-reset")]
             is_hidden: false,
         })
     }
 
     /// Does one short step under the `PCI` lock and never waits. The caller
-    /// calls again as [`Progress`] says. If the kernel has claimed the
-    /// function meanwhile, nothing happens and the reset cannot go on.
+    /// calls again as [`Progress`] says. The function is free as soon as the
+    /// reset has ended.
     pub(crate) fn step(&mut self) -> Result<Progress, OwnerError> {
-        registry::with_device(self.address, Owner::Nobody, |device| {
+        let (steps, hold) = match &mut self.state {
+            State::Running { steps, hold } => (steps, hold),
+            State::Ended(end) => return Ok(*end),
+        };
+        let progress = registry::with_device(hold.0, Owner::Reset, |device| {
             #[cfg(feature = "test-device-reset")]
             if self.is_hidden {
                 let mut config = hidden::Config::new(device);
-                return self.steps.step(&mut config, clock::ticks);
+                return steps.step(&mut config, clock::ticks);
             }
 
-            self.steps.step(device.config, clock::ticks)
-        })
+            steps.step(device.config, clock::ticks)
+        })?;
+        if matches!(progress, Progress::Confirmed | Progress::Failed(_)) {
+            self.state = State::Ended(progress);
+        }
+
+        Ok(progress)
     }
 
     /// Lets the device look as if MSI-X stayed on through the reset (test

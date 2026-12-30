@@ -13,10 +13,12 @@ use crate::{
 pub const TICKS_PER_SECOND: u32 = 100;
 
 /// A device needs 100 ms after the start of its reset. The first tick can be
-/// nearly over, and the tick can run slightly fast.
-const SILENCE: u64 = LIMIT / 10 + 2;
-/// How long a device may take to finish its transactions, and to answer.
-const LIMIT: u64 = TICKS_PER_SECOND as u64;
+/// nearly over, and the tick can run slightly fast, up to 1%.
+const SILENCE: u64 = SECOND / 10 + 2;
+/// A device may take one second to finish its transactions, and to answer. At
+/// 1% that is more than one tick longer, after the one that is nearly over.
+const LIMIT: u64 = SECOND + 3;
+const SECOND: u64 = TICKS_PER_SECOND as u64;
 
 const ACTIVE: u16 = COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER;
 
