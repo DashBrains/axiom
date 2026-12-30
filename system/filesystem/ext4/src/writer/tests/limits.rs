@@ -4,8 +4,9 @@
 use alloc::vec::Vec;
 
 use super::super::insert::joins;
+use super::super::names::NewNode;
 use super::super::orphans::Usage;
-use super::super::volume::{Handle, Progress, Scope, VolumeStats, Waiting};
+use super::super::volume::{Handle, Progress, SyncScope, VolumeStats, Waiting};
 use super::super::write::{ReadFrom, Reserve, SetSize, WriteAt, WriteStep};
 use super::super::{Cause, WriteError};
 use super::bytes::{Rng, put16, put32};
@@ -97,7 +98,7 @@ fn the_dearest_writes_stay_within_their_credits_and_visits() {
 }
 
 /// All that a refused call must leave as it was, but for its reads.
-fn state(life: &Life) -> (Waiting, VolumeStats, Requests) {
+pub(super) fn state(life: &Life) -> (Waiting, VolumeStats, Requests) {
     let volume = life.volume.as_ref().unwrap();
     let requests = Requests {
         reads: 0,
@@ -282,7 +283,7 @@ fn a_failed_read_leaves_the_file_as_it_was() {
             let end = (11 * life.layout().block + 300) as u64;
             life.shorten_to(life.planted("long1"), end).unwrap();
             while life.go_on(life.planted("long1")).unwrap() == Progress::More {}
-            life.sync(Scope::All).unwrap();
+            life.sync(SyncScope::All).unwrap();
             let before = state(&life);
             life.drive.plan(life.drive.total() + request, Fault::Fails);
             let done = call(&mut life);
@@ -505,7 +506,7 @@ fn a_leaf_in_the_block_of_an_old_leaf_is_new() {
     let id = life.planted_root("empty");
     let middle = (2 * (room - 1) + 2) * block;
     shorten_whole(&mut life, id, middle + 3 * block);
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     life.volume.as_mut().unwrap().checkpoint().unwrap();
     life.write_all(id, (middle as u64, block)).unwrap();
     life.read_bytes(id, (0, middle + 3 * block)).unwrap();
@@ -744,11 +745,17 @@ fn a_read_that_loses_writes_gives_no_bytes() {
     life.open().unwrap();
     let id = life.planted("flat");
     life.write_all(id, (0, 100)).unwrap();
+    let target = [b't'; 100];
+    let link = life
+        .create((life.root(), b"link"), NewNode::Symlink(&target))
+        .unwrap();
+    life.read_link(link, &target).unwrap();
     let volume = life.volume.as_mut().unwrap();
     let damage = Cause::Corrupted(Corruption::Inode(id.number.0));
     volume.reader.device.io.freeze(damage);
     life.read_bytes(id, (0, 100)).unwrap();
     life.drive.plan(life.drive.total(), Fault::SucceedsAndLoses);
     assert_eq!(life.read_bytes(id, (0, 100)), Err(WriteError::Device));
+    assert_eq!(life.read_link(link, &target), Err(WriteError::Device));
     assert!(life.drive.lost());
 }

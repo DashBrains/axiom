@@ -75,10 +75,10 @@ pub enum DirStep {
     End,
 }
 
-struct Entry<'a> {
-    inode: InodeNumber,
-    kind: Kind,
-    name: &'a [u8],
+pub(crate) struct Entry<'a> {
+    pub(crate) inode: InodeNumber,
+    pub(crate) kind: Kind,
+    pub(crate) name: &'a [u8],
 }
 
 impl Entry<'_> {
@@ -95,23 +95,57 @@ impl Entry<'_> {
     }
 }
 
+/// What a position inside a record means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Positions {
+    /// It is invalid. The directory cannot change.
+    Exact,
+    /// The writer joined two records there. The listing goes on with the next.
+    Settled,
+}
+
+/// The first block with room for a new entry.
+pub(crate) struct Room {
+    /// Bytes of the new record.
+    pub(crate) needed: usize,
+    pub(crate) block: Option<u64>,
+}
+
 struct Scan<'a> {
     logical: u64,
     position: usize,
+    positions: Positions,
     name: Option<&'a [u8]>,
 }
 
-struct Directory<'a> {
-    inode: &'a Inode,
-    sb: &'a CheckedSuperblock,
-    blocks: u64,
-    block: u64,
-    checked: bool,
+/// One block of a directory, with what its checks need.
+pub(crate) struct Directory<'a> {
+    pub(crate) inode: &'a Inode,
+    pub(crate) sb: &'a CheckedSuperblock,
+    /// The number of blocks of the directory.
+    pub(crate) blocks: u64,
+    pub(crate) block: u64,
+    /// The checksum is known to be right.
+    pub(crate) checked: bool,
 }
 
-struct Record<'a> {
-    next: usize,
-    entry: Option<Entry<'a>>,
+pub(crate) struct Record<'a> {
+    pub(crate) next: usize,
+    pub(crate) entry: Option<Entry<'a>>,
+}
+
+impl Record<'_> {
+    /// The bytes that the record needs. An unused one needs none.
+    pub(crate) fn used(&self) -> usize {
+        self.entry
+            .as_ref()
+            .map_or(0, |entry| record_bytes(entry.name))
+    }
+}
+
+/// The size of the smallest record for a name.
+pub(crate) fn record_bytes(name: &[u8]) -> usize {
+    8 + name.len().next_multiple_of(4)
 }
 
 fn record<'a>(bytes: &'a [u8], offset: usize, sb: &CheckedSuperblock) -> Option<Record<'a>> {
@@ -133,16 +167,7 @@ fn record<'a>(bytes: &'a [u8], offset: usize, sb: &CheckedSuperblock) -> Option<
     if len == 0 || 8 + len.next_multiple_of(4) > length {
         return None;
     }
-    let kind = match head.byte(7)? {
-        1 => Kind::File,
-        2 => Kind::Directory,
-        3 => Kind::CharacterDevice,
-        4 => Kind::BlockDevice,
-        5 => Kind::Fifo,
-        6 => Kind::Socket,
-        7 => Kind::Symlink,
-        _ => return None,
-    };
+    let kind = kind_of(head.byte(7)?)?;
     let name = head.0.get(8..8 + len)?;
     if !valid_name(name) {
         return None;
@@ -158,7 +183,33 @@ fn record<'a>(bytes: &'a [u8], offset: usize, sb: &CheckedSuperblock) -> Option<
     })
 }
 
-fn valid_name(name: &[u8]) -> bool {
+fn kind_of(code: u8) -> Option<Kind> {
+    Some(match code {
+        1 => Kind::File,
+        2 => Kind::Directory,
+        3 => Kind::CharacterDevice,
+        4 => Kind::BlockDevice,
+        5 => Kind::Fifo,
+        6 => Kind::Socket,
+        7 => Kind::Symlink,
+        _ => return None,
+    })
+}
+
+/// The type of an entry on the disk.
+pub(crate) fn code_of(kind: Kind) -> u8 {
+    match kind {
+        Kind::File => 1,
+        Kind::Directory => 2,
+        Kind::CharacterDevice => 3,
+        Kind::BlockDevice => 4,
+        Kind::Fifo => 5,
+        Kind::Socket => 6,
+        Kind::Symlink => 7,
+    }
+}
+
+pub(crate) fn valid_name(name: &[u8]) -> bool {
     (1..=255).contains(&name.len()) && !name.contains(&b'/') && !name.contains(&0)
 }
 
@@ -175,61 +226,87 @@ fn check_dots(entry: Option<&Entry<'_>>, ordinal: usize, number: InodeNumber) ->
 }
 
 impl Directory<'_> {
-    fn leaf(&self, bytes: &[u8], scan: Scan<'_>) -> Result<Option<(DirEntry, usize)>, Error> {
-        let invalid = Corruption::Directory(self.block);
-        let records = if let Some(seed) = self.inode.seed {
-            let (body, tail) = bytes.split_at_checked(bytes.len() - 12).ok_or(invalid)?;
-            let tail = Bytes(tail);
-            if tail.u32(0) != Some(0)
-                || tail.u16(4) != Some(12)
-                || tail.u16(6) != Some(0xde00)
-                || (!self.checked && tail.u32(8) != Some(seed.block_prefix(body)))
-            {
-                return Err(invalid.into());
-            }
-            body
-        } else {
-            bytes
+    /// The records of a leaf, without the checksum behind them.
+    fn leaf_body<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let Some(seed) = self.inode.seed else {
+            return Some(bytes);
         };
+        let (body, tail) = bytes.split_at_checked(bytes.len().checked_sub(LEAF_TAIL)?)?;
+        let tail = Bytes(tail);
+        let valid = tail.u32(0) == Some(0)
+            && tail.u16(4) == Some(12)
+            && tail.u16(6) == Some(0xde00)
+            && (self.checked || tail.u32(8) == Some(seed.block_prefix(body)));
 
-        let mut boundary = false;
-        let mut found = None;
+        valid.then_some(body)
+    }
+
+    /// Checks a whole leaf, and gives each record with its offset. Returns the
+    /// length of all records.
+    pub(crate) fn each_record<'a>(
+        &self,
+        (bytes, logical): (&'a [u8], u64),
+        mut each: impl FnMut(usize, Record<'a>),
+    ) -> Result<usize, Error> {
+        let invalid = Corruption::Directory(self.block);
+        let records = self.leaf_body(bytes).ok_or(invalid)?;
+
         let mut offset = 0;
-        let mut ordinal = if scan.logical == 0 { 0 } else { 2 };
+        let mut ordinal = if logical == 0 { 0 } else { 2 };
         while offset < records.len() {
             let record = record(records, offset, self.sb).ok_or(invalid)?;
             if !check_dots(record.entry.as_ref(), ordinal, self.inode.id.number) {
                 return Err(invalid.into());
             }
-            if scan.position == offset {
-                boundary = true;
-            }
-            if boundary
-                && found.is_none()
-                && let Some(entry) = record.entry
-                && scan.name.is_none_or(|name| name == entry.name)
-            {
-                let next = if record.next == records.len() {
-                    bytes.len()
-                } else {
-                    record.next
-                };
-                found = Some((entry.owned().ok_or(invalid)?, next));
-            }
-            offset = record.next;
+            let next = record.next;
+            each(offset, record);
+            offset = next;
             ordinal += 1;
         }
         if ordinal < 2 {
             return Err(invalid.into());
         }
-        if !boundary {
-            return Err(Error::InvalidPosition);
-        }
 
-        Ok(found)
+        Ok(records.len())
     }
 
-    fn index_root<'a>(&self, bytes: &'a [u8]) -> Result<IndexRoot<'a>, Error> {
+    fn leaf(
+        &self,
+        bytes: &[u8],
+        (scan, mut room): (&Scan<'_>, Option<&mut Room>),
+    ) -> Result<Option<(DirEntry, usize)>, Error> {
+        let mut reached = false;
+        let mut found = None;
+        let end = self.each_record((bytes, scan.logical), |offset, record| {
+            if let Some(room) = &mut room
+                && record.next - offset - record.used() >= room.needed
+            {
+                room.block.get_or_insert(scan.logical);
+            }
+            reached |= match scan.positions {
+                Positions::Exact => scan.position == offset,
+                Positions::Settled => scan.position <= offset,
+            };
+            if reached
+                && found.is_none()
+                && let Some(entry) = record.entry
+                && scan.name.is_none_or(|name| name == entry.name)
+            {
+                found = Some((entry.owned(), record.next));
+            }
+        })?;
+        if !reached && scan.positions == Positions::Exact {
+            return Err(Error::InvalidPosition);
+        }
+        let Some((entry, next)) = found else {
+            return Ok(None);
+        };
+        let entry = entry.ok_or(Corruption::Directory(self.block))?;
+
+        Ok(Some((entry, if next == end { bytes.len() } else { next })))
+    }
+
+    pub(crate) fn index_root<'a>(&self, bytes: &'a [u8]) -> Result<IndexRoot<'a>, Error> {
         let invalid = Corruption::Directory(self.block);
         let dot = record(bytes, 0, self.sb).ok_or(invalid)?;
         let parent = record(bytes, 12, self.sb).ok_or(invalid)?;
@@ -251,7 +328,7 @@ impl Directory<'_> {
         let index = index_children(
             bytes,
             IndexContext {
-                start: 0x20,
+                start: ROOT_INDEX,
                 seed: self.inode.seed,
                 checked: self.checked,
                 blocks: self.blocks,
@@ -267,7 +344,7 @@ impl Directory<'_> {
         })
     }
 
-    fn interior(&self, bytes: &[u8], position: usize) -> Result<(), Error> {
+    pub(crate) fn interior(&self, bytes: &[u8]) -> Result<(), Error> {
         let invalid = Corruption::Directory(self.block);
         let header = Bytes(bytes);
         if header.u32(0) != Some(0)
@@ -286,29 +363,38 @@ impl Directory<'_> {
             },
         )
         .ok_or(invalid)?;
-        if position != 0 {
-            return Err(Error::InvalidPosition);
-        }
 
         Ok(())
     }
 }
 
-struct IndexRoot<'a> {
+/// Bytes for the checksum at the end of a leaf.
+pub(crate) const LEAF_TAIL: usize = 12;
+/// Where the entries of the index start in its root.
+pub(crate) const ROOT_INDEX: usize = 0x20;
+
+pub(crate) struct IndexRoot<'a> {
     dot: Entry<'a>,
-    parent: Entry<'a>,
+    pub(crate) parent: Entry<'a>,
     levels: u8,
     index: IndexChildren<'a>,
 }
 
 impl IndexRoot<'_> {
-    fn interior(&self, logical: u64) -> bool {
-        self.levels == 1 && self.index.numbers().any(|child| child == logical)
+    /// The blocks between the root and the leaves.
+    pub(crate) fn interiors(&self) -> impl Iterator<Item = u64> {
+        let blocks = if self.levels == 1 { usize::MAX } else { 0 };
+
+        self.index.numbers().take(blocks)
     }
 
-    fn scan(&self, size: usize, scan: Scan<'_>) -> Result<Option<(DirEntry, usize)>, Error> {
-        if !matches!(scan.position, 0 | 12) {
-            return Err(Error::InvalidPosition);
+    fn scan(&self, size: usize, scan: &Scan<'_>) -> Result<Option<(DirEntry, usize)>, Error> {
+        match scan.positions {
+            Positions::Settled if scan.position > 12 => return Ok(None),
+            Positions::Exact if !matches!(scan.position, 0 | 12) => {
+                return Err(Error::InvalidPosition);
+            }
+            Positions::Exact | Positions::Settled => {}
         }
         if scan.position == 0 && scan.name.is_none_or(|name| name == self.dot.name) {
             return Ok(Some((self.dot.owned().ok_or(Error::InvalidPosition)?, 12)));
@@ -343,6 +429,18 @@ impl IndexChildren<'_> {
     }
 }
 
+/// The new checksum of a block of the index, and its place. The entries start at
+/// `start`.
+pub(crate) fn index_checksum(bytes: &[u8], start: usize, seed: InodeSeed) -> Option<(usize, u32)> {
+    let header = Bytes(bytes);
+    let limit = usize::from(header.u16(start)?);
+    let count = usize::from(header.u16(start + 2)?);
+    let tail = start + limit * 8;
+    let used = bytes.get(..start + count * 8)?;
+
+    Some((tail + 4, seed.directory_index(used, &header.array(tail)?)))
+}
+
 fn index_children(bytes: &[u8], context: IndexContext) -> Option<IndexChildren<'_>> {
     let start = context.start;
     let header = Bytes(bytes);
@@ -353,17 +451,15 @@ fn index_children(bytes: &[u8], context: IndexContext) -> Option<IndexChildren<'
         return None;
     }
 
-    let used = start + count * 8;
     if let Some(seed) = context.seed
         && !context.checked
     {
-        let tail = start + limit * 8;
-        let tail = header.array::<8>(tail)?;
-        if Bytes(&tail).u32(4)? != seed.directory_index(bytes.get(..used)?, &tail) {
+        let (place, sum) = index_checksum(bytes, start, seed)?;
+        if header.u32(place)? != sum {
             return None;
         }
     }
-    let children = IndexChildren(bytes.get(start..used)?);
+    let children = IndexChildren(bytes.get(start..start + count * 8)?);
     if children
         .numbers()
         .any(|child| child == 0 || child >= context.blocks)
@@ -392,6 +488,9 @@ impl<D: BlockRead> Volume<D> {
                 DirectoryQuery {
                     from: query.from,
                     name: Some(query.name),
+                    positions: Positions::Exact,
+                    room: None,
+                    budget: &mut Budget::new(),
                 },
             )? {
                 DirStep::Entry { entry, .. } => Lookup::Found(entry),
@@ -408,11 +507,32 @@ impl<D: BlockRead> Volume<D> {
     /// An invalid position, an unsupported or foreign directory, or an I/O or
     /// metadata failure.
     pub fn read_dir(&mut self, dir: &Inode, from: DirPosition) -> Result<DirStep, Error> {
-        self.scan_directory(dir, DirectoryQuery { from, name: None })
+        self.scan_directory(
+            dir,
+            DirectoryQuery {
+                from,
+                name: None,
+                positions: Positions::Exact,
+                room: None,
+                budget: &mut Budget::new(),
+            },
+        )
     }
 
-    fn scan_directory(&mut self, dir: &Inode, query: DirectoryQuery<'_>) -> Result<DirStep, Error> {
-        let DirectoryQuery { from, name } = query;
+    /// Goes on until the first matching entry, the end, or the end of the
+    /// budget. Without an entry, it notes the first block with enough room.
+    pub(crate) fn scan_directory(
+        &mut self,
+        dir: &Inode,
+        query: DirectoryQuery<'_>,
+    ) -> Result<DirStep, Error> {
+        let DirectoryQuery {
+            from,
+            name,
+            positions,
+            mut room,
+            budget,
+        } = query;
         self.check_mount(dir)?;
         if from.mount != self.mount {
             return Err(Error::WrongVolume);
@@ -432,7 +552,6 @@ impl<D: BlockRead> Volume<D> {
         let depth = dir.extent_depth()?;
         let blocks = dir.metadata.size / size;
         let cost = (depth + 1) * if dir.is_indexed() { 2 } else { 1 };
-        let mut budget = Budget::new();
         let mut offset = from.offset;
         while offset < dir.metadata.size {
             if !budget.fits(cost) {
@@ -443,6 +562,7 @@ impl<D: BlockRead> Volume<D> {
             let scan = Scan {
                 logical,
                 position: usize::try_from(offset % size).map_err(|_| dir.corrupt())?,
+                positions,
                 name,
             };
             let at = ExtentAt {
@@ -455,7 +575,8 @@ impl<D: BlockRead> Volume<D> {
                 BlockScan {
                     blocks,
                     scan,
-                    budget: &mut budget,
+                    room: room.as_deref_mut(),
+                    budget: &mut *budget,
                 },
             )? {
                 return Ok(DirStep::Entry {
@@ -494,7 +615,7 @@ impl<D: BlockRead> Volume<D> {
                 checked: slot.checked,
             };
             let bytes = self.cache.bytes(slot, size)?;
-            let interior = view.index_root(bytes)?.interior(lookup);
+            let interior = view.index_root(bytes)?.interiors().any(|at| at == lookup);
             self.cache.confirm(slot);
             interior
         } else {
@@ -511,12 +632,15 @@ impl<D: BlockRead> Volume<D> {
         };
         let bytes = self.cache.bytes(slot, size)?;
         let result = if dir.is_indexed() && lookup == 0 {
-            view.index_root(bytes)?.scan(size, context.scan)?
+            view.index_root(bytes)?.scan(size, &context.scan)?
         } else if root {
-            view.interior(bytes, context.scan.position)?;
+            view.interior(bytes)?;
+            if context.scan.position != 0 && context.scan.positions == Positions::Exact {
+                return Err(Error::InvalidPosition);
+            }
             None
         } else {
-            view.leaf(bytes, context.scan)?
+            view.leaf(bytes, (&context.scan, context.room))?
         };
         self.cache.confirm(slot);
 
@@ -546,10 +670,15 @@ impl<D: BlockRead> Volume<D> {
 struct BlockScan<'a> {
     blocks: u64,
     scan: Scan<'a>,
+    room: Option<&'a mut Room>,
     budget: &'a mut Budget,
 }
 
-struct DirectoryQuery<'a> {
-    from: DirPosition,
-    name: Option<&'a [u8]>,
+pub(crate) struct DirectoryQuery<'a> {
+    pub(crate) from: DirPosition,
+    /// Without a name, every entry matches.
+    pub(crate) name: Option<&'a [u8]>,
+    pub(crate) positions: Positions,
+    pub(crate) room: Option<&'a mut Room>,
+    pub(crate) budget: &'a mut Budget,
 }

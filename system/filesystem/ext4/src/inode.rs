@@ -123,9 +123,9 @@ pub(crate) struct InodeContext<'a> {
     pub(crate) names: Names,
 }
 
-const INDEX: u32 = 0x1000;
+pub(crate) const INDEX: u32 = 0x1000;
 const HUGE: u32 = 0x40000;
-const EXTENTS: u32 = 0x80000;
+pub(crate) const EXTENTS: u32 = 0x80000;
 const ALLOWED_FLAGS: u32 = INDEX
     | HUGE
     | EXTENTS

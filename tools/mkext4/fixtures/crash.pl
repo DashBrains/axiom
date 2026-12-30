@@ -12,6 +12,8 @@
 #   attributes=B:C:L,...   attribute blocks that they share, with the count of
 #                          users and the users with a name
 #   directories=G:C:L,...  the same for the directories in a group
+#   large=N,...            directories of three blocks or more without an index,
+#                          apart from lost+found
 # NEXT is the deletion time. A list keeps the next inode there.
 use strict;
 use warnings;
@@ -38,6 +40,7 @@ my %cases = (
     OldCommit  => [[1, $bad_checksum]],
     Replayed   => [],
 );
+my $rebuilds = qr/^Pass 3A: Optimizing directories$/;
 my $modified = qr/^\S+: \*{5} FILE SYSTEM WAS MODIFIED \*{5}$/;
 
 # These follow on a volume with an orphan file, whose inode this is. All entries
@@ -120,13 +123,15 @@ sub repair {
     my $some = %gone;
     @other = grep { !delete $gone{$_} } @other;
     die "e2fsck -fy left orphans for $task:\n$text" if %gone;
+    # A repair rebuilds each large directory, with an index if it needs one.
+    my @rebuilds = @{$waits->{large}} ? ($rebuilds) : ();
 
     for my $case (@{$cases{$task}}) {
         my ($exit, @wanted) = @$case;
-        return if !$some && $status == $exit && same_lines(\@other, \@wanted);
+        push @wanted, @rebuilds;
+        return if !$some && !@rebuilds && $status == $exit && same_lines(\@other, \@wanted);
         return
-            if $some
-            && $orphans eq 'list'
+            if ($some ? $orphans eq 'list' : @rebuilds)
             && $status == $exit
             && same_lines(\@other, [@wanted, $modified]);
         return
@@ -221,7 +226,7 @@ sub run {
         $count++;
         my ($task, $orphans, @sectors) = split ' ', $line;
         exists $cases{$task} or die "$name, disk $count: unknown task $task\n";
-        my %waits = map { $_ => [] } qw(gone cut blocks attributes directories);
+        my %waits = map { $_ => [] } qw(gone cut blocks attributes directories large);
         while (@sectors && $sectors[0] =~ /^(\w+)=([\d:,]+)$/) {
             exists $waits{$1} or die "$name, disk $count: unknown field $1\n";
             $waits{$1} = [split /,/, $2];

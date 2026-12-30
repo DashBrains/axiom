@@ -393,7 +393,6 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 | --- | --- | --- |
 | How copy-on-write frames, pages from a pager, and shared file pages are charged. Three cases must hold. A child made from a read-only handle does not make the parent's job pay for a second copy. A child that keeps the frames of an ended parent pays for them. One client that maps a large file does not use up the filesystem service's limit. This includes whether a Linux `fork` fails at once or a program ends later. | Paging work | Before the freeze |
 | A warning before a limit is reached | Memory pressure work | With that work, as an addition |
-| The bit that hides the date from a job | Wait set and timer record | Before the candidate |
 | The right to mark an address space resident | Paging work | Before the freeze |
 | The CPU numbers that are not part of the ABI, and the size of the reserve | Jobs work, from measurements | With its tests |
 | Native programs that outlive the environment that started them: a separate job from the start, or a call that moves a job | Environment manager record | Before that work |

@@ -17,7 +17,7 @@ pub(super) const FREED: usize = 256;
 /// Ranges that can wait at one time.
 const WAITING: usize = 1024;
 /// Groups that one operation may take blocks from. An extent and a new node on
-/// each level take six at most.
+/// each level take six at most. A new directory takes one more, for itself.
 const TAKEN: usize = 8;
 /// Groups that a new directory chooses from first.
 const DIRECTORY_GROUPS: u32 = 16;

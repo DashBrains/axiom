@@ -5,33 +5,40 @@ use crate::{BlockRead, Error, InodeId};
 const SLOTS: usize = 16;
 const SLOT_BYTES: usize = 4096;
 pub(crate) const MOUNT_BYTES: usize = (SLOTS + 1) * SLOT_BYTES;
-const VISITS: u8 = 64;
+const VISITS: u16 = 64;
 /// For one change of the writer.
-const CHANGE_VISITS: u8 = 192;
+const CHANGE_VISITS: u16 = 192;
 
-pub(crate) struct Budget(u8);
+pub(crate) struct Budget {
+    left: u16,
+    #[cfg(test)]
+    used: u16,
+}
 
 impl Budget {
     pub(crate) fn new() -> Self {
-        Self(VISITS)
+        Self::with(VISITS)
     }
 
     pub(crate) fn for_change() -> Self {
-        Self(CHANGE_VISITS)
+        Self::with(CHANGE_VISITS)
     }
 
-    pub(crate) fn with(visits: u8) -> Self {
-        Self(visits)
+    pub(crate) fn with(visits: u16) -> Self {
+        Self {
+            left: visits,
+            #[cfg(test)]
+            used: 0,
+        }
     }
 
     pub(crate) fn fits(&self, cost: u8) -> bool {
-        self.0 >= cost
+        self.left >= u16::from(cost)
     }
 
-    /// The visits of a change so far.
     #[cfg(test)]
-    pub(crate) fn used(&self) -> u8 {
-        CHANGE_VISITS - self.0
+    pub(crate) fn used(&self) -> u16 {
+        self.used
     }
 
     fn visit(&mut self) -> Result<(), Error> {
@@ -40,7 +47,12 @@ impl Budget {
             self.fits(1),
             "metadata unit exceeded its reserved visit budget"
         );
-        self.0 = self.0.checked_sub(1).ok_or(Error::InvalidPosition)?;
+        self.left = self.left.checked_sub(1).ok_or(Error::InvalidPosition)?;
+        #[cfg(test)]
+        {
+            self.used += 1;
+        }
+
         Ok(())
     }
 }

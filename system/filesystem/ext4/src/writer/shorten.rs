@@ -34,8 +34,8 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// The file has a name, or its handle is stale. As for every change,
     /// damaged metadata and every failure but that of a single read freeze the
-    /// volume. Earlier steps stay.
-    pub(crate) fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError> {
+    /// volume. Earlier steps stay. Each step ends the scans of a directory.
+    pub fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError> {
         self.start_change(now)?;
         let done = self.inode(file).and_then(|_| {
             let number = file.id.number;
@@ -45,7 +45,10 @@ impl<D: BlockWrite> WritableVolume<D> {
             }
         });
 
-        self.finish_step(done, now)
+        let progress = self.finish_step(done, now)?;
+        self.scans.directory_removed(file);
+
+        Ok(progress)
     }
 
     /// One step for the orphans that a mount found. Returns `Done` when none is

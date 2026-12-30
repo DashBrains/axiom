@@ -279,7 +279,9 @@ impl History {
                         .zip(&found_node.content)
                         .all(|(block, found_block)| {
                             let key = (*inode, block.0);
-                            if block.1.is_none() || !self.patches.contains_key(&key) {
+                            // Only files are written in place.
+                            let loose = node.mode >> 12 == 8 && self.patches.contains_key(&key);
+                            if block.1.is_none() || !loose {
                                 return block == found_block;
                             }
                             block.0 == found_block.0

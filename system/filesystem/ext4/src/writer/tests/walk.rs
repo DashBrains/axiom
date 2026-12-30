@@ -321,6 +321,7 @@ pub(super) struct Node {
     pub(super) modified: Time,
     pub(super) links: u16,
     pub(super) size: u64,
+    pub(super) flags: u32,
     /// Each logical block that is not a hole, with the checksum of its bytes, or
     /// `None` if it is unwritten. The names of a directory are in the tree.
     pub(super) content: Vec<(usize, Option<u32>)>,
@@ -339,7 +340,7 @@ impl Node {
     ) -> Self {
         let mode = le16(record, 0);
         let mut rest = record.to_vec();
-        for field in [0..0x14, 0x18..0x20, 0x6c..0x70, 0x78..0x7e, 0x82..0x90] {
+        for field in [0..0x14, 0x18..0x24, 0x6c..0x70, 0x78..0x7e, 0x82..0x90] {
             rest[field].fill(0);
         }
         if le32(record, 0x20) & 0x80000 != 0 && [4, 8, 10].contains(&(mode >> 12)) {
@@ -355,6 +356,7 @@ impl Node {
             modified: time(record, 0x10, 0x88),
             links: le16(record, 0x1a),
             size: u64::from(le32(record, 4)) | u64::from(le32(record, 0x6c)) << 32,
+            flags: le32(record, 0x20),
             content,
             attributes,
             rest: crc(0, &rest),
@@ -367,7 +369,7 @@ impl Node {
             (
                 (node.mode, node.uid, node.gid, node.links, node.size),
                 [node.accessed, node.changed, node.modified],
-                [node.attributes, node.rest],
+                [node.flags, node.attributes, node.rest],
             )
         };
 
@@ -628,6 +630,13 @@ impl Walk<'_> {
                         JOURNAL => 0,
                         _ => self.image.crc(0, span(block * layout.block, shown)),
                     });
+                    if kind == 10 {
+                        let bytes = self.image.bytes(block * layout.block, layout.block);
+                        ensure!(
+                            bytes[shown..].iter().all(|&byte| byte == 0),
+                            "bytes behind the target of link {number}"
+                        );
+                    }
                     if kind == 8 && !unwritten {
                         self.places.insert((number, place), block);
                     }
@@ -692,6 +701,7 @@ impl Walk<'_> {
     }
 
     fn files(&mut self) -> Outcome<()> {
+        let features = le32(&self.image.bytes(1024, 1024), 0x64);
         let mut waiting = vec![(ROOT, ROOT)];
         while let Some((number, parent)) = waiting.pop() {
             let mut content = self.content(number)?;
@@ -710,11 +720,8 @@ impl Walk<'_> {
                         .into_iter()
                         .map(|child| (child, number)),
                 );
-                // Nothing here changes a directory with an index.
-                if le32(&record, 0x20) & 0x1000 == 0 {
-                    for (_, sum) in &mut content.blocks {
-                        *sum = Some(0);
-                    }
+                for (_, sum) in &mut content.blocks {
+                    *sum = Some(0);
                 }
             }
             let node = Node::new(&record, (content.blocks, content.attributes));
@@ -722,8 +729,9 @@ impl Walk<'_> {
         }
         for (number, node) in &self.tree.nodes {
             let names = self.links.get(number).copied().unwrap_or(0);
+            let uncounted = features & 0x20 != 0 && node.mode >> 12 == 4 && node.links == 1;
             ensure!(
-                names == node.links,
+                names == node.links || uncounted,
                 "inode {number} has {names} names and {} links",
                 node.links
             );
@@ -743,29 +751,33 @@ impl Walk<'_> {
         } = directory;
         let seed = layout.inode_seed(number, record);
         let indexed = le32(record, 0x20) & 0x1000 != 0;
+        let blocks = le32(record, 4) as usize / layout.block;
+        let mut index = Index::default();
         let mut found = Vec::new();
         let mut dots = 0;
-        for &(logical, physical, length, _) in runs {
-            for index in 0..length {
-                let bytes = self
-                    .image
-                    .bytes((physical + index) * layout.block, layout.block);
-                let root = indexed && logical + index == 0;
+        for &(first, physical, length, unwritten) in runs {
+            for logical in (first..first + length).filter(|&logical| logical < blocks) {
+                ensure!(!unwritten, "directory {number} has unwritten blocks");
+                let physical = physical + logical - first;
+                let bytes = self.image.bytes(physical * layout.block, layout.block);
+                let root = indexed && logical == 0;
                 let interior = indexed && !root && le32(&bytes, 0) == 0 && {
                     usize::from(le16(&bytes, 4)) == layout.block
                 };
                 let end = if root || interior {
-                    // The hash index has its own checksum, and nothing here
-                    // changes it.
+                    index
+                        .node((&bytes, seed), logical)
+                        .map_err(|error| format!("directory {number}: {error}"))?;
                     if interior { 0 } else { 24 }
                 } else {
                     let end = layout.block - 12;
                     ensure!(bytes[end..end + 8] == LEAF_TAIL, "directory {number} tail");
-                    let all = span((physical + index) * layout.block, end);
+                    let all = span(physical * layout.block, end);
                     ensure!(
                         self.image.crc(seed, all) == le32(&bytes, end + 8),
                         "directory {number} checksum"
                     );
+                    index.leaves.insert(logical);
                     end
                 };
                 let mut at = 0;
@@ -773,7 +785,8 @@ impl Walk<'_> {
                     let child = le32(&bytes, at);
                     let length = usize::from(le16(&bytes, at + 4));
                     let name = &bytes[at + 8..at + 8 + usize::from(bytes[at + 6])];
-                    ensure!(length >= 8 + name.len(), "directory {number} entry");
+                    let whole = length >= 8 + name.len() && length.is_multiple_of(4);
+                    ensure!(whole, "directory {number} entry");
                     at += length;
                     if child == 0 {
                         continue;
@@ -792,11 +805,21 @@ impl Walk<'_> {
                         found.push(child);
                     }
                     let name = name.to_vec();
-                    self.tree.names.insert((number, name), child);
+                    let twice = self.tree.names.insert((number, name), child);
+                    ensure!(twice.is_none(), "directory {number} has a name twice");
                 }
+                ensure!(
+                    at == end || end < layout.block - 12,
+                    "directory {number} end"
+                );
             }
         }
         ensure!(dots == 2, "directory {number} has {dots} dots");
+        if indexed {
+            index
+                .leads_to_each_leaf()
+                .map_err(|error| format!("directory {number}: {error}"))?;
+        }
 
         Ok(found)
     }
@@ -928,6 +951,69 @@ struct Directory<'a> {
     parent: u32,
     record: &'a [u8],
     runs: &'a [Run],
+}
+
+/// What the hash index of a directory has.
+#[derive(Default)]
+struct Index {
+    levels: u8,
+    /// The children of each block of the index.
+    children: BTreeMap<usize, Vec<usize>>,
+    leaves: BTreeSet<usize>,
+}
+
+impl Index {
+    fn node(&mut self, (bytes, seed): (&[u8], u32), logical: usize) -> Outcome<()> {
+        let start = if logical == 0 { 32 } else { 8 };
+        if logical == 0 {
+            ensure!(le16(bytes, 16) as usize == bytes.len() - 12, "root record");
+            ensure!(bytes[24..28] == [0; 4] && bytes[29] == 8, "index root");
+            self.levels = bytes[30];
+        }
+        let limit = usize::from(le16(bytes, start));
+        let count = usize::from(le16(bytes, start + 2));
+        ensure!(
+            limit == (bytes.len() - start - 8) / 8,
+            "index limit {limit}"
+        );
+        ensure!((1..=limit).contains(&count), "index count {count}");
+        let sum = crc(seed, &bytes[..start + 8 * count]);
+        let tail = start + 8 * limit;
+        let sum = crc(crc(sum, &bytes[tail..tail + 4]), &[0; 4]);
+        ensure!(sum == le32(bytes, tail + 4), "index checksum of {logical}");
+
+        let entries = (0..count).map(|entry| start + 8 * entry);
+        let hashes: Vec<_> = entries.clone().skip(1).map(|at| le32(bytes, at)).collect();
+        ensure!(hashes.is_sorted(), "index order in {logical}");
+        let children = entries.map(|at| le32(bytes, at + 4) as usize).collect();
+        self.children.insert(logical, children);
+
+        Ok(())
+    }
+
+    fn leads_to_each_leaf(&self) -> Outcome<()> {
+        let mut level = vec![0];
+        let mut nodes = 0;
+        for _ in 0..=self.levels {
+            nodes += level.len();
+            let below: Option<Vec<_>> = level.iter().map(|at| self.children.get(at)).collect();
+            level = below
+                .ok_or("index depth")?
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+        }
+        ensure!(nodes == self.children.len(), "a lost block of the index");
+        let count = level.len();
+        let reached: BTreeSet<_> = level.into_iter().collect();
+        ensure!(
+            count == reached.len() && reached == self.leaves,
+            "the index does not lead to each leaf once"
+        );
+
+        Ok(())
+    }
 }
 
 pub(super) fn time(record: &[u8], low: usize, extra: usize) -> Time {

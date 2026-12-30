@@ -8,7 +8,8 @@
 //!   it.
 //! - **Clocks:** `clock_read` gives `ticks` and `time` in nanoseconds, and
 //!   `clock_info` describes both clocks. Without a date only the monotonic
-//!   clock can be read. Other clocks and bad records are refused, and a 1.0
+//!   clock can be read. The date moves in the same steps as the monotonic
+//!   clock. Other clocks and bad records are refused, and a 1.0
 //!   program reaches neither call.
 //! - **Range:** the last date with an offset in range is kept. One second later
 //!   there is no date, and neither for the start of 1970.
@@ -168,6 +169,16 @@ fn clocks(c: &mut Checks, p: &mut Proxy) {
         start.and_then(|start| end.map(|end| (end - start >= 150 * TICK_NANOS, end % TICK_NANOS))),
         Ok((true, 0)),
     );
+    let mut three =
+        || [MONOTONIC, UTC, MONOTONIC].map(|clock| clock_read(p, clock).expect("clock_read"));
+    let [first, date, last] = three();
+    idle(50);
+    let [later_first, later_date, later_last] = three();
+    c.check("the date moves on as far as the monotonic clock does")
+        .equals(
+            (later_first - last..=later_last - first).contains(&(later_date - date)),
+            true,
+        );
 
     let info = |source| ClockInfo {
         resolution: 10_000_000,

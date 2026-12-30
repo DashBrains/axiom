@@ -14,6 +14,7 @@ pub(crate) enum Mistake {
     /// Empties the log without a new UUID.
     KeepUuid,
     /// Takes new random bytes before the replay.
+    #[cfg(test)]
     RenewBeforeReplay,
     WrapCounter,
     /// Goes on with start 1 after the repair of a superblock from an unmount.
@@ -111,6 +112,31 @@ pub(crate) enum Mistake {
     DataSyncForgetsConversion,
     /// Does not flush data that was written in place.
     SyncWithoutFlush,
+    /// Calls each entry a regular file.
+    WrongEntryType,
+    NoLeafChecksum,
+    /// Changes `..` in the root of an index without its checksum.
+    NoIndexChecksum,
+    /// Leaves the flag of an index that is gone.
+    KeepIndexFlag,
+    KeepLinksOfFile,
+    KeepLinksOfParent,
+    /// Moves a directory without its entry `..`.
+    KeepParent,
+    /// Adds the new name of a file, but keeps the old one.
+    RenameKeepsOldName,
+    /// Gives a replaced file no entry among the orphans.
+    ForgetReplacedFile,
+    /// Lets a directory move below itself.
+    IgnoreAncestry,
+    /// Leaves old bytes behind the target of a long link.
+    DirtyLinkTarget,
+    /// Leaves the answers about a directory after a change of its entries.
+    KeepScans,
+    /// The same for answers about the way to the root.
+    KeepAncestry,
+    /// Commits a long link before its target is written.
+    TargetAfterCommit,
 }
 
 #[cfg(not(test))]

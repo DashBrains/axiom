@@ -26,7 +26,7 @@ const GROUPS: usize = 16;
 const LEAVES: usize = 16;
 /// Visits for the way down, also to later leaves. The bitmaps, descriptors, and
 /// changed nodes of a step need the others of an operation.
-const WALK: u8 = 56;
+const WALK: u16 = 56;
 /// Visits for one level down: the parent and the child, and the child again if
 /// it is a leaf.
 const DESCENT: u8 = 3;

@@ -1073,9 +1073,10 @@ plant.
 - **V24. A failure stops all writes.** After a failed write or flush, or a
   request that lost earlier writes, the volume is frozen. It repeats nothing,
   writes nothing, and every change and `sync` fails. Reads go on. A read that
-  fails without a loss changes nothing. Damaged metadata also freezes the
-  volume. If the device works, the log has the earlier changes and the mark for
-  errors then. Else the call reports the failure of the device.
+  fails without a loss changes nothing. Damaged metadata that a change finds
+  also freezes the volume. If the device works, the log has the earlier changes
+  and the mark for errors then. Else the call reports the failure of the device.
+  A read or a scan that finds damage fails, and freezes nothing.
 - **V25. A refused volume is unchanged.** All checks and allocations come
   before the first write, and they see the volume as it will be after the
   replay. The entries and inodes of all files that wait are among them, with
@@ -1090,7 +1091,10 @@ plant.
   256 changed blocks and 1,024 freed ranges wait in memory. The mount allocates
   the buffers for all of them. A change allocates nothing. One change makes at
   most 192 metadata visits. A step that frees blocks ends after 16 groups or 16
-  leaves, and one write takes or changes at most 64 blocks in a row.
+  leaves, and one write takes or changes at most 64 blocks in a row. Dropping
+  the index of a directory makes at most 335 visits and changes at most 34
+  blocks. At most 64 scans have a place, and one call goes on with one of them
+  for at most 64 visits.
 - **V27. A freed block waits.** A block of file data can be used again when the
   transaction that freed it is durable. A block that can have an image in the
   log waits until a checkpoint empties the log. These are tree nodes, attribute
@@ -1122,6 +1126,24 @@ plant.
   freed before a write in front of the end adds an extent. A file does not grow
   while blocks behind its end still have to be freed. Once an earlier write may
   be lost, reads of file data fail.
+- **V31. A name changes in one operation.** The entries, the inodes, the counts
+  of links, `..`, and the entry of a file that waits change together. After a
+  power cut all of it is there or nothing. So a name that a rename replaces
+  leads to the old file or to the new one. The type in an entry comes from its
+  inode. An entry that stays never moves, and a listing returns it once. A new
+  entry needs a directory without a hash index, and `drop_index` is an operation
+  of its own. The target of a long symbolic link is written before the commit
+  that names its block.
+- **V32. A change of names needs complete scans.** It takes the names and the
+  directories from the places of its scans. A scan for a name or for entries
+  ends when the entries of its directory change or when the directory is
+  removed. A scan for the way to the root ends when any directory gets another
+  parent, or when one of its two directories is removed. A step of `release` also
+  ends the scans of its directory. The number of an ended
+  scan is never used again in a mount. A directory loses its last name only
+  after a scan found it empty, and gets another parent only after a scan found
+  the parent outside of it. A change that is refused changes nothing, and its
+  scans stay.
 
 ## Channels
 

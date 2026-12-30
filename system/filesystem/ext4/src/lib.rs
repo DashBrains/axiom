@@ -1,4 +1,10 @@
-//! Read-only access to ext4 on a byte-addressed volume.
+//! Access to ext4 on a byte-addressed volume.
+//!
+//! [`Volume`] only reads, and needs a clean volume that nobody changes.
+//! [`WritableVolume`] also changes the volume through its journal. A mount for
+//! writing starts with [`Opening`], and recovers what an earlier one of Axiom left
+//! behind. Both do a bounded amount of work in each call, and a longer task
+//! returns to the caller between its steps.
 
 #![no_std]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
@@ -16,24 +22,10 @@ mod extent;
 mod features;
 mod geometry;
 mod inode;
-// Only the private writer uses the journal.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "private, and exercised by unit tests")
-)]
 mod journal;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "private, and exercised by unit tests")
-)]
 mod mistake;
 mod superblock;
 mod volume;
-// Private until it has every operation, so its tests are unit tests.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "private, and exercised by unit tests")
-)]
 mod writer;
 
 pub use attribute::{AttributeAt, AttributeName, AttributePosition, AttributeStep};
@@ -44,4 +36,11 @@ pub use features::{FeatureWord, FeatureWords};
 pub use inode::{
     AccessList, DeviceNumber, Inode, InodeId, InodeMetadata, InodeNumber, Kind, Timestamp,
 };
+pub use journal::Refusal;
 pub use volume::{BlockRead, Health, Volume, VolumeInfo};
+pub use writer::{
+    Answer, BlockWrite, Cause, Create, Handle, Link, NewNode, OpenError, OpenStep, Opening,
+    Persistence, Progress, Question, ReadFrom, Remove, Rename, Reserve, ScanId, SetMetadata,
+    SetSize, SyncScope, UnmountError, Unmounted, Usage, VolumeStats, Waiting, WritableVolume,
+    WriteAt, WriteError, WriteStep,
+};

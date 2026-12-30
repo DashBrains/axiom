@@ -1442,12 +1442,12 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 147
-            expect_lines '^test msg-call: 147 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 149
+            expect_lines '^test msg-call: 149 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=81
+            local message_checks=82
             if [[ "$session" == msg-negative ]]; then
                 message_checks=107
             fi
@@ -1462,7 +1462,7 @@ check_case() {
                 stop) stop_checks=115 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
-                threads) stop_checks=128 ;;
+                threads) stop_checks=129 ;;
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
@@ -1657,12 +1657,12 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             if [[ "$session" == clock ]]; then
                 expect_lines '^Axiom: entropy: RDRAND$' 1
-                expect_lines '^(axiom[$>] )*clock: .* ok$' 22
-                expect_lines '^test clock: 22 checks passed \(RDRAND\)$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 23
+                expect_lines '^test clock: 23 checks passed \(RDRAND\)$' 1
             else
                 expect_lines '^Axiom: entropy: none \(no RDRAND\)$' 1
-                expect_lines '^(axiom[$>] )*clock: .* ok$' 18
-                expect_lines '^test clock: 18 checks passed \(no RDRAND\)$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 19
+                expect_lines '^test clock: 19 checks passed \(no RDRAND\)$' 1
             fi
             expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
             expect_clean_peer
@@ -1791,8 +1791,8 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 67
-            expect_lines '^test udev-reset: 67 checks passed$' 1
+            expect_lines '^udev-reset: .* ok$' 68
+            expect_lines '^test udev-reset: 68 checks passed$' 1
             expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 21
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 4
             ;;

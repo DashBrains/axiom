@@ -11,7 +11,7 @@ use crate::extent::{
     ENTRY, ExtentRun, HEADER, INITIALIZED_MAX, LOGICAL_END, MAX_DEPTH, index_entry, node_entries,
 };
 use crate::mistake::{Mistake, planted};
-use crate::{Corruption, Inode, Volume};
+use crate::{Corruption, Inode, InodeNumber, Volume};
 
 use super::allocate::Wanted;
 use super::device::{BlockWrite, Live};
@@ -501,7 +501,11 @@ impl<D: BlockWrite> WritableVolume<D> {
     }
 
     pub(super) fn group_of_inode(&self, inode: &Inode) -> u32 {
-        (inode.id.number.0 - 1) / self.reader.sb.geometry.inodes_per_group
+        self.group_of_number(inode.id.number)
+    }
+
+    pub(super) fn group_of_number(&self, number: InodeNumber) -> u32 {
+        (number.0 - 1) / self.reader.sb.geometry.inodes_per_group
     }
 }
 
@@ -518,6 +522,27 @@ struct NodeChange<'a> {
 struct Keys {
     left: u64,
     right: Option<(u64, u64)>,
+}
+
+/// The root of a new tree, with at most one extent.
+pub(super) fn new_root(run: Option<&ExtentRun>) -> Option<[u8; ROOT_BYTES]> {
+    let mut splice = Splice::new(0, 0);
+    if let Some(run) = run {
+        splice.push(extent(run)?)?;
+    }
+    let mut root = [0; ROOT_BYTES];
+    write_part(
+        &mut root,
+        &Part {
+            old: &[],
+            splice: &splice,
+            entries: 0..splice.length,
+            depth: 0,
+            room: ROOT_ROOM,
+        },
+    )?;
+
+    Some(root)
 }
 
 /// Entries in a block, before the checksum.

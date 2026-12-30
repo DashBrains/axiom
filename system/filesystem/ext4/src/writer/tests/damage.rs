@@ -12,7 +12,7 @@ use super::super::opening::{OpenStep, Opening};
 use super::super::orphans::Usage;
 use super::super::space::{Contents, Freed};
 use super::super::superblock::Change;
-use super::super::volume::{Progress, Scope, Sync};
+use super::super::volume::{Progress, SyncScope};
 use super::super::write::SetSize;
 use super::super::{Cause, OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
@@ -253,7 +253,7 @@ fn damaged_first(whole: &Image, damage: &dyn Fn(&mut Image)) -> Result<(), Strin
     life.open().map_err(|error| format!("{error:?}"))?;
     let error = match life.unlink("one", Usage::InUse) {
         Ok(id) => {
-            life.sync(Scope::All)
+            life.sync(SyncScope::All)
                 .map_err(|error| format!("{error:?}"))?;
             steps_until_error(&mut life, id)?
         }
@@ -266,6 +266,20 @@ fn damaged_first(whole: &Image, damage: &dyn Fn(&mut Image)) -> Result<(), Strin
     let frozen = Cause::Corrupted(corruption);
     let now = life.now();
     let waiting = life.volume.as_ref().unwrap().waiting().frozen;
+    if waiting.is_none() {
+        // The scan for the name read the damaged inode, so nothing began.
+        life.unmount().map_err(|error| format!("{error:?}"))?;
+        let mut before = whole.clone();
+        damage(&mut before);
+        let after = life.drive.image();
+        if state(&after, &layout) != 1
+            || outside(whole, &after, &layout) != outside(whole, &before, &layout)
+        {
+            return Err("a refused scan changed the volume".into());
+        }
+        return Ok(());
+    }
+
     let next = life.release(life.planted("one"));
     let touched = outside(whole, &life.drive.image(), &layout);
     let marked = state(&life.drive.image(), &layout);
@@ -323,7 +337,7 @@ fn a_damaged_file_frees_no_other_block() {
         let mut life = Life::new(whole.clone(), 110);
         life.open().unwrap();
         life.unlink("one", Usage::InUse).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
         life.volume.as_mut().unwrap().checkpoint().unwrap();
         let waiting = life.drive.image().flatten();
         for (what, damage) in damages(&whole) {
@@ -343,7 +357,7 @@ fn waiting_disk(whole: &Image, name: &str, size: Option<u64>) -> Image {
         Some(size) => life.shorten_to(life.planted(name), size).unwrap(),
         None => drop(life.unlink(name, Usage::Unused).unwrap()),
     }
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     life.volume.as_mut().unwrap().checkpoint().unwrap();
 
     life.drive.image().flatten()
@@ -649,7 +663,7 @@ fn a_leaf_in_fixed_metadata_is_not_changed() {
             life.shorten(id, 1).unwrap();
             let end = life.go_on(id);
             if end.is_ok() {
-                life.sync(Scope::All).unwrap();
+                life.sync(SyncScope::All).unwrap();
                 life.volume.as_mut().unwrap().checkpoint().unwrap();
             }
 
@@ -784,23 +798,19 @@ fn a_damaged_attribute_block_is_not_changed() {
         });
         let mut life = Life::with_tree(image, walk(&whole).unwrap().tree, 120);
         life.open().unwrap();
-        // Reading the file checks its attributes too.
-        let error = match life.unlink("share1", Usage::InUse) {
-            Ok(id) => steps_until_error(&mut life, id).unwrap(),
-            Err(error) => error,
+        // Reading the file checks its attributes too, so a scan can find the
+        // damage. A scan is no change and freezes nothing.
+        let (error, freezes) = match life.unlink("share1", Usage::InUse) {
+            Ok(id) => (steps_until_error(&mut life, id).unwrap(), true),
+            Err(error) => (error, false),
         };
         assert!(
             matches!(error, WriteError::Corrupted(_)),
             "{index}: {error:?}"
         );
-        life.volume
-            .as_mut()
-            .unwrap()
-            .sync(Sync {
-                scope: Scope::All,
-                now: NOW,
-            })
-            .unwrap_err();
+        let volume = life.volume.as_mut().unwrap();
+        assert_eq!(volume.waiting().frozen.is_some(), freezes, "{index}");
+        assert_eq!(volume.sync(SyncScope::All, NOW).is_err(), freezes);
         let after = life.drive.image();
         assert_eq!(after.bytes(block * layout.block, layout.block), changed);
     }
@@ -933,10 +943,10 @@ fn only_a_file_without_a_name_is_released() {
     };
     let error = volume.set_size(change);
     assert_eq!(error, Err(WriteError::InvalidTime));
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     assert_eq!(life.go_on(named), Ok(Progress::More));
     // The step is more than a change of times.
-    life.sync(Scope::Data).unwrap();
+    life.sync(SyncScope::Data).unwrap();
     assert_eq!(life.volume.as_ref().unwrap().waiting().changes, 0);
 
     // A file in use stays readable, and its metadata can change.
@@ -1012,7 +1022,7 @@ fn removal(shape: (&[usize], u16), blocks: impl Fn(&Image) -> Vec<usize>) -> Ste
         steps.freed.push(volume.stats().free_blocks - before);
         steps.changed.push(volume.waiting().changes);
         steps.reads.push(life.drive.requests().reads - reads);
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
         if progress == Progress::Done {
             break;
         }
@@ -1076,7 +1086,7 @@ fn shorten_all((mut image, number): (Image, u32), shape: &Shape<'_>) -> (Life, I
     life.open().unwrap();
     let id = life.planted_root("empty");
     life.shorten(id, 0).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     (life, id)
 }
@@ -1153,7 +1163,7 @@ fn neighbors_are_freed_apart_if_their_group_or_contents_differ() {
     };
     let [leaf, first] = [3, 2].map(|back| border as u64 - back);
     assert_eq!(waits(&life), Some(leaf..first));
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     assert_eq!(waits(&life), Some(leaf..first));
     let space = &life.volume.as_ref().unwrap().space;
     assert_eq!(space.waits(&(first..first + 5)), None);
@@ -1190,7 +1200,7 @@ fn a_mount_finishes_orphans_in_bounded_steps() {
     let mut life = Life::new(orphan_volume("file-1k"), 115);
     life.open().unwrap();
     super::orphans::waiting_files(&mut life);
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     let count = life.volume.as_ref().unwrap().waiting().orphans;
     let tree: Tree = life.tree().clone();
 

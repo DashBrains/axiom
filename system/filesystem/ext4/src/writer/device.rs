@@ -7,7 +7,7 @@ use super::changed::Changed;
 
 /// How a device keeps completed writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Persistence {
+pub enum Persistence {
     /// A successful flush makes every completed write durable.
     Flush,
     /// Completed writes are durable, and `flush` succeeds.
@@ -22,7 +22,7 @@ pub(crate) enum Persistence {
 /// After a power cut each sector of 512 bytes of an unflushed write holds its
 /// old or its new bytes, and no other sector changes. After an error and a
 /// reset, no old write arrives later.
-pub(crate) trait BlockWrite: BlockRead {
+pub trait BlockWrite: BlockRead {
     /// Writes one or more whole filesystem blocks in a row, at most 32 KiB.
     ///
     /// # Errors

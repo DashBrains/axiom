@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 
 use super::super::WriteError;
-use super::super::allocate::NewKind;
+use super::super::names::NewNode;
 use super::super::orphans::Usage;
-use super::super::volume::{Progress, Scope};
+use super::super::volume::{Progress, SyncScope};
 use super::super::write::{ReadFrom, WriteStep};
 use super::audit::audit;
 use super::bytes::{le16, put16, put32, split16};
@@ -49,7 +49,7 @@ fn a_sync_of_data_commits_only_what_a_read_needs() {
     life.open().unwrap();
     let block = life.layout().block as u64;
     let id = life.planted("long0");
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     for (start, commits) in [
         (block, false),
         (4 * block, true),
@@ -59,29 +59,29 @@ fn a_sync_of_data_commits_only_what_a_read_needs() {
     ] {
         life.write_all(id, (start, 100)).unwrap();
         let flushes = life.drive.requests().flushes;
-        life.sync(Scope::Data).unwrap();
+        life.sync(SyncScope::Data).unwrap();
         let flushes = life.drive.requests().flushes - flushes;
         let changes = life.volume.as_ref().unwrap().waiting().changes;
         assert_eq!(
             (changes == 0, flushes),
             (commits, if commits { 2 } else { 1 })
         );
-        life.sync(Scope::Data).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::Data).unwrap();
+        life.sync(SyncScope::All).unwrap();
         // Everything is durable now, so a sync writes and flushes nothing.
         let requests = life.drive.requests();
-        life.sync(Scope::Data).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::Data).unwrap();
+        life.sync(SyncScope::All).unwrap();
         assert_eq!(life.drive.requests(), requests);
     }
 }
 
 /// What one write can cost: the credits that ADR 0058 gives it, and visits.
 pub(super) const WRITE_CREDITS: usize = 24;
-pub(super) const WRITE_VISITS: u8 = 110;
+pub(super) const WRITE_VISITS: u16 = 110;
 
 /// Free blocks that an ordinary write leaves on the volumes of these tests.
-const RESERVE: u32 = 5;
+pub(super) const RESERVE: u32 = 5;
 
 /// The files of the tests for orphans, on a volume that is less full.
 pub(super) fn data_volume(name: &str) -> Image {
@@ -110,10 +110,10 @@ fn edges(name: &str) -> Trace {
         for end in [End::Inside, End::Exactly, End::OneBehind, End::Far] {
             for growth in [Growth::Data, Growth::Zeros] {
                 script.write(id, (0, 3 * block + 9));
-                script.life.sync(Scope::All).unwrap();
+                script.life.sync(SyncScope::All).unwrap();
                 script.life.shorten_to(id, cut as u64).unwrap();
                 if earlier {
-                    script.life.sync(Scope::All).unwrap();
+                    script.life.sync(SyncScope::All).unwrap();
                 }
                 let last = match end {
                     End::Inside => 2 * block - 100,
@@ -138,7 +138,7 @@ fn edges(name: &str) -> Trace {
                     .life
                     .write_all(id, (block as u64 + 100, 200))
                     .unwrap();
-                script.life.sync(Scope::Data).unwrap();
+                script.life.sync(SyncScope::Data).unwrap();
                 script.life.read_around(id, (cut as u64, 1)).unwrap();
             }
         }
@@ -151,7 +151,7 @@ fn edges(name: &str) -> Trace {
         script.life.shorten(id, 1).unwrap();
         script.write(id, (0, 2 * block));
     }
-    script.life.sync(Scope::All).unwrap();
+    script.life.sync(SyncScope::All).unwrap();
     script.life.shorten_to(id, block as u64 + 100).unwrap();
     script.life.shorten(other, 1).unwrap();
     script.life.write_all(id, (block as u64 + 300, 50)).unwrap();
@@ -225,7 +225,7 @@ fn hidden(name: &str) -> Trace {
         ("tail", 3 * block + 5, 3 * block),
     ] {
         script.write(script.life.planted(name), (start, length));
-        script.life.sync(Scope::Data).unwrap();
+        script.life.sync(SyncScope::Data).unwrap();
     }
     script.remount();
     // Both blocks go: the one behind the old end, and those behind the new one.
@@ -432,7 +432,7 @@ fn data_syncs(name: &str) -> Trace {
     let block = script.life.layout().block as u64;
     let id = script.life.planted("long0");
     let half = script.life.layout().block / 2;
-    script.life.sync(Scope::All).unwrap();
+    script.life.sync(SyncScope::All).unwrap();
     for round in 0..2 {
         // In place, in the hole, in the unwritten extent, and behind the end.
         for start in [
@@ -445,13 +445,13 @@ fn data_syncs(name: &str) -> Trace {
             script.life.write_all(id, (start + 3, half)).unwrap();
             // A later change of times alone needs no commit.
             script.life.change(id, NOTHING).unwrap();
-            script.life.sync(Scope::Data).unwrap();
+            script.life.sync(SyncScope::Data).unwrap();
         }
         let size = script.life.tree().nodes[&id.number.0].size;
         script.life.grow(id, size + 1).unwrap();
-        script.life.sync(Scope::Data).unwrap();
+        script.life.sync(SyncScope::Data).unwrap();
         script.life.write_all(id, (0, half)).unwrap();
-        script.life.sync(Scope::All).unwrap();
+        script.life.sync(SyncScope::All).unwrap();
     }
     script.life.unmount().unwrap();
 
@@ -502,7 +502,7 @@ fn groups(name: &str) -> Trace {
     for (index, group) in [9, 12, 9, 15].into_iter().enumerate() {
         let id = script
             .life
-            .create(&format!("new{index}"), (group, NewKind::File))
+            .create_near(&format!("new{index}"), (group, NewNode::File))
             .unwrap();
         assert_eq!(
             (id.number.0 - 1) / script.life.layout().inodes_per_group,
@@ -515,7 +515,7 @@ fn groups(name: &str) -> Trace {
     for index in 0..3 {
         script
             .life
-            .create(&format!("dir{index}"), (7, NewKind::Directory))
+            .create_near(&format!("dir{index}"), (7, NewNode::Directory))
             .unwrap();
         script.pause();
     }
@@ -529,7 +529,10 @@ fn groups(name: &str) -> Trace {
     }
     let id = script.unlink_new("new0", files[0]);
     script.release(id);
-    let id = script.life.create("again", (9, NewKind::File)).unwrap();
+    let id = script
+        .life
+        .create_near("again", (9, NewNode::File))
+        .unwrap();
     script.write(id, (0, 2 * block));
     script.life.unmount().unwrap();
 
@@ -557,14 +560,14 @@ fn first_use(name: &str) -> Trace {
         let near = u32::try_from(group).unwrap();
         let id = script
             .life
-            .create(&format!("new{index}"), (near, NewKind::File))
+            .create_near(&format!("new{index}"), (near, NewNode::File))
             .unwrap();
         script.pause();
         script.write(id, (index * block + 5, 3 * block));
         // The next group gets it, and its first block comes from there too.
         script
             .life
-            .create(&format!("dir{index}"), (near, NewKind::Directory))
+            .create_near(&format!("dir{index}"), (near, NewNode::Directory))
             .unwrap();
         script.pause();
     }
@@ -583,7 +586,7 @@ fn first_use(name: &str) -> Trace {
 
 /// Leaves at most this many pairs of free blocks, all over the volume. The file
 /// `fragmented` has the others, behind a hole of one block.
-fn fill(image: &mut Image, most_pairs: usize) {
+pub(super) fn fill(image: &mut Image, most_pairs: usize) {
     let blocks = free_blocks(image);
     let pairs = most_pairs.min(blocks.len() / 4);
     let stride = blocks.len() / pairs;
@@ -669,7 +672,8 @@ fn full(name: &str) -> Trace {
 impl Script {
     /// Removes a file that this trace made.
     fn unlink_new(&mut self, name: &str, id: InodeId) -> InodeId {
-        self.life.unlink_id((name, id), Usage::InUse).unwrap();
+        let at = (self.life.lost_found(), name.as_bytes());
+        assert_eq!(self.life.remove(at, Usage::InUse), Ok(Some(id)));
         self.pause();
 
         id

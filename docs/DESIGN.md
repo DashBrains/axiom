@@ -1114,7 +1114,7 @@ specifies which features the reader accepts and refuses. The library inspects
 volume health and mounts clean volumes for bounded, read-only access to ext4
 metadata and file data.
 
-A private writer follows [ADR 0058](adr/0058-ext4-writes-journal-and-durability.md). It opens a
+A writer in the same library follows [ADR 0058](adr/0058-ext4-writes-journal-and-durability.md). It opens a
 volume that is clean or that Axiom left behind, replays the journal, and takes over a clean volume
 of another system. It changes modes, owners, and times. A change goes to the journal first, and
 `sync` makes it durable. After a failed write or flush the volume stays readable and refuses every
@@ -1122,8 +1122,12 @@ change until the next mount. It frees the blocks and the inode of a file without
 blocks behind the end of a file that became shorter, in bounded steps. A mount finishes these steps
 after a power cut. It also writes files, makes them longer, and allocates blocks and inodes. File data
 goes to the disk before the metadata that names it, and bytes that a file never had read as zeros. On a
-full disk a call fails without a change. The writer cannot create files or change directories yet, so no
-program can use it. FAT32 and exFAT serve removable drives and boot partitions.
+full disk a call fails without a change. The writer creates files, directories, and symbolic links, and it
+links, removes, and renames them. Each of these changes is whole after a power cut, or it did not happen.
+Before such a change the caller scans the directory in bounded calls, and a scan ends when its answer can
+be wrong. The writer cannot add a name to a directory with a hash index, so a call of its own drops the
+index first. No filesystem service exists yet, so no program can use the writer. FAT32 and exFAT serve
+removable drives and boot partitions.
 
 A native Axiom filesystem can come later. These are the foundational
 properties to consider:

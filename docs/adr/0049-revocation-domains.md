@@ -419,7 +419,6 @@ handles. The mappings carry no guard that ends with the loader.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| How a wait set reports an entry whose handle died | Wait set and timer record | Before this work |
 | Time limit and reset of a device, and a device that stays out of use | Device access record | Before that work |
 | How process handles travel | Delegated process control record | With that work |
 
