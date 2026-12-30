@@ -106,6 +106,22 @@ pub trait FileSystem {
     /// Drops one pin. A node with no name and no pins is destroyed.
     fn close(&mut self, node: NodeId);
 
+    /// The pins that `open` took and `close` has not dropped. A node that is
+    /// open several times counts each time.
+    fn open_count(&self) -> usize;
+
+    /// Checks that a limit on open nodes leaves room for one more in the volume
+    /// of `node`. [`open`] asks before it creates a file, so that a refusal
+    /// leaves no new file behind.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` if there is no room. A file system without a limit has
+    /// room by default.
+    fn check_room(&self, _node: NodeId) -> Result<(), AxiomError> {
+        Ok(())
+    }
+
     /// The node's kind and size (a directory's size is its entry count).
     ///
     /// # Errors
@@ -286,8 +302,9 @@ pub struct Rename<'a> {
 ///
 /// `InvalidArgument` for contradictory options, `InvalidPath` for a bad
 /// path, `NotFound`, `AlreadyExists`, `NotDirectory`, or `IsDirectory` for a
-/// path or kind that does not fit the options, and any error of the
-/// backend's `create`, `open`, or `truncate`. A failed open pins nothing.
+/// path or kind that does not fit the options, `OutOfMemory` without room for
+/// one more open node, and any error of the backend's `create`, `open`, or
+/// `truncate`. A failed open pins nothing, and creates nothing for lack of room.
 pub fn open(
     fs: &mut impl FileSystem,
     at: Location<'_>,
@@ -312,7 +329,10 @@ pub fn open(
                     return Err(AxiomError::AlreadyExists);
                 }
                 Ok(node) => node,
-                Err(AxiomError::NotFound) if options.create => fs.create(parent, name)?,
+                Err(AxiomError::NotFound) if options.create => {
+                    fs.check_room(parent)?;
+                    fs.create(parent, name)?
+                }
                 Err(error) => return Err(error),
             }
         }

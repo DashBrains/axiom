@@ -24,7 +24,7 @@
 //!   the program ends. The range also stays if the worker exits inside the
 //!   closure or its result's destructor.
 //! - **Limits:** 16 threads in a program, with the first one. A [`JoinHandle`]
-//!   takes one of the program's 16 handles. A detached thread keeps that slot
+//!   takes one of the program's 256 handles. A detached thread keeps that slot
 //!   until a later spawn, join, or handle drop finds it stopped. Each range
 //!   takes one of the memory objects that all programs share. The runtime keeps
 //!   another handle for the address space, which the heap also uses.

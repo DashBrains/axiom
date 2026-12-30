@@ -8,7 +8,7 @@
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "thread-hooks")]
+#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
 use abi::Rights;
 use abi::memory::Permissions;
 use abi::user;
@@ -18,14 +18,18 @@ use object_arena::ObjectId;
 
 use crate::arch::paging::{PageChange, UserAddress};
 use crate::memory::{self, Pages};
+#[cfg(feature = "thread-hooks")]
+use crate::objects::ProcessState;
 use crate::objects::address_space::{self, Change, Refused};
 #[cfg(debug_assertions)]
 use crate::objects::is_held_here;
 use crate::objects::with_objects;
+#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
+use crate::objects::{self, Object};
+#[cfg(any(feature = "test-mem-program", feature = "thread-hooks"))]
+use crate::process;
 #[cfg(feature = "thread-hooks")]
-use crate::objects::{self, Object, ProcessState};
-#[cfg(feature = "thread-hooks")]
-use crate::process::{self, UserReturn};
+use crate::process::UserReturn;
 #[cfg(feature = "thread-hooks")]
 use crate::scheduler::clock;
 use crate::scheduler::{self, Block, ThreadState};
@@ -333,7 +337,10 @@ pub(super) fn registrations() -> u32 {
                     let [process] = process.as_ref();
                     process.waiters.len()
                 }
-                Object::Thread(thread) => thread.waiters.len(),
+                Object::Thread(thread) => {
+                    let [thread] = thread.as_ref();
+                    thread.waiters.len()
+                }
                 Object::Device(device) => device.waiters.len(),
                 Object::Memory(memory) => memory.word_waiters.len(),
                 Object::Console
@@ -380,8 +387,11 @@ pub(super) fn page_waits() -> usize {
     })
 }
 
-/// Objects that take every free place in the arena and in the kernel's table.
+/// Objects that take the free places in the arena, and every one in the kernel's
+/// table.
 #[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative"
@@ -392,16 +402,31 @@ pub(super) struct Fillers {
 }
 
 #[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative"
 ))]
 impl Fillers {
+    /// Takes every free place.
+    #[cfg(any(
+        feature = "test-limits",
+        feature = "test-stop",
+        feature = "test-threads-negative",
+        feature = "test-udev-negative"
+    ))]
     pub(super) fn new() -> Self {
+        Self::leaving(0)
+    }
+
+    /// Leaves `free` places for objects.
+    pub(super) fn leaving(free: usize) -> Self {
         let mut handles = alloc::vec::Vec::with_capacity(objects::CAPACITY);
         let mut ids = alloc::vec::Vec::with_capacity(objects::OBJECT_CAPACITY);
         with_objects(|arena, kernel| {
-            while let Ok(id) = arena.insert(Object::KernelTask) {
+            while arena.has_free_slots(free + 1) {
+                let id = arena.insert(Object::KernelTask).expect("a free place");
                 match kernel.insert(
                     handle_table::Access::new(abi::ObjectKind::Task, Rights::NONE),
                     id,
@@ -416,6 +441,8 @@ impl Fillers {
 }
 
 #[cfg(any(
+    feature = "test-limits",
+    feature = "test-mem-program",
     feature = "test-stop",
     feature = "test-threads-negative",
     feature = "test-udev-negative"

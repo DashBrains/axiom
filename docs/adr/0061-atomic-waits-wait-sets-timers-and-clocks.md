@@ -15,6 +15,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Waiting for a word](#waiting-for-a-word) | Decided here and built, with the numbers 99 and 100 in ABI version 1.10. The runtime has the two calls as functions. |
 | [Runtime locks and detached threads](#the-runtime) | Built. The heap and thread results use the mutex, and the shared address-space handle uses the one-time cell. |
 | `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
+| 256 handles, 1,024 objects, and the limit of 128 open files and directories under `/disk` ([Limits](#limits)) | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
@@ -628,20 +629,35 @@ written.
 
 ## Limits
 
-One set with 64 channels does not fit today's tables. A process has 16 handles, and 64 channels are
-128 objects, which is all the kernel has. These limits rise before the sets, and jobs remove them
-later:
+One set with 64 channels did not fit the old tables. A process had 16 handles, and 64 channels are
+128 objects, which was all the kernel had. These limits have risen before the sets, and jobs remove
+them later:
 
-| Limit | Today | New | What has to change with it |
+| Limit | Before | Now | What has changed with it |
 | --- | --- | --- | --- |
-| Handles in a process | 16 | 256 | The table moves to the heap. Today it is moved by value over a kernel stack of 16 KiB, and with 256 slots it has 3 KiB. The teardown keeps no array of that length, because the table itself is its list. |
-| Objects | 128 | 1,024 | The table grows from about 23 KiB to about 184 KiB. The record of a wait for a word has made each entry 40 bytes larger. |
+| Handles in a process | 16 | 256 | The table is on the heap, where it takes 3 KiB. Only the 24 bytes that name the allocation move over a kernel stack. The teardown keeps no array of that length, because the table itself is its list. A heap without room for the table refuses the new process with `OutOfMemory`. |
+| Objects | 128 | 1,024 | The table is on the heap too, and is made at boot. The record of a thread has an allocation of its own, so an entry has 104 bytes and not 184. The table takes 104 KiB, and nothing in the image. |
 
-**Files on the disk.** The FAT32 volume has room for 128 pins, and each open file and each open
-directory has one. Today the kernel has no more objects than that, so an `open` never finds the room
-gone after it has created a file (V4). With more objects this becomes a limit of its own: at most
-128 files and directories together are open under `/disk`. `open` checks it before it creates
-anything and returns `OutOfMemory`. Files elsewhere have no such limit.
+A handle has 16 bits for the slot, so 256 slots do not change its format.
+
+**Memory for 1,024 objects.** The kernel's heap has 4 MiB. The largest load that was measured is 992
+ends of new channels with full queues. With four messages of 256 bytes and eight handles in each queue,
+2,689,376 bytes are in use. The files of the RAM root take 1,060,864 of these. If they took their
+whole budget of 2 MiB, 468,640 bytes would still be free. The bytes of all messages have a budget
+of 1 MiB, which that load uses almost completely, so longer messages do not add to it. As many ends of old
+channels, which reserve their queues when they are made, need 2,435,424 bytes.
+
+These numbers leave out two things. An end that was used for a `channel_call` also has a record for 16
+calls, and memory objects have lists of their pages. The budgets of the RAM root, of messages, and of
+page lists together are larger than the heap. The heap has no part that is set aside for one kind of
+object. A call that finds no room there returns `OutOfMemory` and leaves nothing behind.
+
+**Files on the disk.** At most 128 files and directories together are open under `/disk`. `open`
+checks this before it creates or truncates anything and returns `OutOfMemory`. The volume counts its
+own open nodes, one for each `File` or `Directory` object, so there is no second count that could
+differ. A copy of a handle, a grant, and a moved handle name the same object and need no place. The
+limit holds for each kind of volume that is mounted there. The FAT32 volume has room for 128 pins, so
+it never runs out of them after `open` has created a file (V4). Files elsewhere have no such limit.
 
 ## Together with several CPUs
 
@@ -716,7 +732,7 @@ Every case passes after each step, and each step is right without the later ones
 | 1 | `clock_read`, `clock_info`, the offset in nanoseconds with its range. Deadlines for `channel_call`, `channel_wait`, `thread_wait`, and those calls of ADR 0060 that exist. `Deadline` in the runtime. | | `scheduler/clock.rs`, `scheduler/mod.rs`, `devices/wall_clock.rs`, `syscall/`, `protocols/kernel-abi/`, `runtime/native/`, `tests/clock.rs`, `proxy.rs`, and every caller of these calls in `system/`, `tests/kernel/`, and `kernel/src/tests/` |
 | 2 | `atomic_wait`, `atomic_wake`, the case `futex` | 1 | new `objects/word.rs`, `objects/wait.rs`, `objects/mod.rs`, `address_space.rs`, `process/mod.rs`, `scheduler/`, `memory/mod.rs`, `arch/x86_64/paging.rs`, new `syscall/atomic.rs`, `syscall/mod.rs`, `memory.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/futex/`, `tools/test-serial.sh`, `tools/build-image.sh`, `tests/kernel/threadtest/` |
 | 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/`, `tests/futex/`, test-only hooks in `syscall/atomic.rs` and `scheduler/clock.rs` |
-| 4 | 256 handles, 1,024 objects, the limit under `/disk`. The heap in use with 1,024 objects is measured before step 6 relies on it. The end of a process in several holds is [step 2 of ADR 0063](0063-delegated-process-control.md#order-of-work), which says what this step keeps until then. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, tests that fill a table |
+| 4 | 256 handles, 1,024 objects, the limit under `/disk`. The heap in use with 1,024 objects is measured before step 6 relies on it. The end of a process in several holds is [step 2 of ADR 0063](0063-delegated-process-control.md#order-of-work), which says what this step keeps until then. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, `system/filesystem/vfs/`, `system/filesystem/fat32/`, new `tests/limits.rs`, tests that fill a table |
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | new `syscall/object_wait.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `device.rs`, `messages.rs`, `process.rs`, `objects/wait.rs`, `objects/device.rs`, `ipc/mod.rs`, `process/mod.rs`, `scheduler/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `deadlines.rs`, `last_close.rs`, `msg_call.rs`, `futex/mappings.rs`, `devices/`, `tools/test-serial.sh`, `docs/` |
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists and the heap, new `objects/wait_set.rs`, `objects/wait.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `handles.rs`, `messages.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `tools/test-serial.sh`, a test program |
 | 7 | Timers in sets, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `scheduler/mod.rs`, `syscall/wait_set.rs`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
@@ -790,6 +806,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `stop`, with step 2 of ADR 0063 | A process with 256 channel ends is killed. The first hold walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |
 | `fat-write` | 100 files and 28 directories are open under `/disk`. An `open` that would create one more returns `OutOfMemory`, and there is no new file. A file elsewhere still opens. | A limit for files alone, or a check after the file was created |
 | `mem-negative` | Several address spaces fill the 1,024 objects, because one has only 256 ranges. | An object that one refusal leaves behind |
+| `limits` | A process fills its 256 handles, uses the slots again in another order, spawns with a grant from the last one, and ends with every slot in use. Each call that makes an object is refused when none is free. Almost all objects are channel ends with full queues. A heap with holes of 2 KiB refuses a process, and one more hole of 3 KiB lets it start. A full heap refuses a thread, and a process at each of its records. Two programs with channel ends stop before the reaper runs. | 255 handles or fewer objects. A slot that keeps its generation. An end that forgets a slot. Half a channel that stays. A stack slot that a refused process or thread keeps. A reaper that halts with ends left, or that takes the next thread before them |
 | `msg`, `threads`, `stop`, `udev-reset` | `object_wait` with each condition of a channel, a process, a thread, and a device, already true and becoming true, also after the peer has ended. The caller's own thread is refused. `msg-negative` and `udev-negative` have the other rows of the failures. | One missing signal for each row of the table |
 | `waitset` | One set with 64 channels. Each gets a message in turn, and then all of them. Every key is reported. For one message the kernel counts the same number of checked entries with 8, 64, and 900 entries. | A limit below 64. A scan |
 | `waitset` | Three channels stay ready. With a count of 1, each is reported once in every three waits. With a count of 64, one wait returns exactly three events. | An entry that stays at the front, or one that is put back within the round |
@@ -816,9 +833,8 @@ the rounding of deadlines, and the range of the offset. Miri runs on the crate o
 
 **Checked for this record.** The sizes and offsets of `SetEntry`, `SetEvent`, and `ClockInfo` were
 compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes, and
-the handle table with 16 and 256 slots, which has 192 and 3,072 bytes. The object table, with the
-kernel's own 64 handles, had 19,208 bytes in a release kernel then. With the record of a wait for a word
-it has 24,336.
+the handle table with 16 and 256 slots, which has 192 and 3,072 bytes. The case `limits` measures the
+heap with the most objects that the calls can make.
 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on

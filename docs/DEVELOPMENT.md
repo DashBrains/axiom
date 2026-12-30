@@ -378,37 +378,41 @@ These notes cover the implementation through 0.7.0. The
   1,024-byte I/O buffer, or one 1,514-byte frame. Message payloads and the reply of
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
-  These are the deepest stacks measured in debug on QEMU. They are measured paths
-  and no upper bounds. A timer interrupt adds 472 bytes at any depth. `spawn`, `atomic_wait`, and
-  `atomic_wake` were measured with the checker of the lock order, and the others before it. By the
-  frame sizes in the disassembly, it adds 16 bytes to the timer and at most 480 to a path that ends in
-  a lock.
+  These are the deepest stacks measured in debug on QEMU, from the top of the stack.
+  They are measured paths and no upper bounds. A timer interrupt adds up to 488 bytes at any depth. The
+  probe filled the free part of the stack with a pattern before each call, and looked for the
+  lowest changed word after it. It skipped calls in which the clock advanced, unless they had the same
+  depth in each run. It also skipped calls in which a test hook ran, because a hook can run a whole
+  second call on the same stack. The page fault was not measured with the others.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,576 |
-  | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 9,488 |
-  | `open` that creates a file on the FAT32 volume | 9,384 |
-  | `map` | 8,600 |
-  | `channel_send` that discards a reply with the last handle to such a file | 7,992 |
+  | `spawn` | 11,528 |
+  | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 8,600 |
+  | `open` that creates a file on the FAT32 volume | 8,408 |
+  | `map` | 8,176 |
+  | `channel_send` that discards a reply with the last handle to such a file | 8,120 |
   | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
-  | `write` | 7,880 |
-  | `read` | 7,336 |
-  | `close` that writes a changed file to the FAT32 volume | 7,272 |
-  | `mkdir` on the FAT32 volume | 6,696 |
-  | `channel_receive` | 6,584 |
-  | `atomic_wait` | 5,688 |
-  | `close` of the last handle to a process | 5,520 |
-  | `thread_start` | 5,064 |
-  | `atomic_wake` | 4,920 |
-  | `thread_wait` | 4,456 |
-  | `thread_create` | 3,752 |
-  | `sync` of the FAT32 volume | 3,024 |
+  | `protect` | 7,456 |
+  | `write` | 7,032 |
+  | `close` that writes a changed file to the FAT32 volume | 6,952 |
+  | `channel_create` | 6,856 |
+  | `mkdir` on the FAT32 volume | 6,712 |
+  | `read` | 6,504 |
+  | `channel_receive` | 6,152 |
+  | `close` of the last handle to a process | 5,112 |
+  | `object_wait` | 4,928 |
+  | `atomic_wake` | 4,728 |
+  | `thread_start` | 4,616 |
+  | `thread_create` | 4,552 |
+  | `atomic_wait` | 4,376 |
+  | `thread_wait` | 4,344 |
+  | `sync` of the FAT32 volume | 3,136 |
   | A page fault that waits | 1,864 |
-  | `thread_exit` | 1,408 |
-  | The reaper on the kernel thread, whose stack has 80 KiB | 18,520 |
+  | `thread_exit` | 1,808 |
+  | The reaper on the kernel thread, whose stack has 80 KiB, without what lies above it | 5,208 |
 
-  With a timer interrupt, the deepest of these leaves 4,320 bytes of the 16 KiB in
+  With a timer interrupt, the deepest of these leaves 4,368 bytes of the 16 KiB in
   debug. Measure again after a change on one of these paths. In debug, each move of
   a value takes its size again. So a large record in `Object` or in a process makes
   every path deeper that releases a reference.
@@ -714,13 +718,20 @@ These notes cover the implementation through 0.7.0. The
   the exact deadline cases. Its ID hook advances the next ID to 0xFFFF
   to test wraparound with an abandoned ID. The page and handle hooks use
   the same kernel paths that supply pages and withdraw handles.
+- `limits` fills handle tables, the object table, and the kernel heap. It prints the
+  heap in use at each load. Its `Crowded` leaves only holes of a chosen size in the heap,
+  so that one allocation fails and the smaller ones succeed. Its `Full` leaves no hole of
+  64 bytes, and a test then makes one hole larger in small steps, so that a call fails at each
+  of its allocations. Values that a test keeps
+  on the heap count in `resources`, so take the count before you make them.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live
   objects by kind, kernel handles, ring-0 stack slots, and filesystem
   nodes, data, and pins. Compare after each cycle. To test an exhausted
-  arena, insert `Object::Heap` placeholders until one slot remains, then
-  release them. Update `Object`, `Object::kind`, finalization and its
+  arena, `hooks::Fillers` takes every free place, or all but a given number, and
+  gives them back when it goes. One program cannot take all 1,024 objects, because it has
+  256 handles and 256 ranges. Update `Object`, `Object::kind`, finalization and its
   bounded release list, `tests::counts` as appropriate, `ObjectKind::ALL`,
   the frozen-number test, and the shell's `objects` counters for a new kind.
 - Run actual binaries with `loader::start_program`. For console tests,

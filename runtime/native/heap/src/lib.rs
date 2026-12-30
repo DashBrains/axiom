@@ -46,7 +46,7 @@ const PAGE: usize = abi::user::PAGE_SIZE as usize;
 /// The smallest segment.
 pub const STEP: usize = 16 * PAGE;
 /// The most segments at a time. This is a limit of the heap's own, so that one
-/// program does not take all of the 128 memory objects that the kernel has for
+/// program does not take all of the 1,024 objects that the kernel has for
 /// everyone.
 pub const MAX_SEGMENTS: usize = 64;
 

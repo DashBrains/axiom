@@ -155,10 +155,13 @@ fn look(arena: &ObjectArena, id: ObjectId, condition: Conditions) -> Result<Watc
         (Object::Process(_), Conditions::SETTLED) => {
             (process::is_settled(arena, id), (id, Event::Process))
         }
-        (Object::Thread(thread), Conditions::SETTLED) => (
-            matches!(thread.state, ThreadLife::Stopped(_)),
-            (id, Event::Thread),
-        ),
+        (Object::Thread(thread), Conditions::SETTLED) => {
+            let [thread] = thread.as_ref();
+            (
+                matches!(thread.state, ThreadLife::Stopped(_)),
+                (id, Event::Thread),
+            )
+        }
         (Object::Device(_), Conditions::SETTLED) => {
             (device::is_settled(arena, id)?, (id, Event::Device))
         }

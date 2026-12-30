@@ -240,7 +240,10 @@ pub(super) fn waiters(
             let [process] = process.as_mut();
             Some(&mut process.waiters)
         }
-        (Object::Thread(thread), Event::Thread) => Some(&mut thread.waiters),
+        (Object::Thread(thread), Event::Thread) => {
+            let [thread] = thread.as_mut();
+            Some(&mut thread.waiters)
+        }
         (Object::Device(device), Event::Device) => Some(&mut device.waiters),
         _ => None,
     }

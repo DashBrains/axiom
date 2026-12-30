@@ -47,16 +47,17 @@ pub(crate) const CAPACITY: usize = 64;
 /// Live objects at once. Each program segment and stack is one, so a process
 /// needs up to 12: itself, its thread, its address space, 8 segments, and its
 /// stack.
-pub(crate) const OBJECT_CAPACITY: usize = 128;
-/// Handle slots in each process's table.
-pub(crate) const PROCESS_HANDLES: usize = 16;
+pub(crate) const OBJECT_CAPACITY: usize = 1024;
+/// Handle slots in each process's table. The slot of a handle is its low 16 bits
+/// (H1), so any number up to 65,536 would fit.
+pub(crate) const PROCESS_HANDLES: usize = 256;
 /// Threads that a process has at once: created, live, and stopped until the
 /// reaper has taken them.
 pub(crate) const PROCESS_THREADS: usize = 16;
 /// The arena that owns every kernel object.
-pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
+pub(crate) type ObjectArena = Arena<Object>;
 /// A process's handle table.
-pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
+pub(crate) type ProcessHandles = HandleTable<ObjectId>;
 
 /// References that wait at once while one is released. It starts with one. An
 /// endpoint adds the handles of its queue, 32 at most. An endpoint among them
@@ -94,10 +95,11 @@ pub(crate) enum Object {
     KernelTask,
     /// The kernel heap, as a memory region.
     Heap,
-    /// Beside the arena, because it is by far the largest record, and the others
+    /// Beside the arena, because it is far larger than most records, and the others
     /// would need as much room, also on a stack when they move.
     Process(Box<[Process; 1]>),
-    Thread(Thread),
+    /// Beside the arena for the same reason.
+    Thread(Box<[Thread; 1]>),
     AddressSpace(AddressSpace),
     /// A memory object (ADR 0045).
     Memory(MemoryObject),
@@ -188,6 +190,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
+        let [thread] = thread.as_ref();
         Ok(thread)
     }
 
@@ -201,6 +204,7 @@ impl Object {
             return Err(AxiomError::WrongKind);
         };
 
+        let [thread] = thread.as_mut();
         Ok(thread)
     }
 
@@ -359,7 +363,7 @@ pub(crate) struct MemoryObject {
 /// reference to it in turn, until the process has ended and the thread has
 /// stopped.
 pub(crate) struct Process {
-    pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
+    pub handles: ProcessHandles,
     /// `None` once the teardown has released it.
     pub address_space: Option<ObjectId>,
     pub threads: [Option<ObjectId>; PROCESS_THREADS],
@@ -424,16 +428,18 @@ pub(crate) enum ThreadLife {
     Stopped(ThreadEnd),
 }
 
+/// Both tables have no slots until [`init`] makes them on the heap, so the
+/// kernel image holds neither.
 struct Objects {
-    arena: Arena<Object, OBJECT_CAPACITY>,
-    kernel: HandleTable<ObjectId, CAPACITY>,
+    arena: ObjectArena,
+    kernel: HandleTable<ObjectId>,
 }
 
 static OBJECTS: Lock<Objects> = Lock::new(
     LockName::Objects,
     Objects {
-        arena: Arena::new(),
-        kernel: HandleTable::new(),
+        arena: Arena::empty(),
+        kernel: HandleTable::empty(),
     },
 );
 
@@ -515,14 +521,17 @@ pub(crate) fn is_held_here() -> bool {
     OBJECTS.is_held_here()
 }
 
-/// Registers the boot objects (the console, the shell task, the heap, and
-/// the file system's root directory). Runs once, after memory and
+/// Makes the tables and registers the boot objects (the console, the shell task,
+/// the heap, and the file system's root directory). Runs once, after memory and
 /// `filesystem::init`, and before the shell.
 pub(crate) fn init() -> Result<(), AxiomError> {
     let mut objects = OBJECTS.lock();
     if BOOT_HANDLES.get().is_some() {
         return Err(AxiomError::Busy);
     }
+    objects.arena = Arena::with_slots::<OBJECT_CAPACITY>().map_err(|_| AxiomError::OutOfMemory)?;
+    objects.kernel = HandleTable::with_slots::<CAPACITY>()?;
+
     let console = register(
         &mut objects,
         Object::Console,
@@ -601,17 +610,17 @@ pub(crate) fn references(handle: Handle) -> Result<u32, AxiomError> {
 /// Statistics (no indices, generations, or addresses).
 pub(crate) fn stats() -> Stats {
     let objects = OBJECTS.lock();
+    let mut live_objects = 0;
     let mut live_by_kind = [0; ObjectKind::ALL.len()];
-    for (count, kind) in live_by_kind.iter_mut().zip(ObjectKind::ALL) {
-        *count = objects
-            .arena
-            .iter()
-            .filter(|(_, object)| object.kind() == kind)
-            .count();
+    for (_, object) in objects.arena.iter() {
+        live_objects += 1;
+        for (count, kind) in live_by_kind.iter_mut().zip(ObjectKind::ALL) {
+            *count += usize::from(object.kind() == kind);
+        }
     }
     Stats {
         handles: objects.kernel.stats(),
-        live_objects: objects.arena.live(),
+        live_objects,
         live_by_kind,
     }
 }
@@ -619,7 +628,7 @@ pub(crate) fn stats() -> Stats {
 /// Runs `f` with the arena and the kernel table, under the `OBJECTS` lock.
 /// Returns ids whose references `f` gave up, for `release` after the lock.
 pub(crate) fn with_objects<R>(
-    f: impl FnOnce(&mut Arena<Object, OBJECT_CAPACITY>, &mut HandleTable<ObjectId, CAPACITY>) -> R,
+    f: impl FnOnce(&mut ObjectArena, &mut HandleTable<ObjectId>) -> R,
 ) -> R {
     let mut objects = OBJECTS.lock();
     let Objects { arena, kernel } = &mut *objects;
@@ -628,8 +637,8 @@ pub(crate) fn with_objects<R>(
 
 /// A handle to delegate: `source` in `table` (the kernel's, or a parent
 /// process's), attenuated to `rights`.
-pub(crate) struct Delegation<'a, const N: usize> {
-    pub table: &'a HandleTable<ObjectId, N>,
+pub(crate) struct Delegation<'a> {
+    pub table: &'a HandleTable<ObjectId>,
     pub source: Handle,
     pub rights: Rights,
 }
@@ -637,10 +646,10 @@ pub(crate) struct Delegation<'a, const N: usize> {
 /// Delegates a handle into `destination` with the delegation's rights (a
 /// subset of the source's; the source must hold `DUPLICATE`), taking a new
 /// reference to the object (H4).
-pub(crate) fn delegate<const N: usize, const M: usize>(
-    arena: &mut Arena<Object, OBJECT_CAPACITY>,
-    delegation: Delegation<'_, N>,
-    destination: &mut HandleTable<ObjectId, M>,
+pub(crate) fn delegate(
+    arena: &mut ObjectArena,
+    delegation: Delegation<'_>,
+    destination: &mut HandleTable<ObjectId>,
 ) -> Result<Handle, AxiomError> {
     let resolved = delegation
         .table
@@ -649,10 +658,10 @@ pub(crate) fn delegate<const N: usize, const M: usize>(
 }
 
 /// Inserts the result of a checked delegation and takes its reference.
-pub(crate) fn delegate_resolved<const N: usize>(
+pub(crate) fn delegate_resolved(
     arena: &mut ObjectArena,
     resolved: (Access, ObjectId),
-    destination: &mut HandleTable<ObjectId, N>,
+    destination: &mut HandleTable<ObjectId>,
 ) -> Result<Handle, AxiomError> {
     let (access, object) = resolved;
     ipc::check_copy(arena, object, access.rights)?;
@@ -669,7 +678,7 @@ pub(crate) fn delegate_resolved<const N: usize>(
 /// Closes a handle that `insert` returned a moment ago, to undo it when a
 /// later step fails. The handle cannot be stale, so a failure here breaks
 /// the table's invariants and is only reported.
-pub(crate) fn undo_insert<const N: usize>(handles: &mut HandleTable<ObjectId, N>, handle: Handle) {
+pub(crate) fn undo_insert(handles: &mut HandleTable<ObjectId>, handle: Handle) {
     if let Err(error) = handles.close(handle) {
         console::write_fmt(format_args!(
             "objects: undoing a handle insert failed: {error:?}\n"
@@ -681,7 +690,7 @@ pub(crate) fn undo_insert<const N: usize>(handles: &mut HandleTable<ObjectId, N>
 /// later step fails. It drops an object whose last reference this was
 /// without finalizing it, so the object must hold nothing to undo: an
 /// endpoint with an empty queue, or a file whose pin the caller releases.
-pub(crate) fn drop_reference(arena: &mut Arena<Object, OBJECT_CAPACITY>, id: ObjectId) {
+pub(crate) fn drop_reference(arena: &mut ObjectArena, id: ObjectId) {
     if let Err(error) = arena.release(id) {
         console::write_fmt(format_args!(
             "objects: giving back a reference to {id:?} failed: {error:?}\n"
@@ -700,9 +709,9 @@ pub(crate) fn drop_reference(arena: &mut Arena<Object, OBJECT_CAPACITY>, id: Obj
     clippy::too_many_arguments,
     reason = "the arena, a handle in a table, and who closes it"
 )]
-pub(crate) fn close_handle<const N: usize>(
+pub(crate) fn close_handle(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId, N>,
+    handles: &mut HandleTable<ObjectId>,
     handle: Handle,
     dropper: Option<ObjectId>,
 ) -> Result<Released, AxiomError> {

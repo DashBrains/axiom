@@ -738,6 +738,9 @@ fn backends_may_leave_operations_unsupported() {
             Ok(())
         }
         fn close(&mut self, _: NodeId) {}
+        fn open_count(&self) -> usize {
+            0
+        }
         fn stat(&self, _: NodeId) -> Result<Stat, AxiomError> {
             Ok(Stat {
                 kind: NodeKind::Directory,

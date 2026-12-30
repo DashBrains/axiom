@@ -27,11 +27,12 @@
 //!
 //! Nothing here allocates or needs a free slot of any table.
 
+use abi::{Handle, Rights};
 use object_arena::ObjectId;
 
 use super::{
-    HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released, arena_error,
-    device, drop_reference, release_in, release_object, with_objects,
+    HandleRef, Object, ObjectArena, Process, ProcessState, Released, arena_error, device,
+    drop_reference, release_in, release_object, with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
@@ -57,9 +58,19 @@ struct Work {
     /// last handle and its threads, and its last reference is the reaper's.
     first: Option<ObjectId>,
     last: Option<ObjectId>,
-    /// The new channel ends of the process that ended last. Their rights are
-    /// withdrawn, and their references are still to be dropped.
-    channels: [Option<ObjectId>; PROCESS_HANDLES],
+    /// The process that ended last, if it still has new channel ends.
+    withdrawn: Option<Withdrawn>,
+}
+
+/// An ended process whose new channel ends have lost their rights already, and
+/// still have their handles in its table. The table is the list of what is left,
+/// however long it is. The process cannot go away before that: if its last handle
+/// closes, its last reference is the reaper's, and [`tear_down`] comes later.
+#[derive(Clone, Copy)]
+struct Withdrawn {
+    process: ObjectId,
+    /// The first slot of the table to look at. No channel end is before it.
+    next: usize,
 }
 
 static WORK: Lock<Work> = Lock::new(
@@ -67,7 +78,7 @@ static WORK: Lock<Work> = Lock::new(
     Work {
         first: None,
         last: None,
-        channels: [None; PROCESS_HANDLES],
+        withdrawn: None,
     },
 );
 
@@ -75,7 +86,7 @@ static WORK: Lock<Work> = Lock::new(
 pub(crate) fn has_work() -> bool {
     let has_teardown = {
         let work = WORK.lock();
-        work.first.is_some() || work.channels.iter().any(Option::is_some)
+        work.first.is_some() || work.withdrawn.is_some()
     };
     has_teardown || scheduler::has_stopped_thread() || device::has_work()
 }
@@ -90,6 +101,12 @@ pub(crate) fn run() {
     while step() && clock::ticks() == start {}
 
     device::run();
+}
+
+/// Runs one step, as [`run`] does if the tick count changes during the first one.
+#[cfg(feature = "test-limits")]
+pub(crate) fn run_one_step() {
+    step();
 }
 
 /// Runs the reaper and the user threads until the process `id`, which has lost
@@ -125,12 +142,41 @@ fn step() -> bool {
     true
 }
 
-/// Drops the reference to a new channel end that an ended process had, with the
-/// messages that nobody can receive any more.
+/// Closes one handle to a new channel end that an ended process had, and drops
+/// the reference, with the messages that nobody can receive any more. The rights
+/// of the handle are gone already, so nothing here may withdraw them again.
 fn release_channel(arena: &mut ObjectArena) -> Option<Released> {
-    let end = WORK.lock().channels.iter_mut().find_map(Option::take)?;
+    let Withdrawn { process: id, next } = WORK.lock().withdrawn?;
+    let Some((handle, _, end)) = next_channel(arena, id, next) else {
+        WORK.lock().withdrawn = None;
+        return None;
+    };
+
+    WORK.lock().withdrawn = Some(Withdrawn {
+        process: id,
+        next: usize::from(handle.index()) + 1,
+    });
+    let closed = process(arena, id).handles.close(handle);
+    assert_eq!(closed, Ok(end), "a handle that the walk just found");
     let queue = ipc::take_unread(arena, end);
     Some(release_object(arena, end, queue))
+}
+
+/// The first handle to a new channel end in the table of the process `id`, from
+/// the slot `start` on.
+fn next_channel(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    start: usize,
+) -> Option<(Handle, Rights, ObjectId)> {
+    let mut start = start;
+    loop {
+        let (handle, access, object) = process(arena, id).handles.next_from(start)?;
+        if ipc::endpoint(arena, object).is_some_and(Endpoint::is_native) {
+            return Some((handle, access.rights, object));
+        }
+        start = usize::from(handle.index()) + 1;
+    }
 }
 
 /// Takes one stopped thread off its process, and ends the process with its last
@@ -164,27 +210,31 @@ fn reap_thread(arena: &mut ObjectArena) -> bool {
     true
 }
 
-/// Takes the new channel ends out of the table of the ended process `id`. Their
-/// peers see the loss at once (ADR 0046). The references go in the next steps,
-/// before another thread is taken, so there is always room for them.
+/// Withdraws the rights of all new channel ends in the table of the ended process
+/// `id`. Their peers see the loss at once (ADR 0046). The handles and references go
+/// in the next steps, before another thread is taken, so one process at a time is
+/// in that state.
 fn withdraw_channels(arena: &mut ObjectArena, id: ObjectId) {
-    let mut handles = core::mem::take(&mut process(arena, id).handles);
-    let mut ends = [None; PROCESS_HANDLES];
-    let mut free = ends.iter_mut();
-    handles.close_matching(
-        |_, id| ipc::endpoint(arena, id).is_some_and(Endpoint::is_native),
-        |access, id| {
-            if let Some(end) = free.next() {
-                *end = Some((id, access.rights));
-            }
-        },
-    );
-    process(arena, id).handles = handles;
-
-    for (end, rights) in ends.into_iter().flatten() {
+    let mut first = None;
+    let mut start = 0;
+    while let Some((handle, rights, end)) = next_channel(arena, id, start) {
         ipc::withdraw_rights(arena, end, rights);
+        let slot = usize::from(handle.index());
+        first.get_or_insert(slot);
+        start = slot + 1;
     }
-    WORK.lock().channels = ends.map(|end| end.map(|(id, _)| id));
+    let Some(next) = first else {
+        return;
+    };
+
+    let before = WORK
+        .lock()
+        .withdrawn
+        .replace(Withdrawn { process: id, next });
+    assert!(
+        before.is_none(),
+        "the channel ends of another process are still to be dropped"
+    );
 }
 
 /// Releases one reference of the first process on the list. `None` if the list

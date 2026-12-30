@@ -37,7 +37,7 @@ mod thread_set;
 
 pub(crate) use thread_set::ThreadSet;
 
-const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
+pub(crate) const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
 const KERNEL_THREAD: usize = USER_THREADS;
 const THREADS: usize = USER_THREADS + 1;
 

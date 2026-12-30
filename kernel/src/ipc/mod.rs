@@ -28,7 +28,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
-use object_arena::{Arena, ObjectId};
+use object_arena::ObjectId;
 
 use crate::objects::{
     self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, drop_reference, undo_insert,
@@ -61,6 +61,13 @@ pub(crate) type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLE
 
 /// A full queue can hold 4 × 8 = 32 handle references.
 pub(crate) const QUEUE_REFERENCES: usize = QUEUE_MESSAGES * MESSAGE_HANDLES;
+
+// `Endpoint::queued_in` counts in 16 bits. At most, every handle in the queue of
+// every other object and in the reply of every thread names one endpoint.
+const _: () = assert!(
+    OBJECT_CAPACITY * QUEUE_REFERENCES + scheduler::USER_THREADS * MESSAGE_HANDLES
+        <= u16::MAX as usize
+);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -389,15 +396,12 @@ impl Endpoint {
 }
 
 /// The endpoint `id` names, if it is a live one.
-pub(crate) fn endpoint(arena: &Arena<Object, OBJECT_CAPACITY>, id: ObjectId) -> Option<&Endpoint> {
+pub(crate) fn endpoint(arena: &ObjectArena, id: ObjectId) -> Option<&Endpoint> {
     arena.get(id).ok()?.as_channel().ok()
 }
 
 /// The endpoint `id` names, to change it, if it is a live one.
-pub(crate) fn endpoint_mut(
-    arena: &mut Arena<Object, OBJECT_CAPACITY>,
-    id: ObjectId,
-) -> Option<&mut Endpoint> {
+pub(crate) fn endpoint_mut(arena: &mut ObjectArena, id: ObjectId) -> Option<&mut Endpoint> {
     arena.get_mut(id).ok()?.as_channel_mut().ok()
 }
 
@@ -505,7 +509,7 @@ pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<Nativ
 /// Creates a connected pair in `arena`, one reference each. Fails with
 /// nothing created.
 fn create_pair(
-    arena: &mut Arena<Object, OBJECT_CAPACITY>,
+    arena: &mut ObjectArena,
     limits: Option<Limits>,
     [left, right]: [Rights; 2],
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
@@ -538,17 +542,17 @@ fn create_pair(
 
 /// Creates a connected pair and inserts both endpoints into `handles` with
 /// the full endpoint rights. Fails with nothing created or inserted.
-pub(crate) fn open_pair<const N: usize>(
-    arena: &mut Arena<Object, OBJECT_CAPACITY>,
-    handles: &mut HandleTable<ObjectId, N>,
+pub(crate) fn open_pair(
+    arena: &mut ObjectArena,
+    handles: &mut HandleTable<ObjectId>,
     limits: Option<Limits>,
 ) -> Result<(Handle, Handle), AxiomError> {
     open_with_rights(arena, handles, (limits, [ENDPOINT_RIGHTS; 2]))
 }
 
-fn open_with_rights<const N: usize>(
+fn open_with_rights(
     arena: &mut ObjectArena,
-    handles: &mut HandleTable<ObjectId, N>,
+    handles: &mut HandleTable<ObjectId>,
     (limits, rights): (Option<Limits>, [Rights; 2]),
 ) -> Result<(Handle, Handle), AxiomError> {
     let (first, second) = create_pair(arena, limits, rights)?;

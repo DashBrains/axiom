@@ -114,6 +114,8 @@ mod ipc;
 mod job_program;
 #[cfg(feature = "test-last-close")]
 mod last_close;
+#[cfg(feature = "test-limits")]
+mod limits;
 #[cfg(any(
     feature = "test-mem-objects",
     feature = "test-mem-negative",
@@ -129,6 +131,7 @@ mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-futex",
     feature = "test-ipc",
     feature = "test-services",
@@ -409,6 +412,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-msg-negative") as usize
     + cfg!(feature = "test-stop") as usize
     + cfg!(feature = "test-last-close") as usize
+    + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
     + cfg!(feature = "test-threads") as usize
@@ -547,6 +551,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     stop::run();
     #[cfg(feature = "test-last-close")]
     last_close::run();
+    #[cfg(feature = "test-limits")]
+    limits::run();
     #[cfg(feature = "test-fault-wait")]
     fault_wait::run();
     #[cfg(feature = "test-msg-call")]

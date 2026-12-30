@@ -32,11 +32,14 @@ pub(crate) const LIMITS: Limits = Limits {
 /// The namespace: the RAM file system, with the disk at `/disk`.
 pub(crate) type Namespace = Mounted<RamFs, Fat32<BlockDisk>>;
 
-// Every pin on the disk volume belongs to an open `File` or `Directory`
-// object, so the volume's pin table can never fill. `vfs::open` pins after
-// it creates a file, and a pin refused then would leave the new file
-// behind (V4).
-const _: () = assert!(crate::objects::OBJECT_CAPACITY <= fat32::MAX_PINNED);
+/// Files and directories that can be open under `/disk` at once, whatever volume
+/// is there. Each `File` or `Directory` object has one pin, so this counts open
+/// descriptions and not handles.
+const DISK_OPEN: usize = 128;
+
+// `vfs::open` pins after it creates a file, and a pin refused then would leave
+// the new file behind (V4). So the limit comes before the volume's table is full.
+const _: () = assert!(DISK_OPEN <= fat32::MAX_PINNED);
 
 /// The mount point's name in the RAM file system's root.
 pub(crate) const DISK_MOUNT: &str = "disk";
@@ -96,7 +99,7 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     if fs.is_some() {
         return Err(AxiomError::Busy);
     }
-    *fs = Some(Mounted::new(RamFs::new(LIMITS)?));
+    *fs = Some(Mounted::new(RamFs::new(LIMITS)?, DISK_OPEN));
     Ok(())
 }
 
@@ -140,8 +143,7 @@ pub(crate) fn mode_name(mode: Mode) -> &'static str {
 /// does to the volume, without one. `Busy` while anything on it is open.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn remount_disk() -> Result<Mode, DiskError> {
-    with_fs(|fs| fs.unmount(|volume| volume.usage().pins).map(drop))
-        .map_err(DiskError::Namespace)?;
+    with_fs(|fs| fs.unmount().map(drop)).map_err(DiskError::Namespace)?;
     let volume = Fat32::mount(block_disk()?).map_err(DiskError::Volume)?;
     let mode = volume.mode();
     with_fs(|fs| fs.mount(volume, DISK_MOUNT)).map_err(DiskError::Namespace)?;

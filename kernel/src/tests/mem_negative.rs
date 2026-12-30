@@ -762,24 +762,68 @@ fn handles_run_out(c: &mut Checks, p: &mut Client) {
         .equals(&counts(), &before);
 }
 
-/// Mappings keep objects alive without a handle, so one program can use every
-/// object of the kernel.
+/// Mappings keep objects alive without a handle, so programs can use every object
+/// of the kernel. One of them has too few ranges for that.
 fn objects_run_out(c: &mut Checks, p: &mut Client) {
+    let free = || objects::OBJECT_CAPACITY - objects::stats().live_objects;
     let before = counts();
-    let mut mapped = 0u64;
-    let error = loop {
-        match p.map_new(FREE + mapped * PAGE, PAGE) {
-            Ok(_) => mapped += 1,
-            Err(error) => break error,
-        }
-    };
+    let mut others = Vec::new();
+    while free() > MAPPED {
+        let (mut other, _) = Client::new(&[]);
+        map_objects(&mut other, MAPPED.min(free()));
+        others.push(other);
+    }
+    c.check("one address space cannot hold every object")
+        .equals(others.len() > 1, true);
+    let left = free();
+    map_objects(p, left);
+
+    let full = counts();
     c.check("the kernel has a last object")
-        .equals(error, AxiomError::OutOfMemory);
-    c.check("which is number 128")
         .equals(objects::stats().live_objects, objects::OBJECT_CAPACITY);
-    p.unmap(FREE, mapped * PAGE).expect("unmap");
-    c.check("one unmap frees all of them")
+    c.check("another one is refused").equals(
+        p.map_new(FREE + bytes_of(left), PAGE),
+        Err(AxiomError::OutOfMemory),
+    );
+    let refused: Vec<_> = others
+        .iter_mut()
+        .map(|other| other.create(PAGE, RW))
+        .collect();
+    c.check("to every program").equals(
+        refused
+            .iter()
+            .all(|result| *result == Err(AxiomError::OutOfMemory)),
+        true,
+    );
+    c.check("and no refusal leaves an object")
+        .equals(&counts(), &full);
+
+    p.unmap(FREE, PAGE).expect("unmap");
+    c.check("an object that goes leaves its place to one")
+        .equals(p.map_new(FREE, PAGE), Ok(FREE));
+    c.check("and no more")
+        .equals(p.create(PAGE, RW), Err(AxiomError::OutOfMemory));
+
+    drop(others);
+    p.unmap(FREE, bytes_of(left)).expect("unmap");
+    c.check("the ends and one unmap free all of them")
         .equals(&counts(), &before);
+}
+
+/// Objects that one program maps in [`objects_run_out`]. Its stack and its code
+/// need ranges too.
+const MAPPED: usize = MAX_RANGES - 16;
+
+fn bytes_of(pages: usize) -> u64 {
+    pages as u64 * PAGE
+}
+
+/// Maps `count` objects of a page each, one after the other from `FREE`.
+fn map_objects(p: &mut Client, count: usize) {
+    for index in 0..count {
+        p.map_new(FREE + bytes_of(index), PAGE)
+            .expect("map an object");
+    }
 }
 
 /// Others take the last object slots while a call clears its pages. The hook
