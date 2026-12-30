@@ -156,7 +156,6 @@ impl KernelPageTable {
     }
 
     /// Physical address backing `virt` in the kernel's own tables, if mapped.
-    #[cfg(feature = "test-memory")]
     pub(crate) fn translate(&self, virt: u64) -> Option<u64> {
         use x86_64::structures::paging::Translate;
 

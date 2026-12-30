@@ -1,0 +1,179 @@
+//! Boot CPU local APIC register access in xAPIC mode.
+
+mod config;
+
+use x86_64::registers::model_specific::Msr;
+
+use super::interrupts::{
+    ERROR_VECTOR, InterruptError, SPURIOUS_VECTOR, TIMER_VECTOR, map_controller,
+};
+use crate::memory::mmio::MmioRegion;
+
+use self::config::BaseError;
+
+const IA32_APIC_BASE: u32 = 0x1b;
+
+const ID: usize = 0x020;
+const VERSION: usize = 0x030;
+const TASK_PRIORITY: usize = 0x080;
+const EOI: usize = 0x0b0;
+const SPURIOUS: usize = 0x0f0;
+const ISR: usize = 0x100;
+const IRR: usize = 0x200;
+const ESR: usize = 0x280;
+const CMCI: usize = 0x2f0;
+#[cfg(feature = "test-apic")]
+const ICR: usize = 0x300;
+const LVT_TIMER: usize = 0x320;
+const LVT_THERMAL: usize = 0x330;
+const LVT_PERF: usize = 0x340;
+const LVT_LINT0: usize = 0x350;
+const LVT_LINT1: usize = 0x360;
+const LVT_ERROR: usize = 0x370;
+const INITIAL_COUNT: usize = 0x380;
+const CURRENT_COUNT: usize = 0x390;
+const DIVIDE_CONFIG: usize = 0x3e0;
+
+const MASKED: u32 = 1 << 16;
+const PERIODIC: u32 = 1 << 17;
+const DIVIDE_BY_16: u32 = 0b0011;
+const MASKED_ENTRY: u32 = MASKED | 254;
+const LVT_REGISTERS: [usize; 7] = [
+    LVT_TIMER,
+    LVT_THERMAL,
+    LVT_PERF,
+    LVT_LINT0,
+    LVT_LINT1,
+    LVT_ERROR,
+    CMCI,
+];
+
+pub(super) struct LocalApic {
+    registers: MmioRegion,
+    pub(super) physical: u64,
+    pub(super) id: u8,
+    lvt_count: usize,
+}
+
+impl LocalApic {
+    pub(super) fn map() -> Result<Self, InterruptError> {
+        let features = core::arch::x86_64::__cpuid(1).edx;
+        let physical = config::physical_base(features, || {
+            // SAFETY: physical_base calls this only if CPUID reports an APIC.
+            // Ring 0 may read that machine register without changing its mode.
+            unsafe { Msr::new(IA32_APIC_BASE).read() }
+        })
+        .map_err(|error| match error {
+            BaseError::NoLocalApic => InterruptError::NoLocalApic,
+            BaseError::Disabled => InterruptError::LocalApicDisabled,
+            BaseError::X2Apic => InterruptError::X2ApicMode,
+            BaseError::ZeroAddress => InterruptError::BadControllerPage,
+        })?;
+
+        let registers = map_controller(physical)?;
+        let id = config::controller_id(registers.read32(ID)).ok_or(InterruptError::BadApicId)?;
+        let lvt_count = config::lvt_count(registers.read32(VERSION), LVT_REGISTERS.len())
+            .ok_or(InterruptError::BadControllerPage)?;
+        Ok(Self {
+            registers,
+            physical,
+            id,
+            lvt_count,
+        })
+    }
+
+    pub(super) fn prepare(&self) {
+        for &register in LVT_REGISTERS.iter().take(self.lvt_count) {
+            self.registers.write32(register, MASKED_ENTRY);
+        }
+        self.registers.write32(INITIAL_COUNT, 0);
+
+        self.registers.write32(TASK_PRIORITY, 0);
+        self.registers
+            .write32(SPURIOUS, 0x100 | u32::from(SPURIOUS_VECTOR));
+        self.registers.write32(ESR, 0);
+        self.registers.write32(ESR, 0);
+        self.registers.write32(LVT_ERROR, u32::from(ERROR_VECTOR));
+    }
+
+    pub(super) fn acknowledge(&self) {
+        self.registers.write32(EOI, 0);
+    }
+
+    pub(super) fn collect_error(&self) -> u32 {
+        self.registers.write32(ESR, 0);
+        self.registers.read32(ESR)
+    }
+
+    pub(super) fn in_service(&self, vector: u8) -> bool {
+        let bank = usize::from(vector / 32);
+        self.registers.read32(ISR + 0x10 * bank) & (1 << (vector % 32)) != 0
+    }
+
+    pub(super) fn has_in_service(&self) -> bool {
+        self.any_vector_set(ISR)
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.any_vector_set(IRR)
+    }
+
+    pub(super) fn exception_pending(&self) -> bool {
+        self.registers.read32(IRR) & 0xffff_0000 != 0
+    }
+
+    fn any_vector_set(&self, start: usize) -> bool {
+        (0..8).any(|bank| self.registers.read32(start + 0x10 * bank) != 0)
+    }
+
+    pub(super) fn start_window(&self) {
+        self.registers
+            .write32(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+        self.registers.write32(DIVIDE_CONFIG, DIVIDE_BY_16);
+        self.registers.write32(INITIAL_COUNT, u32::MAX);
+    }
+
+    pub(super) fn current_count(&self) -> u32 {
+        self.registers.read32(CURRENT_COUNT)
+    }
+
+    pub(super) fn start_periodic(&self, count: u32) {
+        self.registers.write32(DIVIDE_CONFIG, DIVIDE_BY_16);
+        self.registers
+            .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));
+        self.registers.write32(INITIAL_COUNT, count);
+    }
+
+    #[cfg(feature = "test-apic")]
+    pub(super) fn seed_extint(&self) {
+        self.registers.write32(LVT_LINT0, 7 << 8);
+    }
+
+    #[cfg(feature = "test-apic")]
+    pub(super) fn check_lint0(&self) {
+        assert_eq!(self.registers.read32(LVT_LINT0), MASKED_ENTRY);
+    }
+
+    #[cfg(feature = "test-apic")]
+    pub(super) fn send_to_self(&self, vector: u8) {
+        const DELIVERY_PENDING: u32 = 1 << 12;
+        self.registers.write32(ICR, (1 << 18) | u32::from(vector));
+        assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
+    }
+
+    #[cfg(feature = "test-apic")]
+    pub(super) fn pending(&self, vector: u8) -> bool {
+        let bank = usize::from(vector / 32);
+        self.registers.read32(IRR + 0x10 * bank) & (1 << (vector % 32)) != 0
+    }
+
+    #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+    pub(super) fn check_timer(&self, count: u32) {
+        assert_eq!(self.registers.read32(DIVIDE_CONFIG), DIVIDE_BY_16);
+        assert_eq!(
+            self.registers.read32(LVT_TIMER),
+            PERIODIC | u32::from(TIMER_VECTOR)
+        );
+        assert_eq!(self.registers.read32(INITIAL_COUNT), count);
+    }
+}

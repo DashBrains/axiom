@@ -50,8 +50,11 @@ cited below.
   in the x86-64 boot adapter asks the bootloader to map all physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
-  a normal build uses it (inside `arch::paging`) only to reach page-table
-  frames and to initialize a freshly allocated frame before it is mapped (U3).
+  the paging backend uses it to reach page-table frames and initialize a
+  freshly allocated frame before it is mapped (U3). Initial setup may also
+  copy firmware tables through `memory::copy_firmware` once the heap is
+  ready. A copy requires continuous coverage by firmware RAM and refuses
+  overflow and overlap with other memory kinds or the framebuffer.
   Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
@@ -92,8 +95,9 @@ cited below.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
-  map view, physical-memory offset, archive bytes, and optional validated
-  framebuffer before heap setup. `boot::kernel_main` initializes the display
+  map view, physical-memory offset, archive bytes, and the optional physical
+  ACPI root address and framebuffer mapping before heap setup.
+  `boot::kernel_main` initializes the display
   before `console::init` and `arch::init`
   (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `filesystem::init`
   (the empty RAM file system), `objects::init` (which pins the root for its
@@ -101,7 +105,8 @@ cited below.
   `scheduler::init` (the boot context becomes the kernel thread). It then
   records the boot ramdisk and installs its programs in `/bin`
   (`process::loader`, R2), prints the banner and memory summary, and calls
-  `arch::start_timer`, which enables interrupts. Last come `devices::init`
+  `arch::start_interrupts`, which reads ACPI, takes over the controllers,
+  calibrates the timer, and enables interrupts. Last come `devices::init`
   (the PCI scan, the block and network devices, D4, the clock, and the
   entropy source), which needs ticks to bound its requests, then
   `objects::register_net_device` if there is a network device, and then `filesystem::mount_disk` (the
@@ -156,29 +161,27 @@ cited below.
 
 ## Interrupt context
 
-- **I1 — IRQ handlers only touch atomics, the PIC, and the UART.**
-  - The timer handler (vector 32) does `clock::tick` (one atomic add),
-    `task::wake` (one atomic store), and EOI. Only if it interrupted ring 3,
-    it then charges the tick (one atomic add) and lets the scheduler switch
-    threads (S1). The EOI is sent before any switch.
-  - The COM1 handler (vector 36) moves at most 32 received bytes into the
-    console's lock-free input ring (dropping bytes when it is full), sets the
-    wake flag, and sends EOI (C1).
-  - The spurious IRQ 7/15 handlers (vectors 39 and 47) read the PIC's
-    in-service register and send an EOI only when 8259 rules require it.
-  - IRQ handlers never allocate, print, take a console, `MEMORY`, heap, or
-    `OBJECTS` lock, or run task code. The only lock any of them takes is the
-    scheduler's, and only when the timer preempts ring 3, where no kernel
-    code holds it (S2). Tasks run only from the executor, never in interrupt
-    context.
-- **I2 — Interrupts are enabled exactly once, and only when fully set up.**
-  - `arch::init` disables interrupts on entry.
-  - `arch::start_timer` enables them only after the IDT (with IRQ vectors) is
-    loaded, the PICs are remapped to vectors 32–47 with every line masked
-    except IRQ 0 (timer) and IRQ 4 (COM1 receive), and the PIT is
-    programmed.
-  - A second call does nothing.
-  - PIC and PIT programming happens only there, with interrupts disabled.
+- **I1. Runtime IRQ handlers touch atomics, the local APIC, and the UART.**
+  - The timer handler (vector 240) counts a tick, wakes the executor, and
+    sends EOI. If it interrupted ring 3, it then charges the tick and can
+    switch threads (S1). Test images check that its in-service bit is clear
+    before the scheduler can switch.
+  - The COM1 handler (vector 48) moves at most 32 received bytes into the
+    lock-free input ring, sets the wake flag, and sends EOI (C1).
+  - The local APIC error handler (vector 241) records the error bits and
+    sends EOI. Spurious vector 255 returns without EOI.
+  - These handlers allocate nothing and run no task code. The timer takes
+    only the scheduler lock when it preempts ring 3, where no kernel code
+    holds it (S2).
+- **I2. Boot enables normal IRQ delivery after completing takeover.**
+  - `arch::init` disables interrupts and loads the takeover IDT.
+  - With no lock held, `arch::start_interrupts` masks the PICs and I/O APIC
+    inputs, puts the local APIC in a known state, and drains in-service
+    vectors. It temporarily enables interrupts to deliver pending vectors
+    through gates that count and acknowledge them. Both sets must be empty
+    before it loads the final IDT.
+  - It measures the timer rate, routes COM1, starts the periodic timer, then
+    enables interrupts. A successful start makes later calls do nothing.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
   holder.** Because of I1, interrupts may arrive while kernel code holds any
   lock without risking a deadlock. The scheduler lock is taken by the timer
@@ -195,13 +198,14 @@ cited below.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
-- **I6 — Unexpected vectors fail loudly.**
-  - The IDT has handlers for exceptions 0, 1, 3–8, 10–14, 16, 17, and 19,
-    the IRQ vectors 32, 36, 39, and 47, and the syscall gate 0x80.
-  - Every other IRQ line is masked.
-  - A vector without an IDT entry faults. From CPL 0, that ends in the panic
-    path. From CPL 3, it is contained (U8); gates other than 0x80 have DPL 0,
-    so `int n` from ring 3 raises a contained #GP.
+- **I6. Unexpected vectors fail loudly.**
+  - Both IDTs provide the exception gates. The NMI gate panics by name
+    throughout boot and runtime.
+  - The final IDT has the COM1, timer, APIC error, and spurious handlers.
+    Other external vectors panic by vector number. All other I/O APIC
+    pins and both PICs are masked.
+  - Only the final syscall gate at vector 0x80 has DPL 3. An attempt to use
+    another gate from ring 3 with `int n` raises a contained #GP (U8).
 - **I7 — Nothing keeps FPU/SSE state.** The kernel target
   (`x86_64-unknown-none`) uses soft-float and no red zone, so handlers and
   context switches need not save SIMD registers, and they cannot corrupt data
@@ -218,9 +222,10 @@ cited below.
 
 ## Console and shell
 
-- **C1 — Serial input arrives only through the receive interrupt.** The
-  COM1 handler is the ring's single producer. The shell task and the `read`
-  syscall consume through `console::try_read_byte`; they never run
+- **C1. Serial input has one producer.** Boot drains COM1 once after
+  unmasking its I/O APIC input, with CPU interrupts still disabled.
+  After that, the COM1 handler produces all input. The shell task and the
+  `read` syscall consume through `console::try_read_byte`; they never run
   concurrently (neither is preempted), so the ring needs no lock. Once a
   user thread has blocked in a console `read`, it owns the input until it is
   reaped or killed, and the shell reads nothing meanwhile (ADR 0012, as
@@ -695,16 +700,18 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
 and `abi` host tests and the `block`, `shell`, `net`, and `clock` QEMU
 cases check these rules.
 
-- **D1 — Device memory is never RAM.** `memory::mmio::map` refuses ranges
-  that are misaligned, overflow, or overlap any `Usable` or `KernelReserved`
-  region, so device memory never comes from, or goes to, the frame
-  allocator.
+- **D1 — Device memory is never RAM.** `memory::mmio::map` refuses an
+  unaligned start, overflow, or any mapped page that overlaps `Usable`,
+  `KernelReserved`, `FirmwareRam`, or the loader's framebuffer. Memory
+  initialization translates the existing framebuffer mapping to obtain its
+  physical range.
   - Mappings are uncached, writable, no-execute, kernel-only, and
     permanent, in the MMIO window.
   - Access goes through `MmioRegion`, which bounds-checks and aligns every
     access: out of range reads all-ones and writes nothing.
-  - Only BARs named by a VirtIO capability are mapped, and each region must
-    lie inside its BAR.
+  - Interrupt setup maps the local APIC page from the CPU's APIC base
+    register and I/O APIC pages named by the MADT. VirtIO maps only the BARs
+    named by its capabilities, and each device region must lie inside its BAR.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.

@@ -88,6 +88,14 @@ run_checks() {
     rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/serial/transmit.rs -o target/uart-transmit-tests
     target/uart-transmit-tests
 
+    step "APIC timer calibration host tests"
+    rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/calibration/measure.rs -o target/apic-calibration-tests
+    target/apic-calibration-tests
+
+    step "Local APIC configuration host tests"
+    rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/local_apic/config.rs -o target/local-apic-tests
+    target/local-apic-tests
+
     step "tools/build-image.sh --release"
     tools/build-image.sh --release
 

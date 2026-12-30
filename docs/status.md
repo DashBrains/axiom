@@ -1,5 +1,46 @@
 # Axiom status
 
+## M38 x86-64 platform, part 2
+
+Verification blocked by the disk floor. The x86-64 kernel copies ACPI tables
+from firmware RAM, permanently masks
+the legacy PIC, and routes COM1 through the I/O APIC. It calibrates the local
+APIC timer against the ACPI power-management timer or PIT channel 2 and
+keeps the nominal 100 Hz tick. The [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
+defines the takeover and its failure paths.
+
+- `kernel/src/boot/`, `kernel/src/arch/x86_64/boot.rs`, and
+  `kernel/src/memory/` own the ACPI root handoff, firmware memory
+  classification, checked table copies, and protection of firmware RAM
+  and the framebuffer from new MMIO mappings.
+- `kernel/src/arch/x86_64/` owns both IDTs, controller setup, the bounded
+  drain of inherited vectors, serial routing, and timer calibration.
+  `kernel/Cargo.toml` and `Cargo.lock` link the existing local ACPI parser.
+  The change adds no registry dependencies.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise the memory and
+  interrupt paths. `tools/check-layout.sh` admits the exact APIC test
+  module declaration and call. `tools/ci.sh` runs the host tests for
+  calibration and local APIC register validation.
+
+Targeted QEMU 11.1.2 checks on Apple silicon macOS passed the memory,
+boot, memory-fault, and framebuffer cases before the cutover. After the
+cutover, `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`,
+`sched`, and `input` passed. The takeover drained one in-service and
+four pending vectors with one `nop` after `sti`. Ten temporary
+regressions each caused the guest to fail and were reverted.
+
+`tools/ci.sh checks` passed, including 492 workspace host tests, seven timer
+calibration tests, and three local APIC register tests. `tools/test-serial.sh`
+passed all 47 x86-64 debug cases. `tools/test-serial.sh --release` passed
+its first nine cases before free disk space dropped below the required
+2.5 GB floor during the `apic` image build. The remaining release cases and
+`tools/test-serial.sh --arch aarch64 boot breakpoint panic` are pending.
+
+Ubuntu with QEMU 8.2 and physical hardware have yet to verify the cutover.
+The kernel assumes that firmware memory types make the controller pages
+uncacheable through the loader's physical alias. Message interrupts have
+not started.
+
 ## M32 Boot log and panic on the framebuffer
 
 Complete. On x86-64, the kernel shows boot diagnostics on the UEFI

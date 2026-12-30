@@ -38,16 +38,16 @@ in use.
 Each platform must prove its isolation, interrupt, idle-wake, and fault paths.
 The x86-64 kernel has a dedicated double-fault stack, separate process page
 tables that share supervisor mappings, and checked reuse of physical frames.
-Frame ownership passes through tokens. The boot alias is restricted in normal
-builds to page-table access and initializing freshly allocated frames.
+Frame ownership passes through tokens. The boot alias serves page-table
+access, initialization of freshly allocated frames, and checked copies of
+firmware RAM during interrupt setup. The local APIC supplies the tick,
+and the I/O APIC routes COM1. [x86-64 interrupt design](0055-x86-64-interrupts-and-acpi.md)
 The `shell-core` library keeps command and line handling host-testable,
 outside the interrupt path.
 
 ## Until replaced
 
 - The kernel architecture interface replaces the concrete x86-64 exports with an architecture contract. That work specifies the contract's details.
-- The x86-64 platform work replaces the PIC/PIT with I/O APIC
-  interrupt routing and a local APIC timer.
 - Threads and vector-state support replace the single-thread-per-process model and the prohibition on x87 and SIMD in user mode.
 - Early SMP replaces the one-CPU scheduling assumption. Keep the lock and deferred reclamation rules.
 - Memory objects and delegated process control extend the present page-table and process model. The memory and fault ADRs specify the new guarantees.
