@@ -7,7 +7,7 @@
 //! - A sleeping thread is not switched in until its deadline.
 //! - Exit, fault, and kill (runnable or blocked) release everything: the
 //!   object counts return to their baseline.
-//! - `read` validation, and the SIMD policy (#UD, #NM contained).
+//! - `read` validation, and which vector instructions a program can use.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(
@@ -17,6 +17,7 @@
 
 use abi::{AxiomError, Rights, syscall, user};
 
+use crate::arch::FaultClass;
 use crate::arch::testing;
 use crate::arch::testing::programs::Program;
 use crate::console::println;
@@ -81,9 +82,9 @@ pub(super) fn run() {
     assert_eq!(counts(), baseline, "after read validation");
     println!("sched: read rejects bad handles, rights, and buffers before blocking");
 
-    simd_policy();
-    assert_eq!(counts(), baseline, "after SIMD faults");
-    println!("sched: SSE raises #UD and x87 raises #NM in ring 3, both contained");
+    vector_instructions();
+    assert_eq!(counts(), baseline, "after the vector instructions");
+    println!("sched: SSE and x87 programs finish; AVX, xgetbv, and rdfsbase raise a contained #UD");
 
     println!("test sched: ok, counts at baseline after every step");
 }
@@ -310,12 +311,19 @@ fn read_validation() {
     );
 }
 
-fn simd_policy() {
-    for (program, expected) in testing::DISABLED_VECTOR_CASES {
+fn vector_instructions() {
+    for (program, sum) in testing::VECTOR_PROGRAMS {
+        let context = UserContext::new().expect("context");
+        assert_eq!(context.run(program, [0; 4]), Ok(UserReturn::Exited(sum)));
+    }
+
+    for program in testing::REFUSED_VECTOR_PROGRAMS {
         let context = UserContext::new().expect("context");
         match context.run(program, [0; 4]) {
-            Ok(UserReturn::Fault(fault)) => assert_eq!(fault.class, expected),
-            other => panic!("{program:?} not contained as {expected:?}: {other:?}"),
+            Ok(UserReturn::Fault(fault)) => {
+                assert_eq!(fault.class, FaultClass::InvalidInstruction, "{program:?}");
+            }
+            other => panic!("{program:?} not contained: {other:?}"),
         }
     }
 }

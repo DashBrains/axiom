@@ -57,6 +57,100 @@ Replay tests use 1 KiB and 4 KiB blocks. The recovery planner requires the
 device contents to stay stable while the caller holds the plan. Hosted CI
 remains pending.
 
+## M36 threads and vector state, step 1
+
+Complete. Programs on x86-64 may use the x87, SSE, and SSE2 registers. The
+kernel saves them when a user thread leaves the CPU and has not finished, and
+loads them when one comes. It never leaves this for later. A new program starts in a fixed
+state, also in a slot that another program used. AVX, `xgetbv`, and `rdfsbase`
+stay invalid instructions in ring 3. The kernel itself uses no vector register.
+
+The boot stops on a CPU without FPU, FXSR, SSE, or SSE2, and names the missing
+feature. An x87 or SSE error in a program ends that program as an arithmetic
+fault. A pending x87 error stays with the program that caused it.
+
+The programs in the boot archive are still built for the soft-float target, so
+none of them uses these registers yet.
+
+Changed files:
+
+- `kernel/src/arch/x86_64/vector.rs` and `vector/features.rs` hold the check of
+  the CPU, the control registers, the save area, and the only assembly that
+  saves and loads. `arch/x86_64/mod.rs` calls them in place of the code that
+  turned x87 and SSE off.
+- `kernel/src/scheduler/mod.rs` keeps one save area of 512 bytes for each user
+  thread slot and orders the switch as invariant I7 states.
+- `protocols/kernel-abi/src/arch/x86_64.rs` defines the provisional record
+  `VectorState`, its builder, and its check. No call uses it.
+- `kernel/src/tests/fpu_preempt.rs`, `kernel/src/arch/x86_64/testing/`, and
+  `tools/test-serial.sh` add the case `fpu-preempt`, which boots on the default
+  CPU and on `max`. `kernel/src/tests/sched.rs` replaces the check of the old
+  policy.
+- `tools/check-vector-use.sh` reads the disassembly of the release kernel, after
+  it has checked itself with short listings. `tools/ci.sh checks` runs it.
+- The invariants, architecture, design, development guide, README,
+  `CONTRIBUTING.md`, and `AGENTS.md` describe the new rule. Comments in
+  `.cargo/config.toml` and `system/networking/tls/Cargo.toml` give the current
+  reason for the portable cryptography.
+
+Decisions:
+
+- The switch saves and loads at once, instead of on first use. Loading on first
+  use would show a program whether another one used the registers.
+- Save areas stand beside the scheduler, not on the kernel stacks.
+- The selectors `ds`, `es`, `fs`, and `gs` read as 0 after a switch. They are
+  not part of the kernel interface.
+- `VectorState` hands out no bit of `MXCSR` that the CPU does not support, so a
+  state that the kernel handed out is always accepted on the same CPU.
+- The kernel ABI stays at 1.4. No call and no record that a program can reach
+  has changed, and no shipped program needs the registers.
+- [ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md) decides
+  this and the rest of the work on threads, which is not built.
+- No dependency was added.
+
+Changed expectation in `sched`: an SSE program and an x87 program were refused
+with #UD and #NM. Now both finish, and AVX, `xgetbv`, and `rdfsbase` are refused
+with #UD. No other expectation changed.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 53 tests. The two host tests in
+  `vector/features.rs` passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. So did the
+  same command with `--features kernel/lint-all-cases,<every kernel test feature>`,
+  kernel Clippy with each of the 49 test features alone, and the ARM64 loader
+  and kernel Clippy.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh` passed.
+- `tools/build-image.sh --release` and then `tools/check-vector-use.sh` on the
+  release kernel passed.
+- With `AXIOM_NET_PORT=47701`, `tools/test-serial.sh` passed `fpu-preempt`,
+  `sched`, `boot`, `userland`, `spawn`, `services`, `mem-program`, `shm`,
+  `https`, and `abi-version` in debug. `tools/test-serial.sh --release` passed
+  `fpu-preempt`, `sched`, `boot`, and `userland`.
+- Wrong changes to the switch, the control registers, the disassembled code,
+  and the record were tried and reverted. Each failed a check, except the two
+  named under the limits.
+- On `qemu64` without SSE2, the boot stopped with the message about SSE2.
+- `tools/ci.sh` was not run as a whole. The remaining cases run in CI.
+
+Cost in this emulator, not on hardware: one program that only yields to the
+kernel thread took 8.9 microseconds per yield before and 9.7 after in release,
+and 53 and 58 in debug. A yield is two switches, with one save and one load.
+
+Known limits:
+
+- Emulation does not raise #XM, accepts reserved bits in `MXCSR`, and does not
+  keep the x87 instruction and data pointers. No guest test covers these.
+- QEMU's emulated CPUs have no `EFER.FFXSR`, so clearing that bit was never
+  exercised.
+- Loading a null selector clears the base of `fs` and `gs` in QEMU. A kernel that
+  does not write the two bases still passes `fpu-preempt` there.
+- Nothing ran under KVM or on hardware. The disassembly check as a whole did not
+  run on Linux.
+
+Next: step 2, thread stops and waits. Not started.
+
 ## M34 shared memory and IPC readiness
 
 Complete. Memory object handles can travel in old channel messages and at

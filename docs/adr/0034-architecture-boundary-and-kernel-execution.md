@@ -49,7 +49,7 @@ outside the interrupt path.
 ## Until replaced
 
 - The kernel architecture interface replaces the concrete x86-64 exports with an architecture contract. That work specifies the contract's details.
-- Threads and vector-state support replace the single-thread-per-process model and the prohibition on x87 and SIMD in user mode.
+- Threads replace the single-thread-per-process model. [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) decides this. It has already replaced the prohibition on x87 and SIMD in user mode: programs may use x87, SSE, and SSE2, and AVX stays off.
 - User-space device access defines driver ownership of interrupt objects and when a vector may be reused.
 - Early SMP replaces the one-CPU scheduling assumption. Keep the lock and deferred reclamation rules.
 - Memory objects and delegated process control extend the present page-table and process model. The memory and fault ADRs specify the new guarantees.
