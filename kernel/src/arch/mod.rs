@@ -76,6 +76,20 @@ pub(crate) use self::machine::{paging, pointer_at};
 /// Receive and emergency access use no heap or blocking lock.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::serial;
+
+/// Validated loader mapping handed to the console at boot.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::framebuffer::Framebuffer;
+
+/// Selects the console's lock-free panic display on targets which have one.
+/// The panic handler calls it once with IRQs masked, after emergency serial.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::console::framebuffer::draw_panic;
+
+/// ARM64 currently reports panics through its emergency UART.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn draw_panic(_info: &core::panic::PanicInfo<'_>) {}
+
 /// The probe serializes PCI configuration access. Clock sampling runs on
 /// the boot or test thread. Neither operation allocates or runs in an IRQ.
 #[cfg(target_arch = "x86_64")]

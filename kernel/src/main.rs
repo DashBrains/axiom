@@ -77,6 +77,7 @@ fn panic(info: &PanicInfo) -> ! {
             )),
             None => force_write_fmt(format_args!("\nKERNEL PANIC: {}\n", info.message())),
         }
+        arch::draw_panic(info);
     }
 
     #[cfg(feature = "qemu-test")]

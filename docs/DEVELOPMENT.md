@@ -70,8 +70,9 @@ Ubuntu 24.04 jobs:
   x86-64 kernel test feature, and all x86-64 cases together with
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations. It then
-  runs `cargo test --workspace --exclude kernel`, builds the release image,
-  and generates third-party notices against `about.toml`.
+  runs `cargo test --workspace --exclude kernel` and the UART polling host
+  tests, builds the release image, and generates third-party notices against
+  `about.toml`.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
   `virtio-net` under Miri. The wrap tests use fewer requests there, and the
   simulated block disk is smaller.
@@ -123,6 +124,24 @@ The ARM64 serial logs use the prefix `target/test-serial-aarch64-`.
 Set `QEMU_AARCH64`, `AAVMF_CODE`, or `AAVMF_VARS` to override the ARM64
 emulator, firmware code, or variable-store template. The x86-64 runner reads
 `QEMU`, `OVMF_CODE`, and `OVMF_VARS` for those overrides.
+
+### Framebuffer cases
+
+```sh
+tools/test-serial.sh framebuffer-boot framebuffer-panic
+```
+
+The runner uses QEMU's monitor over a pipe to capture PPM dumps with
+`screendump`. The host tool `framebuffer-dump` recognizes glyphs using
+the renderer's font and prints a text grid. Assertions match decoded lines.
+The runner waits for the monitor prompt and polls once a second.
+`framebuffer-boot` runs the normal image with `-serial none` and captures
+until the screen reports the shell's boot service starting. `framebuffer-panic`
+panics while the boot writer holds its cursor lock. The runner waits for the
+serial panic report, then captures until the message appears in the first
+panic row. The panic guest halts because this case omits the debug-exit
+device. The monitor's `quit` ends each run with status 0. The runner keeps
+the monitor log, last PPM and decoded grid under `target/`.
 
 ### Adding a QEMU case
 
@@ -270,6 +289,10 @@ These notes cover the implementation through 0.6.0. The
   greatest allowed path depth. The original HTTPS case hit the user
   guard page at 16 KiB, failed at 20 KiB, and passed at 24 KiB in that
   measurement. The later, deeper case failed at 44 KiB and passed at 48 KiB.
+- The x86-64 framebuffer inherits the bootloader's mapping and cache
+  attributes. The adapter bounds its layout before the console takes it.
+  Preserve the boot and panic row split when changing renderer dimensions
+  or output. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
 - The foreground child or thread that blocked on console input keeps its
   claim until reaped or killed. The kernel shell reads nothing while it
   owns input. Shells handle one line per poll. COM1 initialization clears

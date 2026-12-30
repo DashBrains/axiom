@@ -84,6 +84,10 @@ run_checks() {
     step "cargo test --workspace --exclude kernel"
     cargo test --workspace --exclude kernel
 
+    step "UART transmit policy host tests"
+    rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/serial/transmit.rs -o target/uart-transmit-tests
+    target/uart-transmit-tests
+
     step "tools/build-image.sh --release"
     tools/build-image.sh --release
 

@@ -5,6 +5,7 @@
 pub(super) mod boot;
 pub(crate) mod cmos;
 pub(crate) mod entropy;
+pub(super) mod framebuffer;
 mod gdt;
 mod interrupts;
 pub(crate) mod paging;
