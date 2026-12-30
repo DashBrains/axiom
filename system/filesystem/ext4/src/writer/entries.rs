@@ -407,7 +407,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             physical,
         };
         let block_size = u64::from(self.reader.sb.geometry.block_size);
-        let image = self.reader.create_block(physical)?;
+        let image = self.reader.create_block(physical, directory.corrupt())?;
         let body = image.len() - LEAF_TAIL;
         put_length(image, 0, body)
             .and_then(|()| seal_leaf(image, directory.seed?))
@@ -427,7 +427,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         (block, seed): (u64, InodeSeed),
         [own, parent]: [InodeNumber; 2],
     ) -> Result<(), WriteError> {
-        let image = self.reader.create_block(block)?;
+        let damage = Corruption::Directory(block);
+        let image = self.reader.create_block(block, damage)?;
         let end = image.len() - LEAF_TAIL;
         let gap = |at, end| Gap {
             owner: None,
@@ -443,7 +444,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         put_entry(image, &gap(0, ROOT_PARENT), entry(b".", own))
             .and_then(|()| put_entry(image, &gap(ROOT_PARENT, end), entry(b"..", parent)))
             .and_then(|()| seal_leaf(image, seed))
-            .ok_or(WriteError::Corrupted(Corruption::Directory(block)))
+            .ok_or(WriteError::Corrupted(damage))
     }
 
     /// Makes a directory with a hash index one without. New names need that,
@@ -518,8 +519,6 @@ impl<D: BlockWrite> WritableVolume<D> {
             },
             budget: work.budget,
         })?;
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         Ok(true)
     }

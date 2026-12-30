@@ -1,5 +1,7 @@
 #[path = "support/fuzz_disk.rs"]
 mod fuzz_disk;
+#[path = "support/rng.rs"]
+mod rng;
 #[path = "support/sparse.rs"]
 mod sparse;
 
@@ -15,7 +17,8 @@ use ext4::{
     Volume,
 };
 
-use fuzz_disk::{Base, Damage, Device, Mutation, Overlay, Rng, Trace, corpus};
+use fuzz_disk::{Base, Damage, Device, Mutation, Overlay, Trace, corpus};
+use rng::Rng;
 
 const SEED: u64 = 0x4158_494f_4d45_5854;
 const CASES: usize = 20_000;

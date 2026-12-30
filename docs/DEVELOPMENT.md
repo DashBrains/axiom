@@ -82,8 +82,8 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
   rejects an image with a damaged superblock checksum and that the committed
-  volumes of the ext4 tests still have their recorded hashes. It gives about
-  15,100 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
+  volumes of the ext4 tests still have their recorded hashes. It gives 16,268
+  disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
   recovery, and compares the files with the model. Linux requires
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
@@ -540,9 +540,13 @@ These notes cover the implementation through 0.7.0. The
   end of scans and listings during changes, and `refusals.rs` the calls that
   must change nothing. `bounds.rs` builds the dearest directories by hand.
 - `random.rs` plants files with random extents and shortens them to random
-  sizes. Its other test writes at random places. `random_names.rs` creates,
-  links, renames, and removes few names, so that they collide. For a longer run,
-  raise `ROUNDS` in these files.
+  sizes. Its other test writes at random places. `random_names.rs` mixes all
+  operations, with few names and sizes, so that they collide. The model says
+  what each call must give, and the test names the results that it must reach.
+  For a longer run, raise `ROUNDS` in these files.
+- `costs.rs` pins the blocks, visits, and device requests of ordinary calls, and
+  `tests/memory.rs` the memory of a mounted volume. ADR 0058 repeats these
+  numbers, so change both together.
 - A new operation of the ext4 writer needs its calls in a trace of
   `simulation.rs`, `orphans.rs`, `writes.rs`, or `directories.rs`, its calls in
   `faults.rs`, and its effect in the model. A rule whose loss can damage a volume
@@ -555,12 +559,25 @@ These notes cover the implementation through 0.7.0. The
   shortened goes to `debugfs`, which only replays the journal, because `e2fsck`
   1.47.0 can damage such a file. A repair rebuilds each directory of three
   blocks or more that has no index, apart from `lost+found`. The test names
-  these directories and compares their entries.
+  these directories and compares their entries. `DISKS` in `tools.rs` has the
+  number of disks of each trace. A change of a trace or of the writer can change
+  them, and then the check fails. Find out why before you write down new ones.
 - `cargo test -p ext4 --test fuzz` damages ext4 volumes in memory. Every run
   uses the same seed and 20,000 cases. A failure prints the seed and the
   case. Set `AXIOM_EXT4_FUZZ_SEED` and `AXIOM_EXT4_FUZZ_CASES` for another
   or a longer run, which must end before the watchdog's 120 seconds. Give
   each fault that it finds a small test of its own in `mounted.rs`.
+- `cargo test -p ext4 --test write_fuzz` damages 5,000 ext4 volumes and makes 32
+  changes on each, through the public calls of the writer. `guard.rs` is the
+  device. It has a parser of its own, checks each write when it arrives, and
+  knows which blocks the running call may reach. `service.rs` makes the calls and
+  compares what they promise. `ground.rs` counts a whole volume after its
+  changes. A failure prints the seed and the case. Set `AXIOM_EXT4_FUZZ_CASE` to
+  run one case that prints its calls. The seed and the number of cases have the
+  variables of the other test, and the number must be greater than the case. `REACHED` in `run.rs`
+  has the least number of each result, which only a run of 5,000 cases must
+  reach. Give each fault that it finds a small test of its own in
+  `src/writer/tests/` or `src/journal/tests.rs`.
 - Inspect QEMU's `info pci` after OVMF assigns BARs. Keep driver logic in
   host-tested crates and simulate DMA by physical address. Test each
   acceptance and rejection. Put QEMU fault hooks behind the driver's

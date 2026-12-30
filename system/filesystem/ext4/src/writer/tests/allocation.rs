@@ -1,21 +1,30 @@
 //! Damaged bitmaps, descriptors, and extents never bring new bytes to a block
 //! that something else has.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::WriteError;
 use super::super::allocate::reserved_inodes;
 use super::super::names::NewNode;
-use super::super::volume::SyncScope;
-use super::super::write::WriteStep;
+use super::super::orphans::Usage;
+use super::super::space::Space;
+use super::super::volume::{Progress, SyncScope};
+use super::super::write::{ReadFrom, WriteStep};
+use super::bounds::{plant_names, volume_with_directory};
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
 use super::damage::outside;
+use super::directories::long_name;
 use super::disk::{Image, span};
-use super::files::{change_record, free_blocks, fresh_volume, number_of, put_descriptor, volume};
+use super::files::{
+    Extent, HOLE, Shape, change_record, free_blocks, fresh_volume, number_of, plant_full_path,
+    plant_tree, put_descriptor, settle, volume, wide_volume,
+};
 use super::life::{Life, NOTHING};
 use super::walk::{Layout, Walked, walk};
 use super::writes::data_volume;
-use crate::Corruption;
+use crate::journal::GroupNumbers;
+use crate::{Corruption, InodeId, Timestamp};
 
 /// A damaged disk, which had these files before.
 fn mounted(image: &Image, walked: &Walked) -> Life {
@@ -50,12 +59,20 @@ fn change_only_map(image: &mut Image, (group, free): (usize, u32), change: impl 
 
 /// Makes one block the only free one of the volume.
 fn offer(image: &mut Image, block: usize) {
+    offer_all(image, &[block]);
+}
+
+/// Makes these blocks of one group the only free ones of the volume.
+fn offer_all(image: &mut Image, blocks: &[usize]) {
     let layout = Layout::read(image);
-    let group = (block - layout.first) / layout.per_group;
-    let index = (block - layout.first) % layout.per_group;
-    change_only_map(image, (group, 1), |bytes| {
+    let group = (blocks[0] - layout.first) / layout.per_group;
+    let free = u32::try_from(blocks.len()).unwrap();
+    change_only_map(image, (group, free), |bytes| {
         bytes.fill(0xff);
-        bytes[index / 8] &= !(1 << (index % 8));
+        for block in blocks {
+            let index = block - layout.first - group * layout.per_group;
+            bytes[index / 8] &= !(1 << (index % 8));
+        }
     });
 }
 
@@ -166,6 +183,508 @@ fn a_block_with_an_image_is_not_given_away() {
         };
         assert_eq!(error, WriteError::Corrupted(block_bitmap(&image, leaf)));
     }
+}
+
+/// The bitmap calls a node free that the same operation changes. Nothing goes to
+/// the disk, because the node would later be written over the new bytes.
+#[test]
+fn an_operation_does_not_take_a_node_that_it_changes() {
+    // The bytes of the file get the leaf that names them.
+    let whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let walked = walk(&whole).unwrap();
+    let leaf = leaf_of_one(&whole);
+    let mut image = whole.clone();
+    offer(&mut image, leaf);
+    let mut life = mounted(&image, &walked);
+    let one = life.planted("one");
+    let error = life.write_to_the_last(one, (2 * 1024, 9));
+    let damage = block_bitmap(&image, leaf);
+    assert_eq!(error, Err(WriteError::Corrupted(damage)));
+    assert_eq!(outside(&image, &life.drive.image(), &layout), [0; 0]);
+
+    // The target of a link gets the block of the directory with its name.
+    let directory = number_of(&whole, "lost+found");
+    let names = layout.blocks_of(&whole, directory);
+    let mut image = whole.clone();
+    offer(&mut image, names[0]);
+    let mut life = mounted(&image, &walked);
+    life.volume.as_mut().unwrap().reserved_blocks = 0;
+    let node = NewNode::Symlink(&[b'a'; 100]);
+    let error = life.create_near("new", (0, node)).unwrap_err();
+    assert!(
+        matches!(error, WriteError::Corrupted(Corruption::Inode(_))),
+        "{error:?}"
+    );
+    assert_eq!(outside(&image, &life.drive.image(), &layout), [0; 0]);
+
+    // The leaf is full, and its second half would go to the leaf itself.
+    let mut whole = whole;
+    let number = number_of(&whole, "empty");
+    let written = Extent {
+        logical: 0,
+        physical: 0,
+        length: 1,
+        unwritten: false,
+    };
+    let first = plant_full_path(&mut whole, number, (1, written));
+    settle(&mut whole);
+    let walked = walk(&whole).unwrap();
+    let record = layout.record(&whole, number);
+    let leaf = (0..usize::from(le16(&record, 0x2a)))
+        .map(|entry| 0x34 + entry * 12)
+        .find(|&at| le32(&record, at) as usize == first)
+        .map(|at| le32(&record, at + 4) as usize)
+        .unwrap();
+    let group = |block: usize| (block - layout.first) / layout.per_group;
+    let in_group = |block: &usize| group(*block) == group(leaf);
+    // For the bytes, for the leaf, and for the full root.
+    let before = free_blocks(&whole).into_iter().find(in_group).unwrap();
+    let behind = layout.blocks_of(&whole, number).into_iter();
+    let behind = behind.filter(in_group).max().unwrap();
+    assert!(before < leaf && leaf < behind);
+    let mut image = whole.clone();
+    offer_all(&mut image, &[before, leaf, behind]);
+    let mut life = mounted(&image, &walked);
+    let id = life.planted_root("empty");
+    let hole = ((first + 9 * (1 + HOLE) + 2) * layout.block) as u64;
+    let error = life.write_to_the_last(id, (hole, 9));
+    let damage = block_bitmap(&image, leaf);
+    assert_eq!(error, Err(WriteError::Corrupted(damage)));
+    assert_eq!(outside(&image, &life.drive.image(), &layout), [0; 0]);
+}
+
+/// The nodes on the way to a logical block, from the root down.
+fn nodes_to(image: &Image, number: u32, logical: usize) -> Vec<usize> {
+    let layout = Layout::read(image);
+    let mut node = layout.record(image, number)[0x28..0x64].to_vec();
+    let mut nodes = Vec::new();
+    while le16(&node, 6) > 0 {
+        let count = usize::from(le16(&node, 2));
+        let entries = (1..=count).map(|entry| entry * 12);
+        let on_the_way = entries
+            .take_while(|&at| le32(&node, at) as usize <= logical)
+            .last();
+        let block = le32(&node, on_the_way.unwrap() + 4) as usize;
+        node = image.bytes(block * layout.block, layout.block).to_vec();
+        nodes.push(block);
+    }
+
+    nodes
+}
+
+/// Offers these blocks to a call. It must refuse, and nothing may change.
+fn check_not_taken<T: core::fmt::Debug>(
+    (whole, walked): (&Image, &Walked),
+    (offered, damage): (&[usize], Corruption),
+    call: impl FnOnce(&mut Life) -> Result<T, WriteError>,
+) {
+    let mut image = whole.clone();
+    offer_all(&mut image, offered);
+    let mut life = mounted(&image, walked);
+    life.volume.as_mut().unwrap().reserved_blocks = 0;
+    let error = call(&mut life).unwrap_err();
+    assert_eq!(error, WriteError::Corrupted(damage));
+    let layout = Layout::read(whole);
+    assert_eq!(outside(&image, &life.drive.image(), &layout), [0; 0]);
+}
+
+/// The bitmap calls a node free that the write only reads on its way down.
+#[test]
+fn a_write_does_not_take_a_node_that_it_reads() {
+    let written = Extent {
+        logical: 0,
+        physical: 0,
+        length: 1,
+        unwritten: false,
+    };
+    for depth in [2, 4] {
+        let mut whole = wide_volume("file-1k", 64);
+        let number = number_of(&whole, "empty");
+        plant_full_path(&mut whole, number, (depth, written));
+        settle(&mut whole);
+        let walked = walk(&whole).unwrap();
+        // The first leaf has one extent, and a hole behind it.
+        let nodes = nodes_to(&whole, number, 2);
+        assert_eq!(nodes.len(), usize::from(depth));
+        for &node in &nodes {
+            let damage = block_bitmap(&whole, node);
+            check_not_taken((&whole, &walked), (&[node], damage), |life| {
+                let id = life.planted_root("empty");
+                life.write_to_the_last(id, (2 * 1024, 9))
+            });
+        }
+    }
+}
+
+/// A full leaf gets a second one. Its parent has room, so the nodes above that
+/// one do not change.
+#[test]
+fn a_new_node_does_not_go_over_one_on_the_way() {
+    let unwritten = Extent {
+        logical: 0,
+        physical: 0,
+        length: 5,
+        unwritten: true,
+    };
+    let mut whole = wide_volume("file-1k", 64);
+    let layout = Layout::read(&whole);
+    let number = number_of(&whole, "empty");
+    let first = plant_full_path(&mut whole, number, (3, unwritten));
+    settle(&mut whole);
+    let walked = walk(&whole).unwrap();
+    let nodes = nodes_to(&whole, number, first);
+    let parent = nodes[1];
+    let seed = layout.inode_seed(number, &layout.record(&whole, number));
+    whole.edit(span(parent * layout.block, layout.block), |bytes| {
+        let count = le16(bytes, 2);
+        put16(bytes, 2, count - 1);
+        let end = 12 + usize::from(le16(bytes, 4)) * 12;
+        let sum = crc(seed, &bytes[..end]);
+        put32(bytes, end, sum);
+    });
+
+    let middle = ((first + 9 * (5 + HOLE) + 2) * layout.block) as u64;
+    for node in nodes {
+        let damage = block_bitmap(&whole, node);
+        check_not_taken((&whole, &walked), (&[node], damage), |life| {
+            let id = life.planted_root("empty");
+            life.write_to_the_last(id, (middle, 9))
+        });
+    }
+}
+
+/// Changes that give the directory `deep` one more name.
+type Naming = fn(&mut Life, &[u8]) -> Result<(), WriteError>;
+
+const LINK: Naming = |life, name| {
+    let [deep, file] = ["deep", "short"].map(|name| life.planted_root(name));
+
+    life.link((deep, name), file)
+};
+
+const RENAME: Naming = |life, name| {
+    let deep = life.planted_root("deep");
+    let names = [(life.root(), &b"moved"[..]), (deep, name)];
+
+    life.rename(names, Usage::InUse).map(drop)
+};
+
+const FILE: Naming = |life, name| {
+    let deep = life.planted_root("deep");
+
+    life.create((deep, name), NewNode::File).map(drop)
+};
+
+const DIRECTORY: Naming = |life, name| {
+    let deep = life.planted_root("deep");
+
+    life.create((deep, name), NewNode::Directory).map(drop)
+};
+
+const LONG_LINK: Naming = |life, name| {
+    let deep = life.planted_root("deep");
+
+    life.create((deep, name), NewNode::Symlink(&[b'x'; 100]))
+        .map(drop)
+};
+
+/// The directory `deep` with five full blocks, and two nodes above each of them
+/// that have room.
+fn thin_directory() -> Image {
+    let mut image = volume_with_directory();
+    let free = free_blocks(&image);
+    let runs: Vec<_> = (0..5)
+        .map(|logical| Extent {
+            logical,
+            // No two of them lie next to each other.
+            physical: free[600 + 2 * logical],
+            length: 1,
+            unwritten: false,
+        })
+        .collect();
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: 2,
+        fanout: 2,
+        depth: 2,
+        free: &free[620..],
+    };
+    plant_names(&mut image, |image, number| {
+        plant_tree(image, number, &shape);
+    });
+
+    image
+}
+
+/// The bitmap offers a node of the directory that gets a name. A node changes
+/// only if it gets an entry, so most of them have no image.
+#[test]
+fn a_new_name_does_not_take_a_node_of_its_directory() {
+    let whole = thin_directory();
+    let layout = Layout::read(&whole);
+    let walked = walk(&whole).unwrap();
+    let number = number_of(&whole, "deep");
+    let free = free_blocks(&whole);
+
+    // No block has room for this name, so the directory gets one more.
+    let name = long_name(9999);
+    for node in nodes_to(&whole, number, 4) {
+        let damage = block_bitmap(&whole, node);
+        for naming in [LINK, RENAME, FILE] {
+            check_not_taken((&whole, &walked), (&[node], damage), |life| {
+                naming(life, &name)
+            });
+        }
+        // These need a block of their own too, which comes first.
+        let start = node - (node - layout.first) % layout.per_group;
+        let mut free = free.iter().copied();
+        let before = free.find(|free| (start..node).contains(free)).unwrap();
+        for naming in [DIRECTORY, LONG_LINK] {
+            check_not_taken((&whole, &walked), (&[before, node], damage), |life| {
+                naming(life, &name)
+            });
+        }
+    }
+}
+
+/// The directory has room for the name, and is read only after the new block has
+/// its place.
+#[test]
+fn a_new_block_is_not_read_as_a_node_of_the_directory() {
+    let whole = thin_directory();
+    let walked = walk(&whole).unwrap();
+    let number = number_of(&whole, "deep");
+    let mut life = mounted(&whole, &walked);
+    let deep = life.planted_root("deep");
+    let new = life.create((deep, b"x"), NewNode::File).unwrap();
+
+    for node in nodes_to(&whole, number, 0) {
+        // The first block of the new directory is in memory by then.
+        let damage = Corruption::Extent(node as u64);
+        check_not_taken((&whole, &walked), (&[node], damage), |life| {
+            DIRECTORY(life, b"x")
+        });
+        // The target of a link comes last.
+        let damage = Corruption::Inode(new.number.0);
+        check_not_taken((&whole, &walked), (&[node], damage), |life| {
+            LONG_LINK(life, b"x")
+        });
+    }
+}
+
+/// No operation reads a tree between the choice of a block and its first bytes as
+/// metadata. The check is there for one that would.
+#[test]
+fn a_block_that_was_read_does_not_become_a_new_one() {
+    let whole = data_volume("list-1k");
+    let walked = walk(&whole).unwrap();
+    let leaf = leaf_of_one(&whole) as u64;
+    let mut life = mounted(&whole, &walked);
+    let one = life.planted("one");
+    let at = ReadFrom {
+        file: life.handle(one),
+        offset: 0,
+    };
+    let now = Timestamp {
+        seconds: 1_900_000_000,
+        nanoseconds: 0,
+    };
+    let volume = life.volume.as_mut().unwrap();
+    volume.make_room(now).unwrap();
+    volume.read(at, &mut [0; 9]).unwrap();
+
+    let damage = Corruption::Extent(leaf);
+    let refused = volume.reader.create_block(leaf, damage).map(drop);
+    assert_eq!(refused, Err(WriteError::Corrupted(damage)));
+    let free = *free_blocks(&whole).last().unwrap() as u64;
+    let made = volume.reader.create_block(free, damage).map(drop);
+    assert_eq!(made, Ok(()));
+}
+
+/// A change of a file near one of its blocks.
+type Change = fn(&mut Life, InodeId, u64) -> Result<(), WriteError>;
+
+/// The bitmap offers the block with the attributes of the file or directory that
+/// changes. The writer reads it with the inode.
+#[test]
+fn a_block_of_attributes_is_not_given_away() {
+    let mut whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let walked = walk(&whole).unwrap();
+    let file = number_of(&whole, "lost+found/tail");
+    let directory = number_of(&whole, "lost+found");
+    let block = le32(&layout.record(&whole, file), 0x68);
+    change_record(&mut whole, directory, |record| {
+        put32(record, 0x68, block);
+        let sectors = le32(record, 0x1c);
+        put32(record, 0x1c, sectors + 2);
+    });
+    let block = block as usize;
+    let damage = block_bitmap(&whole, block);
+
+    check_not_taken((&whole, &walked), (&[block], damage), |life| {
+        let id = life.planted("tail");
+        life.write_to_the_last(id, (100 * 1024, 9))
+    });
+    for node in [NewNode::Directory, NewNode::Symlink(&[b'a'; 100])] {
+        check_not_taken((&whole, &walked), (&[block], damage), |life| {
+            life.create_near("new", (0, node))
+        });
+    }
+}
+
+/// A write behind the end clears the rest of the old last block. The bitmap
+/// offers that block for the new bytes, or for a node.
+#[test]
+fn the_old_last_block_is_not_given_away() {
+    let mut whole = data_volume("list-1k");
+    let free = free_blocks(&whole);
+    let tail = free[16];
+    let number = plant_blocks(&mut whole, [free[10], free[12], free[14], tail]);
+    change_record(&mut whole, number, |record| put32(record, 4, 6 * 1024 + 9));
+    settle(&mut whole);
+    let walked = walk(&whole).unwrap();
+    let layout = Layout::read(&whole);
+    let group = |block: usize| (block - layout.first) / layout.per_group;
+    assert_eq!(group(free[0]), group(tail));
+
+    for offered in [&[tail][..], &[free[0], tail]] {
+        let damage = block_bitmap(&whole, tail);
+        check_not_taken((&whole, &walked), (offered, damage), |life| {
+            let id = life.planted("empty");
+            life.write_to_the_last(id, (20 * 1024, 9))
+        });
+    }
+}
+
+/// A file on `list-1k` without a tree of nodes that has these blocks.
+fn plant_blocks(image: &mut Image, blocks: [usize; 4]) -> u32 {
+    let number = number_of(image, "lost+found/empty");
+    let runs: Vec<_> = (0..4)
+        .map(|index| Extent {
+            logical: 2 * index,
+            physical: blocks[index],
+            length: 1,
+            unwritten: false,
+        })
+        .collect();
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: 4,
+        fanout: 4,
+        depth: 0,
+        free: &[],
+    };
+    plant_tree(image, number, &shape);
+
+    number
+}
+
+/// The end of a shortening changes the record of the file that waits before this
+/// one, and reads its block of attributes. This file has just freed that block.
+#[test]
+fn a_freed_block_is_not_read_by_the_same_operation() {
+    let mut whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let free = free_blocks(&whole);
+    let number = plant_blocks(&mut whole, [free[10], free[12], free[14], free[16]]);
+    change_record(&mut whole, number, |record| put32(record, 4, 6 * 1024 + 9));
+    settle(&mut whole);
+    let walked = walk(&whole).unwrap();
+    let other = number_of(&whole, "lost+found/tail");
+    let block = le32(&layout.record(&whole, other), 0x68);
+
+    for (block, damaged) in [(block, true), (u32::try_from(free[16]).unwrap(), false)] {
+        let mut image = whole.clone();
+        change_record(&mut image, number, |record| put32(record, 0x34 + 44, block));
+        let mut life = mounted(&image, &walked);
+        let [file, other] = ["empty", "tail"].map(|name| life.planted(name));
+        life.shorten(file, 1).unwrap();
+        life.shorten(other, 1).unwrap();
+        let expected = if damaged {
+            Err(WriteError::Corrupted(Corruption::Inode(number)))
+        } else {
+            Ok(Progress::Done)
+        };
+        assert_eq!(life.go_on(file), expected);
+    }
+}
+
+/// An extent of the file names a node of its own tree.
+#[test]
+fn bytes_do_not_go_over_a_node_of_the_same_file() {
+    let mut whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let walked = walk(&whole).unwrap();
+    let number = number_of(&whole, "lost+found/both2");
+    let seed = layout.inode_seed(number, &layout.record(&whole, number));
+    let size = walked.tree.nodes[&number].size;
+    let last = usize::try_from((size - 1) / 1024).unwrap();
+    let end = u32::try_from(last * 1024 + 9).unwrap();
+    change_record(&mut whole, number, |record| put32(record, 4, end));
+    for logical in [0, last] {
+        let nodes = nodes_to(&whole, number, logical);
+        let leaf = *nodes.last().unwrap();
+        for &node in &nodes {
+            let mut image = whole.clone();
+            image.edit(span(leaf * layout.block, layout.block), |bytes| {
+                let count = usize::from(le16(bytes, 2));
+                let entry = if logical == 0 { 1 } else { count };
+                put16(bytes, entry * 12 + 4, 1);
+                put32(bytes, entry * 12 + 8, u32::try_from(node).unwrap());
+                let end = 12 + usize::from(le16(bytes, 4)) * 12;
+                let sum = crc(seed, &bytes[..end]);
+                put32(bytes, end, sum);
+            });
+            let mut changes: Vec<Change> = vec![|life, id, at| life.write(id, (at, 9)).map(drop)];
+            if logical == last {
+                changes.extend([
+                    // The rest of the old last block would get zeros.
+                    (|life, id, _| life.write(id, (1 << 20, 9)).map(drop)) as Change,
+                    |life, id, _| life.grow(id, 1 << 20).map(drop),
+                    |life, id, _| {
+                        life.shorten_to(id, 1)?;
+                        life.go_on(id).map(drop)
+                    },
+                ]);
+            }
+            for (index, change) in changes.into_iter().enumerate() {
+                let mut life = mounted(&image, &walked);
+                let id = life.planted("both2");
+                let error = change(&mut life, id, logical as u64 * 1024);
+                let damage = Corruption::Inode(number);
+                assert_eq!(
+                    error,
+                    Err(WriteError::Corrupted(damage)),
+                    "{logical}, {index}"
+                );
+                let after = life.drive.image();
+                assert_eq!(outside(&image, &after, &layout), [0; 0]);
+            }
+        }
+    }
+}
+
+/// Bytes of one file go over a leaf of another one, which an earlier call left in
+/// memory. The next change sees what the disk has, and not a tree that is gone.
+#[test]
+fn a_node_under_new_bytes_is_read_again() {
+    let whole = data_volume("list-1k");
+    let walked = walk(&whole).unwrap();
+    let leaf = leaf_of_one(&whole);
+    let mut image = whole.clone();
+    offer(&mut image, leaf);
+    let mut life = mounted(&image, &walked);
+    let one = life.planted("one");
+    life.read_bytes(one, (0, 9)).unwrap();
+    assert_eq!(write_one(&mut life), Ok(WriteStep::Written(9)));
+    let empty = life.planted("empty");
+    assert_eq!(life.place_of(empty, 0).1, leaf);
+
+    let error = life.write(one, (0, 9));
+    let damage = Corruption::Extent(leaf as u64);
+    assert_eq!(error, Err(WriteError::Corrupted(damage)));
 }
 
 #[test]
@@ -475,6 +994,95 @@ fn a_fragmented_volume_gives_its_longest_run() {
     assert_eq!(done, Ok(WriteStep::Written(5 * layout.block)));
     let first = layout.first + group * layout.per_group + 520;
     assert_eq!(life.place_of(id, 0).1, first);
+}
+
+/// The blocks after a file go to it first, also if fewer than wanted are free there.
+#[test]
+fn a_file_goes_on_where_it_ends() {
+    let whole = data_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let walked = walk(&whole).unwrap();
+    let mut image = whole.clone();
+    let group = layout.groups - 2;
+    let runs = [500..503, 510..560];
+    change_only_map(&mut image, (group, 53), |bytes| {
+        bytes.fill(0xff);
+        for index in runs.iter().flat_map(Clone::clone) {
+            bytes[index / 8] &= !(1 << (index % 8));
+        }
+    });
+    let mut life = mounted(&image, &walked);
+    let id = life.planted("empty");
+    let first = layout.first + group * layout.per_group;
+    // The first block, two more in front of a used one, and then a run for all.
+    for (logical, wanted, count, place) in [(0, 1, 1, 500), (1, 10, 2, 501), (3, 10, 10, 510)] {
+        let span = ((logical * layout.block) as u64, wanted * layout.block);
+        let done = life.write(id, span);
+        assert_eq!(done, Ok(WriteStep::Written(count * layout.block)));
+        assert_eq!(life.place_of(id, logical).1, first + place);
+    }
+}
+
+/// Files stay near their directories, and directories go to groups with room.
+#[test]
+fn groups_are_chosen_by_what_is_free() {
+    let mut life = Life::new(volume("list-1k"), 402);
+    life.open().unwrap();
+    let geometry = &life.volume.as_ref().unwrap().reader.sb.geometry;
+    let space = |free: [(usize, u32); 3]| {
+        let empty = GroupNumbers {
+            free_blocks: 0,
+            free_inodes: 0,
+        };
+        let mut groups = vec![empty; 40];
+        for (group, count) in free {
+            groups[group] = GroupNumbers {
+                free_blocks: count,
+                free_inodes: count,
+            };
+        }
+        Space::allocate(groups, geometry).unwrap()
+    };
+
+    let some = space([(3, 5), (10, 9), (30, 7)]);
+    // The first one from the wanted group on that has enough, going round.
+    for (near, wanted, group) in [
+        (3, 5, 3),
+        (3, 6, 10),
+        (11, 1, 30),
+        (31, 1, 3),
+        (31, 6, 10),
+        (3, 10, 10),
+        (12, 10, 10),
+    ] {
+        assert_eq!(some.group_with_blocks(near, wanted), Some(group));
+    }
+    for (near, group) in [(3, 3), (4, 10), (31, 3)] {
+        assert_eq!(some.group_for_file(near), Some(group));
+    }
+    // The one with the most of the next 16, not counting the parent's, then the
+    // first one after them.
+    for (near, group) in [
+        (0, 10),
+        (3, 10),
+        (10, 30),
+        (13, 30),
+        (14, 30),
+        (29, 30),
+        (35, 10),
+    ] {
+        assert_eq!(some.group_for_directory(near), Some(group), "{near}");
+    }
+    let far = space([(20, 1), (25, 9), (39, 9)]);
+    assert_eq!(far.group_for_directory(0), Some(20));
+
+    let edge = space([(5, 1), (16, 8), (17, 9)]);
+    assert_eq!(edge.group_for_directory(0), Some(16));
+
+    let none = space([(0, 0); 3]);
+    assert_eq!(none.group_with_blocks(0, 1), None);
+    assert_eq!(none.group_for_file(0), None);
+    assert_eq!(none.group_for_directory(0), None);
 }
 
 /// A node of the tree changes in its place, so it must be a block of the file.

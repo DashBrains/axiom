@@ -31,6 +31,21 @@ pub(super) enum Kind {
     Random,
 }
 
+impl Kind {
+    pub(super) const ALL: [Self; 10] = [
+        Self::None,
+        Self::All,
+        Self::AllButOne,
+        Self::OnlyLast,
+        Self::HalfSuperblock,
+        Self::HalfOrphanBlock,
+        Self::HalfRun,
+        Self::OldTail,
+        Self::TornAfterMissing,
+        Self::Random,
+    ];
+}
+
 pub(super) struct Cut<'a> {
     pub(super) image: &'a Image,
     /// The states of the model between these two are legal.

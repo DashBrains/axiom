@@ -372,10 +372,7 @@ impl Planner {
                     };
                     Work::Orphans(outcome, check)
                 } else {
-                    Work::Descriptors(AfterReplay {
-                        outcome,
-                        orphan_file: None,
-                    })
+                    Work::Descriptors(AfterReplay::new(outcome, None)?)
                 };
             }
             Work::Orphans(outcome, check) => {
