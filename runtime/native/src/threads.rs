@@ -53,7 +53,7 @@ pub unsafe fn thread_start(thread: &OwnedHandle, start: &ThreadStart) -> Result<
     let record = start.encode();
     syscall(
         numbers::THREAD_START,
-        [raw(thread.live()?), address(&record), 0, 0, 0],
+        [raw(thread.as_handle()?), address(&record), 0, 0, 0],
     )
     .map(|_| ())
 }
@@ -82,7 +82,13 @@ pub fn thread_wait(thread: &OwnedHandle, timeout: u64) -> Result<ThreadExit, Axi
     let mut record = [0u8; ThreadExit::SIZE];
     syscall(
         numbers::THREAD_WAIT,
-        [raw(thread.live()?), timeout, address_mut(&mut record), 0, 0],
+        [
+            raw(thread.as_handle()?),
+            timeout,
+            address_mut(&mut record),
+            0,
+            0,
+        ],
     )?;
 
     ThreadExit::decode(&record).ok_or(AxiomError::InvalidArgument)

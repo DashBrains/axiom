@@ -30,8 +30,10 @@
 pub mod heap;
 pub mod memory;
 mod messages;
+mod service;
 mod threads;
 pub use messages::*;
+pub use service::*;
 pub use threads::*;
 
 use core::arch::{asm, naked_asm};
@@ -729,16 +731,6 @@ pub fn channel_wait(
     count_from(index)
 }
 
-/// Whether `handle` can join a [`wait_any`] set, which refuses the whole
-/// set if one member is of the wrong kind or lacks `READ`.
-///
-/// A service checks a handle a client sent with this before keeping it. A
-/// network device also passes; receiving a message from it then fails.
-#[must_use]
-pub fn is_waitable(handle: Handle) -> bool {
-    matches!(wait_any(&[handle], 0), Ok(_) | Err(AxiomError::TimedOut))
-}
-
 /// Hands one Ethernet frame to the network device.
 ///
 /// # Errors
@@ -863,167 +855,6 @@ pub fn wait(process: Handle) -> Result<ExitStatus, AxiomError> {
     )?;
 
     ExitStatus::decode(&record).ok_or(AxiomError::InvalidArgument)
-}
-
-/// Opens a channel to `service` by sending it `request` with the new
-/// channel's far end; returns the near end.
-///
-/// The far end goes to the service with `READ` and `WRITE`; this program's
-/// copy of it is closed whether or not the send succeeded.
-///
-/// # Errors
-///
-/// The errors of [`channel`] and [`send`]; on a failed send the near end is
-/// closed too.
-pub fn connect(service: Handle, request: &[u8]) -> Result<Handle, AxiomError> {
-    let (near, far) = channel()?;
-    let grant = Grant {
-        handle: far,
-        rights: Rights::READ | Rights::WRITE,
-    };
-
-    let sent = send(service, request, &[grant]);
-    close_quietly(far);
-    if let Err(error) = sent {
-        close_quietly(near);
-        return Err(error);
-    }
-
-    Ok(near)
-}
-
-/// An unsuccessful synchronous request to a native service.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ServiceRequestError {
-    /// The kernel refused the send before queuing it.
-    Channel(AxiomError),
-    /// The send found a closed peer and no reply was queued.
-    Gone,
-    /// The request may have run, but its reply was lost or timed out.
-    OutcomeUnknown,
-}
-
-impl fmt::Display for ServiceRequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Channel(error) => write!(f, "{error:?}"),
-            Self::Gone => f.write_str("the service is gone"),
-            Self::OutcomeUnknown => f.write_str("request outcome unknown"),
-        }
-    }
-}
-
-impl core::error::Error for ServiceRequestError {}
-
-/// Receives a service message and releases any handles it carries. These
-/// clients keep only the bytes and use the count to reject extra handles.
-///
-/// # Errors
-///
-/// Returns the errors of [`receive`].
-pub fn receive_service(client: Handle, reply: &mut [u8]) -> Result<(usize, usize), AxiomError> {
-    let mut handles = [Handle::from_raw(0); abi::channel::MAX_HANDLES];
-    let (length, count) = receive(client, reply, &mut handles)?;
-    for &handle in handles.iter().take(count) {
-        close_quietly(handle);
-    }
-
-    Ok((length, count))
-}
-
-/// The payload, transfer grants and wait bound for one service request.
-pub struct ServiceCall<'a> {
-    pub request: &'a [u8],
-    pub grants: &'a [Grant],
-    pub timeout: u64,
-}
-
-/// Sends a synchronous request and takes its reply. A full or closed peer
-/// cannot make the caller mistake a local timeout for a service outcome.
-///
-/// # Errors
-///
-/// Returns a service request error when the kernel refuses the send or a
-/// reply does not arrive.
-pub fn request_service(
-    client: Handle,
-    call: ServiceCall<'_>,
-    reply: &mut [u8],
-) -> Result<(usize, usize), ServiceRequestError> {
-    let sent = send(client, call.request, call.grants);
-    if let Err(error) = sent
-        && error != AxiomError::PeerClosed
-    {
-        return Err(ServiceRequestError::Channel(error));
-    }
-
-    wait_any(&[client], call.timeout).map_err(|_| ServiceRequestError::OutcomeUnknown)?;
-    receive_service(client, reply).map_err(|error| match (sent, error) {
-        (Err(AxiomError::PeerClosed), AxiomError::PeerClosed) => ServiceRequestError::Gone,
-        _ => ServiceRequestError::OutcomeUnknown,
-    })
-}
-
-/// Connection negotiation failed before the client could send a request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ServiceConnectError {
-    Channel(AxiomError),
-    Refused(wire::Outcome),
-    Malformed(wire::Error),
-}
-
-impl fmt::Display for ServiceConnectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Channel(AxiomError::PeerClosed) => f.write_str("the service is gone"),
-            Self::Channel(error) => write!(f, "{error:?}"),
-            Self::Refused(outcome) => match wire::HelloStatus::from_code(outcome.0) {
-                Some(wire::HelloStatus::Busy) => f.write_str("the service is busy"),
-                Some(wire::HelloStatus::Unsupported) => f.write_str("unsupported protocol version"),
-                Some(wire::HelloStatus::Accepted) | None => {
-                    write!(f, "connection refused (outcome {})", outcome.0)
-                }
-            },
-            Self::Malformed(error) => write!(f, "invalid connection reply ({error})"),
-        }
-    }
-}
-
-impl core::error::Error for ServiceConnectError {}
-
-/// Opens a native service channel and waits for its HELLO reply.
-///
-/// # Errors
-///
-/// Returns a channel error, a refusal with the service's outcome, or a wire
-/// error for a malformed reply. An unsuccessful connection is closed.
-pub fn connect_service(
-    service: Handle,
-    version: wire::Version,
-    timeout: u64,
-) -> Result<Handle, ServiceConnectError> {
-    let hello = wire::Hello::new(version);
-    let client = connect(service, &hello.encode()).map_err(ServiceConnectError::Channel)?;
-
-    let result = wait_any(&[client], timeout)
-        .map_err(ServiceConnectError::Channel)
-        .and_then(|_| {
-            let mut bytes = [0; abi::channel::MAX_BYTES];
-            let (length, count) =
-                receive_service(client, &mut bytes).map_err(ServiceConnectError::Channel)?;
-
-            let reply = wire::HelloReply::decode(hello, bytes.get(..length).unwrap_or(&[]), count)
-                .map_err(ServiceConnectError::Malformed)?;
-            if !reply.accepted() {
-                return Err(ServiceConnectError::Refused(reply.status));
-            }
-            Ok(client)
-        });
-    if result.is_err() {
-        close_quietly(client);
-    }
-
-    result
 }
 
 /// A static value (in `.bss` or `.data`, not on the 64 KiB stack) that a

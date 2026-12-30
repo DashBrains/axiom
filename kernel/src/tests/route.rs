@@ -52,7 +52,7 @@ pub(super) fn run() {
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
-        let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
+        let (mut p, handles) = Proxy::for_version(abi::version::CURRENT, &[(entry, Rights::WRITE)]);
         let ch = connected(&mut p, handles[0]).expect("connect");
         let lease = wait_configured(&mut p, ch);
 
@@ -129,7 +129,8 @@ fn off_link(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     c.check("2,000 bytes come back from it exactly")
         .equals(echoed == data, true);
 
-    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
+    p.send_native(conn, &stream::shutdown(), &[])
+        .expect("shutdown");
     c.check("and it closes cleanly")
         .equals(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");

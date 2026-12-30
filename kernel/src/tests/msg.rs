@@ -24,15 +24,21 @@ pub(super) fn current(grants: &[(Handle, Rights)]) -> (Proxy, Vec<Handle>) {
 }
 
 pub(super) fn pair(proxy: &mut Proxy, bytes: u32, count: u32) -> (Handle, Handle) {
-    proxy
-        .call(
-            syscall::CHANNEL_CREATE,
-            [bytes.into(), count.into(), INFO, 0, 0],
-        )
-        .expect("create new channel");
+    create_pair(proxy, bytes, count).expect("create new channel")
+}
+
+pub(super) fn create_pair(
+    proxy: &mut Proxy,
+    bytes: u32,
+    count: u32,
+) -> Result<(Handle, Handle), AxiomError> {
+    proxy.call(
+        syscall::CHANNEL_CREATE,
+        [bytes.into(), count.into(), INFO, 0, 0],
+    )?;
     let mut record = [0; ChannelPair::SIZE];
     proxy.read(INFO, &mut record);
-    (handle(quad(&record, 0)), handle(quad(&record, 8)))
+    Ok((handle(quad(&record, 0)), handle(quad(&record, 8))))
 }
 
 pub(super) fn query(proxy: &mut Proxy, handle: Handle) -> Result<HandleInfo, AxiomError> {
@@ -159,7 +165,11 @@ pub(super) fn resources() -> (Counts, usize) {
     )
 }
 
-#[cfg(any(feature = "test-msg", feature = "test-msg-call"))]
+#[cfg(any(
+    feature = "test-msg",
+    feature = "test-msg-call",
+    feature = "test-services"
+))]
 /// Bootstraps a new channel across two processes. A legacy message
 /// copies a writer before the new channel moves its dedicated reader.
 pub(super) fn connect(a: &mut Proxy, b: &mut Proxy) -> (Handle, Handle) {

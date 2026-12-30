@@ -13,9 +13,9 @@ use net_protocol::{
     Ipv4, MAX_MESSAGE, MAX_NAME, Problem, Reply, ReplyError, Request, ResolveReply, Status, VERSION,
 };
 use user_runtime::ServiceRequestError;
+use user_runtime::abi::AxiomError;
 use user_runtime::abi::process;
-use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Out, Start, println};
+use user_runtime::{Out, OwnedHandle, Start, println};
 
 user_runtime::main!(run);
 
@@ -64,8 +64,7 @@ fn run(start: &Start) -> u64 {
             return 1;
         }
     };
-    let reply = ask(client, name);
-    user_runtime::close_quietly(client);
+    let reply = ask(&client, name);
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
@@ -131,7 +130,7 @@ fn failure(reply: &ResolveReply) -> Option<&'static str> {
     Some(reason)
 }
 
-fn ask(client: Handle, name: &str) -> Result<ResolveReply, Failure> {
+fn ask(client: &OwnedHandle, name: &str) -> Result<ResolveReply, Failure> {
     let mut message = [0u8; MAX_MESSAGE];
     let request = Request::Resolve {
         timeout: TIMEOUT,
@@ -145,7 +144,7 @@ fn ask(client: Handle, name: &str) -> Result<ResolveReply, Failure> {
         client,
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
-            grants: &[],
+            transfers: &mut [],
             timeout: u64::from(TIMEOUT) + SLACK,
         },
         &mut reply,

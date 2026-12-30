@@ -1392,8 +1392,8 @@ check_case() {
         netd)
             expect_status "$status_success"
             expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, ' 1
-            expect_lines '^(axiom[$>] )*netd: .* ok$' 39
-            expect_lines '^test netd: 39 checks passed$' 1
+            expect_lines '^(axiom[$>] )*netd: .* ok$' 55
+            expect_lines '^test netd: 55 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side: what it answered, what it saw, and nothing
             # malformed or unexpected from the guest.
@@ -1571,25 +1571,25 @@ check_case() {
             ;;
         tcp)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*tcp: .* ok$' 27
-            expect_lines '^test tcp: 27 checks passed$' 1
+            expect_lines '^(axiom[$>] )*tcp: .* ok$' 37
+            expect_lines '^test tcp: 37 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side of every connection.
-            expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 4
+            expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 9
             expect_peer_lines 'tcp closed \(port 7, 3000 bytes in, 3000 out\)' 1
             expect_peer_lines 'tcp lossy: dropped seq 0 len 21' 1
             expect_peer_lines 'tcp lossy: retransmission seq 0 len 21' 1
             expect_peer_seen 'tcp window 0 from guest'
             expect_peer_seen 'tcp window open from guest'
-            expect_peer_lines 'tcp bulk: 10000 bytes sent' 1
-            expect_peer_lines 'tcp closed \(port 19, 0 bytes in, 10000 out\)' 1
+            expect_peer_lines 'tcp bulk: 10000 bytes sent' 2
+            expect_peer_lines 'tcp closed \(port 19, 0 bytes in, 10000 out\)' 2
             expect_peer_lines 'tcp syn to 9999: refused' 1
             expect_peer_lines 'tcp syn to 2002: ignored' 3
             expect_peer_lines 'tcp reset: sent rst' 1
             expect_peer_lines 'tcp invalid: sent 4 invalid segments' 1
             expect_peer_lines 'tcp closed \(port 2003, 2 bytes in, 3 out\)' 1
-            expect_peer_lines 'tcp rst from guest \(port 7\)' 3
-            expect_peer_lines 'tcp syn to 2004 from .*' 3
+            expect_peer_lines 'tcp rst from guest \(port 7\)' 8
+            expect_peer_lines 'tcp syn to 2004 from .*' 4
             expect_clean_peer
             ;;
         dns)
@@ -1632,10 +1632,11 @@ check_case() {
             ;;
         services)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*services: .* ok$' 48
-            expect_lines '^test services: 48 checks passed$' 1
+            expect_lines '^(axiom[$>] )*services: .* ok$' 70
+            expect_lines '^test services: 70 checks passed$' 1
+            expect_lines '^wc: disk/notes/todo.txt: count outcome unknown$' 2
             expect_lines '^1 3 13 disk/notes/todo.txt$' 1
-            expect_lines '^391 1955 100000 disk/big.bin$' 1
+            expect_lines '^wc: no counting service$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         service)

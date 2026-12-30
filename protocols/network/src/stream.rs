@@ -1,6 +1,7 @@
 //! Stream messages have no request id and carry no handles. Each sender
-//! keeps data when the peer's queue is full. Closing the client's channel
-//! aborts the TCP connection, even after SHUTDOWN.
+//! keeps data when the peer's queue is full or no memory is left for
+//! messages. Closing the client's channel aborts the TCP connection, even
+//! after SHUTDOWN. So does the end of the control channel that opened it.
 
 use crate::{Error, MAX_HANDLES, MAX_MESSAGE, Status};
 
