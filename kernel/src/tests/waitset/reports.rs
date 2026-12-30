@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use super::{
-    ALL_EVENTS, ARRAYS, LOOKS, READABLE, Reported, SETTLED, WRITABLE, Waiter, add, change, close,
-    entry, found, is_set, links, new_set, once, paused, poll, quick, ready, remove, reported,
-    some_turns, try_add, wait_args,
+    ALL_EVENTS, ARRAYS, LOOKS, READABLE, RECORD, Reported, SETTLED, WRITABLE, Waiter, add, change,
+    close, entry, found, is_set, links, new_set, once, paused, poll, quick, ready, remove,
+    reported, some_turns, try_add, wait_args,
 };
 use crate::arch::paging::PageChange;
 use crate::devices::net;
@@ -22,7 +22,7 @@ use crate::tests::hooks::{arm, is_waiting, rounds, turns_until, waits_in};
 use crate::tests::mem_client::PAGE;
 use crate::tests::msg::{current, receive, send};
 use crate::tests::processes::{Link, id};
-use crate::tests::proxy::{Proxy, raw};
+use crate::tests::proxy::{PATH_A, Proxy, raw};
 
 const NOTHING: Reported = Err(AxiomError::TimedOut);
 const HAS_MESSAGE: u32 = READABLE.bits();
@@ -449,17 +449,124 @@ pub(super) fn pages(c: &mut Checks) {
             (true, true, Some(Ok(1)), 2),
         );
 
+    // The entry stays on the list, so there is one to look at.
     hear(&mut p, &links[0]);
+    let looks = LOOKS.load(Ordering::Relaxed);
     let change = space.begin_protect((ARRAYS + PAGE, PAGE), Permissions::READ);
     p.post(syscall::WAIT_SET_WAIT, array);
     let waits = turns_until(|| is_waiting(slot));
     change.complete(|| ()).expect("protect the array");
     let result = turns_until(|| p.is_done()).then(|| p.finish());
-    c.check("a change of the array that is not finished comes first, also without an event")
+    let looks = LOOKS.load(Ordering::Relaxed) - looks;
+    c.check("a change of the array that is not finished comes first, before any look")
         .equals(
-            (waits, result),
-            (true, Some(Err(AxiomError::InvalidArgument))),
+            (waits, result, looks),
+            (true, Some(Err(AxiomError::InvalidArgument)), 0),
         );
+
+    say(&mut other, &links[0]);
+    p.write(ARRAYS, &[0xaa; 2 * SetEvent::SIZE]);
+    let read_only = quick(&mut p, syscall::WAIT_SET_WAIT, array);
+    space.unmap(ARRAYS + PAGE);
+    let unmapped = quick(&mut p, syscall::WAIT_SET_WAIT, array);
+    c.check("an array of which only the start can be written gets no event")
+        .equals(
+            ([read_only, unmapped], written(&p)),
+            ([Err(AxiomError::InvalidArgument); 2], 2),
+        );
+    let events = poll(&mut p, set, 2);
+    let mut behind = [0; SetEvent::SIZE];
+    p.read(ARRAYS + one, &mut behind);
+    c.check("the event is there for the next wait, which writes nothing behind it")
+        .equals(
+            (events.map(|events| found(&events)), behind),
+            (Ok(alloc::vec![(2, HAS_MESSAGE)]), [0xaa; SetEvent::SIZE]),
+        );
+}
+
+/// The page with the record of an add and of a change is absent, or read-only.
+pub(super) fn records(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let (other, _) = current(&[]);
+    let links = links(&p, &other, 1);
+    let near = links[0].near;
+    let mut second = p.sibling();
+    close(&mut p, second.thread);
+    let (space, slot) = (p.space(), p.slot());
+
+    for (what, number) in [
+        ("an add", syscall::WAIT_SET_ADD),
+        ("a change", syscall::WAIT_SET_CHANGE),
+    ] {
+        let set = new_set(&mut p, 2);
+        let resting = add(&mut p, set, entry(near, 1, READABLE));
+        let args = if number == syscall::WAIT_SET_ADD {
+            [raw(set), RECORD, 0, 0, 0]
+        } else {
+            [raw(set), resting, RECORD, 0, 0]
+        };
+        p.write(RECORD, &entry(near, 2, WRITABLE).encode());
+
+        space.change(PATH_A, PageChange::Leave);
+        p.post(number, args);
+        let waits = turns_until(|| is_waiting(slot));
+        space.refuse();
+        let refused = turns_until(|| p.is_done()).then(|| p.finish());
+        c.check(&alloc::format!(
+            "{what} whose record cannot be supplied has no effect"
+        ))
+        .equals(
+            (waits, refused, ready(&mut p, set)),
+            (true, Some(Err(AxiomError::PageUnavailable)), Vec::new()),
+        );
+
+        p.post(number, args);
+        let waits = turns_until(|| is_waiting(slot));
+        space.change(PATH_A, PageChange::Arrive);
+        let done = turns_until(|| p.is_done()).then(|| p.finish().is_ok());
+        c.check(&alloc::format!("{what} goes on when the record is there"))
+            .equals(
+                (waits, done, ready(&mut p, set)),
+                (true, Some(true), alloc::vec![(2, WRITABLE.bits())]),
+            );
+
+        space.change(PATH_A, PageChange::Leave);
+        p.post(number, args);
+        let waits = turns_until(|| is_waiting(slot));
+        second.post(syscall::CLOSE, [raw(set), 0, 0, 0, 0]);
+        let closed = turns_until(|| second.is_done()).then(|| second.finish());
+        let ended = turns_until(|| p.is_done()).then(|| p.finish());
+        space.change(PATH_A, PageChange::Arrive);
+        c.check(&alloc::format!(
+            "{what} ends when its set is closed meanwhile"
+        ))
+        .equals(
+            (waits, closed, ended),
+            (true, Some(Ok(0)), Some(Err(AxiomError::InvalidHandle))),
+        );
+    }
+
+    let set = new_set(&mut p, 2);
+    let itself = quick(&mut p, syscall::THREAD_SELF, [0; 5]).expect("thread_self");
+    let itself = entry(crate::tests::msg::handle(itself), 3, SETTLED);
+    p.write(RECORD, &itself.encode());
+    second.post(syscall::WAIT_SET_ADD, [raw(set), RECORD, 0, 0, 0]);
+    assert!(turns_until(|| second.is_done()), "the add of a sibling");
+    let number = second.finish().expect("an entry for the first thread");
+    c.check("a thread cannot change the entry with which another one watches it")
+        .equals(
+            change(&mut p, (set, number), itself),
+            Err(AxiomError::InvalidArgument),
+        );
+
+    p.write(RECORD, &entry(near, 4, WRITABLE).encode());
+    space
+        .begin_protect((PATH_A, PAGE), Permissions::READ)
+        .complete(|| ())
+        .expect("protect the record");
+    quick(&mut p, syscall::WAIT_SET_ADD, [raw(set), RECORD, 0, 0, 0]).expect("wait_set_add");
+    c.check("a record can be in a page that the program only reads")
+        .equals(ready(&mut p, set), alloc::vec![(4, WRITABLE.bits())]);
 }
 
 pub(super) fn deadlines(c: &mut Checks) {
@@ -579,6 +686,16 @@ pub(super) fn network(c: &mut Checks) {
     hear(&mut p, &links[0]);
     c.check("and not after that")
         .equals(ready(&mut p, set), Vec::new());
+
+    p.post(
+        syscall::WAIT_SET_WAIT,
+        wait_args(set, (0, 4), deadline_in(FAR)),
+    );
+    assert!(waits_in(p.slot(), is_set), "the wait parks");
+    clock::advance_to(clock::ticks() + FAR);
+    let done = turns_until(|| p.is_done());
+    c.check("without a frame, a wait that looks at the device ends at its deadline")
+        .equals(done.then(|| p.finish()), Some(Err(AxiomError::TimedOut)));
 
     net::send(&frame(b"E-set")).expect("send");
     let end = clock::ticks() + FAR;

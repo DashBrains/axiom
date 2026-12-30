@@ -147,8 +147,8 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// `TimedOut` if there is no event at the deadline, `InvalidHandle` if another
-    /// thread closes the set, and `InvalidArgument` for an array of another length.
+    /// `TimedOut` if there is no event at the deadline, and `InvalidArgument` for an array
+    /// of another length.
     pub fn wait<'a>(
         &self,
         events: &'a mut [Event],

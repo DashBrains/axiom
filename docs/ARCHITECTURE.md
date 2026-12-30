@@ -284,7 +284,8 @@ in a set. A set stays in its process.
 A change of an object walks through the entries that watch it, 4 at most for each process, and puts them
 on the ready lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
 entry goes in the hold that takes its handle out of the table. The `close` of a set takes its entries
-out in groups of 64, and the reaper finishes that if the thread has to stop. The crate `wait-set` has
+out in groups of 64, after those of sets that were closed before it. The reaper finishes that if the
+thread has to stop. The crate `wait-set` has
 the lists, `objects/wait_set.rs` the object, its limits, and its end, and `syscall/wait_set.rs` the
 calls. [Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
 

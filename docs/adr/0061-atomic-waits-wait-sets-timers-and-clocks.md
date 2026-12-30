@@ -337,10 +337,10 @@ programs together can use up this allowance for all programs.
   paused, stores the number, and then arms it with a change. A timer is added with the deadline all
   ones instead.
 - **Duplicates are allowed**, up to 4 entries of one process for one object, in all its sets
-  together. Every change of the object walks through its entries. With 32 processes, the most that
-  exist today, these are at most 128, and no program can take the place of another. A process that has
-  ended and still has sets to take apart can add 4 for a short time. The work on jobs
-  removes the limit of processes and has to decide this again.
+  together. Every change of the object walks through its entries. These are at most 128, because a
+  process with an entry has an address space, and at most 32 of these exist. An ended process is one of
+  the 32 too, because its sets are taken apart before its address space goes. No program can take the
+  place of another. The work on jobs removes the limit of address spaces and has to decide this again.
 - **An interrupt has one entry.** While it exists, `interrupt_wait` with deadline 0 acknowledges as
   usual. Any other deadline returns `Busy` with no effect.
 - **What a set does not take yet.** A device returns `Unsupported` until [step 9](#order-of-work),
@@ -417,16 +417,19 @@ to a channel with one watcher touches one entry, however many the set has. At wo
 
 ### Closing a set
 
-The hold that drops the last handle marks the set as closed and puts it on a list of closed sets. The
-list is linked through the sets, so it needs no memory. The `close` then empties that list: it takes
-the entries out of the lists of their objects, 64 in each hold, and returns when all are out. So the
-program can use the room and its interrupts again at once. If the thread is ended in the middle, it
-has nothing to hand over. The reaper goes on with the list before it takes another thread, so also
-before it takes this one. So these entries are out too before the process counts as settled. A thread
-that waits on a set whose handle another thread closes gets `InvalidHandle`.
+The hold that drops the last handle marks the set as closed and puts it at the end of a list of closed
+sets. The list is linked through the sets, so it needs no memory. The `close` then takes the sets apart,
+from the first one to its own: it takes the entries out of the lists of their objects, 64 in each hold,
+and returns when its own set is gone. So the program can use the room and its interrupts again at once.
+If the thread is ended in the middle, it has nothing to hand over. The reaper goes on with the list
+before it takes another thread, so also before it takes this one. So these entries are out too before
+the process counts as settled. A thread that waits on a set whose handle another thread closes gets
+`InvalidHandle`.
 
-Two threads that close two sets at once work on one list, and each of them can take steps for the
-other.
+Two threads that close two sets at once work on one list, and the later one can take steps for the
+earlier one. A `close` leaves the sets behind its own alone, so programs that go on closing sets do not
+hold it up. No set stays behind: each one on the list has a `close` that has not returned yet, or its
+thread had to stop and the reaper takes it.
 
 ### When a process ends
 
@@ -841,6 +844,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `waitset` | The handle is closed, moved in a message, moved by a send that fails, and closed while a duplicate stays. The slot gets a new handle and a new entry. | An entry found by its object alone, or one that outlives its handle |
 | `waitset` | One process adds 4 entries for an object, and the fifth is refused. A second process then adds its own. The same for 2,048 entries in one process, and for 8,192 with four. | One limit for all processes |
 | `waitset` | A set with 900 entries closes. The next call makes a new set of the same size and adds the same objects. In a second run the thread is killed in the middle, and in a third its process, whose handle a parent keeps. All counts are as at the start directly after `wait` returns, and no hold takes more than 64 entries. A thread that waits on the set gets `InvalidHandle`. | Entries left to the kernel thread. A set that lives on through its waiter |
+| `waitset` | Two threads close a set each, and one `close` begins between two steps of the other one. Two sets are closed behind a third one, and only the reaper takes them. All are freed, and a `close` leaves the later ones alone. | A set that is lost from the list. A `close` that empties the whole list |
 | `waitset` | A thread is parked in a set. Each condition of a channel, a process, and a thread becomes true once by a call, once by a `close`, and once by the end of a process, with new and with old channels. It gets each event. | A signal that reaches only waiting threads |
 | `waitset` | 300 entries were ready and are not any more, and the one behind them is. The wait returns it. | A wait that parks after one hold |
 | `waitset` | An event is ready and the page of the array is absent. With a deadline that has passed the call returns the event after the page has come. If the page cannot be supplied, the events are still there for the next wait. | Events taken before the page check. A deadline checked before the event |

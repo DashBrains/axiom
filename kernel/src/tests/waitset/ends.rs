@@ -13,11 +13,14 @@ use super::{
     CLOSED, Checks, READABLE, Waiter, add, change, close, create, entries, entry, links, new_set,
     once, quick, ready,
 };
+use crate::memory;
 use crate::objects::{reaper, stats};
 use crate::process;
 use crate::scheduler::Block;
 use crate::tests::Counts;
-use crate::tests::hooks::{arm, exit_beside, has_stopped, resources, turns_until, waits_in};
+use crate::tests::hooks::{
+    arm, drop_handle, exit_beside, has_stopped, resources, turns_until, waits_in,
+};
 use crate::tests::msg::{WRITE, copying, current, holds, poll as poll_object, receive, send};
 use crate::tests::processes::{Link, hold, id, link};
 use crate::tests::proxy::{DATA, Proxy, raw};
@@ -25,6 +28,8 @@ use crate::tests::proxy::{DATA, Proxy, raw};
 /// The entries of the large set, and the objects that they watch.
 const ENTRIES: usize = 900;
 const OBJECTS: usize = ENTRIES / 4;
+/// The entries of a small set, which three steps take apart.
+const FEW: usize = 132;
 /// The most entries that one hold may take out.
 const STEP: usize = 64;
 const ROOM: u16 = 1024;
@@ -49,7 +54,8 @@ fn take_notes() -> Vec<usize> {
         .collect()
 }
 
-/// A program with 900 entries in one set, for 225 ends of channels to another one.
+/// A program with 900 entries in one set, for 225 ends of channels to another one. A
+/// small one has 132 entries for 33 ends.
 struct Big {
     p: Proxy,
     owner: ObjectId,
@@ -61,9 +67,17 @@ struct Big {
 
 impl Big {
     fn new() -> Self {
+        Self::with(OBJECTS)
+    }
+
+    fn small() -> Self {
+        Self::with(FEW / 4)
+    }
+
+    fn with(objects: usize) -> Self {
         let (mut p, _) = current(&[]);
         let (other, _) = current(&[]);
-        let links = links(&p, &other, OBJECTS);
+        let links = links(&p, &other, objects);
         let set = new_set(&mut p, ROOM);
         let mut big = Self {
             owner: id(&p),
@@ -176,6 +190,54 @@ pub(super) fn handle_beside(c: &mut Checks) {
     );
 }
 
+/// A set is closed while the `close` of another one is between two steps.
+pub(super) fn two_closers(c: &mut Checks) {
+    let [mut first, mut second] = [(); 2].map(|()| Big::small());
+    let (owner, ends) = (second.owner, second.ends.clone());
+    // The first round drops the handle, and the second one takes a step.
+    arm(2, move || {
+        assert!(turns_until(|| entries(owner, &ends) == 0), "the other one");
+    });
+    first.post_close();
+    assert!(turns_until(|| first.left() < FEW), "the close begins");
+
+    let begun = first.left();
+    second.post_close();
+    let closed = [&mut first, &mut second].map(|big| {
+        let done = turns_until(|| big.p.is_done()).then(|| big.p.finish());
+        (done, big.left())
+    });
+    c.check("two threads that each close a set take both apart")
+        .equals((begun, closed), (FEW - STEP, [(Some(Ok(0)), 0); 2]));
+}
+
+/// Two sets are closed behind another one, and nobody but the reaper takes them.
+pub(super) fn left_sets(c: &mut Checks) {
+    let mut first = Big::small();
+    let later = [(); 2].map(|()| Big::small());
+    let handles = later.each_ref().map(|big| (big.owner, big.set));
+    let left = || later.each_ref().map(Big::left);
+    arm(1, move || {
+        for (owner, set) in handles {
+            drop_handle(owner, set);
+        }
+    });
+    first.post_close();
+    let done = turns_until(|| first.p.is_done()).then(|| first.p.finish());
+    c.check("a close returns after its own set, and does not take the later ones")
+        .equals((done, first.left(), left()), (Some(Ok(0)), 0, [FEW; 2]));
+
+    let steps = [(); 6].map(|()| {
+        reaper::run_one_step();
+        left()
+    });
+    c.check("the reaper takes both, in the order in which they were closed")
+        .equals(
+            steps,
+            [[68, FEW], [4, FEW], [0, FEW], [0, 68], [0, 4], [0, 0]],
+        );
+}
+
 /// What a process leaves behind that ends as `end` makes it, directly after its
 /// parent's `wait` has returned. The parent keeps its handle.
 fn after_wait(end: impl FnOnce(&mut Checks, &mut Big), c: &mut Checks) -> (Counts, usize, usize) {
@@ -261,6 +323,7 @@ pub(super) fn full_set(c: &mut Checks) {
     let empty = after_wait(without_set, c);
     let ended = after_wait(
         |c, big| {
+            let spaces = address_spaces();
             exit(big);
             let left = left_after_steps(big);
             // The thread is taken, then all rights go, and then the entries.
@@ -273,11 +336,47 @@ pub(super) fn full_set(c: &mut Checks) {
                 (process::is_live(end), is_closed(&mut big.other, far)),
                 (true, true),
             );
+            // So the entries of ended processes are among the 128 of W3.
+            c.check("and so does its address space")
+                .equals(address_spaces(), spaces);
         },
         c,
     );
     c.check("after wait, nothing is left of its set")
         .equals(ended, empty);
+}
+
+fn address_spaces() -> usize {
+    memory::stats().expect("memory stats").address_spaces
+}
+
+/// A process ends with two sets, and with two handles to the first one.
+pub(super) fn several_sets(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let (other, _) = current(&[]);
+    let links = links(&p, &other, 2);
+    let ends = [links[0].end, links[1].end];
+    let (owner, slot) = (id(&p), p.slot());
+    let first = new_set(&mut p, 1);
+    let copy = [raw(first), WRITE.bits().into(), 0, 0, 0];
+    quick(&mut p, syscall::DUPLICATE, copy).expect("duplicate");
+    let second = new_set(&mut p, 1);
+    for (set, link) in [first, second].into_iter().zip(&links) {
+        add(&mut p, set, entry(link.near, 0, READABLE));
+    }
+
+    p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    let left = [(); 5].map(|()| {
+        reaper::run_one_step();
+        ends.map(|end| entries(owner, &[end]))
+    });
+    // The thread is taken, then all rights go. The second handle finds an empty set.
+    c.check("a process that ends empties each of its sets, before a channel end goes")
+        .equals(
+            (left, ends.map(process::is_live)),
+            ([[1, 1], [1, 1], [0, 1], [0, 1], [0, 0]], [true; 2]),
+        );
 }
 
 /// Whether the reader at the other end is gone. The reaper gets no turn.

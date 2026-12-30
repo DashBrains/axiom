@@ -227,6 +227,9 @@ fn wait_for_room(end: &OwnedHandle, cancel: &OwnedHandle) -> Result<Room, AxiomE
 
 /// A thread waits for room in a full queue, and a message on a second channel
 /// cancels the wait. The queue stays full.
+///
+/// The sleep only makes it likely that the worker waits already. The same case in the
+/// kernel, `reports::cancel` of `test-waitset`, knows that its thread has parked.
 fn cancel() -> Outcome {
     let (sender, receiver) = pair()?;
     let (cancel, cancelled) = pair()?;

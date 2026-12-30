@@ -329,7 +329,11 @@ pub(super) fn exit_beside(id: ObjectId, code: u64) {
 }
 
 /// Drops a handle of a process as a call of its own does, without the wait.
-#[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-waitset"
+))]
 pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
     let released = with_objects(|arena, _| {
         process::with_handles_taken(arena, id, |arena, handles| {

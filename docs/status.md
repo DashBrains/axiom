@@ -32,9 +32,10 @@ Changed files:
 
 Decisions:
 
-- The closed sets form a list that is linked through them. The hold that drops the last handle puts
-  the set there, and the thread that closes it empties the list. If that thread has to stop, the reaper
-  goes on before it takes the thread. So a thread that ends has nothing to hand over.
+- The closed sets form a list that is linked through them, in the order in which they were closed. The
+  hold that drops the last handle puts the set at its end, and the thread that closes it takes the sets
+  apart up to its own. So sets that are closed later do not hold up a `close`. If the thread has to
+  stop, the reaper goes on before it takes the thread, so a thread that ends has nothing to hand over.
 - A device in an entry returns `Unsupported`, and `object_wait` stays the wait for it. The condition
   timer, a deadline, and a period return `InvalidArgument`.
 - The runtime keeps the set and the handle of an entry in its `WaitEntry`. So a program cannot change an
@@ -46,7 +47,7 @@ Decisions:
 
 Measurements:
 
-- The release kernel has 1,018,336 bytes. It had 988,000 before.
+- The release kernel has 1,021,744 bytes. It had 988,000 before.
 - A slot of a set has 64 bytes, and a set another 72. Twelve sets with all 8,192 entries took 525,232
   bytes of the heap. The table of the objects takes 96 KiB instead of 104, because the smaller set of
   waiting threads made an entry 8 bytes smaller. The heap in use after boot fell to 1,200,512 bytes in
@@ -82,13 +83,16 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   seven debug runs and one release run.
 - 84 mistakes, each made alone in a copy, all failed a check. 83 of them failed `waitset`. One, a signal
   that reaches a closed set, failed only the host tests.
+- The order of the closed sets and the checks that came with it have 19 mistakes of their own. All failed
+  `waitset`.
 - The full suites are left to the hosted CI.
 
 Limits:
 
 - Timers, interrupts, and devices cannot be in a set yet. `netd` and `wcd` do not use sets yet.
 - Without jobs, four programs can take the 8,192 entries that all programs have together.
-- The limit of 128 entries for one object follows from the limit of 32 processes.
+- The limit of 128 entries for one object follows from the limit of 32 address spaces. An ended process
+  keeps its own until its sets are taken apart.
 - That no wake is lost on several CPUs comes from reading the code. One CPU ran.
 
 The next step, timers in wait sets, has not started.

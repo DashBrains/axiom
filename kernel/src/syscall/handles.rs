@@ -26,7 +26,7 @@ pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
 
     match released.finish() {
         Some(Ending::Process(ending)) => wait::until_gone(ending),
-        Some(Ending::WaitSet) => wait_set::finish_closed(),
+        Some(Ending::WaitSet(set)) => wait_set::finish_closed(set),
         None => Ok(()),
     }
 }

@@ -745,6 +745,8 @@ and `handles` QEMU cases check these rules.
   - It releases at most one reference in each step. It allocates nothing and
     needs no free slot of any table. Its lists are the tables themselves and a link
     in each process, so it needs no array that grows with them.
+  - A `close` takes the closed wait sets apart up to its own one. Each later one has a
+    `close` of its own, or the reaper takes it if that thread has to stop.
   - A closed wait set comes before a stopped thread, and a stopped thread before an
     ended process. So the entries of a set are out before the thread that closed it is
     taken off its process.
@@ -998,7 +1000,8 @@ rules.
     them, which is 512 KiB. A process has at most 4 entries for one object. An entry number
     is never given out twice by one set.
   - A closed set reports nothing and takes no signal. Its room counts until its last entry
-    is out, and `close` returns after that.
+    is out, and `close` returns after that. The closed sets are taken apart in the order in
+    which they were closed, and a `close` does not wait for a set that was closed later.
 - **W3. A change that can make a condition true reaches the entries in the same hold.**
   - Such a change calls `objects::conditions::changed` with the object whose handle has the
     condition. It wakes the threads that wait for the condition, and puts the entries that
@@ -1013,8 +1016,8 @@ rules.
   - The network device gives no signal. A set that watches it looks at it in each round, and
     its thread parks for one tick at most.
   - One object has at most 128 entries, 4 for each of 32 processes, and a change walks
-    all of them. An ended process whose sets are not taken apart yet can add 4 more for a
-    short time.
+    all of them. An ended process whose sets are not taken apart yet is among the 32,
+    because it keeps its address space until then (O7), and only 32 of these exist.
 - **W4. A wait on a set looks only at entries on the ready list and at the network
   device.**
   - Each event is checked again in the hold that reports it, so no event is out of date
@@ -1026,8 +1029,9 @@ rules.
   - One round looks at 128 entries at most. If it finds nothing and more are left, the call
     goes on in another hold. A deadline that has passed ends the call only when no entry is
     left to look at.
-  - Nothing leaves the list before all pages of the event array are there. If a page
+  - No ready event leaves the list before all pages of the event array are there. If a page
     cannot be supplied, the events stay.
+  - A wait looks at no entry while a range with the event array is changing (U7).
   - W2 to W4 are checked by the `waitset` case and the host tests of `wait-set`.
 - **S8. A call belongs to its thread, and not to its process.** Several threads
   of one process can be inside calls at once. One CPU runs, and only ring 3 is

@@ -815,7 +815,7 @@ pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
 pub(crate) enum Ending {
     Process(ObjectId),
     /// A wait set, which is on the list of the closed ones.
-    WaitSet,
+    WaitSet(ObjectId),
 }
 
 /// What a released reference kept alive. It is destroyed after the hold (O3).
@@ -875,7 +875,7 @@ pub(crate) fn release_in(
 
     if wait_set::drop_last_handle(arena, id) {
         return Released {
-            ending: Some(Ending::WaitSet),
+            ending: Some(Ending::WaitSet(id)),
             ..Released::NOTHING
         };
     }
