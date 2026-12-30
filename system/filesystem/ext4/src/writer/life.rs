@@ -87,9 +87,15 @@ impl<D: BlockWrite> WritableVolume<D> {
             log,
             space,
             orphans,
-            per_flex: plan.per_flex,
+            per_flex: plan.profile.per_flex,
+            reserved_blocks: plan.profile.reserved_blocks,
+            new_extra: plan.profile.new_extra,
             resize,
             data_waits: false,
+            tail_waits: false,
+            scratch: memory.scratch,
+            #[cfg(test)]
+            most_visits: 0,
         };
 
         Ok((volume, listing))
@@ -159,6 +165,8 @@ impl<D: BlockWrite> WritableVolume<D> {
     fn commit_running(&mut self, now: Timestamp) -> Result<(), Cause> {
         // Axiom's recovery refuses a commit block without images.
         if self.reader.device.changed.running() == 0 {
+            // A shortening always has an image.
+            self.tail_waits = false;
             return Ok(());
         }
 
@@ -166,6 +174,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.reader.device.changed.mark_committed();
         self.space.committed();
         self.data_waits = false;
+        self.tail_waits = false;
 
         Ok(())
     }

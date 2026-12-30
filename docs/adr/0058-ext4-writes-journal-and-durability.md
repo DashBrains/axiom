@@ -13,8 +13,9 @@ place can be newer.
 | Part | State |
 | --- | --- |
 | Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built. No program can use it yet. |
-| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built, without the calls that remove a name or set a size |
-| Allocation, files, directories, links | Decided here, not built |
+| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built, without the calls that remove a name |
+| Allocation, `write`, `set_size`, reading files, `stats` | Decided here and built |
+| Directories, names, links, scans | Decided here, not built |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
@@ -375,9 +376,10 @@ Memory keeps two numbers for each group, from the descriptors that every mount r
 *usable* blocks, which are its free blocks less those that wait. They change when a set joins the
 transaction. So choosing a group reads no block.
 
-- **Blocks of a file.** Directly after the file's previous extent. Else in the inode's group, or the
-  next one, going round, with as many usable blocks as wanted. Else in the one with the most. There the
-  first free run of the wanted length is taken, else the longest.
+- **Blocks of a file.** Directly after the file's previous extent, even if fewer blocks than wanted are
+  free there. Else in the inode's group, or the next one, going round, with as many usable blocks as
+  wanted. Else in the one with the most. There the first free run of the wanted length is taken, else
+  the longest.
 - **Tree and directory blocks.** In the inode's group, else in the next with a usable block.
 - **Inodes.** A file in its directory's group. A directory in the one with the most free inodes of the
   next 16. Then the following groups.
@@ -397,6 +399,9 @@ and clears the flag.
   descriptor blocks, every bitmap and table block of any group of the flexible group that lies inside
   it, and all bits behind its last block.
 - **`INODE_UNINIT`.** Reserved inode numbers in the first group, and all bits behind the last inode.
+
+`mke2fs` never leaves the last group without a bitmap, nor a group that holds tables of another one.
+`e2fsck` complains about both (tested). The library computes such a bitmap too.
 
 `e2fsck` rejects clear bits behind the end, and a used inode in the unused part of the table (tested).
 So inodes are taken from that part in rising order, and `bg_itable_unused` follows. Unused records can
@@ -506,7 +511,8 @@ interior blocks, about 60 MiB of directory at 4 KiB, are `Unsupported` for inser
   refuses.** No change of content and no removal of the last link: `Unsupported`. With the small extra
   size, no change at all.
 
-A size can grow without blocks, up to 2^32 blocks.
+A size can grow without blocks. A file has at most 2^32 - 1 blocks, because `e2fsck` refuses the size of
+one with 2^32 (tested). A larger one is `FileTooLarge`.
 
 ### Unlinked and open files
 
@@ -638,18 +644,21 @@ The reader changes in four places. Its read-only mount behaves as before.
 ### Memory and work
 
 Memory is allocated once. At 4 KiB blocks it is 1,224 KiB for 256 changed blocks, 48 for the running
-operation, and 2 for the log and zeros, 68 KiB for the reader, and less than 96 KiB for ranges, orphans,
-scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for 1 TiB. A mount also holds the
-images of the log, at most 1 MiB, until they are in the memory for changed blocks.
+operation, and 2 for the records of the log and for work on one block, 68 KiB for the reader, and less
+than 96 KiB for ranges, orphans, scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for
+1 TiB. A mount also holds the images of the log, at most 1 MiB, until they are in the memory for changed
+blocks.
 
 | Work in one call | Limit |
 | --- | --- |
-| Metadata visits | 192. An allocation needs at most 6, for the descriptor, the bitmap, and 4 descriptor blocks of its flexible group. 256 for dropping an index. Scans keep the reader's 64. |
+| Metadata visits | 192. An allocation needs at most 10: two for the descriptor, and two rounds over the 4 descriptor blocks of its flexible group, if it computes the bitmap. With a bitmap on the disk it needs 8. 256 for dropping an index. Scans keep the reader's 64. |
 | File data in `write` | One run of at most 64 blocks |
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
 | `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
 
-These are first choices and not measured. A small sync costs 2 flushes, a clean mount 6, and an unmount
+Most of these are first choices and not measured. The dearest write of the tests changes 21 blocks and
+makes 73 visits. It adds a node on each level of the deepest tree that can still grow, and takes blocks
+from six groups. A small sync costs 2 flushes, a clean mount 6, and an unmount
 at most 7.
 
 ### Blocking, and what the service must do
@@ -703,6 +712,10 @@ A random test plants files with extents of 1 to 70 blocks and trees up to depth 
 of several blocks lies over the border of two groups if there is a free one. It shortens each file up to
 four times to any byte, with syncs, checkpoints, mounts, removals, and new bytes in usable blocks
 between the steps.
+
+Another random test writes, grows, and shortens files at random places, and cuts the power at every
+write. A third one does this without cuts at the end of a file with full tree nodes, and compares every
+byte there after each call.
 
 40 random sequences of 60 calls use few names and sizes, so that they collide. Volumes have 1 and 4 KiB
 blocks, both orphan forms, both checksum seeds, at most 8 MiB, and groups of 256 to 1,024 blocks in

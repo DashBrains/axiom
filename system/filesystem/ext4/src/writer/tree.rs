@@ -352,7 +352,7 @@ impl<D: BlockWrite> WritableVolume<D> {
 
 impl<D: BlockWrite> Volume<Live<D>> {
     /// Reads and checks a node. `None` stands for the root in the inode.
-    fn visit_node(&mut self, visit: NodeVisit<'_>) -> Result<Option<Slot>, WriteError> {
+    pub(super) fn visit_node(&mut self, visit: NodeVisit<'_>) -> Result<Option<Slot>, WriteError> {
         let NodeVisit {
             inode,
             block,
@@ -378,7 +378,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
         Ok(Some(slot))
     }
 
-    fn node_bytes<'a>(
+    pub(super) fn node_bytes<'a>(
         &'a self,
         inode: &'a Inode,
         slot: Option<Slot>,
@@ -435,11 +435,11 @@ impl<D: BlockWrite> Volume<Live<D>> {
     }
 }
 
-struct NodeVisit<'a> {
-    inode: &'a Inode,
-    block: Option<u64>,
-    depth: u8,
-    walk: &'a mut Budget,
+pub(super) struct NodeVisit<'a> {
+    pub(super) inode: &'a Inode,
+    pub(super) block: Option<u64>,
+    pub(super) depth: u8,
+    pub(super) walk: &'a mut Budget,
 }
 
 /// The root of a file, or of a directory or a link that is being removed. All
@@ -510,7 +510,7 @@ fn root_entry(entry: &[u8], depth: u8, geometry: &Geometry) -> Option<(Range<u64
     Some((logical..logical + 1, physical..physical + 1))
 }
 
-fn node_source(inode: &Inode) -> Source {
+pub(super) fn node_source(inode: &Inode) -> Source {
     Source::Block {
         seed: inode.seed,
         checked: false,
@@ -518,7 +518,7 @@ fn node_source(inode: &Inode) -> Source {
 }
 
 /// The entries of a node whose head was checked.
-fn entries_of(node: &[u8]) -> Option<&[[u8; ENTRY]]> {
+pub(super) fn entries_of(node: &[u8]) -> Option<&[[u8; ENTRY]]> {
     let count = usize::from(Bytes(node).u16(2)?);
 
     node.get(HEADER..)?.as_chunks().0.get(..count)

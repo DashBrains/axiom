@@ -1105,8 +1105,10 @@ of another system. It changes modes, owners, and times. A change goes to the jou
 `sync` makes it durable. After a failed write or flush the volume stays readable and refuses every
 change until the next mount. It frees the blocks and the inode of a file without a name, and the
 blocks behind the end of a file that became shorter, in bounded steps. A mount finishes these steps
-after a power cut. The writer cannot create or write files or change directories yet, so no program
-can use it. FAT32 and exFAT serve removable drives and boot partitions.
+after a power cut. It also writes files, makes them longer, and allocates blocks and inodes. File data
+goes to the disk before the metadata that names it, and bytes that a file never had read as zeros. On a
+full disk a call fails without a change. The writer cannot create files or change directories yet, so no
+program can use it. FAT32 and exFAT serve removable drives and boot partitions.
 
 A native Axiom filesystem can come later. These are the foundational
 properties to consider:

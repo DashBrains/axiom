@@ -1,6 +1,6 @@
 //! The volumes that the crash tests start from.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -115,6 +115,7 @@ pub(super) fn wide_volume(name: &str, groups: usize) -> Image {
         });
     }
     let more = [groups, layout.groups].map(|groups| (groups * 64).div_ceil(layout.block));
+    widen_resize_inode(&mut image, (&layout, groups), more[0] - more[1]);
     change_superblock(&mut image, |sb| {
         let reserved = usize::from(le16(sb, 0xce)) + more[1] - more[0];
         put16(sb, 0xce, u16::try_from(reserved).unwrap());
@@ -129,6 +130,98 @@ pub(super) fn wide_volume(name: &str, groups: usize) -> Image {
     settle(&mut image);
 
     image
+}
+
+/// Adds the copies in the new groups to the resize inode. It names the blocks
+/// behind the descriptors, `taken` of which now hold more descriptors.
+fn widen_resize_inode(image: &mut Image, (old, groups): (&Layout, usize), taken: usize) {
+    const RESIZE: u32 = 7;
+    let double = le32(&old.record(image, RESIZE), 0x28 + 13 * 4) as usize;
+    if double == 0 {
+        return;
+    }
+    let mut named = image.bytes(double * old.block, old.block);
+    let copies: Vec<_> = (old.groups..groups)
+        .filter(|&group| has_copy(group))
+        .collect();
+    let mut blocks = 1;
+    let first = old.first + 1 + (old.groups * 64).div_ceil(old.block);
+    for entry in named.as_chunks_mut::<4>().0 {
+        let block = u32::from_le_bytes(*entry) as usize;
+        if block == 0 {
+            continue;
+        }
+        if block < first + taken {
+            *entry = [0; 4];
+            continue;
+        }
+        image.edit(span(block * old.block, old.block), |bytes| {
+            let used = bytes.chunks(4).position(|entry| le32(entry, 0) == 0);
+            let places = bytes.chunks_mut(4).skip(used.unwrap());
+            for (place, group) in places.zip(&copies) {
+                put32(
+                    place,
+                    0,
+                    u32::try_from(block + group * old.per_group).unwrap(),
+                );
+            }
+            blocks += 1 + bytes.chunks(4).filter(|entry| le32(entry, 0) != 0).count();
+        });
+    }
+    image.write(double * old.block, &named);
+    change_record(image, RESIZE, |record| put_blocks(record, blocks, old));
+}
+
+/// True for a group with a copy of the superblock.
+fn has_copy(group: usize) -> bool {
+    let is_power = |base: usize| (0..6).any(|power| base.pow(power) == group);
+
+    group == 0 || [3, 5, 7].into_iter().any(is_power)
+}
+
+/// The volume with this name and 16 groups. No bitmap of the last 8 was ever
+/// written. Each of them holds the bitmaps and the inode table of its neighbor,
+/// and bytes of anything in the place of its own bitmaps and unused inodes. No
+/// tool makes such a volume, and `e2fsck` wants a bitmap in the last group and in
+/// each group that holds a used table.
+pub(super) fn fresh_volume(name: &str) -> Image {
+    const GROUPS: usize = 16;
+    let mut image = wide_volume(name, GROUPS);
+    shrink_orphan_file(&mut image, 2);
+    let layout = Layout::read(&image);
+    let first = GROUPS / 2;
+    let mut places: Vec<_> = (first..GROUPS)
+        .map(|group| layout.descriptor(&image, group))
+        .collect();
+    for pair in places.chunks_mut(2) {
+        let (one, other) = pair.split_at_mut(1);
+        one[0][..12].swap_with_slice(&mut other[0][..12]);
+    }
+    for (group, raw) in (first..).zip(&mut places) {
+        put_descriptor(&mut image, group, raw);
+    }
+    settle(&mut image);
+
+    let mut noise = Rng::new(9);
+    for group in first..GROUPS {
+        // The counts are right now.
+        let mut raw = layout.descriptor(&image, group);
+        put16(&mut raw, 0x12, 3);
+        put_split(&mut raw, [0x1c, 0x32], layout.inodes_per_group);
+        put_descriptor(&mut image, group, &mut raw);
+        let table = layout.inodes_per_group as usize * RECORD / layout.block;
+        for (at, blocks) in [(0, 1), (4, 1), (8, table)] {
+            let start = le32(&raw, at) as usize * layout.block;
+            image.edit(span(start, blocks * layout.block), |bytes| {
+                for word in bytes.as_chunks_mut::<8>().0 {
+                    *word = (noise.next() | 1).to_le_bytes();
+                }
+            });
+        }
+    }
+    walk(&image).unwrap();
+
+    image.flatten()
 }
 
 /// Computes the checksum of the superblock again.
@@ -323,6 +416,194 @@ pub(super) fn plant_tree(image: &mut Image, number: u32, shape: &Shape<'_>) -> u
     used
 }
 
+/// Leaves only these blocks free. The file `fragmented` has all others in
+/// unwritten extents, behind a hole of one block.
+pub(super) fn plant_filler(image: &mut Image, keep: &[usize]) {
+    let layout = Layout::read(image);
+    let number = number_of(image, "fragmented");
+    let nothing = Shape {
+        runs: &[],
+        runs_per_leaf: 1,
+        fanout: 1,
+        depth: 0,
+        free: &[],
+    };
+    plant_tree(image, number, &nothing);
+    settle(image);
+    let mut blocks = free_blocks(image);
+    blocks.retain(|block| !keep.contains(block));
+    // Each leaf has room for two conversions.
+    let runs_per_leaf = (layout.block - 16) / 12 - 4;
+    let breaks = blocks.windows(2).filter(|pair| pair[0] + 1 != pair[1]);
+    let leaves = (breaks.count() + 1).div_ceil(runs_per_leaf);
+    // They come from the start of a run, so the number of runs stays.
+    let nodes: Vec<_> = blocks.drain(..leaves).collect();
+    let mut runs: Vec<Extent> = Vec::new();
+    for physical in blocks {
+        let logical = runs.last().map_or(1, |run| run.logical + run.length);
+        match runs.last_mut() {
+            Some(run) if run.physical + run.length == physical => run.length += 1,
+            _ => runs.push(Extent {
+                logical,
+                physical,
+                length: 1,
+                unwritten: true,
+            }),
+        }
+    }
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf,
+        fanout: 1,
+        depth: 1,
+        free: &nodes,
+    };
+    let used = plant_tree(image, number, &shape);
+    settle(image);
+    assert_eq!(free_blocks(image).len(), keep.len() + leaves - used);
+}
+
+/// Blocks in each hole of a tree from [`plant_full_path`].
+pub(super) const HOLE: usize = 3;
+
+/// Gives an inode a tree in which every node on the way to one leaf is full, and
+/// all others have one entry. The leaf has pieces of this length, each with a
+/// hole of [`HOLE`] blocks behind it. Returns the first logical block of the leaf.
+pub(super) fn plant_full_path(
+    image: &mut Image,
+    number: u32,
+    (depth, piece): (u16, Extent),
+) -> usize {
+    let layout = Layout::read(image);
+    let free = free_blocks(image);
+    let mut planter = PathPlanter {
+        seed: layout.inode_seed(number, &layout.record(image, number)),
+        long: free
+            .windows(piece.length)
+            .filter(|window| window[piece.length - 1] == window[0] + piece.length - 1)
+            .map(|window| window[0])
+            .collect(),
+        single: free,
+        taken: BTreeSet::new(),
+        room: (layout.block - 16) / 12,
+        layout: &layout,
+        image: &mut *image,
+        piece,
+        logical: 0,
+        leaf: 0,
+        blocks: 0,
+    };
+    let entries: Vec<_> = (0..4)
+        .map(|index| planter.child(depth, if index == 1 { Way::Full } else { Way::Thin }))
+        .collect();
+    let (blocks, end, leaf) = (planter.blocks, planter.logical, planter.leaf);
+    change_record(image, number, |record| {
+        put_split32(record, [4, 0x6c], (end * layout.block) as u64);
+        put_blocks(record, blocks, &layout);
+        record[0x28..0x64].fill(0);
+        node(&mut record[0x28..0x64], [4, 4], depth);
+        record[0x34..0x64].copy_from_slice(entries.as_flattened());
+    });
+
+    leaf
+}
+
+struct PathPlanter<'a> {
+    image: &'a mut Image,
+    layout: &'a Layout,
+    seed: u32,
+    room: usize,
+    /// Starts of long pieces, and single blocks.
+    long: Vec<usize>,
+    single: Vec<usize>,
+    taken: BTreeSet<usize>,
+    piece: Extent,
+    /// The next logical block.
+    logical: usize,
+    leaf: usize,
+    blocks: usize,
+}
+
+/// Whether a node or a piece lies on the way with the full nodes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Way {
+    Full,
+    Thin,
+}
+
+impl PathPlanter<'_> {
+    /// An entry for a node of this depth: one of a leaf at depth 0.
+    fn child(&mut self, depth: u16, way: Way) -> [u8; 12] {
+        if depth == 0 {
+            return self.extent(way);
+        }
+        let first = self.logical;
+        if way == Way::Full && depth == 1 {
+            self.leaf = first;
+        }
+        let count = if way == Way::Full { self.room } else { 1 };
+        let entries: Vec<_> = (0..count)
+            // All pieces of the leaf are the same, and one node of others is full.
+            .map(|index| {
+                let next = if depth == 1 || index == count / 2 {
+                    way
+                } else {
+                    Way::Thin
+                };
+                self.child(depth - 1, next)
+            })
+            .collect();
+        let block = self.take(1);
+        let mut bytes = vec![0; self.layout.block];
+        node(&mut bytes, [entries.len(), self.room], depth - 1);
+        bytes[12..12 + entries.len() * 12].copy_from_slice(entries.as_flattened());
+        let end = 12 + self.room * 12;
+        let sum = crc(self.seed, &bytes[..end]);
+        put32(&mut bytes, end, sum);
+        self.image.write(block * self.layout.block, &bytes);
+
+        index(u32::try_from(first).unwrap(), block)
+    }
+
+    fn extent(&mut self, way: Way) -> [u8; 12] {
+        let (length, unwritten) = if way == Way::Full {
+            (self.piece.length, self.piece.unwritten)
+        } else {
+            (1, false)
+        };
+        let run = Extent {
+            logical: self.logical,
+            physical: self.take(length),
+            length,
+            unwritten,
+        };
+        self.logical += length + HOLE;
+
+        extent(&run)
+    }
+
+    fn take(&mut self, length: usize) -> usize {
+        self.blocks += length;
+        let list = if length == 1 {
+            &mut self.single
+        } else {
+            &mut self.long
+        };
+        loop {
+            let start = if length == 1 {
+                list.pop()
+            } else {
+                Some(list.remove(0))
+            };
+            let start = start.unwrap();
+            if (start..start + length).all(|block| !self.taken.contains(&block)) {
+                self.taken.extend(start..start + length);
+                return start;
+            }
+        }
+    }
+}
+
 /// The flag of an inode that counts whole blocks and not sectors.
 pub(super) const HUGE: u32 = 0x40000;
 
@@ -434,6 +715,14 @@ pub(super) fn settle(image: &mut Image) {
     change_superblock(image, |sb| {
         put32(sb, 0x0c, totals[0]);
         put32(sb, 0x10, totals[1]);
+    });
+}
+
+pub(super) fn put_descriptor(image: &mut Image, group: usize, raw: &mut [u8]) {
+    let layout = Layout::read(image);
+    seal_descriptor(&layout, group, raw);
+    image.edit(span(layout.descriptor_at(group), 64), |bytes| {
+        bytes.copy_from_slice(raw);
     });
 }
 
@@ -574,6 +863,21 @@ pub(super) const PLANTED: [&str; 27] = [
 
 /// The volume with files for every kind of orphan, all in `lost+found`.
 pub(super) fn orphan_volume(name: &str) -> Image {
+    planted_volume(name, volume)
+}
+
+/// The same files on a volume with room for more. The reserved blocks for
+/// descriptors fill most groups of `file-4k`, so that one gets 16 groups.
+pub(super) fn roomy_volume(name: &str) -> Image {
+    if name == "file-4k" {
+        planted_volume("wide-4k", |_| wide_volume("file-4k", 16))
+    } else {
+        orphan_volume(name)
+    }
+}
+
+/// Plants the files once for each name and thread.
+fn planted_volume(name: &str, empty: impl FnOnce(&str) -> Image) -> Image {
     std::thread_local! {
         static MADE: RefCell<BTreeMap<String, Image>> = const { RefCell::new(BTreeMap::new()) };
     }
@@ -581,7 +885,7 @@ pub(super) fn orphan_volume(name: &str) -> Image {
         return image;
     }
 
-    let mut image = volume(name);
+    let mut image = empty(name);
     let many = leaves(17);
     let many: Vec<&[Piece]> = many.iter().map(|leaf| &leaf[..]).collect();
     let small: [&[Piece]; 1] = [&[one(0), one(1), one(5), one(7).unwritten()]];

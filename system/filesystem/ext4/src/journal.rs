@@ -121,9 +121,19 @@ pub(crate) struct Plan {
     pub(crate) next_sequence: u32,
     /// The free counts of every group after the replay.
     pub(crate) groups: Vec<GroupNumbers>,
+    pub(crate) profile: Profile,
+    pub(crate) orphans: FoundOrphans,
+}
+
+/// What the superblock says for the writer alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Profile {
     /// Groups in one flexible group.
     pub(crate) per_flex: u32,
-    pub(crate) orphans: FoundOrphans,
+    /// Free blocks that an ordinary call leaves.
+    pub(crate) reserved_blocks: u64,
+    /// The extra size of a new inode.
+    pub(crate) new_extra: u16,
 }
 
 /// What a volume says about its orphans after the replay. Their inodes are not
@@ -138,7 +148,7 @@ pub(crate) enum FoundOrphans {
 struct Found {
     first: Vec<u8>,
     sb: CheckedSuperblock,
-    per_flex: u32,
+    profile: Profile,
     checksum: SuperblockState,
     inode_location: InodeLocation,
     home_inode: Vec<u8>,
@@ -167,7 +177,7 @@ impl Found {
         let sb = home
             .check_geometry(features, device_size)
             .map_err(|cause| profile_failure(volume_refusal(cause), features, checksum))?;
-        let per_flex = check_profile(&home, &sb)
+        let profile = check_profile(&home, &sb)
             .map_err(|cause| profile_failure(cause, features, checksum))?;
         if home.le16::<0x3a>() & 2 != 0 {
             return Err(Refusal::HasErrors);
@@ -177,7 +187,10 @@ impl Found {
         let mut block = zeroed(geo.block_bytes())?;
 
         read_block(device, descriptor_block(geo, 0), &mut block)?;
-        let groups = Groups { sb: &sb, per_flex };
+        let groups = Groups {
+            sb: &sb,
+            per_flex: profile.per_flex,
+        };
         let group = groups.descriptor_at(0, &block)?;
         let inode = read_inode(
             device,
@@ -225,7 +238,7 @@ impl Found {
         Ok(Self {
             first,
             sb,
-            per_flex,
+            profile,
             checksum,
             inode_location: inode.location,
             home_inode,
@@ -251,7 +264,7 @@ impl Found {
         Ok(verify::Protected {
             groups: Groups {
                 sb: &self.sb,
-                per_flex: self.per_flex,
+                per_flex: self.profile.per_flex,
             },
             home: Superblock::from_first_read(&self.first).map_err(Refusal::Superblock)?,
             checksum: self.checksum,
@@ -435,7 +448,7 @@ impl Planner {
             sequence: found.header.sequence,
             next_sequence: self.next_sequence,
             groups: self.groups,
-            per_flex: found.per_flex,
+            profile: found.profile,
             orphans,
         })
     }
@@ -465,7 +478,7 @@ pub(crate) fn zeroed(length: usize) -> Result<Vec<u8>, TryReserveError> {
     Ok(bytes)
 }
 
-fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<u32, Refusal> {
+fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<Profile, Refusal> {
     let features = sb.info.features;
     let geo = &sb.geometry;
     let flex_log = Bytes(home.0).byte(0x174).ok_or(Refusal::Corrupted)?;
@@ -480,13 +493,18 @@ fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<u32, R
     }
 
     home.check_checksum_type().map_err(Refusal::Superblock)?;
-    let flex = if features.incompatible & FLEX_BG == 0 {
-        1
-    } else {
-        1 << flex_log
-    };
+    let reserved = u64::from(home.le32::<0x08>()) | (u64::from(home.le32::<0x154>()) << 32);
 
-    Ok(flex)
+    Ok(Profile {
+        per_flex: if features.incompatible & FLEX_BG == 0 {
+            1
+        } else {
+            1 << flex_log
+        },
+        reserved_blocks: reserved,
+        // At least room for complete times and the creation time.
+        new_extra: home.le16::<0x15c>().max(home.le16::<0x15e>()).max(32),
+    })
 }
 
 fn volume_refusal(cause: MountError) -> Refusal {

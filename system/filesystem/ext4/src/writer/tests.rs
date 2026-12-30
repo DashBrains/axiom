@@ -3,6 +3,7 @@
 
 extern crate std;
 
+mod allocation;
 mod audit;
 mod bytes;
 mod cuts;
@@ -12,8 +13,10 @@ mod disk;
 mod faults;
 mod files;
 mod foreign;
+mod history;
 mod journal;
 mod life;
+mod limits;
 mod mistakes;
 mod orphans;
 mod places;
@@ -23,3 +26,4 @@ mod rules;
 mod simulation;
 mod tools;
 mod walk;
+mod writes;

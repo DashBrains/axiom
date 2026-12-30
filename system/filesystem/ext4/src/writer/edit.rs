@@ -2,7 +2,7 @@
 //! checks the old bytes and computes the checksum of the new ones.
 
 use crate::cache::{Block, Budget, Kind as BlockKind};
-use crate::checksum::MetadataSeed;
+use crate::checksum::{InodeSeed, MetadataSeed};
 use crate::disk_bytes::Bytes;
 use crate::inode::InodeLocation;
 use crate::journal::{descriptor_block, superblock_in};
@@ -97,6 +97,14 @@ impl<D: BlockWrite> Volume<Live<D>> {
         Ok(image)
     }
 
+    /// Adds a new block of metadata to the operation. It has only zeros.
+    pub(super) fn create_block(&mut self, block: u64) -> Result<&mut [u8], WriteError> {
+        let image = self.device.changed.create(block)?;
+        self.cache.forget(block);
+
+        Ok(image)
+    }
+
     pub(super) fn edit_inode(
         &mut self,
         edit: RecordEdit<'_, impl FnOnce(&mut [u8]) -> Option<()>>,
@@ -126,7 +134,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
             .and_then(|bytes| bytes.get_mut(..usize::from(size)))
             .ok_or(WriteError::Corrupted(damage))?;
         apply(record)
-            .and_then(|()| seal(record, inode))
+            .and_then(|()| seal(record, inode.seed?, inode.extra))
             .ok_or(WriteError::Corrupted(damage))
     }
 
@@ -241,11 +249,11 @@ fn is_sealed(record: &[u8], inode: &Inode) -> bool {
 
 /// Computes the record's checksum again. The extra size covers its high half,
 /// because every inode that changes has room for complete times.
-fn seal(record: &mut [u8], inode: &Inode) -> Option<()> {
+pub(super) fn seal(record: &mut [u8], seed: InodeSeed, extra: u16) -> Option<()> {
     if planted(Mistake::NoInodeChecksum) {
         return Some(());
     }
-    let sum = inode.seed?.record(record, inode.extra)?;
+    let sum = seed.record(record, extra)?;
 
     put_split(record, [0x7c, 0x82], sum)
 }

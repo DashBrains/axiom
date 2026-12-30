@@ -28,6 +28,12 @@ impl Budget {
         self.0 >= cost
     }
 
+    /// The visits of a change so far.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u8 {
+        CHANGE_VISITS - self.0
+    }
+
     fn visit(&mut self) -> Result<(), Error> {
         // Callers reserve each unit's largest cost before making a visit.
         debug_assert!(
