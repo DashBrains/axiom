@@ -20,7 +20,7 @@
 use core::sync::atomic::Ordering;
 
 use object_arena::ObjectId;
-use pci::{PageRefusal, PageRequest, Progress, ResetError};
+use pci::{GroupRefusal, PageRefusal, PageRequest, Progress, ResetError};
 
 use super::checks::Checks;
 use super::low_byte;
@@ -49,13 +49,13 @@ const CAP_EXPRESS: u8 = 0x10;
 enum StartError {
     /// The function does not exist, or it has an owner.
     Owner(OwnerError),
-    /// The function has no reset that the kernel can confirm.
-    Unsupported,
+    /// It cannot be given out.
+    Refused(GroupRefusal),
 }
 
 /// The reset of an assigned function, driven by this case and not by the
-/// kernel thread. No device object belongs to it. The function is free again
-/// as soon as the reset has ended or is dropped.
+/// kernel thread. No device object belongs to it. At its end the case itself
+/// frees the function. How the kernel does that is checked by `udev-reset`.
 struct DeviceReset {
     address: pci::Address,
     end: Option<Progress>,
@@ -66,7 +66,7 @@ impl DeviceReset {
         let nobody = ObjectId::from_raw(0);
         registry::assign(address, || Ok(nobody)).map_err(|error| match error {
             AssignError::Refused(Refusal::Owner(error)) => StartError::Owner(error),
-            AssignError::Refused(Refusal::Check(_)) => StartError::Unsupported,
+            AssignError::Refused(Refusal::Check(error)) => StartError::Refused(error),
             AssignError::NoObject(error) => panic!("the case makes no object: {error:?}"),
         })?;
         Ok(Self { address, end: None })
@@ -83,14 +83,6 @@ impl DeviceReset {
             registry::forget_assignment(self.address);
         }
         Ok(progress)
-    }
-}
-
-impl Drop for DeviceReset {
-    fn drop(&mut self) {
-        if self.end.is_none() {
-            registry::forget_assignment(self.address);
-        }
     }
 }
 
@@ -267,8 +259,11 @@ fn owners(c: &mut Checks) {
         (function.class, function.subclass) == (0x01, 0x06)
     })
     .address;
-    c.check("a function without a function-level reset has none")
-        .equals(DeviceReset::new(ahci).err(), Some(StartError::Unsupported));
+    c.check("one of several functions cannot be reset alone")
+        .equals(
+            DeviceReset::new(ahci).err(),
+            Some(StartError::Refused(GroupRefusal::SeveralFunctions)),
+        );
     let nowhere = pci::Address {
         bus: 0xff,
         device: 0x1f,
@@ -289,7 +284,7 @@ fn ranges(c: &mut Checks, modern: pci::Address, transitional: pci::Address) {
     );
     c.check("a root port cannot").equals(
         registry::check_group(port),
-        Err(Refusal::Check(pci::GroupRefusal::Header)),
+        Err(Refusal::Check(GroupRefusal::Header)),
     );
 
     let page = |bar, offset| {
@@ -397,17 +392,6 @@ fn owned_meanwhile(c: &mut Checks, address: pci::Address) {
     );
     c.check("the reset goes on and is confirmed")
         .equals(finish(&mut reset).0, Progress::Confirmed);
-    c.check("then the function is free")
-        .equals(registry::claim(address), Ok(()));
-    registry::release(address).expect("release the disk");
-
-    let mut dropped = DeviceReset::new(address).expect("a reset can start");
-    for _ in 0..2 {
-        assert_eq!(dropped.step(), Ok(Progress::Working));
-    }
-    drop(dropped);
-    c.check("a reset that is dropped frees it too")
-        .equals(self::reset(address), Progress::Confirmed);
 }
 
 fn message_table(c: &mut Checks, disk: &mut SpareDisk) {

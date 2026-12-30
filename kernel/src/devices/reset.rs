@@ -73,6 +73,7 @@ pub(crate) mod hooks {
     use pci::{ConfigSpace, Register};
 
     use crate::arch::ConfigAccess;
+    use crate::objects;
     use crate::scheduler::clock;
 
     const CAP_EXPRESS: u8 = 0x10;
@@ -112,6 +113,10 @@ pub(crate) mod hooks {
 
     impl<'a> Config<'a> {
         pub(super) fn new(config: &'a mut ConfigAccess) -> Self {
+            assert!(
+                !objects::is_locked(),
+                "a step of a reset under OBJECTS (D10)"
+            );
             STEPS.fetch_add(1, Ordering::Relaxed);
             Self(config)
         }

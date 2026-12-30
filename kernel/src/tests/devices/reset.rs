@@ -380,12 +380,18 @@ fn last_handle(c: &mut Checks, disks: Disks) {
     c.check("it answers to no address")
         .equals(activity(place), 0);
 
-    // The device has just begun its reset, and the silence has not ended.
+    // No step comes after the one that starts the reset, so the silence cannot
+    // end before the handle is closed.
     let starts = STARTS.load(Ordering::Relaxed);
     let device = assign(&mut p, list, place.number()).expect("device_assign");
-    let started = settles(|| STARTS.load(Ordering::Relaxed) > starts);
+    let started = settles(|| {
+        let has_started = STARTS.load(Ordering::Relaxed) > starts;
+        HOLD.store(has_started, Ordering::Relaxed);
+        has_started
+    });
     let was = place.state();
     p.close(device).expect("close");
+    HOLD.store(false, Ordering::Relaxed);
     c.check("a last handle in the middle of a reset lets it end")
         .equals(
             (started, was, ends_unready(place), device_objects()),

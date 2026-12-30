@@ -232,18 +232,27 @@ fn assignment(c: &mut Checks, disks: Disks) {
     });
     // This one could be reset, so only its group speaks against it.
     let shared = Place::find("the device with several functions", |function| {
-        (function.vendor_id, function.device_id) == (VIRTIO_VENDOR, VIRTIO_RNG_MODERN)
+        function.multi_function
+            && (function.vendor_id, function.device_id) == (VIRTIO_VENDOR, VIRTIO_RNG_MODERN)
+    });
+    // It is alone with its device number, and QEMU gives it no reset there.
+    let fixed = Place::find("the entropy device on bus 0", |function| {
+        (function.address.bus, function.vendor_id, function.device_id)
+            == (0, VIRTIO_VENDOR, VIRTIO_RNG_MODERN)
     });
     c.check("a bridge, and one of several functions, cannot be given out")
         .equals(
             [port, ahci, shared].map(|place| try_with(list, place.number())),
             [Err(UNSUPPORTED); 3],
         );
+    c.check("nor can a function without a reset")
+        .equals(try_with(list, fixed.number()), Err(UNSUPPORTED));
     c.check("none of them has changed its state").equals(
-        [own, screen, port, ahci, shared, disks.modern].map(Place::state),
+        [own, screen, port, ahci, shared, fixed, disks.modern].map(Place::state),
         [
             DeviceState::Kernel,
             DeviceState::Kernel,
+            DeviceState::Free,
             DeviceState::Free,
             DeviceState::Free,
             DeviceState::Free,

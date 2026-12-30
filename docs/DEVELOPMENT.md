@@ -149,7 +149,8 @@ made-up device and clock, and holds the tests of every check.
 Run `tools/test-serial.sh udev-reset udev-negative` to exercise the calls for devices
 through ring 3. Both cases have the two disks of `device-reset`.
 `udev-negative` also has a VirtIO entropy device that says it is one of several
-functions. It could be reset, so only its group keeps it from being assigned. The feature
+functions. It could be reset, so only its group keeps it from being assigned. Another one
+sits on the root bus, where QEMU gives it no reset. The feature
 `device-hooks` adds three switches to the reset. One stops all steps, so a test can look
 at a device that is being prepared. One hides the confirmation. One keeps transactions
 pending and stops the clock of the reset, so the wait lasts as long as the test needs.

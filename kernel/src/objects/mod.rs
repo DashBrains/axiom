@@ -485,7 +485,7 @@ pub(crate) fn insert_memory(
 }
 
 /// Whether anything holds the object lock (the hooks).
-#[cfg(feature = "user-page-hooks")]
+#[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
 pub(crate) fn is_locked() -> bool {
     OBJECTS.is_locked()
 }
