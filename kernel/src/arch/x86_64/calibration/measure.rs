@@ -180,6 +180,7 @@ mod tests {
         reference_reads: usize,
         local_reads: usize,
         stops_in: usize,
+        rejected_windows: usize,
         pause: Option<Pause>,
     }
 
@@ -196,6 +197,7 @@ mod tests {
                 reference_reads: 0,
                 local_reads: 0,
                 stops_in: usize::MAX,
+                rejected_windows: 0,
                 pause: None,
             }
         }
@@ -238,6 +240,9 @@ mod tests {
 
         fn finish_window(&mut self) -> bool {
             self.finished_windows += 1;
+            if self.windows <= self.rejected_windows {
+                return false;
+            }
             match self.reference {
                 Reference::PowerManagement => true,
                 Reference::Pit => self.time - self.started < 65_536,
@@ -294,6 +299,19 @@ mod tests {
     }
 
     #[test]
+    fn agreeing_windows_do_not_count_when_the_reference_stopped() {
+        let reference = Reference::PowerManagement;
+        let mut counters = FakeCounters::new(reference);
+        counters.local_steps = &[20, 20, 20];
+        counters.rejected_windows = 3;
+        assert_eq!(
+            calibrate(&mut counters, reference),
+            Some(reference.frequency() * 16)
+        );
+        assert_eq!(counters.windows, 6);
+    }
+
+    #[test]
     fn a_running_reference_can_produce_an_isolated_valid_outlier() {
         let reference = Reference::PowerManagement;
         let mut counters = FakeCounters::new(reference);
@@ -346,6 +364,25 @@ mod tests {
         counters.step = 1000;
         assert_eq!(calibrate(&mut counters, reference), None);
         assert_eq!(counters.windows, ATTEMPTS);
+    }
+
+    #[test]
+    fn sample_point_pairs_the_count_with_the_middle_of_its_reference_reads() {
+        for (reference, middle) in [
+            (Reference::PowerManagement, 0xff_ffff - 25),
+            (Reference::Pit, 26),
+        ] {
+            let mut counters = FakeCounters::new(reference);
+            counters.start_window();
+            assert_eq!(
+                sample_point(&mut counters, reference),
+                Point {
+                    reference: middle,
+                    count: u32::MAX - 160,
+                    gap: 10,
+                }
+            );
+        }
     }
 
     #[test]
