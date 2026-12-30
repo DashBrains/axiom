@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 
-use super::{ATOMIC_CALLS, ATOMIC_PARKS, Ordering, turns_until};
+use super::{ATOMIC_CALLS, Block, Ordering, ThreadState, clock, turn, turns_until};
 use crate::process::UserReturn;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -32,11 +32,15 @@ pub(super) fn locks(c: &mut Checks) {
             program.ask_without_interrupt("condition"),
             Ok(String::from("ok")),
         );
-    c.check("a notification between the unlock and wait is found")
-        .equals(
-            program.ask_without_interrupt("notification gap"),
-            Ok(String::from("ok")),
-        );
+    condition_deadline(c, &mut program);
+    gated(
+        c,
+        &mut program,
+        "notify all",
+        3,
+        "three condition waiters park",
+        "one notification reaches all three waiters",
+    );
     gated(
         c,
         &mut program,
@@ -61,15 +65,41 @@ fn gated(
     parked: &str,
     ended: &str,
 ) {
-    // Only the workers can take new word parks while the job waits at its gate.
-    let before = ATOMIC_PARKS.load(Ordering::Relaxed);
+    // Earlier parks, such as a worker waiting for the heap lock during
+    // spawn, do not count once those threads can run again.
     c.check(parked).equals(
         program.ask_without_interrupt(job) == Ok(String::from("ready"))
-            && turns_until(|| ATOMIC_PARKS.load(Ordering::Relaxed) == before + parks),
+            && turns_until(|| program.word_waiters() == parks),
         true,
     );
     c.check(ended)
         .equals(program.ask_without_interrupt("g"), Ok(String::from("ok")));
+}
+
+fn condition_deadline(c: &mut Checks, program: &mut JobProgram) {
+    clock::with_ticks_paused(|| {
+        // The job asks to wait for three ticks. Deadline::after adds one.
+        let deadline = clock::ticks() + 4;
+        program.give("condition deadline");
+
+        // Give the job a turn even if it was still parked on the job channel
+        // when we sent the request. The clock stays fixed through preemption.
+        loop {
+            turn();
+            let state = program.first_thread_state();
+            if matches!(state, ThreadState::Blocked(_)) {
+                c.check("a short condition deadline parks until its tick")
+                    .equals(state, ThreadState::Blocked(Block::Word { deadline }));
+                break;
+            }
+        }
+        clock::advance_to(deadline);
+    });
+    c.check("the wait times out and reacquires the mutex")
+        .equals(
+            program.reply_without_interrupt("condition deadline"),
+            Ok(String::from("ok")),
+        );
 }
 
 pub(super) fn detached(c: &mut Checks) {
@@ -77,7 +107,7 @@ pub(super) fn detached(c: &mut Checks) {
     let own_pages = counts().user_pages;
     let ok = || Ok(String::from("ok"));
 
-    c.check("one detached thread warms the stack and heap mappings")
+    c.check("eight detached threads warm the stack and heap mappings")
         .equals(program.ask_without_interrupt("detached warm"), ok());
     let baseline = counts_without_spare(own_pages);
     c.check("200 detached threads release their ranges and handles")
@@ -88,8 +118,20 @@ pub(super) fn detached(c: &mut Checks) {
     for (name, job) in [
         ("a detached thread can drop its own handle", "detach itself"),
         (
-            "a discarded result can contain a join handle",
+            "nested unused results are destroyed in place",
             "detach nested",
+        ),
+        (
+            "spawn can hold a lock needed by a detached result",
+            "detach destructor",
+        ),
+        (
+            "a destructor that exits keeps its thread stack",
+            "detach destructor exit",
+        ),
+        (
+            "collection passes a running item in both orders",
+            "detach mixed",
         ),
         ("dropping a handle needs no heap space", "detach no heap"),
         (

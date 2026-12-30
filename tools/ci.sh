@@ -13,7 +13,7 @@
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
 #           ext4 volumes with their hashes, and let e2fsck recover the disks of
 #           the ext4 crash tests
-#   miri    the host tests of the VirtIO drivers and the program heap under Miri
+#   miri    the host tests of the VirtIO drivers, the program heap and runtime locks
 #   qemu    every QEMU test case (tools/test-serial.sh)
 #   qemu-release  the same cases against release builds; not part of `all`
 set -euo pipefail
@@ -49,6 +49,7 @@ run_checks() {
 
     step "cargo fmt --all --check"
     cargo fmt --all --check
+    rustfmt --edition 2024 --check runtime/native/tests/sync.rs
 
     step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh"
     require "brew install shellcheck, or apt-get install shellcheck" shellcheck
@@ -102,10 +103,7 @@ run_checks() {
     step "cargo test --workspace --exclude kernel"
     cargo test --workspace --exclude kernel
 
-    step "runtime locks host tests"
-    rustc --edition 2024 --test -D warnings --check-cfg 'cfg(test)' --check-cfg 'cfg(feature, values("test-hooks"))' \
-        runtime/native/tests/sync.rs -o target/runtime-lock-tests
-    target/runtime-lock-tests
+    run_runtime_lock_checks
 
     step "UART transmit policy host tests"
     rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/serial/transmit.rs -o target/uart-transmit-tests
@@ -142,6 +140,30 @@ run_checks() {
     tools/notices.sh
 }
 
+run_runtime_lock_checks() {
+    step "runtime locks host tests"
+    clippy-driver --edition 2024 --test -D warnings runtime/native/tests/sync.rs -o target/runtime-lock-tests
+    target/runtime-lock-tests
+}
+
+run_runtime_lock_miri() {
+    step "cargo miri test for the runtime locks"
+    local fixture=target/runtime-lock-miri
+    mkdir -p "$fixture"
+    cat >"$fixture/Cargo.toml" <<'MANIFEST'
+[package]
+name = "runtime-lock-miri"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+path = "../../runtime/native/tests/sync.rs"
+
+[workspace]
+MANIFEST
+    cargo miri test --manifest-path "$fixture/Cargo.toml" --lib
+}
+
 run_ext4() {
     step "tools/ext4-images.sh check"
     tools/ext4-images.sh check
@@ -166,6 +188,8 @@ run_miri() {
 
     step "cargo miri test -p program-heap"
     cargo miri test -p program-heap
+
+    run_runtime_lock_miri
 }
 
 run_qemu() {

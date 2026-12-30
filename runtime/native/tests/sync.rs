@@ -7,9 +7,9 @@ extern crate self as abi;
 mod sync;
 
 use std::cell::Cell;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use sync::{Condvar, Mutex, Once, WaitOutcome};
+use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 
 #[derive(Clone, Copy, Debug)]
 enum AxiomError {
@@ -31,12 +31,34 @@ impl Deadline {
     const PASSED: Self = Self(true);
 }
 
+// Inference is ambiguous if the guard ever implements Send.
+const _: fn() = || {
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    let _ = <MutexGuard<'static, u32> as AmbiguousIfSend<_>>::check;
+};
+
+type WaitHook = fn(&AtomicU32, u32) -> Result<(), AxiomError>;
+
 thread_local! {
     static WAIT_ERROR: Cell<Option<AxiomError>> = const { Cell::new(None) };
     static WAKE_COUNT: Cell<Option<u32>> = const { Cell::new(None) };
+    static ON_WAIT: Cell<Option<WaitHook>> = const { Cell::new(None) };
+    static ON_WAKE: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
-fn atomic_wait(_: &AtomicU32, _: u32, _: (WordScope, Deadline)) -> Result<(), AxiomError> {
+fn atomic_wait(
+    word: &AtomicU32,
+    expected: u32,
+    _: (WordScope, Deadline),
+) -> Result<(), AxiomError> {
+    if let Some(wait) = ON_WAIT.take() {
+        return wait(word, expected);
+    }
     match WAIT_ERROR.take() {
         Some(error) => Err(error),
         None => panic!("unexpected atomic_wait"),
@@ -45,6 +67,9 @@ fn atomic_wait(_: &AtomicU32, _: u32, _: (WordScope, Deadline)) -> Result<(), Ax
 
 fn atomic_wake(_: *const AtomicU32, count: u32, _: WordScope) -> Result<u32, AxiomError> {
     assert_eq!(WAKE_COUNT.take(), Some(count), "unexpected atomic_wake");
+    if let Some(wake) = ON_WAKE.take() {
+        wake();
+    }
     Ok(0)
 }
 
@@ -150,4 +175,112 @@ fn an_unavailable_mutex_word_does_not_grant_the_lock() {
     // Only the host continues after the panic. Its guard still owns the mutex.
     WAKE_COUNT.set(Some(1));
     drop(guard);
+}
+
+#[test]
+fn condition_catches_two_notifications_during_unlock() {
+    static CHANGED: Condvar = Condvar::new();
+    let mutex = Mutex::new(());
+
+    for _ in 0..2 {
+        let guard = mutex.lock();
+        // Enter the mutex's contended state by refusing a second acquisition.
+        // Only this host fixture continues after the simulated kernel failure.
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            WAIT_ERROR.set(Some(AxiomError::PageUnavailable));
+            drop(mutex.lock());
+        }));
+        assert!(refused.is_err());
+
+        WAKE_COUNT.set(Some(1));
+        ON_WAKE.set(Some(|| {
+            // The mutex's wake runs after release and before guard drop returns.
+            WAKE_COUNT.set(Some(1));
+            CHANGED.notify_one();
+        }));
+        ON_WAIT.set(Some(|word, expected| {
+            // A mismatch is the kernel's reason to return Changed.
+            if word.load(Ordering::Relaxed) == expected {
+                Err(AxiomError::TimedOut)
+            } else {
+                Ok(())
+            }
+        }));
+
+        let (guard, outcome) = CHANGED.wait_deadline(guard, Deadline::PASSED);
+        drop(guard);
+        assert_eq!(outcome, WaitOutcome::ChangedOrWoken);
+        assert!(ON_WAKE.take().is_none());
+        assert!(ON_WAIT.take().is_none());
+    }
+}
+
+#[test]
+fn try_lock_acquires_writes_from_another_thread() {
+    let mutex = Mutex::new(0);
+    let mut first = mutex.lock();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            loop {
+                if let Some(guard) = mutex.try_lock() {
+                    assert_eq!(*guard, 7);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        *first = 7;
+        drop(first);
+    });
+}
+
+#[test]
+fn a_contended_lock_acquires_writes_from_another_thread() {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+
+    let mutex = Mutex::new(0);
+    let mut first = mutex.lock();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ON_WAIT.set(Some(|word, expected| {
+                // Arrange the schedule without synchronizing access to the value.
+                WAITING.store(true, Ordering::Relaxed);
+                while word.load(Ordering::Relaxed) == expected {
+                    std::thread::yield_now();
+                }
+                Ok(())
+            }));
+
+            let guard = mutex.lock();
+            assert_eq!(*guard, 7);
+            WAKE_COUNT.set(Some(1));
+            drop(guard);
+        });
+
+        while !WAITING.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        *first = 7;
+        WAKE_COUNT.set(Some(1));
+        drop(first);
+    });
+}
+
+#[test]
+fn once_get_acquires_the_value_from_another_thread() {
+    let cell = Once::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            loop {
+                if let Some(value) = cell.get() {
+                    assert_eq!(*value, 7);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        cell.call_once(|| 7);
+    });
 }

@@ -44,6 +44,9 @@ evidence, until 2.0. The break itself adds nothing. The evidence for the
 freeze must come from the last 1.n. If it does not support that version, the
 freeze waits. Release notes mark every provisional call.
 
+[ADR 0063](0063-delegated-process-control.md#the-old-path) changes two details of
+what a 1.0 program sees when a child ends. Neither change is built yet.
+
 ### Where a program records its version
 
 The program file carries one ELF note in a `PT_NOTE` segment.
@@ -97,10 +100,12 @@ rules apply.
 | Any other version | `AbiMismatch` |
 
 `AbiMismatch` is error code 21. A refused program creates nothing. The kernel's
-`spawn` returns the code alone, and the kernel prints both versions on the
-console. The process loader that replaces `spawn` returns both versions as
-fields of its failed reply. A runtime built for 1.0 does not know code 21 and
-shows it as `InvalidArgument`.
+`spawn` returns the code alone, and the kernel prints both versions on the console.
+The process loader that replaces `spawn` returns both versions as fields of its
+failed reply. `process_create` of [ADR
+0063](0063-delegated-process-control.md#failures) will use the same table and return
+the same code. A runtime built for 1.0 does not know code 21 and shows it as
+`InvalidArgument`.
 
 ### Provisional calls before the candidate
 
@@ -164,8 +169,10 @@ instruction. How such a trap is delivered is a separate record.
 | 1.0, and 1.n from before the candidate | The four grants, then the address and length of the argument bytes, as today | None |
 | Built for the candidate or later | First the library's ELF header, then the address of a `StartData` record. The others are 0. | Mapped |
 
-`StartData` is 48 bytes on the new program's stack. It is provisional. The
-record on delegated process control can replace it before the candidate.
+`StartData` is 48 bytes on the new program's stack. **[ADR
+0063](0063-delegated-process-control.md#the-start-record) replaces it with a start
+record** before any program uses it. The record and its registers will then hold for
+every program after 1.0, also from before the candidate. That is not built yet.
 
 | Offset | Field | Size |
 | --- | --- | --- |
@@ -210,12 +217,14 @@ These rules apply to every new call.
 - **Results.** Status 0 is success. On failure, `value` is 0. Codes 1 to 127
   mean the call had no effect. Codes 128 and up mean an effect is possible and
   the caller has to check. The old file calls do not follow this split.
-- **No effect.** In all three records this means no effect that a program can observe,
-  except memory use and which pages are in memory. One more exception is
+- **No effect.** In all three records this means no effect that a program can
+  observe, except memory use and which pages are in memory. One more exception is
   `fault_receive`, whose result `Busy` can change where a later fault of the caller
-  goes, see [ADR 0050](0050-exceptions-and-foreign-execution.md). A running thread can
-  also use a page of an unfinished map before a revocation or a `job_kill` takes the
-  page back, see ADRs 0045 and 0048.
+  goes, see [ADR 0050](0050-exceptions-and-foreign-execution.md). A running thread
+  can also use a page of an unfinished map before a revocation or a `job_kill` takes
+  the page back, see ADRs 0045 and 0048. The same holds for a change that is given
+  up because the process of its address space has ended, see [ADR
+  0063](0063-delegated-process-control.md).
 - **Architecture.** Generic records name no register, vector, or page size.
   Register state, fault detail, and thread-local setup live in
   `abi::arch::<architecture>`. A program reads the page size from the kernel.
@@ -242,10 +251,11 @@ renumbers calls only.
 | `wait_any` | Open, see the table of open decisions. |
 | `exit`, `close`, `duplicate`, `yield`, `sleep`, `ticks`, `time`, `random` | Kept as library functions with private numbers. |
 
-The break also removes the `File`, `Directory`, and `NetDevice` kinds, the
-published trap vector and call numbers, the version 1 entry registers,
-the rule that closing the last process handle ends the process, the build
-switch, and the legacy boot profile.
+The break also removes the `File`, `Directory`, and `NetDevice` kinds, the published
+trap vector and call numbers, the version 1 entry registers, the build switch, and
+the legacy boot profile. The rule that closing the last process handle ends the
+process stays, as the default of `process_create` in [ADR
+0063](0063-delegated-process-control.md).
 
 These error codes retire with the calls that return them. Their numbers stay
 unused.
@@ -254,7 +264,9 @@ unused.
 | --- | --- |
 | 9 `NotDirectory`, 10 `IsDirectory`, 11 `NotEmpty`, 12 `NoSpace`, 13 `InvalidPath`, 17 `Corrupted` | File calls |
 | 16 `Io` | File and network device calls |
-| 15 `InvalidImage`, 21 `AbiMismatch` | `spawn`. The process loader's protocol has its own outcomes for both. |
+| 15 `InvalidImage` | `spawn`. The process loader's protocol has its own outcome for it. |
+
+Code 21 `AbiMismatch` stays, because `process_create` returns it.
 
 There are no compatibility shims. A version 1 program is refused, never
 translated. Until the break, the old kernel code stays behind one build
@@ -289,7 +301,8 @@ call must extend it.
 | `channel`, and `channel_create` in ADR 0046 | Create an object |
 | `memory_create`, `address_space_self` in [ADR 0045](0045-memory-objects-and-user-copy.md) | Create an object, or a handle to the caller's own address space |
 | `domain_create` without a parent in [ADR 0049](0049-revocation-domains.md), `fault_port_create` in [ADR 0050](0050-exceptions-and-foreign-execution.md) | Create an object |
-| `thread_self`, `thread_create`, `thread_exit`, `thread_set_pointer` in [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) | Act on the calling thread, or create a thread in the caller's own process |
+| `thread_self`, `thread_create`, `thread_exit`, `thread_set_pointer` in [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) | Act on the calling thread, or create a thread in the caller's own process. With a process handle, `thread_create` will need `WRITE` on it. |
+| `process_create` in [ADR 0063](0063-delegated-process-control.md) | Creates two objects |
 | `clock_read`, `clock_info` in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) | Read a clock |
 | `atomic_wait`, `atomic_wake`, `wait_set_create` in ADR 0061 | Act on memory that the caller has mapped, wake threads of the caller's own process, or create an object |
 | `fault_bind` with the target 0 and the port 0 in ADR 0050 | Ends a binding of the caller |
@@ -351,12 +364,12 @@ Linux gives programs a kernel library with versioned symbols, see
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | Native trap instruction on x86-64 | Candidate work, from the measurements | In the candidate |
-| Final start data of a program, in place of `StartData` | Delegated process control record | Before the candidate |
 | How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
 
-ADR 0061 has settled the clocks and their object, their resolution, system sleep, and what becomes
-of `wait_any` and `channel_wait`. The second one is gone. `object_wait` has replaced it in ABI version
-1.11, and no later call gets its number 73.
+ADR 0061 has settled the clocks and their object, their resolution, system sleep,
+and what becomes of `wait_any` and `channel_wait`. The second one is gone.
+`object_wait` has replaced it in ABI version 1.11, and no later call gets its number
+73. [ADR 0063](0063-delegated-process-control.md) has settled the start data.
 
 ## Invariants, tests, and evidence
 

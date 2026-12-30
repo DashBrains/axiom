@@ -16,7 +16,7 @@ target of their own.
 | --- | --- |
 | Everything below, unless a row names other work | Threads, Mechanisms stage |
 | Locks for programs and detached threads | Built with private atomic waits in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) |
-| Threads in other processes, and a call that ends one thread | Delegated process control, Mechanisms stage |
+| Threads in other processes, decided in [ADR 0063](0063-delegated-process-control.md) | Delegated process control, Mechanisms stage |
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
 
@@ -70,14 +70,17 @@ The kernel checks only the number. When `thread_wait` returns 0, the caller can 
 | The last handle to the process goes | The process is killed. |
 | The last handle to a created thread goes | That thread stops, because nobody can start it. |
 
+[ADR 0063](0063-delegated-process-control.md) adds processes that outlive their handles, and a call
+that ends a process. Neither is built yet.
+
 The hold that ends a process stores the first reason, marks every live thread, and stops every
 created one. A fault ends the whole process, because the faulting thread could hold a lock. Closing
 the last handle to a live thread does not end it.
 
 **No call ends one thread from outside.** The victim could hold the lock of the program's heap,
 which would stay held for good. Fuchsia [does not
-support](https://fuchsia.dev/reference/syscalls/task_kill) this either. Delegated process control
-can add a call.
+support](https://fuchsia.dev/reference/syscalls/task_kill) this either. [ADR
+0063](0063-delegated-process-control.md) adds no such call.
 
 ## Stops and waits
 
@@ -165,6 +168,9 @@ Once the range is marked, the thread only yields, and it stops after the last gr
 live thread holds the process, and with it the address space. ADR 0045 gets the sentence "Until
 other work can take over a change, the thread that runs it finishes it before it stops."
 
+This changes with [ADR 0063](0063-delegated-process-control.md), which is not built yet. A change in
+the address space of an ended process will be given up, and its thread stops at the next hold.
+
 ### A page fault in a changing range
 
 A sibling can touch a page of a range that is being mapped, protected, or unmapped. Today that ends
@@ -237,7 +243,10 @@ Nothing here allocates or needs a free slot of any table, so a stop works when a
 
 The teardown starts when all threads have stopped and no handle is left. So no handle of the process
 closes before its last thread has stopped, as [ADR 0052](0052-service-lifecycle.md) requires. An
-ended process with a handle left in its parent keeps its table and memory, as today.
+ended process with a handle left in its parent keeps its table and memory, as today. [ADR
+0063](0063-delegated-process-control.md#the-end-of-a-process) changes this: the teardown will start
+when the last thread has stopped, also if a handle exists, and `wait` returns after it. That is not
+built yet.
 
 1. The last reference is not dropped. It moves to the reaper, which links the process into its list
    through a field of the object.
@@ -272,6 +281,10 @@ has a part in it.
 its slots, objects, frames, file pins, and channel ends are free. This includes every process whose
 last handle went with it. Nobody waits when the last handle goes in another way, such as with a
 dropped message or the end of a parent, because no program can observe that return.
+
+With the messages of [ADR 0063](0063-delegated-process-control.md) a queue can hold the last handle
+to a process. If the teardown of a process discards such a queue, the dropped process will get a
+link too.
 
 | Record | Owner | Made | Removed |
 | --- | --- | --- | --- |
@@ -334,7 +347,8 @@ the rule until several CPUs run. The turns of ADR 0045 come with that work.
 
 **The console claim** belongs to the process, no longer to a slot. It begins when a thread parks in
 a console `read`. It ends when `wait` has reported the end of the process, when the process is
-destroyed, or when it loses its last console handle with `READ`.
+destroyed, or when it loses its last console handle with `READ`. [ADR
+0063](0063-delegated-process-control.md) will end it with the process, also if nobody calls `wait`.
 
 ## Vector state
 
@@ -491,9 +505,9 @@ and the block with the 64 bytes. It copies the template and zeroes the rest.
 
 **The runtime supports joining and detaching.** A failed start closes the handle and frees the range.
 A dropped join handle detaches the thread. The next spawn, join, or handle drop checks if it has
-stopped. When the closure has returned, the runtime can free the range. The range of a thread that
-leaves with `thread_exit` stays until the process ends, because values on its stack can still be in
-use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
+stopped. When the closure has returned and the worker released its result, the runtime can free the
+range. The range of a thread that leaves with `thread_exit` before then stays until the process ends,
+because values on its stack can still be in use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
 
 A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
 lets it run without a pointer.
@@ -604,6 +618,11 @@ Several threads can wait for one, and each gets the record. If the process ends 
 effect, the call never returns. If `exit` comes before the last `thread_exit` has taken effect, the
 process ends with the code of `exit`.
 
+[ADR 0063](0063-delegated-process-control.md) changes two calls, which is not built yet.
+`thread_create` will take a process handle and a name, and its thread handle has no more rights than
+the process handle. `thread_start` will check addresses against the limits of the target, and return
+`Busy` for a native process of somebody else that runs already.
+
 ## The architecture interface
 
 These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
@@ -645,8 +664,9 @@ Every case passes after each step, and each step is right without the next one.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Which right ends a process, and whether a call ends one thread | Delegated process control | Before the freeze |
 | `gs`, faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
+
+ADR 0063 has settled which right ends a process, and that no call ends one thread.
 
 These points are right on one CPU, because kernel code is not preempted. Several CPUs change them:
 

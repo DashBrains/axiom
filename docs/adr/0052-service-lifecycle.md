@@ -48,7 +48,8 @@ change with measurements.
    each instance.
 3. It creates the process with three handles: the reader of the control connect channel,
    a connect endpoint for the directory with `WRITE` only, and the domain with `WRITE`
-   only.
+   only. They have the roles 1 to 3 in the start record of [ADR
+   0063](0063-delegated-process-control.md#the-start-record).
 4. It sends HELLO of the control protocol. The instance takes its grants, hands in its
    endpoints with `SERVE`, reads its settings, and answers when clients can use it.
    **The answer is the sign that it is ready.**

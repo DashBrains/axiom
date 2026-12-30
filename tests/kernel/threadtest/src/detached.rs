@@ -1,40 +1,58 @@
 //! Jobs that check the lifetime of detached threads and their results.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::hint::black_box;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::thread::{self, JoinHandle};
 use user_runtime::{
-    Deadline, Mutex, OwnedHandle, close_quietly, thread_exit, thread_self, thread_wait,
+    Deadline, Mutex, OwnedHandle, close_quietly, thread_exit, thread_self, thread_wait, yield_now,
 };
 
-use crate::jobs::{Outcome, expect, step, wait_until};
-use crate::{THREAD_BYTES, Witness, fill_handles, held};
+use crate::jobs::{Outcome, expect, step, wait_until, word_at_pointer};
+use crate::{THREAD_BYTES, fill_handles, held, own_space};
 
-/// A separate observation handle tells the fixture exactly when a worker has
-/// stopped. Dropping it does not act on the runtime's detached list.
-pub(crate) fn observed<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<(JoinHandle<T>, OwnedHandle), alloc::string::String> {
-    static OBSERVER: Mutex<Option<Result<OwnedHandle, user_runtime::abi::AxiomError>>> =
-        Mutex::new(None);
+// Sync even for a result that can move between threads but cannot be shared.
+const _: fn() = || {
+    fn require_sync<T: Sync>() {}
+    require_sync::<JoinHandle<Cell<u64>>>();
+};
 
-    let thread = step(
-        "spawn",
-        thread::spawn(move || {
-            *OBSERVER.lock() = Some(thread_self());
-            work()
-        }),
-    )?;
+static OBSERVER: Mutex<Option<Result<OwnedHandle, AxiomError>>> = Mutex::new(None);
+
+/// Only one worker at a time is allowed to publish an observation handle.
+pub(crate) fn publish_observer() {
+    *OBSERVER.lock() = Some(thread_self());
+}
+
+pub(crate) fn take_observer() -> Result<OwnedHandle, String> {
     loop {
         let observer = OBSERVER.lock().take();
         if let Some(observer) = observer {
-            return Ok((thread, step("observe", observer)?));
+            return step("observe", observer);
         }
-        user_runtime::yield_now();
+        yield_now();
     }
+}
+
+/// An observation handle tells the fixture exactly when a worker stopped.
+/// Dropping it does not act on the runtime's detached list.
+pub(crate) fn observed<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(JoinHandle<T>, OwnedHandle), String> {
+    let thread = step(
+        "spawn",
+        thread::spawn(move || {
+            publish_observer();
+            work()
+        }),
+    )?;
+    Ok((thread, take_observer()?))
 }
 
 pub(crate) fn stopped(observer: OwnedHandle) -> Outcome {
@@ -46,22 +64,81 @@ pub(crate) fn stopped(observer: OwnedHandle) -> Outcome {
 }
 
 /// Gives the runtime one more operation after the threads have stopped.
-fn reap() -> Outcome {
+pub(crate) fn reap() -> Outcome {
     step(
         "join a last thread",
         step("spawn a last thread", thread::spawn(|| ()))?.join(),
     )
 }
 
-pub(crate) fn in_turn(count: usize) -> Outcome {
+pub(crate) fn in_batches(count: usize) -> Outcome {
+    const BATCH: usize = 8;
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+
     let before = held()?;
-    for _ in 0..count {
-        let (thread, observer) = observed(|| ())?;
-        drop(thread);
-        stopped(observer)?;
+    for first in (0..count).step_by(BATCH) {
+        let batch = BATCH.min(count - first);
+        // Zero keeps every worker in this batch live until all are detached.
+        TURN.store(0, Ordering::Relaxed);
+        for index in 1..=batch {
+            let handle = step(
+                "spawn a worker in the batch",
+                thread::spawn(move || {
+                    // This gate only controls when the worker can exit.
+                    wait_until(|| TURN.load(Ordering::Relaxed) == index);
+                    publish_observer();
+                }),
+            )?;
+            drop(handle);
+        }
+        for index in 1..=batch {
+            // Use one observation handle at a time, beside the detached handles.
+            TURN.store(index, Ordering::Relaxed);
+            stopped(take_observer()?)?;
+        }
     }
     reap()?;
-    expect("what is held after serial detach", held()?, before)
+    expect("what is held after the detach batches", held()?, before)
+}
+
+/// A sweep must pass a live item even when a stopped item follows it.
+pub(crate) fn mixed() -> Outcome {
+    static EARLY: AtomicBool = AtomicBool::new(false);
+    static LATE: AtomicBool = AtomicBool::new(false);
+
+    let (mapped, slots) = held()?;
+    for early_first in [true, false] {
+        // Reset both gates after waiting for the preceding workers to stop.
+        EARLY.store(false, Ordering::Relaxed);
+        LATE.store(false, Ordering::Relaxed);
+        let (early, early_stop) = observed(|| wait_until(|| EARLY.load(Ordering::Relaxed)))?;
+        let (late, late_stop) = observed(|| wait_until(|| LATE.load(Ordering::Relaxed)))?;
+        let order = if early_first {
+            [early, late]
+        } else {
+            [late, early]
+        };
+        for handle in order {
+            drop(handle);
+        }
+
+        // End one worker after both entries are on the list.
+        EARLY.store(true, Ordering::Relaxed);
+        stopped(early_stop)?;
+        let collector = step("spawn to scan the mixed list", thread::spawn(|| ()))?;
+        let during = held()?;
+        // The late worker stays on the list until this gate opens.
+        LATE.store(true, Ordering::Relaxed);
+        stopped(late_stop)?;
+        step("join the collector", collector.join())?;
+        expect(
+            "one sweep passes the live entry",
+            during,
+            (mapped + 2 * THREAD_BYTES, slots - 3),
+        )?;
+        expect("both entries are gone", held()?, (mapped, slots))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn itself() -> Outcome {
@@ -83,18 +160,155 @@ pub(crate) fn itself() -> Outcome {
     expect("what is held after self detach", held()?, before)
 }
 
-pub(crate) fn nested() -> Outcome {
-    let before = held()?;
-    let (inner, inner_stop) = observed(|| 42)?;
-    let (outer, outer_stop) = observed(move || inner)?;
-    stopped(inner_stop)?;
-    stopped(outer_stop)?;
-    drop(outer);
+static NESTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+static NESTED_IN_PLACE: AtomicBool = AtomicBool::new(true);
+static LAST_FRAME: AtomicUsize = AtomicUsize::new(0);
+static LEVEL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+struct Nested {
+    bytes: [u8; 8192],
+    next: Option<JoinHandle<Self>>,
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        black_box(&self.bytes);
+        let local = black_box(0u8);
+        let local = black_box(&local);
+        let address = ptr::from_ref(local).addr();
+        // Sample the same point in each destructor, on this one thread.
+        let previous = LAST_FRAME.swap(address, Ordering::Relaxed);
+        if previous != 0 {
+            LEVEL_BYTES.fetch_max(previous.abs_diff(address), Ordering::Relaxed);
+        }
+        let on_heap = own_space().is_ok_and(|space| {
+            let stack = space.query(address as u64);
+            let result = space.query(ptr::from_ref(self).addr() as u64);
+            matches!((stack, result), (Ok(stack), Ok(result)) if stack.start != result.start)
+        });
+
+        // These atomics record the outcome only. This test drops the chain
+        // synchronously after each worker has stopped.
+        NESTED_IN_PLACE.fetch_and(on_heap, Ordering::Relaxed);
+        NESTED_DROPS.fetch_add(1, Ordering::Relaxed);
+        drop(self.next.take());
+    }
+}
+
+pub(crate) fn nested(console: Option<Handle>) -> Outcome {
+    let before = held()?;
+    let mut chain = None;
+    for byte in 0..8 {
+        let next = chain;
+        let (handle, observer) = observed(move || Nested {
+            bytes: [byte; 8192],
+            next,
+        })?;
+        stopped(observer)?;
+        chain = Some(handle);
+    }
+
+    drop(chain);
+    if let Some(console) = console {
+        // Read the measurement after the entire synchronous chain has dropped.
+        let bytes = LEVEL_BYTES.load(Ordering::Relaxed);
+        user_runtime::println!(
+            user_runtime::Out(console),
+            "threadtest: nested result drop uses {} stack bytes per level",
+            bytes
+        );
+    }
     expect(
-        "what is held after dropping the nested result",
+        "every nested result dropped",
+        NESTED_DROPS.load(Ordering::Relaxed),
+        8,
+    )?;
+    expect(
+        "each result stayed off the dropping stack",
+        NESTED_IN_PLACE.load(Ordering::Relaxed),
+        true,
+    )?;
+    expect(
+        "what is held after dropping nested results",
         held()?,
         before,
+    )
+}
+
+pub(crate) fn destructor_lock() -> Outcome {
+    static LOCK: Mutex<()> = Mutex::new(());
+    static CAN_RETURN: AtomicBool = AtomicBool::new(false);
+    static DROPPED: AtomicBool = AtomicBool::new(false);
+
+    struct NeedsLock;
+    impl Drop for NeedsLock {
+        fn drop(&mut self) {
+            let _lock = LOCK.lock();
+            // Only records that the destructor ran.
+            DROPPED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (handle, observer) = observed(|| {
+        // Make the handle drop release its reference before the result exists.
+        wait_until(|| CAN_RETURN.load(Ordering::Relaxed));
+        NeedsLock
+    })?;
+    drop(handle);
+    CAN_RETURN.store(true, Ordering::Relaxed);
+    stopped(observer)?;
+
+    // A reaper that runs the stopped worker's destructor deadlocks here.
+    let lock = LOCK.lock();
+    let collector = step(
+        "spawn while holding the result's lock",
+        thread::spawn(|| ()),
+    )?;
+    drop(lock);
+    step("join the collector", collector.join())?;
+    expect(
+        "the unused result was destroyed",
+        DROPPED.load(Ordering::Relaxed),
+        true,
+    )
+}
+
+pub(crate) fn destructor_exit() -> Outcome {
+    static CAN_RETURN: AtomicBool = AtomicBool::new(false);
+
+    struct Exits;
+    impl Drop for Exits {
+        fn drop(&mut self) {
+            thread_exit(7);
+        }
+    }
+
+    let (mapped, slots) = held()?;
+    let (handle, observer) = observed(|| {
+        // Make the worker the last owner before it can return.
+        wait_until(|| CAN_RETURN.load(Ordering::Relaxed));
+        Exits
+    })?;
+    drop(handle);
+    CAN_RETURN.store(true, Ordering::Relaxed);
+    stopped(observer)?;
+    reap()?;
+    expect(
+        "a worker stopped in its destructor keeps its range",
+        held()?,
+        (mapped + THREAD_BYTES, slots),
+    )?;
+
+    let (handle, observer) = observed(|| Exits)?;
+    stopped(observer)?;
+    let (dropper, observer) = observed(move || drop(handle))?;
+    stopped(observer)?;
+    drop(dropper);
+    reap()?;
+    expect(
+        "a destructor that exits while dropping loses no list entry",
+        held()?,
+        (mapped + 2 * THREAD_BYTES, slots),
     )
 }
 
@@ -123,7 +337,7 @@ pub(crate) fn spawn_at_limit() -> Outcome {
     expect(
         "a full handle table",
         refused,
-        Some(user_runtime::abi::AxiomError::OutOfMemory),
+        Some(AxiomError::OutOfMemory),
     )?;
     step(
         "join the new thread",
@@ -185,18 +399,26 @@ pub(crate) fn no_heap() -> Outcome {
 
 /// Drops one handle to a running thread and one to a thread that has stopped.
 pub(crate) fn dropped() -> Outcome {
-    use core::sync::atomic::AtomicU64;
-
-    static DROPS: AtomicU64 = AtomicU64::new(0);
+    static DROPPER: AtomicU64 = AtomicU64::new(0);
+    static WORKER: AtomicU64 = AtomicU64::new(0);
     static OPEN: AtomicBool = AtomicBool::new(false);
+
+    struct WhereDropped;
+    impl Drop for WhereDropped {
+        fn drop(&mut self) {
+            // The thread pointer identifies the calling thread. The observer's
+            // wait, or drop returning on this thread, orders the read.
+            DROPPER.store(word_at_pointer(0), Ordering::Relaxed);
+        }
+    }
 
     let (mapped, slots) = held()?;
     let collector = step("spawn a later join", thread::spawn(|| ()))?;
-    let value = Witness::new(&DROPS, 10);
-    let (thread, observer) = observed(move || {
-        // The worker cannot stop before the test has checked the live counts.
+    let (thread, observer) = observed(|| {
+        // The worker cannot return before the test checks the live counts.
         wait_until(|| OPEN.load(Ordering::Relaxed));
-        value
+        WORKER.store(word_at_pointer(0), Ordering::Relaxed);
+        WhereDropped
     })?;
     drop(thread);
     let (during, remaining) = held()?;
@@ -205,41 +427,33 @@ pub(crate) fn dropped() -> Outcome {
         during,
         mapped + 2 * THREAD_BYTES,
     )?;
+    expect("the live handles remain", remaining, slots - 3)?;
     expect(
-        "its handle, observer, and the collector's handle remain",
-        remaining,
-        slots - 3,
-    )?;
-    // The check only observes the destructor count.
-    expect("the value is still live", DROPS.load(Ordering::Relaxed), 0)?;
-
-    // The closure can now return. Its result stays until another operation.
-    OPEN.store(true, Ordering::Relaxed);
-    stopped(observer)?;
-    // The stopped worker has left the result for the collector.
-    expect(
-        "the result awaits collection",
-        DROPS.load(Ordering::Relaxed),
+        "the result is still live",
+        DROPPER.load(Ordering::Relaxed),
         0,
     )?;
-    step("join a later thread", collector.join())?;
-    // Collection ran on this thread and dropped the unused result.
+
+    // The worker has the final reference to its result.
+    OPEN.store(true, Ordering::Relaxed);
+    stopped(observer)?;
+    let dropper = DROPPER.load(Ordering::Relaxed);
     expect(
-        "collection dropped the result",
-        DROPS.load(Ordering::Relaxed),
-        1,
+        "the live worker drops its result",
+        dropper,
+        WORKER.load(Ordering::Relaxed),
     )?;
+    expect("the destructor ran before collection", dropper != 0, true)?;
+    step("join a later thread", collector.join())?;
     expect("what is held after the join", held()?, (mapped, slots))?;
 
-    let value = Witness::new(&DROPS, 10);
-    let (thread, observer) = observed(move || value)?;
+    let (thread, observer) = observed(|| WhereDropped)?;
     stopped(observer)?;
     drop(thread);
-    // Dropping an already stopped thread collects the result immediately.
     expect(
-        "the drop collects the result",
-        DROPS.load(Ordering::Relaxed),
-        1,
+        "the caller drops an already stopped worker's result",
+        DROPPER.load(Ordering::Relaxed),
+        word_at_pointer(0),
     )?;
     expect("what is held after both", held()?, (mapped, slots))
 }

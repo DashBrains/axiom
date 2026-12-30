@@ -139,12 +139,13 @@ program names every right. The object arena tracks references and releases
 resources on last close. Closing one handle
 leaves other valid references intact.
 
-A child receives only its listed grants. Its read-only process handle lets
-the parent wait for it. Closing the last handle or destroying
-the parent ends the child and releases its resources. When `close` returns, the
-child is gone, and so is every process that only the child kept alive. Programs have one
-argument byte string and up to four positional grants. The ABI fixes the stack
-size and program page budget.
+A child receives only its listed grants. Its read-only process handle lets the parent wait for it.
+Closing the last handle or destroying the parent ends the child and releases its resources. When
+`close` returns, the child is gone, and so is every process that only the child kept alive.
+Programs have one argument byte string and up to four positional grants. The ABI fixes the stack
+size and program page budget. Only the kernel loads programs. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design of calls with which a program builds
+another one. None of them exists yet.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
 starts empty and gets its memory in segments. Each segment is a memory object that
@@ -168,8 +169,8 @@ mutex, and callers check their predicate again after every return.
 | Property | Value |
 | --- | --- |
 | Memory | One reservation for each thread, which takes two of the 256 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
-| Return | After the thread stops, `join` takes its result and unmaps its range if its closure returned. |
-| Without a join | A dropped handle detaches the thread. A later spawn, join, or handle drop polls the detached list and reclaims stopped threads outside the lock. A thread that left with `thread_exit` keeps its range until the program ends. If nothing polls again, all remaining resources stay until the program ends. |
+| Return | After the thread stops, `join` takes its result and unmaps its range if its closure returned and the worker released its reference to the result. |
+| Without a join | A dropped handle detaches the thread. The thread keeps its handle slot until a later spawn, join, or handle drop finds it stopped. The last reference owner destroys its unused result in place. A stack stays mapped if cleanup never runs or the worker exits before releasing its result. |
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |
 | End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
 

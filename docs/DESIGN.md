@@ -754,7 +754,8 @@ outside, because it could hold a lock that the others need. A fault in one threa
 the process for the same reason. The runtime of the programs builds threads that run a
 closure on these calls. Join can take the value and free the stack after the thread stops. A
 later spawn, join, or handle drop can free the stack of a stopped detached thread if its closure
-returned. Otherwise the range stays until the program ends.
+returned and the worker released its result. The last owner destroys the result in place. In
+other cases the range stays until the program ends.
 ABI 1.10 lets a thread wait for a word in memory, also in memory that two programs share. The
 runtime's mutex, condition variable, and one-time cell wait on private words.
 [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
@@ -805,6 +806,15 @@ Scheduler starts execution
 The application-facing `ProcessBuilder` is a library abstraction. The process
 loader performs the orchestration, while the kernel handles protected objects
 and execution primitives. The memory limit becomes a quota on the job.
+
+The kernel will have a few calls for this. One creates a stopped process and its
+address space as two objects. The creator maps memory there, installs handles,
+creates a thread, and starts it. The kernel reads no file for it. The program
+finds its handles and arguments in a start record. A process ends with its last
+handle, unless its creator asked that it outlive them. Its end becomes visible
+when its handles and its memory are gone. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design. None of it is
+built yet, and `spawn` still loads programs inside the kernel.
 
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler can repair the cause and resume the thread. If nobody handles it,

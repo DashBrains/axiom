@@ -77,26 +77,27 @@ Step 6, the wait sets, needs both and has not started.
 
 ## M37 waits and clocks, step 3
 
-Complete. The runtime now has `Mutex`, `Condvar`, and `Once` on private atomic words.
-An uncontended mutex makes no syscall. The heap and thread results use the mutex,
-and the runtime's shared address-space handle uses the one-time cell.
+Complete. The runtime has `Mutex`, `Condvar`, and `Once` on private atomic words.
+An uncontended mutex makes no syscall. The heap and thread results use the mutex.
+The shared address-space handle uses the one-time cell.
 
-Dropping a join handle detaches the thread. Spawn, join, and handle drop poll the
-detached list and collect stopped threads. The runtime unmaps a thread's range only
-if its closure returned. It closes handles and drops unused results outside the lock.
+Dropping a join handle detaches the worker and releases its reference to the result.
+The last owner destroys an unused result in place. Spawn, join, and handle drop
+collect stopped entries separately. They close the handle and free the range if
+the closure returned and the worker released its reference to the result.
 
 ### Changed files
 
 - `runtime/native/src/sync.rs` implements the locks. `heap.rs`, `memory.rs`, `thread.rs`,
-  and `lib.rs` use and expose them. `threads.rs` drops the yield-based wait.
-- `runtime/native/src/thread.rs` allocates a list entry at spawn, polls detached threads,
-  and reclaims stopped entries. `runtime/native/Cargo.toml` and `Cargo.lock` remove the
-  runtime's `spin` dependency.
-- `runtime/native/tests/sync.rs` exercises the locks on the host. `tools/ci.sh` runs the
-  host fixture with syscall stubs.
-- `tests/kernel/threadtest/` has the locks and detached-thread jobs. `kernel/src/tests/futex/`,
-  `job_program.rs`, and `thread_program.rs` drive them. Two test-only hooks count word calls
-  and parks. `tools/test-serial.sh` checks the new total.
+  and `lib.rs` use and expose them. `threads.rs` drops its yield-based wait.
+- `runtime/native/src/thread.rs` gives each thread a list entry and a completion flag.
+  The list keeps no closure result. `runtime/native/Cargo.toml` and `Cargo.lock` remove
+  the runtime's `spin` dependency.
+- `runtime/native/tests/sync.rs` checks guard traits, publication order, and notifications
+  during unlock. `tools/ci.sh` formats the host fixture and runs it through Clippy and Miri.
+- `tests/kernel/threadtest/`, `kernel/src/tests/futex/`, `job_program.rs`, and
+  `thread_program.rs` exercise the locks and detached resources. The atomic syscall counter
+  and short deadline clock hook are test-only. `tools/test-serial.sh` checks the new total.
 - ADR 0059, ADR 0061, G7, G8, the architecture, the design, the development guide, and the
   README describe the runtime behavior.
 
@@ -107,42 +108,100 @@ if its closure returned. It closes handles and drops unused results outside the 
   address. A waiter checks the state again before entering.
 - Calling `Once::call_once` from the same cell's initializer blocks. Calling `get` while
   initialization runs returns no value.
-- Detaching needs no allocation. The list lock covers one pass over the entries and a
-  zero-deadline poll of each. The heap and list locks are never held together.
-- The `futex` case now expects 276 checks. The `thread-program` case keeps 21. Its
-  detached threads use handle slots while live, and a subsequent operation reclaims those
-  that return. Its exhaustion job now reaches the handle limit with live detached threads.
+- Detaching needs no allocation. The runtime links the entry before releasing the result
+  reference. Polls have zero deadlines, and the heap and detached list locks are never
+  held together.
+- The `futex` case expects 282 checks. The `thread-program` case keeps 21. Three raw workers
+  close their startup handles so that the test can reach 16 live threads while some
+  runtime workers are detached. The job collects its detached workers before returning.
 
 ### Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
 
-- The six host lock tests passed through `rustc --test` and `cargo miri test`. The compiler
-  rejected a test that required the guard to implement `Send`. `cargo test -p program-heap
-  -p thread-block` passed 24 tests.
-- `cargo clippy --workspace --all-targets -- -D warnings` passed. The same command passed
-  with `kernel/lint-all-cases` and every kernel test feature. The program Clippy command
+- The lock steps of `tools/ci.sh checks` and `tools/ci.sh miri` each passed ten host tests.
+  The Miri test execution took about two seconds.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. It also passed with
+  `kernel/lint-all-cases` and every kernel test feature. The program Clippy command
   from `tools/ci.sh checks` passed for `x86_64-axiom-user`.
 - `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
-  `tools/check-layout.sh`, `shellcheck tools/*.sh`, `cargo deny check`,
-  `tools/notices.sh`, and `git diff --check` passed.
-- `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
-  and `tools/check-programs.sh` on the release programs passed.
-- Debug `tools/test-serial.sh` passed `futex`, `thread-program`, `tls`, `mem-program`,
-  `threads`, `shell`, and `http` with `AXIOM_NET_PORT=48801`. Release passed
-  `futex`, `thread-program`, and `mem-program` on the same port.
-- Fourteen isolated changes to runtime behavior failed their QEMU cases, including the
-  lost wake, invalid acquisition, extra initialization, and early reclamation checks.
-  Six other isolated changes failed their host tests. The restored QEMU case passed.
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, and `git diff --check` passed.
+- With `AXIOM_NET_PORT=48801`, debug `tools/test-serial.sh` passed `futex`,
+  `thread-program`, `tls`, and `mem-program`. Release passed `futex` and
+  `thread-program`. Eight nested results used 288 bytes of stack per level
+  in the release-built user program.
+- Ten isolated behavior changes failed their QEMU cases. A compile check caught a
+  join handle that lacked `Sync`. Nine isolated changes failed the host checks.
+  The corrected tests passed with forced heap contention and with a wider handle table.
+  The restored QEMU case passed all 282 checks.
+- Earlier checks for this step also passed the release image and program artifact
+  checks, `cargo deny check`, third-party notices, and the named shell and network cases.
 
 ### Limits
 
-- Without a later spawn, join, or handle drop, a stopped detached thread's resources
-  stay until process exit. A thread that leaves with `thread_exit` keeps its range
-  until process exit even if the runtime has collected its handle.
+- Without a later spawn, join, or handle drop, a stopped detached thread keeps its range
+  and handle until process exit. A worker that exits before releasing its result keeps
+  its range even when the runtime has collected the handle.
 - The condition sequence can wrap between snapshot and wait. A gap of exactly 2^32
   notifications can hide the change from the waiter.
 - The runtime races ran in single-CPU QEMU. The full suites remain for hosted CI.
 
 The next step, raising the object and handle limits, has not started.
+
+## M41 delegated process control, design
+
+Complete. ADR 0063 decides how one program builds, starts, watches, and ends another one. Only
+documents changed. None of the calls exists yet, and the interface version stays 1.10.
+
+A program will create a stopped process, map memory into it, install handles, create its first
+thread, and start it. The kernel reads no file for it. The end of a process will become visible when
+its handles and its memory are gone.
+
+Changed files:
+
+- `docs/adr/0063-delegated-process-control.md` is new and accepted. It has the calls, the rights, the
+  start record, the order at the end of a process, the limits, the tests, and the order of work.
+- ADRs 0034, 0035, 0044 to 0046, 0048 to 0053, and 0059 to 0062 name what it changes or settles. Each
+  place that describes present behavior says that the change is not built yet.
+- The index of the records, the architecture, the design, and the roadmap name the record.
+- The invariants did not change, because they describe the code. The record lists those that each part
+  will change.
+
+Decisions:
+
+- A process and its address space are two objects. A process ends with its last handle, as a child of
+  `spawn` does. A flag at its creation lets it outlive its handles. Until jobs exist, nothing can end
+  such a process without a handle, so no service of the system uses the flag before.
+- An ended process gives back its handles and memory while somebody still has a handle to it. After
+  that it counts as settled, and `wait` returns. ADR 0061 had settled first.
+- `close` of the last handle still returns only when the process is gone, with every process that it
+  dropped. This includes processes whose last handle was in a queue that its teardown discards.
+- A change of a mapping is given up when the process of its address space has ended.
+- Handles are installed and threads are created from outside only before the start.
+- One start record replaces the provisional `StartData` for all programs after version 1.0.
+- Step 4 of ADR 0061 brings only the larger tables and the limit under `/disk`. The end of a process
+  in several holds is built once, with this work.
+- No dependency was added.
+
+Changed expectations for programs of version 1.0, once this is built:
+
+- If a child has ended, its own children end too. Today they run until the parent closes the handle to
+  the child.
+- The peer of an old channel sees `PeerClosed` when the program at the other end has ended. Today it
+  sees it when the parent of that program closes its handle.
+
+Checks:
+
+- Every link and anchor in the changed documents leads to its target, and every row of a table has as
+  many cells as its head. `git diff --check` passed.
+- Nothing was built or run, because no code changed.
+
+Limits:
+
+- Three points come from reading the code and the records, and no test shows them yet: that a change
+  can be given up without a loss, that a process can settle after its teardown, and that the bound of
+  63 references holds with process handles in queues.
+- Until jobs exist, one program can take all 32 places for processes.
+
+The first step, the writer and the parser of the start record, has not started.
 
 ## M37 waits and clocks, step 2
 

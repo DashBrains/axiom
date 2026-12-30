@@ -532,11 +532,6 @@ pub(crate) fn park(block: Block) {
             true
         });
         if parks == Some(true) {
-            #[cfg(feature = "test-futex")]
-            if matches!(block, Block::Word { .. }) {
-                crate::tests::futex::record_atomic_park();
-            }
-
             switch_to_next();
         }
     });

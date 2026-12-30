@@ -74,7 +74,10 @@ fn without_join(c: &mut Checks) {
         ),
         ("a thread that leaves early has no value", "left"),
         ("no thread joins itself", "itself"),
-        ("the handle limit includes live detached threads", "threads"),
+        (
+            "no start beyond the thread limit with live detached threads",
+            "threads",
+        ),
         ("a thread can run on", "running"),
     ] {
         c.check(name).equals(program.ask(job), done());

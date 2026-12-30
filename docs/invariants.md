@@ -812,15 +812,16 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   host tests and the `mem-program` case, in which four threads share the heap.
 - **G8 — The stack of a thread outlives the thread.** The runtime maps one range for
   each thread that it starts: a page without memory, the stack, and the block with
-  its thread-local variables. A failed start unmaps the range. Join and detached
-  cleanup unmap it only after the kernel confirms the thread stopped and its
-  closure returned a value. A thread that calls `thread_exit` inside its closure
-  keeps its range until the process ends. A later spawn, join, or handle drop
-  polls detached threads, then frees stopped entries and drops unused results
-  outside the list lock. If no later operation polls, the resources stay until
-  the program ends. A program must avoid holding a reference to a thread-local
-  variable in an `async` block across an `await` because the pinned compiler
-  does not check that rule. Checked by `thread-program` and `futex`. The
+  its thread-local variables. Only three places in the runtime unmap it. Spawn
+  does so after a failed start. Join and detached cleanup do so after the kernel
+  confirms the thread stopped, the closure returned, and the worker released
+  its reference to the result. So no thread runs on the range, and no value on
+  its stack is still in use. In every other case the range stays until the
+  process ends. A later spawn, join, or handle drop collects stopped detached
+  entries. The last owner of a result destroys it in place outside the list
+  lock. One rule is left to the program because the pinned compiler does not
+  check it. No `async` block holds a reference to a thread-local variable
+  across an `await`. Checked by `thread-program` and `futex`. The
   `thread-block` host tests and `tls` check the layout of the block.
 
 ## Scheduling
