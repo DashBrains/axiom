@@ -5,8 +5,8 @@
 
 use abi::channel::{
     ChannelPair, HandleInfo, HandleTransfer, MessageInfo, ReceivedHandle, TransferOperation,
-    WaitCondition, WaitEntry,
 };
+use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, Rights, syscall, version};
 use alloc::vec::Vec;
 
@@ -123,19 +123,23 @@ pub(super) fn receive(
     Ok((bytes, handles, quad(&info, 8)))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the proxy and the syscall inputs"
-)]
-pub(super) fn wait_args(
+/// The arguments of `object_wait`.
+pub(super) fn wait_args(object: Handle, conditions: Conditions, deadline: u64) -> [u64; 5] {
+    [raw(object), conditions.bits().into(), deadline, 0, 0]
+}
+
+/// The result of `object_wait` when these conditions hold.
+pub(super) fn holds(conditions: Conditions) -> Result<u64, AxiomError> {
+    Ok(conditions.bits().into())
+}
+
+/// Asks which of the conditions hold. The deadline has passed, so it never waits.
+pub(super) fn poll(
     proxy: &mut Proxy,
-    endpoint: Handle,
-    condition: WaitCondition,
-    deadline: u64,
-) -> [u64; 5] {
-    let entry = WaitEntry::new(endpoint, condition);
-    proxy.write(PATH_A, &entry.encode());
-    [PATH_A, 1, deadline, 0, 0]
+    object: Handle,
+    conditions: Conditions,
+) -> Result<u64, AxiomError> {
+    proxy.call(syscall::OBJECT_WAIT, wait_args(object, conditions, 0))
 }
 
 pub(super) fn handle(raw: u64) -> Handle {
@@ -227,6 +231,9 @@ mod positive {
             .equals(resources(), baseline.clone());
         close_and_wake(&mut c);
         c.check("closing returns frames, objects and heap")
+            .equals(resources(), baseline.clone());
+        conditions(&mut c);
+        c.check("object waits return frames, objects and heap")
             .equals(resources(), baseline.clone());
         backpressure(&mut c);
         c.check("backpressure returns frames, objects and heap")
@@ -399,12 +406,12 @@ mod positive {
         for _ in 0..QUEUE_MESSAGES {
             send(&mut b, right, b"x", &[]).expect("fill queue");
         }
-        let args = wait_args(&mut b, right, WaitCondition::PeerHasNoReader, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::CLOSED, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         a.close(left).expect("close reader");
-        c.check("condition three wakes at reader loss")
-            .equals(finish_woken(&mut b), Ok(0));
+        c.check("closed wakes at reader loss")
+            .equals(finish_woken(&mut b), holds(Conditions::CLOSED));
         c.check("reader loss closes the send direction")
             .equals(send(&mut b, right, b"x", &[]), Err(AxiomError::PeerClosed));
         c.check("handle info reports loss even with a writer")
@@ -425,13 +432,13 @@ mod positive {
             .equals(receive(&mut b, right, 1, 0), Err(AxiomError::PeerClosed));
 
         let (left, right) = connect(&mut a, &mut b);
-        let args = wait_args(&mut b, right, WaitCondition::Receive, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::READABLE, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         let (transit, inbox) = pair(&mut a, 1, 1);
         send(&mut a, transit, b"", &[moving(left, READ)]).expect("move away write right");
-        c.check("last writer loss on move wakes channel_wait")
-            .equals(finish_woken(&mut b), Ok(0));
+        c.check("last writer loss on move wakes object_wait")
+            .equals(finish_woken(&mut b), holds(Conditions::READABLE));
         c.check("a reader without a writer still accepts sends")
             .equals(send(&mut b, right, b"x", &[]), Ok(0));
         let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive reader");
@@ -443,6 +450,117 @@ mod positive {
         );
     }
 
+    const EVERY: Conditions = Conditions::READABLE
+        .union(Conditions::WRITABLE)
+        .union(Conditions::CLOSED);
+    const LATE: Result<u64, AxiomError> = Err(AxiomError::TimedOut);
+
+    /// Parks `p` until one of the conditions holds, and lets `change` make it so.
+    fn woken_by(
+        p: &mut Proxy,
+        (end, conditions): (Handle, Conditions),
+        change: impl FnOnce(),
+    ) -> Result<u64, AxiomError> {
+        p.post(syscall::OBJECT_WAIT, wait_args(end, conditions, FOREVER));
+        park(p);
+        change();
+        finish_woken(p)
+    }
+
+    /// The conditions of a channel, each when it holds already and when it
+    /// comes true, alone and with others.
+    fn conditions(c: &mut Checks) {
+        const READABLE: Conditions = Conditions::READABLE;
+        const WRITABLE: Conditions = Conditions::WRITABLE;
+        const CLOSED: Conditions = Conditions::CLOSED;
+
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (left, right) = connect(&mut a, &mut b);
+        let writer = a.duplicate(left, WRITE).expect("keep writer");
+
+        c.check("a new channel has room, and nothing else holds")
+            .equals(
+                [EVERY, WRITABLE, READABLE | CLOSED].map(|asked| poll(&mut b, right, asked)),
+                [holds(WRITABLE), holds(WRITABLE), LATE],
+            );
+        send(&mut a, left, b"x", &[]).expect("a message");
+        c.check("all that hold come back together")
+            .equals(poll(&mut b, right, EVERY), holds(READABLE | WRITABLE));
+        c.check("one that nobody asked for does not come back")
+            .equals(
+                [READABLE, WRITABLE, CLOSED, READABLE | CLOSED]
+                    .map(|asked| poll(&mut b, right, asked)),
+                [holds(READABLE), holds(WRITABLE), LATE, holds(READABLE)],
+            );
+        for _ in 0..QUEUE_MESSAGES {
+            send(&mut b, right, b"x", &[]).expect("fill the queue");
+        }
+        c.check("a full queue leaves only the message")
+            .equals(poll(&mut b, right, EVERY), holds(READABLE));
+        receive(&mut b, right, 1, 0).expect("take the message");
+        c.check("nothing holds with a full queue and no message")
+            .equals(poll(&mut b, right, EVERY), LATE);
+
+        let ended = woken_by(&mut b, (right, EVERY), || {
+            send(&mut a, left, b"x", &[]).expect("a message");
+        });
+        c.check("a message ends a wait for any of the three")
+            .equals(ended, holds(READABLE));
+        receive(&mut b, right, 1, 0).expect("take the message");
+        let ended = woken_by(&mut b, (right, EVERY), || {
+            receive(&mut a, left, 1, 0).expect("make room");
+        });
+        c.check("so does room").equals(ended, holds(WRITABLE));
+        send(&mut b, right, b"x", &[]).expect("fill the queue again");
+        let ended = woken_by(&mut b, (right, EVERY), || {
+            a.close(left).expect("close the reader");
+        });
+        c.check("so does the loss of the reader, whose queue is gone")
+            .equals(ended, holds(WRITABLE | CLOSED));
+        let ended = woken_by(&mut b, (right, READABLE), || {
+            a.close(writer).expect("close the writer");
+        });
+        c.check("the loss of the last writer makes an end readable")
+            .equals(ended, holds(READABLE));
+        c.check("everything holds once the peer is gone")
+            .equals(poll(&mut b, right, EVERY), holds(EVERY));
+        b.close(right).expect("close");
+
+        for asked in [WRITABLE, CLOSED] {
+            let (left, right) = connect(&mut a, &mut b);
+            let writer = a.duplicate(left, WRITE).expect("keep writer");
+            for _ in 0..QUEUE_MESSAGES {
+                send(&mut b, right, b"x", &[]).expect("fill the queue");
+            }
+            let ended = woken_by(&mut b, (right, asked), || {
+                a.close(left).expect("close the reader");
+            });
+            c.check("the loss of the reader alone ends a wait for one condition")
+                .equals(ended, holds(asked));
+            a.close(writer).expect("close the writer");
+            b.close(right).expect("close");
+        }
+
+        for asked in [READABLE, WRITABLE, CLOSED, EVERY] {
+            let (mut a, _) = current(&[]);
+            let (_, right) = connect(&mut a, &mut b);
+            for _ in 0..QUEUE_MESSAGES {
+                send(&mut b, right, b"x", &[]).expect("fill the queue");
+            }
+            let ended = woken_by(&mut b, (right, asked), || {
+                a.post(syscall::EXIT, [0; 5]);
+                a.end();
+            });
+            c.check("the end of the peer's process makes all of them true at once")
+                .equals(
+                    (ended, poll(&mut b, right, EVERY)),
+                    (holds(asked), holds(EVERY)),
+                );
+            b.close(right).expect("close");
+        }
+    }
+
     fn backpressure(c: &mut Checks) {
         let (mut a, _) = current(&[]);
         let (mut b, _) = current(&[]);
@@ -450,38 +568,26 @@ mod positive {
         for _ in 0..QUEUE_MESSAGES {
             send(&mut b, right, b"x", &[]).expect("fill queue");
         }
-        let args = wait_args(&mut b, right, WaitCondition::Send, 0);
+        let args = wait_args(right, Conditions::WRITABLE, 0);
         c.check("send readiness times out while its queue stays full")
             .equals(
-                b.call(syscall::CHANNEL_WAIT, args),
+                b.call(syscall::OBJECT_WAIT, args),
                 Err(AxiomError::TimedOut),
             );
-        let (cancel, cancellation) = pair(&mut b, 1, 0);
-        send(&mut b, cancel, b"x", &[]).expect("queue cancellation");
-        let entries = [
-            WaitEntry::new(right, WaitCondition::Send),
-            WaitEntry::new(cancellation, WaitCondition::Receive),
-        ];
-        let entries: Vec<_> = entries.into_iter().flat_map(WaitEntry::encode).collect();
-        b.write(PATH_A, &entries);
-        c.check("second endpoint cancels a blocked send").equals(
-            b.call(syscall::CHANNEL_WAIT, [PATH_A, 2, FOREVER, 0, 0]),
-            Ok(1),
-        );
-        let args = wait_args(&mut b, right, WaitCondition::Send, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::WRITABLE, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         receive(&mut a, left, 1, 0).expect("drain one slot");
         c.check("dequeue wakes send readiness")
-            .equals(finish_woken(&mut b), Ok(0));
+            .equals(finish_woken(&mut b), holds(Conditions::WRITABLE));
 
-        let args = wait_args(&mut b, right, WaitCondition::PeerHasNoReader, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::CLOSED, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         let (transit, inbox) = pair(&mut a, 1, 1);
         send(&mut a, transit, b"", &[moving(left, WRITE)]).expect("move away read right");
         c.check("moving without READ wakes reader loss")
-            .equals(finish_woken(&mut b), Ok(0));
+            .equals(finish_woken(&mut b), holds(Conditions::CLOSED));
         c.check("moving without READ closes the destination")
             .equals(send(&mut b, right, b"x", &[]), Err(AxiomError::PeerClosed));
         c.check("a writer counts while it is still queued")
@@ -500,11 +606,11 @@ mod positive {
         let (mut a, _) = current(&[]);
         let (mut b, _) = current(&[]);
         let (left, right) = connect(&mut a, &mut b);
-        let args = wait_args(&mut b, right, WaitCondition::Receive, 0);
+        let args = wait_args(right, Conditions::READABLE, 0);
 
         TimedCall {
             caller: &mut b,
-            number: syscall::CHANNEL_WAIT,
+            number: syscall::OBJECT_WAIT,
             args,
             deadline: 2,
             late: AxiomError::TimedOut,
@@ -513,19 +619,19 @@ mod positive {
         .check(c);
         send(&mut a, left, b"x", &[]).expect("a message");
         c.check("a message still ends the wait")
-            .equals(finish_woken(&mut b), Ok(0));
+            .equals(finish_woken(&mut b), holds(Conditions::READABLE));
         receive(&mut b, right, 1, 0).expect("take the message");
 
         let deadline = deadline_in(FAR);
-        let args = wait_args(&mut b, right, WaitCondition::Receive, deadline);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::READABLE, deadline);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         let first = scheduler::state(b.slot());
         send(&mut a, left, b"x", &[]).expect("a message");
         finish_woken(&mut b).expect("the message ends the wait");
         receive(&mut b, right, 1, 0).expect("somebody takes the message");
         clock::advance_to(clock::ticks() + FAR / 2);
-        b.post(syscall::CHANNEL_WAIT, args);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         c.check("a repeated wait ends when the first one would have")
             .equals(scheduler::state(b.slot()), first);
@@ -544,8 +650,8 @@ mod positive {
         for _ in 0..QUEUE_MESSAGES {
             send(&mut b, right, b"x", &[]).expect("fill faulting reader queue");
         }
-        let args = wait_args(&mut b, right, WaitCondition::Send, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::WRITABLE, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         a.write_after(user::WINDOW_END);
         a.post(syscall::TICKS, [0; 5]);
@@ -559,7 +665,7 @@ mod positive {
         c.check("the reader process faulted")
             .equals(matches!(a.end(), process::UserReturn::Fault(_)), true);
         c.check("a faulted reader wakes a sender waiting for room")
-            .equals(finish_woken(&mut b), Ok(0));
+            .equals(finish_woken(&mut b), holds(Conditions::WRITABLE));
         c.check("faulted process drops the writer before its object is released")
             .equals(receive(&mut b, right, 1, 0), Err(AxiomError::PeerClosed));
         c.check("the faulted process no longer holds its writer")
@@ -679,12 +785,12 @@ mod positive {
         let (_, writers, _) = receive(&mut b, inbox, 0, 1).expect("writer received");
         let writer = handle(writers[0].handle);
 
-        let args = wait_args(&mut b, right, WaitCondition::PeerHasNoReader, FOREVER);
-        b.post(syscall::CHANNEL_WAIT, args);
+        let args = wait_args(right, Conditions::CLOSED, FOREVER);
+        b.post(syscall::OBJECT_WAIT, args);
         park(&b);
         drop(a);
         c.check("killing the reader process wakes its peer")
-            .equals(finish_woken(&mut b), Ok(0));
+            .equals(finish_woken(&mut b), holds(Conditions::CLOSED));
         c.check("the killed reader's endpoint stays live through its copied writer")
             .equals(
                 query(&mut b, writer).expect("writer info").rights,

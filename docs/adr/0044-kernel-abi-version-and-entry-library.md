@@ -355,7 +355,8 @@ Linux gives programs a kernel library with versioned symbols, see
 | How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
 
 ADR 0061 has settled the clocks and their object, their resolution, system sleep, and what becomes
-of `wait_any` and `channel_wait`.
+of `wait_any` and `channel_wait`. The second one is gone. `object_wait` has replaced it in ABI version
+1.11, and no later call gets its number 73.
 
 ## Invariants, tests, and evidence
 

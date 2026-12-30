@@ -36,6 +36,7 @@ mod devices;
 pub mod heap;
 pub mod memory;
 mod messages;
+mod objects;
 mod service;
 mod sync;
 pub mod thread;
@@ -45,6 +46,7 @@ pub use atomic::*;
 pub use deadline::*;
 pub use devices::*;
 pub use messages::*;
+pub use objects::*;
 pub use service::*;
 pub use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 pub use threads::*;
@@ -723,45 +725,6 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
     let index = syscall(
         syscall::WAIT_ANY,
         [address(&raw_handles), word(endpoints.len()), timeout, 0, 0],
-    )?;
-
-    count_from(index)
-}
-
-/// Returns the index of the first ready channel entry. Receive is ready
-/// when a message is queued or the peer is gone. Send is ready when the
-/// peer has room or is gone. A second receive entry can signal cancellation.
-/// Readiness does not reserve a message or queue slot.
-///
-/// # Errors
-///
-/// `TimedOut` if nothing is ready at the deadline, `InvalidArgument` for
-/// an empty, oversized, or malformed set, and `Unsupported` for the
-/// peer-reader condition on an old channel.
-pub fn channel_wait(
-    entries: &[abi::channel::WaitEntry],
-    deadline: Deadline,
-) -> Result<usize, AxiomError> {
-    use abi::channel::{MAX_WAIT, WaitEntry};
-
-    if entries.is_empty() || entries.len() > MAX_WAIT {
-        return Err(AxiomError::InvalidArgument);
-    }
-
-    let mut records = [[0; WaitEntry::SIZE]; MAX_WAIT];
-    for (record, entry) in records.iter_mut().zip(entries) {
-        *record = entry.encode();
-    }
-
-    let index = syscall(
-        syscall::CHANNEL_WAIT,
-        [
-            address(&records),
-            word(entries.len()),
-            deadline.to_raw(),
-            0,
-            0,
-        ],
     )?;
 
     count_from(index)

@@ -12,6 +12,13 @@ received handle arrives with its kind and rights. Every message names the
 process that sent it. A new operation, `channel_call`, sends a request and
 waits for its reply.
 
+**Changed by [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#conditions).** `object_wait`
+has replaced `channel_wait` and `WaitEntry` in ABI version 1.11. It waits for conditions of one object
+and returns those that hold. What this record says about the two is history, except the times at which
+an end is ready to receive, ready to send, or without a reader. Those are now readable, writable, and
+closed. A wait for room can no longer be cancelled by a message on a second endpoint. A wait set will
+do that.
+
 | Part | Built by |
 | --- | --- |
 | `channel_wait`, memory objects in messages, and `TRANSFER` on every old path, on the old channels | Shared memory and IPC readiness, Mechanisms stage |

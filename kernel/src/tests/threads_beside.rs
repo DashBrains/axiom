@@ -16,7 +16,8 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::channel::{CallRequest, FOREVER, WaitCondition};
+use abi::channel::{CallRequest, FOREVER};
+use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions, STATE_FREE, STATE_MAPPED};
 use abi::thread::ThreadExit;
 use abi::{AxiomError, Handle, ObjectKind, Rights, fs, syscall, user, version};
@@ -35,7 +36,9 @@ use crate::tests::hooks::{
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, read_write};
 use crate::tests::msg::{self, pair, send};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
-use crate::tests::threads::{current, end_at, handle, wait_args, waits_for_thread};
+use crate::tests::threads::{
+    current, end_at, handle, wait_args, waits_for_process, waits_for_thread,
+};
 use crate::{console, objects};
 
 const READ: Rights = Rights::READ;
@@ -403,7 +406,7 @@ pub(super) fn changing_outputs(c: &mut Checks) {
             "wait",
             syscall::WAIT,
             [raw(running), FREE, 0, 0, 0],
-            |block| block == Block::Process,
+            waits_for_process,
         ),
         (
             "receive",
@@ -573,18 +576,17 @@ pub(super) fn one_endpoint(c: &mut Checks) {
     c.check("until the next one, and each gets another message")
         .equals((results, bytes), ([Ok(1); 2], [*b"x", *b"y"]));
 
-    // The result of `channel_wait` is only a hint.
+    // The result of `object_wait` is only a hint.
     let (writer, reader) = pair(&mut p, 64, 0);
-    let args = msg::wait_args(&mut p, reader, WaitCondition::Receive, FOREVER);
+    let args = msg::wait_args(reader, Conditions::READABLE, FOREVER);
     for sibling in &mut others {
-        sibling.post(syscall::CHANNEL_WAIT, args);
-        assert!(waits_in(sibling.slot, is_message), "channel_wait waits");
+        sibling.post(syscall::OBJECT_WAIT, args);
+        assert!(waits_in(sibling.slot, is_message), "object_wait waits");
     }
-    // The bytes lie apart from the entry of the waits.
     send(&mut p, writer, b"z", &[]).expect("send");
     let woken = others.each_mut().map(Sibling::finish);
-    c.check("one message ends both calls of channel_wait")
-        .equals(woken, [Ok(0); 2]);
+    c.check("one message ends both calls of object_wait")
+        .equals(woken, [msg::holds(Conditions::READABLE); 2]);
     for (sibling, page) in others.iter_mut().zip(PAGES) {
         let args = [raw(reader), page, 64, page + 128, 0, page + 256];
         sibling.post_six(syscall::CHANNEL_RECEIVE, args);
@@ -678,7 +680,10 @@ pub(super) fn closed_handles(c: &mut Checks) {
     let target = p.sibling();
     let mut copy = |source, rights| p.duplicate(source, rights).expect("duplicate");
     let (first, second) = (copy(old, READ), copy(old, READ));
-    let thread = copy(target.thread, READ);
+    let (thread, second_thread) = (copy(target.thread, READ), copy(target.thread, READ));
+    let other = current();
+    let access = handle_table::Access::new(ObjectKind::Process, READ);
+    let process = process::grant_in(p.process(), access, other.process()).expect("grant");
     // Only one handle of a new channel can read, so a copy that writes keeps
     // the endpoint.
     let [third, fourth] = [(); 2].map(|()| {
@@ -687,7 +692,7 @@ pub(super) fn closed_handles(c: &mut Checks) {
         end
     });
 
-    let calls: [HandleCall; 5] = [
+    let calls: [HandleCall; 7] = [
         (
             "receive",
             first,
@@ -704,11 +709,29 @@ pub(super) fn closed_handles(c: &mut Checks) {
             AxiomError::InvalidHandle,
         ),
         (
-            "channel_wait",
+            "object_wait at a channel",
             third,
-            |p, sibling, end| {
-                let args = msg::wait_args(p, end, WaitCondition::Receive, FOREVER);
-                sibling.post(syscall::CHANNEL_WAIT, args);
+            |_, sibling, end| {
+                let args = msg::wait_args(end, Conditions::READABLE, FOREVER);
+                sibling.post(syscall::OBJECT_WAIT, args);
+            },
+            AxiomError::InvalidHandle,
+        ),
+        (
+            "object_wait for a thread",
+            second_thread,
+            |_, sibling, thread| {
+                let args = msg::wait_args(thread, Conditions::SETTLED, FOREVER);
+                sibling.post(syscall::OBJECT_WAIT, args);
+            },
+            AxiomError::InvalidHandle,
+        ),
+        (
+            "object_wait for a process",
+            process,
+            |_, sibling, process| {
+                let args = msg::wait_args(process, Conditions::SETTLED, FOREVER);
+                sibling.post(syscall::OBJECT_WAIT, args);
             },
             AxiomError::InvalidHandle,
         ),
@@ -740,7 +763,8 @@ pub(super) fn closed_handles(c: &mut Checks) {
     ];
     for (name, handle, post, expected) in calls {
         post(&mut p, &mut sibling, handle);
-        let is_wait = |block| is_message(block) || waits_for_thread(block);
+        let is_wait =
+            |block| is_message(block) || waits_for_thread(block) || waits_for_process(block);
         let waits = waits_in(sibling.slot, is_wait);
         p.close(handle).expect("close");
         c.check(&format!("a handle that another thread closes ends {name}"))

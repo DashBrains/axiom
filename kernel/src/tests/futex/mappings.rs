@@ -1,7 +1,8 @@
 //! What a change of the mappings, a page that is absent, and the other waits of a
 //! program mean for a thread that waits for a word.
 
-use abi::channel::{FOREVER, WaitCondition};
+use abi::channel::FOREVER;
+use abi::conditions::Conditions;
 use abi::memory::{Permissions, UNMAP_TO_RESERVED};
 use abi::{AxiomError, syscall};
 use alloc::format;
@@ -188,8 +189,8 @@ pub(super) fn ignored(c: &mut Checks) {
         let (near, far) = msg::pair(&mut client.proxy, 16, 1);
         let mut other = client.proxy.sibling();
         client.proxy.close(other.thread).expect("close");
-        let args = msg::wait_args(&mut client.proxy, near, WaitCondition::Receive, FOREVER);
-        other.post(syscall::CHANNEL_WAIT, args);
+        let args = msg::wait_args(near, Conditions::READABLE, FOREVER);
+        other.post(syscall::OBJECT_WAIT, args);
         assert!(waits_for_message(other.slot), "the other thread waits");
         let (before, looks) = (waiter.rest(), scheduler::switch_ins(other.slot));
 
@@ -453,7 +454,7 @@ pub(super) fn beside(c: &mut Checks) {
     client.hooks().change(ELSEWHERE, PageChange::Leave);
     client.proxy.write(PATH_B, &raw(old).to_le_bytes());
     let is_message: fn(Block) -> bool = |block| matches!(block, Block::Message { .. });
-    let channel_wait = msg::wait_args(&mut client.proxy, near, WaitCondition::Receive, FOREVER);
+    let object_wait = msg::wait_args(near, Conditions::READABLE, FOREVER);
     let calls: [WaitingCall; 9] = [
         (WAIT, [FREE, OLD.into(), PRIVATE, FOREVER, 0], is_word),
         (WAIT, [FREE, OLD.into(), SHARED, FOREVER, 0], is_word),
@@ -467,7 +468,7 @@ pub(super) fn beside(c: &mut Checks) {
         ),
         (syscall::RECEIVE, [raw(old), DATA, 8, 0, 0], is_message),
         (syscall::WAIT_ANY, [PATH_B, 1, 1 << 20, 0, 0], is_message),
-        (syscall::CHANNEL_WAIT, channel_wait, is_message),
+        (syscall::OBJECT_WAIT, object_wait, is_message),
         (syscall::SLEEP, [1 << 20, 0, 0, 0, 0], |block| {
             matches!(block, Block::Until(_))
         }),

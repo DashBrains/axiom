@@ -97,7 +97,7 @@ saved place.
 
 ### One form for every wait
 
-Page waits, `receive`, `wait_any`, `channel_wait`, `channel_call`, `wait`, `thread_wait`,
+Page waits, `receive`, `wait_any`, `object_wait`, `channel_call`, `wait`, `thread_wait`,
 `device_wait`, `atomic_wait`, `sleep`, the console `read`, and the wait inside `close` use one loop.
 Each thread has one wake flag.
 
@@ -325,7 +325,7 @@ between two calls. Beyond the sections above, these places change:
 | A call knows only its process. Pages of a new object (`building`) are found through it. | Two threads overwrite each other's pages. | A call knows its thread. The pages stay on the kernel stack, which is part of the thread, and unwinding frees them. |
 | `wait` sleeps on the slot of the child. | The slot can get another thread. | It registers at the process object. |
 | Two threads wait at one endpoint. | One message arrives. | Both wake, and one gets it. A new call returns `Busy` to the other. An old one waits again. |
-| `wait_any` and `channel_wait` report an entry. | A sibling is faster. | The result is a hint. |
+| `wait_any` reports an entry, and `object_wait` conditions. | A sibling is faster. | The result is a hint. |
 | `spawn` starts the child, then inserts its handle. | The insert can fail while the child is live. | It inserts first. The start cannot fail, because the slot is reserved. |
 | The holder of the runtime's heap lock keeps it across system calls. | A sibling can occupy the CPU while the owner needs it. | A contender parks on the lock's private atomic word. |
 

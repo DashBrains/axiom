@@ -1398,8 +1398,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.11, this kernel has 1\.10$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.10$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.12, this kernel has 1\.11$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.11$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1439,8 +1439,8 @@ check_case() {
             ;;
         shm-negative)
             expect_status "$status_success"
-            expect_lines '^shm-negative: .* ok$' 60
-            expect_lines '^test shm-negative: 60 checks passed$' 1
+            expect_lines '^shm-negative: .* ok$' 52
+            expect_lines '^test shm-negative: 52 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg-call)
@@ -1450,9 +1450,9 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=82
+            local message_checks=98
             if [[ "$session" == msg-negative ]]; then
-                message_checks=107
+                message_checks=130
             fi
             expect_status "$status_success"
             expect_lines "^$session: .* ok$" "$message_checks"
@@ -1462,10 +1462,10 @@ check_case() {
         stop | last-close | fault-wait | threads | threads-negative | thread-program | tls | futex)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=115 ;;
+                stop) stop_checks=121 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
-                threads) stop_checks=129 ;;
+                threads) stop_checks=158 ;;
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
@@ -1795,15 +1795,15 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 68
-            expect_lines '^test udev-reset: 68 checks passed$' 1
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 21
-            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 4
+            expect_lines '^udev-reset: .* ok$' 77
+            expect_lines '^test udev-reset: 77 checks passed$' 1
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 23
+            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 5
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 46
-            expect_lines '^test udev-negative: 46 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 50
+            expect_lines '^test udev-negative: 50 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 6
             ;;

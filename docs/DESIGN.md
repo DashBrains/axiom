@@ -659,10 +659,11 @@ discards queued messages destined for the end. The kernel records the
 sender's process label in each message and reports the kind and rights of
 the received handles.
 
-`channel_wait` watches for messages, room, or loss of a new channel's
-reader on up to eight channels until a deadline. A message on a
-second channel can cancel a wait. A ready entry is a hint, so a later send can
-still find the queue full.
+`object_wait` waits for conditions of one object until a deadline: a message,
+room, or the loss of a new channel's reader, and the end of a process, of a
+thread, or of the reset of a device. It returns the watched conditions that
+hold. They are hints, so a later send can still find the queue full. No call
+waits for room on one channel and for a message on another one yet.
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.

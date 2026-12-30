@@ -143,6 +143,7 @@ mod memory;
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
+    feature = "test-shm-negative",
     feature = "test-threads"
 ))]
 mod msg;
