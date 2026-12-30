@@ -286,7 +286,7 @@ impl RawEntry {
 
 /// Where a new entry goes, and what it holds.
 struct NewEntry<'a> {
-    dir: u64,
+    dir_start: u32,
     name: &'a str,
     attr: u8,
     contents: Contents,
@@ -324,19 +324,45 @@ struct Child {
     is_directory: bool,
 }
 
-/// Locations of free slots found for a new entry.
-struct Slots {
-    locations: [u64; LFN_MAX_ENTRIES + 1],
+/// Locations of the long-name entries in front of a short entry, in disk order.
+struct LfnSlots {
+    locations: [u64; LFN_MAX_ENTRIES],
     count: usize,
 }
 
-impl Slots {
-    fn push(&mut self, location: u64) {
-        if let Some(slot) = self.locations.get_mut(self.count) {
-            *slot = location;
-            self.count += 1;
+impl LfnSlots {
+    const EMPTY: Self = Self {
+        locations: [0; LFN_MAX_ENTRIES],
+        count: 0,
+    };
+
+    fn copy_from(&mut self, slots: &[u64]) {
+        self.count = slots.len().min(self.locations.len());
+        if let (Some(dest), Some(src)) = (
+            self.locations.get_mut(..self.count),
+            slots.get(..self.count),
+        ) {
+            dest.copy_from_slice(src);
         }
     }
+
+    fn as_slice(&self) -> &[u64] {
+        self.locations.get(..self.count).unwrap_or(&[])
+    }
+}
+
+/// Parameters for looking up an entry that will be deleted.
+struct DeleteLookup<'a> {
+    start: u32,
+    name: &'a str,
+    exact: Option<&'a str>,
+}
+
+/// An entry and its long-name slots, borrowed by rename helpers.
+#[derive(Clone, Copy)]
+struct Deletable<'a> {
+    entry: &'a Entry,
+    lfn: &'a LfnSlots,
 }
 
 /// The clusters a structural check has visited, as a bitmap.
@@ -964,10 +990,32 @@ impl<D: Disk> Fat32<D> {
     /// The presented entry named `name` (ignoring ASCII case), if any.
     fn find(&self, start: u32, name: &str) -> Result<Option<Entry>, AxiomError> {
         let mut found = None;
-        self.scan(start, |entry| {
-            let hit = entry.name().eq_ignore_ascii_case(name.as_bytes());
+        self.scan(start, |visited| {
+            let hit = visited.name.eq_ignore_ascii_case(name.as_bytes());
             if hit {
-                found = Some(*entry);
+                found = Some(visited.entry);
+            }
+            hit
+        })?;
+        Ok(found)
+    }
+
+    /// As [`Fat32::find`], also recording the entry's long-name slots in `lfn`
+    /// and whether its exact name matches `lookup.exact` (if given).
+    fn find_for_delete(
+        &self,
+        lookup: DeleteLookup<'_>,
+        lfn: &mut LfnSlots,
+    ) -> Result<Option<(Entry, bool)>, AxiomError> {
+        let mut found = None;
+        self.scan(lookup.start, |visited| {
+            let hit = visited.name.eq_ignore_ascii_case(lookup.name.as_bytes());
+            if hit {
+                lfn.copy_from(visited.lfn);
+                let exact_match = lookup
+                    .exact
+                    .is_some_and(|want| visited.name == want.as_bytes());
+                found = Some((visited.entry, exact_match));
             }
             hit
         })?;
@@ -991,27 +1039,28 @@ impl<D: Disk> Fat32<D> {
         Ok(taken)
     }
 
-    /// Finds `need` consecutive free slots, growing the directory by a
+    /// Fills `out` with consecutive free slots, growing the directory by a
     /// zeroed cluster if needed (up to `MAX_DIRECTORY_BYTES`).
-    fn find_slots(&self, start: u32, need: usize) -> Result<Slots, AxiomError> {
-        let mut slots = Slots {
-            locations: [0; LFN_MAX_ENTRIES + 1],
-            count: 0,
-        };
-        if need > slots.locations.len() {
+    fn find_slots(&self, start: u32, out: &mut [u64]) -> Result<(), AxiomError> {
+        let need = out.len();
+        if need == 0 || need > LFN_MAX_ENTRIES + 1 {
             return Err(AxiomError::InvalidPath);
         }
 
+        let mut count = 0;
         let (last, seen) = self.for_each_slot(start, |location, raw| {
             if matches!(raw.first_byte(), 0 | DELETED) {
-                slots.push(location);
+                if let Some(slot) = out.get_mut(count) {
+                    *slot = location;
+                    count += 1;
+                }
             } else {
-                slots.count = 0;
+                count = 0;
             }
-            slots.count == need
+            count == need
         })?;
-        if slots.count == need {
-            return Ok(slots);
+        if count == need {
+            return Ok(());
         }
 
         // Grow: the run may continue from the old end into the new cluster.
@@ -1030,13 +1079,17 @@ impl<D: Disk> Fat32<D> {
 
         let first = self.geometry.cluster_sector(added);
         let mut slot = 0;
-        while slots.count < need {
+        while count < need {
             let sector = first + (slot / SLOTS_PER_SECTOR) as u64;
-            slots.push(slot_location(sector, slot % SLOTS_PER_SECTOR));
+            let Some(target) = out.get_mut(count) else {
+                return Err(AxiomError::InvalidPath);
+            };
+            *target = slot_location(sector, slot % SLOTS_PER_SECTOR);
+            count += 1;
             slot += 1;
         }
 
-        Ok(slots)
+        Ok(())
     }
 
     fn write_slot(&self, location: u64, raw: &RawEntry) -> Result<(), AxiomError> {
@@ -1066,21 +1119,13 @@ impl<D: Disk> Fat32<D> {
         Err(AxiomError::NoSpace)
     }
 
-    /// Adds the entry `new` to its directory, with a long name when it is
-    /// not an upper-case 8.3 name; returns the short entry's location.
-    /// `ignore` is an entry the new one replaces (a rename of itself).
+    /// Adds the entry `new` to its directory (whose first cluster, storable
+    /// name, and uniqueness were already checked before `begin`), with a long
+    /// name when it is not an upper-case 8.3 name; returns the short entry's
+    /// location. `ignore` is an entry the new one replaces (a rename of
+    /// itself).
     fn add_entry(&self, new: &NewEntry, ignore: Option<u64>) -> Result<u64, AxiomError> {
-        let start = self.directory(new.dir)?;
-        if !storable(new.name) {
-            return Err(AxiomError::InvalidPath);
-        }
-        if self
-            .find(start, new.name)?
-            .is_some_and(|existing| Some(existing.location) != ignore)
-        {
-            return Err(AxiomError::AlreadyExists);
-        }
-
+        let start = new.dir_start;
         let scope = NameScope { start, ignore };
         let (short, needs_long) = self.choose_short_name(scope, new.name)?;
         let mut units = [0u16; MAX_NAME];
@@ -1096,10 +1141,15 @@ impl<D: Disk> Fat32<D> {
             0
         };
 
-        let slots = self.find_slots(start, long_entries + 1)?;
+        const MAX_NEW_SLOTS: usize = MAX_NAME.div_ceil(LFN_UNITS) + 1;
+        let mut slots = [0u64; MAX_NEW_SLOTS];
+        let needed = slots
+            .get_mut(..long_entries + 1)
+            .ok_or(AxiomError::InvalidPath)?;
+        self.find_slots(start, needed)?;
+
         let sum = checksum(&short);
-        let (long_slots, rest) = slots
-            .locations
+        let (long_slots, rest) = needed
             .split_at_checked(long_entries)
             .ok_or(AxiomError::InvalidPath)?;
 
@@ -1120,11 +1170,11 @@ impl<D: Disk> Fat32<D> {
 
     /// Marks an entry deleted: the short entry first (which removes the
     /// name), then its long-name entries.
-    fn delete_entry(&self, entry: &Entry) -> Result<(), AxiomError> {
-        self.modify_slot(entry.location, RawEntry::mark_deleted)?;
+    fn delete_entry(&self, location: u64, lfn: &LfnSlots) -> Result<(), AxiomError> {
+        self.modify_slot(location, RawEntry::mark_deleted)?;
 
-        for &location in entry.lfn.iter().take(entry.lfn_count) {
-            self.modify_slot(location, RawEntry::mark_deleted)?;
+        for &lfn_location in lfn.as_slice() {
+            self.modify_slot(lfn_location, RawEntry::mark_deleted)?;
         }
         Ok(())
     }
@@ -1140,7 +1190,7 @@ impl<D: Disk> Fat32<D> {
 
         self.begin()?;
         let new = NewEntry {
-            dir,
+            dir_start: start,
             name,
             attr: ATTR_ARCHIVE,
             contents: Contents {
@@ -1186,7 +1236,7 @@ impl<D: Disk> Fat32<D> {
         })?;
 
         let new = NewEntry {
-            dir,
+            dir_start: start,
             name,
             attr: ATTR_DIRECTORY,
             contents: Contents {
@@ -1232,7 +1282,15 @@ impl<D: Disk> Fat32<D> {
     /// `unlink` (`kind` File) or `rmdir` (`kind` Directory).
     pub(crate) fn remove(&self, at: EntryName<'_>, kind: NodeKind) -> Result<(), AxiomError> {
         let start = self.directory(at.dir.to_raw())?;
-        let entry = self.find(start, at.name)?.ok_or(AxiomError::NotFound)?;
+        let mut lfn = LfnSlots::EMPTY;
+        let lookup = DeleteLookup {
+            start,
+            name: at.name,
+            exact: None,
+        };
+        let (entry, _) = self
+            .find_for_delete(lookup, &mut lfn)?
+            .ok_or(AxiomError::NotFound)?;
         match (entry.kind, kind) {
             (NodeKind::Directory, NodeKind::File) => return Err(AxiomError::IsDirectory),
             (NodeKind::File, NodeKind::Directory) => return Err(AxiomError::NotDirectory),
@@ -1257,7 +1315,7 @@ impl<D: Disk> Fat32<D> {
         };
 
         self.begin()?;
-        self.delete_entry(&entry)?;
+        self.delete_entry(entry.location, &lfn)?;
         if owns_chain {
             self.free_chain(entry.first_cluster)?;
         }
@@ -1316,8 +1374,14 @@ impl<D: Disk> Fat32<D> {
             to_start: self.directory(to.dir.to_raw())?,
             to_name: to.name,
         };
-        let source = self
-            .find(from_start, from.name)?
+        let mut source_lfn = LfnSlots::EMPTY;
+        let lookup = DeleteLookup {
+            start: from_start,
+            name: from.name,
+            exact: Some(to.name),
+        };
+        let (source, same_case) = self
+            .find_for_delete(lookup, &mut source_lfn)?
             .ok_or(AxiomError::NotFound)?;
         if !storable(to.name) {
             return Err(AxiomError::InvalidPath);
@@ -1329,15 +1393,19 @@ impl<D: Disk> Fat32<D> {
             self.validate_chain(source.location, &source)?;
         }
 
+        let deletable = Deletable {
+            entry: &source,
+            lfn: &source_lfn,
+        };
         match self.find(route.to_start, to.name)? {
             Some(target) if target.location == source.location => {
-                if source.name() == to.name.as_bytes() {
+                if same_case {
                     return Ok(());
                 }
-                self.rename_in_place(&route, &source)?;
+                self.rename_in_place(&route, deletable)?;
             }
-            Some(target) => self.replace_file(&source, &target)?,
-            None => self.relocate(&route, &source)?,
+            Some(target) => self.replace_file(deletable, &target)?,
+            None => self.relocate(&route, deletable)?,
         }
 
         self.chains_changed();
@@ -1345,23 +1413,23 @@ impl<D: Disk> Fat32<D> {
     }
 
     /// A change of case: writes the new name, then drops the old.
-    fn rename_in_place(&self, route: &Move, source: &Entry) -> Result<(), AxiomError> {
+    fn rename_in_place(&self, route: &Move, source: Deletable<'_>) -> Result<(), AxiomError> {
         self.begin()?;
         let new = NewEntry {
-            dir: route.to_dir,
+            dir_start: route.to_start,
             name: route.to_name,
-            attr: source.attr,
-            contents: source.contents(),
+            attr: source.entry.attr,
+            contents: source.entry.contents(),
         };
-        self.add_entry(&new, Some(source.location))?;
-        self.delete_entry(source)
+        self.add_entry(&new, Some(source.entry.location))?;
+        self.delete_entry(source.entry.location, source.lfn)
     }
 
     /// Renames a file onto an existing file: the target name switches to
     /// the source's contents in one sector write, then the source name and
     /// the old contents go.
-    fn replace_file(&self, source: &Entry, target: &Entry) -> Result<(), AxiomError> {
-        match (source.kind, target.kind) {
+    fn replace_file(&self, source: Deletable<'_>, target: &Entry) -> Result<(), AxiomError> {
+        match (source.entry.kind, target.kind) {
             (NodeKind::File, NodeKind::File) => {}
             (NodeKind::File, NodeKind::Directory) => return Err(AxiomError::IsDirectory),
             (NodeKind::Directory, NodeKind::File | NodeKind::Directory) => {
@@ -1374,8 +1442,8 @@ impl<D: Disk> Fat32<D> {
         self.validate_chain(target.location, target)?;
 
         self.begin()?;
-        self.update_entry(target.location, source.contents())?;
-        self.delete_entry(source)?;
+        self.update_entry(target.location, source.entry.contents())?;
+        self.delete_entry(source.entry.location, source.lfn)?;
         if target.size > 0 {
             self.free_chain(target.first_cluster)?;
         }
@@ -1384,15 +1452,15 @@ impl<D: Disk> Fat32<D> {
 
     /// Renames to a name that is free: adds the new entry, then deletes the
     /// old, and a moved directory's `..` is updated last.
-    fn relocate(&self, route: &Move, source: &Entry) -> Result<(), AxiomError> {
+    fn relocate(&self, route: &Move, source: Deletable<'_>) -> Result<(), AxiomError> {
         let moves_directory =
-            source.kind == NodeKind::Directory && route.from_start != route.to_start;
-        if moves_directory && self.within(route.to_start, source.first_cluster)? {
+            source.entry.kind == NodeKind::Directory && route.from_start != route.to_start;
+        if moves_directory && self.within(route.to_start, source.entry.first_cluster)? {
             return Err(AxiomError::InvalidArgument);
         }
         let dot_dot_slot = if moves_directory {
             let (slot, _) = self
-                .dot_dot(source.first_cluster)?
+                .dot_dot(source.entry.first_cluster)?
                 .ok_or(AxiomError::Corrupted)?;
             Some(slot)
         } else {
@@ -1401,13 +1469,13 @@ impl<D: Disk> Fat32<D> {
 
         self.begin()?;
         let new = NewEntry {
-            dir: route.to_dir,
+            dir_start: route.to_start,
             name: route.to_name,
-            attr: source.attr,
-            contents: source.contents(),
+            attr: source.entry.attr,
+            contents: source.entry.contents(),
         };
         self.add_entry(&new, None)?;
-        self.delete_entry(source)?;
+        self.delete_entry(source.entry.location, source.lfn)?;
 
         let Some(slot) = dot_dot_slot else {
             return Ok(());
@@ -1417,7 +1485,7 @@ impl<D: Disk> Fat32<D> {
         } else {
             route.to_start
         };
-        let sector = self.geometry.cluster_sector(source.first_cluster);
+        let sector = self.geometry.cluster_sector(source.entry.first_cluster);
         self.modify_slot(slot_location(sector, slot), |raw| {
             raw.set_first_cluster(parent);
         })

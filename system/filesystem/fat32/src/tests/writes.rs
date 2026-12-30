@@ -777,3 +777,96 @@ fn a_read_failure_degrades_only_after_the_operation_changed_something() {
     assert_eq!(fs.sync(), Err(AxiomError::Io));
     assert_eq!(rig.mount().mode(), Mode::ReadOnlyUnclean);
 }
+
+#[test]
+fn rename_grows_destination_directory_and_cleans_source_lfn() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let root = fs.root();
+
+    // A fresh directory starts with one cluster (16 slots: `.`, `..`, and 14 free).
+    fs.mkdir(root, "full-dir").unwrap();
+    let full_dir = node(&fs, "full-dir").unwrap();
+    for index in 0..14u8 {
+        let name = format!("F{index:02}.TXT");
+        fs.create(full_dir, &name).unwrap();
+    }
+
+    // Put a long-named file in a separate directory so its LFN slots can be verified removed.
+    fs.mkdir(root, "src-dir").unwrap();
+    let src_dir = node(&fs, "src-dir").unwrap();
+    put(
+        &mut fs,
+        "src-dir/a long source file name.txt",
+        b"moved data",
+    )
+    .unwrap();
+
+    let free_before = fs.free_clusters().unwrap();
+    fs.rename(
+        EntryName::new(src_dir, "a long source file name.txt"),
+        EntryName::new(full_dir, "a long destination file name.txt"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs.free_clusters().unwrap(),
+        free_before - 1,
+        "renaming into a full directory allocates one new directory cluster"
+    );
+    assert_eq!(
+        contents(&fs, "full-dir/a long destination file name.txt").unwrap(),
+        b"moved data"
+    );
+    assert_eq!(
+        node(&fs, "src-dir/a long source file name.txt"),
+        Err(AxiomError::NotFound)
+    );
+
+    // Every slot of the source entry (short and long-name) was marked deleted.
+    let at = entry_offset_rw(&fs, "src-dir");
+    let first = {
+        let image = rig.image.borrow();
+        first_cluster(&image, at)
+    };
+    let sector = byte_offset(fs.geometry().cluster_sector(first));
+    for slot in rig.image.borrow()[sector..sector + SECTOR_SIZE].chunks(32) {
+        assert!(
+            matches!(slot[0], 0 | 0xe5 | b'.'),
+            "a live slot is left after rename: {slot:?}"
+        );
+    }
+
+    healthy(&fs);
+    fs.sync().unwrap();
+    assert_eq!(
+        rig.fatfs_read("full-dir/a long destination file name.txt")
+            .unwrap(),
+        b"moved data"
+    );
+    assert!(rig.fatfs_names("src-dir").is_empty());
+
+    // When no free cluster remains, renaming into a full directory fails with NoSpace
+    // and leaves the source intact.
+    let tight = Rig::new(nearly_full(1));
+    let mut fs = tight.mount();
+    let root = fs.root();
+    fs.mkdir(root, "tight").unwrap(); // takes the only free cluster
+    assert_eq!(fs.free_clusters().unwrap(), 0);
+    let tight_dir = node(&fs, "tight").unwrap();
+    for index in 0..14u8 {
+        fs.create(tight_dir, &format!("T{index:02}.TXT")).unwrap();
+    }
+    assert_eq!(
+        fs.rename(
+            EntryName::new(root, "hello.txt"),
+            EntryName::new(tight_dir, "a long target name.txt"),
+        ),
+        Err(AxiomError::NoSpace)
+    );
+    assert_eq!(
+        contents(&fs, "hello.txt").unwrap(),
+        b"hello from the data disk\n"
+    );
+    healthy(&fs);
+}
