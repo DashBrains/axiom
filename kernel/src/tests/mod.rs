@@ -36,7 +36,8 @@ mod block;
     feature = "test-msg-negative",
     feature = "test-tcp",
     feature = "test-user-copy",
-    feature = "test-user-negative"
+    feature = "test-user-negative",
+    feature = "thread-hooks"
 ))]
 mod checks;
 #[cfg(feature = "test-clock")]
@@ -53,6 +54,8 @@ mod elf_malformed;
 mod fat;
 #[cfg(feature = "test-fat-write")]
 mod fat_write;
+#[cfg(feature = "test-fault-wait")]
+mod fault_wait;
 #[cfg(feature = "test-fpu-preempt")]
 mod fpu_preempt;
 #[cfg(feature = "test-fs")]
@@ -71,7 +74,13 @@ mod https;
 mod input;
 #[cfg(feature = "test-ipc")]
 mod ipc;
-#[cfg(any(feature = "test-mem-objects", feature = "test-mem-negative"))]
+#[cfg(feature = "test-last-close")]
+mod last_close;
+#[cfg(any(
+    feature = "test-mem-objects",
+    feature = "test-mem-negative",
+    feature = "thread-hooks"
+))]
 mod mem_client;
 #[cfg(feature = "test-mem-negative")]
 mod mem_negative;
@@ -134,6 +143,8 @@ mod shm;
 mod shm_negative;
 #[cfg(feature = "test-spawn")]
 mod spawn;
+#[cfg(feature = "test-stop")]
+mod stop;
 #[cfg(feature = "test-tcp")]
 mod tcp;
 #[cfg(feature = "test-timer")]
@@ -306,7 +317,10 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-shm") as usize
     + cfg!(feature = "test-shm-negative") as usize
     + cfg!(feature = "test-msg") as usize
-    + cfg!(feature = "test-msg-negative") as usize;
+    + cfg!(feature = "test-msg-negative") as usize
+    + cfg!(feature = "test-stop") as usize
+    + cfg!(feature = "test-last-close") as usize
+    + cfg!(feature = "test-fault-wait") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -427,6 +441,12 @@ fn run_selected_case(acpi_root: Option<u64>) {
     msg::run();
     #[cfg(feature = "test-msg-negative")]
     msg_negative::run();
+    #[cfg(feature = "test-stop")]
+    stop::run();
+    #[cfg(feature = "test-last-close")]
+    last_close::run();
+    #[cfg(feature = "test-fault-wait")]
+    fault_wait::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

@@ -21,9 +21,9 @@ use crate::arch::FaultClass;
 use crate::arch::testing;
 use crate::arch::testing::programs::Program;
 use crate::console::println;
-use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::usermode::{self, UserContext};
+use crate::process::{self, UserReturn};
 use crate::scheduler::clock;
 use crate::scheduler::task::{Executor, Task, TaskContext};
 use crate::scheduler::{self, Block, ThreadState};
@@ -243,20 +243,20 @@ fn console_reader_keeps_input() {
         )
         .expect("start reader");
     let slot = reader.slot().expect("slot");
-    assert!(!scheduler::console_input_claimed());
+    assert!(!process::console_input_claimed());
     wait_until(|| scheduler::state(slot) == ThreadState::Blocked(Block::Input));
-    assert!(scheduler::console_input_claimed());
+    assert!(process::console_input_claimed());
     crate::console::inject_input(b"ab");
-    wait_until(|| matches!(scheduler::state(slot), ThreadState::Finished(_)));
+    wait_until(|| scheduler::state(slot) == ThreadState::Free);
     assert!(
-        scheduler::console_input_claimed(),
+        process::console_input_claimed(),
         "a reader that is not waiting in read still owns the input"
     );
     assert_eq!(
         reader.try_wait(),
         Ok(Some(UserReturn::Exited(syscall::STATUS_OK)))
     );
-    assert!(!scheduler::console_input_claimed(), "reaping releases it");
+    assert!(!process::console_input_claimed(), "reaping releases it");
 }
 
 /// Runs a program that makes one `read` on a console handle holding `rights`.

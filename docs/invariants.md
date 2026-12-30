@@ -154,11 +154,11 @@ cited below.
   None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
   deadlock on memory state held by the code they interrupted. IRQ handlers are
   stricter still (I1).
-- **A6 — Lock order.** The release list lock precedes `OBJECTS` and the
-  locks taken by finalizers. Finalizers do not yield. An address space
-  releases only leaf memory objects, which need no release list.
-  `OBJECTS` (the object arena and kernel handle table),
-  then `MEMORY`, then the heap lock or the console lock. Code holding `MEMORY`
+- **A6 — Lock order.** `OBJECTS` (the object arena and kernel handle table),
+  then `MEMORY`, then the heap lock or the console lock. The locks of the
+  scheduler, the kernel stack pool, and the reaper's list may be taken under
+  `OBJECTS`, and no lock is taken under them. The list of references to
+  release is a local value and has no lock (X2). Code holding `MEMORY`
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
@@ -168,8 +168,8 @@ cited below.
   because the disk can be slow. A round of a system call (U7) holds `OBJECTS`
   and takes `MEMORY`, the console lock, or `NET` for one step at a time. A
   change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
-  page tables (G4). Channel wakeups and page wakeups are atomics set under
-  `OBJECTS`, so the scheduler lock never needs `OBJECTS` (X3, S6). The device
+  page tables (G4). Wakes and marks are set under `OBJECTS`, and the scheduler
+  never takes `OBJECTS` itself (X3, S6). The device
   locks come first in their own chain: `PCI` (configuration space), then
   `MEMORY` (mapping BARs and DMA pages at probe time, and the MSI-X table and
   pending bits during message setup). `BLOCK` (the driver) is taken alone,
@@ -264,7 +264,7 @@ cited below.
     new thread is back in its own code. The scheduler lock covers the first
     step only.
     1. Choose the new thread and set both states.
-    2. `FXSAVE64`, if the old thread is a user thread that has not finished.
+    2. `FXSAVE64`, if the old thread is a user thread that has not stopped.
     3. `FNINIT`, and directly after it `FXRSTOR64`, if the new one is a user
        thread. This also applies after the kernel thread.
     4. For the same thread, load 0 into `ds`, `es`, `fs`, and `gs`, and then
@@ -307,10 +307,12 @@ cited below.
   After that, the COM1 handler produces all input. The shell task and the
   `read` syscall consume through `console::try_read_byte`; they never run
   concurrently (neither is preempted), so the ring needs no lock. Once a
-  user thread has blocked in a console `read`, it owns the input until it is
-  reaped or killed, and the shell reads nothing meanwhile (ADR 0012, as
-  amended in M11). The kernel shell's `usermode` child is its foreground job
-  and owns the input from the moment it starts until it is reaped, and a
+  user thread has parked in a console `read`, its process owns the input, and
+  the shell reads nothing meanwhile (ADR 0012, ADR 0059). The claim ends when a
+  `wait` has reported the end of the process, when the process is destroyed, or
+  when it loses its last console handle with `READ`. The kernel shell's
+  `usermode` child is its foreground job
+  and owns the input from the moment it starts until its end is reported, and a
   shell handles at most one line per poll, so a line typed after `usermode
   sh` never reaches the kernel shell (M12). Checked by the `input` case, and
   deterministically by the `sched` case (the claim outlives the `read`) and
@@ -484,24 +486,26 @@ the `abi`/`handle-table` host tests check these rules.
   - Checked by the `user-copy` case, which makes pages absent, removes them,
     and changes their access between the rounds of each kind of call.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
-  saved frame ends the running thread through `scheduler::finish_current`
-  with the fault as its result (no allocation; no lock is held, S2), and
-  switches away. The same exceptions from CPL 0 stay fatal, and a double
-  fault is always fatal.
-- **U9 — Teardown runs in task context.** When a process is destroyed (its last
-  reference released), its handle table is closed entry by entry (releasing
-  each reference), and its address space and thread lose their references. The
-  address space's tables are freed after CR3 has left it, then its mappings
-  give back their objects, and the thread's ring-0 stack slot returns to the
-  pool. All of it runs on the kernel thread, after the dying thread has
-  switched away for good (S4), never inside an exception handler. A thread that
-  is ended while it waits never returns to its kernel stack, so nothing there
-  is dropped. A system call therefore keeps no reference, pin, promise, or heap
-  memory on its stack while it gives up the CPU. File calls give back their
-  reference before the round that can wait for the output page. The pages of an
-  object that is still being cleared belong to the thread object meanwhile. A
-  prepared change belongs to the address space (G4). Checked by the `user-copy`
-  and `mem-objects` cases, which kill threads at these points.
+  saved frame ends the process, with the fault as its result
+  (`process::contain_fault`). The handler marks the thread in a hold of
+  `OBJECTS`. It allocates nothing, and the thread stops before it would return
+  to its program (S4). The same exceptions from CPL 0 stay fatal, and a double
+  fault is always fatal. One page fault does not end the process: the access is
+  in a range that is changing, and the permissions after that change allow it.
+  Then the thread waits for the end of this one change, on its own kernel stack
+  and without a lock, and repeats the instruction. A later change of the same
+  range cannot hide a fault, because the thread waits for a change by its number.
+  Checked by the `fault-wait` case.
+- **U9 — A thread that has to stop unwinds.** The end of a process only marks
+  its threads. A marked thread leaves every wait, and each call that it is in
+  returns `CallError::Ended` upward and gives back what it holds: references,
+  pins, heap memory, promised frames, and registrations. Such values may
+  therefore live on the kernel stack while a call gives up the CPU. A change of
+  a mapping whose range is marked is not given up. Its thread finishes it first
+  (G4). The thread then stops at the return to user mode (S4). Its program never
+  sees the result of the call. Checked by the `stop` case, which ends a program
+  in every kind of wait and between the groups of each change, and compares
+  frames, objects, handles, stacks, and heap memory with the start.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
@@ -539,28 +543,32 @@ Established in M9 (ADR 0011). The `object-arena` host tests and the `process`
 and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
-  process), each process's reference to its address space and thread, and each
+  process), a process's reference to its address space and to each created or
+  live thread, a live thread's reference to its process, and each
   mapping of a memory object owns exactly one arena reference. A queued
   handle also owns one reference. A move changes the holder of that same
   reference. An unmap or a
   protect that splits a mapping takes one more for each new part. Creating or
   duplicating a holder takes a reference, and closing or destroying it drops the
-  reference.
+  reference. A process and its live threads hold each other. Every end of a
+  process marks its threads, and a stopped thread holds nothing, so that circle
+  always opens.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
   generation would wrap is retired.
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
-  - a process closes its handles and drops its address space and thread;
   - an address space frees its page tables, and then releases the object of
     each mapping;
   - a memory object frees its frames;
-  - a thread returns its stack slot;
   - an open-file description or directory unpins its node (V3);
   - a destroyed legacy endpoint releases the handles in its queue.
     Losing a new endpoint's reader detaches its queue for release,
     even if other handles keep the endpoint alive (X2).
+
+  A process is not destroyed this way. The reaper takes it apart in steps, and
+  each step ends with at most one release outside the lock (O7).
 
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
@@ -573,20 +581,39 @@ and `handles` QEMU cases check these rules.
   under the lock, which frees only the heap memory of its two empty queues (A6).
   The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail if the
   pages of an object ever go while the lock is held.
-
-  A bounded worklist in kernel storage follows process and channel
-  ownership chains. Overflow breaks a kernel invariant and panics.
-  Address space destruction releases leaf memory objects directly.
 - **O4 — A process is reachable only through handles.** Its kernel handle
   (READ to start or wait, ADMIN to configure or delegate), a user parent's
-  handle (READ only: wait; ADR 0015), and, while its thread runs, the
+  handle (READ only: wait; ADR 0015), and, for its live threads, the
   `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
   running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
+  Outside a hold of `OBJECTS`, the references to a process are its handles and
+  its live threads. So the release of a handle finds in the same hold whether it
+  was the last one. If it was, the process ends.
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
-  the new process on success, or released on failure. This holds for the
-  user `spawn` syscall too, including a failure to insert the parent's
-  handle after the child was started (it is destroyed before it runs).
+  the new process on success, or released on failure. The user `spawn` syscall
+  inserts the parent's handle before it starts the child. If there is no room
+  for the handle, the child never runs, and the call returns after the child is
+  gone.
+- **O6 — A process ends once.** `process::end` is the only way. It stores the
+  first result, marks the live threads, and allocates nothing, so it works with
+  every table full. The end is visible to `wait` when the last thread has
+  stopped. The first reason to stop stays with each thread.
+- **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
+  off their processes and destroys processes without threads and handles
+  (`objects::reaper`).
+  - It releases at most one reference in each step and lets user threads run
+    after each tick. It allocates nothing and needs no free slot of any table.
+  - No handle of a process closes before its last thread has stopped, except the
+    channel rights that ADR 0046 withdraws in the hold that stops it.
+  - A `close` of the last handle to a process returns when that process is gone,
+    with each process whose last handle went with it. Then their slots, objects,
+    frames, pins, and channel ends are free. A failed `spawn` waits in the same
+    way.
+  - A process that another one dropped has a link to it. The links form a tree,
+    because the kernel makes none that would close a circle. A closer that ends
+    during its wait leaves the link, and the reaper goes on.
+  - Checked by the `last-close` case.
 
 ## Memory objects and address spaces
 
@@ -619,22 +646,29 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   which has `READ` and `WRITE` alone.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
   - In one hold of `OBJECTS` the kernel checks the whole range, takes the
-    records, references, and page tables it needs, and marks the range.
+    records, references, and page tables it needs, and marks the range. The mark
+    has a number and the permissions after the change, which are none for an
+    unmap.
   - It then changes at most 512 page-table entries in each hold. An unmap makes
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
     and the one to extend for several CPUs.
   - A protect never goes above the maximum of a mapping, and never makes a page
-    writable and executable. For each group it takes the lost access away, makes
-    every CPU forget the old translations, prepares pages that become executable
-    (`arch::synchronize_code`), and only then gives the new access. The record
+    writable and executable. It passes over the range up to two times. The first
+    pass takes the lost access away and makes every CPU forget the old
+    translations. The second one prepares pages that become executable
+    (`arch::synchronize_code`) and gives the new access. A pass with nothing to
+    do is left out. So no page of the range is executable while another one can
+    still be written through it. The record
     shows the old permissions until the whole range has the new ones.
   - An unmap gives back its objects only when all its entries are gone. The
     last step removes the mark and wakes the calls that wait for the range.
-  - Until then, every other call that touches the range waits (U7).
+  - Until then, every other call that touches the range waits (U7), and so does a
+    page fault whose access is allowed after the change (U8).
   - The table and the page tables hold everything that a half-finished change
-    owns. If its thread is ended, the address space goes with it, and its
-    teardown frees all of it (U9).
+    owns. The thread that runs a change finishes it before it stops, also if its
+    process has ended (U9).
+  - Checked by the `stop` and `fault-wait` cases.
 - **G5 — Page tables stay until the address space goes.** An unmap leaves empty
   page tables in place, at most 515 for each address space.
 - **G6 — The cache mode belongs to the object.** Every object has the normal mode.
@@ -658,47 +692,59 @@ rules.
   `yield`, `sleep`, a syscall that waits for an event or for an absent page,
   a syscall between two groups of the pages it clears, maps, protects, or unmaps
   (G2, G4),
-  `exit`, a contained fault,
-  timer preemption of ring 3, and the kernel thread's idle step or kernel
-  waits. None of these holds a spin lock; the scheduler's own lock is
+  a page fault that waits for a change (U8), the stop of a thread at its return
+  to user mode (S4), timer preemption of ring 3, and the kernel thread's idle
+  step or kernel waits. None of these holds a spin lock; the scheduler's own lock is
   released before the switch saves or loads anything (I7), and switches run
   with interrupts disabled. On one CPU, every lock is therefore deadlock-free.
-  A resumed syscall performs only its own work. Fault cleanup releases
-  channels from the kernel thread or at the start of a fresh syscall.
+  A resumed syscall performs only its own work. All work for a stopped thread or
+  an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle reaches it: it waits at most one
   tick per ready user thread. It runs user
-  threads only from its idle step and kernel waits.
-- **S4 — A finished thread never runs again, and never frees its own
-  stack.** `exit` and contained faults mark the thread `Finished` and switch
-  away from its ring-0 stack. The kernel thread reaps the result
-  (`try_wait`), and the stack slot returns to the pool when the process is
-  destroyed.
-- **S5 — Kill removes before release.** Destroying a process takes its thread
-  out of the scheduler before its address space and stack are released, so
-  a removed thread is never switched in, and CR3 never points at a destroyed
+  threads only from its idle step and kernel waits. The reaper runs in the same
+  turn, after the user threads, and gives them the CPU again after a tick.
+- **S4 — A thread stops in one place, and never frees its own stack.** Whatever
+  ends a thread only sets its mark. `scheduler::stop_if_marked` runs with
+  interrupts masked before each entry to user mode: the first one, the end of
+  each system call, the end of a page fault that waited, and a timer interrupt
+  that switched threads. With a mark, the thread stores its exit record in its
+  slot, becomes `Stopped`, and switches away for good without saving its vector
+  state. It holds nothing but its stack by then (U9). The reaper frees the slot
+  and the stack from the kernel thread (O7). The other interrupt handlers need no
+  check on one CPU: only other threads can mark a thread in user mode, and they
+  run only after a switch.
+- **S5 — A process is destroyed after its threads have stopped.** Losing the last
+  handle marks the threads. The address space and the handles go only when no
+  thread is left, so CR3 never points at a destroyed
   address space. Checked by the `sched` case (kills of a runnable spinner and
-  of a blocked sleeper return every count to baseline).
-- **S6 — Blocked threads are not scheduled.** A thread blocked on input, a
-  deadline, or a child (`wait`) is skipped until its condition holds (for a
-  child: its thread has finished, or its slot was freed, which the waiter
-  rechecks). The scheduler re-checks the
-  condition whenever it looks for the next thread, so a wake cannot be lost.
-  A channel receiver (`Block::Message`, M17) waits for its slot's wake
-  flag, which it clears before registering on its endpoint, so a wake
-  between its check and its block is kept (X3).
-  A system call that finds a page absent (`Block::Page`) registers its address
-  space in the same hold of `OBJECTS`. An arriving page, a changed mapping, or
-  a closed handle in that address space ends the wait, so an event between
-  the check and the block is kept too (U7). The deadline of the call is part of
-  the registration. The scheduler ends the wait when it passes. A thread that
-  was woken in time, but runs again only after its deadline, has timed out too:
-  the wake does not say which page arrived.
-  Checked by the `sched` case (a sleeper beside a spinner), the `input`
-  case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
+  of a blocked sleeper return every count to baseline) and by the `stop` case.
+- **S6 — Every wait has one form, and blocked threads are not scheduled.**
+  A thread waits only in the loop of `objects::wait`, or for a tick in `sleep`.
+  - A round runs in one hold of `OBJECTS`. It removes the thread's earlier
+    registrations. Then it checks the mark, the handles, whether the call can
+    finish, and the deadline, in this order. If the call has to wait, the same
+    hold registers the thread at each object that can end the wait. Every way out
+    removes the registrations.
+  - A registration names an object and not a handle, so it goes away even if the
+    handle was closed meanwhile. A process or an address space that is gone has
+    no registrations.
+  - The thread parks without a lock (`Block`). It goes on if it was woken, if it
+    is marked, or if the condition of its `Block` holds: input is there, or the
+    tick has come. The scheduler looks at all three whenever it chooses the next
+    thread, so an event between the check and the park is kept.
+  - A wake says only that something changed. The next round decides. So a wake
+    does not end `sleep`, and `wait_any` with a network device looks at the
+    device each tick without a deadline of its own.
+  - After a wait for a page, a passed deadline ends the call, even if the wake
+    came in time, because the wake does not say which page arrived (U7).
+  - Checked by the `sched` case (a sleeper beside a spinner), the `input`
+    case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
+    `stop` case (registrations, early wakes, and events just before the park).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack, each with
   a save area of 512 bytes) plus the
-  kernel thread, in fixed arrays; no scheduler path allocates.
+  kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
+  `u64`, holds each set of slots.
 
 ## Files
 
@@ -872,12 +918,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
-  - A full new queue owns 32 references. One object releases at most 32
-    children, or 18 for a process. A queue detached from a surviving end
-    can also release 32. The depth-first list holds 230 references. It
-    allows 32 starting references, an increase of 17 for each of eight
-    process tables, and an increase of 31 for each of two nested queues.
-    The one-level nesting rule bounds queue release chains (X5).
+  - The list of a release holds 63 references. It starts with one. An endpoint
+    adds the handles of its queue, 32 at most, and an endpoint in that queue
+    has none in its own (X5). A reference leaves the list before those it held
+    join. So 31 of the first queue can wait beside 32 of a second one. A process
+    is never on this list, because only handle tables name it, and its teardown
+    releases one handle in each step (O7).
   - Queued payloads on new channels share a 1 MiB allowance. Send reserves
     the allocator's rounded size before allocating. Empty messages have
     no charge. Receipt and queue discard return the charge exactly once.
@@ -886,7 +932,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - Enqueue and loss of the peer's last writer wake receivers. Dequeue
     wakes senders. Loss of the reader wakes senders and waits for that
     loss. For old channels the last reference still determines both
-    kinds of closure. The kernel sets the flags under `OBJECTS`. The
+    kinds of closure. An endpoint that is destroyed also wakes the threads that
+    registered at itself. The kernel sets the wakes under `OBJECTS`. The
     scheduler only reads and clears them (A6).
   - A channel wait rechecks handles and readiness after every wake. Close
     and move wake a wait on an invalidated handle.
@@ -908,8 +955,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   `wait_any` checks up to eight channels or network devices for receive.
   `channel_wait` checks up to eight channels for receive, send, or loss of
   an endpoint's reader. All entries are validated before readiness is
-  returned. The thread registers and checks readiness under `OBJECTS`.
-  It wakes on a relevant flag or at its deadline. `wait_any` polls a
+  returned. The thread checks readiness and registers in one hold of `OBJECTS`
+  (S6). It wakes on a relevant change or at its deadline. `wait_any` polls a
   network device at intervals of at most one tick. Neither call consumes
   a message or reserves queue space. Its deadline also bounds a wait for
   an absent entry page (U7).
@@ -927,10 +974,10 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   wrong-direction message. It answers correlated requests with invalid
   fields or handles with `BadRequest` and releases refused handles.
   [ADR 0043](adr/0043-service-message-format.md) defines the format.
-- **X9 — `channel_wait` registers before checking readiness.** The kernel
+- **X9 — `channel_wait` checks and registers in one hold.** The kernel
   copies up to eight entries and validates every handle and condition before it
   registers. It watches its own queue to receive and the peer's queue to send.
-  Registration and the check share the object lock. The scheduler keeps a
+  The scheduler keeps a
   wake that arrives between unlocking and parking. Each retry checks the
   saved entries against the current table and uses the original deadline.
   The `shm`, `shm-negative`, and `user-copy` cases exercise this rule.
@@ -964,9 +1011,9 @@ cases check these rules.
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
   on, and no process can hold a handle to itself or its ancestors. Closing
-  it, or destroying the parent (which closes the parent's table), destroys
-  the child and removes its thread from the scheduler (S5), releasing any
-  console claim.
+  it ends the child, and `close` returns when the child is gone (O7).
+  Destroying the parent closes the parent's table, which ends the child in the
+  same way. The end releases any console claim.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use

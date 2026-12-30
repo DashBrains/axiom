@@ -14,7 +14,9 @@
 //! | `console::receive_interrupt`, then `scheduler::task::wake` | Serial IRQ | IRQs masked |
 //! | `scheduler::task::wake` | Bound device message IRQ | IRQs masked |
 //! | `syscall::handle` | System call entry from user mode | IRQs enabled, on the thread's kernel stack |
-//! | `scheduler::finish_current` | Fault taken in user mode | IRQs masked, no lock held |
+//! | `process::page_fault` | Page fault taken in user mode | IRQs enabled, on the thread's kernel stack |
+//! | `process::contain_fault` | Any other fault taken in user mode | IRQs masked, no lock held |
+//! | `scheduler::stop_if_marked` | Every entry to user mode, directly before it | IRQs masked, no lock held |
 //! | `console::force_write_fmt`, or a panic | Fault taken in the kernel | Any |
 //!
 //! The initial ARM64 kernel uses only emergency serial, exception and test

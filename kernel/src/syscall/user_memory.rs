@@ -24,12 +24,12 @@ use abi::{AxiomError, syscall, user};
 use mapping_table::Span;
 use object_arena::ObjectId;
 
-use super::with_own_handles;
 use crate::arch::paging::{UserAccess, UserAddress};
 use crate::memory;
+use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
 use crate::objects::{ObjectArena, ProcessHandles, arena_error};
 use crate::process;
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{Block, clock};
 
 /// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
@@ -37,9 +37,6 @@ use crate::scheduler::{self, Block, clock};
     reason = "the bound is 1024 bytes, which fits any usize"
 )]
 pub(super) const MAX_COPY: usize = syscall::MAX_WRITE_LEN as usize;
-
-/// No deadline for a wait.
-pub(super) const NEVER: u64 = u64::MAX;
 
 /// What a call may do with the memory a [`UserBuffer`] names.
 pub(super) trait Direction {
@@ -145,9 +142,10 @@ impl<D: Direction> UserBuffer<D> {
 pub(super) enum Stop {
     /// The call fails.
     Failed(AxiomError),
-    /// A page is absent. The wait for it is registered.
+    /// A page is absent. The caller waits for a change of its address space.
     AbsentPage,
-    /// The call waits for an event before it goes on.
+    /// The call waits for an event. The round has registered for it with
+    /// [`Wait::register`], unless it is input or a time.
     Event(Block),
 }
 
@@ -163,6 +161,8 @@ pub(super) struct Round<'a> {
     pub(super) arena: &'a mut ObjectArena,
     /// The caller's own handle table.
     pub(super) handles: &'a mut ProcessHandles,
+    /// Where the round registers before it returns [`Stop::Event`].
+    pub(super) wait: &'a mut Wait,
     pub(super) memory: UserMemory,
 }
 
@@ -223,10 +223,10 @@ impl UserMemory {
     }
 
     /// Permission to copy, if every page of the buffers checked so far is
-    /// present. Otherwise registers the running thread as waiting for a page,
-    /// in the same hold as the check, so no event is lost (S6). If the deadline
-    /// has passed, the call fails with `TimedOut` instead and never sleeps. A
-    /// call whose pages are present takes effect at any time.
+    /// present. Otherwise the thread waits for a page and registers in the same
+    /// hold as the check, so no event is lost (S6). If the deadline has passed,
+    /// the call fails with `TimedOut` instead and never sleeps. A call whose
+    /// pages are present takes effect at any time.
     pub(super) fn ready(&self) -> Result<PagesPresent<'_>, Stop> {
         if self.must_wait() {
             return Err(self.wait());
@@ -236,13 +236,12 @@ impl UserMemory {
     }
 
     /// Ends the round, because a page is absent or a range is in an unfinished
-    /// change. Registers the wait for it.
+    /// change.
     pub(super) fn wait(&self) -> Stop {
         if clock::ticks() >= self.deadline {
             return AxiomError::TimedOut.into();
         }
 
-        scheduler::register_page_wait(self.root, self.deadline);
         Stop::AbsentPage
     }
 
@@ -337,22 +336,17 @@ fn page_left() -> ! {
     panic!("a checked user page left before its round ended (U7)");
 }
 
-/// Runs `round` until it takes effect or the call fails, waiting between
-/// rounds as the last one asked.
-///
-/// The thread can be ended in any wait, and its kernel stack is then dropped
-/// without running destructors. So nothing that owns a reference, a pin, or
-/// heap memory may live on the stack across this call, except in the round
-/// that succeeds (U9).
+/// Runs `round` until it takes effect or the call fails, in the common form of
+/// a wait ([`wait::until`]).
 ///
 /// # Errors
 ///
-/// The error of the round, or `PageUnavailable` if an absent page cannot be
-/// supplied.
+/// The error of the round, `PageUnavailable` if an absent page cannot be
+/// supplied, and [`CallError::Ended`] if the thread has to stop.
 pub(super) fn complete<R>(
     caller: ObjectId,
     round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
-) -> Result<R, AxiomError> {
+) -> Result<R, CallError> {
     complete_before(caller, NEVER, round)
 }
 
@@ -366,12 +360,8 @@ pub(super) fn complete_before<R>(
     caller: ObjectId,
     deadline: u64,
     mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
-) -> Result<R, AxiomError> {
-    loop {
-        if let Some(result) = attempt(caller, deadline, &mut round)? {
-            return Ok(result);
-        }
-    }
+) -> Result<R, CallError> {
+    wait::until(|arena, wait| run(arena, wait, (caller, deadline, &mut round)))
 }
 
 /// Runs one round. `None` means that the round had no effect and that the
@@ -379,21 +369,35 @@ pub(super) fn complete_before<R>(
 ///
 /// # Errors
 ///
-/// As for [`complete_before`].
+/// As for [`complete`].
 pub(super) fn attempt<R>(
     caller: ObjectId,
-    deadline: u64,
     mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
-) -> Result<Option<R>, AxiomError> {
-    let outcome = with_own_handles(caller, |arena, handles| {
-        let space = process::address_space_id(arena, caller)?;
-        let root = process::address_space(arena, caller)?.root();
-        #[cfg(feature = "test-user-copy")]
-        let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
+) -> Result<Option<R>, CallError> {
+    wait::once(|arena, wait| run(arena, wait, (caller, NEVER, &mut round)))
+}
 
-        Ok(round(&mut Round {
+/// One round of the call of `caller`, on its own handle table and address
+/// space.
+fn run<R>(
+    arena: &mut ObjectArena,
+    wait: &mut Wait,
+    (caller, deadline, round): (
+        ObjectId,
+        u64,
+        &mut impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
+    ),
+) -> Result<R, Pause> {
+    let space = process::address_space_id(arena, caller)?;
+    let root = process::address_space(arena, caller)?.root();
+    #[cfg(feature = "test-user-copy")]
+    let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
+
+    let stop = process::with_handles_taken(arena, caller, |arena, handles| {
+        Ok::<_, AxiomError>(round(&mut Round {
             arena,
             handles,
+            wait,
             memory: UserMemory {
                 space,
                 root,
@@ -402,17 +406,15 @@ pub(super) fn attempt<R>(
             },
         }))
     })?;
-    #[cfg(feature = "user-page-hooks")]
-    crate::tests::hooks::after_round();
-
-    // The lock is free here, so the thread can sleep (S2).
-    match outcome {
-        Ok(result) => return Ok(Some(result)),
-        Err(Stop::Failed(error)) => return Err(error),
-        Err(Stop::AbsentPage) => scheduler::wait_for_page()?,
-        Err(Stop::Event(block)) => scheduler::block_current(block),
+    match stop {
+        Ok(result) => Ok(result),
+        Err(Stop::Failed(error)) => Err(error.into()),
+        Err(Stop::AbsentPage) => {
+            wait.register(arena, (space, Event::Page));
+            Err(Pause::Park(Block::page(deadline)))
+        }
+        Err(Stop::Event(block)) => Err(Pause::Park(block)),
     }
-    Ok(None)
 }
 
 /// A record or an array that a call copies whole and checks before it goes on.
@@ -435,7 +437,7 @@ pub(super) fn copy_in(
     caller: ObjectId,
     record: Record<'_>,
     check: impl Fn(&ProcessHandles) -> Result<(), AxiomError>,
-) -> Result<(), AxiomError> {
+) -> Result<(), CallError> {
     let Record {
         source,
         destination,

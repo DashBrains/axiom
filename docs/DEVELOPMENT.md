@@ -308,23 +308,40 @@ These notes cover the implementation through 0.7.0. The
   raised #PF. Assert containment across versions. To exercise #SS itself,
   `test-user-negative` adds a not-present stack segment.
 - Kernel code, including syscalls, runs until an explicit switch point.
-  Block or yield only with locks released. Reap a user thread's ring-0 stack
-  from the kernel thread after switching away. Keep syscall scratch buffers
-  within the 16 KiB kernel stack budget. Current paths use at most two
-  256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
-  A resumed syscall does no release work for a different process.
-  Fault cleanup runs on the kernel thread or at a fresh syscall entry.
-  The debug stack watermark measured 7,808 bytes for `channel_send`
-  with 8,192 payload bytes, eight grants, and a queue to release.
-  The same probe measured 6,200 bytes for `channel_receive` and 6,344
-  for `channel_create`. The send copies payload bytes into heap memory.
+  Block or yield only with locks released. The reaper frees a user thread's
+  ring-0 stack from the kernel thread after the thread has stopped. Keep syscall
+  scratch buffers within the 16 KiB kernel stack budget. Current paths use at
+  most two 256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
+  Work for a stopped thread or an ended process belongs in a step of the reaper,
+  and never on top of a call of another process.
+  Debug stack watermarks, with interrupts included:
+
+  | Path | Bytes |
+  | --- | --- |
+  | `spawn`, the deepest system call | 11,864 |
+  | `read` | 9,792 |
+  | `map` | 8,096 |
+  | `close`, with its wait | 7,880 |
+  | `channel_send`, with 8,192 bytes, eight grants, and a queue to release | 7,448 |
+  | `channel_receive` | 6,632 |
+  | A page fault that waits | 1,960 |
+  | The reaper on the kernel thread, whose stack has 80 KiB | 16,072 |
+- The end of a process does not remove its thread. It sets a mark, and the
+  thread unwinds and stops at the return to user mode (S4, U9). A call that
+  waits uses `objects::wait::until`, or `complete` if it has buffers. The round
+  checks, and registers with `Wait::register` in the same hold. The loop removes
+  the registrations and checks the mark. Pass `CallError::Ended` up with `?`,
+  after giving back what the call holds. It never reaches a program.
+- Release references outside the lock, with `objects::release`. A handle goes with
+  `objects::close_handle` in the hold and `finish` after it. From the kernel thread,
+  closing the last handle to a process runs user threads until it is gone.
 - A new system call with a buffer goes through `syscall::user_memory`. Name
   each buffer once as a `UserBuffer`, then do the checks, the copy, and the
   effect in one `complete` round. The closure can run several times, so it
   must change nothing before `ready` succeeds, and it must take nothing from
   a value it computed in an earlier round. Device work goes between rounds,
-  on kernel memory. A call keeps no reference, pin, or heap memory on its
-  stack while it can give up the CPU (U9).
+  on kernel memory. A call can keep heap memory or a promise on its stack while
+  it gives up the CPU, because a thread that has to stop unwinds (U9).
 - `objects::address_space` makes every change to a user mapping. Prepare the
   change under `OBJECTS`, then call `Change::complete`. Nothing else may write
   user page-table entries, because the table of ranges must agree with them.
@@ -357,8 +374,10 @@ These notes cover the implementation through 0.7.0. The
   attributes. The adapter bounds its layout before the console takes it.
   Preserve the boot and panic row split when changing renderer dimensions
   or output. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
-- The foreground child or thread that blocked on console input keeps its
-  claim until reaped or killed. The kernel shell reads nothing while it
+- The foreground child, or a process with a thread that parked for console
+  input, keeps its claim on the input. It ends when `wait` has reported the
+  end of the process, when the process is destroyed, or when it loses its last
+  console handle with `READ`. The kernel shell reads nothing while it
   owns input. Shells handle one line per poll. COM1 initialization clears
   the UART FIFOs, so wait for the first prompt before sending input.
   Test ordering with `console::inject_input` because prompt-driven tests
@@ -470,6 +489,12 @@ These notes cover the implementation through 0.7.0. The
   `user-copy` also takes the user half of the page table away during each round,
   so a copy through a user address faults. With the hooks, the kernel also panics
   if the pages of a memory object go while the object lock is held.
+- The feature `thread-hooks` adds to these what `stop`, `last-close`, and
+  `fault-wait` need. `exit_beside` ends a process as the `exit` of another of its
+  threads would. A hook after a round is the point between the check and the
+  park. `turn` gives user threads one turn and the reaper none, which shows what
+  a call has left when it returns. Compare `resources` before and after each
+  group, and check that `registrations` is 0.
 - `shm` sends one counted length and a read-only memory grant to the real
   `wcd` program. The test fills the object through the writer's mapping.
   It also parks two senders on one full queue and drains one slot, which
@@ -489,7 +514,7 @@ These notes cover the implementation through 0.7.0. The
   nodes, data, and pins. Compare after each cycle. To test an exhausted
   arena, insert `Object::Heap` placeholders until one slot remains, then
   release them. Update `Object`, `Object::kind`, finalization and its
-  bounded release batch, `tests::counts` as appropriate, `ObjectKind::ALL`,
+  bounded release list, `tests::counts` as appropriate, `ObjectKind::ALL`,
   the frozen-number test, and the shell's `objects` counters for a new kind.
 - Run actual binaries with `loader::start_program`. For console tests,
   inject chunks only into an empty ring (255 bytes usable). Poll

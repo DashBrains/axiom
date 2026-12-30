@@ -13,8 +13,9 @@ use super::ipc::{carried_endpoints, endpoints, free_slots, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, Interest, Limits, NativeMessage, NativeQueue, Payload, Transfer};
+use crate::objects::wait::CallError;
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
-use crate::{process, scheduler};
+use crate::process;
 
 const SEND: Access = Access::new(abi::ObjectKind::Channel, Rights::WRITE);
 const RECEIVE: Access = Access::new(abi::ObjectKind::Channel, Rights::READ);
@@ -28,9 +29,9 @@ pub(super) fn create(
     bytes: u64,
     handles: u64,
     pair: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     if bytes == 0 || bytes > MESSAGE_BYTES as u64 || handles > MESSAGE_HANDLES as u64 {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let limits = Limits {
         bytes: u32::try_from(bytes).map_err(|_| AxiomError::InvalidArgument)?,
@@ -113,13 +114,13 @@ pub(super) fn send(
     length: u64,
     transfers: u64,
     count: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
     let (_, limits) = with_own_handles(caller, |arena, handles| {
         native_end(arena, handles, (handle, SEND))
     })?;
     if count > u64::from(limits.handles) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let payload = if length == 0 {
         UserBuffer::<Read>::empty()
@@ -154,7 +155,7 @@ fn read_requests(
     caller: ObjectId,
     handle: Handle,
     (records, requests): (UserBuffer<Read>, &mut [Request]),
-) -> Result<(), AxiomError> {
+) -> Result<(), CallError> {
     if requests.is_empty() {
         return Ok(());
     }
@@ -206,8 +207,6 @@ fn send_round(
 
     let sender = round.arena.get(caller).map_err(arena_error)?.as_process()?;
     let label = sender.label;
-    let root = process::address_space(round.arena, caller)?.root();
-    let slot = sender.kernel_stack;
     let mut allocated = Payload::allocate(payload.len())?;
     payload.read_to(&present, allocated.as_mut_slice())?;
     retain_copies(round.arena, requests, carried)?;
@@ -228,8 +227,7 @@ fn send_round(
     destination.add_holds(carried_count);
     destination.wake(Interest::Message);
     if requests.iter().any(|request| !request.operation.is_copy()) {
-        scheduler::wake_page_waiters(root);
-        scheduler::wake_message_waiters(1 << slot);
+        process::handles_changed(round.arena, caller, round.handles);
     }
     Ok(())
 }
@@ -399,7 +397,7 @@ fn move_or_copy(
     }
 }
 
-pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomError> {
+pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError> {
     let [raw, bytes, length, handles, count, info] = args;
     let handle = user_handle(raw)?;
     let (_, limits) = with_own_handles(caller, |arena, handles| {
@@ -422,7 +420,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomErro
     )?;
     let info = UserBuffer::<Write>::new(info, MessageInfo::SIZE as u64)?;
     if bytes.overlaps(&handles) || bytes.overlaps(&info) || handles.overlaps(&info) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
 
     complete(caller, |round| {
@@ -499,7 +497,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomErro
     })
 }
 
-pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
     let destination = UserBuffer::<Write>::new(pointer, HandleInfo::SIZE as u64)?;
 

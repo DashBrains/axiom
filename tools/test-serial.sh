@@ -104,6 +104,9 @@ readonly x86_session_table=(
     'shm-negative|self|batch|-|fat|-|refused authority, permissions, waits, and capacity limits on shared memory'
     'msg|self|batch|-|fat|-|message transfers, sender labels, and endpoint closure'
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
+    'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
+    'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
+    'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1347,6 +1350,22 @@ check_case() {
             expect_lines "^$session: .* ok$" "$message_checks"
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
+            ;;
+        stop | last-close | fault-wait)
+            local stop_checks=0
+            case "$session" in
+                stop) stop_checks=78 ;;
+                last-close) stop_checks=19 ;;
+                fault-wait) stop_checks=25 ;;
+            esac
+            expect_status "$status_success"
+            expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"
+            expect_lines "^test $session: $stop_checks checks passed\$" 1
+            expect_lines 'KERNEL PANIC' 0
+            if [[ "$session" == stop ]]; then
+                expect_peer_lines 'quit' 1
+                expect_clean_peer
+            fi
             ;;
         net)
             expect_status "$status_success"

@@ -6,29 +6,31 @@
 //!   `ObjectId`s. Every stored id owns one arena reference, as does a
 //!   process's reference to its address space and thread.
 //! - **Destruction:** releasing the last reference destroys the object. That
-//!   work (freeing an address space's page tables, a memory object's frames,
-//!   a thread's kernel stack, a process's handles, a file or directory's node pin, a channel
-//!   endpoint's queued handles) runs after the `OBJECTS` lock is dropped
-//!   (O3).
+//!   work (freeing an address space's page tables, a memory object's frames, a
+//!   file or directory's node pin, a channel endpoint's queued handles) runs
+//!   after the `OBJECTS` lock is dropped (O3). A process has two owners, its
+//!   handles and its live threads, and [`reaper`] destroys it.
 //! - **Context:** everything here runs in task or syscall context, never from
-//!   interrupt, exception, or panic paths (H6). The release list lock
-//!   precedes `OBJECTS`, `MEMORY`, and the console (A6).
+//!   interrupt or panic paths (H6). A fault ends its process here, because its
+//!   thread was in user mode and so held no lock.
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
+use crate::console;
 use crate::filesystem;
 use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
 use crate::memory::Pages;
 use crate::process::UserReturn;
-use crate::process::usermode;
-use crate::{console, scheduler};
+use crate::scheduler::{ThreadEnd, ThreadSet};
 use abi::version::Version;
 use address_space::AddressSpace;
 
 pub(crate) mod address_space;
+pub(crate) mod reaper;
+pub(crate) mod wait;
 
 /// Handle slots in the kernel's own table.
 pub(crate) const CAPACITY: usize = 64;
@@ -38,22 +40,18 @@ pub(crate) const CAPACITY: usize = 64;
 pub(crate) const OBJECT_CAPACITY: usize = 128;
 /// Handle slots in each process's table.
 pub(crate) const PROCESS_HANDLES: usize = 16;
+/// Threads that a process has at once, created and live.
+pub(crate) const PROCESS_THREADS: usize = 1;
 /// The arena that owns every kernel object.
 pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 /// A process's handle table.
 pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 
-/// One object yields at most 32 children (a queue, including detached
-/// queues) or 18 (a process table plus its thread and address space).
-const RELEASE_CHILDREN: usize = QUEUE_REFERENCES;
-const _: () = assert!(RELEASE_CHILDREN >= PROCESS_HANDLES + 2);
-
-/// Depth-first bound of 230 pending references. Start with at most 32.
-/// Up to eight live process tables can add 17 each after popping their
-/// parent. A queue and one nested endpoint can add at most 31 each (X5).
-const RELEASE_BATCH: usize = QUEUE_REFERENCES
-    + usermode::KERNEL_STACK_SLOTS * (PROCESS_HANDLES + 1)
-    + 2 * (QUEUE_REFERENCES - 1);
+/// References that wait at once while one is released. It starts with one. An
+/// endpoint adds a queue of 32, and an endpoint in that queue has none in its
+/// own (X5). A reference leaves the list before those it held join, so 31 of
+/// the first queue wait beside 32 of a second one.
+const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
 
 /// An owning reference, including the rights to withdraw if it is a handle.
 #[derive(Clone, Copy)]
@@ -288,45 +286,64 @@ impl Object {
     }
 }
 
-/// A user process: its own handle table, and one reference each to its
-/// address space and thread.
+/// A user process: its own handle table, and one reference each to its address
+/// space and to its created and live threads. Each live thread holds a
+/// reference to it in turn, until the process has ended and the thread has
+/// stopped.
 pub(crate) struct Process {
     pub handles: HandleTable<ObjectId, PROCESS_HANDLES>,
-    pub address_space: ObjectId,
-    pub thread: ObjectId,
-    /// Its thread's kernel stack slot, which is also its scheduler slot.
-    pub kernel_stack: usize,
+    /// `None` once the teardown has released it.
+    pub address_space: Option<ObjectId>,
+    pub threads: [Option<ObjectId>; PROCESS_THREADS],
     pub state: ProcessState,
     /// The ABI version its program was built for, which decides the calls and
     /// the rights it can name.
     pub version: Version,
     pub label: u64,
+    /// Threads that wait for its end, or until it is gone.
+    pub waiters: ThreadSet,
+    /// One of its threads has waited in a console `read`, and it still has a
+    /// handle to read the console with.
+    pub reads_console: bool,
+    /// A `wait` has reported its end.
+    pub end_reported: bool,
+    pub teardown: reaper::Teardown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessState {
     /// Created, not yet run.
     Ready,
-    /// Its thread was handed to the scheduler and has not been reaped.
+    /// Its first thread was started.
     Running,
-    /// Its thread exited or was terminated by a fault.
+    /// Its program ended it. Threads can still be on their way to a stop.
     Finished(UserReturn),
+    /// Its last handle went while it was alive.
+    Killed,
 }
 
-/// A thread's entry state and kernel stack slot. Once started, its saved
-/// kernel context lives on that stack and in the scheduler.
+/// A thread's entry state and its slot. Once started, its saved kernel context
+/// lives on the slot's kernel stack and in the scheduler.
 pub(crate) struct Thread {
     pub entry: u64,
     pub stack_top: u64,
     /// The six entry arguments: four granted handles, then the program's
     /// argument bytes and their length.
     pub args: [u64; 6],
-    /// Slot in the kernel stack pool (`usermode::kernel_stack_top`).
-    pub kernel_stack: usize,
-    /// The pages of an object that this thread is creating, while it gives up
-    /// the CPU. They go with the thread if it is ended there.
-    pub building: Option<Pages>,
+    /// Its place in the kernel stack pool and in the scheduler, until it stops.
+    pub slot: usize,
+    pub state: ThreadLife,
     pub label: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadLife {
+    /// Not started. It is not in the scheduler.
+    Created,
+    /// Started and not stopped, with or without a mark.
+    Live,
+    /// It never runs again, and its slot is free.
+    Stopped(ThreadEnd),
 }
 
 struct Objects {
@@ -584,66 +601,176 @@ pub(crate) fn drop_reference(arena: &mut Arena<Object, OBJECT_CAPACITY>, id: Obj
     }
 }
 
-/// Closes a table entry and withdraws its rights under the same lock.
+/// Closes a table entry, withdraws its rights, and drops its reference, all in
+/// one hold. `dropper` is the process whose call or teardown this is, or `None`
+/// for the kernel. The caller finishes the rest after the hold.
+///
+/// # Errors
+///
+/// `InvalidHandle` if the handle is stale.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arena, a handle in a table, and who closes it"
+)]
 pub(crate) fn close_handle<const N: usize>(
     arena: &mut ObjectArena,
     handles: &mut HandleTable<ObjectId, N>,
     handle: Handle,
-) -> Result<(ObjectId, Option<NativeQueue>), AxiomError> {
+    dropper: Option<ObjectId>,
+) -> Result<Released, AxiomError> {
     let (_, rights, id) = handles.resolve(handle)?;
     handles.close(handle)?;
-    let queue = ipc::remove_rights(arena, id, rights);
-    Ok((id, queue))
+    Ok(release_in(arena, HandleRef::new(id, rights), dropper))
 }
 
-/// Closes a handle in the kernel's table and releases its reference.
+/// Closes a handle in the kernel's table. If it was the last handle to a
+/// process, the kernel thread runs the teardown and lets user threads run in
+/// between, so that the process is gone when this returns.
+///
+/// # Errors
+///
+/// `InvalidHandle` if the handle is stale.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
-    let (id, queue) = with_objects(|arena, handles| close_handle(arena, handles, handle))?;
-    release_closed(id, queue);
+    let released = with_objects(|arena, handles| close_handle(arena, handles, handle, None))?;
+    if let Some(process) = released.finish() {
+        reaper::drive_until_gone(process);
+    }
     Ok(())
 }
 
-pub(crate) fn release_closed(id: ObjectId, queue: Option<NativeQueue>) {
-    release(&[id]);
-    if let Some(queue) = queue {
-        release_queue(queue);
+/// What a released reference kept alive. It is destroyed after the hold (O3).
+#[must_use = "the object and the queue still have to be destroyed"]
+pub(crate) struct Released {
+    object: Option<Object>,
+    queue: Option<NativeQueue>,
+    process: Option<ObjectId>,
+}
+
+impl Released {
+    pub(super) const NOTHING: Self = Self {
+        object: None,
+        queue: None,
+        process: None,
+    };
+
+    /// Destroys the object and the messages, and what only they kept alive.
+    /// Returns the process that lost its last handle, if there is one. The
+    /// reaper destroys it.
+    pub(crate) fn finish(self) -> Option<ObjectId> {
+        let Self {
+            object,
+            queue,
+            process,
+        } = self;
+        if object.is_some() || queue.is_some() {
+            release_all(object, queue);
+        }
+        process
+    }
+}
+
+/// Drops one reference and the rights it carried. `dropper` counts only for a
+/// process.
+pub(crate) fn release_in(
+    arena: &mut ObjectArena,
+    HandleRef { id, rights }: HandleRef,
+    dropper: Option<ObjectId>,
+) -> Released {
+    if arena
+        .get(id)
+        .is_ok_and(|object| object.as_process().is_ok())
+    {
+        let process = reaper::drop_handle(arena, id, dropper).then_some(id);
+        return Released {
+            process,
+            ..Released::NOTHING
+        };
+    }
+
+    let queue = ipc::remove_rights(arena, id, rights);
+    release_object(arena, id, queue)
+}
+
+fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<NativeQueue>) -> Released {
+    let object = arena.release(id).unwrap_or_else(|error| {
+        console::write_fmt(format_args!(
+            "objects: release of {id:?} failed: {error:?}\n"
+        ));
+        None
+    });
+    Released {
+        object,
+        queue,
+        process: None,
     }
 }
 
 /// Drops a queue detached from a surviving endpoint. Its references have
 /// left the channel graph and still own their rights until released here.
 pub(crate) fn release_queue(queue: NativeQueue) {
-    if queue.is_empty() {
-        return;
+    if !queue.is_empty() {
+        release_all(None, Some(queue));
     }
-    release_refs(
-        queue
-            .iter()
-            .flat_map(NativeMessage::handles)
-            .map(|transfer| transfer.reference()),
-    );
 }
 
-/// A bounded stack of references waiting to be released.
-struct ReleaseStack<const N: usize> {
-    refs: [HandleRef; N],
+/// Drops references that no handle held, such as the one a call took. None is
+/// the last one of a process.
+pub(crate) fn release(ids: &[ObjectId]) {
+    for &id in ids {
+        release_handle(HandleRef::bare(id));
+    }
+}
+
+/// Drops a reference that a handle or a message held, outside a table.
+/// Returns the process that lost its last handle.
+pub(crate) fn release_handle(reference: HandleRef) -> Option<ObjectId> {
+    with_objects(|arena, _| release_in(arena, reference, None)).finish()
+}
+
+/// Destroys `object` and `queue`, and all that they kept alive. Destruction
+/// runs outside `OBJECTS` (O3) and never gives up the CPU.
+#[inline(never)]
+fn release_all(object: Option<Object>, queue: Option<NativeQueue>) {
+    let mut pending = ReleaseList::new();
+    pending.add(object, queue);
+
+    while let Some(reference) = pending.pop() {
+        // Only a table holds handles to processes, so none is in here.
+        let Released { object, queue, .. } =
+            with_objects(|arena, _| release_in(arena, reference, None));
+        pending.add(object, queue);
+    }
+}
+
+/// The references that wait to be released.
+struct ReleaseList {
+    refs: [HandleRef; RELEASE_REFERENCES],
     len: usize,
 }
 
-impl<const N: usize> ReleaseStack<N> {
-    // Initialize in the caller's frame so debug code does not copy a
-    // second release list across the guarded syscall stack.
-    #[inline(always)]
+impl ReleaseList {
     const fn new() -> Self {
         Self {
-            refs: [HandleRef::bare(ObjectId::from_raw(0)); N],
+            refs: [HandleRef::bare(ObjectId::from_raw(0)); RELEASE_REFERENCES],
             len: 0,
+        }
+    }
+
+    /// Destroys `object`, and adds the references that it and `queue` held.
+    fn add(&mut self, object: Option<Object>, queue: Option<NativeQueue>) {
+        if let Some(object) = object {
+            finalize(object, |child| self.push(child));
+        }
+        if let Some(queue) = queue {
+            for transfer in queue.iter().flat_map(NativeMessage::handles) {
+                self.push(transfer.reference());
+            }
         }
     }
 
     fn push(&mut self, reference: HandleRef) {
         let Some(slot) = self.refs.get_mut(self.len) else {
-            panic!("object release batch full");
+            panic!("the release list is full (O4)");
         };
 
         *slot = reference;
@@ -655,120 +782,25 @@ impl<const N: usize> ReleaseStack<N> {
         self.len = top;
         self.refs.get(top).copied()
     }
-
-    fn iter(&self) -> impl Iterator<Item = HandleRef> {
-        self.refs.iter().take(self.len).copied()
-    }
 }
 
-// The pending chain is too large to keep beside a debug syscall's locals
-// and object finalizers on a 16 KiB kernel stack. A chain never yields.
-// Address space finalization releases only memory objects and uses the
-// leaf path, which does not take this lock.
-static PENDING_RELEASES: Mutex<ReleaseStack<RELEASE_BATCH>> = Mutex::new(ReleaseStack::new());
-
-/// Drops owning references that did not carry channel rights. A leaf can
-/// be destroyed directly, including memory released by an address space
-/// that is already being finalized.
-pub(crate) fn release(ids: &[ObjectId]) {
-    for &id in ids.iter().rev() {
-        release_handle(HandleRef::bare(id));
-    }
-}
-
-pub(crate) fn release_handle(HandleRef { id, rights }: HandleRef) {
-    let (object, queue) = detach(id, rights);
-    if let Some(object) = object {
-        match object {
-            Object::Process(_) | Object::Channel(_) => release_children(object),
-            Object::Console
-            | Object::KernelTask
-            | Object::Heap
-            | Object::Thread(_)
-            | Object::AddressSpace(_)
-            | Object::Memory(_)
-            | Object::File(_)
-            | Object::Directory(_)
-            | Object::NetDevice => finalize(object, |_| panic!("leaf object owns a release list")),
-        }
-    }
-    if let Some(queue) = queue {
-        release_queue(queue);
-    }
-}
-
-#[inline(never)]
-fn release_children(object: Object) {
-    let mut children = ReleaseStack::<RELEASE_CHILDREN>::new();
-    finalize(object, |child| children.push(child));
-    release_refs(children.iter());
-}
-
-fn detach(id: ObjectId, rights: Rights) -> (Option<Object>, Option<NativeQueue>) {
-    let (result, queue) = with_objects(|arena, _| {
-        let queue = ipc::remove_rights(arena, id, rights);
-        (arena.release(id), queue)
-    });
-    let object = match result {
-        Ok(object) => object,
-        Err(error) => {
-            console::write_fmt(format_args!(
-                "objects: release of {id:?} failed: {error:?}\n"
-            ));
-            None
-        }
-    };
-    (object, queue)
-}
-
-/// Drops owning references and their rights. Destruction work runs outside
-/// `OBJECTS` (O3).
-fn release_refs(refs: impl IntoIterator<Item = HandleRef>) {
-    let mut pending = PENDING_RELEASES.lock();
-    for reference in refs {
-        pending.push(reference);
-    }
-    release_pending(&mut pending);
-}
-
-#[inline(never)]
-fn release_pending(pending: &mut ReleaseStack<RELEASE_BATCH>) {
-    while let Some(HandleRef { id, rights }) = pending.pop() {
-        let (object, queue) = detach(id, rights);
-        let mut children = ReleaseStack::<RELEASE_CHILDREN>::new();
-        if let Some(object) = object {
-            finalize(object, |child| children.push(child));
-        }
-        if let Some(queue) = queue {
-            for transfer in queue.iter().flat_map(NativeMessage::handles) {
-                children.push(transfer.reference());
-            }
-        }
-        for child in children.iter() {
-            pending.push(child);
-        }
+/// Drops a reference that a mapping held.
+pub(super) fn release_mapped(object: ObjectId) {
+    let released = with_objects(|arena, _| arena.release(object));
+    // A memory object holds no other object.
+    if let Ok(Some(Object::Memory(pages))) = released {
+        drop(pages);
     }
 }
 
 /// Destroys an object that just lost its last reference, outside the lock.
-/// Pushes the ids it held onto `children`.
-fn finalize(object: Object, mut release: impl FnMut(HandleRef)) {
+/// Passes the references it held to `release`.
+fn finalize(object: Object, release: impl FnMut(HandleRef)) {
     match object {
-        Object::Process(mut process) => {
-            // Kill: a thread that is still scheduled never runs again (S5).
-            // It runs neither now (the destroyer is running) nor later.
-            scheduler::remove(process.kernel_stack);
-            process.handles.close_matching(
-                |_, _| true,
-                |access, id| release(HandleRef::new(id, access.rights)),
-            );
-            release(HandleRef::bare(process.address_space));
-            release(HandleRef::bare(process.thread));
-        }
+        Object::Process(_) => panic!("a process was destroyed outside the reaper"),
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
         Object::Memory(pages) => drop(pages),
-        Object::Thread(thread) => usermode::free_kernel_stack(thread.kernel_stack),
         // The last handle to an open description or directory is gone:
         // unpin the node, which frees it if it has no name left. A
         // description that wrote syncs its volume (bounded block I/O; this
@@ -782,6 +814,11 @@ fn finalize(object: Object, mut release: impl FnMut(HandleRef)) {
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.
         Object::Channel(endpoint) => ipc::finalize(endpoint, release),
-        Object::Console | Object::KernelTask | Object::Heap | Object::NetDevice => {}
+        // A thread without references has stopped, so its slot is free.
+        Object::Thread(_)
+        | Object::Console
+        | Object::KernelTask
+        | Object::Heap
+        | Object::NetDevice => {}
     }
 }

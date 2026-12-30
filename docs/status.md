@@ -1,5 +1,84 @@
 # Axiom status
 
+## M36 threads and vector state, step 2
+
+Complete. A thread now stops in one way. The end of a process marks its thread.
+The thread leaves its wait, unwinds its system call, and stops at the return to
+user mode. A map, a protect, or an unmap that has begun is finished first. Each
+process still has one thread, and there are still 8 slots. No call was added,
+the kernel ABI stays at 1.5, and every program gets the results it got before.
+
+`close` of the last handle to a process returns when that process and all that
+went with it are gone. A page fault in a range that is changing waits if the
+finished change allows the access, and otherwise ends the program at once. A
+protect takes the lost access away in the whole range before it gives any.
+
+Changed files:
+
+- `kernel/src/objects/wait.rs` holds the one loop for every wait. The calls in
+  `kernel/src/syscall/` use it.
+- `kernel/src/objects/reaper.rs` frees the slots of stopped threads and destroys
+  ended processes on the kernel thread, one reference in each step.
+- `kernel/src/scheduler/` has the mark, the single place where a thread stops,
+  and `ThreadSet`. `kernel/src/process/mod.rs` has the one way a process ends,
+  the console claim, and the decision about a page fault.
+- `kernel/src/objects/mod.rs`, `kernel/src/ipc/`, and `kernel/handle-table/`
+  close a handle in one hold and use a smaller release list.
+- `kernel/mapping-table/`, `objects/address_space.rs`, and `kernel/src/memory/`
+  store the permissions after a change and make a protect in two passes.
+- `kernel/src/arch/x86_64/` looks for the mark before each entry to user mode.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the cases `stop`,
+  `last-close`, and `fault-wait`, and the hooks they need.
+- The invariants, architecture, design, development guide, README, and ADRs 0045
+  and 0059 describe the new rules.
+
+Decisions:
+
+- A thread that has to stop unwinds. So calls may keep heap memory on the kernel
+  stack during a wait.
+- The release list holds 63 references instead of 230, and has no lock. ADR 0059
+  has the new count for queues of 32 handles.
+- New channels of a process that ended by itself lose their rights when its last
+  thread stops. The cleanup at the start of system calls is gone.
+- `spawn` inserts the handle before it starts the child.
+- No dependency was added.
+
+Changed expectations: `sched` waits until the slot of the ended reader is free,
+because the reaper frees it in the same turn. `msg` gives the kernel thread one
+turn before it looks for the loss of a faulted reader, because system calls clean
+up no more. All other expectations are the same.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p mapping-table -p handle-table -p object-arena` passed 64 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and every kernel test feature. ARM64 Clippy passed for
+  the loader and for the kernel, also with `qemu-test`, `test-breakpoint`, and
+  `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, and `tools/check-vector-use.sh` on the release kernel
+  passed.
+- With `AXIOM_NET_PORT=47701`, these cases passed in debug: `stop`, `last-close`,
+  `fault-wait`, `sched`, `fpu-preempt`, `spawn`, `process`, `user-copy`, `ipc`,
+  `services`, `service`, `shm`, `shm-negative`, `msg`, `msg-negative`,
+  `mem-objects`, `mem-negative`, `mem-program`, `abi-version`, `boot`, `input`,
+  `userland`, `shell`, `https`, `user-negative`, and `handles`.
+- `tools/test-serial.sh --release stop last-close fault-wait sched spawn msg shm`
+  passed.
+- 24 deliberate mistakes each failed their case and were reverted.
+- `spawn` needs 11,864 bytes of kernel stack in debug, against 13,128 before. In
+  release one cycle of `bin/hello` takes 198, 27, and 59 microseconds for
+  `spawn`, `wait`, and `close`, against 185, 25, and 38 before (medians on QEMU).
+
+Limits:
+
+- Hosted CI, the ext4 comparison, Miri, and the other QEMU cases have not run for
+  these changes. ARM64 was not booted.
+- With one thread in each process, hooks take the place of a second thread. The
+  rule for the last handle to a created thread comes with the calls for threads.
+- The next step, the calls for threads with 32 slots and the thread pointer, is
+  not started.
+
 ## M35 messages, step 1
 
 Complete. ABI 1.5 adds `channel_create`, `channel_send`,

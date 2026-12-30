@@ -221,11 +221,13 @@ ended process with a handle left in its parent keeps its table and memory, as to
 4. When every process that this one dropped is gone, one hold drops the last reference, which frees
    the slot of the object, and settles the link below. Now this process is gone.
 
-**The release list cannot overflow.** A step of the reaper starts with one reference, a failed
-`process::create` with up to 6, and the end of a process with up to 15 created threads. An endpoint
-adds up to 16, and an endpoint in its queue has none in its own. A reference leaves the list before
-those it held join. So at most 5 + 15 + 16 = 36 wait, or 5 + 15 + 15 + 15 = 50 if a message could
-carry a process with 15 created threads. The list has room for 72.
+**The release list cannot overflow.** Every release starts with one reference: a step of the reaper
+takes one, and a failed `process::create` gives its parts back one after another. An endpoint adds
+the handles of its queue, which are up to 32: 4 messages with 8 handles each. An endpoint in that
+queue has none in its own. A reference leaves the list before those it held join. So at most
+31 + 32 = 63 wait, and the list has room for 63. A process adds nothing, even if a message could
+carry one, because its last reference goes to the reaper. A created thread adds nothing either,
+because it holds nothing.
 
 ### Closing the last handle
 

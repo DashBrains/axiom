@@ -292,7 +292,7 @@ fn refuse_page(proxy: &Proxy) {
         );
         scheduler::kernel_yield();
     }
-    scheduler::refuse_page_waiters(proxy.space().root);
+    proxy.space().refuse();
 }
 
 fn absent_pages(c: &mut Checks) {

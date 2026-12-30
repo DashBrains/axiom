@@ -47,7 +47,7 @@ use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::hooks::{Space, arm, is_waiting};
+use crate::tests::hooks::{Space, arm, is_waiting, page_waits};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern};
 use crate::{arch, console};
 
@@ -136,7 +136,7 @@ impl Bench {
 
     /// Says that the page a call waits for cannot be supplied.
     fn refuse(&self) {
-        scheduler::refuse_page_waiters(self.space.root);
+        self.space.refuse();
     }
 
     /// Maps a new data page that starts with `bytes`.
@@ -282,7 +282,7 @@ pub(super) fn run() {
     drop(proxy);
     checks
         .check("no page wait is left registered")
-        .equals(scheduler::page_waits(), 0);
+        .equals(page_waits(), 0);
     checks
         .check("every count is back at its baseline")
         .equals(counts(), baseline);
@@ -305,7 +305,7 @@ fn inputs(b: &mut Bench) {
         "nothing is visible during the wait",
         (queued(), queued_before),
     );
-    let again = b.waits_again_after(|b| scheduler::wake_page_waiters(b.space.root));
+    let again = b.waits_again_after(|b| b.space.wake());
     b.is("a wake without the page starts another wait", (again, true));
     b.proxy.write(DATA, b"later");
     b.change(DATA, PageChange::Arrive);
@@ -637,7 +637,7 @@ fn deadlines(b: &mut Bench) {
         "a deadline ends the wait for a page",
         (result, Err(AxiomError::TimedOut)),
     );
-    b.is("and removes the registration", (scheduler::page_waits(), 0));
+    b.is("and removes the registration", (page_waits(), 0));
     b.post(
         "a call without a deadline waits on",
         (syscall::WAIT_ANY, [DATA, 1, FOREVER, 0, 0]),
@@ -649,7 +649,7 @@ fn deadlines(b: &mut Bench) {
     b.is("a zero timeout succeeds on a present page", (result, Ok(0)));
     b.change(DATA, PageChange::Leave);
     SEEN.store(usize::MAX, Ordering::Relaxed);
-    arm(1, || SEEN.store(scheduler::page_waits(), Ordering::Relaxed));
+    arm(1, || SEEN.store(page_waits(), Ordering::Relaxed));
     let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 0, 0, 0]);
     b.is(
         "a zero timeout on an absent page is TimedOut",
@@ -753,7 +753,7 @@ fn late_events(b: &mut Bench) {
     b.post("and once more", wait);
     let started = clock::ticks();
     while !b.proxy.is_done() && clock::ticks() < started + 50 * TIMEOUT {
-        scheduler::wake_page_waiters(b.space.root);
+        b.space.wake();
         scheduler::kernel_yield();
     }
     b.is(
@@ -764,14 +764,14 @@ fn late_events(b: &mut Bench) {
 
     // The waiting thread does not run between these events.
     b.post("and a last time", wait);
-    scheduler::wake_page_waiters(b.space.root);
+    b.space.wake();
     pass_deadline();
     b.change(DATA, PageChange::Arrive);
     b.finish(
         "a wake for another page does not let a late page win",
         Err(AxiomError::TimedOut),
     );
-    b.is("no registration is left", (scheduler::page_waits(), 0));
+    b.is("no registration is left", (page_waits(), 0));
 
     b.proxy.close(from).expect("close");
     b.proxy.close(to).expect("close");
@@ -1111,11 +1111,11 @@ fn programs(b: &mut Bench, handles: Handles) {
     for _ in 0..PATIENCE {
         scheduler::kernel_yield();
     }
-    let ended = ended_threads();
+    let ended = process::unreported_ends();
     b.refused("wait can be refused", (DATA, wait));
     b.is(
         "and does not reap the child",
-        ((ended, ended_threads()), (1, 1)),
+        ((ended, process::unreported_ends()), (1, 1)),
     );
     b.change(DATA, PageChange::Leave);
     b.post("wait waits for its output", wait);
@@ -1185,13 +1185,6 @@ fn network(b: &mut Bench, device: Handle) {
         .expect("quit");
 }
 
-/// User threads that have ended and are not reaped.
-fn ended_threads() -> usize {
-    (0..process::usermode::KERNEL_STACK_SLOTS)
-        .filter(|&slot| matches!(scheduler::state(slot), ThreadState::Finished(_)))
-        .count()
-}
-
 /// A process destroyed while a file call waits for its output, after the
 /// device work. Its open files and directories are its own.
 fn killed_after_device_work(b: &mut Bench) {
@@ -1222,7 +1215,7 @@ fn killed_after_device_work(b: &mut Bench) {
             scheduler::kernel_yield();
         }
 
-        let waits = scheduler::page_waits();
+        let waits = page_waits();
         drop(doomed);
         b.is(
             &alloc::format!("a killed {name} that waits keeps no reference"),
@@ -1246,14 +1239,8 @@ fn killed(b: &mut Bench) {
         }
         scheduler::kernel_yield();
     }
-    b.is(
-        "a second process waits for its page",
-        (scheduler::page_waits(), 1),
-    );
+    b.is("a second process waits for its page", (page_waits(), 1));
     drop(doomed);
-    b.is(
-        "killing it removes the registration",
-        (scheduler::page_waits(), 0),
-    );
+    b.is("killing it removes the registration", (page_waits(), 0));
     b.is("and frees its absent page", (counts(), before));
 }

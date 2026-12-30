@@ -1,0 +1,237 @@
+//! The one form in which a user thread waits (S6).
+//!
+//! A wait is a loop of rounds. Each round runs in one hold of `OBJECTS`.
+//!
+//! 1. The round removes what the thread registered before, and checks the
+//!    mark, the call's handles, whether the call can finish, and its deadline,
+//!    in this order.
+//! 2. If the call has to wait, the same hold registers the thread at each
+//!    object that can end the wait. Nothing can change between the check and
+//!    the registration.
+//! 3. The thread parks without a lock, unless something woke it already, it
+//!    is marked, or its [`Block`] has a condition that holds.
+//!
+//! Every way out of the loop removes the registrations before the hold ends.
+//! A registration names the object and not a handle, because the handle can be
+//! closed during the wait.
+//!
+//! A wake says only that something changed. For a mark, the loop returns
+//! [`CallError::Ended`], and each caller passes that up after it has given
+//! back what it holds.
+
+use abi::AxiomError;
+use abi::channel::MAX_WAIT;
+use object_arena::ObjectId;
+
+use super::{Object, ObjectArena, with_objects};
+use crate::ipc::Interest;
+use crate::scheduler::{self, Block, ThreadSet, clock};
+
+/// No deadline for a wait.
+pub(crate) const NEVER: u64 = u64::MAX;
+
+/// Why a call returns no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallError {
+    /// The program gets this error.
+    Failed(AxiomError),
+    /// The thread is marked. It stops before it returns to its program, so no
+    /// program sees this.
+    Ended,
+}
+
+impl From<AxiomError> for CallError {
+    fn from(error: AxiomError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Why a round did not finish the call.
+#[derive(Debug)]
+pub(crate) enum Pause {
+    Failed(AxiomError),
+    /// The thread has registered where it has to, and parks.
+    Park(Block),
+}
+
+impl From<AxiomError> for Pause {
+    fn from(error: AxiomError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// What a thread waits for at one object.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Event {
+    /// A change of a channel endpoint.
+    Channel(Interest),
+    /// A page or a mapping of an address space changed.
+    Page,
+    /// A process ended, or is gone.
+    Process,
+}
+
+/// The wait of the running thread: where it is registered.
+pub(crate) struct Wait {
+    slot: usize,
+    registrations: [Option<(ObjectId, Event)>; MAX_WAIT],
+    /// How the thread parked last.
+    parked: Option<Block>,
+}
+
+impl Wait {
+    fn new() -> Self {
+        Self {
+            slot: scheduler::current_slot(),
+            registrations: [None; MAX_WAIT],
+            parked: None,
+        }
+    }
+
+    /// Registers the thread at `object`, which the round found live.
+    pub(crate) fn register(&mut self, arena: &mut ObjectArena, (object, event): (ObjectId, Event)) {
+        let Some(free) = self.registrations.iter_mut().find(|entry| entry.is_none()) else {
+            panic!("a wait names more objects than a call can");
+        };
+
+        if let Some(waiters) = waiters(arena, object, event) {
+            waiters.insert(self.slot);
+            *free = Some((object, event));
+        }
+    }
+
+    fn withdraw(&mut self, arena: &mut ObjectArena) {
+        for (object, event) in self.registrations.iter_mut().filter_map(Option::take) {
+            if let Some(waiters) = waiters(arena, object, event) {
+                waiters.remove(self.slot);
+            }
+        }
+    }
+
+    /// One hold: the checks that every wait shares, and then `round`.
+    fn hold<R>(
+        &mut self,
+        round: impl FnOnce(&mut ObjectArena, &mut Self) -> Result<R, Pause>,
+    ) -> Result<Result<R, Pause>, CallError> {
+        with_objects(|arena, _| {
+            self.resume(arena)?;
+
+            scheduler::clear_wake();
+            let outcome = round(arena, self);
+            if !matches!(outcome, Err(Pause::Park(_))) {
+                self.withdraw(arena);
+            }
+            Ok(outcome)
+        })
+    }
+
+    /// Ends the last park: removes the registrations, and then looks for a
+    /// reason to leave the call.
+    fn resume(&mut self, arena: &mut ObjectArena) -> Result<(), CallError> {
+        self.withdraw(arena);
+        if scheduler::is_marked() {
+            return Err(CallError::Ended);
+        }
+
+        match self.parked.take() {
+            Some(Block::Page) => Ok(after_page_wait(NEVER)?),
+            Some(Block::PageUntil(deadline)) => Ok(after_page_wait(deadline)?),
+            Some(Block::Input | Block::Until(_) | Block::Message { .. } | Block::Process)
+            | None => Ok(()),
+        }
+    }
+
+    fn park(&mut self, block: Block) {
+        scheduler::park(block);
+        self.parked = Some(block);
+    }
+}
+
+/// The set of threads that wait for `event` at `object`. `None` if the object
+/// is gone.
+fn waiters(arena: &mut ObjectArena, object: ObjectId, event: Event) -> Option<&mut ThreadSet> {
+    match (arena.get_mut(object).ok()?, event) {
+        (Object::Channel(endpoint), Event::Channel(interest)) => Some(endpoint.waiters(interest)),
+        (Object::AddressSpace(space), Event::Page) => Some(space.waiters()),
+        (Object::Process(process), Event::Process) => Some(&mut process.waiters),
+        _ => None,
+    }
+}
+
+/// The outcome of a wait for a page. A wake does not say which page arrived,
+/// so a wait whose deadline has passed by now has timed out.
+fn after_page_wait(deadline: u64) -> Result<(), AxiomError> {
+    if scheduler::take_page_refusal() {
+        return Err(AxiomError::PageUnavailable);
+    }
+    if deadline != NEVER && clock::ticks() >= deadline {
+        return Err(AxiomError::TimedOut);
+    }
+    Ok(())
+}
+
+/// Waits until the process `id`, which has lost its last handle, is gone, and
+/// with it every process that it dropped in turn.
+///
+/// # Errors
+///
+/// [`CallError::Ended`] if the thread is marked. The reaper goes on without it.
+pub(crate) fn until_gone(id: ObjectId) -> Result<(), CallError> {
+    until(|arena, wait| {
+        if arena.get(id).is_err() {
+            return Ok(());
+        }
+
+        wait.register(arena, (id, Event::Process));
+        Err(Pause::Park(Block::Process))
+    })
+}
+
+/// Runs `round` until it finishes or fails, and parks in between.
+///
+/// # Errors
+///
+/// The error of the round, [`CallError::Ended`] if the thread is marked, and
+/// for a wait for a page `PageUnavailable` and `TimedOut`.
+pub(crate) fn until<R>(
+    mut round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+) -> Result<R, CallError> {
+    let mut wait = Wait::new();
+    loop {
+        let outcome = wait.hold(&mut round)?;
+        #[cfg(feature = "user-page-hooks")]
+        crate::tests::hooks::after_round();
+
+        // The lock is free here, so the thread can park (S2).
+        match outcome {
+            Ok(result) => return Ok(result),
+            Err(Pause::Failed(error)) => return Err(error.into()),
+            Err(Pause::Park(block)) => wait.park(block),
+        }
+    }
+}
+
+/// Runs `round` once. `None` means that it had no effect, and that the wait it
+/// asked for is over.
+///
+/// # Errors
+///
+/// As for [`until`].
+pub(crate) fn once<R>(
+    round: impl FnOnce(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+) -> Result<Option<R>, CallError> {
+    let mut wait = Wait::new();
+    let outcome = wait.hold(round)?;
+    #[cfg(feature = "user-page-hooks")]
+    crate::tests::hooks::after_round();
+
+    match outcome {
+        Ok(result) => Ok(Some(result)),
+        Err(Pause::Failed(error)) => Err(error.into()),
+        Err(Pause::Park(block)) => {
+            wait.park(block);
+            with_objects(|arena, _| wait.resume(arena))?;
+            Ok(None)
+        }
+    }
+}

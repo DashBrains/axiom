@@ -8,6 +8,8 @@ use super::user_memory::{MAX_COPY, Read, Round, Stop, UserBuffer, Write, complet
 use super::{fs, user_handle, with_own_handles};
 use crate::console;
 use crate::objects::arena_error;
+use crate::objects::wait::CallError;
+use crate::process;
 use crate::scheduler::Block;
 
 /// Most bytes one `read` takes from the console input.
@@ -15,8 +17,8 @@ const READ_LIMIT: usize = 256;
 
 /// The kind of the caller's handle (slot and generation checked), so `read`
 /// and `write` can serve both consoles and files.
-fn handle_kind(process: ObjectId, handle: Handle) -> Result<ObjectKind, AxiomError> {
-    with_own_handles(process, |_, handles| Ok(handles.resolve(handle)?.0))
+fn handle_kind(caller: ObjectId, handle: Handle) -> Result<ObjectKind, AxiomError> {
+    with_own_handles(caller, |_, handles| Ok(handles.resolve(handle)?.0))
 }
 
 /// Checks that the caller's `handle` names the console with `right`.
@@ -34,21 +36,21 @@ fn check_console(round: &Round<'_>, handle: Handle, right: Rights) -> Result<(),
     reason = "the syscall's register arguments and the caller"
 )]
 pub(super) fn write(
-    process: ObjectId,
+    caller: ObjectId,
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
-    if handle_kind(process, handle)? == ObjectKind::File {
-        return fs::write(process, handle, pointer, length);
+    if handle_kind(caller, handle)? == ObjectKind::File {
+        return fs::write(caller, handle, pointer, length);
     }
-    with_own_handles(process, |_, handles| {
+    with_own_handles(caller, |_, handles| {
         handles.get(handle, Access::new(ObjectKind::Console, Rights::WRITE))
     })?;
     let source = UserBuffer::<Read>::new(pointer, length)?;
 
-    complete(process, |round| {
+    complete(caller, |round| {
         check_console(round, handle, Rights::WRITE)?;
         let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
@@ -67,21 +69,21 @@ pub(super) fn write(
     reason = "the syscall's register arguments and the caller"
 )]
 pub(super) fn read(
-    process: ObjectId,
+    caller: ObjectId,
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
-    if handle_kind(process, handle)? == ObjectKind::File {
-        return fs::read(process, handle, pointer, length);
+    if handle_kind(caller, handle)? == ObjectKind::File {
+        return fs::read(caller, handle, pointer, length);
     }
-    with_own_handles(process, |_, handles| {
+    with_own_handles(caller, |_, handles| {
         handles.get(handle, Access::new(ObjectKind::Console, Rights::READ))
     })?;
     let destination = UserBuffer::<Write>::new(pointer, length)?;
 
-    complete(process, |round| {
+    complete(caller, |round| {
         check_console(round, handle, Rights::READ)?;
         let output = round.memory.check(round.arena, &destination)?;
         if destination.is_empty() {
@@ -91,6 +93,7 @@ pub(super) fn read(
         // the scheduler wakes an input waiter whenever input is available
         // (S6).
         if !console::input_available() {
+            process::claim_console_input(round.arena, caller)?;
             return Err(Stop::Event(Block::Input));
         }
         let present = round.memory.ready()?;

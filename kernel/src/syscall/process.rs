@@ -5,8 +5,8 @@
 //! then user memory. `spawn` then reads the program file with no lock held,
 //! validates it with `elf-check`, and builds the child with
 //! `process::create`, delegating only the listed grants from the caller's own
-//! table (H4). `wait` blocks, with no lock held (S2), until the child's
-//! thread has finished.
+//! table (H4). `wait` blocks, with no lock held (S2), until the child has
+//! ended and its last thread has stopped.
 
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -15,13 +15,13 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::fs::Held;
-use super::user_memory::{NEVER, Read, Record, Stop, UserBuffer, Write, complete, copy_in};
+use super::user_memory::{Read, Record, Stop, UserBuffer, Write, complete, copy_in};
 use super::{check_granted_rights, user_handle, with_own_handles};
-use crate::objects;
+use crate::objects::undo_insert;
+use crate::objects::wait::{self, CallError, Event, NEVER};
 use crate::process::loader::{self, LoadError};
 use crate::process::{
-    self, GrantSource, NewProcess, Poll, ProgramImage, create, peek, poll, resolve_spawn_grant,
-    start_locked,
+    self, GrantSource, NewProcess, ProgramImage, create, resolve_spawn_grant, start_locked,
 };
 use crate::scheduler::Block;
 
@@ -47,7 +47,7 @@ pub(super) fn spawn(
     grant_count: u64,
     args_pointer: u64,
     args_length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let file = user_handle(file)?;
     let program = Access::new(ObjectKind::File, Rights::READ);
     with_own_handles(caller, |_, handles| handles.get(file, program))?;
@@ -114,22 +114,22 @@ pub(super) fn spawn(
     drop(image);
     let handle = with_own_handles(caller, |arena, handles| {
         handles.get(file, program)?;
-        start_locked(arena, child)?;
-        handles.insert(Access::new(ObjectKind::Process, PROCESS_RIGHTS), child)
+        let handle = handles.insert(Access::new(ObjectKind::Process, PROCESS_RIGHTS), child)?;
+        start_locked(arena, child).inspect_err(|_| undo_insert(handles, handle))?;
+        Ok(handle)
     });
     match handle {
         Ok(handle) => Ok(u64::from(handle.to_raw())),
         Err(error) => {
-            // The only reference: destroying it removes a started thread
-            // before it ever runs (S5).
-            objects::release(&[child]);
-            Err(error)
+            process::drop_unstarted(child, Some(caller));
+            wait::until_gone(child)?;
+            Err(error.into())
         }
     }
 }
 
 /// `wait(process, pointer)`.
-pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(process)?;
     let child = Access::new(ObjectKind::Process, Rights::READ);
     with_own_handles(caller, |_, handles| handles.get(handle, child))?;
@@ -138,14 +138,13 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
     complete(caller, |round| {
         let id = round.handles.get(handle, child)?;
         let destination = round.memory.check(round.arena, &destination)?;
-        let result = match peek(round.arena, id)? {
-            Poll::Done(result) => result,
-            // Woken once the child's thread has finished (S6).
-            Poll::Pending(slot) => return Err(Stop::Event(Block::Child(slot))),
+        let Some(result) = process::ended(round.arena, id)? else {
+            round.wait.register(round.arena, (id, Event::Process));
+            return Err(Stop::Event(Block::Process));
         };
         let present = round.memory.ready()?;
 
-        poll(round.arena, id)?;
+        process::report_end(round.arena, id)?;
         destination.write_from(&present, &result.status().encode())?;
         Ok(0)
     })

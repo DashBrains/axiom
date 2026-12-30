@@ -14,6 +14,12 @@ pub(super) const PAGE: u64 = user::PAGE_SIZE;
 pub(super) const ALL: Rights = abi::memory::OBJECT_RIGHTS;
 /// An object a program can read and write.
 pub(super) const RW: Rights = Rights::READ.union(Rights::WRITE);
+/// The maximum of a mapping that can get any mappable permissions.
+#[cfg(feature = "thread-hooks")]
+pub(super) const ANY: Permissions = match Permissions::from_bits(7) {
+    Some(any) => any,
+    None => panic!("three known permissions"),
+};
 /// A part of the window that nothing uses at the start.
 pub(super) const FREE: u64 = user::WINDOW_START + 0x1000_0000;
 /// Where requests and records go.

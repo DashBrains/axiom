@@ -17,11 +17,12 @@ use mapping_table::{Afterward, Mapping, Placement, Region, Span, Usage};
 use object_arena::ObjectId;
 
 use super::user_memory::{
-    NEVER, Read, Record, Round, Stop, UserBuffer, UserMemory, Write, complete, copy_in,
+    Read, Record, Round, Stop, UserBuffer, UserMemory, Write, complete, copy_in,
 };
 use super::{user_handle, with_own_handles};
 use crate::memory::Pages;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
+use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{self, arena_error, undo_insert};
 use crate::{process, scheduler};
 
@@ -45,8 +46,7 @@ fn refused(refused: Refused, memory: &UserMemory) -> Stop {
 /// them committed.
 ///
 /// The pages are cleared in groups. Between two groups the thread gives up the
-/// CPU, and it can be ended there, so the pages then belong to its thread
-/// object.
+/// CPU. If it is marked there, it frees the pages on its way out.
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"
@@ -56,9 +56,9 @@ pub(super) fn create(
     size: u64,
     rights: u64,
     flags: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     if size == 0 || !size.is_multiple_of(user::PAGE_SIZE) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let rights = u16::try_from(rights)
         .ok()
@@ -66,7 +66,7 @@ pub(super) fn create(
         .filter(|rights| OBJECT_RIGHTS.contains(*rights))
         .ok_or(AxiomError::InvalidArgument)?;
     if flags != 0 {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     // Checked again below. Refusing now saves the work.
     with_own_handles(caller, |arena, handles| {
@@ -77,11 +77,12 @@ pub(super) fn create(
         }
     })?;
 
-    let mut pages = Pages::promise(size / user::PAGE_SIZE)?;
-    while !pages.supply()? {
-        process::keep_pages(caller, pages)?;
+    let mut pages = Pages::promise(size / user::PAGE_SIZE).map_err(AxiomError::from)?;
+    while !pages.supply().map_err(AxiomError::from)? {
         scheduler::yield_now();
-        pages = process::take_pages(caller)?;
+        if scheduler::is_marked() {
+            return Err(CallError::Ended);
+        }
     }
 
     let mut pages = Some(pages);
@@ -92,11 +93,11 @@ pub(super) fn create(
     if handle.is_err() {
         objects::release(&[object]);
     }
-    handle.map(|handle| u64::from(handle.to_raw()))
+    Ok(u64::from(handle?.to_raw()))
 }
 
 /// `memory_info(object, pointer)`.
-pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(object)?;
     with_own_handles(caller, |_, handles| {
         handles.get(handle, object_with(Rights::READ))
@@ -139,7 +140,7 @@ pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
 }
 
 /// `address_space_info(space, pointer)`.
-pub(super) fn space_info(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn space_info(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     limits(caller, handle, Rights::READ)?;
     let destination = UserBuffer::<Write>::new(pointer, AddressSpaceInfo::SIZE as u64)?;
@@ -253,7 +254,7 @@ impl Request {
 }
 
 /// `address_space_map(space, request)`. Returns the address.
-pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     let writer = space_with(Rights::WRITE);
     let limits = limits(caller, handle, Rights::WRITE)?;
@@ -277,6 +278,7 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Axi
             arena,
             handles,
             memory,
+            ..
         } = round;
         let space = handles.get(handle, writer)?;
         let new = NewMapping {
@@ -307,7 +309,7 @@ pub(super) fn reserve(
     space: u64,
     address: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     let limits = limits(caller, handle, Rights::WRITE)?;
     let target = target((address, length), Placement::InFree, limits)?;
@@ -331,7 +333,7 @@ pub(super) fn unmap(
     address: u64,
     length: u64,
     flags: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     let limits = limits(caller, handle, Rights::WRITE)?;
     let span = Span::new(address, length)
@@ -342,7 +344,7 @@ pub(super) fn unmap(
     } else if flags == u64::from(UNMAP_TO_RESERVED) {
         Afterward::Reserved
     } else {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     };
 
     let change = complete(caller, |round| {
@@ -366,7 +368,7 @@ pub(super) fn protect(
     address: u64,
     length: u64,
     permissions: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     let limits = limits(caller, handle, Rights::WRITE)?;
     let span = Span::new(address, length)
@@ -399,11 +401,11 @@ pub(super) fn query(
     space: u64,
     address: u64,
     pointer: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(space)?;
     let limits = limits(caller, handle, Rights::READ)?;
     if address < limits.start() || address >= limits.end() {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let destination = UserBuffer::<Write>::new(pointer, RegionInfo::SIZE as u64)?;
 

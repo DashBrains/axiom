@@ -206,6 +206,14 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         Ok(entry.object)
     }
 
+    /// The access and the object of every live handle.
+    pub fn iter(&self) -> impl Iterator<Item = (Access, T)> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Slot::Occupied(entry) => Some((entry.access, entry.object)),
+            Slot::Free { .. } | Slot::Retired => None,
+        })
+    }
+
     /// Closes every live handle, passing each object to `each`.
     pub fn close_all(&mut self, mut each: impl FnMut(T)) {
         self.close_matching(|_, _| true, |_, object| each(object));
@@ -225,6 +233,18 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
                 each(entry.access, entry.object);
             }
         }
+    }
+
+    /// Closes the live handle in the lowest slot, and returns its access and its
+    /// object.
+    pub fn close_first(&mut self) -> Option<(Access, T)> {
+        self.slots.iter_mut().find_map(|slot| {
+            let Slot::Occupied(entry) = *slot else {
+                return None;
+            };
+            *slot = Slot::after_close(entry.generation);
+            Some((entry.access, entry.object))
+        })
     }
 
     /// Creates a second handle to the same object with `rights`, which must
@@ -683,6 +703,32 @@ mod tests {
         table.close(handle).unwrap();
 
         assert_eq!(table.resolve(handle), Err(AxiomError::InvalidHandle));
+    }
+
+    #[test]
+    fn iter_yields_the_live_handles() {
+        let mut table = Table::<4>::new();
+        let closed = table.insert(console(RW), 1).unwrap();
+        table.insert(task(Rights::READ), 2).unwrap();
+        table.insert(console(Rights::WRITE), 3).unwrap();
+        table.close(closed).unwrap();
+
+        let live: Vec<_> = table.iter().collect();
+
+        assert_eq!(live, [(task(Rights::READ), 2), (console(Rights::WRITE), 3)]);
+    }
+
+    #[test]
+    fn close_first_empties_the_table_one_handle_at_a_time() {
+        let mut table = Table::<4>::new();
+        let a = table.insert(console(RW), 1).unwrap();
+        table.insert(task(Rights::READ), 2).unwrap();
+
+        assert_eq!(table.close_first(), Some((console(RW), 1)));
+        assert_eq!(table.resolve(a), Err(AxiomError::InvalidHandle));
+        assert_eq!(table.close_first(), Some((task(Rights::READ), 2)));
+        assert_eq!(table.close_first(), None);
+        assert_ne!(table.insert(console(RW), 3).unwrap(), a);
     }
 
     #[test]
