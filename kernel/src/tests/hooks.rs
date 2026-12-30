@@ -14,19 +14,21 @@ use abi::user;
 use alloc::boxed::Box;
 use mapping_table::{Afterward, Span};
 use object_arena::ObjectId;
-use spin::Mutex;
 
 use crate::arch::paging::{PageChange, UserAddress};
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, Change, Refused};
-use crate::objects::{self, with_objects};
+#[cfg(debug_assertions)]
+use crate::objects::is_held_here;
+use crate::objects::with_objects;
 #[cfg(feature = "thread-hooks")]
-use crate::objects::{Object, ProcessState};
+use crate::objects::{self, Object, ProcessState};
 #[cfg(feature = "thread-hooks")]
 use crate::process::{self, UserReturn};
 #[cfg(feature = "thread-hooks")]
 use crate::scheduler::clock;
 use crate::scheduler::{self, Block, ThreadState};
+use crate::synchronization::{Lock, LockName};
 #[cfg(feature = "thread-hooks")]
 use crate::tests::proxy::Proxy;
 
@@ -41,14 +43,19 @@ struct Hook {
     action: Box<dyn FnOnce() + Send>,
 }
 
-static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+static HOOK: Lock<Option<Hook>> = Lock::new(LockName::Test, None);
 
 /// Runs `action` after the next `rounds` rounds of system calls.
 pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
-    *HOOK.lock() = Some(Hook {
+    let hook = Hook {
         rounds,
         action: Box::new(action),
-    });
+    };
+
+    // An action that never ran is freed here, after the release of `HOOK`,
+    // because the heap comes before it in the lock order (A6).
+    let old = HOOK.lock().replace(hook);
+    drop(old);
 }
 
 /// Called by the copy loop after each round, with no lock held.
@@ -90,9 +97,10 @@ pub(crate) fn between_groups() {
 }
 
 /// Called when the pages of a memory object go. That can free many frames, so
-/// it never happens under the object lock (O3).
+/// it never happens under the object lock (O3). Only a debug build checks it.
 pub(crate) fn pages_dropped() {
-    assert!(!objects::is_locked(), "pages freed under OBJECTS (O3)");
+    #[cfg(debug_assertions)]
+    assert!(!is_held_here(), "pages freed under OBJECTS (O3)");
 }
 
 /// The address space of a proxy.

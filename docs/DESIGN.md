@@ -839,7 +839,10 @@ before one is proven.
 
 The kernel starts with one lock around its shared state. That lock is never
 held across a blocking path, a page fault, a wait for a pager, or a wait for
-another CPU. Measurements decide whether it is split later.
+another CPU. Measurements decide whether it is split later. Today `OBJECTS` is this
+lock, and small locks of its own guard memory, the heap, the scheduler, devices, and the
+file system, all in one order.
+[Several CPUs behind one kernel lock](adr/0062-several-cpus.md) describes the design.
 
 One architectural decision is **not to allow arbitrary external code to
 replace the privileged scheduler**.

@@ -1,0 +1,213 @@
+//! `test-smp-lock` (interactive): the order of the locks, and the checker of
+//! debug builds that watches it (A6, S2, I3).
+//!
+//! The harness boots the image once for each step and sends its number. Step 1
+//! does only what is allowed. Every other step makes one mistake. A debug kernel
+//! panics with the names of the locks, and a release kernel, which has no
+//! checker, goes on. No mistake here makes a kernel without a checker wait.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
+use core::fmt;
+#[cfg(debug_assertions)]
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use abi::Rights;
+
+use super::hooks;
+use super::proxy::Proxy;
+#[cfg(debug_assertions)]
+use crate::arch;
+use crate::console::{self, println};
+use crate::scheduler::{self, Block};
+use crate::synchronization::{Lock, LockName};
+use crate::{memory, objects};
+
+static EARLY: Lock<()> = Lock::new(LockName::Net, ());
+static LATE: Lock<()> = Lock::new(LockName::Test, ());
+
+pub(super) fn run() {
+    println!("test smp-lock: which step?");
+    match read_byte() {
+        b'1' => allowed(),
+        b'2' => wrong_order(),
+        b'3' => same_rank(),
+        b'4' => park(),
+        b'5' => switch(),
+        b'6' => return_to_user(),
+        b'7' => lock_in_handler(),
+        b'8' => lock_in_handler_beside_another(),
+        other => panic!("no step {other}"),
+    }
+    println!("test smp-lock: went on");
+}
+
+fn read_byte() -> u8 {
+    loop {
+        if let Some(byte) = console::try_read_byte() {
+            return byte;
+        }
+        scheduler::kernel_yield();
+    }
+}
+
+fn allowed() {
+    let early = EARLY.lock();
+    let late = LATE.lock();
+    drop(early);
+    // The first one can be taken again only if both are released.
+    drop(late);
+    drop(EARLY.lock());
+    println!("smp-lock: two locks in order, released in another order ok");
+
+    replace_hook();
+    println!("smp-lock: a hook that never ran is freed after the lock ok");
+
+    #[cfg(debug_assertions)]
+    knows_own_locks();
+    #[cfg(debug_assertions)]
+    knows_handlers();
+}
+
+/// Frees an armed action. The heap comes before the lock of the hook.
+fn replace_hook() {
+    static FREED: AtomicBool = AtomicBool::new(false);
+    struct Action;
+    impl Drop for Action {
+        fn drop(&mut self) {
+            FREED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // The captured number makes the action take memory.
+    let captured = (Action, core::hint::black_box(7_u64));
+    hooks::arm(1, move || {
+        let (_action, number) = captured;
+        panic!("the old action ran with {number}");
+    });
+    assert!(!FREED.load(Ordering::Relaxed));
+    hooks::arm(1, || ());
+    assert!(FREED.load(Ordering::Relaxed), "the old action stays");
+    hooks::after_round();
+}
+
+#[cfg(debug_assertions)]
+fn knows_own_locks() {
+    let early = EARLY.lock();
+    let late = LATE.lock();
+    assert!(EARLY.is_held_here() && LATE.is_held_here());
+    drop(early);
+    assert!(!EARLY.is_held_here() && LATE.is_held_here());
+    drop(late);
+    assert!(!LATE.is_held_here());
+
+    assert!(!objects::is_held_here());
+    objects::with_objects(|_, _| assert!(objects::is_held_here()));
+    assert!(!objects::is_held_here());
+    println!("smp-lock: this CPU knows which locks it holds ok");
+}
+
+/// What [`in_handler`] saw at the last interrupt of each vector.
+#[cfg(debug_assertions)]
+static SEEN: [AtomicU8; 256] = [const { AtomicU8::new(UNSEEN) }; 256];
+#[cfg(debug_assertions)]
+const UNSEEN: u8 = 0;
+#[cfg(debug_assertions)]
+const INSIDE: u8 = 1;
+#[cfg(debug_assertions)]
+const OUTSIDE: u8 = 2;
+
+#[cfg(debug_assertions)]
+fn knows_handlers() {
+    use crate::synchronization::is_in_handler;
+
+    assert!(!is_in_handler());
+    for vector in arch::testing::enter_each_handler() {
+        let seen = SEEN
+            .get(usize::from(vector))
+            .map_or(UNSEEN, |seen| seen.load(Ordering::Relaxed));
+        assert_eq!(seen, INSIDE, "the handler of vector {vector}");
+        assert!(!is_in_handler(), "after the handler of vector {vector}");
+    }
+    println!("smp-lock: this CPU knows when it is in a handler ok");
+}
+
+/// Set for a step whose mistake is made by the next handler.
+static IS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Called by every interrupt handler that returns.
+pub(crate) fn in_handler(vector: u8) {
+    #[cfg(debug_assertions)]
+    if let Some(seen) = SEEN.get(usize::from(vector)) {
+        let state = if crate::synchronization::is_in_handler() {
+            INSIDE
+        } else {
+            OUTSIDE
+        };
+        seen.store(state, Ordering::Relaxed);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = vector;
+
+    if IS_ARMED.load(Ordering::Relaxed) {
+        drop(LATE.lock());
+        IS_ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+fn wrong_order() {
+    let _late = LATE.lock();
+    memory::stats().expect("memory stats");
+}
+
+/// The state of a slot is behind the lock of the scheduler.
+fn same_rank() {
+    let _late = LATE.lock();
+    scheduler::state(0);
+}
+
+/// The time has come already, so the thread would not wait.
+fn park() {
+    let _late = LATE.lock();
+    scheduler::park(Block::Until(0));
+}
+
+/// No other thread is there, so nothing would switch.
+fn switch() {
+    let _late = LATE.lock();
+    scheduler::yield_now();
+}
+
+/// A call of a program keeps a lock.
+fn return_to_user() {
+    let root = objects::boot_handles().expect("boot handles").root;
+    let (mut p, handles) = Proxy::new(&[(root, Rights::READ)]);
+    hooks::arm(1, || core::mem::forget(LATE.lock()));
+    p.close(*handles.first().expect("one handle"))
+        .expect("close");
+}
+
+fn lock_in_handler() {
+    wait_for_handler();
+}
+
+/// The console's lock is held while its text is formatted.
+fn lock_in_handler_beside_another() {
+    struct Waits;
+    impl fmt::Display for Waits {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            wait_for_handler();
+            f.write_str("a handler came")
+        }
+    }
+    println!("smp-lock: {}", Waits);
+}
+
+/// Returns after the next handler, at the latest that of the timer.
+fn wait_for_handler() {
+    IS_ARMED.store(true, Ordering::Relaxed);
+    while IS_ARMED.load(Ordering::Relaxed) {
+        core::hint::spin_loop();
+    }
+}

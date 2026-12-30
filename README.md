@@ -367,6 +367,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `fault-wait` | 31 checks on page faults in a range that is changing: loads, stores, and jumps during a map, protect, and unmap wait if the finished change allows them, and end the program at once if not; no page is writable while another view is executable; a later change hides no fault; a protect over mixed permissions and over two views of the same frames | 33 |
 | `threads` | 128 checks on programs with several threads: the registers, stack, and thread pointer of a new thread; the first thread leaves first, and the last one ends the process with 0; one of three threads faults; `exit` beside a created thread and beside threads in each kind of wait; 200 threads in turn without a handle; the last handle to a created thread; several threads wait for one; a wait with every kind of deadline; each thread keeps its thread pointer over 50 switches; loads, stores, and jumps beside a map, protect, and unmap, also while the changes repeat; a call whose output lies in a changing range; two threads that change one range, create memory objects, use one endpoint, read one file, or wait for one child; a handle that another thread closes during a wait; a `spawn` beside the end of its process; counts at baseline after each group | 33 |
 | `threads-negative` | 61 checks on refusals of the thread calls: a version 1.0 program has none of them; each row of the failure tables and pairs of rows, where the first one wins; 16 threads in a process, 32 in the system, no free object, and no free handle; missing rights; no message and no grant carries a thread; a refused call changes nothing | 33 |
+| `smp-lock` | Eight boots for the order of the kernel locks. Boot 1: two locks in order, a replaced hook, which locks this CPU holds, and which code is an interrupt handler. Boots 2 to 8 make one mistake each: a lock out of order, two locks of one rank, a lock held at a park, at a switch, and at the return to a program, and a lock in an interrupt handler, once while the console is locked. A debug kernel panics with the names of the locks. A release kernel has no checker and goes on. | 33, then 35 (33 in release) |
 | `thread-program` | 21 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; a dropped handle, which leaves the thread and its memory; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a frame that is larger than the guard page, a panic, and an `exit` in one thread end the program | 33 |
 | `tls` | 17 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own, beside Rust code that rounds to nearest; two programs that keep different sums in SSE registers while each is switched in 50 times | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |
@@ -377,12 +378,13 @@ one data disk, which is never rebuilt between their boots (logs
 `target/test-serial-CASE-N.log` for boot N > 1). Their interactive boots
 use the `disk` image (the kernel shell).
 
-The `shell`, `input`, and `userland` cases drive the guest over a FIFO. The
+The `shell`, `input`, `userland`, and `smp-lock` cases drive the guest over a FIFO. The
 shell case sends each line only after the previous `axiom> ` prompt appears,
 and waits for the asynchronous `usermode: exited` report and the prompt after
 it. The input case sends its line once the guest reports its reader blocked.
+The `smp-lock` case sends the number of a step at each boot.
 The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
-appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All three check
+appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All four check
 the full transcript.
 
 Every case also requires exactly one boot banner on its checked output.
@@ -480,6 +482,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   acpi-tables/              no_std ACPI table validation and decoding (host-tested)
   src/boot/                 boot data and initialization order
   src/memory/               frames, pages of memory objects, kernel paging, heap
+  src/synchronization/      the kernel's lock type, the lock order, and its checker for debug builds
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
   src/objects/              object arena, kernel handles, object lifetimes, address spaces
   src/syscall/              int 0x80 dispatch and user-memory validation

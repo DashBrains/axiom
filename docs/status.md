@@ -1,5 +1,106 @@
 # Axiom status
 
+## M39 several CPUs, step 1
+
+Complete. Every kernel lock is a ticket lock with a rank, and a debug kernel checks the lock
+order. The kernel still uses one CPU, and no program sees a difference. The interface version stays 1.9.
+
+CPUs will get a ticket lock in the order in which they asked for it. All locks wait with one
+function, which later steps extend. The checker knows the locks that this CPU holds. It
+panics with the names of the locks for a lock out of order, for one that is held at a
+park, a switch, or the return to user mode, and for one that is asked for in an interrupt
+handler. A release kernel holds none of it.
+
+Changed files:
+
+- `kernel/src/synchronization/` is new and is built for x86-64 only. `mod.rs` has the lock,
+  `order.rs` the names and ranks, `checked.rs` the checker, and `unchecked.rs` the same interface
+  with no size and no code for release builds.
+- Every file with a lock uses it: `kernel/src/memory/`, `scheduler/`, `objects/`,
+  `filesystem/`, `process/`, `devices/`, `console/`, and `tests/`.
+- `kernel/src/arch/x86_64/interrupts.rs` tells the checker when a handler starts and when it has
+  acknowledged its interrupt. `local_apic.rs` and `testing.rs` let the new case enter each handler.
+- `kernel/src/tests/hooks.rs` and `kernel/src/devices/reset.rs` ask whether this CPU holds the
+  object lock, and no longer whether anyone does.
+- `kernel/src/tests/smp_lock.rs` is new and has the case `smp-lock`. `tools/test-serial.sh` boots
+  it eight times.
+- `clippy.toml`, `Cargo.toml`, and `kernel/src/main.rs` refuse the lock types of `spin` in the rest of
+  the kernel. `tools/check-layout.sh` allows the new module.
+- ADR 0062 is new and accepted. The invariants, the architecture, the design, the
+  development guide, and the README follow it.
+
+Decisions:
+
+- The kernel uses the features `ticket_mutex` and `use_ticket_mutex` of `spin` 0.12.3 in place of
+  `spin_mutex`. The first one does not build without the second or `spin_mutex`. With the
+  second one the other locks of the crate are ticket locks too. No dependency was added, and
+  `Cargo.lock` did not change. Programs keep `spin_mutex`.
+- A lock is made with a name from one list, and a name without a rank does not compile.
+- The code of the timer after its acknowledgement is not part of the handler, because it runs only
+  if the tick interrupted ring 3. So a tick can still take the scheduler lock there.
+- `hooks::arm` freed the action that it replaced while it held its own lock, against the order. It
+  now frees it afterward. No other code broke the order.
+
+Changed expectations:
+
+- Two checks of test kernels, that no pages are freed and no reset step runs under the object lock,
+  run in debug builds only. Before, they also ran in release test kernels. Only the checker knows
+  which CPU holds a lock.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test --workspace --exclude kernel` passed 1,017 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with each of the 63 kernel test
+  features alone, and with `kernel/lint-all-cases` and all of them together. The last one and the
+  kernel with each feature alone also passed with `--release`. Clippy passed for the ARM64 kernel
+  without a feature and with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, `cargo deny check`, `tools/build-image.sh --release`, and
+  `tools/check-vector-use.sh` on the release kernel passed.
+- The release kernel has no message and no symbol of the checker. The same search finds 5 messages and
+  215 symbols in the debug kernel.
+- These cases passed in debug: `smp-lock`, `boot`, `breakpoint`, `panic`, `page-fault`, `double-fault`,
+  `bad-root`, `heap-oom`, `framebuffer-panic`, `framebuffer-boot`, `memory`, `apic`, `timer`, `input`,
+  `clock`, `sched`, `process`, `spawn`, `threads`, `threads-negative`, `stop`, `last-close`,
+  `fault-wait`, `mem-objects`, `mem-negative`, `msg`, `msg-negative`, `msg-call`, `shm`,
+  `shm-negative`, `user-copy`, `block`, `device-reset`, `udev-reset`, `udev-negative`, `fs`, `fat`,
+  `fat-write`, `net`, `netd`, `ipc`, `service`, `services`, `edit`, `userland`, and `shell`.
+- `fat-write` ran into its limit of 60 seconds once, on a busy host. Its checks had all passed by then. Two
+  later runs passed in 22 and 26 seconds, and three of the kernel before the change in 21 to 32.
+- `smp-lock`, `sched`, `threads`, `msg-call`, `netd`, `user-copy`, `stop`, and `udev-reset` passed in
+  release.
+- 26 wrong changes were tried one at a time, among them a missing check at each point, two locks of
+  one rank allowed, each handler without its mark, a lock kept over a switch, a panic
+  report that takes the console lock, a checker in the release kernel, a name without a rank, and plain
+  locks of `spin`. Each made a check fail. At first Clippy let the name `spin::Mutex` pass, because it is
+  an alias, so `clippy.toml` now names it too.
+- Release images of before and after booted in turns, 16 times each, on a busy host. The time is
+  from the boot line to the last line of the case.
+
+  | Case | Median before | Median after | Fastest before and after |
+  | --- | --- | --- | --- |
+  | `sched` | 0.885 s | 0.884 s | 0.867 s, 0.761 s |
+  | `msg-call` | 0.546 s | 0.552 s | 0.542 s, 0.541 s |
+  | `fs` | 0.117 s | 0.117 s | 0.114 s, 0.116 s |
+  | `fat-write`, first boot | 1.329 s | 1.305 s | 1.231 s, 1.206 s |
+
+  The differences are smaller than those between two runs of one image. `sched` also counts in
+  ticks: its kernel task was polled 21 times in 10 ticks in 15 of 16 runs before and in all 16 after,
+  and its sleeper ran twice in 20 ticks in every run.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- The checker sees only the code that runs in a debug build. It does not read the source.
+- The lock of an interrupt source and that of the input consumer do not exist yet, so the
+  checker has no rank for them. Whoever adds the first lock that a handler takes has to allow it there.
+- `smp-lock` proves what one CPU can show. The order in which several CPUs get a lock, and a
+  CPU that answers requests while it waits, follow with the steps that build them.
+- One CPU never waits for a lock, so the measurements say nothing about waiting.
+- Nothing was run on hardware.
+
+The next step, the data of each CPU, has not started.
+
 ## M37 waits and clocks, step 1
 
 Complete. A program can read two clocks in nanoseconds: the time since boot and the date.

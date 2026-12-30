@@ -148,37 +148,48 @@ cited below.
   which panics with `memory allocation of N bytes failed`. The panic handler
   then halts, or exits QEMU with status 35 in test images. Checked by the
   `memory` (`try_reserve`) and `heap-oom` test cases.
-- **A5 — No allocation in interrupt, exception, or panic paths.** Exception
-  and panic paths format straight to serial (`console::force_write_fmt`).
-  The x86-64 panic handler also draws to the reserved screen rows (C6).
-  None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
-  deadlock on memory state held by the code they interrupted. IRQ handlers are
-  stricter still (I1).
-- **A6 — Lock order.** `OBJECTS` (the object arena and kernel handle table),
-  then `MEMORY`, then the heap lock or the console lock. The locks of the
-  scheduler, the kernel stack pool, and the reaper's list may be taken under
-  `OBJECTS`, and no lock is taken under them. The list of references to
-  release is a local value and has no lock (X2). Code holding `MEMORY`
-  may take the heap lock (`memory::stats`), but never the reverse. The global
-  allocator takes only the heap lock. Object destruction that needs `MEMORY`
-  runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
-  after `OBJECTS`. Code holding `FS` may take the heap lock, `BLOCK` to read,
-  write, and flush the disk, and the locks of the archive diagnostic path in
-  C6, and no other kernel lock (V5). File syscalls take `FS` without `OBJECTS`,
-  because the disk can be slow. A round of a system call (U7) holds `OBJECTS`
-  and takes `MEMORY`, the console lock, or `NET` for one step at a time. A
-  change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
-  page tables (G4). Wakes and marks are set under `OBJECTS`, and the scheduler
-  never takes `OBJECTS` itself (X3, S6). `PCI` (the device registry and
-  configuration space) comes after `OBJECTS` and before `MEMORY` (mapping BARs at
-  probe time, the MSI-X table and pending bits during message setup, and the
-  memory map for the check of a page range). Nothing under `PCI` takes `OBJECTS`.
-  Every call on a device, the close of its last handle, and the end of a reset hold
-  both (D9). A step of a reset holds only `PCI`. `BLOCK` (the driver) is taken alone,
-  after the probe releases `PCI`, and requests take no other lock while it is
-  held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
-  (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
-  (`services::reap` polls the service under it).
+- **A5 — No allocation in interrupt, exception, or panic paths.** Exception and
+  panic paths format straight to serial (`console::force_write_fmt`). The x86-64
+  panic handler also draws to the reserved screen rows (C6). None of these paths
+  takes any lock, so they cannot deadlock on state held by the code they
+  interrupted (A6). IRQ handlers are stricter still (I1).
+- **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
+  all locks that it holds, so it holds at most one of each rank
+  ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
+
+  | Rank | Lock |
+  | --- | --- |
+  | 1 | `RUNNING` of the boot services, because `services::reap` polls the service under it |
+  | 2 | `OBJECTS`, the kernel lock: the object arena and the kernel handle table |
+  | 3 | `PCI`: the device registry and configuration space |
+  | 4 | `NET`: the network driver |
+  | 4a, 4b | `FS`, then `BLOCK`, the block driver |
+  | 5 | `MEMORY` |
+  | 6 | The kernel heap |
+  | 7 | The scheduler, the kernel stack slots, the reaper's list, and the locks of test kernels |
+  | 8 | The console and the screen |
+
+  - Every lock is a `synchronization::Lock`. `Lock::new` takes a `LockName`, and a name
+    without a rank does not compile. `clippy.toml` refuses the lock types of `spin` in the
+    rest of the kernel, and CI denies the warning. If the kernel turns on another lock type
+    of `spin`, add it there.
+  - In a debug build a checker keeps the locks that this CPU holds. A lock out of order is
+    a panic that names both. A CPU that asks again for a lock that it holds gets this panic
+    too, and not an endless wait. A release build holds none of it. The panic path takes no
+    lock (A5), so it never reaches the checker. Checked by the `smp-lock` case.
+  - A round of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the console lock, or `NET`
+    for one step at a time. A change of a mapping holds `OBJECTS` for its record and takes
+    `MEMORY` for its page tables (G4). Wakes and marks are set under `OBJECTS`, and the
+    scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that needs `MEMORY` runs
+    after `OBJECTS` is released (O3). The list of references to release is a local value and
+    has no lock (X2).
+  - Every call on a device, the close of its last handle, and the end of a reset hold
+    `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`. `PCI` is held over
+    `MEMORY` to map BARs, to set up messages, and to check a page range.
+  - Code holding `FS` takes only what V5 names. File syscalls take `FS` without `OBJECTS`,
+    because the disk can be slow. `BLOCK` is taken after the probe releases `PCI`, and
+    requests take no other lock while it is held (D4). `NET` is taken alone or after
+    `OBJECTS` (D6).
 
 - **A7 — ARM64 canary entry.** The loader exits UEFI boot services and enters
   the ARM64 kernel at EL1 with all interrupts masked. The firmware's
@@ -218,11 +229,16 @@ cited below.
     enables interrupts. A successful start makes later calls do nothing
     and allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
-  holder.** Because of I1, interrupts may arrive while kernel code holds any
-  lock without risking a deadlock. The scheduler lock is taken by the timer
-  only from ring 3, and by kernel code otherwise. A future lock that an IRQ
-  handler must take from ring 0 has to be held with interrupts disabled for
-  its whole critical section, and needs an update here first.
+  holder.** Because of I1, interrupts may arrive while kernel code holds any lock
+  without risking a deadlock. The scheduler lock is taken by the timer only from
+  ring 3, and by kernel code otherwise. It does so after it has acknowledged the
+  interrupt, when the handler is over and its CPU is in thread context. In a debug
+  build every handler that returns tells the checker (A6) from its start until then,
+  and a lock that is asked for meanwhile is a panic with its name and that of a lock
+  that the CPU holds. Checked by the `smp-lock` case, which enters each of these
+  handlers. A future lock that an IRQ handler must take from ring 0 has to be held
+  with interrupts disabled for its whole critical section, and needs an update here
+  first.
 - **I4 — The idle path cannot lose a wake.**
   - The executor checks the wake flag with interrupts disabled, runs user
     threads if any is ready (returning when the kernel thread's turn comes
@@ -411,10 +427,10 @@ cited below.
   `process`, `handles`, `mem-negative`, `shm-negative`, and `msg-negative` cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
-- **H6 — Task context only.** The `TABLE` lock is taken only from task context
-  (boot, `objects::stats`), never from interrupt, exception, or panic paths.
-  No other lock is held while it is taken, and `objects` copies the statistics
-  out before printing.
+- **H6 — Task context only.** The table has no lock of its own and is part of
+  `OBJECTS`, which is taken only from task context (boot, `objects::stats`),
+  never from interrupt, exception, or panic paths. `objects` copies the
+  statistics out before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
   the object. Closing or narrowing away the only reader of a new endpoint
@@ -467,7 +483,8 @@ the `abi`/`handle-table` host tests check these rules.
   ring-0 stack, which has an unmapped guard page below it.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
   ring 3 only by returning from an interrupt or syscall frame, or through
-  its first `iretq`, and no kernel path suspends holding a lock (S2).
+  its first `iretq`, and no kernel path suspends holding a lock (S2). In a debug build the
+  return to user mode panics with the name of a lock that is held.
 - **U6 — Syscalls validate everything before acting.** The order is the
   handles among the arguments (slot, generation, kind, rights, through the
   caller's own table), then the numbers with every length bound, then the
@@ -792,16 +809,16 @@ rules.
 - **S1 — Only ring 3 is preempted.** The timer switches threads only when the
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
-- **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
-  `yield`, `sleep`, a syscall that waits for an event or for an absent page,
-  a syscall between two groups of the pages it clears, maps, protects, or unmaps
-  (G2, G4),
-  a page fault that waits for a change (U8), the stop of a thread at its return
-  to user mode (S4), timer preemption of ring 3, and the kernel thread's idle
-  step or kernel waits. None of these holds a spin lock; the scheduler's own lock is
-  released before the switch saves or loads anything (I7), and switches run
-  with interrupts disabled. On one CPU, every lock is therefore deadlock-free.
-  A resumed syscall performs only its own work. All work for a stopped thread or
+- **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in `yield`,
+  `sleep`, a syscall that waits for an event or for an absent page, a syscall between
+  two groups of the pages it clears, maps, protects, or unmaps (G2, G4), a page fault
+  that waits for a change (U8), the stop of a thread at its return to user mode (S4),
+  timer preemption of ring 3, and the kernel thread's idle step or kernel waits. None
+  of these holds a spin lock; the scheduler's own lock is released before the switch
+  saves or loads anything (I7), and switches run with interrupts disabled. On one CPU,
+  every lock is therefore deadlock-free. In a debug build a park, a switch, and the
+  return to user mode panic if this CPU holds a lock (A6). Checked by the `smp-lock`
+  case. A resumed syscall performs only its own work. All work for a stopped thread or
   an ended process runs in the reaper, on the kernel thread (O7).
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle reaches it: it waits at most one

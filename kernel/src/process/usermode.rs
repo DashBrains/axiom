@@ -13,7 +13,6 @@ use abi::{Handle, Rights};
 #[cfg(feature = "qemu-test")]
 use handle_table::Access;
 use object_arena::ObjectId;
-use spin::Mutex;
 
 use crate::arch::paging::KERNEL_MANAGED_START;
 #[cfg(feature = "qemu-test")]
@@ -31,6 +30,7 @@ use crate::process::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::process::{self, ProgramImage, loader::LoadError};
 use crate::scheduler::ThreadSet;
+use crate::synchronization::{Lock, LockName};
 
 /// Where the embedded test-program image is mapped (read + execute).
 #[cfg(feature = "qemu-test")]
@@ -54,7 +54,7 @@ pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
 
 /// The kernel stack slots in use. The lock is taken alone or after `OBJECTS`,
 /// and nothing is taken after it.
-static KERNEL_STACKS_USED: Mutex<ThreadSet> = Mutex::new(ThreadSet::EMPTY);
+static KERNEL_STACKS_USED: Lock<ThreadSet> = Lock::new(LockName::KernelStacks, ThreadSet::EMPTY);
 
 /// Prepares user execution: checks that the kernel's own table leaves the
 /// user window unused (U1), and maps the guarded kernel stack

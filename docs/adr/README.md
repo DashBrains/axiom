@@ -62,6 +62,7 @@ records the choice. Tests and the status log record implementation evidence.
 | [0059](0059-threads-thread-local-storage-and-vector-state.md) | Threads, thread-local storage, and vector state |
 | [0060](0060-device-access-from-user-space.md) | Device access from user space |
 | [0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) | Atomic waits, wait sets, timers, and clocks |
+| [0062](0062-several-cpus.md) | Several CPUs behind one kernel lock |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the

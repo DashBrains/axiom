@@ -22,7 +22,7 @@ const ISR: usize = 0x100;
 const IRR: usize = 0x200;
 const ESR: usize = 0x280;
 const CMCI: usize = 0x2f0;
-#[cfg(feature = "test-apic")]
+#[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
 const ICR: usize = 0x300;
 const LVT_TIMER: usize = 0x320;
 const LVT_THERMAL: usize = 0x330;
@@ -155,14 +155,14 @@ impl LocalApic {
         assert_eq!(self.registers.read32(LVT_LINT0), MASKED_ENTRY);
     }
 
-    #[cfg(feature = "test-apic")]
+    #[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
     pub(super) fn send_to_self(&self, vector: u8) {
         const DELIVERY_PENDING: u32 = 1 << 12;
         self.registers.write32(ICR, (1 << 18) | u32::from(vector));
         assert!((0..100_000).any(|_| self.registers.read32(ICR) & DELIVERY_PENDING == 0));
     }
 
-    #[cfg(feature = "test-apic")]
+    #[cfg(any(feature = "test-apic", feature = "test-smp-lock"))]
     pub(super) fn pending(&self, vector: u8) -> bool {
         let bank = usize::from(vector / 32);
         self.registers.read32(IRR + 0x10 * bank) & (1 << (vector % 32)) != 0

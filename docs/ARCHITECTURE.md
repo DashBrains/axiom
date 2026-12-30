@@ -66,6 +66,12 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
+Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
+has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
+out of order or in an interrupt handler, or held at a switch or at the return to user mode. The
+kernel uses one CPU. [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the
+order and the design for more. [Invariant A6](invariants.md) has the present locks.
+
 The threads of a process share its address space and its handle table. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that
@@ -319,7 +325,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `capabilities/` | Rights and delegation policy beyond handle tables. |
 | `ipc/` | Channels, events, and shared-memory grants. |
 | `interrupts/` | Architecture-neutral interrupt routing. |
-| `synchronization/` | Kernel locks and wait primitives. |
+| `synchronization/` | The kernel's lock type, the lock order, and its checker for debug builds. Built for x86-64 only, until ARM64 has user mode. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
 | `process/` | Processes, program loading, and boot services. |
 | `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |

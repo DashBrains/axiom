@@ -207,6 +207,8 @@ mod services;
 mod shm;
 #[cfg(feature = "test-shm-negative")]
 mod shm_negative;
+#[cfg(feature = "test-smp-lock")]
+pub(crate) mod smp_lock;
 #[cfg(feature = "test-spawn")]
 mod spawn;
 #[cfg(feature = "test-stop")]
@@ -406,7 +408,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-threads") as usize
     + cfg!(feature = "test-threads-negative") as usize
     + cfg!(feature = "test-thread-program") as usize
-    + cfg!(feature = "test-tls") as usize;
+    + cfg!(feature = "test-tls") as usize
+    + cfg!(feature = "test-smp-lock") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -549,6 +552,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     thread_program::run();
     #[cfg(feature = "test-tls")]
     tls::run();
+    #[cfg(feature = "test-smp-lock")]
+    smp_lock::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

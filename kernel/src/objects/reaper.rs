@@ -28,7 +28,6 @@
 //! Nothing here allocates or needs a free slot of any table.
 
 use object_arena::ObjectId;
-use spin::Mutex;
 
 use super::{
     HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released, arena_error,
@@ -38,6 +37,7 @@ use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, StoppedThread, clock};
+use crate::synchronization::{Lock, LockName};
 
 /// What the reaper keeps in a process.
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,11 +62,14 @@ struct Work {
     channels: [Option<ObjectId>; PROCESS_HANDLES],
 }
 
-static WORK: Mutex<Work> = Mutex::new(Work {
-    first: None,
-    last: None,
-    channels: [None; PROCESS_HANDLES],
-});
+static WORK: Lock<Work> = Lock::new(
+    LockName::Reaper,
+    Work {
+        first: None,
+        last: None,
+        channels: [None; PROCESS_HANDLES],
+    },
+);
 
 /// Whether the reaper or a device has a step to do.
 pub(crate) fn has_work() -> bool {

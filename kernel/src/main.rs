@@ -6,6 +6,8 @@
     reason = "page tables, port and MMIO access, context switches, and user memory"
 )]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
+// A lock without a rank is refused (`clippy.toml`, A6).
+#![warn(clippy::disallowed_types)]
 #![no_main]
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 // Each test image runs one case and leaves most services unused. Dead code is
@@ -46,6 +48,8 @@ mod objects;
 mod process;
 #[cfg(target_arch = "x86_64")]
 mod scheduler;
+#[cfg(target_arch = "x86_64")]
+mod synchronization;
 #[cfg(target_arch = "x86_64")]
 mod syscall;
 #[cfg(all(target_arch = "x86_64", feature = "qemu-test"))]

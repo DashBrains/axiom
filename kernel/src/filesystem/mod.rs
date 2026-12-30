@@ -14,10 +14,10 @@
 
 use abi::AxiomError;
 use fat32::{Fat32, Geometry, Mode, MountError};
-use spin::Mutex;
 use vfs::{FileSystem, Limits, Mounted, NodeId, OpenFile, RamFs};
 
 use crate::devices::block::{self, BlockError};
+use crate::synchronization::{Lock, LockName};
 
 /// The RAM file system's enforced limits: 2 MiB of file data in total, well
 /// inside the 4 MiB heap and enough for the programs in `/bin`, 512 KiB per
@@ -41,7 +41,7 @@ const _: () = assert!(crate::objects::OBJECT_CAPACITY <= fat32::MAX_PINNED);
 /// The mount point's name in the RAM file system's root.
 pub(crate) const DISK_MOUNT: &str = "disk";
 
-static FS: Mutex<Option<Namespace>> = Mutex::new(None);
+static FS: Lock<Option<Namespace>> = Lock::new(LockName::FileSystem, None);
 
 /// The data disk, as FAT32 sees it: whole sectors through the block layer.
 pub(crate) struct BlockDisk {

@@ -365,16 +365,20 @@ These notes cover the implementation through 0.7.0. The
   non-canonical stack addresses. QEMU 11.1 raised #GP in the test and 8.2
   raised #PF. Assert containment across versions. To exercise #SS itself,
   `test-user-negative` adds a not-present stack segment.
-- Kernel code, including syscalls, runs until an explicit switch point.
-  Block or yield only with locks released. The reaper frees a user thread's
-  ring-0 stack from the kernel thread after the thread has stopped. Keep syscall
-  scratch buffers within the 16 KiB kernel stack budget. Current paths use at
-  most two 256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
-  Message payloads and the reply of a `channel_call` use heap memory.
-  Work for a stopped thread or an ended process belongs in a step of the reaper,
-  and never on top of a call of another process.
-  These are the deepest stacks measured in debug on QEMU. They are measured
-  paths and no upper bounds. A timer interrupt adds 472 bytes at any depth.
+- Kernel code, including syscalls, runs until an explicit switch point. Block or
+  yield only with locks released. A new lock is a `synchronization::Lock` with a
+  `LockName` and a rank in `order.rs`. Take it in rising order, and drop values that
+  free heap memory after a lock of rank 7 or 8 is released. A new interrupt handler
+  calls `synchronization::enter_handler` first and drops the guard after it
+  acknowledges the interrupt. Run the changed path in a debug build once, because
+  only that checks the order. The reaper frees a user thread's ring-0 stack from the
+  kernel thread after the thread has stopped. Keep syscall scratch buffers within
+  the 16 KiB kernel stack budget. Current paths use at most two 256-byte paths, a
+  1,024-byte I/O buffer, or one 1,514-byte frame. Message payloads and the reply of
+  a `channel_call` use heap memory. Work for a stopped thread or an ended process
+  belongs in a step of the reaper, and never on top of a call of another process.
+  These are the deepest stacks measured in debug on QEMU. They are measured paths
+  and no upper bounds. A timer interrupt adds 472 bytes at any depth.
 
   | Path | Bytes |
   | --- | --- |
@@ -563,11 +567,10 @@ These notes cover the implementation through 0.7.0. The
 - RamFs reserves fallibly before mutation. Check its tree with
   `RamFs::check` after filesystem tests. `/bin` occupies space at boot
   and appears in root listings. Compare usage to that baseline.
-- The filesystem lock order is `FS`, then `BLOCK`. Place large caches on
-  the heap with fallible allocation. An 8 KiB inline cache copied in a
-  debug build double-faulted the boot stack. Indexed listings rescan from
-  the start and cost quadratic time. Cap FAT32 directories at 4,096
-  slots so even a looping directory returns.
+- Place large caches on the heap with fallible allocation. An 8 KiB inline
+  cache copied in a debug build double-faulted the boot stack. Indexed
+  listings rescan from the start and cost quadratic time. Cap FAT32
+  directories at 4,096 slots so even a looping directory returns.
 - Test FAT32 with images from the independent `fatfs` implementation and
   with a disk that panics on out-of-bounds reads. Include invalid entries
   at chain boundaries. `fatfs` can miscount FSInfo free space, put
@@ -618,7 +621,13 @@ These notes cover the implementation through 0.7.0. The
   right after a round releases the lock, which is where a second CPU could act.
   `user-copy` also takes the user half of the page table away during each round,
   so a copy through a user address faults. With the hooks, the kernel also panics
-  if the pages of a memory object go while the object lock is held.
+  if this CPU frees the pages of a memory object while it holds the object lock. Only a debug
+  build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
+  the old hook after it releases its own lock, because that frees heap memory.
+- `smp-lock` boots eight times and sends the number of a step each time. The first step
+  does what is allowed, and enters every interrupt handler that returns. Each of the others
+  makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
+  no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
 - The feature `proxy-siblings` lets a proxy have more threads. `Proxy::sibling`
   creates one that takes calls through a mailbox of its own, so two calls of one
   process can wait beside each other. `turns_until` runs user threads until a state

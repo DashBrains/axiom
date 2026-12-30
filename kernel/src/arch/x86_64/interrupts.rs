@@ -26,6 +26,7 @@ use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
 use crate::memory::{MemoryError, mmio};
 use crate::scheduler::clock;
 use crate::scheduler::task;
+use crate::synchronization;
 
 pub(super) const COM1_VECTOR: u8 = 48;
 pub(super) const TIMER_VECTOR: u8 = 240;
@@ -143,6 +144,10 @@ fn install_runtime_gates(idt: &mut InterruptDescriptorTable) {
 extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
     _frame: InterruptStackFrame,
 ) {
+    let _handler = synchronization::enter_handler();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(VECTOR);
+
     if TAKEOVER {
         if let Some(count) = TAKEOVER_COUNTS.get(usize::from(VECTOR)) {
             count.fetch_add(1, Ordering::Relaxed);
@@ -170,6 +175,10 @@ extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
+    let _handler = synchronization::enter_handler();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(BREAKPOINT_VECTOR);
+
     console::force_write_fmt(format_args!(
         "EXCEPTION: BREAKPOINT at {:#x}\n",
         frame.instruction_pointer.as_u64()
@@ -327,10 +336,25 @@ unsafe extern "sysv64" fn timer_entry() {
     )
 }
 
-/// Counts and acknowledges a tick before any ring-3 preemption.
+/// Counts and acknowledges a tick before any ring-3 preemption. After that the
+/// code is no longer part of a handler, so it can take the scheduler lock: no
+/// kernel code was interrupted.
 extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
+    count_tick();
+
+    if frame.is_from_user() {
+        crate::scheduler::charge_tick();
+        crate::scheduler::preempt();
+        crate::scheduler::stop_if_marked();
+    }
+}
+
+fn count_tick() {
+    let _handler = synchronization::enter_handler();
     clock::tick();
     task::wake();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(TIMER_VECTOR);
 
     let local = local();
     #[cfg(feature = "test-apic")]
@@ -341,21 +365,23 @@ extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
         !local.in_service(TIMER_VECTOR),
         "timer interrupt was not acknowledged before switching"
     );
-
-    if frame.is_from_user() {
-        crate::scheduler::charge_tick();
-        crate::scheduler::preempt();
-        crate::scheduler::stop_if_marked();
-    }
 }
 
 extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
+    let _handler = synchronization::enter_handler();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(COM1_VECTOR);
+
     console::receive_interrupt();
     task::wake();
     local().acknowledge();
 }
 
 extern "x86-interrupt" fn error_handler(_frame: InterruptStackFrame) {
+    let _handler = synchronization::enter_handler();
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(ERROR_VECTOR);
+
     let local = local();
     ERROR_BITS.fetch_or(local.collect_error(), Ordering::Relaxed);
     local.acknowledge();
@@ -727,4 +753,26 @@ fn check_error_delivery() {
         "APIC error handler missed EOI"
     );
     cpu_interrupts::enable();
+}
+
+#[cfg(feature = "test-smp-lock")]
+const BREAKPOINT_VECTOR: u8 = 3;
+
+/// Enters every handler that returns, one after the other: the breakpoint, the
+/// timer, COM1, the APIC error, and `device`, a bound message vector. Returns the
+/// vectors.
+#[cfg(all(feature = "test-smp-lock", debug_assertions))]
+pub(super) fn enter_each_handler(device: u8) -> [u8; 5] {
+    cpu_interrupts::int3();
+    let sent = [TIMER_VECTOR, COM1_VECTOR, ERROR_VECTOR, device];
+    for vector in sent {
+        local().send_to_self(vector);
+        // The request ends when the CPU enters the handler.
+        while local().pending(vector) {
+            core::hint::spin_loop();
+        }
+    }
+
+    let [timer, serial, error, device] = sent;
+    [BREAKPOINT_VECTOR, timer, serial, error, device]
 }

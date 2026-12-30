@@ -193,7 +193,7 @@ if ((${#kernel_sources[@]})); then
                     if (matches(i-4, "# [ cfg ( target_arch = \"x86_64\" ) ]")) {
                         if (matches(i+5, "extern crate alloc ;")) return 1
                         if (token[i+5] == "mod" && token[i+7] == ";" &&
-                            token[i+6] ~ /^(boot|console|devices|filesystem|ipc|memory|objects|process|scheduler|syscall)$/)
+                            token[i+6] ~ /^(boot|console|devices|filesystem|ipc|memory|objects|process|scheduler|synchronization|syscall)$/)
                             return 1
                         if (matches(i+5, "use console :: force_write_fmt ;")) return 1
                     }
