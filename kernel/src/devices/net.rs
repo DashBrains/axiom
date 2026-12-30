@@ -17,11 +17,11 @@
 
 use core::fmt;
 
-use spin::Mutex;
 use virtio_net::{Pages, RX_PAGES, Stats, TX_PAGES, VirtioNet};
 
 use super::virtio::{Region, SetupError, VIRTIO_VENDOR, claim, dma_page};
 use crate::memory::MemoryError;
+use crate::synchronization::{Lock, LockName};
 
 /// Device ID of a modern (non-transitional) virtio-net device.
 pub(crate) const VIRTIO_NET_MODERN: u16 = 0x1041;
@@ -80,7 +80,7 @@ struct Net {
 // reached only through the `NET` lock, by one context at a time.
 unsafe impl Send for Net {}
 
-static NET: Mutex<Option<Net>> = Mutex::new(None);
+static NET: Lock<Option<Net>> = Lock::new(LockName::Net, None);
 
 /// Finds and binds the network device. Called once by `devices::init`.
 pub(super) fn probe() -> Result<Info, NetError> {

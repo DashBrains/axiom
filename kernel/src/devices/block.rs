@@ -15,13 +15,13 @@
 
 use core::fmt;
 
-use spin::Mutex;
 use virtio_blk::{DATA_PAGES, Deadline, Pages, VirtioBlk};
 
 use super::virtio::{Region, claim, dma_page};
 pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
 use crate::memory::MemoryError;
 use crate::scheduler::clock;
+use crate::synchronization::{Lock, LockName};
 
 /// Device ID of a modern (non-transitional) virtio-blk device.
 pub(crate) const VIRTIO_BLK_MODERN: u16 = 0x1042;
@@ -129,7 +129,7 @@ struct Block {
 // reached only through the `BLOCK` lock, by one context at a time.
 unsafe impl Send for Block {}
 
-static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
+static BLOCK: Lock<Option<Block>> = Lock::new(LockName::Block, None);
 
 /// Test kernels: every write fails as if the device reported `S_IOERR`,
 /// while reads keep working.

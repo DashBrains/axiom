@@ -9,6 +9,16 @@ pub(crate) fn verify_interrupt_timer() {
     super::interrupts::verify_timer();
 }
 
+/// Lets every interrupt handler that returns run once, on this CPU. Returns their
+/// vectors.
+#[cfg(all(feature = "test-smp-lock", debug_assertions))]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+pub(crate) fn enter_each_handler() -> [u8; 6] {
+    let binding = super::message_interrupts::message_interrupt().expect("a free vector");
+    let device = u8::try_from(binding.message().data).expect("a vector");
+    super::interrupts::enter_each_handler(device)
+}
+
 /// Address outside the user window for buffer and ELF validation cases.
 #[cfg(any(
     feature = "test-clock",

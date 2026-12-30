@@ -20,7 +20,6 @@
 //! slot and its pages while it runs.
 
 use abi::{AxiomError, Handle, Rights};
-use spin::Mutex;
 
 use crate::console;
 use crate::ipc;
@@ -28,6 +27,7 @@ use crate::objects;
 use crate::process::UserReturn;
 use crate::process::loader::{self, LoadError};
 use crate::process::{self, GrantSource, ProgramImage};
+use crate::synchronization::{Lock, LockName};
 
 // HELLO has a two-byte ID, one operation byte and four version bytes.
 const HELLO_BYTES: u32 = 7;
@@ -85,10 +85,13 @@ impl RunningServices {
     }
 }
 
-static RUNNING: Mutex<RunningServices> = Mutex::new(RunningServices {
-    counting: None,
-    network: None,
-});
+static RUNNING: Lock<RunningServices> = Lock::new(
+    LockName::Services,
+    RunningServices {
+        counting: None,
+        network: None,
+    },
+);
 
 /// Starts `service`, once. `Ok(false)` if it is already running.
 ///

@@ -5,13 +5,14 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
 use boot_text::{Cursor, TextArea, Writer};
-use spin::{Mutex, Once};
+use spin::Once;
 
 use crate::arch::Framebuffer;
+use crate::synchronization::{Lock, LockName};
 
 struct Display {
     framebuffer: Framebuffer,
-    boot: Mutex<Cursor>,
+    boot: Lock<Cursor>,
 }
 
 static DISPLAY: Once<Display> = Once::new();
@@ -25,7 +26,7 @@ pub(crate) fn init(framebuffer: Framebuffer) {
         });
         Display {
             framebuffer,
-            boot: Mutex::new(Cursor::new(TextArea::Boot)),
+            boot: Lock::new(LockName::Screen, Cursor::new(TextArea::Boot)),
         }
     });
 }

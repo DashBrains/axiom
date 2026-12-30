@@ -1,0 +1,749 @@
+# ADR 0062: Several CPUs behind one kernel lock
+
+- Status: accepted
+- Date: 2026-12-30
+
+## Decision and scope
+
+Up to 8 CPUs run user threads at the same time. One lock, the kernel lock, serializes every change to
+kernel objects. It is the present `OBJECTS` lock, taken for one step of a call and never for a whole
+call. "A system call is atomic" becomes "a state change is atomic under the kernel lock".
+
+[ADR 0034](0034-architecture-boundary-and-kernel-execution.md) asks for one lock that is not held across
+a blocking path, a page fault, a pager wait, or a wait for another CPU, and for a switch that carries no
+lock. This record keeps all of that and says how.
+
+| Part | State |
+| --- | --- |
+| Ticket locks with ranks, one relax function, and the checker of debug builds, for one CPU | Decided here and built. The relax function answers no request yet. The lock of the input consumer and that of an interrupt source do not exist yet and get their ranks when they are built. |
+| Everything else below, unless a row names other work | Decided here, not built |
+| Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
+| Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
+| Data relative to `gs`, with the `syscall` entry | Later, with the first static Linux program in the Mechanisms stage |
+| All of this on ARM64 | Later, with ARM64 user mode in the Service boundary stage |
+
+CPUs that come or go after boot, NUMA, x2APIC mode, and stopping the tick of an idle CPU are not
+included. No system call is new, and none changes its arguments or results.
+
+## Terms
+
+| Term | Meaning |
+| --- | --- |
+| Hold | The time between taking the kernel lock and releasing it |
+| Boot CPU | The CPU that the firmware started. It has index 0. |
+| Nudge | An interrupt from one CPU to another. It carries no data. It says that there is something to look at in memory. |
+| Confirm | A CPU says that it has dropped its old translations |
+| Turn | The right to use a file or the file system. A thread waits for it asleep. |
+| Claimed | A thread is claimed by a CPU while that CPU stands on its kernel stack |
+| Mark | A thread has to stop. It unwinds and stops at its return to user mode. |
+
+## What one CPU guaranteed
+
+| Guarantee today | Where it is used | The rule that replaces it |
+| --- | --- | --- |
+| Kernel code runs until it gives up the CPU, so several holds in a row look like one. | `spawn`, `open`, file calls, `close`, thread calls, release of queues, restart | Each hold finds its objects by ID again and checks what it relies on. A result that must stay true is reserved or marked. |
+| A lock is free whenever a handler interrupts ring 3, and nobody waits for one. | Every lock | The [lock order](#lock-order), checked in debug builds |
+| Interrupts off means that nobody else acts. | Park, idle, the switch, input, the CMOS clock | Interrupts off only keeps out this CPU's handlers. Shared data needs a lock or an atomic protocol below. |
+| The thread that leaves the CPU is off its stack before anyone looks. | Switch, reaper | The claim, see [The switch](#the-switch) |
+| Clearing an entry and flushing one CPU ends an access. | Unmap, protect | [Confirmation](#taking-access-away) by every CPU, without a lock |
+| User memory does not change during a copy. | Copies in and out | Copies use atomic loads and stores. Each record is copied once, as today. |
+| A thread in user mode has no mark that it has not seen. | End of a process | Every return to user mode looks, and a mark nudges the CPU of the thread. |
+| A fault without a change of the mapping is real. | Page faults | The handler looks at the record of the mapping first. |
+| There is one current thread, one TSS, one idle loop, and one tick. | Scheduler, `arch` | One of each for each CPU. Only the boot CPU advances the clock. |
+
+## The kernel lock
+
+### What it covers
+
+| Under the kernel lock | Under a lock of its own, or none |
+| --- | --- |
+| The arena, all handle tables, processes, thread objects | Thread states, wake flags, marks, and a copy of the open port ranges: the scheduler lock |
+| Records of mappings, and the page-table entries of programs | Frames and kernel page tables: `MEMORY`. The kernel heap: its lock. |
+| Channels, queues, calls, and lists of waiting threads | Console and screen: their locks |
+| Owners and waiting threads of turns | The file system and the disk: the turn |
+| Every change that combines these with a row on the right | The reaper's list, kernel stack slots: small locks that are taken inside a hold |
+| | Data of one CPU, ticks, the input ring, and confirmations: atomics |
+
+The scheduler keeps its own lock because the timer needs it, as [ADR 0048](0048-jobs-and-quotas.md) says.
+No interrupt handler takes the kernel lock. Code that runs after a handler has acknowledged an interrupt
+from ring 3 is in thread context, because no kernel code was interrupted.
+
+### Where it is taken
+
+| Point | Rule |
+| --- | --- |
+| Entry to the kernel | No lock. A call first decodes its arguments. |
+| A round of a call | One hold: remove old registrations, check the mark, the handles, the buffers, and the state, then take effect or register. |
+| A hold that adds a thread, a handle, or a mapping, or starts a thread | It refuses a caller with a mark. The functions that create and start a thread also refuse a process that has ended. Else a thread could start after its process was ended, and nobody would mark it. |
+| Copy from and to user memory | In the hold that checked the pages, through the physical alias. Taking a page away needs the lock, and its frame is freed only after a later confirmation. |
+| Device work, console output, cleanup of destroyed objects | Without the kernel lock. `console_write` copies its bytes in the hold and prints them afterward. |
+| **Handoff: park** | The last hold registers the thread. It is released. Then the thread takes the scheduler lock once, for its last look and for the switch. |
+| **Handoff: wake** | The waker changes the state and takes the waiting threads off the object in one hold, sets their wake flags under the scheduler lock, and nudges idle CPUs. |
+| **Handoff: exit** | A hold sets the marks. Each thread stops at its return to user mode with no lock. The reaper takes it only when no CPU claims it. |
+| **Handoff: taking access away** | A hold marks the range, and further ones clear entries. The wait for the CPUs has no lock. Later holds free the frames and remove the mark. |
+| Switch, idle loop, return to user mode | No kernel lock |
+
+### How it is built
+
+All locks become ticket locks from the `spin` crate that the kernel already uses (feature `ticket_mutex`,
+with `use_ticket_mutex`, without which the crate does not build). They serve CPUs in the order in which
+they came, so a spinning CPU waits for at most one hold of each other CPU. Every lock spins with one
+relax function. It answers a request for confirmation, which needs no lock and little stack. So a CPU
+that spins with interrupts off still confirms. Ticket locks do badly when a hypervisor stops the CPU that
+is next in line, and all waiting CPUs read one cache line. With 8 CPUs both are accepted until measured.
+
+### The longest holds
+
+A CPU that waits for the kernel lock also waits for whatever its holder waits for. So `MEMORY` counts.
+
+| Work in one hold | Size |
+| --- | --- |
+| Entries that a change of a mapping writes | 512 |
+| Page tables for a new mapping or a protect, prepared for the whole range at once | Up to 515 tables, about 2 MiB to clear |
+| One message | 8 KiB |
+| Memory for an object, under `MEMORY` | 64 frames to clear, 256 KiB |
+| Release of a large object, under `MEMORY` | Up to 131,072 frames |
+| Release of an address space, under `MEMORY` | Up to 515 tables with 262,144 entries |
+| A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
+| A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads |
+| The end of a process | First 256 handles and 15 threads that never started, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. |
+
+The last three rows are from
+[ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
+the shorter ones. Step 3a of the [order of work](#order-of-work) measures them all on the test machine.
+One that a program can make longer than about 1 ms is split there. The others stay.
+
+### Lock order
+
+A CPU takes a lock only if it comes later in this list than every lock it holds. A6 changes to this.
+
+| Rank | Lock | Notes |
+| --- | --- | --- |
+| 1 | `RUNNING` of the boot services | |
+| 2 | The kernel lock | |
+| 3 | `PCI` | As in [ADR 0060](0060-device-access-from-user-space.md) |
+| 4 | `NET` | |
+| 4a, 4b | `FS`, then `BLOCK` | Only until step 4 replaces them with a turn |
+| 5 | `MEMORY` | |
+| 6 | The kernel heap | |
+| 7 | Scheduler, kernel stack slots, reaper's list, locks of test kernels | One at a time |
+| 8 | Input consumer, console, screen | One at a time |
+| 9 | The lock of an interrupt source | Always with interrupts off, and the only one a handler takes from ring 0 |
+
+A thread that waits for a turn or for a confirmation, parks, switches, or returns to user mode holds none
+of them.
+
+**Checker.** In debug builds each CPU keeps the ranks it holds. A lock out of order, a lock held at one
+of these points, and a lock of rank 1 to 8 inside a handler are panics that name both locks. "This CPU
+does not hold the lock" replaces the question whether anyone does, which the tests ask today. Release
+builds contain none of it.
+
+## Data of each CPU
+
+One block for each CPU holds its index, APIC ID, current thread and process, the slot of the thread that
+it is leaving, idle context, TSS, the two roots and the counters below, the port ranges that are open in
+its bitmap, and its count of ticks.
+
+**A CPU finds its block through the task register.** The GDT has one TSS descriptor for each CPU, and
+`str` returns the selector that this CPU loaded. The instruction reads a register, needs no memory, and
+is right in every handler, also in an NMI. A program can read its CPU in the same way. ADR 0061 carries
+the decision whether the kernel stops that.
+
+The usual way is `gs` with `swapgs` at each entry. It needs an assembly stub in front of every handler,
+and gains an entry that finds its stack without help, which only the `syscall` instruction needs. So `gs`
+stays with the program, and so do step 4 of the switch in
+[ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) and the check in
+`tools/check-vector-use.sh`. The work on that entry can move the block behind the same function.
+
+**Before the task register is loaded** the index is 0. On the boot CPU a flag says so until its own
+`ltr`, because the firmware can leave any selector there. The console takes its lock in that time. It
+uses the block of CPU 0, which is static and starts empty, and so does a panic, which finds no other CPU
+to halt. Another CPU takes no lock, prints nothing, and has no panic before its `ltr`. If something is
+wrong there, it halts.
+
+Kernel code is not preempted, so the index stays valid until the thread gives up the CPU.
+
+| Item | Rule |
+| --- | --- |
+| GDT and IDT | One of each, shared, not changed after boot except for the busy bits. The GDT needs 22 places, because a TSS descriptor takes two. |
+| TSS | One for each CPU, with `RSP0`, the two emergency stacks, and the port bitmap of ADR 0060 |
+| Emergency stacks | 20 KiB for a double fault and 20 KiB for an NMI, on each CPU. An NMI during a double fault would otherwise overwrite its stack. |
+| Idle stack | 16 KiB with a guard page for each CPU but the first, mapped before the kernel half freezes |
+
+For 8 CPUs these stacks and the bitmaps take 496 KiB. One CPU needs 20 KiB of it today. **The limit of
+8** bounds this memory and the loops over all CPUs. It is one constant.
+
+## Starting the CPUs
+
+1. **Find.** The kernel reads the processor entries of the MADT, types 0 and 9. It takes entries that are
+   enabled, have an ID below 255, and are not the boot CPU, in table order, up to the limit. It skips a
+   second entry with the same ID, and entries that can only come online later. The log says how many CPUs
+   were found, used, and skipped.
+2. **Reserve.** `memory::init` takes five free frames out of the allocator before it hands out any frame:
+   the start page below 1 MiB, the top page table below 4 GiB, and three more page tables anywhere. If
+   one of them is missing, one CPU runs, and the log says so.
+3. **Prepare.** The start tables map the start page at its physical address, readable and executable and
+   not writable, and share the kernel half. The kernel writes the page **once**, through its physical
+   alias, which is not executable. The page is the same for all CPUs and does not change between them.
+   The segment descriptors in it have their accessed bit set, because the CPU would otherwise write it.
+   The boot CPU sets `CR0.WP` and the PAT itself, and does not rely on the loader. The PAT gets the value
+   that it has after a reset, 0x0007040600070406. A CPU without it stops the boot. The boot CPU then
+   fills one row for each CPU: APIC ID, index, idle stack, TSS, and a state from the table below.
+4. **Start one CPU at a time.** Its state becomes "starting". Then INIT, 10 ms, start-up interrupt, 200
+   microseconds, and a second start-up interrupt if the state is still "starting". The local APIC timer
+   measures the short waits. Before each command the sender waits until the delivery status bit of the
+   command register is clear. The hardware does not repeat a start-up interrupt.
+5. **Enter.** The CPU goes from 16-bit code to 32-bit protected mode, as Intel's sequence asks. There it
+   sets `CR4.PAE`, `CR3`, and `EFER` with long mode and no-execute, and then paging with write protection
+   in one write. It jumps to 64-bit kernel code that uses no stack yet.
+6. **Win its row.** It reads its ID from its local APIC, finds the row with that ID, and changes the
+   state to "entered". If there is no such row, or the change fails, it halts. Only then does it use its
+   stack. It loads the kernel's own tables, the GDT, the task register, and **after that** the IDT, whose
+   gates for a double fault and an NMI need the TSS.
+7. **Compare.** It sets up its registers, local APIC, and timer, and compares itself with the boot CPU.
+   It writes the result to its row, and the boot CPU prints it.
+8. **Report.** It looks at the [panic word](#panic) and changes its state to "up" or "differs". If it is
+   "up", it turns interrupts on and idles. Otherwise, or if the change fails, it halts.
+
+| State | Next | Who changes it, and when |
+| --- | --- | --- |
+| None | "starting" | The boot CPU, when the row is complete, before INIT |
+| "starting" | "entered" | The CPU, before it uses its stack |
+| "entered" | "up" or "differs" | The CPU, when it reports |
+| "starting" or "entered" | "given up" | The boot CPU after 1 second without a report, or the CPU that stops the machine for a panic or a restart |
+
+Each change after the first is one compare-and-swap. The last one is tried again if the CPU went from
+"starting" to "entered" meanwhile. No state follows "up", "differs", or "given up". The row of the boot
+CPU starts as "up", so a panic on another CPU halts it too.
+
+The stack and TSS of a CPU that was given up belong to nobody else. The second is far above the 100 ms of
+the manual's example, because a busy host can hold back a virtual CPU. **If every CPU has reported, equal
+or not, the five frames are cleared and given back. If one was given up, they stay reserved until the
+next boot**, because it can still run on them.
+
+W^X holds as soon as paging is on. Before that the CPU has no page permissions. An exception or an NMI
+between the switch to 64-bit mode and the load of the IDT has no defined result. This window is accepted:
+maskable interrupts are off, the kernel sends no NMI to a CPU that has not reported, and only the
+hardware could.
+
+**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; the CPUID features that
+the kernel or its programs use, the `MXCSR` mask, `RDRAND`, and the address widths; the mode and address
+of the local APIC. A CPU that differs halts, and the others go on. The memory type registers (MTRRs) are
+not compared. The firmware must set them alike, see [Not checked](#not-checked).
+
+**Timers.** The rate is measured once, on the boot CPU, and used by all. An error on another CPU makes
+only its time slices longer or shorter, because the boot CPU alone advances the clock. An idle CPU whose
+tick came just before sees a passed deadline one tick later, which is allowed. A program gets no promise
+that the time stamp counters of two CPUs agree. xAPIC mode stays, as
+[ADR 0055](0055-x86-64-interrupts-and-acpi.md) says, because eight CPUs need no ID above 254.
+
+## Interrupts between CPUs
+
+| Interrupt | Vector | Who sends it |
+| --- | --- | --- |
+| Nudge | 242 | Wakes, marks, work for the kernel thread, requests for confirmation |
+| Halt | NMI | The CPU that panics or restarts the machine |
+
+There is one vector because the reason is always in memory first. The handler answers a request for
+confirmation and acknowledges the interrupt. If it interrupted ring 3 it then goes through the normal
+return to user mode, which looks for the mark. If it interrupted `hlt`, the idle loop looks for work. The
+command register is written with interrupts off, after its delivery status bit is clear.
+
+Two nudges can become one, and one can come late or find nothing. Neither does harm, because the handler
+looks at everything. If a nudge is lost, the target looks at its own next tick, at most 10 ms later.
+
+## Scheduling
+
+**One table for all CPUs.** The 32 slots and the scheduler lock stay. Each CPU goes round the table from
+the slot it ran last, as today, and takes the next thread that is ready and that no CPU claims. A ready
+thread is reached at the latest when any one CPU has gone round once, so no thread starves. With one CPU
+the order is the same as today. A thread changes its CPU only if there are more ready threads than CPUs,
+if it slept, or once to leave the boot CPU to the kernel thread.
+
+| Topic | Rule |
+| --- | --- |
+| Kernel thread | It runs only on the boot CPU, in its round, and is that CPU's idle context. S3 stays. |
+| Other CPUs | They have an idle context that is not in the table. It has the kernel's root loaded. |
+| Preemption | Each CPU's own tick, and only in ring 3 (S1) |
+| A wake | It goes to idle CPUs if there are any. If not, the thread waits for its place in a round. It takes the CPU from nobody. This also answers the question of ADR 0060 about device interrupts, until classes exist. |
+| Accounting | Each CPU charges its tick to its own thread, with atomics. A CPU limit counts the time on all CPUs. A job can go over it by one tick for each CPU, which ADR 0048 already carries as a debt. |
+
+### The switch
+
+The scheduler lock is released before the switch, as ADR 0034 asks. A claim takes its place.
+
+1. **One hold of the scheduler lock** takes the last look at the old thread, gives it its new state,
+   chooses the next thread, and claims it. If the old thread is parking and its wait is over, it goes on.
+   The next thread is never the old one. If no other thread is ready, an old thread that can run goes on
+   without a switch, and otherwise the CPU goes to its idle context. The old thread stays claimed, and
+   its slot goes into the block of this CPU as the one that is **left**.
+2. Without a lock, with interrupts off, the CPU saves the vector state of the old thread, loads that of
+   the new one with its thread pointer, and sets `RSP0`. It closes the ports as in an answer below. It
+   loads the root as in [Taking access away](#taking-access-away).
+3. It switches stacks.
+4. **The last step** is the first thing on the new stack, before anything that can switch again. A thread
+   that runs for the first time does it before it looks at its mark. The CPU takes the scheduler lock,
+   takes the slot that was left, and drops its claim. It then looks at the whole condition of that
+   thread, not only at its state: the wake flag, the mark, and what it waits for. If the thread can run,
+   the CPU wakes an idle one. The kernel thread is left out here, because only the boot CPU can run it.
+   If the thread has stopped, there is [work for the kernel thread](#work-for-the-kernel-thread).
+
+Until step 4 no CPU can run the old thread, and the reaper cannot free its stack. So a moved thread finds
+its complete state, and I7 and S4 hold. A wake that comes between steps 1 and 4 finds the thread claimed,
+and step 4 sees it.
+
+### Idle CPUs
+
+A bit mask says which CPUs are idle. With interrupts off, an idle CPU does this. After a switch it starts
+at 2, because the switch has looked.
+
+1. It looks for work. If there is some, it leaves.
+2. It sets its bit, notes whether the bit was clear, makes a full fence, and looks again. If there is
+   work now, it leaves.
+3. It halts with `sti; hlt`. When it comes out, it starts at 1 and does not set its bit first.
+
+**Leaving.** A CPU that has set its bit clears it when it leaves, for whatever reason. **If a waker has
+taken the bit, it wakes one more idle CPU**, because there can be more work than it takes. That is so if
+the bit is clear already, or if the step 2 that found the work saw it clear although this CPU had set it.
+
+**A waker** stores its reason and makes a full fence. Then it reads the mask, chooses a bit, and clears
+it in one atomic operation. It nudges that CPU only if this operation changed the bit from 1 to 0, and
+otherwise chooses again, until the mask is empty. **A wake of *n* threads takes up to *n* idle CPUs in
+this way.** An interrupt handler takes one, because it stores a byte, or a count and then the bit of its
+source (ADR 0061), and does not know who waits. If that makes several threads ready, the CPUs that leave
+pass the nudge on until one finds nothing. The handler needs no lock, because the scheduler checks the
+byte, the count, or the bit as the condition of the wait. ADR 0060 says that a handler interrupts the CPU
+on which the thread is parked. That goes, because a parked thread has no CPU here.
+
+### Work for the kernel thread
+
+Only the boot CPU can do it. **Whoever has such work stores it, makes a full fence, and nudges the boot
+CPU if its bit is set.** The bit stays set, because a clear one would mean that a user thread is ready.
+The sources are the last step of a switch that left a stopped thread, a process or another object that
+goes onto the reaper's list, a turn that is handed to the kernel thread, and a kernel wake from another
+CPU, which sets the wake flag.
+
+The kernel thread halts in three places. Each follows the steps above with the bit of the boot CPU.
+
+| Place | Looks for |
+| --- | --- |
+| Idle step | The wake flag, which the look clears in one operation; user threads; the reaper's work |
+| Wait for the end of a process, or for the reaper | Its own condition; user threads; the reaper's work |
+| Wait for the turn of the file system | Whether it is the owner; user threads |
+
+**The wake flag belongs to the idle step alone.** Every interrupt of the boot CPU sets it, so a wait that
+looked at it would never halt. The idle step no longer clears it after the halt, which could wipe out a
+wake from another CPU. A wait looks at its condition inside the steps, with interrupts off. The last wait
+does not look at the reaper's work, because the reaper can need the same turn.
+
+### Ending threads on other CPUs
+
+`mark` nudges the CPU that claims the thread. If no CPU claims it, the mark acts as a wake, because the
+thread has to run to unwind.
+
+Every return to user mode, after a call, a fault, and every interrupt from ring 3, looks for the mark
+**after** it has turned interrupts off. It reads an atomic copy of the mark and takes no lock. A mark
+that comes later finds the nudge pending, and it is taken right after `iretq`. So a thread leaves user
+mode within one interrupt, and at its next tick if the nudge is lost.
+
+A thread in the kernel goes on until it waits or returns, as today. `fault_stop` of
+[ADR 0050](0050-exceptions-and-foreign-execution.md) uses the same nudge.
+
+## Taking access away
+
+This is step 3 of [ADR 0045](0045-memory-objects-and-user-copy.md). It applies to unmap and to a protect
+that takes access away. A map needs it only when it is taken back.
+
+**A CPU that loads a root** publishes two, the one that it **has** and the one that it is **loading**:
+
+1. It stores the new root as "loading", with release.
+2. It makes a full fence.
+3. It loads the root. Its page walker can read entries from here on.
+4. It stores the new root as "has", with release.
+5. It clears "loading", with release.
+
+**The thread that takes access away** does this:
+
+1. It clears the groups of at most 512 entries, one hold each. Entries change with atomic operations,
+   because the page walker of another CPU can set the accessed and dirty bits meanwhile.
+2. After the last group and with no lock, it makes a full fence. For its own CPU it does what an answer
+   does: it drops the translations, closes the ports, and sets the flag of the ports. It can have changed
+   its CPU between two groups, so it asks all others.
+3. It takes a new number from one global counter, with acquire and release.
+4. For each other CPU it reads "loading" and **then** "has", both with acquire. If either is the root, it
+   raises that CPU's **wanted** number to the new one and sends a nudge.
+5. It spins with interrupts on until the **done** number of each of these CPUs has reached the new
+   number. It answers requests to itself in the loop.
+6. Only then does it give new access, release the objects, or remove the mark.
+
+A CPU that is missed loads the root after the fence, so it reads the cleared entries. Read in the other
+order, "has" could still show the old root and "loading" nothing any more, while the CPU keeps an old
+translation.
+
+**The answer.** A CPU reads its wanted number, reloads `CR3`, closes its ports, and raises its done
+number with an atomic maximum. Done only grows, so an answer in the relax function that a nudge
+interrupts cannot take a later one back. Requests of several threads merge into one answer.
+
+**A CPU that does not answer** is no reason to stop. The thread keeps waiting and nudges it again at each
+of its own ticks. After 1,000 ticks it logs one line that names the CPU, and again every 6,000 ticks.
+Nothing is freed until the answer comes, so waiting is always safe. A test kernel does the same. In debug
+builds the wait panics if it starts with interrupts off or with a lock.
+
+| Question | Answer |
+| --- | --- |
+| Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
+| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. |
+| Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. |
+| Kernel mappings | They are only added (P3), and a CPU never keeps an entry that is not present. So on x86-64 there is nothing to drop and no fault. The kernel publishes an address only after its entry is written, through a lock or an atomic. |
+| PCID | Not used. A CPU that leaves an address space forgets it, which keeps the list of CPUs short. |
+
+### Faults on old translations
+
+A CPU can fault on a translation that is older than the entry: a protect that only gives access sends no
+request, and a change can be over before the handler takes its first hold. In that hold the handler looks
+at the record of the mapping and then at the entry.
+
+| Record | Entry | What happens |
+| --- | --- | --- |
+| No mapping, or it does not allow the access | Unused, or it does not allow it either | The fault is real |
+| A change is under way that allows the access | Any | The thread waits for its end, as today |
+| It allows the access | Present, and allows it too | The handler drops the translation of this page on its own CPU, and the thread repeats the instruction |
+| It allows the access | Absent: the page has no memory yet | The fault is real until a pager exists. Later the thread waits for the page, and the fault is real if the page cannot be supplied. |
+| It allows the access | Present, with less access than the record | The fault is real. Copy on write will use this state and copy the page. |
+| It has a mapping | Unused | Panic, because the page tables are damaged |
+| Any | Present, with more access than the record | Panic, for the same reason |
+
+The last two rows count only while no change covers the page. The drop comes before the repeat because
+only Intel's manual promises that a fault removes the old translation. After it, the same access can
+fault again only if another change came. The program sees none of this.
+
+ADR 0059 says "So a later change can hide no fault". That is no longer true. A thread can read a free
+address while a sibling maps there, and the read then succeeds. This is a race inside the program, and
+one order of the two gives this result. The sentence goes.
+
+### Direct ports
+
+The scheduler lock guards a copy of the open port ranges of each process. The holds that change the
+ranges under ADR 0060 change the copy too.
+
+- **An answer closes all ports** without a lock. It moves the offset of the bitmap in its TSS past the
+  limit, and sets a flag of its CPU. A switch does the same, and so does the CPU that asks.
+- **The return to user mode opens them.** With interrupts off, it looks at the flag. If it is set, it
+  clears it, takes the scheduler lock, and reads the ranges that the process has now. It closes **every**
+  range that is still open in its bitmap, by the list in its block, and only then opens those of the
+  process and sets the offset. For a process without ports the offset stays past the limit.
+- **A teardown** asks for a confirmation after the hold that took the ranges, and starts the reset only
+  after it.
+- **`device_ports`** asks for one before it returns. So every thread of the driver has the new range when
+  the call is over, the calling one too.
+
+The ranges are read after "loading" and "has" are stored, so a CPU that a request misses reads them after
+they changed. An answer that comes while the CPU waits for the scheduler lock only sets the flag again.
+
+### Endpoints in a queue that is released
+
+An endpoint counts as queued until the hold that drops the reference its message owned, not only until
+its message leaves the queue. So X5 keeps refusing another endpoint in its queue, at most 32 handles can
+be there, and the bound of 63 in X2 stays. One place, the release of a reference, ends the count. It
+serves the queues of a closed endpoint of either kind, unread messages, and replies that a call or a send
+gives back.
+
+## File calls
+
+File calls already use the disk without the kernel lock. What changes is how others wait.
+
+**Two turns replace two locks.** Each open file has a turn, and the file system with its disk has one.
+The turn of a file comes before that of the file system.
+
+| Topic | Rule |
+| --- | --- |
+| Order | First come, first served. A thread that finds a turn taken gets a number under the kernel lock and sleeps. The thread that gives the turn up makes the one with the lowest number its owner in the same hold, and wakes it. So nobody can take it in between. |
+| The kernel thread | It is one of those that wait for the file system. It runs user threads meanwhile, and does not start the reaper from there. |
+| While a thread has a turn | It sleeps for nothing but the turn of the file system. The owner of that one waits only for the device. It polls, as today, on its own CPU. |
+| `read` | It gives up the turn of the file before it waits for an absent output page, and starts again. |
+| `open` that changes the volume | It reserves an arena slot and a handle slot before the device work, and fills or returns them at the end. This replaces "nobody else runs" in V4. |
+| `mkdir`, `unlink`, `rmdir`, `rename` | The change and its sync are in one turn, so that no mark can come between them (V15) |
+| A mark | It ends the wait for a turn. A thread that got the turn in the same moment passes it on. |
+
+**One park that a mark does not end.** Cleanup needs the turn of the file system also in a thread that
+has to stop: for the last use of a file or directory, and to undo an `open`. The undoing closes the node,
+syncs the volume if the call changed it (V15), and returns the reserved slots in a hold that does not
+look at the mark. For this there is one new kind of park that only the handover ends, and one entry into
+the wait loop that does not return `Ended`. Nothing else uses them. The owner of the turn needs nothing
+from the threads that wait, so no circle can form. If marked threads looped instead of sleeping, they
+could keep every CPU from the owner. S4, S6, and U9 name this exception.
+
+A new owner that was asleep runs at the latest after one round of a CPU, and all others wait behind it.
+`spawn` reads its program by the same rules. `net_send` and the network driver keep a short lock.
+
+## Console input
+
+The interrupt handler of the boot CPU stores bytes, and one consumer at a time takes them, under the lock
+of the input. A byte belongs to whoever has claimed the input. A program claims it, and its end gives it
+back, under the kernel lock and the lock of the input. The kernel's shell looks at the claim under the
+lock of the input each time it takes a byte. A blocking `read` that finds no byte, because another thread
+took it, waits again and never returns 0 for that.
+
+## Devices
+
+| Topic | Rule |
+| --- | --- |
+| Device interrupts, messages, COM1 | All go to the boot CPU. Spreading them is later work. It also checks its own controller before a vector is given back, because the kernel thread does the teardown. |
+| Interrupt sources | Count, mask flag, and mask word change under the lock of the source, with interrupts off, in the handler and in every call. |
+| Drivers of the kernel that poll | The disk runs under the file system's turn. The network device has its lock, and nobody waits for the device under it. |
+| I/O APIC, PIC, PIT, CMOS clock | Used at boot, before other CPUs start, and by test cases on the boot CPU. The `PCI` lock guards the ports of configuration space. |
+
+## Panic
+
+One atomic, the panic word, says which CPU stops the machine and why. The first one to set it wins.
+
+1. A CPU that panics turns interrupts off and sets the word. If another CPU was first, it sets its own
+   halted flag and halts, because an NMI does not arrive inside an NMI handler. If the word already names
+   this CPU, it goes straight to the stop.
+2. The winner changes each "starting" and "entered" to "given up", as the table in
+   [Starting the CPUs](#starting-the-cpus) says. Such a CPU cannot report any more, and it halts. Every
+   other CPU that is "up" gets an NMI, also one that reported in this moment. It sets its halted flag and
+   halts. An NMI without the word is fatal, as today.
+3. The winner waits for the flags, up to 100 ms of its own APIC timer, which it sets to one masked shot.
+   The number of polls has a limit too.
+4. It writes to the serial port and the screen without any lock, as today. A CPU that has not halted is
+   named, and does not stop the report.
+
+A halted CPU can hold any lock, so the panic path takes none. A CPU never exits QEMU while another one
+reports.
+
+**Restart.** `reboot` takes the turn of the file system and never gives it back. It syncs, sets the panic
+word, and halts the others as in steps 2 and 3. From here on it takes no lock. It turns bus mastering off
+for every assigned device, as ADR 0060 asks, and resets the machine. So nothing can write after the sync.
+A CPU that panics meanwhile halts, and its message is lost.
+
+## Memory order
+
+x86-64 keeps stores in order, so missing ordering would show no error there. All shared data outside a
+lock therefore uses named orderings from the start, and the table is what ARM64 has to meet.
+
+| Place | Needed |
+| --- | --- |
+| Claim of a thread | The scheduler lock |
+| Copy of a mark | Release when set, before the nudge. Acquire at the return, after interrupts are off. |
+| Idle mask, and work for the kernel thread | Store the reason, **full fence**, read the mask. On the other side: set the bit, **full fence**, look for the reason. Each change of a bit is one atomic operation with acquire and release that returns the old bit. |
+| The two roots | CPU: "loading", **full fence**, load, "has", clear "loading", every store with release. Asking thread: entries, **full fence**, "loading", "has", both with acquire. The check before tables are freed is an asking thread too. |
+| Global number | Acquire and release in one operation. So a later number covers the cleared entries of all earlier ones. |
+| Wanted and done | Atomic maximum with release, acquire to read. The answer drops translations between them. |
+| Entries of page tables | Visible to the walkers before the request is sent. ARM64 needs a barrier also after an entry is made present. |
+| Nudge | Its reason is visible before the interrupt is sent. ARM64 needs a barrier before the write to the controller, and so would x2APIC mode. |
+| State of a starting CPU | Release when the boot CPU sets "starting" after the row. Acquire and release in each later change. |
+| Panic word, halted flags | Acquire and release for the word, release and acquire for a flag |
+| Input ring | As today: release after the byte, acquire before it |
+| Count and bit of an interrupt source (ADR 0061) | The handler raises the count and then sets the bit, both with release, before the fence of the row on the idle mask. A round clears the bit in one atomic operation with acquire, and reads the count after it. |
+| Device memory | The drivers' fences stay |
+| Bytes of user memory | Relaxed atomic loads and stores. The word of `atomic_wait` (ADR 0061) is read in one load of 4 bytes. A program that writes during a copy gets any mix of old and new parts. |
+| New code | x86-64 needs nothing more: the answer and `iretq` serialize. ARM64 maintains its caches after the confirmation. |
+
+## The architecture interface
+
+These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
+
+- The index of the running CPU, right in every context, or 0 before its bring-up.
+- Start of the other CPUs with a common entry function, and the comparison of their settings.
+- `nudge(cpu)`, and a halt of all others for a panic and a restart.
+- `confirm(root, range)`, which returns when no CPU can use the old translations and ports. ARM64 can do
+  this with its broadcast instructions and no interrupt.
+- A drop of the translation of one page on the running CPU.
+
+## Alternatives
+
+| Alternative | Why not |
+| --- | --- |
+| Hold the lock from entry to exit, as [seL4's big lock](https://arxiv.org/pdf/1609.08372) | seL4 runs its kernel with interrupts off and never waits in it. Axiom's calls sleep on their own stacks and wait for devices. |
+| Carry the scheduler lock through the switch and release it on the new stack | It needs no claim, but ADR 0034 rules it out, and the save of 512 bytes would be inside the lock. |
+| A CLH or MCS lock, as seL4 has | It scales better, but needs new unsafe code, and 8 CPUs may not show the difference. |
+| A run queue for each CPU, as [Zircon](https://fuchsia.googlesource.com/fuchsia/+/HEAD/docs/concepts/kernel/kernel_scheduling.md) | It needs balancing or stealing to be fair. A scan of 32 slots is short. The roadmap names such queues, and the performance gate decides. |
+| Stop the kernel if a CPU does not confirm | A busy host can hold back a virtual CPU for seconds, and nothing is wrong then. |
+
+## Consequences
+
+These [invariants](../invariants.md) change with the step that makes them untrue.
+
+| Invariant | New content |
+| --- | --- |
+| A1 | The index before the task register is loaded |
+| A5, A6, I3 | The ranks, and source locks with interrupts off |
+| P5, P7, S5 | Active means loaded or being loaded on any CPU |
+| F1 to F3, P2, P3 | The start page, the four start tables, and when they are given back |
+| I1, I4, I6 | The nudge, the idle mask, the wake flag of the kernel thread, the NMI in a panic |
+| I2 | Bring-up of the other CPUs after the final IDT |
+| I5, C6 | A panic and a restart halt the others first |
+| I7, S2, S4 | The claim and the last step. A mark looks at every return to user mode. |
+| C1 | Input from the boot CPU's handler, one consumer at a time, and who owns a byte |
+| G4 | Confirmation after the last group and without a lock, not in the hold |
+| U4 | Ports open only at the return to user mode |
+| U7, U8 | Atomic copies, and faults on old translations |
+| S6, U9 | The park that a mark does not end |
+| X2, X5, O4 | When an endpoint counts as queued |
+| O7 | What nudges the boot CPU for the reaper |
+| S7, S8 | 8 idle contexts. Calls run at the same time. |
+| V4, V5, V15, D4, D6 | Turns, reserved slots, the undoing of an `open`, and the restart |
+
+**What programs can notice.** Threads of one process run at the same time, so a program that shared
+memory without atomics or a lock can now fail where one CPU hid it. Messages and output of different
+threads can come in any order that their calls allow. Every documented result stays.
+
+| Accepted text | Change |
+| --- | --- |
+| ADR 0045, "A change that fits into one hold of the lock needs no mark" | Only if it takes nothing away |
+| ADR 0047, "Only a timer IRQ from user mode can enter the scheduler" | Any acknowledged interrupt from user mode can |
+| ADR 0059, the later change that can hide no fault, and the note about `gs` | The first goes. Step 4 of the switch stays as it is. |
+| ADR 0060, whom a handler interrupts, and the rule for the bitmap | An idle CPU. Ports close with an answer and open at the return to user mode. |
+
+The cost of a hold, a nudge, and a confirmation is not measured. The performance gate measures them
+before anyone splits the lock.
+
+## Order of work
+
+Every case passes with one CPU after each step, and each step is right without the later ones.
+
+| Step | Content | Main files |
+| --- | --- | --- |
+| 1 | Ticket locks with ranks, the checker, "this CPU holds it" in the test hooks. `FS` and `BLOCK` get ranks until step 4. The module is built only for x86-64, like most of the kernel. ARM64 gets it with its user mode. | New `synchronization/`, `main.rs`, every file with a lock, `tests/hooks.rs`, `kernel/Cargo.toml`, `tools/check-layout.sh` |
+| 2 | Data of each CPU, `str`, the larger GDT, separate emergency stacks, `CR0.WP` and PAT, the claim and its last step, the atomic copy of the mark, idle contexts, the idle mask, work for the kernel thread. One CPU uses them. A new crate `cpu-state` holds the mask, the roots, and the counters, with host tests and the models below. | `arch/x86_64/gdt.rs`, `interrupts.rs`, `user.rs`, `vector.rs`, `scheduler/`, `objects/reaper.rs`, `process/mod.rs`, `syscall/mod.rs`, new `kernel/cpu-state/`, `Cargo.toml`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `docs/ARCHITECTURE.md` |
+| 3a | Atomic copies and entries, the two roots and the check before tables are freed, faults on old translations, the longest holds | `memory/`, `arch/x86_64/paging.rs`, `objects/address_space.rs`, `syscall/user_memory.rs`, `scheduler/` |
+| 3b | The mark and the state of the process in holds that add something, the mark at every return, queued endpoints, console output after the hold, console input | `process/`, `objects/mod.rs`, `ipc/`, `syscall/`, `console/`, `arch/x86_64/user.rs`, `interrupts.rs` |
+| 4 | Turns, the park that a mark does not end, reserved slots for `open`, a change and its sync in one turn, `reboot` with the turn | `filesystem/`, `syscall/fs.rs`, `devices/block.rs`, `objects/mod.rs`, `wait.rs`, `reaper.rs`, `scheduler/mod.rs`, `process/loader.rs`, `console/shell.rs`, `kernel/object-arena/` |
+| 5a | MADT entries, the five frames, start page, bring-up, comparison, nudge, the halt for a panic and for `reboot`. The other CPUs idle and run no thread. The harness sets the CPU thread mode. | `kernel/acpi-tables/`, `arch/x86_64/`, `memory/mod.rs`, `boot/mod.rs`, `console/shell.rs`, `tools/qemu-env.sh` |
+| 5b | Confirmation, the answer in the relax function, the end of a change. A hook loads a test root on another CPU. | `arch/x86_64/paging.rs`, `memory/`, `objects/address_space.rs`, `synchronization/`, `kernel/cpu-state/` |
+| 6 | The other CPUs run threads. The five cases below, and the suite with four CPUs. CI time is measured here, and then its budget is set. | `scheduler/`, `tests/`, `tools/`, `.github/` |
+| 7 | The run under KVM, and what it finds | `docs/`, `tools/` |
+
+The direct ports get their rule in 5b, or in step 6 of ADR 0060 if that comes later. Step 5a needs only 1
+and 2, so it can come before 3 and 4. A step with new cases also changes `kernel/Cargo.toml` and
+`tools/test-serial.sh`.
+
+| Step | Beside the steps of [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#order-of-work) |
+| --- | --- |
+| 1 | None. It changes single lines in many files, so it goes between two of them. |
+| 2 | 3 and 8, which change no kernel code outside tests |
+| 5a | 3, 4, 5, and 8. Step 1 there is over by then. Step 2 shares `memory/mod.rs`, 6 and 7 the lists of cases, and 9 `interrupts.rs`. |
+| 3a, 3b, 4, 5b, 6, 7 | None. They follow that work. Step 9 there comes later if the interrupt objects do not exist by then. |
+
+**Beside the steps of ADR 0060** nothing here runs. Its steps 2a to 6 share the scheduler, `memory/`,
+`interrupts.rs`, `gdt.rs`, `shell.rs`, or `boot/mod.rs`. Its step 7, the driver, meets this work only in
+`tools/test-serial.sh`, so there one of the two merges first.
+
+## Open decisions
+
+| Decision | Owner | Deadline |
+| --- | --- | --- |
+| Run queues for each CPU, a queue lock, page lists in requests | Performance gate | With its measurements |
+| Affinity, and whether a wake or a device interrupt takes the CPU from a program | Jobs and quotas | Before the freeze |
+| Data relative to `gs` | First static Linux program | With the `syscall` entry |
+| A limit above 8, x2APIC mode, comparison of the MTRRs | First real hardware | Before that support |
+
+## Tests and evidence
+
+**Cases.** Handshakes, hooks, and counts decide each result, never the speed of the host. Test kernels
+wait for the start of a CPU without the limit of 1 second, except where a case is about it. "Clock
+stopped" means that no CPU has a tick, the boot CPU included, so a lost nudge hangs the case until the
+limit of the harness.
+
+| Case | Check | Change that must fail it |
+| --- | --- | --- |
+| `smp` | Four CPUs report, with four indexes and IDs. Each runs a program. The five frames are free again. | A CPU given the wrong block |
+| `smp` | A hook makes a thread change its CPU at every switch. It keeps its XMM and x87 registers, `MXCSR`, and thread pointer. | The claim dropped before the save |
+| `smp` | One program spins alone for 100 ticks. Its CPU and its count of switches do not change. | The old thread left out when nobody else is ready |
+| `smp` | A hook makes one CPU differ, and holds another one in the start page until it is given up. That one goes on while the next one starts, and it halts. The next one runs with its own index and stack. The five frames stay reserved. | A start page that changes for each CPU, the swap after the first use of a stack, or frames given back in any case |
+| `smp` | A thread spins in ring 3 on another CPU without a call while its process is ended, by a sibling, a fault, and a kill. Ticks are off on that CPU. | A mark without a nudge, or an interrupt that does not look |
+| `smp` | A hook stops a sibling before the hold that creates a thread, and another one ends the process. The creation is refused, and no thread and no stack slot is taken. In a second run the hook itself puts a new thread into the process after its end. The start by a marked sibling is refused, and the process is gone. | No look at the mark and the state of the process |
+| `smp` | A CPU panics while another one holds the console lock and a third one prints. In other runs two panic at once, and one panics while another is starting. One whole report appears. | No halt, a panic path that takes a lock, or a starting CPU that does not look |
+| `smp` | A program writes to a file without pause while the shell restarts the machine. The next boot finds the volume clean. | The turn given back after the sync, or the other CPUs not halted |
+| `smp-ipc` | Pairs of threads on different CPUs exchange a fixed number of numbered messages and calls, with the clock stopped. | The idle bit set after the look, or no nudge from the last step |
+| `smp-ipc` | Receivers are ended, closed, and faulted while senders go on. All counts return to the start. | A thread freed while claimed |
+| `smp-ipc` | A hook holds a switch between the save and the last step. The parking thread is woken meanwhile, in other runs marked, or its byte arrives. It runs. Clock stopped. | A last step that looks only at the state |
+| `smp-ipc` | A hook wakes a thread directly before the hold of its switch, when nothing else is ready. It goes on with its registers, and its count of switches has not changed. | A park that sets the state in an earlier hold, or a switch from a thread to itself |
+| `smp-ipc` | A new thread is marked before its first turn. The thread that ran before it runs again. | The look at the mark before the last step |
+| `smp-ipc` | Clock stopped, boot CPU halted. A program ends on another CPU, and its parent returns from `wait`. In other runs a parked thread is marked and stops, and a hook sends a kernel wake directly after the halt has ended. | No nudge of the boot CPU for a stopped thread or the reaper's list, a mark that wakes nobody, or a flag that is cleared after the halt |
+| `smp-ipc` | The kernel thread waits for a process while an interrupt has set its wake flag. It halts after each look that finds nothing. | A wait that looks at the wake flag |
+| `smp-ipc` | One wake makes three threads ready while three CPUs are idle, and a hook holds the CPUs before they leave. The wake itself has cleared three bits and sent three nudges. Then the threads meet at a barrier in ring 3. | One nudge for all |
+| `smp-ipc` | One interrupt count wakes two threads, and both run. In other runs a hook stops a CPU between its look and its bit while the handler takes the bit, and stops the handler between its choice and its change while the CPU leaves. Clock stopped. | A CPU that passes nothing on or hides that its bit was taken, or a waker that nudges for a bit it did not change |
+| `smp-ipc` | A hook stops the release of an endpoint between its queue and its references. A sender tries to put an endpoint with a full queue into one of them. It is refused, and the list stays below its bound. All three places have a run. | The count ended when the message leaves the queue |
+| `smp-ipc` | Two threads read the console, and one byte arrives. One gets it, and the other still waits. The kernel's shell gets none. | `read` that returns 0, or a shell that looks at the claim once |
+| `smp-unmap` | A reader looks at a flag and then reads the page, in a loop with its ticks off. Another thread unmaps the page and then sets the flag. After it saw the flag, the reader must not finish one read. A new object at the same address shows nothing old. | No request |
+| `smp-unmap` | A hook holds back the answer of the other CPU. The call has not returned, the free frames have not changed, and the mark is on the range. The hook moves the clock on by 1,000 ticks, and a line in the log names the CPU. Then it lets go, and the call returns. | Frames freed or access given before the answer |
+| `smp-unmap` | The hook stops a CPU between each two steps of loading a root, while another one unmaps a page of the old or the new root. The number of requests is the expected one. | One root, or a store in the wrong place |
+| `smp-unmap` | The unmap of 1,024 pages changes its CPU between two groups. The reader sits on the first CPU. | A request to the CPUs seen at the start |
+| `smp-unmap` | `protect` to executable while another CPU writes. The bytes stay the same once the call has returned. The thread that changes a range is ended between the steps. | New access given before the confirmation, or a change left half done |
+| `smp-unmap` | A thread faults on a page after `protect` from read to write, and to execute. A hook counts one drop of this page, and the thread goes on. A page is mapped between a fault and its first hold. A page that was made absent ends the program and not the kernel. | No drop, a fault taken as real, or a panic for a legal entry |
+| `smp-unmap` | A driver with two threads calls `device_ports` on one, and the other reads the port at once. A hook takes the range while a switch to the driver is under way, and the port is closed when the reset starts. A driver with two devices loses one and returns to user mode on the same CPU. The port of the other one works, and that of the lost one ends the program. | No request from `device_ports`, an asking CPU that leaves its own ports as they are, ranges read before "loading", or a bitmap that keeps closed ranges open |
+| `smp-files` | Two threads write 1,000 numbered lines each through one handle. All are there. | No turn for the file |
+| `smp-files` | Three threads and the kernel thread wait for the file system, with the clock stopped. They get it in the order in which they came, while the owner asks again at once. A thread that is marked when it gets the turn passes it on. | A turn that is only set free, or one that is lost |
+| `smp-files` | A thread that is not marked is first in line, and more marked threads than CPUs close files behind it. All finish. | Marked threads that loop |
+| `smp-files` | `open` with create while other threads take the last slots, and one that is ended during the device work. All counts return, and the volume is clean. A thread that is marked inside `mkdir` leaves a clean volume too. | A slot or a sync left out, or a sync in a turn of its own |
+| `smp-files` | The output page of a `read` is absent. Another thread reads the same file meanwhile. | A thread that sleeps with a turn |
+| `smp-lock` | CPU A holds the kernel lock. CPU B spins for it with interrupts off. CPU C waits for B's confirmation, and A releases only when C is done. | A relax function that does not answer |
+| `smp-lock` | A wrong order, a park with a lock, and a confirmation under a lock or with interrupts off each panic with the names. | The checker off |
+| `smp-lock` | A holds the lock. B asks for it, and C asks only after the relax function has reported B. A releases it and takes it again at once. The order is B, C, A, in each of 1,000 rounds. | A lock without a queue |
+
+The rows for steps 3a to 4 run first on one CPU, where a hook gives up the CPU at the critical point. The
+older cases run with four CPUs too. Blocked receive, exit, faults, and teardown run with one and four.
+`acpi-tables` gets host tests with short, repeated, disabled, and too many entries.
+
+**Models.** No case can show that a full fence is missing, because QEMU's emulation adds its own. The
+crate `cpu-state` has two models as host tests, without a dependency. They run every order of the steps.
+
+- **Fences:** the roots and the idle bit on two CPUs whose stores reach memory late. It fails without any
+  one fence, if "has" is read before "loading", if "loading" is cleared before "has" is stored, and if
+  the idle CPU looks before it sets its bit.
+- **Nudges:** two or three idle CPUs, the boot CPU with its own work among them, beside a handler that
+  makes two threads ready or two wakers at once. It fails without any one of the rules on taking a bit,
+  passing on, and what step 2 sees.
+
+First versions of about 100 and 130 lines pass the rules as written above in under a second. They check
+the rules and not the code, and only the order of x86-64. The rest needs a reader.
+
+**The harness.** `tools/qemu-env.sh` passes `-smp` and `-accel tcg,thread=multi` explicitly for x86-64,
+and each result line names both. With `thread=single` one spinning CPU uses its whole share of one host
+thread. `AXIOM_CPUS` selects the number, 4 by default. In CI the debug and the release job run all cases
+with four, and the debug job also a fixed set of 12 with one. A release runs the whole suite with one
+CPU.
+
+**KVM.** One run of the five cases, 100 times each, on an x86-64 Linux host. The entry in
+`docs/status.md` names the CPU, the kernel, the QEMU version, and the command. QEMU's emulation shows a
+missing request, but it does not show store reordering or real timing.
+
+### Not checked
+
+- Real hardware, KVM, and an AMD CPU. Only the locks and their checker have been built in the kernel, and
+  they ran on one CPU.
+- AMD's manual could not be opened. That a fault does not have to drop an old translation there is second
+  hand, and so are its rules for start-up interrupts.
+- That the firmware leaves a free frame below 1 MiB, and that it sets the memory types of all CPUs alike,
+  as Intel asks.
+- What QEMU's MADT holds, and QEMU 8.2 with four CPUs. CI uses that version.
+- The cost of `str`, a nudge, and a confirmation, and whether QEMU's emulation can keep an old
+  permission. The case uses a hook for that reason.
+
+## Sources
+
+- [Intel SDM volume 3A, version 093](https://cdrdv2-public.intel.com/929359/253668-093-sdm-vol-3a.pdf):
+  3.4.5.1 for accessed bits in read-only descriptors; 5.10.4.1 for what a page fault drops; 5.10.4.3 and
+  5.10.4.4 for entries that are not present, and for optional and delayed invalidation; 5.10.5 for the
+  protocol between CPUs; 7.7 for NMIs; 7.14.5 for the emergency stacks; 10.2.4 for `str`; 11.1.2.1 for
+  locked updates of page tables; 11.1.3 for code changed by another CPU; 11.2.2 for memory order; 11.4.4
+  for the start sequence; 12.8.5 for the way to 64-bit mode, the top table below 4 GiB, and the time
+  before the IDT is loaded; 13.6.1 for the command register; 13.8.4 for merged interrupts; 13.12.3 for
+  x2APIC; 14.12.4 for the PAT after a reset; 14.11.8 for MTRRs on several CPUs.
+- [ACPI 6.5](https://github.com/UEFI/ACPI-Specification-Release/blob/ACPI_6.5/source/05_ACPI_Software_Programming_Model.rst):
+  the processor entries of the MADT and their flags for enabled and for online later.
+- [An Evaluation of Coarse-Grained Locking for Multicore Microkernels](https://arxiv.org/pdf/1609.08372):
+  one lock fits a small kernel on CPUs that share a cache. seL4 keeps a set of CPUs for each page table
+  and interrupts them before it deletes one.
+- Zircon:
+  [scheduling](https://fuchsia.googlesource.com/fuchsia/+/HEAD/docs/concepts/kernel/kernel_scheduling.md)
+  and its
+  [lock checker](https://fuchsia.googlesource.com/fuchsia/+/HEAD/docs/concepts/kernel/lockdep.md), which
+  has lock classes and costs nothing when it is off.
+- Redox: the text of
+  [kernel merge request 282](https://gitlab.redox-os.org/redox-os/kernel/-/merge_requests/282). A release
+  waits for the CPUs that use the address space, and they reload `CR3`.
+- QEMU: [`-accel` and `thread`](https://www.qemu.org/docs/master/system/invocation.html), and
+  [multi-threaded emulation](https://www.qemu.org/docs/master/devel/multi-thread-tcg.html).

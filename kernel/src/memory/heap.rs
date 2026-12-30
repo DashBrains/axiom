@@ -13,11 +13,11 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
 use linked_list_allocator::{Heap, hole::HoleList};
-use spin::Mutex;
 
 use super::frame::{FRAME_SIZE, FrameAllocator};
 use super::{MemoryError, to_usize};
 use crate::arch::paging::{KERNEL_MANAGED_START, KernelPage, KernelPageTable};
+use crate::synchronization::{Lock, LockName};
 
 /// Virtual base of the heap: the start of the kernel-managed region
 /// which the boot adapter reserves for kernel mappings. A
@@ -29,10 +29,10 @@ pub(crate) const HEAP_START: u64 = KERNEL_MANAGED_START;
 /// it.
 pub(crate) const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
-struct KernelHeap(Mutex<Heap>);
+struct KernelHeap(Lock<Heap>);
 
 #[global_allocator]
-static ALLOCATOR: KernelHeap = KernelHeap(Mutex::new(Heap::empty()));
+static ALLOCATOR: KernelHeap = KernelHeap(Lock::new(LockName::Heap, Heap::empty()));
 
 // SAFETY: the heap manages only [HEAP_START, HEAP_START + HEAP_SIZE), which is
 // mapped for the heap alone and never unmapped; the lock serializes access,

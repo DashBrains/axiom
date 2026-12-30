@@ -8,3 +8,12 @@ allow-indexing-slicing-in-tests = true
 max-fn-params-bools = 0
 # Over three parameters (clippy counts `self`) take a named struct instead.
 too-many-arguments-threshold = 3
+# The kernel turns this lint on. Its only lock is `synchronization::Lock`.
+# `spin::Mutex` is an alias, which the lint knows by its own path only.
+disallowed-types = [
+    { path = "spin::Mutex", reason = "it has no rank in the lock order" },
+    { path = "spin::mutex::Mutex", reason = "it has no rank in the lock order" },
+    { path = "spin::mutex::MutexGuard", reason = "it has no rank in the lock order" },
+    { path = "spin::mutex::ticket::TicketMutex", reason = "it has no rank in the lock order" },
+    { path = "spin::mutex::ticket::TicketMutexGuard", reason = "it has no rank in the lock order" },
+]

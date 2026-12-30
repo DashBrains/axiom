@@ -20,7 +20,7 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
 use handle_table::{Access, HandleTable, TableStats};
 use object_arena::{Arena, ArenaError, ObjectId};
-use spin::{Mutex, Once};
+use spin::Once;
 
 use crate::arch::user::UserEntry;
 use crate::console;
@@ -30,6 +30,7 @@ use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
 use crate::memory::Pages;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{ThreadEnd, ThreadSet};
+use crate::synchronization::{Lock, LockName};
 use abi::version::Version;
 use address_space::AddressSpace;
 use device::Device;
@@ -414,10 +415,13 @@ struct Objects {
     kernel: HandleTable<ObjectId, CAPACITY>,
 }
 
-static OBJECTS: Mutex<Objects> = Mutex::new(Objects {
-    arena: Arena::new(),
-    kernel: HandleTable::new(),
-});
+static OBJECTS: Lock<Objects> = Lock::new(
+    LockName::Objects,
+    Objects {
+        arena: Arena::new(),
+        kernel: HandleTable::new(),
+    },
+);
 
 /// Handles the kernel holds for its own objects, to delegate later.
 #[cfg_attr(
@@ -484,10 +488,13 @@ pub(crate) fn insert_memory(
     arena.insert(Object::Memory(pages)).map_err(arena_error)
 }
 
-/// Whether anything holds the object lock (the hooks).
-#[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
-pub(crate) fn is_locked() -> bool {
-    OBJECTS.is_locked()
+/// Whether this CPU holds the object lock (the hooks). Only a debug build knows.
+#[cfg(all(
+    debug_assertions,
+    any(feature = "user-page-hooks", feature = "device-hooks")
+))]
+pub(crate) fn is_held_here() -> bool {
+    OBJECTS.is_held_here()
 }
 
 /// Registers the boot objects (the console, the shell task, the heap, and

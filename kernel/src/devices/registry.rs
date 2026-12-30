@@ -30,7 +30,6 @@ use pci::{
     GroupRefusal, Occupied, PageRefusal, PageRequest, Platform, PortRefusal, Progress, ResetError,
     Screen, Survey,
 };
-use spin::Mutex;
 
 use super::information;
 use super::message_interrupts::MessageMaps;
@@ -39,11 +38,12 @@ use crate::arch::{self, ConfigAccess};
 use crate::boot::MemoryRegionKind;
 use crate::console::boot_log;
 use crate::memory;
+use crate::synchronization::{Lock, LockName};
 
 /// Most PCI functions recorded.
 pub(crate) const MAX_FUNCTIONS: usize = 128;
 
-static PCI: Mutex<Option<Registry>> = Mutex::new(None);
+static PCI: Lock<Option<Registry>> = Lock::new(LockName::Pci, None);
 
 struct Registry {
     config: ConfigAccess,

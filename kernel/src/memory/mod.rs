@@ -12,8 +12,6 @@ mod pages;
 
 use core::ops::Range;
 
-use spin::Mutex;
-
 #[cfg(feature = "user-page-hooks")]
 use crate::arch::paging::PageChange;
 #[cfg(feature = "qemu-test")]
@@ -24,6 +22,7 @@ use crate::arch::paging::{
 };
 use crate::arch::{self, RegionMap};
 use crate::boot::{BootData, MemoryRegionKind};
+use crate::synchronization::{Lock, LockName};
 #[cfg(feature = "test-memory")]
 pub(crate) use firmware::test_firmware_coverage;
 pub(crate) use firmware::{FirmwareCopyError, copy_firmware};
@@ -199,7 +198,7 @@ impl Memory {
     }
 }
 
-static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+static MEMORY: Lock<Option<Memory>> = Lock::new(LockName::Memory, None);
 
 /// Builds the frame allocator from the boot memory map, takes over the
 /// active page table, and maps and initializes the heap. Runs once, before
