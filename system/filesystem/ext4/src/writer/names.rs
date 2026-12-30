@@ -360,13 +360,11 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.reader
             .edit_superblock(Change::Totals(self.space.totals()))?;
         self.keep_reserve((own, &room), new.reserve)?;
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         // The only write comes after every refusal.
         if let (NewNode::Symlink(target), Some(block)) = (new.node, block) {
             let owner = Corruption::Inode(inode.id.number.0);
-            self.check_no_image(&(block..block + 1), owner)?;
+            self.check_no_metadata(&(block..block + 1), owner)?;
             if planted(Mistake::TargetAfterCommit) {
                 self.reader.device.changed.join();
                 self.space.join();
@@ -426,8 +424,6 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.reader
             .edit_superblock(Change::Totals(self.space.totals()))?;
         self.keep_reserve((0, &room), link.reserve)?;
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         Ok(named.directory)
     }
@@ -469,8 +465,6 @@ impl<D: BlockWrite> WritableVolume<D> {
             now: remove.now,
         };
         let nameless = self.lose_name((&file, last), work.budget)?;
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         Ok((
             named.directory,
@@ -619,8 +613,6 @@ impl<D: BlockWrite> WritableVolume<D> {
                 .edit_superblock(Change::Totals(self.space.totals()))?;
             self.keep_reserve((0, room), change.reserve)?;
         }
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         Ok(Some(Renamed {
             from: from.directory,

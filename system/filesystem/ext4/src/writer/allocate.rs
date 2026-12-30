@@ -171,6 +171,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     }
 
     /// Marks free blocks as used. The scratch block has the map of the group.
+    /// Every block that an operation gets comes from here.
     fn take(&mut self, taking: Taking<'_>, budget: &mut Budget) -> Result<Range<u64>, WriteError> {
         let Taking {
             group,
@@ -186,9 +187,12 @@ impl<D: BlockWrite> WritableVolume<D> {
             owner: damage,
         };
         self.check_place(place, budget)?;
-        // A block with an image waits for a checkpoint, unless a bitmap is wrong.
-        // The free blocks can also be fewer than the bitmap shows.
-        if self.reader.device.changed.holds(&blocks) || count > self.space.usable(group) {
+        // Only a wrong bitmap calls a block free that the operation has read, or
+        // whose bytes it keeps. A block with an image waits for a checkpoint. The
+        // free blocks can also be fewer than the bitmap shows.
+        let in_use = self.reader.is_known_metadata(&blocks)
+            || self.old_tail.is_some_and(|tail| blocks.contains(&tail));
+        if in_use || count > self.space.usable(group) {
             return Err(refused);
         }
 

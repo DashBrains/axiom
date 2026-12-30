@@ -519,8 +519,6 @@ impl<D: BlockWrite> WritableVolume<D> {
             },
             budget: work.budget,
         })?;
-        #[cfg(test)]
-        self.note_visits(&budget);
 
         Ok(true)
     }

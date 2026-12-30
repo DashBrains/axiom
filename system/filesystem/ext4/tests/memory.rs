@@ -16,9 +16,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ext4::{
-    Answer, BlockRead, BlockWrite, Create, DeviceError, Handle, NewNode, OpenStep, Opening,
-    Persistence, Progress, Question, Remove, Reserve, SyncScope, Timestamp, Usage, WritableVolume,
-    WriteAt, WriteStep,
+    Answer, BlockRead, BlockWrite, Create, DeviceError, DirStep, Handle, Kind, Link, Lookup,
+    NewNode, OpenStep, Opening, Persistence, Progress, Question, ReadFrom, Remove, Rename, Reserve,
+    ScanId, SetMetadata, SetSize, SyncScope, Timestamp, Unmounted, Usage, WritableVolume, WriteAt,
+    WriteStep,
 };
 use sparse::fixture;
 
@@ -97,6 +98,9 @@ const NOW: Timestamp = Timestamp {
     nanoseconds: 0,
 };
 
+/// A target that needs a block of its own.
+const LONG: [u8; 200] = [b't'; 200];
+
 /// The heap that a mount took, and the most that it had while it opened.
 struct Memory {
     held: usize,
@@ -128,14 +132,44 @@ fn mount(disk: Disk) -> WritableVolume<Disk> {
     }
 }
 
+/// Asks until the volume has the answer.
 #[cfg(test)]
-fn create(volume: &mut WritableVolume<Disk>, name: &str, node: NewNode<'_>) -> Handle {
-    let question = Question::Find {
-        directory: volume.root(),
-        name: name.as_bytes(),
-    };
+fn scan(volume: &mut WritableVolume<Disk>, question: Question<'_>) -> (ScanId, Answer) {
     let scan = volume.scan(question).unwrap();
-    assert_eq!(volume.continue_scan(scan), Ok(Answer::Missing));
+    loop {
+        let answer = volume.continue_scan(scan).unwrap();
+        if answer != Answer::More {
+            return (scan, answer);
+        }
+    }
+}
+
+/// Finds a name. The caller must use the scan or end it.
+#[cfg(test)]
+fn find(
+    volume: &mut WritableVolume<Disk>,
+    (directory, name): (Handle, &str),
+) -> (ScanId, Option<Handle>) {
+    let name = name.as_bytes();
+    match scan(volume, Question::Find { directory, name }) {
+        (scan, Answer::Found { file, .. }) => (scan, Some(file)),
+        (scan, Answer::Missing | Answer::MissingInIndex) => (scan, None),
+        (_, answer) => panic!("{answer:?}"),
+    }
+}
+
+#[cfg(test)]
+fn open(volume: &mut WritableVolume<Disk>, name: &str) -> Option<Handle> {
+    let root = volume.root();
+    let (scan, file) = find(volume, (root, name));
+    volume.end_scan(scan).unwrap();
+
+    file
+}
+
+#[cfg(test)]
+fn create(volume: &mut WritableVolume<Disk>, place: (Handle, &str), node: NewNode<'_>) -> Handle {
+    let (scan, _) = find(volume, place);
 
     volume
         .create(Create {
@@ -150,10 +184,57 @@ fn create(volume: &mut WritableVolume<Disk>, name: &str, node: NewNode<'_>) -> H
         .unwrap()
 }
 
-/// Creates, writes, and removes a file, with scans and commits.
 #[cfg(test)]
-fn work(volume: &mut WritableVolume<Disk>, data: &[u8]) {
-    let file = create(volume, "new", NewNode::File);
+fn link(volume: &mut WritableVolume<Disk>, file: Handle, place: (Handle, &str)) {
+    let (scan, _) = find(volume, place);
+    volume
+        .link(Link {
+            scan,
+            file,
+            reserve: Reserve::Keep,
+            now: NOW,
+        })
+        .unwrap();
+}
+
+/// Removes a name, and the file with its last name.
+#[cfg(test)]
+fn remove(volume: &mut WritableVolume<Disk>, place: (Handle, &str)) {
+    let (from, file) = find(volume, place);
+    let empty = empty(volume, file.unwrap());
+    let gone = volume
+        .remove(Remove {
+            scan: from,
+            empty,
+            usage: Usage::Unused,
+            now: NOW,
+        })
+        .unwrap();
+    release(volume, gone);
+}
+
+/// The scan that a directory without names needs.
+#[cfg(test)]
+fn empty(volume: &mut WritableVolume<Disk>, directory: Handle) -> Option<ScanId> {
+    if volume.inode(directory).unwrap().metadata().kind != Kind::Directory {
+        return None;
+    }
+    let (scan, answer) = scan(volume, Question::Empty { directory });
+    assert_eq!(answer, Answer::Empty);
+
+    Some(scan)
+}
+
+#[cfg(test)]
+fn release(volume: &mut WritableVolume<Disk>, gone: Option<Handle>) {
+    if let Some(gone) = gone {
+        while volume.release(gone, NOW).unwrap() == Progress::More {}
+    }
+}
+
+/// Fills a file, cuts it in the middle of a block, and makes it longer.
+#[cfg(test)]
+fn write(volume: &mut WritableVolume<Disk>, file: Handle, data: &[u8]) {
     let mut offset = 0;
     while offset < data.len() {
         let step = volume.write(WriteAt {
@@ -170,25 +251,104 @@ fn work(volume: &mut WritableVolume<Disk>, data: &[u8]) {
         volume.sync(SyncScope::All, NOW).unwrap();
     }
 
-    let question = Question::Find {
-        directory: volume.root(),
-        name: b"new",
+    for size in [data.len() / 2 + 1, data.len() * 2] {
+        let change = SetSize {
+            file,
+            size: size as u64,
+            now: NOW,
+        };
+        while volume.set_size(change).unwrap() == Progress::More {}
+    }
+}
+
+/// Moves a directory into another one, over an empty one there.
+#[cfg(test)]
+fn replace(volume: &mut WritableVolume<Disk>) {
+    let root = volume.root();
+    let parent = create(volume, (root, "new-parent"), NewNode::Directory);
+    let moved = create(volume, (root, "new-moved"), NewNode::Directory);
+    let old = create(volume, (parent, "inner"), NewNode::Directory);
+
+    let (from, _) = find(volume, (root, "new-moved"));
+    let (to, _) = find(volume, (parent, "inner"));
+    let question = Question::Ancestry {
+        moved,
+        target: parent,
     };
-    let scan = volume.scan(question).unwrap();
-    assert!(matches!(
-        volume.continue_scan(scan),
-        Ok(Answer::Found { .. })
-    ));
+    let (ancestry, answer) = scan(volume, question);
+    assert_eq!(answer, Answer::Apart);
+    let empty = empty(volume, old);
     let gone = volume
-        .remove(Remove {
-            scan,
-            empty: None,
+        .rename(Rename {
+            from,
+            to,
+            empty,
+            ancestry: Some(ancestry),
             usage: Usage::Unused,
+            reserve: Reserve::Keep,
             now: NOW,
         })
-        .unwrap()
         .unwrap();
-    while volume.release(gone, NOW).unwrap() == Progress::More {}
+    assert_eq!(gone, Some(old));
+    release(volume, gone);
+
+    remove(volume, (parent, "inner"));
+    remove(volume, (root, "new-parent"));
+}
+
+/// Calls each function that only reads.
+#[cfg(test)]
+fn look(volume: &mut WritableVolume<Disk>) {
+    let mut bytes = [0; 4096];
+    let root = volume.root();
+    let start = volume.inode(root).unwrap().dir_position(0);
+    let mut from = start;
+    while let DirStep::Entry { next, .. } | DirStep::More(next) =
+        volume.read_dir(root, from).unwrap()
+    {
+        from = next;
+    }
+    let found = volume.lookup((root, b"new-file"), start).unwrap();
+    assert!(!matches!(found, Lookup::NotFound));
+
+    let file = open(volume, "new-file").unwrap();
+    assert_eq!(volume.handle(file.id().number), Ok(file));
+    let attributes = volume.inode(file).unwrap().attributes();
+    volume.attribute((file, attributes), &mut bytes).unwrap();
+    let place = ReadFrom { file, offset: 1 };
+    assert_eq!(volume.read(place, &mut bytes), Ok(bytes.len()));
+    let long = open(volume, "new-long").unwrap();
+    assert_eq!(volume.read_link(long, &mut bytes), Ok(LONG.len()));
+    let _counts = (volume.stats(), volume.waiting());
+}
+
+/// Calls every function of a mounted volume but [`WritableVolume::unmount`]. The
+/// volume has the same names after it.
+#[cfg(test)]
+fn work(volume: &mut WritableVolume<Disk>, data: &[u8]) {
+    let root = volume.root();
+    let file = create(volume, (root, "new-file"), NewNode::File);
+    write(volume, file, data);
+    volume
+        .set_metadata(SetMetadata {
+            file,
+            mode: Some(0o600),
+            uid: Some(1),
+            gid: Some(1),
+            accessed: Some(NOW),
+            modified: None,
+            now: NOW,
+        })
+        .unwrap();
+    link(volume, file, (root, "new-link"));
+    create(volume, (root, "new-long"), NewNode::Symlink(&LONG));
+    create(volume, (root, "new-short"), NewNode::Symlink(b"target"));
+    look(volume);
+
+    replace(volume);
+    for name in ["new-file", "new-link", "new-long", "new-short"] {
+        remove(volume, (root, name));
+    }
     volume.sync(SyncScope::All, NOW).unwrap();
 }
 
@@ -202,18 +362,24 @@ fn check(name: &str, limit: usize) {
     let data = vec![7; MIB];
 
     let (mut volume, clean) = measure(&disk);
+    let root = volume.root();
     // Each of these has a block of its own, so the log gets many images.
     for index in 0..150 {
-        create(&mut volume, &format!("d{index}"), NewNode::Directory);
+        let name = format!("d{index}");
+        create(&mut volume, (root, &name), NewNode::Directory);
     }
     volume.sync(SyncScope::All, NOW).unwrap();
     let copy = Disk(Rc::new(RefCell::new(disk.0.borrow().clone())));
     let (_volume, recovered) = measure(&copy);
 
     let calls = CALLS.get();
+    if let Some(indexed) = open(&mut volume, "index") {
+        volume.drop_index(indexed, NOW).unwrap();
+    }
     for _ in 0..20 {
         work(&mut volume, &data);
     }
+    assert!(matches!(volume.unmount(NOW), Ok(Unmounted::Clean(_))));
     let later = CALLS.get() - calls;
 
     println!(

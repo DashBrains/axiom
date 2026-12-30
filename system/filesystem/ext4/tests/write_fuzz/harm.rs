@@ -84,6 +84,9 @@ const GROUP: &[Field] = &[
     (0x10, 2, 3),
     (0x12, 2, 4),
     (0x1c, 2, 100),
+    (0x20, 4, 1),
+    (0x24, 4, 1),
+    (0x28, 4, 1),
     (0x2c, 2, 0),
     (0x32, 2, 0),
 ];
@@ -103,6 +106,7 @@ const INODE: &[Field] = &[
     (0x64, 4, 7),
     (0x68, 4, 60),
     (0x6c, 4, 0),
+    (0x76, 2, 1),
     (0x80, 2, 32),
 ];
 
@@ -324,10 +328,13 @@ impl Ground<'_> {
             (self.wrong_block(), Hurt::new())
         } else {
             let (number, claims) = self.with_blocks()?;
-            let named = self.rng.below(claims.nodes.len() + claims.runs.len());
-            let block = match claims.nodes.get(named) {
-                Some(&node) => node,
-                None => claims.runs[named - claims.nodes.len()].1.start,
+            // Half of them metadata, of which even a large file has little.
+            let mut metadata = claims.nodes;
+            metadata.extend(claims.attributes);
+            let block = if metadata.is_empty() || self.rng.below(2) == 0 {
+                claims.runs[self.rng.below(claims.runs.len())].1.start
+            } else {
+                metadata[self.rng.below(metadata.len())]
             };
             (block, vec![number])
         };
@@ -414,6 +421,10 @@ impl Ground<'_> {
     fn directory(&mut self) -> Option<Hurt> {
         let number = self.any_directory();
         let blocks = self.layout.claimed_data(self.state, number);
+        if self.layout.is_indexed(self.state, number) && self.rng.below(3) == 0 {
+            self.index(number, &blocks);
+            return Some(vec![number]);
+        }
         let block = *blocks.get(self.rng.below(blocks.len().max(1)))?;
         let mut bytes = self.state.read(block).to_vec();
         let starts = records(&bytes);
@@ -453,6 +464,30 @@ impl Ground<'_> {
         self.edit(block, |block| block.copy_from_slice(&bytes));
 
         Some(vec![number, other])
+    }
+
+    /// One field of an index: in its root, or in a block between that and the
+    /// leaves.
+    fn index(&mut self, number: u32, blocks: &[usize]) {
+        let is_node = |block: &usize| {
+            let bytes = self.state.read(*block);
+            le32(bytes, 0) == 0 && usize::from(le16(bytes, 4)) == bytes.len()
+        };
+        let Some((&root, others)) = blocks.split_first() else {
+            return;
+        };
+        let mut nodes = vec![root];
+        nodes.extend(others.iter().copied().filter(is_node));
+        // The root is one of many.
+        let index = self.rng.below(2 * nodes.len()) % nodes.len();
+        let start = if index == 0 { 0x20 } else { 8 };
+        let mut bytes = self.state.read(nodes[index]).to_vec();
+        // The limit, the count, and the logical blocks of the first two children.
+        let fields = [(0, 2, 5), (2, 2, 1), (4, 4, 1), (12, 4, 1)]
+            .map(|(at, length, edge)| (start + at, length, edge));
+        field(&mut bytes, &fields, self.rng);
+        self.seal_directory(number, &mut bytes);
+        self.edit(nodes[index], |block| block.copy_from_slice(&bytes));
     }
 
     fn seal_directory(&self, number: u32, bytes: &mut [u8]) {
@@ -499,18 +534,14 @@ impl Ground<'_> {
             1 => 1 + u32::try_from(self.rng.below(self.layout.last_inode() as usize)).unwrap(),
             _ => self.any_inode(),
         };
-        if let Some(file) = self.layout.orphan_file {
+        if self.layout.orphan_file.is_some() {
             let block = self.layout.orphan_blocks[self.rng.below(self.layout.orphan_blocks.len())];
             let mut bytes = self.state.read(block).to_vec();
             let at = self.rng.below(8) * 4;
             put(&mut bytes, at, &number.to_le_bytes());
-            let record = self.layout.record(self.state, file);
-            let seed = self.layout.inode_seed(file, &record);
-            let tail = bytes.len() - 8;
-            let mut covered = (block as u64).to_le_bytes().to_vec();
-            covered.extend_from_slice(&bytes[..tail]);
-            let sum = seed.block_prefix(&covered);
-            put(&mut bytes, tail + 4, &sum.to_le_bytes());
+            let sum = self.layout.orphan_sum(self.state, (block, &bytes));
+            let end = bytes.len();
+            put(&mut bytes, end - 4, &sum.to_le_bytes());
             self.edit(block, |block| block.copy_from_slice(&bytes));
             return Some(vec![number]);
         }
@@ -566,9 +597,11 @@ impl Ground<'_> {
             .values()
             .nth(self.rng.below(count.max(1)))?;
         let (tag, place) = (logged.tag, self.layout.journal[logged.descriptor]);
-        let target = u32::try_from(self.wrong_block()).unwrap();
+        // Only the low half has a place in this field.
+        let target = self.wrong_block().to_le_bytes();
+        let target = [target[3], target[2], target[1], target[0]];
         let mut bytes = self.state.disk.read(place).to_vec();
-        put(&mut bytes, tag, &target.to_be_bytes());
+        put(&mut bytes, tag, &target);
         let header = self.state.disk.read(self.layout.journal[0]);
         let seed = crc(u32::MAX, &header[0x30..0x40]);
         let tail = bytes.len() - 4;

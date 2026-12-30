@@ -86,14 +86,14 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         let descriptor = self.reader.outside_metadata(&target, work.budget)?;
         self.reader.has_bitmap(group, &descriptor)?;
-        // Bytes of a file never have an image. The file names one of its own
+        // Bytes of a file are never metadata. The file names one of its own
         // blocks twice, or a block of another one.
-        let has_image = |freed: &Freed| {
+        let is_metadata = |freed: &Freed| {
             freed.contents == Contents::Data
                 && self.space.group_of(freed.start) == group
-                && self.reader.device.changed.holds(&freed.range())
+                && self.reader.is_known_metadata(&freed.range())
         };
-        if self.space.operation().iter().any(has_image) {
+        if self.space.operation().iter().any(is_metadata) {
             return Err(WriteError::Corrupted(work.inode.corrupt()));
         }
         let geometry = &self.reader.sb.geometry;
@@ -156,8 +156,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.check_owned(&(block..block.saturating_add(1)), work)
     }
 
-    /// Checks blocks of a file whose bytes change in place. None can have an
-    /// image, because a later replay or checkpoint would put it over them.
+    /// Checks blocks of a file whose bytes change in place. None can be metadata.
     pub(super) fn check_data(
         &mut self,
         blocks: &Range<u64>,
@@ -165,18 +164,18 @@ impl<D: BlockWrite> WritableVolume<D> {
     ) -> Result<(), WriteError> {
         self.check_owned(blocks, work)?;
 
-        self.check_no_image(blocks, work.inode.corrupt())
+        self.check_no_metadata(blocks, work.inode.corrupt())
     }
 
     /// The last check before bytes of a file go to the disk. The operation can
-    /// have changed a node or a directory in one of these blocks, if a bitmap
-    /// called it free.
-    pub(super) fn check_no_image(
+    /// have read or changed a node or a directory in one of these blocks, if a
+    /// bitmap or the file is wrong.
+    pub(super) fn check_no_metadata(
         &self,
         blocks: &Range<u64>,
         owner: Corruption,
     ) -> Result<(), WriteError> {
-        if self.reader.device.changed.holds(blocks) {
+        if self.reader.is_known_metadata(blocks) {
             return Err(WriteError::Corrupted(owner));
         }
 

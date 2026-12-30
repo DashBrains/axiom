@@ -5,14 +5,15 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ext4::{
-    Answer, Cause, Create, DirStep, Handle, Inode, InodeNumber, Kind, Link, Lookup, NewNode,
-    OpenError, OpenStep, Opening, Progress, Question, ReadFrom, Remove, Rename, Reserve, ScanId,
-    SetMetadata, SetSize, SyncScope, Timestamp, Unmounted, Usage, WritableVolume, WriteAt,
+    Answer, Cause, Corruption, Create, DirStep, Handle, Inode, InodeNumber, Kind, Link, Lookup,
+    NewNode, OpenError, OpenStep, Opening, Progress, Question, ReadFrom, Remove, Rename, Reserve,
+    ScanId, SetMetadata, SetSize, SyncScope, Timestamp, Unmounted, Usage, WritableVolume, WriteAt,
     WriteError, WriteStep,
 };
 
@@ -105,6 +106,14 @@ pub(crate) struct Start {
     pub(crate) rng: Rng,
 }
 
+/// What a call writes that creates this node.
+fn target_of(node: NewNode<'_>, directory: Handle) -> Target {
+    match node {
+        NewNode::Symlink(_) => Target::NewLink(directory.id().number.0),
+        NewNode::File | NewNode::Directory => Target::Nobody,
+    }
+}
+
 /// An error without its numbers.
 fn name_of(error: impl Debug) -> String {
     format!("{error:?}")
@@ -112,6 +121,24 @@ fn name_of(error: impl Debug) -> String {
         .filter(|letter| !letter.is_ascii_digit())
         .collect()
 }
+
+/// New names that fill a block of 1 KiB.
+const NAMES_PER_KIB: usize = 4;
+/// More extents than four leaves of 1 KiB hold.
+const DEEP: usize = 4 * 84 + 8;
+/// Bytes at each end of a file that a mount must keep.
+const SHOWN: u64 = 32 * 1024;
+
+/// An inode as the volume shows it. Damaged content has the name of its error.
+struct View {
+    inode: Inode,
+    content: Result<Vec<u8>, String>,
+}
+
+/// Bytes on each side of a place in a file that a change must keep.
+const NEAR: usize = 40 * 1024;
+/// Two parts of a file, and where they start.
+type Near = [(u64, Vec<u8>); 2];
 
 /// What an operation did, for the checks that follow it.
 type Done = Result<(), WriteError>;
@@ -262,6 +289,17 @@ impl Service {
         result
     }
 
+    /// A question about what a call has just changed. That call read all that the
+    /// answer needs, so damage does not excuse a failure.
+    fn see<T>(
+        &mut self,
+        what: &'static str,
+        call: impl FnOnce(&mut WritableVolume<Device>) -> Result<T, WriteError>,
+    ) -> T {
+        self.ask(what, call)
+            .unwrap_or_else(|error| panic!("{what} gave {error:?} after a change that succeeded"))
+    }
+
     /// No request fails here, and a whole volume has no damage.
     fn check_error(&self, error: WriteError) {
         assert_ne!(error, WriteError::Device);
@@ -316,6 +354,7 @@ impl Service {
                 self.count(what, name_of(error));
                 assert_eq!(before.0, after.0, "{what}: {error:?}");
                 assert_eq!(before.1.orphans, after.1.orphans, "{what}: {error:?}");
+                assert_eq!(after.1.changes, first, "{what}: {error:?}");
                 assert!(!wrote_data, "{what} wrote bytes before {error:?}");
                 match (before.1.frozen, *error) {
                     (Some(cause), WriteError::ReadOnly(first)) => {
@@ -420,13 +459,21 @@ impl Service {
         Ok(self.volume().root())
     }
 
-    /// One of a few names, so that they meet each other.
+    /// One of a few names, so that they meet each other, or a long one that no
+    /// other file has. Those fill directories.
     fn any_name(&mut self) -> Vec<u8> {
         let number = self.below(6);
-        match self.below(4) {
+        match self.below(8) {
             0 => format!("{number:->200}").into_bytes(),
+            1 | 2 => self.new_name(),
             _ => format!("n{number}").into_bytes(),
         }
+    }
+
+    fn new_name(&mut self) -> Vec<u8> {
+        self.now += 1;
+
+        format!("{:->240}", self.now).into_bytes()
     }
 
     fn scan(
@@ -470,6 +517,31 @@ impl Service {
         panic!("a lookup does not end");
     }
 
+    /// Looks for a name that a call has just made. Its scan read the whole
+    /// directory, so only a block that the call itself wrote to can be damaged
+    /// since then: a bitmap called a block of names free, or a descriptor says
+    /// that a bitmap or a table lies there.
+    fn find_new(&mut self, (directory, name): (Handle, &[u8]), file: Handle) {
+        let found = match self.look(directory, name) {
+            Ok(found) => found,
+            Err(WriteError::Corrupted(Corruption::Directory(block)))
+                if self.has_no_owner(block) =>
+            {
+                self.count("lookup", "names in a block of nobody".into());
+                return;
+            }
+            Err(error) => panic!("{error:?} in front of a new name"),
+        };
+        assert_eq!(found.map(|(inode, _)| inode), Some(file.id().number));
+    }
+
+    fn has_no_owner(&self, block: u64) -> bool {
+        let block = usize::try_from(block).unwrap();
+        let guard = self.guard.borrow();
+
+        guard.is_free(block) || guard.is_fixed(block)
+    }
+
     fn create(&mut self) -> Done {
         let directory = self.any_directory()?;
         let name = match self.any_entry() {
@@ -492,12 +564,8 @@ impl Service {
             6 => NewNode::Symlink(b"short"),
             _ => NewNode::Symlink(&long),
         };
-        let target = match node {
-            NewNode::Symlink(_) => Target::NewLink,
-            NewNode::File | NewNode::Directory => Target::Nobody,
-        };
         let reserve = self.reserve();
-        let done = self.change(("create", target), |volume, now| {
+        let done = self.change(("create", target_of(node, directory)), |volume, now| {
             volume.create(Create {
                 scan,
                 node,
@@ -512,6 +580,7 @@ impl Service {
         let file = done?;
         let number = file.id().number.0;
         self.name(&[directory.id().number.0, number]);
+        self.guard.borrow_mut().name_new(number);
         self.entries.push(Entry {
             directory: directory.id().number.0,
             name: name.clone(),
@@ -523,17 +592,16 @@ impl Service {
             NewNode::Directory => Kind::Directory,
             NewNode::Symlink(target) => {
                 let mut bytes = [0; 4096];
-                let count = self.ask("read link", |volume| volume.read_link(file, &mut bytes))?;
+                let count = self.see("read link", |volume| volume.read_link(file, &mut bytes));
                 assert_eq!(&bytes[..count], target);
                 Kind::Symlink
             }
         };
-        let inode = self.inode(file)?;
+        let inode = self.see("inode", |volume| volume.inode(file));
         let metadata = inode.metadata();
         assert_eq!((metadata.kind, metadata.mode), (kind, 0o640));
         assert_eq!((metadata.uid, metadata.gid), (1000, 70_000));
-        let found = self.look(directory, &name)?;
-        assert_eq!(found, Some((file.id().number, kind)));
+        self.find_new((directory, &name), file);
 
         Ok(())
     }
@@ -542,10 +610,23 @@ impl Service {
         [Reserve::Keep, Reserve::Use][self.below(2)]
     }
 
+    /// Gives a file one more name, or so many that the directory grows.
     fn link(&mut self) -> Done {
         let file = self.any_file()?;
         let directory = self.any_directory()?;
-        let name = self.any_name();
+        if self.below(4) != 0 {
+            let name = self.any_name();
+            return self.link_as(file, (directory, name));
+        }
+        for _ in 0..1 + self.below(2 * NAMES_PER_KIB) {
+            let name = self.new_name();
+            self.link_as(file, (directory, name))?;
+        }
+
+        Ok(())
+    }
+
+    fn link_as(&mut self, file: Handle, (directory, name): (Handle, Vec<u8>)) -> Done {
         let find = Question::Find {
             directory,
             name: &name,
@@ -570,12 +651,9 @@ impl Service {
             inode: file.id().number.0,
         });
 
-        assert_eq!(
-            self.inode(file)?.metadata().links,
-            links.map(|links| links + 1)
-        );
-        let found = self.look(directory, &name)?;
-        assert_eq!(found.map(|(inode, _)| inode), Some(file.id().number));
+        let inode = self.see("inode", |volume| volume.inode(file));
+        assert_eq!(inode.metadata().links, links.map(|links| links + 1));
+        self.find_new((directory, &name), file);
 
         Ok(())
     }
@@ -759,8 +837,7 @@ impl Service {
             inode: number,
         };
         self.forget(&moved);
-        let found = self.look(to, &moved.name)?;
-        assert_eq!(found.map(|(inode, _)| inode), Some(file.id().number));
+        self.find_new((to, &moved.name), file);
         if (from, &entry.name) != (to, &moved.name) {
             self.gone(&entry, from)?;
         }
@@ -776,6 +853,28 @@ impl Service {
         self.name(&[directory.id().number.0]);
 
         Ok(())
+    }
+
+    /// A directory with an index near the damage, or any other one.
+    fn drop_any_index(&mut self) -> Done {
+        let mut indexed: Vec<_> = self
+            .hurt
+            .iter()
+            .copied()
+            .chain(self.entries.iter().map(|entry| entry.directory))
+            .collect();
+        indexed.dedup();
+        {
+            let guard = self.guard.borrow();
+            indexed.retain(|&number| self.layout.is_indexed(&guard.state, number));
+        }
+        if indexed.is_empty() {
+            return self.link();
+        }
+        let number = indexed[self.rng.below(indexed.len())];
+        let directory = self.handle(number)?;
+
+        self.drop_index(directory)
     }
 
     fn write(&mut self) -> Done {
@@ -795,9 +894,13 @@ impl Service {
         let byte = u8::try_from(1 + self.below(255)).unwrap();
         let data = vec![byte; length];
         let reserve = self.reserve();
+        let near = self.near((file, size), [size.min(offset), offset + length]);
+        // A write looks for the old end only from behind it.
+        let first = offset / block;
+        let target = Target::File(number, [first, first.min(size / block)]);
         let offset = offset as u64;
         for _ in 0..STEPS {
-            let step = self.change(("write", Target::File(number)), |volume, now| {
+            let step = self.change(("write", target), |volume, now| {
                 volume.write(WriteAt {
                     file,
                     offset,
@@ -818,7 +921,7 @@ impl Service {
                     file,
                     offset: offset + done as u64,
                 };
-                let read = self.ask("read", |volume| volume.read(at, &mut found[done..]))?;
+                let read = self.see("read", |volume| volume.read(at, &mut found[done..]));
                 assert_ne!(read, 0, "the file ends in the bytes of a write");
                 done += read;
             }
@@ -827,6 +930,10 @@ impl Service {
                     "byte {at} of {count} at {offset} in inode {number} is {} and not {byte}",
                     found[at]
                 );
+            }
+            if let Some(near) = near {
+                let new = offset..offset + count as u64;
+                self.check_near((file, near), |at| new.contains(&at));
             }
             return Ok(());
         }
@@ -844,15 +951,30 @@ impl Service {
             2 => old.saturating_sub(self.rng.below(5000) as u64),
             _ => self.rng.below(far) as u64,
         };
+        // Only a file that grows can get zeros behind its old end.
+        let target = if size > old {
+            Target::File(
+                number,
+                [usize::try_from(old).unwrap() / self.layout.block; 2],
+            )
+        } else {
+            Target::Nobody
+        };
+        let end = usize::try_from(size.min(old)).unwrap();
+        let near = self.near((file, end), [end; 2]);
         for _ in 0..STEPS {
-            let done = self.change(("set size", Target::File(number)), |volume, now| {
+            let done = self.change(("set size", target), |volume, now| {
                 volume.set_size(SetSize { file, size, now })
             })?;
             self.name(&[number]);
             // The size is the new one from the first step on, unless the file
             // still has to finish another change.
             if done == Progress::Done {
-                assert_eq!(self.inode(file)?.metadata().size, size);
+                let inode = self.see("inode", |volume| volume.inode(file));
+                assert_eq!(inode.metadata().size, size);
+                if let Some(near) = near {
+                    self.check_near((file, near), |_| false);
+                }
                 return Ok(());
             }
             // Some shortenings go on later.
@@ -861,6 +983,60 @@ impl Service {
             }
         }
         panic!("a shortening does not end");
+    }
+
+    /// Bytes of a file on a whole volume, in front of these two places and behind
+    /// them. Those from `end` on count as zeros, as a longer file has them.
+    fn near(&mut self, (file, end): (Handle, usize), [from, to]: [usize; 2]) -> Option<Near> {
+        let is_file = self.inode(file).ok()?.metadata().kind == Kind::File;
+        if self.condition == Condition::Damaged || !is_file {
+            return None;
+        }
+        let start = from.saturating_sub(NEAR);
+        let spans = [start..from + NEAR, to.saturating_sub(NEAR)..to + NEAR];
+
+        Some(spans.map(|span| {
+            let start = span.start as u64;
+            let mut bytes = self.bytes(file, start..span.end as u64).unwrap();
+            let kept = end.saturating_sub(span.start).min(bytes.len());
+            bytes[kept..].fill(0);
+            (start, bytes)
+        }))
+    }
+
+    /// Compares these bytes with the file as it is now.
+    fn check_near(&mut self, (file, near): (Handle, Near), is_new: impl Fn(u64) -> bool) {
+        for (start, before) in near {
+            let after = self
+                .bytes(file, start..start + before.len() as u64)
+                .unwrap();
+            for (at, (before, after)) in (start..).zip(before.iter().zip(&after)) {
+                assert!(
+                    before == after || is_new(at),
+                    "byte {at} of {:?} was {before} and is {after}",
+                    file.id()
+                );
+            }
+        }
+    }
+
+    /// A part of a file, with zeros behind its end.
+    fn bytes(&mut self, file: Handle, span: Range<u64>) -> Result<Vec<u8>, WriteError> {
+        let mut bytes = vec![0; usize::try_from(span.end - span.start).unwrap()];
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = ReadFrom {
+                file,
+                offset: span.start + done as u64,
+            };
+            match self.ask("read", |volume| volume.read(at, &mut bytes[done..]))? {
+                0 => break,
+                count => done += count,
+            }
+        }
+        bytes[done..].fill(0);
+
+        Ok(bytes)
     }
 
     fn set_metadata(&mut self) -> Done {
@@ -895,6 +1071,14 @@ impl Service {
         self.ask("attribute", |volume| {
             volume.attribute((file, inode.attributes()), &mut bytes)
         })?;
+        {
+            let guard = self.guard.borrow();
+            let block = guard.claims(number).attributes;
+            assert!(
+                block.is_none_or(|block| block < self.layout.blocks),
+                "inode {number} has attributes in block {block:?}"
+            );
+        }
         match inode.metadata().kind {
             Kind::File => {
                 let offset = inode.metadata().size / 2;
@@ -928,9 +1112,10 @@ impl Service {
 
     /// One change, with everything that belongs to it.
     pub(crate) fn step(&mut self) {
-        let done = match self.below(16) {
+        let done = match self.below(17) {
             0..3 => self.create(),
             3 => self.link(),
+            16 => self.drop_any_index(),
             4 | 5 => self.remove(),
             6 | 7 => self.rename(),
             8..11 => self.write(),
@@ -963,22 +1148,86 @@ impl Service {
         }
     }
 
-    /// What a mount must find again: the metadata of what changed, as long as it
-    /// has a name.
-    fn view(&mut self) -> Vec<(u32, Inode)> {
-        let touched: Vec<_> = self.touched.iter().copied().collect();
+    /// What a mount must find again: the metadata and the content of what changed
+    /// and of what lies near the damage, as long as it has a name.
+    fn view(&mut self) -> BTreeMap<u32, View> {
+        // The damaged ones first, before the cache of the volume loses them.
+        let numbers: Vec<_> = self.hurt.iter().chain(&self.touched).copied().collect();
+        let mut views = BTreeMap::new();
+        for number in numbers {
+            if views.contains_key(&number) {
+                continue;
+            }
+            let Ok(file) = self.handle(number) else {
+                continue;
+            };
+            if let Ok(inode) = self.inode(file) {
+                let content = self.content((file, &inode)).map_err(name_of);
+                views.insert(number, View { inode, content });
+            }
+        }
 
-        touched
-            .into_iter()
-            .filter_map(|number| {
-                let file = self.handle(number).ok()?;
-                self.inode(file).ok().map(|inode| (number, inode))
-            })
-            .collect()
+        views
+    }
+
+    /// The first and the last bytes of a file, the names of a directory, or the
+    /// target of a link.
+    fn content(&mut self, (file, inode): (Handle, &Inode)) -> Result<Vec<u8>, WriteError> {
+        match inode.metadata().kind {
+            Kind::File => {
+                let size = inode.metadata().size;
+                let mut bytes = self.bytes(file, 0..size.min(SHOWN))?;
+                bytes.extend(self.bytes(file, size.saturating_sub(SHOWN)..size)?);
+                Ok(bytes)
+            }
+            Kind::Directory => {
+                let mut names = Vec::new();
+                let mut from = inode.dir_position(0);
+                for _ in 0..STEPS {
+                    match self.ask("list", |volume| volume.read_dir(file, from))? {
+                        DirStep::Entry { entry, next } => {
+                            names.extend_from_slice(entry.name());
+                            names.extend(entry.inode.0.to_le_bytes());
+                            from = next;
+                        }
+                        DirStep::More(next) => from = next,
+                        DirStep::End => return Ok(names),
+                    }
+                }
+                panic!("a listing does not end");
+            }
+            Kind::Symlink => {
+                let mut bytes = vec![0; 4096];
+                let count = self.ask("read link", |volume| volume.read_link(file, &mut bytes))?;
+                bytes.truncate(count);
+                Ok(bytes)
+            }
+            Kind::CharacterDevice | Kind::BlockDevice | Kind::Fifo | Kind::Socket => Ok(Vec::new()),
+        }
+    }
+
+    /// The files that a mount shortens or removes, and those whose bytes it
+    /// changes by that: a damaged tree gives them a block that the mount writes.
+    fn changed_by_a_mount(&self) -> impl Fn(u32) -> (bool, bool) + use<> {
+        let guard = self.guard.borrow();
+        let waiting = self.layout.orphans(&guard.state);
+        let mut written: BTreeSet<_> = self.layout.fixed(&guard.state).into_keys().collect();
+        for &number in &waiting {
+            written.extend(self.layout.claims(&guard.state, number).nodes);
+        }
+        let state = guard.state.clone();
+        let layout = self.layout.clone();
+
+        move |number| {
+            let claims = layout.claims(&state, number);
+            let is_written = written.iter().any(|&block| claims.has_data(block));
+
+            (waiting.contains(&number), is_written)
+        }
     }
 
     /// Ends the mount with an unmount, or with a power cut after a sync, and
-    /// opens the volume again. All that succeeded must be there.
+    /// opens the volume again. All that was there must be there again.
     pub(crate) fn mount_again(&mut self) -> Result<(), OpenError> {
         if let Some(cause) = self.frozen {
             // The damage was recorded, so no later mount for writing succeeds.
@@ -989,6 +1238,18 @@ impl Service {
             return Err(refused);
         }
 
+        // Bytes that go over metadata of a damaged file, which the volume still
+        // remembers, must be seen there before the mount as well as after it.
+        let hurt = self.hurt.first().copied();
+        if let Some(file) = hurt.and_then(|number| self.handle(number).ok()) {
+            let _seen = self
+                .inode(file)
+                .and_then(|inode| self.content((file, &inode)));
+            let _done = self.write();
+            if self.frozen.is_some() {
+                return self.mount_again();
+            }
+        }
         let waits = self.volume().waiting().orphans > 0;
         let before = self.view();
         if self.below(2) == 0 {
@@ -997,6 +1258,7 @@ impl Service {
         } else {
             self.unmount().unwrap();
         }
+        let changed = self.changed_by_a_mount();
         match self.open() {
             Ok(()) => {}
             // Only a file that waits can still show new damage.
@@ -1005,16 +1267,24 @@ impl Service {
                 return Err(error);
             }
         }
-        let after: BTreeMap<_, _> = self.view().into_iter().collect();
+        let after = self.view();
         for (number, before) in &before {
-            let same = after.get(number).is_some_and(|after| {
-                before.id() == after.id() && (waits || before.metadata() == after.metadata())
-            });
+            let after = after
+                .get(number)
+                .unwrap_or_else(|| panic!("inode {number} is gone after a mount"));
+            assert_eq!(before.inode.id(), after.inode.id());
+            let (is_waiting, is_written) = changed(*number);
             assert!(
-                same,
+                is_waiting || before.inode.metadata() == after.inode.metadata(),
                 "inode {number}: {:?} is {:?} after a mount",
-                before.metadata(),
-                after.get(number).map(Inode::metadata)
+                before.inode.metadata(),
+                after.inode.metadata()
+            );
+            assert!(
+                is_written || before.content == after.content,
+                "inode {number} has another content after a mount: {:?}, {:?}",
+                before.content.as_ref().map(Vec::len),
+                after.content.as_ref().map(Vec::len)
             );
         }
         self.touched.clear();
@@ -1033,6 +1303,68 @@ impl Service {
         }
 
         Ok(())
+    }
+
+    /// Makes a file whose tree has two levels of nodes, and a directory whose tree
+    /// has one. Their blocks lie apart from each other.
+    pub(crate) fn plant_deep(&mut self) {
+        let block = self.layout.block;
+        let root = self.volume().root();
+        let [file, directory] = [
+            (&b"deep"[..], NewNode::File),
+            (b"deeper", NewNode::Directory),
+        ]
+        .map(|(name, node)| self.plant((root, name), node));
+        for piece in 0..DEEP {
+            let at = 2 * piece;
+            let target = Target::File(file.id().number.0, [at, at.saturating_sub(1)]);
+            let step = self.change(("write", target), |volume, now| {
+                volume.write(WriteAt {
+                    file,
+                    offset: (at * block) as u64,
+                    data: &[7; 100],
+                    reserve: Reserve::Use,
+                    now,
+                })
+            });
+            assert_eq!(step, Ok(WriteStep::Written(100)));
+            self.name(&[file.id().number.0]);
+            if piece % 8 == 0 {
+                let name = self.new_name();
+                // Its target takes the block behind the directory.
+                self.plant((directory, &name), NewNode::Symlink(&[b'l'; 900]));
+            }
+        }
+        self.sync(SyncScope::All).unwrap();
+        let state = self.state();
+        let nodes = [file, directory].map(|file| {
+            let way = self.layout.way(&state, (file.id().number.0, 0));
+            way.len()
+        });
+        assert_eq!(nodes, [2, 1]);
+    }
+
+    fn plant(&mut self, (directory, name): (Handle, &[u8]), node: NewNode<'_>) -> Handle {
+        let find = Question::Find { directory, name };
+        let (scan, _) = self.scan("find", find).unwrap();
+        let file = self
+            .change(("create", target_of(node, directory)), |volume, now| {
+                volume.create(Create {
+                    scan,
+                    node,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    reserve: Reserve::Use,
+                    now,
+                })
+            })
+            .unwrap();
+        self.end([Some(scan)]);
+        self.name(&[directory.id().number.0, file.id().number.0]);
+        self.guard.borrow_mut().name_new(file.id().number.0);
+
+        file
     }
 
     /// Leaves a clean volume for another run.

@@ -12,6 +12,9 @@ pub(crate) const RECORD: usize = 256;
 pub(crate) const DESCRIPTOR: usize = 64;
 pub(crate) const MAGIC: u32 = 0xc03b_3998;
 const EXTENTS: u32 = 0x8_0000;
+const INDEX: u32 = 0x1000;
+/// The flag of an inode that counts whole blocks and not sectors.
+const WHOLE_BLOCKS: u32 = 0x4_0000;
 const JOURNAL: u32 = 8;
 const RESIZE: u32 = 7;
 
@@ -31,6 +34,12 @@ pub(crate) fn be32(bytes: &[u8], at: usize) -> u32 {
 
 pub(crate) fn split(bytes: &[u8], [low, high]: [usize; 2]) -> u32 {
     u32::from(le16(bytes, low)) | (u32::from(le16(bytes, high)) << 16)
+}
+
+/// The number of a block, whose low half has 32 bits. The high one has 16 bits
+/// or 32.
+fn place(low: u32, high: u32) -> usize {
+    usize::try_from(u64::from(high) << 32 | u64::from(low)).unwrap()
 }
 
 /// The checksum of these bytes, which starts from `state`.
@@ -178,7 +187,8 @@ pub(crate) struct Layout {
     places: HashMap<usize, Fixed>,
 }
 
-/// A piece of an extent tree.
+/// The blocks that an inode says it has.
+#[derive(Default)]
 pub(crate) struct Claims {
     pub(crate) nodes: Vec<usize>,
     /// The first logical block, and the physical ones.
@@ -188,9 +198,15 @@ pub(crate) struct Claims {
 
 impl Claims {
     pub(crate) fn has(&self, block: usize) -> bool {
-        self.nodes.contains(&block)
-            || self.attributes == Some(block)
-            || self.runs.iter().any(|(_, run)| run.contains(&block))
+        self.has_metadata(block) || self.has_data(block)
+    }
+
+    pub(crate) fn has_metadata(&self, block: usize) -> bool {
+        self.nodes.contains(&block) || self.attributes == Some(block)
+    }
+
+    pub(crate) fn has_data(&self, block: usize) -> bool {
+        self.runs.iter().any(|(_, run)| run.contains(&block))
     }
 }
 
@@ -207,7 +223,7 @@ impl Layout {
         let block = state.disk.block;
         let first = usize::from(block == 1024);
         let sb = state.read(first)[1024 % block..][..1024].to_vec();
-        let blocks = le32(&sb, 4) as usize;
+        let blocks = place(le32(&sb, 4), le32(&sb, 0x150));
         let per_group = le32(&sb, 0x20) as usize;
         let stored = le32(&sb, 0x60) & 0x2000 != 0;
         let groups = (blocks - first).div_ceil(per_group);
@@ -304,8 +320,9 @@ impl Layout {
         }
         let group = (number - 1) / self.inodes_per_group;
         let at = ((number - 1) % self.inodes_per_group) as usize * RECORD;
-        let table = le32(&self.descriptor(state, group as usize), 8) as usize;
-        let block = table + at / self.block;
+        let raw = self.descriptor(state, group as usize);
+        let table = place(le32(&raw, 8), le32(&raw, 0x28));
+        let block = table.checked_add(at / self.block)?;
 
         (block < self.blocks).then_some((block, at % self.block))
     }
@@ -324,12 +341,8 @@ impl Layout {
     /// Everything that an inode says it has, however wrong that is.
     pub(crate) fn claims(&self, state: &State, number: u32) -> Claims {
         let record = self.record(state, number);
-        let mut claims = Claims {
-            nodes: Vec::new(),
-            runs: Vec::new(),
-            attributes: None,
-        };
-        let attributes = le32(&record, 0x68) as usize;
+        let mut claims = Claims::default();
+        let attributes = place(le32(&record, 0x68), le16(&record, 0x76).into());
         if attributes != 0 {
             claims.attributes = Some(attributes);
         }
@@ -347,11 +360,11 @@ impl Layout {
             if le16(bytes, 6) == 0 {
                 let raw = usize::from(le16(entry, 4));
                 let length = if raw > 32768 { raw - 32768 } else { raw };
-                let start = le32(entry, 8) as usize;
+                let start = place(le32(entry, 8), le16(entry, 6).into());
                 claims.runs.push((logical, start..start + length));
                 continue;
             }
-            let child = le32(entry, 4) as usize;
+            let child = place(le32(entry, 4), le16(entry, 8).into());
             // A tree that names a node twice can have a cycle.
             if child < self.blocks && !claims.nodes.contains(&child) {
                 claims.nodes.push(child);
@@ -360,12 +373,72 @@ impl Layout {
         }
     }
 
+    /// The nodes that a call reads on its way to a logical block. A tree with
+    /// damage can have more than one way, and the first is taken.
+    pub(crate) fn way(&self, state: &State, (number, logical): (u32, usize)) -> Vec<usize> {
+        let record = self.record(state, number);
+        let mut nodes = Vec::new();
+        if le32(&record, 0x20) & EXTENTS == 0 {
+            return nodes;
+        }
+        let mut node = &record[0x28..0x64];
+        while le16(node, 6) > 0 {
+            let (entries, _) = node[12..].as_chunks::<12>();
+            let child = entries
+                .iter()
+                .take(usize::from(le16(node, 2)))
+                .take_while(|entry| le32(*entry, 0) as usize <= logical)
+                .last()
+                .map(|entry| place(le32(entry, 4), le16(entry, 8).into()));
+            let Some(child) = child.filter(|child| *child < self.blocks) else {
+                break;
+            };
+            if nodes.contains(&child) {
+                break;
+            }
+            nodes.push(child);
+            node = state.read(child);
+        }
+
+        nodes
+    }
+
+    /// True if the bitmap says that the block is free.
+    pub(crate) fn is_free(&self, state: &State, block: usize) -> bool {
+        if !(self.first..self.blocks).contains(&block) {
+            return false;
+        }
+        let group = self.group_of(block);
+        let raw = self.descriptor(state, group);
+        if le16(&raw, 0x12) & 2 != 0 {
+            return true;
+        }
+        let index = block - self.first - group * self.per_group;
+        let bitmap = place(le32(&raw, 0), le32(&raw, 0x20));
+
+        bitmap < self.blocks && state.read(bitmap)[index / 8] & (1 << (index % 8)) == 0
+    }
+
+    pub(crate) fn is_indexed(&self, state: &State, number: u32) -> bool {
+        le32(&self.record(state, number), 0x20) & INDEX != 0
+    }
+
+    /// The checksum of a block of the orphan file.
+    pub(crate) fn orphan_sum(&self, state: &State, (block, bytes): (usize, &[u8])) -> u32 {
+        let file = self.orphan_file.unwrap();
+        let mut covered = (block as u64).to_le_bytes().to_vec();
+        covered.extend_from_slice(&bytes[..bytes.len() - 8]);
+
+        self.inode_seed(file, &self.record(state, file))
+            .block_prefix(&covered)
+    }
+
     /// True if the bitmap says that the inode is in use.
     pub(crate) fn uses_inode(&self, state: &State, number: u32) -> bool {
         let group = ((number - 1) / self.inodes_per_group) as usize;
         let index = ((number - 1) % self.inodes_per_group) as usize;
         let raw = self.descriptor(state, group);
-        let bitmap = le32(&raw, 4) as usize;
+        let bitmap = place(le32(&raw, 4), le32(&raw, 0x24));
 
         le16(&raw, 0x12) & 1 == 0
             && bitmap < self.blocks
@@ -383,12 +456,17 @@ impl Layout {
         let table_blocks = self.inodes_per_group as usize * RECORD / self.block;
         for group in 0..self.groups {
             let raw = self.descriptor(state, group);
-            fixed.insert(le32(&raw, 0) as usize, Fixed::BlockBitmap(group));
-            fixed.insert(le32(&raw, 4) as usize, Fixed::InodeBitmap(group));
+            let [blocks, inodes, table] =
+                [0, 4, 8].map(|field| place(le32(&raw, field), le32(&raw, field + 0x20)));
+            fixed.insert(blocks, Fixed::BlockBitmap(group));
+            fixed.insert(inodes, Fixed::InodeBitmap(group));
             let first = u32::try_from(group).unwrap() * self.inodes_per_group + 1;
             for index in 0..table_blocks {
                 let inodes = u32::try_from(index * self.block / RECORD).unwrap();
-                fixed.insert(le32(&raw, 8) as usize + index, Fixed::Table(first + inodes));
+                // A damaged place can be the last number there is.
+                if let Some(block) = table.checked_add(index) {
+                    fixed.insert(block, Fixed::Table(first + inodes));
+                }
             }
         }
 
@@ -445,6 +523,113 @@ impl Layout {
             .chain(self.first_inode..=self.last_inode())
             .filter(|&number| Some(number) != self.orphan_file && self.uses_inode(state, number))
             .collect()
+    }
+
+    /// Compares every bitmap and count of a whole volume with what its inodes and
+    /// directories have. No file waits.
+    pub(crate) fn audit(&self, state: &State) -> Result<(), String> {
+        let mut owners: HashMap<usize, u32> = HashMap::new();
+        let mut shared: HashMap<usize, u32> = HashMap::new();
+        let mut names: HashMap<u32, u32> = HashMap::new();
+        for entry in self.entries(state) {
+            let is_directory = le16(&self.record(state, entry.inode), 0) >> 12 == 4;
+            *names.entry(entry.inode).or_default() += 1;
+            // The entry `..` of the lower one.
+            *names.entry(entry.directory).or_default() += u32::from(is_directory);
+        }
+        let all: Vec<_> = (1..=self.last_inode())
+            .filter(|&number| self.uses_inode(state, number))
+            .collect();
+        for &number in &all {
+            let record = self.record(state, number);
+            let claims = self.claims(state, number);
+            let data = claims.runs.iter().flat_map(|(_, run)| run.clone());
+            for block in data.chain(claims.nodes.iter().copied()) {
+                if let Some(other) = owners.insert(block, number) {
+                    return Err(format!("inodes {other} and {number} have block {block}"));
+                }
+            }
+            if let Some(block) = claims.attributes {
+                *shared.entry(block).or_default() += 1;
+            }
+
+            if number == RESIZE {
+                continue;
+            }
+            let data: usize = claims.runs.iter().map(|(_, run)| run.len()).sum();
+            let count = data + claims.nodes.len() + usize::from(claims.attributes.is_some());
+            let unit = if le32(&record, 0x20) & WHOLE_BLOCKS == 0 {
+                self.block / 512
+            } else {
+                1
+            };
+            let stored = place(le32(&record, 0x1c), le16(&record, 0x74).into());
+            if stored != count * unit {
+                return Err(format!("inode {number} has {count} blocks, not {stored}"));
+            }
+            if number != 2 && number < self.first_inode || Some(number) == self.orphan_file {
+                continue;
+            }
+            // A directory also has the entry `.`, and the root has `..`.
+            let own = match (number, le16(&record, 0) >> 12) {
+                (2, _) => 2,
+                (_, 4) => 1,
+                _ => 0,
+            };
+            let links = own + names.get(&number).copied().unwrap_or(0);
+            let stored = u32::from(le16(&record, 0x1a));
+            if stored != links {
+                return Err(format!("inode {number} has {links} links, not {stored}"));
+            }
+        }
+        for (block, users) in shared {
+            if le32(state.read(block), 4) != users || owners.insert(block, 0).is_some() {
+                return Err(format!(
+                    "the attributes in block {block} have {users} users"
+                ));
+            }
+        }
+
+        self.audit_groups(state, &owners)
+    }
+
+    fn audit_groups(&self, state: &State, owners: &HashMap<usize, u32>) -> Result<(), String> {
+        let fixed = self.fixed(state);
+        let mut totals = [0; 2];
+        for group in 0..self.groups {
+            let raw = self.descriptor(state, group);
+            let start = self.first + group * self.per_group;
+            let mut free = [0; 3];
+            for block in start..(start + self.per_group).min(self.blocks) {
+                let is_used = owners.contains_key(&block) || fixed.contains_key(&block);
+                let is_free = self.is_free(state, block)
+                    && !(le16(&raw, 0x12) & 2 != 0 && fixed.contains_key(&block));
+                if is_used == is_free {
+                    return Err(format!("block {block}: in use {is_used}, free {is_free}"));
+                }
+                free[0] += u32::from(is_free);
+            }
+            let first = u32::try_from(group).unwrap() * self.inodes_per_group + 1;
+            for number in first..first + self.inodes_per_group {
+                let is_used = self.uses_inode(state, number);
+                let kind = le16(&self.record(state, number), 0) >> 12;
+                free[1] += u32::from(!is_used);
+                free[2] += u32::from(is_used && kind == 4);
+            }
+            let stored = [[0x0c, 0x2c], [0x0e, 0x2e], [0x10, 0x30]].map(|at| split(&raw, at));
+            if stored != free {
+                return Err(format!("group {group} has {free:?}, not {stored:?}"));
+            }
+            totals[0] += free[0];
+            totals[1] += free[1];
+        }
+        let sb = self.superblock(state);
+        let stored = [le32(&sb, 0x0c), le32(&sb, 0x10)];
+        if stored != totals || le32(&sb, 0x158) != 0 {
+            return Err(format!("the volume has {totals:?}, not {stored:?}"));
+        }
+
+        Ok(())
     }
 
     /// The blocks with the content of a file, at most 256 of them.

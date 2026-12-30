@@ -299,6 +299,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         let physical = run.physical.start + (logical - run.logical.start);
         self.check_data(&(physical..physical + 1), work)?;
+        self.old_tail = Some(physical);
 
         Ok(Some(Tail { physical, keep }))
     }
@@ -385,17 +386,13 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
 
         let piece = Piece { at, end, run, tail };
-        let done = match &position.found {
+        match &position.found {
             Found::Written(extent) => {
                 let physical = extent.physical.start + (first - extent.logical.start);
                 self.overwrite((piece, physical), &mut work)
             }
             Found::Unwritten(_) | Found::Hole(_) => self.write_new((piece, &position), &mut work),
-        };
-        #[cfg(test)]
-        self.note_visits(&budget);
-
-        done
+        }
     }
 
     /// Writes blocks that the file has, in their place.
@@ -585,7 +582,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         let data = at.data.get(..count).ok_or(damage)?;
         let cleared = tail.as_ref().map(|tail| tail.physical..tail.physical + 1);
         for blocks in cleared.iter().chain([&target.physical]) {
-            self.check_no_image(blocks, inode.corrupt())?;
+            self.check_no_metadata(blocks, inode.corrupt())?;
         }
         if planted(Mistake::DataAfterCommit) {
             self.reader.device.changed.join();

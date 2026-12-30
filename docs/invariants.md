@@ -1128,10 +1128,12 @@ plant. Another test changes 5,000 damaged volumes and checks each write.
   operation is dropped then. A block that a file gets passes the same
   comparison, and so does one that is written in place. The bitmap must show a
   new one as free, and its group must count it. None of them has an image in
-  memory, also none of the running operation. So a bitmap that calls a node free
-  cannot make it a block of a file or a second node. All these checks come
-  before the first write of file data. The cache forgets a block that gets bytes
-  of a file.
+  memory, and the running operation has read none of them as metadata. So a
+  bitmap that calls a node free cannot make it a block of the file whose change
+  reads it, or a second node. A new block is also never the old last block of
+  the file. All these checks come before the first write of file data. The
+  cache forgets a block that gets bytes of a file. Metadata without an image that
+  the operation has not read is not protected from a damaged bitmap.
 - **V30. Old bytes stay hidden.** A new block of a file is written whole before
   the commit that names it. When a file grows, the bytes from its old end to
   the end of that block become zeros or new data before the commit. If a

@@ -49,6 +49,8 @@ struct Random {
     made: Vec<InodeId>,
     /// The disk starts almost full.
     full: bool,
+    /// The free blocks before a call that takes some.
+    free: u64,
     counts: Counts,
 }
 
@@ -73,6 +75,7 @@ impl Random {
             open: Vec::new(),
             made: Vec::new(),
             full,
+            free: 0,
             counts: Counts::new(),
         }
     }
@@ -116,27 +119,48 @@ impl Random {
         (directory, pool[index].clone())
     }
 
+    fn free_blocks(&self) -> u64 {
+        self.script
+            .life
+            .volume
+            .as_ref()
+            .unwrap()
+            .stats()
+            .free_blocks
+    }
+
     /// Compares what a call gave with what the model wants. Only a full disk can
-    /// be another reason to refuse it. Returns `None` for a call that was refused.
+    /// be another reason to refuse it, and only if the call can take blocks. That
+    /// is one with a `reserve`. Returns `None` for a call that was refused.
     fn judge<T>(
         &mut self,
-        what: &str,
+        (what, reserve): (&str, Option<Reserve>),
         (done, want): (Result<T, WriteError>, Result<(), WriteError>),
     ) -> Option<T> {
-        let free = self.life().volume.as_ref().unwrap().stats().free_blocks;
+        let free = self.free_blocks();
+        let kept = u64::from(RESERVE);
+        let enough = reserve.map(|reserve| match reserve {
+            Reserve::Keep => kept + MOST_NEW,
+            Reserve::Use => MOST_NEW,
+        });
         let space = Err(WriteError::NoSpace);
         let got = done.as_ref().map(drop).map_err(|&error| error);
-        if got == space && want == Ok(()) && free < u64::from(RESERVE) + MOST_NEW {
+        if got == space && want == Ok(()) && enough.is_some_and(|enough| free < enough) {
             self.count(what, space);
             return None;
         }
         assert_eq!(got, want, "{what}");
         self.count(what, want);
+        if got.is_ok() && reserve == Some(Reserve::Use) && free < kept.min(self.free) {
+            self.count("a call that took from the reserve", want);
+        }
 
         done.ok()
     }
 
+    /// Whether the next call can take the last blocks.
     fn reserve(&mut self) -> Reserve {
+        self.free = self.free_blocks();
         if self.below(3) == 0 {
             Reserve::Use
         } else {
@@ -183,12 +207,13 @@ impl Random {
             Some(_) => Err(WriteError::Exists),
             None => Ok(()),
         };
+        let reserve = self.reserve();
         let new = NewFile {
-            reserve: self.reserve(),
+            reserve,
             ..NewFile::from(node)
         };
         let done = self.life().create(at, new);
-        let made = self.judge("create", (done, want));
+        let made = self.judge(("create", Some(reserve)), (done, want));
         if let Some(id) = made.filter(|_| node == NewNode::File) {
             self.made.push(id);
             if self.below(3) != 0 {
@@ -216,7 +241,7 @@ impl Random {
             Ok(())
         };
         let done = self.life().link(at, id);
-        self.judge("link", (done, want));
+        self.judge(("link", Some(Reserve::Keep)), (done, want));
     }
 
     fn remove(&mut self) {
@@ -231,7 +256,7 @@ impl Random {
         };
         let usage = self.usage(id);
         let done = self.life().remove(at, usage);
-        let gone = self.judge("remove", (done, want));
+        let gone = self.judge(("remove", None), (done, want));
         self.lost(gone.flatten());
     }
 
@@ -251,7 +276,10 @@ impl Random {
         };
         let is_directory = id.is_some_and(|id| self.life().is_directory(id));
         let kind = if is_directory { " of a directory" } else { "" };
-        let gone = self.judge(&format!("{what}{kind}"), (done, want));
+        let gone = self.judge(
+            (&format!("{what}{kind}"), Some(Reserve::Keep)),
+            (done, want),
+        );
         self.lost(gone.flatten());
     }
 
@@ -319,7 +347,8 @@ impl Random {
         let offset = [0, 300, block, 2 * block + 9, 7 * block, size][self.below(6)];
         let length = [1, 700, block, 3 * block][self.below(4)];
         let span = (offset as u64, length);
-        let done = match self.reserve() {
+        let reserve = self.reserve();
+        let done = match reserve {
             Reserve::Keep => self.life().write(id, span),
             Reserve::Use => self.life().write_to_the_last(id, span),
         };
@@ -328,7 +357,7 @@ impl Random {
         } else {
             "write without a name"
         };
-        let step = self.judge(what, (done, Ok(())));
+        let step = self.judge((what, Some(reserve)), (done, Ok(())));
         if step == Some(WriteStep::More) {
             self.count("write before the end of a shortening", Ok(()));
         }
@@ -381,7 +410,7 @@ impl Random {
             Ok(())
         };
         let done = self.life().change(id, fields);
-        self.judge("change", (done, want));
+        self.judge(("change", None), (done, want));
     }
 
     /// Closes a file that somebody uses. Without a name, it goes.
@@ -517,6 +546,7 @@ fn random_calls_survive_every_cut() {
         ("write", "done"),
         ("write", "NoSpace"),
         ("write without a name", "done"),
+        ("a call that took from the reserve", "done"),
         ("write before the end of a shortening", "done"),
         ("grow", "done"),
         ("shorten", "done"),

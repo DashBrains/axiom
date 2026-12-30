@@ -8,8 +8,10 @@
 //!
 //! It may not change any other block or inode, write to fixed metadata without a
 //! copy in the log, or break what it promises: the caller finds the new name,
-//! size, and bytes, also after another mount. A change that fails leaves nothing
-//! behind, and one that finds damage stops every later one.
+//! size, and bytes. Another mount finds the same, but for files that the mount
+//! itself changes. A name can be lost if damage calls a block of names free, or a
+//! place of a bitmap. A change that fails leaves nothing behind, and one that
+//! finds damage stops every later one.
 
 #[cfg(test)]
 #[path = "write_fuzz/ground.rs"]

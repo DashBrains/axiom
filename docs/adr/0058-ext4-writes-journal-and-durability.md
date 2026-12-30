@@ -427,10 +427,18 @@ tables of its flexible group. A block to free must be marked as used, and one to
 group of a block that a file already has must have a valid bitmap. No operation writes a block that it
 also frees, or one that waits. Else `Corrupted`.
 
-A damaged bitmap can also call a block free that has metadata in use. So a new node, bitmap, or directory
-block never takes a block that the operation already changes, and new bytes of a file never go to a
-block with an image in memory. The last of these checks comes after all allocations of the operation and
-before its first write. When bytes of a file go to a block, the cache forgets what it had from there.
+A damaged bitmap can also call a block free that is in use. So each operation keeps a list of the blocks
+that it has read as metadata. All its reads go through one function, which adds them, and all new blocks
+come from one other function. That one refuses a block that is on the list, one with an image in memory,
+and the last block of the old end, whose bytes the operation still needs. The error names the bitmap. A
+block can also be read after it was handed out. So the list is searched again before a block gets its
+first bytes, and for blocks that an operation writes in place or frees. The last of these checks comes
+after all allocations and before the first write of the operation. When bytes of a file go to a block, the
+cache forgets what it had from there.
+
+An operation reads only what it needs. It does not find that a bitmap calls a block free that belongs to
+something else: another file, a node of its own file away from the place that it changes, or a block of
+names of the directory. A damaged descriptor can also say that a bitmap lies on such a block.
 
 **No space.** Without a usable block, waiting blocks are released by a commit, or by a checkpoint, and
 the choice is made once more. `NoSpace` changes nothing. `write` returns the count that it finished
@@ -685,12 +693,13 @@ The reader changes in four places. Its read-only mount behaves as before.
 
 ### Memory and work
 
-Memory is allocated once, at the mount, and no later call allocates. A volume of 16 MiB takes 1,394 KiB
-with blocks of 4 KiB, and 473 KiB with blocks of 1 KiB (measured). With 4 KiB, the images of 256 changed
+Memory is allocated once, at the mount, and no later call allocates. A volume of 16 MiB takes 1,398 KiB
+with blocks of 4 KiB, and 477 KiB with blocks of 1 KiB (measured). With 4 KiB, the images of 256 changed
 blocks and 48 for the running operation are 1,216 KiB of that, the reader has 68 KiB, and ranges,
-orphans, and scans have less than 96 KiB. A few single blocks and small tables have the rest. The numbers
-per group take 8 bytes each, 64 KiB for 1 TiB. A recovery also holds the images of the log, at most
-1 MiB, until they are at home. The tables for checksums are 16 KiB of constant data.
+orphans, and scans have less than 96 KiB. The list of the blocks that an operation has read has 512
+places, 4 KiB, which is more than all visits of one operation. A few single blocks and small tables have
+the rest. The numbers per group take 8 bytes each, 64 KiB for 1 TiB. A recovery also holds the images of
+the log, at most 1 MiB, until they are at home. The tables for checksums are 16 KiB of constant data.
 
 | Work in one call | Limit |
 | --- | --- |
@@ -699,7 +708,7 @@ per group take 8 bytes each, 64 KiB for 1 TiB. A recovery also holds the images 
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
 | `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
 
-The dearest write of the tests changes 21 blocks and makes 73 visits. It adds a node on each level of the
+The dearest write of the tests changes 21 blocks and makes 76 visits. It adds a node on each level of the
 deepest tree that can still grow, and takes blocks from six groups. The dearest change of a name does the
 same to the tree of a directory: a new directory changes 26 blocks and makes 88 visits, and a rename
 changes 26 and makes 95. Dropping the largest index changes 34 blocks and makes 334 visits.
@@ -713,9 +722,9 @@ blocks of 1 KiB and of 4 KiB. A test compares these numbers with the library.
 | Mount | | | 10, 9 | 6 | 6, 24 | 6 |
 | Create a file | 5 | 10 | 4 | 0 | 0 | 0 |
 | `fsync` after it | | | 0 | 7 | 7, 28 | 2 |
-| Write 1 MiB to it | 4 | 6 | 2 | 32 | 1,024 | 0 |
+| Write 1 MiB to it | 4 | 9 | 2 | 32 | 1,024 | 0 |
 | `fsync` after it | | | 0 | 6 | 6, 24 | 2 |
-| Write 1 MiB over it | 1 | 2 | 0 | 32 | 1,024 | 0 |
+| Write 1 MiB over it | 1 | 5 | 0 | 32 | 1,024 | 0 |
 | `fdatasync` after it | | | 0 | 0 | 0 | 1 |
 | Rename it | 2 | 12 | 0 | 0 | 0 | 0 |
 | `fsync` after it | | | 0 | 4 | 4, 16 | 2 |
@@ -873,18 +882,38 @@ dropped.
 **Damaged volumes.** A fuzz test damages 5,000 volumes and makes 32 changes on each, as a service would,
 with scans, open files, syncs, and mounts. The bases are generated volumes, volumes of `mke2fs`, and both
 kinds after use by the writer, cut off or unmounted. Nothing may panic or write outside
-the volume. No call may exceed its limit of requests or take a second. No write may reach the superblock,
-a descriptor, or the header without a copy in the log, or a log block outside a transaction. The library
-counts its credits and visits itself, and a call that exceeds them fails the test.
+the volume. No call may exceed its limit of requests, and none has a limit of time, because that would
+depend on the host. No write may reach the superblock, a descriptor, or a table without a copy in the
+log. The header of the journal is written in place, and only when everything before it is durable. A log
+block is written only as the next one of a transaction. The library counts its credits and visits
+itself, and a call that exceeds them fails the test.
 
 A change that succeeds on such a volume may change the inodes, directories, and trees that it names, with
 their bitmaps, counts, and orphan entries. It may write to a block that a damaged tree or bitmap gives to
 its file, also if another file has it too, and take an inode or a block that a damaged bitmap calls free.
-It may not change any other block or inode. The caller finds the new name, size, and bytes, also after
-another mount. A change that fails leaves nothing behind, and one that finds damage freezes the volume.
+It may not change any other block or inode. A change that fails leaves nothing behind, and one that finds
+damage freezes the volume.
 
-The test demands a least number of successes and refusals for each operation, and for each place of damage
-that a change or a mount meets. So it cannot pass while the damage no longer reaches the writer.
+After a change that succeeds, the caller finds the new size, the new bytes, and the new name. A question
+about them that fails also fails the test. There is one exception. If a damaged bitmap calls a block of
+names of the directory free, or a damaged descriptor puts a bitmap there, the change can write over that
+block. The new name is then behind damage, as the names of that block are.
+
+Another mount finds the same metadata, names, targets of links, and first and last 32 KiB of each file
+that was changed or lies near the damage. This does not hold for a file that waits for the mount to
+shorten or remove it, nor for the content of one whose blocks the mount writes, because a damaged tree
+names fixed metadata or a node of a file that waits.
+
+The test demands a least number of successes for each operation, and of refusals for each that can meet
+damage. `set_metadata` and `sync` cannot. The first reads what the search for the handle has just read,
+and the second writes what is in memory. There are such numbers for each place of damage that a mount
+finds as well. So the test cannot pass while the damage no longer reaches the writer.
+
+A second run makes changes on whole volumes. There no call may find damage, and 40 KiB on each
+side of a write or a new end must stay as they were. At the end a count of all files must give the bitmaps,
+the free counts of each group and of the volume, the directories, the links, the blocks of each inode,
+and the users of each attribute block. That a shared attribute block goes only with its last user is
+checked by the tests of the library, because this run removes no such file.
 
 ## Consequences
 

@@ -92,9 +92,12 @@ pub struct WritableVolume<D> {
     /// The running transaction makes a file end inside a block. Until it is
     /// durable, nothing may change behind such an end on the disk.
     pub(super) tail_waits: bool,
+    /// The block behind whose old end the operation writes zeros. It needs the
+    /// bytes in front of that end.
+    pub(super) old_tail: Option<u64>,
     /// One block for a bitmap, a node, or a block of a file.
     pub(super) scratch: Vec<u8>,
-    /// The most metadata visits of one change.
+    /// The most metadata visits of one operation.
     #[cfg(test)]
     pub(super) most_visits: u16,
     /// The group for a new inode, instead of that of its directory.
@@ -336,11 +339,6 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn note_visits(&mut self, budget: &Budget) {
-        self.most_visits = self.most_visits.max(budget.used());
-    }
-
     pub(super) fn not_frozen(&self) -> Result<(), WriteError> {
         match self.reader.device.io.frozen() {
             Some(cause) => Err(WriteError::ReadOnly(cause)),
@@ -348,9 +346,11 @@ impl<D: BlockWrite> WritableVolume<D> {
         }
     }
 
-    /// Gives one operation the blocks that it may change and the ranges that it
-    /// may free.
+    /// Starts one operation. Gives it the blocks that it may change and the
+    /// ranges that it may free.
     pub(super) fn make_room(&mut self, now: Timestamp) -> Result<(), WriteError> {
+        self.reader.cache.start_operation();
+        self.old_tail = None;
         let changed = &self.reader.device.changed;
         if !changed.transaction_has_room() || !changed.memory_has_room() || !self.space.has_room() {
             self.commit(now)?;
@@ -383,6 +383,11 @@ impl<D: BlockWrite> WritableVolume<D> {
         result: Result<T, WriteError>,
         now: Timestamp,
     ) -> Result<T, WriteError> {
+        #[cfg(test)]
+        {
+            self.most_visits = self.most_visits.max(self.reader.cache.visits());
+        }
+        self.reader.cache.end_operation();
         match result {
             Ok(value) => {
                 self.reader.device.changed.join();

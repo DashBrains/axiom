@@ -3,12 +3,13 @@
 //! A write is one of these, or the test fails:
 //!
 //! - A new header of the journal, once everything before it is durable.
-//! - The next block of the log, under a durable header. The commit block must complete a transaction that
-//!   a replay accepts, and each of its images changes only what the operations
-//!   since the last commit named.
+//! - The next block of the log, under a durable header. The commit block must
+//!   complete a transaction that a replay accepts, and each of its images changes
+//!   only what the operations since the last commit named.
 //! - An image of a durable transaction that goes home.
 //! - Bytes of the file that the running call names, in a block that the file has
-//!   or that the bitmap calls free.
+//!   for its bytes or that the bitmap calls free. No other call may have taken
+//!   that block, and the running one may not read it as metadata.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,9 +35,10 @@ pub(crate) struct Requests {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Target {
     Nobody,
-    /// A link that the call creates. All its blocks are new.
-    NewLink,
-    File(u32),
+    /// A link that the call creates in this directory. All its blocks are new.
+    NewLink(u32),
+    /// The file, and the logical blocks that the call looks for in its tree.
+    File(u32, [usize; 2]),
 }
 
 pub(crate) struct Guard {
@@ -59,11 +61,15 @@ pub(crate) struct Guard {
     new_header: bool,
     /// The inodes that the operations since the last commit named.
     named: BTreeSet<u32>,
+    /// Those of them that are new. What the disk has under their numbers belongs
+    /// to an earlier file, which a damaged bitmap may call gone.
+    new: BTreeSet<u32>,
     /// The inodes that a mount finishes.
     finishing: BTreeSet<u32>,
     pub(crate) target: Target,
-    /// Blocks of data that were written since the last commit.
-    written: BTreeSet<usize>,
+    /// The free blocks that got bytes since the last commit, with the file that
+    /// has them. A new link has no number yet.
+    taken: BTreeMap<usize, Option<u32>>,
     pub(crate) data_writes: usize,
     pub(crate) commits: usize,
     /// Since the volume was opened.
@@ -111,9 +117,10 @@ impl Guard {
             uncertain: false,
             new_header: false,
             named: BTreeSet::new(),
+            new: BTreeSet::new(),
             finishing: BTreeSet::new(),
             target: Target::Nobody,
-            written: BTreeSet::new(),
+            taken: BTreeMap::new(),
             data_writes: 0,
             commits: 0,
             writes: 0,
@@ -139,7 +146,8 @@ impl Guard {
         self.uncertain = false;
         self.new_header = false;
         self.named.clear();
-        self.written.clear();
+        self.new.clear();
+        self.taken.clear();
         self.finishing = self.layout.orphans(&self.state);
         self.target = Target::Nobody;
         self.first_read = true;
@@ -160,6 +168,20 @@ impl Guard {
     /// A call succeeded that changed these inodes.
     pub(crate) fn name(&mut self, inodes: impl IntoIterator<Item = u32>) {
         self.named.extend(inodes);
+    }
+
+    /// A call succeeded that made this inode.
+    pub(crate) fn name_new(&mut self, inode: u32) {
+        self.new.insert(inode);
+    }
+
+    /// The blocks that an inode had at the last commit.
+    pub(crate) fn claims(&self, inode: u32) -> Claims {
+        if self.new.contains(&inode) {
+            return Claims::default();
+        }
+
+        self.layout.claims(&self.committed, inode)
     }
 
     fn read(&mut self, offset: u64, output: &mut [u8]) {
@@ -316,7 +338,8 @@ impl Guard {
         self.sequence = self.sequence.wrapping_add(1);
         self.pending.clear();
         self.named.clear();
-        self.written.clear();
+        self.new.clear();
+        self.taken.clear();
         self.commits += 1;
         self.uncertain = true;
 
@@ -331,35 +354,57 @@ impl Guard {
             return Ok(false);
         }
         ensure!(
-            !self.fixed.contains_key(&block),
+            !self.is_fixed(block),
             "fixed metadata {:?} without a copy in the log",
             self.fixed[&block]
         );
-        let owned = match self.target {
+        let (owner, inode, way) = match self.target {
             Target::Nobody => return Err("no call writes to a file".into()),
-            Target::NewLink => false,
-            Target::File(number) => self.layout.claims(&self.committed, number).has(block),
+            Target::NewLink(directory) => (None, directory, Vec::new()),
+            Target::File(number, _) if self.new.contains(&number) => {
+                (Some(number), number, Vec::new())
+            }
+            Target::File(number, logical) => {
+                let way =
+                    logical.map(|logical| self.layout.way(&self.committed, (number, logical)));
+                (Some(number), number, way.concat())
+            }
         };
+        let claims = self.claims(inode);
         ensure!(
-            owned || self.written.contains(&block) || self.is_free(block),
+            claims.attributes != Some(block) && !way.contains(&block),
+            "it has metadata that {:?} reads",
+            self.target
+        );
+        if owner.is_some() && claims.has_data(block) {
+            return Ok(true);
+        }
+
+        ensure!(
+            self.is_free(block),
             "it belongs to another file than {:?}",
             self.target
         );
-        self.written.insert(block);
+        // Two links are two files.
+        let other = self.taken.insert(block, owner);
+        ensure!(
+            other.is_none() || owner.is_some() && other == Some(owner),
+            "{other:?} took it before {:?}",
+            self.target
+        );
 
         Ok(true)
     }
 
-    fn is_free(&self, block: usize) -> bool {
-        let group = self.layout.group_of(block);
-        let raw = self.layout.descriptor(&self.committed, group);
-        if le16(&raw, 0x12) & 2 != 0 {
-            return !self.fixed.contains_key(&block);
-        }
-        let index = block - self.layout.first - group * self.layout.per_group;
-        let bitmap = self.committed.read(le32(&raw, 0) as usize);
+    /// True for a block that an operation can take. A bitmap that is damaged can
+    /// say so of any block.
+    pub(crate) fn is_free(&self, block: usize) -> bool {
+        self.layout.is_free(&self.committed, block) && !self.is_fixed(block)
+    }
 
-        bitmap[index / 8] & (1 << (index % 8)) == 0
+    /// True for metadata of the volume itself, as the descriptors place it.
+    pub(crate) fn is_fixed(&self, block: usize) -> bool {
+        self.fixed.contains_key(&block)
     }
 
     /// Compares each image with the block that it replaces.
@@ -410,7 +455,7 @@ impl Change<'_> {
             Some(&Fixed::BlockBitmap(group)) => self.block_bitmap(group),
             Some(&Fixed::InodeBitmap(group)) => self.inode_bitmap(group),
             Some(&Fixed::Table(first)) => self.table(first),
-            Some(Fixed::OrphanFile) => self.orphans(),
+            Some(Fixed::OrphanFile) => self.orphans(block),
             Some(kind @ (Fixed::Spare | Fixed::Journal(_))) => Err(format!("it is {kind:?}")),
             None => {
                 let owned = self.claims.iter().any(|claims| claims.has(block));
@@ -418,6 +463,10 @@ impl Change<'_> {
                     owned || self.guard.is_free(block),
                     "it belongs to none of {:?}",
                     self.named
+                );
+                ensure!(
+                    !self.guard.taken.contains_key(&block),
+                    "a file took it since the last commit"
                 );
                 Ok(())
             }
@@ -443,9 +492,11 @@ impl Change<'_> {
             bits(0x60) & !0x4 == 0 && bits(0x64) & !0x1_0000 == 0,
             "another feature"
         );
+        // The mark of an error can come, and never goes.
+        let [was, is] = [old, new].map(|sb| le16(sb, 0x3a));
         ensure!(
-            le16(new, 0x3a) & !2 == le16(old, 0x3a) & !2,
-            "another state"
+            is & !2 == was & !2 && was & !is == 0,
+            "the state {was} became {is}"
         );
         ensure!(
             crc(u32::MAX, &new[..0x3fc]) == le32(new, 0x3fc),
@@ -562,11 +613,18 @@ impl Change<'_> {
         Ok(())
     }
 
-    fn orphans(&self) -> Result<(), String> {
+    fn orphans(&self, block: usize) -> Result<(), String> {
+        let Guard {
+            layout, committed, ..
+        } = self.guard;
         let tail = self.old.len() - 8;
         ensure!(
             self.old[tail..tail + 4] == self.new[tail..tail + 4],
             "the magic"
+        );
+        ensure!(
+            layout.orphan_sum(committed, (block, self.new)) == le32(self.new, tail + 4),
+            "the checksum"
         );
         for (old, new) in orphan_entries(self.old).zip(orphan_entries(self.new)) {
             ensure!(

@@ -564,9 +564,10 @@ These notes cover the implementation through 0.7.0. The
   changes on each, through the public calls of the writer. `guard.rs` is the
   device. It has a parser of its own, checks each write when it arrives, and
   knows which blocks the running call may reach. `service.rs` makes the calls and
-  compares what they promise. A failure prints the seed and the case. Set
-  `AXIOM_EXT4_FUZZ_CASE` to run one case that prints its calls. The seed and the
-  number of cases have the variables of the other test. `REACHED` in `run.rs`
+  compares what they promise. `ground.rs` counts a whole volume after its
+  changes. A failure prints the seed and the case. Set `AXIOM_EXT4_FUZZ_CASE` to
+  run one case that prints its calls. The seed and the number of cases have the
+  variables of the other test, and the number must be greater than the case. `REACHED` in `run.rs`
   has the least number of each result, which only a run of 5,000 cases must
   reach. Give each fault that it finds a small test of its own in
   `src/writer/tests/` or `src/journal/tests.rs`.

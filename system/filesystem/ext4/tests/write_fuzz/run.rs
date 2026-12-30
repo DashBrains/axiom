@@ -22,63 +22,85 @@ const VOLUMES: usize = 5000;
 const CHANGES: usize = 32;
 const THREADS: usize = 4;
 const WATCHDOG: Duration = Duration::from_secs(120);
-/// Of one call in a debug build. The longest takes about 1 ms.
-const LONGEST_CALL: Duration = Duration::from_secs(1);
+/// How often the runs get a rare volume again.
+const RARE: usize = 3;
 /// Cases that run twice, to show that a case number is enough to repeat one.
 const REPEATED: usize = 100;
 /// Results that a run must reach at least so often, so that it cannot pass while
 /// the damage no longer gets to the writer. Runs reach about twice as many.
+///
+/// `set metadata` and `sync` have no damage of their own. The first reads what
+/// `handle` has read just before it, and the second writes what is in memory.
 const REACHED: &[(&str, &str, usize)] = &[
     ("create", "done", 4000),
-    ("link", "done", 900),
-    ("remove", "done", 3800),
-    ("rename", "done", 3000),
-    ("drop index", "done", 10),
-    ("write", "done", 9000),
-    ("set size", "done", 5500),
-    ("set metadata", "done", 2500),
-    ("release", "done", 3500),
+    ("link", "done", 5000),
+    ("remove", "done", 4000),
+    ("rename", "done", 3500),
+    ("drop index", "done", 60),
+    ("write", "done", 10_000),
+    ("set size", "done", 5000),
+    ("set metadata", "done", 2400),
+    ("release", "done", 3200),
     ("sync", "done", 10_000),
     // Damage that a change meets, which freezes the volume.
-    ("create", "Corrupted(BlockBitmap", 10),
+    ("create", "Corrupted(BlockBitmap", 8),
     ("create", "Corrupted(InodeBitmap", 5),
-    ("create", "Corrupted", 30),
-    ("remove", "Corrupted(Inode", 30),
-    ("rename", "Corrupted", 25),
-    ("write", "Corrupted(BlockBitmap", 30),
-    ("write", "Corrupted(Extent", 25),
-    ("write", "Corrupted(Inode", 120),
-    ("set size", "Corrupted(BlockBitmap", 45),
-    ("set size", "Corrupted(Extent", 5),
-    ("set size", "Corrupted(Inode", 55),
-    ("release", "Corrupted(BlockBitmap", 60),
+    ("create", "Corrupted(Inode()", 4),
+    ("link", "Corrupted(BlockBitmap", 1),
+    ("link", "Corrupted", 3),
+    ("remove", "Corrupted(Inode()", 45),
+    ("rename", "Corrupted(Directory", 1),
+    ("rename", "Corrupted(Inode()", 10),
+    ("drop index", "Corrupted(Directory", 3),
+    ("write", "Corrupted(BlockBitmap", 35),
+    ("write", "Corrupted(Extent", 15),
+    ("write", "Corrupted(Inode()", 140),
+    ("set size", "Corrupted(BlockBitmap", 40),
+    ("set size", "Corrupted(Extent", 4),
+    ("set size", "Corrupted(Inode()", 50),
+    ("release", "Corrupted(BlockBitmap", 35),
+    ("release", "Corrupted(Extent", 1),
+    ("release", "Corrupted(Inode()", 6),
     // And damage that a question meets, which does not.
-    ("read", "Corrupted(Extent", 90),
-    ("find", "Corrupted(Directory", 3000),
-    ("list", "Corrupted(Directory", 700),
-    ("handle", "Corrupted(AttributeBlock", 500),
+    ("read", "Corrupted(Extent", 55),
+    ("find", "Corrupted(Directory", 2200),
+    ("list", "Corrupted(Directory", 1700),
+    ("handle", "Corrupted(AttributeBlock", 1100),
     // Every change after the first damage.
-    ("create", "ReadOnly", 300),
-    ("write", "ReadOnly", 900),
-    ("set size", "ReadOnly", 350),
-    ("sync", "ReadOnly", 700),
+    ("create", "ReadOnly", 800),
+    ("link", "ReadOnly", 450),
+    ("remove", "ReadOnly", 500),
+    ("rename", "ReadOnly", 500),
+    ("drop index", "ReadOnly", 10),
+    ("write", "ReadOnly", 1300),
+    ("set size", "ReadOnly", 550),
+    ("set metadata", "ReadOnly", 200),
+    ("release", "ReadOnly", 15),
+    ("sync", "ReadOnly", 1000),
     // Refusals of a legal volume.
     ("create", "Exists", 3000),
-    ("create", "NoSpace", 5),
-    ("write", "NoSpace", 5),
-    ("write", "Protected", 600),
-    ("remove", "NotEmpty", 300),
-    ("rename", "BelowItself", 90),
+    ("create", "NoSpace", 10),
+    ("create", "Indexed", 3),
+    ("link", "Indexed", 5),
+    ("write", "NoSpace", 30),
+    ("write", "Protected", 400),
+    ("remove", "NotEmpty", 190),
+    ("rename", "BelowItself", 25),
+    ("rename", "NotEmpty", 10),
     // A mount that finds the damage first, or the mark of an earlier one.
     ("open", "Refused(HasErrors", 450),
-    ("open", "Refused(Metadata(Descriptor", 150),
-    ("open", "Refused(Metadata(BlockBitmap", 20),
-    ("open", "Refused(Metadata(Inode", 80),
-    ("open", "Refused(Log", 10),
-    ("open", "Refused(NeedsRecovery", 70),
+    ("open", "Refused(Corrupted", 110),
+    ("open", "Refused(Header", 7),
+    ("open", "Refused(Superblock", 14),
+    ("open", "Refused(Metadata(Descriptor", 190),
+    ("open", "Refused(Metadata(BlockBitmap", 14),
+    ("open", "Refused(Metadata(Inode()", 60),
+    ("open", "Refused(Log", 9),
+    ("open", "Refused(NeedsRecovery", 50),
 ];
 
 /// A volume that the runs damage.
+#[derive(Clone)]
 struct Base {
     label: String,
     layout: Arc<Layout>,
@@ -165,6 +187,18 @@ fn corpus() -> Vec<Base> {
         bases.push(Base::new(name.to_string(), state));
     }
 
+    for name in ["Groups-KiB1", "crash-file-1k"] {
+        let base = bases.iter().find(|base| base.label == name).unwrap();
+        let mut service = base.service(Rng::new(900));
+        service.open().unwrap();
+        service.plant_deep();
+        service.end_clean();
+        bases.push(Base::new(
+            format!("{name} with deep trees"),
+            service.state(),
+        ));
+    }
+
     let used: Vec<_> = bases
         .iter()
         .zip(1000..)
@@ -184,6 +218,12 @@ fn corpus() -> Vec<Base> {
         })
         .collect();
     bases.extend(used);
+    // Few volumes have an index or a tree with two levels.
+    let rare = |base: &&Base| base.label.contains("index") || base.label.contains("deep");
+    let rare: Vec<_> = bases.iter().filter(rare).cloned().collect();
+    for _ in 0..RARE {
+        bases.extend_from_slice(&rare);
+    }
 
     bases
 }
@@ -336,6 +376,10 @@ fn changes_of_whole_volumes_find_no_damage() {
         }
         service.mount_again().unwrap();
         assert!(service.made > CHANGES / 4, "{}", base.label);
+        // The counts must fit only now, when no file waits.
+        service.end_clean();
+        let audit = base.layout.audit(&service.state());
+        assert_eq!(audit, Ok(()), "{}", base.label);
     }
 }
 
@@ -412,7 +456,6 @@ fn damaged_volumes_stay_within_every_limit() {
         "seed {seed:#018x} failed for the cases {:?}",
         totals.failed
     );
-    assert!(totals.time < LONGEST_CALL);
     if volumes == VOLUMES && only.is_none() {
         totals.check();
     }

@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::{BlockRead, Error, InodeId};
 
@@ -8,11 +9,12 @@ pub(crate) const MOUNT_BYTES: usize = (SLOTS + 1) * SLOT_BYTES;
 const VISITS: u16 = 64;
 /// For one change of the writer.
 const CHANGE_VISITS: u16 = 192;
+/// Blocks that one operation of the writer can read as metadata. No operation
+/// has budgets for more visits.
+pub(crate) const MOST_READ: usize = 512;
 
 pub(crate) struct Budget {
     left: u16,
-    #[cfg(test)]
-    used: u16,
 }
 
 impl Budget {
@@ -25,20 +27,11 @@ impl Budget {
     }
 
     pub(crate) fn with(visits: u16) -> Self {
-        Self {
-            left: visits,
-            #[cfg(test)]
-            used: 0,
-        }
+        Self { left: visits }
     }
 
     pub(crate) fn fits(&self, cost: u8) -> bool {
         self.left >= u16::from(cost)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> u16 {
-        self.used
     }
 
     fn visit(&mut self) -> Result<(), Error> {
@@ -48,10 +41,6 @@ impl Budget {
             "metadata unit exceeded its reserved visit budget"
         );
         self.left = self.left.checked_sub(1).ok_or(Error::InvalidPosition)?;
-        #[cfg(test)]
-        {
-            self.used += 1;
-        }
 
         Ok(())
     }
@@ -91,6 +80,44 @@ pub(crate) struct Cache {
     bytes: Vec<u8>,
     slots: [Option<Record>; SLOTS],
     order: [usize; SLOTS],
+    read: ReadBlocks,
+}
+
+/// The blocks that an operation of the writer has read as metadata, each once.
+/// [`Cache::visit`] is the only way to metadata, so none is missing.
+struct ReadBlocks {
+    blocks: Vec<u64>,
+    /// An operation is under way.
+    noting: bool,
+    /// All visits of the operation, whichever budget they come from.
+    #[cfg(test)]
+    visits: u16,
+}
+
+impl ReadBlocks {
+    fn note(&mut self, block: u64) -> Result<(), Error> {
+        if !self.noting {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        if self.blocks.contains(&block) {
+            return Ok(());
+        }
+        // A block that is not on the list could be handed out.
+        debug_assert!(
+            self.blocks.len() < MOST_READ,
+            "an operation reads more blocks than its list holds"
+        );
+        if self.blocks.len() >= MOST_READ {
+            return Err(Error::InvalidPosition);
+        }
+        self.blocks.push(block);
+
+        Ok(())
+    }
 }
 
 pub(crate) struct Request<'a> {
@@ -100,12 +127,49 @@ pub(crate) struct Request<'a> {
 }
 
 impl Cache {
+    /// A cache for a volume that nothing changes.
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self::for_changes(bytes, Vec::new())
+    }
+
+    /// `read` has room for [`MOST_READ`] blocks.
+    pub(crate) fn for_changes(bytes: Vec<u8>, read: Vec<u64>) -> Self {
         Self {
             bytes,
             slots: [None; SLOTS],
             order: core::array::from_fn(|index| index),
+            read: ReadBlocks {
+                blocks: read,
+                noting: false,
+                #[cfg(test)]
+                visits: 0,
+            },
         }
+    }
+
+    /// Starts an operation of the writer, which has read nothing yet.
+    pub(crate) fn start_operation(&mut self) {
+        self.read.blocks.clear();
+        self.read.noting = true;
+        #[cfg(test)]
+        {
+            self.read.visits = 0;
+        }
+    }
+
+    pub(crate) fn end_operation(&mut self) {
+        self.read.blocks.clear();
+        self.read.noting = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visits(&self) -> u16 {
+        self.read.visits
+    }
+
+    /// True if the operation has read one of these blocks as metadata.
+    pub(crate) fn has_read(&self, blocks: &Range<u64>) -> bool {
+        self.read.blocks.iter().any(|block| blocks.contains(block))
     }
 
     pub(crate) fn visit(
@@ -115,6 +179,7 @@ impl Cache {
     ) -> Result<Slot, Error> {
         request.budget.visit()?;
         let block = request.block;
+        self.read.note(block.physical)?;
         let hit = self.order.iter().position(|&index| {
             self.slots.get(index).is_some_and(|slot| {
                 slot.is_some_and(|record| record.checked && record.key == block)
