@@ -5,19 +5,24 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
+use super::super::changed::CREDITS;
+use super::super::free::Work;
 use super::super::life::Unmounted;
 use super::super::opening::{OpenStep, Opening};
 use super::super::orphans::Usage;
+use super::super::space::{Contents, Freed};
+use super::super::superblock::Change;
 use super::super::volume::{Progress, Scope, Sync};
 use super::super::{Cause, OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
 use super::disk::{Drive, Fault, Image, span};
 use super::files::{
-    Extent, Shape, change_record, change_superblock, free_blocks, number_of, orphan_volume,
-    plant_tree, seal_descriptor, settle, volume,
+    Extent, Shape, change_record, free_blocks, number_of, orphan_volume, plant_tree,
+    seal_descriptor, settle, wide_volume,
 };
 use super::life::{Life, NOTHING, open};
 use super::walk::{Layout, Tree, walk};
+use crate::cache::Budget;
 use crate::journal::Refusal;
 use crate::{Corruption, InodeId, Timestamp};
 
@@ -326,6 +331,305 @@ fn a_damaged_file_frees_no_other_block() {
                 .unwrap_or_else(|error| panic!("{what} on {name}: {error}"));
         }
     }
+}
+
+/// The disk after a crash while this file waits for its removal or, with a size,
+/// for its shortening. The log is empty.
+fn waiting_disk(whole: &Image, name: &str, size: Option<u64>) -> Image {
+    let mut life = Life::new(whole.clone(), 123);
+    life.open().unwrap();
+    match size {
+        Some(size) => life.shorten_to(life.planted(name), size).unwrap(),
+        None => drop(life.unlink(name, Usage::Unused).unwrap()),
+    }
+    life.sync(Scope::All).unwrap();
+    life.volume.as_mut().unwrap().checkpoint().unwrap();
+
+    life.drive.image().flatten()
+}
+
+/// What the record of an inode shows is found before anything changes: before
+/// the entry of a call, and before the first write of a mount.
+#[test]
+fn a_damaged_record_is_found_before_the_first_write() {
+    type Change = fn(&mut [u8]);
+    let maps: [(&str, Change); 1] = [("no extents and no blocks", |record| {
+        put32(record, 0x20, 0);
+        put32(record, 0x1c, 0);
+    })];
+    // Three extents of 4, 4, and 3 blocks, at 0, 6, and 12.
+    let flat: [(&str, Change); 14] = [
+        ("no magic", |record| put16(record, 0x28, 0)),
+        ("more entries than room", |record| put16(record, 0x2a, 5)),
+        ("no room", |record| put16(record, 0x2c, 0)),
+        ("too much room", |record| put16(record, 0x2c, 5)),
+        ("extents as nodes", |record| put16(record, 0x2e, 1)),
+        ("a deep tree", |record| put16(record, 0x2e, 6)),
+        ("an extent in front of the last one", |record| {
+            put32(record, 0x40, 3);
+        }),
+        ("an extent behind all logical blocks", |record| {
+            put32(record, 0x4c, u32::MAX - 1);
+        }),
+        ("an empty extent", |record| put16(record, 0x50, 0)),
+        ("an extent behind the volume", |record| {
+            put32(record, 0x54, 1 << 20);
+        }),
+        ("an extent far behind the volume", |record| {
+            put16(record, 0x52, 0x8000);
+        }),
+        ("a block in two extents", |record| {
+            let block = le32(record, 0x3c) + 3;
+            put32(record, 0x54, block);
+        }),
+        ("too few blocks", |record| {
+            let blocks = le32(record, 0x1c) - 1;
+            put32(record, 0x1c, blocks);
+        }),
+        ("no blocks", |record| put32(record, 0x1c, 0)),
+    ];
+    // Three leaves, for the blocks from 0, 9, and 12.
+    let deep: [(&str, Change); 5] = [
+        ("two leaves for one block", |record| put32(record, 0x40, 0)),
+        ("a leaf in front of the last one", |record| {
+            put32(record, 0x4c, 5);
+        }),
+        ("a leaf twice", |record| {
+            let leaf = le32(record, 0x38);
+            put32(record, 0x50, leaf);
+        }),
+        ("a leaf outside the volume", |record| {
+            put32(record, 0x50, 1 << 20);
+        }),
+        // Each leaf needs itself and a block.
+        ("too few blocks", |record| {
+            let blocks = le32(record, 0x1c) / 11 * 6 - 1;
+            put32(record, 0x1c, blocks);
+        }),
+    ];
+    // The file has no blocks but one for attributes.
+    let attributes: [(&str, Change); 2] = [
+        ("its attributes as an extent", |record| {
+            let block = le32(record, 0x68);
+            put16(record, 0x2a, 1);
+            put16(record, 0x38, 1);
+            put32(record, 0x3c, block);
+            put32(record, 4, 1);
+            let blocks = le32(record, 0x1c) * 2;
+            put32(record, 0x1c, blocks);
+        }),
+        ("no block for the attributes", |record| {
+            put32(record, 0x1c, 0);
+            put32(record, 4, 1);
+        }),
+    ];
+
+    for volume in ["list-1k", "file-4k"] {
+        let whole = orphan_volume(volume);
+        let tree = walk(&whole).unwrap().tree;
+        for (name, changes) in [
+            ("flat", &maps[..]),
+            ("dir", &maps),
+            ("long0", &flat),
+            ("one", &deep),
+            ("alone", &attributes),
+        ] {
+            let number = number_of(&whole, &format!("lost+found/{name}"));
+            let mut disks = vec![waiting_disk(&whole, name, None)];
+            if name != "dir" && name != "alone" {
+                disks.push(waiting_disk(&whole, name, Some(10)));
+            }
+            for (what, change) in changes {
+                let context = format!("{what} in {name} on {volume}");
+                for (index, disk) in disks.iter().enumerate() {
+                    let mut image = disk.clone();
+                    change_record(&mut image, number, change);
+                    let drive = Drive::new(image);
+                    let error = open(drive.clone(), NOW, [5; 12]).map(drop);
+                    let damage = Refusal::Metadata(Corruption::Inode(number));
+                    assert_eq!(
+                        error,
+                        Err(OpenError::Refused(damage)),
+                        "{context}, disk {index}"
+                    );
+                    assert_eq!(drive.requests().writes, 0, "{context}, disk {index}");
+                }
+
+                let mut image = whole.clone();
+                change_record(&mut image, number, change);
+                for shorten in [false, true] {
+                    if shorten && name == "dir" {
+                        continue;
+                    }
+                    let mut life = Life::with_tree(image.clone(), tree.clone(), 124);
+                    life.open().unwrap();
+                    let error = if shorten {
+                        life.shorten(life.planted(name), 0).unwrap_err()
+                    } else {
+                        life.unlink(name, Usage::Unused).unwrap_err()
+                    };
+                    let maps = le32(&life.layout().record(&image, number), 0x20) == 0;
+                    assert_eq!(
+                        matches!(error, WriteError::Unsupported(_)),
+                        maps,
+                        "{context}: {error:?}"
+                    );
+                    let waiting = life.volume.as_ref().unwrap().waiting();
+                    assert_eq!(waiting.orphans, 0, "{context}");
+                    assert_eq!(waiting.frozen.is_none(), maps, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// One step would free a leaf as the last block of the file and write it, or
+/// free a block that an earlier step wrote.
+#[test]
+fn a_block_is_not_freed_and_written() {
+    let whole = orphan_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let tree = walk(&whole).unwrap().tree;
+    let number = number_of(&whole, "lost+found/one");
+    let leaf = leaf_of(&layout.record(&whole, number), 0);
+    let ends = |life: &mut Life, error: WriteError, damaged: u32| {
+        let damage = Corruption::Inode(damaged);
+        assert_eq!(error, WriteError::Corrupted(damage));
+        assert_eq!(state(&life.drive.image(), &layout), 3);
+        let block = leaf as u64;
+        let space = &life.volume.as_ref().unwrap().space;
+        assert_eq!(space.waits(&(block..block + 1)), None);
+    };
+
+    let mut image = whole.clone();
+    move_last_extent(&mut image, number, leaf);
+    let mut life = Life::with_tree(image, tree.clone(), 125);
+    life.open().unwrap();
+    let id = life.planted("one");
+    life.shorten(id, 1).unwrap();
+    let error = life.go_on(id).unwrap_err();
+    ends(&mut life, error, number);
+
+    // The leaf belongs to another file, whose shortening changed it.
+    let other = number_of(&whole, "lost+found/flat");
+    let mut image = whole.clone();
+    change_record(&mut image, other, |record| {
+        put32(record, 0x34 + 3 * 12 + 8, u32::try_from(leaf).unwrap());
+    });
+    let mut life = Life::with_tree(image, tree, 126);
+    life.open().unwrap();
+    let id = life.planted("one");
+    life.shorten(id, 1).unwrap();
+    assert_eq!(life.go_on(id), Ok(Progress::Done));
+    let id = life.unlink("flat", Usage::Unused).unwrap();
+    let error = life.release(id).unwrap_err();
+    ends(&mut life, error, other);
+}
+
+/// The operations that write in place use this check for any number.
+#[test]
+fn only_a_block_of_a_file_is_written_in_place() {
+    let whole = orphan_volume("list-1k");
+    let layout = Layout::read(&whole);
+    let number = number_of(&whole, "lost+found/one");
+    let leaf = leaf_of(&layout.record(&whole, number), 0);
+    let group = (leaf - layout.first) / layout.per_group;
+    let owner = Corruption::Inode(number);
+    let check = |image: &Image, block: u64| {
+        let mut life = Life::with_tree(image.clone(), walk(&whole).unwrap().tree, 127);
+        life.open().unwrap();
+        let file = life.handle(life.planted("one"));
+        let volume = life.volume.as_mut().unwrap();
+        let inode = volume.inode(file).unwrap();
+        let mut work = Work {
+            inode: &inode,
+            budget: &mut Budget::for_change(),
+        };
+        let written = volume.check_written(block, &mut work);
+        // The same block in the list of what is freed.
+        volume
+            .space
+            .free(Freed {
+                start: block,
+                length: 1,
+                contents: Contents::Metadata,
+            })
+            .unwrap();
+        assert_eq!(volume.mark_free(&mut work), written, "{block}");
+
+        written
+    };
+
+    assert_eq!(check(&whole, leaf as u64), Ok(()));
+    let refused = Err(WriteError::Corrupted(owner));
+    for block in [
+        0,
+        layout.blocks as u64,
+        1 << 32,
+        1 << 47,
+        (1 << 48) - 1,
+        u64::MAX,
+    ] {
+        assert_eq!(check(&whole, block), refused, "{block}");
+    }
+
+    let mut image = whole.clone();
+    change_descriptor(&mut image, group, &|raw| {
+        let flags = le16(raw, 0x12) | 2;
+        put16(raw, 0x12, flags);
+    });
+    let error = check(&image, leaf as u64);
+    assert!(
+        matches!(error, Err(WriteError::Corrupted(Corruption::Descriptor(_)))),
+        "{error:?}"
+    );
+}
+
+/// An operation without room for the superblock is too large, and that is no
+/// damage.
+#[test]
+fn a_full_operation_is_not_damage() {
+    let mut life = Life::new(orphan_volume("list-1k"), 128);
+    life.open().unwrap();
+    let now = life.now();
+    let volume = life.volume.as_mut().unwrap();
+    for block in 0..CREDITS as u64 {
+        let changed = &mut volume.reader.device.changed;
+        assert!(changed.change(5000 + block, &[0; 1024]).is_ok());
+    }
+    let error = volume
+        .reader
+        .edit_superblock(Change::FirstOrphan(12))
+        .map_err(WriteError::from);
+    assert_eq!(error, Err(WriteError::TooLarge));
+    assert_eq!(volume.finish_operation(error, now), error);
+    let waiting = volume.waiting();
+    assert_eq!((waiting.changes, waiting.frozen), (0, None));
+}
+
+/// The number of blocks has 48 bits. No test volume has a file that needs the
+/// high ones.
+#[test]
+fn the_number_of_blocks_keeps_its_high_bits() {
+    let mut image = orphan_volume("list-1k");
+    let tree = walk(&image).unwrap().tree;
+    let number = number_of(&image, "lost+found/flat");
+    change_record(&mut image, number, |record| {
+        put32(record, 0x1c, 2);
+        put16(record, 0x74, 3);
+    });
+    let mut life = Life::with_tree(image, tree, 129);
+    life.open().unwrap();
+    let id = life.planted("flat");
+    // The four extents have one block each, and two of them go.
+    life.shorten(id, 2).unwrap();
+    assert_eq!(life.go_on(id), Ok(Progress::Done));
+    life.unmount().unwrap();
+    let record = life.layout().record(&life.drive.image(), number);
+    assert_eq!(
+        (le32(&record, 0x1c), le16(&record, 0x74)),
+        (u32::MAX - 1, 2)
+    );
 }
 
 /// A leaf that stays is written in its place, so that place is checked too.
@@ -638,40 +942,6 @@ fn only_a_file_without_a_name_is_released() {
     life.change(file, NOTHING).unwrap();
 }
 
-/// The volume `file-1k` with 64 groups in one flexible group, whose
-/// descriptors fill 4 blocks.
-pub(super) fn wide_volume() -> Image {
-    const GROUPS: usize = 64;
-    let old = volume("file-1k");
-    let layout = Layout::read(&old);
-    let mut bytes = old.bytes(0, old.len());
-    let blocks = layout.first + GROUPS * layout.per_group;
-    bytes.resize(blocks * layout.block, 0);
-    let mut image = Image::new(bytes);
-    for group in layout.groups..GROUPS {
-        // Behind the blocks that a copy of the superblock can take.
-        let free = layout.first + group * layout.per_group + 300;
-        let mut raw = [0; 64];
-        for (at, block) in [(0, free), (4, free + 1), (8, free + 2)] {
-            put32(&mut raw, at, u32::try_from(block).unwrap());
-        }
-        seal_descriptor(&layout, group, &mut raw);
-        image.edit(span(layout.descriptor_at(group), 64), |bytes| {
-            bytes.copy_from_slice(&raw);
-        });
-    }
-    change_superblock(&mut image, |sb| {
-        let reserved = le16(sb, 0xce) - 3;
-        put16(sb, 0xce, reserved);
-        put32(sb, 0, 64 * layout.inodes_per_group);
-        put32(sb, 4, u32::try_from(blocks).unwrap());
-        sb[0x174] = 6;
-    });
-    settle(&mut image);
-
-    image
-}
-
 /// Blocks from one group after another.
 fn spread(image: &Image) -> impl Iterator<Item = usize> {
     let layout = Layout::read(image);
@@ -725,7 +995,7 @@ fn removal(shape: (&[usize], u16), blocks: impl Fn(&Image) -> Vec<usize>) -> Ste
 
 /// The wide volume with a file without blocks.
 fn empty_file() -> (Image, u32) {
-    let mut image = wide_volume();
+    let mut image = wide_volume("file-1k", 64);
     let number = number_of(&image, "empty");
     change_record(&mut image, number, |record| {
         record[0x28..0x64].fill(0);

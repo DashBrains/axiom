@@ -1,10 +1,11 @@
 //! Changes to the metadata of one inode.
 //! Format source: "Index Nodes", Linux ext4 documentation, read 2026-12-29.
 
-use crate::{AccessList, Inode, Timestamp, Unsupported};
+use crate::geometry::Geometry;
+use crate::{AccessList, Inode, Kind, Timestamp, Unsupported};
 
 use super::edit::{put, put_split};
-use super::{Handle, WriteError};
+use super::{Handle, WriteError, tree};
 
 const IMMUTABLE: u32 = 0x10;
 const APPEND: u32 = 0x20;
@@ -98,8 +99,9 @@ pub(super) fn check_time(time: Timestamp) -> Result<(), WriteError> {
 }
 
 /// Checks whether the content of an inode can change, and whether its last name
-/// can go.
-pub(super) fn check_content_change(inode: &Inode, block_size: u32) -> Result<(), WriteError> {
+/// can go. Finds every damage that its record alone shows, but for the place of
+/// the attribute block, which each read of an inode checks.
+pub(super) fn check_content_change(inode: &Inode, geometry: &Geometry) -> Result<(), WriteError> {
     if inode.flags & (IMMUTABLE | APPEND) != 0 {
         return Err(WriteError::Protected);
     }
@@ -111,12 +113,10 @@ pub(super) fn check_content_change(inode: &Inode, block_size: u32) -> Result<(),
     }
     inode.contents().map_err(WriteError::from_read)?;
     if inode.has_tree() {
-        return inode
-            .extent_depth()
-            .map(drop)
-            .map_err(WriteError::from_read);
+        return tree::check_root(inode, geometry);
     }
-    if !inode.is_inline(block_size) {
+    let needs_tree = matches!(inode.metadata.kind, Kind::File | Kind::Directory);
+    if needs_tree || !inode.is_inline(geometry.block_size) {
         return Err(Unsupported::BlockMapped.into());
     }
 

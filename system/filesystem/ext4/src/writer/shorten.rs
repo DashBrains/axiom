@@ -101,7 +101,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     ) -> Result<(), WriteError> {
         let Shortening { size, now } = to;
         debug_assert!(work.inode.metadata.kind == Kind::File && size < work.inode.metadata.size);
-        check_content_change(work.inode, self.reader.sb.geometry.block_size)?;
+        check_content_change(work.inode, &self.reader.sb.geometry)?;
         self.add_orphan(Reason::Shortening, work)?;
 
         self.reader.edit_inode(RecordEdit {
@@ -126,7 +126,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         work: &mut Work<'_>,
     ) -> Result<(), WriteError> {
         let LastName { usage, now } = lost;
-        check_content_change(work.inode, self.reader.sb.geometry.block_size)?;
+        check_content_change(work.inode, &self.reader.sb.geometry)?;
         self.add_orphan(Reason::NoName(usage), work)?;
 
         self.reader.edit_inode(RecordEdit {
@@ -165,7 +165,12 @@ impl<D: BlockWrite> WritableVolume<D> {
             budget: &mut budget,
         };
         let block_size = u64::from(self.reader.sb.geometry.block_size);
-        let keep = inode.metadata.size.div_ceil(block_size);
+        let size = inode.metadata.size;
+        let keep = if planted(Mistake::RoundSizeDown) {
+            size / block_size
+        } else {
+            size.div_ceil(block_size)
+        };
         let progress = self.cut_tree(keep, &mut work)?;
         if progress == Progress::Done || planted(Mistake::OrphanLeavesEarly) {
             self.end_shortening(&mut work)?;

@@ -37,7 +37,7 @@ pub(super) struct Freed {
 
 impl Freed {
     pub(super) fn range(&self) -> Range<u64> {
-        self.start..self.start + u64::from(self.length)
+        self.start..self.start.saturating_add(u64::from(self.length))
     }
 }
 
@@ -166,8 +166,8 @@ impl Space {
             .min()
     }
 
-    /// The group of a block. One outside the volume gives no existing group or
-    /// the first one, whose fixed metadata covers it.
+    /// The group of a block inside the volume. The caller has checked that, or
+    /// does so before it uses the group.
     pub(super) fn group_of(&self, block: u64) -> u32 {
         // The number of groups fits 32 bits.
         u32::try_from(block.saturating_sub(self.first_data_block) / self.blocks_per_group)

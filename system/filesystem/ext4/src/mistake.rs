@@ -57,6 +57,14 @@ pub(crate) enum Mistake {
     SecondOrphanEntry,
     /// Removes the entry with the first step of a shortening.
     OrphanLeavesEarly,
+    /// Frees all blocks of an extent that keeps some.
+    FreeKeptBlocks,
+    /// Leaves the old length in an extent that becomes shorter.
+    KeepExtentLength,
+    /// Marks the rest of an unwritten extent as written.
+    ForgetUnwritten,
+    /// Frees the block that a new size ends in.
+    RoundSizeDown,
     /// Marks the volume as clean at an unmount although files wait.
     ClearFlagsWithOrphans,
 }

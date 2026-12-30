@@ -10,12 +10,36 @@ use crate::mistake::{Mistake, planted};
 use crate::superblock::SUPERBLOCK_BYTES;
 use crate::{BlockRead, Corruption, Inode, SuperblockField, Volume};
 
+use super::changed::Full;
 use super::device::{BlockWrite, Live};
 use super::superblock::Change;
 use super::{Cause, WriteError};
 
-const DAMAGED_SUPERBLOCK: Cause =
+pub(super) const DAMAGED_SUPERBLOCK: Cause =
     Cause::Corrupted(Corruption::Superblock(SuperblockField::Checksum));
+
+/// Why an operation has no new superblock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SuperblockError {
+    Cause(Cause),
+    /// The operation needs more blocks than its credits.
+    Full,
+}
+
+impl From<Cause> for SuperblockError {
+    fn from(cause: Cause) -> Self {
+        Self::Cause(cause)
+    }
+}
+
+impl From<SuperblockError> for WriteError {
+    fn from(error: SuperblockError) -> Self {
+        match error {
+            SuperblockError::Cause(cause) => cause.into(),
+            SuperblockError::Full => Self::TooLarge,
+        }
+    }
+}
 
 /// One block that an operation changes.
 pub(super) struct Edit<'a, V> {
@@ -150,7 +174,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
     }
 
     /// Adds a new superblock to the operation, if it differs.
-    pub(super) fn edit_superblock(&mut self, change: Change) -> Result<(), Cause> {
+    pub(super) fn edit_superblock(&mut self, change: Change) -> Result<(), SuperblockError> {
         let Self {
             cache, device, sb, ..
         } = self;
@@ -165,7 +189,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
             .map_err(|_| Cause::Device)?;
         let home = superblock_in(current, geometry).map_err(|_| DAMAGED_SUPERBLOCK)?;
         if !home.checksum_matches() {
-            return Err(DAMAGED_SUPERBLOCK);
+            return Err(DAMAGED_SUPERBLOCK.into());
         }
         if change.is_done(&home) {
             return Ok(());
@@ -174,7 +198,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
         let block = device
             .changed
             .change(geometry.first_data_block, current)
-            .map_err(|_| DAMAGED_SUPERBLOCK)?;
+            .map_err(|Full| SuperblockError::Full)?;
         let offset = if size == SUPERBLOCK_BYTES {
             0
         } else {

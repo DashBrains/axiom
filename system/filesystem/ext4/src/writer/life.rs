@@ -8,6 +8,7 @@ use crate::volume::{ROOT, next_mount};
 use crate::{Corruption, InodeNumber, Kind, Timestamp, Volume};
 
 use super::device::{BlockWrite, Io, Live, Memory};
+use super::edit::{DAMAGED_SUPERBLOCK, SuperblockError};
 use super::free::RESIZE;
 use super::log::{Log, NewLog, OnDisk, Start};
 use super::metadata::check_time;
@@ -268,7 +269,13 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Adds a new superblock to the running transaction, if it differs.
     fn change_superblock(&mut self, change: Change) -> Result<(), Cause> {
-        self.reader.edit_superblock(change)?;
+        self.reader
+            .edit_superblock(change)
+            .map_err(|error| match error {
+                SuperblockError::Cause(cause) => cause,
+                // No operation is under way, so one block always fits.
+                SuperblockError::Full => DAMAGED_SUPERBLOCK,
+            })?;
         self.reader.device.changed.join();
 
         Ok(())

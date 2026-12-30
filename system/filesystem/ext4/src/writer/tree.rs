@@ -10,6 +10,7 @@ use crate::extent::{
     ENTRY, ExtentRun, HEADER, INITIALIZED_MAX, LOGICAL_END, MAX_DEPTH, Source, index_entry,
     node_entries,
 };
+use crate::geometry::Geometry;
 use crate::mistake::{Mistake, planted};
 use crate::{Corruption, Inode, Kind, Volume};
 
@@ -292,8 +293,12 @@ impl<D: BlockWrite> WritableVolume<D> {
 
             let past = run.physical.start + (end - start);
             let group = self.space.group_of(past - 1);
-            let first = (run.physical.start + cut.keep.saturating_sub(start))
-                .max(geometry.group_range(group).start);
+            let kept = if planted(Mistake::FreeKeptBlocks) {
+                0
+            } else {
+                cut.keep.saturating_sub(start)
+            };
+            let first = (run.physical.start + kept).max(geometry.group_range(group).start);
             // At most one group.
             let length = u32::try_from(past - first).map_err(|_| damage)?;
             self.space.free(Freed {
@@ -460,6 +465,51 @@ pub(super) fn is_empty(inode: &Inode) -> Result<bool, WriteError> {
     root(inode).map(|root| root.entries == 0)
 }
 
+/// Checks the root and all its entries. They must be in order, lie inside the
+/// volume, have no block twice, and need no more blocks than the inode counts.
+pub(super) fn check_root(inode: &Inode, geometry: &Geometry) -> Result<(), WriteError> {
+    let damage = WriteError::Corrupted(inode.corrupt());
+    let depth = root(inode)?.depth;
+    let entries = entries_of(&inode.block_field).ok_or(damage)?;
+
+    let mut end = 0;
+    let mut least = u64::from(inode.attribute_block != 0);
+    for (index, entry) in entries.iter().enumerate() {
+        let (logical, physical) = root_entry(entry, depth, geometry).ok_or(damage)?;
+        let twice = entries
+            .iter()
+            .take(index)
+            .filter_map(|other| root_entry(other, depth, geometry))
+            .any(|(_, other)| other.start < physical.end && physical.start < other.end);
+        if logical.start < end
+            || logical.end > LOGICAL_END
+            || twice
+            || physical.contains(&inode.attribute_block)
+        {
+            return Err(damage);
+        }
+        end = logical.end;
+        // Below an index entry are a node of each level and one extent or more.
+        least += physical.end - physical.start + u64::from(depth);
+    }
+    if inode.blocks < least * u64::from(geometry.block_size / inode.block_unit) {
+        return Err(damage);
+    }
+
+    Ok(())
+}
+
+/// The first logical blocks of an entry of the root, and the blocks that it
+/// names.
+fn root_entry(entry: &[u8], depth: u8, geometry: &Geometry) -> Option<(Range<u64>, Range<u64>)> {
+    if depth == 0 {
+        return ExtentRun::parse(Bytes(entry), geometry).map(|run| (run.logical, run.physical));
+    }
+    let (logical, physical) = index_entry(Bytes(entry), geometry)?;
+
+    Some((logical..logical + 1, physical..physical + 1))
+}
+
 fn node_source(inode: &Inode) -> Source {
     Source::Block {
         seed: inode.seed,
@@ -485,10 +535,10 @@ fn shorten_node(node: &mut [u8], level: &Level) -> Option<()> {
         put(node, 6, [0; 2])?;
     }
 
-    if let Some(left) = level.cut {
+    if let Some(left) = level.cut.filter(|_| !planted(Mistake::KeepExtentLength)) {
         let at = end.checked_sub(ENTRY)? + 4;
         let unwritten = Bytes(node).u16(at)? > INITIALIZED_MAX;
-        let length = if unwritten {
+        let length = if unwritten && !planted(Mistake::ForgetUnwritten) {
             left.checked_add(INITIALIZED_MAX)?
         } else {
             left

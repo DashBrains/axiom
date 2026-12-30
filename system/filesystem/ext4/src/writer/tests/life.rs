@@ -434,9 +434,15 @@ impl Life {
         self.push(tree);
     }
 
-    /// Makes a file shorter like the later operation, but frees nothing yet.
+    /// Makes a file shorter by whole blocks.
     pub(super) fn shorten(&mut self, id: InodeId, blocks: usize) -> Result<(), WriteError> {
-        let size = (blocks * self.layout.block) as u64;
+        self.shorten_to(id, (blocks * self.layout.block) as u64)
+    }
+
+    /// Makes a file shorter like the later operation, but frees nothing yet. The
+    /// block that the size ends in keeps all its bytes.
+    pub(super) fn shorten_to(&mut self, id: InodeId, size: u64) -> Result<(), WriteError> {
+        let blocks = size.div_ceil(self.layout.block as u64);
         let file = self.handle(id);
         let (_, now) = self.operation(|volume, now| {
             let inode = volume.inode(file)?;
@@ -451,7 +457,8 @@ impl Life {
         if let Some(node) = tree.nodes.get_mut(&id.number.0) {
             let node = Rc::make_mut(node);
             node.size = size;
-            node.content.retain(|&(logical, _)| logical < blocks);
+            node.content
+                .retain(|&(logical, _)| (logical as u64) < blocks);
             node.modified = stamp(now);
             node.changed = stamp(now);
         }

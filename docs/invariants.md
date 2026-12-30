@@ -955,9 +955,10 @@ plant.
   errors then. Else the call reports the failure of the device.
 - **V25. A refused volume is unchanged.** All checks and allocations come
   before the first write, and they see the volume as it will be after the
-  replay. The entries and inodes of all files that wait are among them. After
-  the first write only the device can fail, or damage appears in the tree, a
-  bitmap, or the attributes of a file that waits. Then the finished steps stay,
+  replay. The entries and inodes of all files that wait are among them, with
+  the root of each tree. After the first write only the device can fail, or
+  damage appears in a node of the tree, a bitmap, or the attributes of a file
+  that waits. Then the finished steps stay,
   the volume gets the mark for errors, and the next mount for writing refuses
   it. A mount can stop between any two writes and be repeated.
 - **V26. Changes use fixed memory.** One operation changes at most 48 blocks
@@ -979,8 +980,10 @@ plant.
 - **V29. Damage frees nothing else.** Before a bitmap, a tree node, or a
   count of users changes, each block is compared with the end of the volume,
   the journal, the orphan file, the pointers of the resize inode, and the
-  bitmaps and tables of its flexible group. A block that is already free, or a count above the size
-  of its group, is damage too. The whole operation is dropped then.
+  bitmaps and tables of its flexible group. A block that is already free, a
+  group without a valid bitmap, or a count above the size of its group is
+  damage too. So is a block that the same operation frees and writes. The whole
+  operation is dropped then.
 
 ## Channels
 

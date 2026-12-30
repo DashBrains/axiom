@@ -77,18 +77,22 @@ impl<D: BlockWrite> WritableVolume<D> {
             owner: work.inode.corrupt(),
         };
         let descriptor = self.reader.outside_metadata(&target, work.budget)?;
-        let geometry = &self.reader.sb.geometry;
-        let invalid =
-            WriteError::Corrupted(Corruption::Descriptor(descriptor_block(geometry, group)));
-        // Such a group has no block of a file, and its bitmap is not valid.
-        if descriptor.block_uninitialized {
-            return Err(invalid);
+        // Bytes of a file never have an image. The file names one of its own
+        // blocks twice, or a block of another one.
+        let has_image = |freed: &Freed| {
+            freed.contents == Contents::Data
+                && self.space.group_of(freed.start) == group
+                && self.reader.device.changed.holds(&freed.range())
+        };
+        if self.space.operation().iter().any(has_image) {
+            return Err(WriteError::Corrupted(work.inode.corrupt()));
         }
-
+        let geometry = &self.reader.sb.geometry;
         let first = geometry.group_range(group);
-        let bits = usize::try_from(geometry.blocks_per_group / 8).map_err(|_| invalid)?;
-        let seed = self.reader.metadata_seed()?;
         let damage = Corruption::BlockBitmap(descriptor.block_bitmap);
+        let bits = usize::try_from(geometry.blocks_per_group / 8)
+            .map_err(|_| WriteError::Corrupted(damage))?;
+        let seed = self.reader.metadata_seed()?;
         let bitmap = self.reader.edit(Edit {
             block: Block {
                 physical: descriptor.block_bitmap,
@@ -133,7 +137,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         })
     }
 
-    /// Checks one block that the operation writes in its place.
+    /// Checks one block that the operation writes in its place. A block that is
+    /// free, also in this operation, has a second owner in the file.
     pub(super) fn check_written(
         &mut self,
         block: u64,
@@ -155,7 +160,13 @@ impl<D: BlockWrite> WritableVolume<D> {
             owner: work.inode.corrupt(),
         };
 
-        self.reader.outside_metadata(&target, work.budget).map(drop)
+        let owner = target.owner;
+        self.reader.outside_metadata(&target, work.budget)?;
+        if self.space.waits(&(block..block + 1)).is_some() {
+            return Err(WriteError::Corrupted(owner));
+        }
+
+        Ok(())
     }
 
     /// Frees an inode without blocks in its tree, and its attribute block.
@@ -297,8 +308,8 @@ impl<D: BlockWrite> WritableVolume<D> {
 }
 
 impl<D: BlockWrite> Volume<Live<D>> {
-    /// Refuses blocks outside the volume and blocks of fixed metadata. Returns
-    /// the descriptor of the group.
+    /// Refuses blocks outside the volume, blocks of fixed metadata, and a group
+    /// without a block of a file. Returns the descriptor of the group.
     fn outside_metadata(
         &mut self,
         target: &Target<'_>,
@@ -312,6 +323,12 @@ impl<D: BlockWrite> Volume<Live<D>> {
         } = *target;
         let refused = WriteError::Corrupted(owner);
         let geometry = &self.sb.geometry;
+        if !blocks
+            .iter()
+            .all(|freed| geometry.data_range(&freed.range()))
+        {
+            return Err(refused);
+        }
         let own = geometry.group_range(group);
         let ranges = || {
             blocks
@@ -320,8 +337,7 @@ impl<D: BlockWrite> Volume<Live<D>> {
                 .filter(|range| own.contains(&range.start))
         };
         for range in ranges() {
-            if !geometry.data_range(&range)
-                || range.contains(&fixed.resize)
+            if range.contains(&fixed.resize)
                 || fixed.journal.intersects(&range)
                 || fixed
                     .orphan_file
@@ -334,7 +350,9 @@ impl<D: BlockWrite> Volume<Live<D>> {
         let table_blocks = u64::from(geometry.inodes_per_group) * u64::from(geometry.inode_size)
             / u64::from(geometry.block_size);
         let first = group / fixed.per_flex * fixed.per_flex;
-        let end = (first + fixed.per_flex).min(geometry.group_count);
+        let end = first
+            .saturating_add(fixed.per_flex)
+            .min(geometry.group_count);
         let mut found = None;
         let mut loaded = None;
         for other in first..end {
@@ -369,7 +387,14 @@ impl<D: BlockWrite> Volume<Live<D>> {
             }
         }
 
-        found.ok_or(refused)
+        let own = found.ok_or(refused)?;
+        // Its bitmap is not valid.
+        if own.block_uninitialized {
+            let block = descriptor_block(&self.sb.geometry, group);
+            return Err(WriteError::Corrupted(Corruption::Descriptor(block)));
+        }
+
+        Ok(own)
     }
 
     /// The block with the pointers of the resize inode, or 0.

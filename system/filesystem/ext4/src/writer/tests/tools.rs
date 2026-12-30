@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use super::super::opening::{OpenStep, Opening};
-use super::bytes::{be32, le16};
+use super::bytes::{be32, le16, le32, split16};
 use super::cuts::{Cut, Kind, Plan, each};
 use super::disk::{Drive, Image, SECTOR};
 use super::files::VOLUMES;
@@ -23,7 +23,7 @@ use super::orphans::TRACES;
 use super::simulation::mix;
 use super::std::path::PathBuf;
 use super::std::{env, eprintln, fs, thread};
-use super::walk::{Layout, Tree, walk, walk_owners};
+use super::walk::{Layout, Node, Tree, walk, walk_owners};
 use crate::Timestamp;
 
 /// What the tool does with a disk.
@@ -45,52 +45,123 @@ enum Task {
     Replayed,
 }
 
-/// The inodes that wait after the journal was replayed.
+/// The inodes that wait after the journal was replayed, and what a check says
+/// about them. A list has the next inode in the place of the deletion time.
 #[derive(Default)]
 struct Waits {
-    /// Without a name.
-    gone: Vec<u32>,
-    /// With blocks behind the end, and a size that covers them.
-    cut: Vec<(u32, usize)>,
+    /// Inodes without a name: number, user, group, mode, size, and next inode.
+    gone: Vec<[u64; 6]>,
+    /// Inodes with a name: number, a size that covers all blocks, and next inode.
+    cut: Vec<[u64; 3]>,
+    /// Blocks that only inodes without a name have.
+    blocks: Vec<usize>,
+    /// Attribute blocks that they share: block, count of users, and users with a
+    /// name.
+    attributes: Vec<[u64; 3]>,
+    /// Groups with directories among them: group, count, and those with a name.
+    directories: Vec<[u64; 3]>,
 }
 
 impl Waits {
     fn read(replayed: &Image, layout: &Layout) -> Self {
         let mut waits = Self::default();
-        let last = u32::try_from(layout.groups).unwrap() * layout.inodes_per_group;
-        for number in layout.first_inode..=last {
+        let owners = walk_owners(replayed).unwrap();
+        let mut blocks = BTreeSet::new();
+        let mut shared = BTreeMap::new();
+        for number in layout.orphans(replayed) {
             let record = layout.record(replayed, number);
-            if le16(&record, 0) != 0 && le16(&record, 0x1a) == 0 {
-                waits.gone.push(number);
-            }
-        }
-        for (&number, node) in &walk_owners(replayed).unwrap().tree.nodes {
-            let end = match node.content.last() {
-                Some((logical, _)) => (logical + 1) * layout.block,
-                None => 0,
+            let next = u64::from(le32(&record, 0x14));
+            let Some(node) = owners.tree.nodes.get(&number) else {
+                assert_eq!(le16(&record, 0x1a), 0, "inode {number}");
+                let mode = le16(&record, 0);
+                waits.gone.push([
+                    number.into(),
+                    split16(&record, 0x02, 0x78).into(),
+                    split16(&record, 0x18, 0x7a).into(),
+                    mode.into(),
+                    u64::from(le32(&record, 4)) | u64::from(le32(&record, 0x6c)) << 32,
+                    next,
+                ]);
+                blocks.extend(layout.all_blocks_of(replayed, number));
+                *shared.entry(le32(&record, 0x68)).or_insert(0) += 1;
+                if mode >> 12 == 4 {
+                    let group = (number as usize - 1) / layout.inodes_per_group as usize;
+                    let raw = layout.descriptor(replayed, group);
+                    let count = split16(&raw, 0x10, 0x30);
+                    let left = owners.directories[group];
+                    assert!(count > left);
+                    waits
+                        .directories
+                        .push([group as u64, count.into(), left.into()]);
+                }
+                continue;
             };
-            let size = usize::try_from(node.size).unwrap();
-            if size.next_multiple_of(layout.block) < end {
-                waits.cut.push((number, end));
+            let end = end_of(node, layout).max(node.size);
+            waits.cut.push([number.into(), end, next]);
+        }
+
+        // An entry that is missing would leave such a file behind.
+        let has = |list: &[u64], number: u32| list.contains(&number.into());
+        let [gone, cut] = [
+            waits.gone.iter().map(|inode| inode[0]).collect::<Vec<_>>(),
+            waits.cut.iter().map(|inode| inode[0]).collect(),
+        ];
+        for number in layout.first_inode..=layout.last_inode() {
+            let record = layout.record(replayed, number);
+            let nameless = le16(&record, 0) != 0 && le16(&record, 0x1a) == 0;
+            assert!(!nameless || has(&gone, number), "inode {number}");
+        }
+        for (&number, node) in &owners.tree.nodes {
+            let long = end_of(node, layout) > node.size.next_multiple_of(layout.block as u64);
+            assert!(!long || has(&cut, number), "inode {number}");
+        }
+
+        shared.remove(&0);
+        for (block, users) in shared {
+            let count = le32(&replayed.bytes(block as usize * layout.block, 512), 4);
+            if count > users {
+                blocks.remove(&(block as usize));
+                waits
+                    .attributes
+                    .push([block.into(), count.into(), (count - users).into()]);
             }
         }
+        waits.blocks = blocks.into_iter().collect();
 
         waits
     }
 
+    fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.cut.is_empty()
+    }
+
     /// Writes the fields that `crash.pl` reads.
     fn write(&self, line: &mut String) {
-        let gone: Vec<_> = self.gone.iter().map(u32::to_string).collect();
-        let cut = self.cut.iter();
-        let cut: Vec<_> = cut
-            .map(|(number, size)| format!("{number}:{size}"))
-            .collect();
-        for (name, inodes) in [("gone", gone), ("cut", cut)] {
-            if !inodes.is_empty() {
-                write!(line, " {name}={}", inodes.join(",")).unwrap();
-            }
-        }
+        let blocks: Vec<_> = self.blocks.iter().map(|&block| [block as u64]).collect();
+        field(line, "gone", &self.gone);
+        field(line, "cut", &self.cut);
+        field(line, "blocks", &blocks);
+        field(line, "attributes", &self.attributes);
+        field(line, "directories", &self.directories);
     }
+}
+
+/// The size that covers all blocks of an inode.
+fn end_of(node: &Node, layout: &Layout) -> u64 {
+    node.content
+        .last()
+        .map_or(0, |(logical, _)| ((logical + 1) * layout.block) as u64)
+}
+
+fn field<const N: usize>(line: &mut String, name: &str, items: &[[u64; N]]) {
+    if items.is_empty() {
+        return;
+    }
+    let items: Vec<_> = items
+        .iter()
+        .map(|item| item.map(|number| number.to_string()).join(":"))
+        .collect();
+    write!(line, " {name}={}", items.join(",")).unwrap();
 }
 
 struct Disk<'a> {
@@ -132,7 +203,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
         };
         let replayed = replayed.as_ref().unwrap_or(&ours);
         let torn = has_torn_commit(cut.image, &layout);
-        let waiting = !(waits.gone.is_empty() && waits.cut.is_empty());
+        let waiting = !waits.is_empty();
         // The tool needs a second superblock for a torn one, so it gets these
         // after our recovery alone.
         if !cut.torn {
@@ -282,7 +353,7 @@ fn for_each_trace(work: impl Fn(&str, &Trace, Sample) + Sync) {
             });
         }
         for (kind, traced, names) in TRACES {
-            for name in names {
+            for &name in names {
                 scope.spawn(move || {
                     work(
                         &format!("{kind}-{name}"),
@@ -331,8 +402,8 @@ fn disks_go_to_other_tools() {
     };
     for_each_trace(|name, trace, sample| {
         let orphans = match Layout::read(&trace.base).orphan_file {
-            Some(_) => "file",
-            None => "list",
+            Some(number) => format!("file:{number}"),
+            None => "list".into(),
         };
         let mut pool = Pool::default();
         let mut lines = String::new();

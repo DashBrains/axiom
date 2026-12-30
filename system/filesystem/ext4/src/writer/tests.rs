@@ -17,6 +17,7 @@ mod life;
 mod mistakes;
 mod orphans;
 mod places;
+mod random;
 mod recovery;
 mod rules;
 mod simulation;

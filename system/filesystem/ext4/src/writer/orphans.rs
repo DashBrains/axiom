@@ -262,7 +262,6 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// Returns true after the last one. Only Axiom's own entries are read, so
     /// one that Axiom cannot have made is damage.
     pub(super) fn read_orphans(&mut self, listing: &mut Listing) -> Result<bool, Cause> {
-        let block_size = self.reader.sb.geometry.block_size;
         for _ in 0..VISITS / INODE_VISITS {
             let next = match listing {
                 Listing::List(0) => None,
@@ -294,7 +293,7 @@ impl<D: BlockWrite> WritableVolume<D> {
                 )
                 .map_err(|error| Cause::of_read(error, damage))?;
             let nameless = file.is_nameless();
-            if check_content_change(&file, block_size).is_err()
+            if check_content_change(&file, &self.reader.sb.geometry).is_err()
                 || (!nameless && file.metadata.kind != Kind::File)
             {
                 return Err(damage);

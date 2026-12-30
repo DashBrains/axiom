@@ -36,6 +36,10 @@ fn orphans() -> Result<(), String> {
     short_orphans("file-1k")
 }
 
+fn orphan_list() -> Result<(), String> {
+    short_orphans("list-1k")
+}
+
 fn start_zero() -> Result<(), String> {
     let trace = cleanup_at_start_zero("file-1k");
 
@@ -45,7 +49,7 @@ fn start_zero() -> Result<(), String> {
 }
 
 /// Each mistake, with the scenario that must find it.
-const MISTAKES: [(Mistake, Scenario); 41] = [
+const MISTAKES: [(Mistake, Scenario); 48] = [
     (Mistake::NoFlushBeforeCommit, mix),
     (Mistake::NoFlushAfterCommit, mix),
     (Mistake::NoFlushAfterHomes, mix),
@@ -90,6 +94,14 @@ const MISTAKES: [(Mistake, Scenario); 41] = [
     (Mistake::SecondOrphanEntry, orphans),
     (Mistake::OrphanLeavesEarly, orphans),
     (Mistake::ClearFlagsWithOrphans, orphans),
+    // A list has its entries in the inodes and the superblock.
+    (Mistake::SecondOrphanEntry, orphan_list),
+    (Mistake::OrphanLeavesEarly, orphan_list),
+    (Mistake::ClearFlagsWithOrphans, orphan_list),
+    (Mistake::FreeKeptBlocks, orphans),
+    (Mistake::KeepExtentLength, orphans),
+    (Mistake::ForgetUnwritten, orphans),
+    (Mistake::RoundSizeDown, orphans),
 ];
 
 /// What the scenario says with the mistake, or `None` if it passes.
@@ -135,7 +147,7 @@ fn every_planted_mistake_is_found() {
 
 #[test]
 fn the_scenarios_pass_without_a_mistake() {
-    for scenario in [mix as Scenario, foreign, orphans, start_zero] {
+    for scenario in [mix as Scenario, foreign, orphans, orphan_list, start_zero] {
         scenario().unwrap();
     }
 }

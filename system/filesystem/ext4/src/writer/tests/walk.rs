@@ -104,6 +104,50 @@ impl Layout {
             .collect()
     }
 
+    /// The blocks of an inode, those of its extent tree, and its attributes.
+    pub(super) fn all_blocks_of(&self, image: &Image, number: u32) -> BTreeSet<usize> {
+        let record = self.record(image, number);
+        let mut blocks = BTreeSet::new();
+        if le32(&record, 0x20) & 0x80000 != 0 {
+            blocks.extend(self.blocks_of(image, number));
+            blocks.extend(self.extents(image, (number, &record)).unwrap().nodes);
+        }
+        let attributes = le32(&record, 0x68) as usize;
+        if attributes != 0 {
+            blocks.insert(attributes);
+        }
+
+        blocks
+    }
+
+    /// The inodes that wait, from the entries on the disk.
+    pub(super) fn orphans(&self, image: &Image) -> Vec<u32> {
+        if self.orphan_file.is_some() {
+            return self
+                .orphan_blocks
+                .iter()
+                .flat_map(|block| {
+                    let bytes = image.bytes(block * self.block, self.block);
+                    let entries: Vec<_> = (0..self.block / 4 - 2)
+                        .map(|place| le32(&bytes, place * 4))
+                        .collect();
+                    entries
+                })
+                .filter(|&inode| inode != 0)
+                .collect();
+        }
+
+        let mut orphans = Vec::new();
+        let mut next = le32(&image.bytes(1024, 1024), 0xe8);
+        while next != 0 {
+            assert!(!orphans.contains(&next), "inode {next} waits twice");
+            orphans.push(next);
+            next = le32(&self.record(image, next), 0x14);
+        }
+
+        orphans
+    }
+
     /// The journal's block at this byte of the volume.
     pub(super) fn log_place(&self, offset: usize) -> Option<usize> {
         self.places[offset / self.block]
@@ -138,6 +182,10 @@ impl Layout {
 
     pub(super) fn log_block(&self, image: &Image, logical: usize) -> Vec<u8> {
         image.bytes(self.journal[logical] * self.block, self.block)
+    }
+
+    pub(super) fn last_inode(&self) -> u32 {
+        u32::try_from(self.groups).unwrap() * self.inodes_per_group
     }
 
     pub(super) fn group_length(&self, group: usize) -> usize {
@@ -535,8 +583,14 @@ impl Walk<'_> {
             attributes = crc(0, &bytes);
         }
         let sectors = le32(&record, 0x1c) as usize;
+        // The flag of an inode that counts whole blocks.
+        let unit = if flags & 0x40000 == 0 {
+            layout.block / 512
+        } else {
+            1
+        };
         ensure!(
-            sectors == blocks * (layout.block / 512),
+            sectors == blocks * unit,
             "inode {number} counts {sectors} sectors for {blocks} blocks"
         );
 

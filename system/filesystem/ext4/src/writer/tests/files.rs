@@ -92,6 +92,45 @@ pub(super) fn volume(name: &str) -> Image {
     Image::new(bytes)
 }
 
+/// The volume with this name and more groups, all in one flexible group. With 1
+/// KiB blocks, 64 descriptors fill 4 blocks.
+pub(super) fn wide_volume(name: &str, groups: usize) -> Image {
+    let old = volume(name);
+    let layout = Layout::read(&old);
+    let mut bytes = old.bytes(0, old.len());
+    let blocks = layout.first + groups * layout.per_group;
+    bytes.resize(blocks * layout.block, 0);
+    let mut image = Image::new(bytes);
+    for group in layout.groups..groups {
+        // Behind the blocks that a copy of the superblock can take, so that long
+        // extents fit on both sides.
+        let free = layout.first + group * layout.per_group + layout.per_group * 5 / 8;
+        let mut raw = [0; 64];
+        for (at, block) in [(0, free), (4, free + 1), (8, free + 2)] {
+            put32(&mut raw, at, u32::try_from(block).unwrap());
+        }
+        seal_descriptor(&layout, group, &mut raw);
+        image.edit(span(layout.descriptor_at(group), 64), |bytes| {
+            bytes.copy_from_slice(&raw);
+        });
+    }
+    let more = [groups, layout.groups].map(|groups| (groups * 64).div_ceil(layout.block));
+    change_superblock(&mut image, |sb| {
+        let reserved = usize::from(le16(sb, 0xce)) + more[1] - more[0];
+        put16(sb, 0xce, u16::try_from(reserved).unwrap());
+        put32(
+            sb,
+            0,
+            u32::try_from(groups).unwrap() * layout.inodes_per_group,
+        );
+        put32(sb, 4, u32::try_from(blocks).unwrap());
+        sb[0x174] = 6;
+    });
+    settle(&mut image);
+
+    image
+}
+
 /// Computes the checksum of the superblock again.
 pub(super) fn change_superblock(image: &mut Image, change: impl FnOnce(&mut [u8])) {
     image.edit(span(1024, 1024), |sb| {
@@ -273,16 +312,34 @@ pub(super) fn plant_tree(image: &mut Image, number: u32, shape: &Shape<'_>) -> u
     let blocks: usize = shape.runs.iter().map(|run| run.length).sum();
     let end = shape.runs.last().map_or(0, |run| run.logical + run.length);
     change_record(image, number, |record| {
-        put32(record, 4, u32::try_from(end * layout.block).unwrap());
+        put_split32(record, [4, 0x6c], (end * layout.block) as u64);
         let attributes = usize::from(le32(record, 0x68) != 0);
-        let sectors = (blocks + used + attributes) * layout.block / 512;
-        put32(record, 0x1c, u32::try_from(sectors).unwrap());
+        put_blocks(record, blocks + used + attributes, &layout);
         record[0x28..0x64].fill(0);
         node(&mut record[0x28..0x64], [entries.len(), 4], shape.depth);
         record[0x34..0x34 + entries.len() * 12].copy_from_slice(entries.as_flattened());
     });
 
     used
+}
+
+/// The flag of an inode that counts whole blocks and not sectors.
+pub(super) const HUGE: u32 = 0x40000;
+
+fn put_blocks(record: &mut [u8], blocks: usize, layout: &Layout) {
+    let unit = if le32(record, 0x20) & HUGE == 0 {
+        layout.block / 512
+    } else {
+        1
+    };
+    put32(record, 0x1c, u32::try_from(blocks * unit).unwrap());
+}
+
+/// Writes the two 32-bit halves of a field.
+fn put_split32(record: &mut [u8], [low, high]: [usize; 2], value: u64) {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    record[low..low + 4].copy_from_slice(&[a, b, c, d]);
+    record[high..high + 4].copy_from_slice(&[e, f, g, h]);
 }
 
 /// Writes the head of a node with this number of entries and room.
@@ -436,13 +493,51 @@ pub(super) struct Plant<'a> {
     /// The type and permission bits.
     pub(super) mode: u16,
     pub(super) depth: u16,
-    /// The logical blocks that exist, those of a leaf in a slice. A block
-    /// number with [`UNWRITTEN`] has an unwritten extent.
-    pub(super) leaves: &'a [&'a [usize]],
+    /// The extents, those of a leaf in a slice.
+    pub(super) leaves: &'a [&'a [Piece]],
     pub(super) attributes: Attributes,
 }
 
-pub(super) const UNWRITTEN: usize = 1 << 40;
+/// One extent of a file, before it has a place on the disk.
+#[derive(Clone, Copy)]
+pub(super) struct Piece {
+    pub(super) logical: usize,
+    pub(super) length: usize,
+    unwritten: bool,
+    /// The blocks in front of the border of two groups, if the volume has a free
+    /// one.
+    border: Option<usize>,
+}
+
+/// One written block.
+pub(super) const fn one(logical: usize) -> Piece {
+    Piece {
+        logical,
+        length: 1,
+        unwritten: false,
+        border: None,
+    }
+}
+
+impl Piece {
+    pub(super) const fn unwritten(self) -> Self {
+        Self {
+            unwritten: true,
+            ..self
+        }
+    }
+
+    pub(super) const fn long(self, length: usize) -> Self {
+        Self { length, ..self }
+    }
+
+    pub(super) const fn over_border(self, front: usize) -> Self {
+        Self {
+            border: Some(front),
+            ..self
+        }
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Attributes {
@@ -457,20 +552,24 @@ const LINK: u16 = 0o120_777;
 const PIPE: u16 = 0o010_644;
 
 /// Leaves with one block each. Every third is unwritten, and there are holes.
-fn leaves(count: usize) -> Vec<[usize; 1]> {
+fn leaves(count: usize) -> Vec<[Piece; 1]> {
     (0..count)
         .map(|index| {
-            let kind = if index % 3 == 1 { UNWRITTEN } else { 0 };
-            [(index * 2) | kind]
+            let piece = one(index * 2);
+            [if index % 3 == 1 {
+                piece.unwritten()
+            } else {
+                piece
+            }]
         })
         .collect()
 }
 
 /// The names in `lost+found` of [`orphan_volume`].
-pub(super) const PLANTED: [&str; 24] = [
+pub(super) const PLANTED: [&str; 27] = [
     "flat", "one", "two", "three", "cut0", "cut1", "cut2", "cut3", "both0", "both1", "both2",
     "both3", "alone", "share1", "share2", "share3", "share4", "empty", "dir", "link", "inline",
-    "pipe", "twice", "tail",
+    "pipe", "twice", "tail", "long0", "long1", "big",
 ];
 
 /// The volume with files for every kind of orphan, all in `lost+found`.
@@ -484,10 +583,28 @@ pub(super) fn orphan_volume(name: &str) -> Image {
 
     let mut image = volume(name);
     let many = leaves(17);
-    let many: Vec<&[usize]> = many.iter().map(|leaf| &leaf[..]).collect();
-    let small: [&[usize]; 1] = [&[0, 1, 5, UNWRITTEN | 7]];
-    let few: [&[usize]; 3] = [&[0, 1, 4], &[UNWRITTEN | 9, 11], &[12, 13, UNWRITTEN | 20]];
-    let shape = |name: &str| -> (u16, &[&[usize]]) {
+    let many: Vec<&[Piece]> = many.iter().map(|leaf| &leaf[..]).collect();
+    let small: [&[Piece]; 1] = [&[one(0), one(1), one(5), one(7).unwritten()]];
+    let few: [&[Piece]; 3] = [
+        &[one(0), one(1), one(4)],
+        &[one(9).unwritten(), one(11)],
+        &[one(12), one(13), one(20).unwritten()],
+    ];
+    let first: [&[Piece]; 1] = [&[one(0)]];
+    let flat: [&[Piece]; 1] = [&[
+        one(0).long(4),
+        one(6).long(4).unwritten().over_border(1),
+        one(12).long(3),
+    ]];
+    let long: [&[Piece]; 3] = [
+        &[one(0).long(4)],
+        &[one(5).long(4).unwritten()],
+        &[one(10).long(2)],
+    ];
+    // The last bytes lie behind 4 GiB.
+    let far = (5 << 30) / Layout::read(&image).block;
+    let big: [&[Piece]; 1] = [&[one(0), one(far).long(3)]];
+    let shape = |name: &str| -> (u16, &[&[Piece]]) {
         match name {
             "one" | "cut1" | "both1" => (1, &few),
             "two" | "cut2" => (2, &many),
@@ -495,7 +612,10 @@ pub(super) fn orphan_volume(name: &str) -> Image {
             "both2" => (2, &few),
             "both3" => (3, &few),
             "empty" | "alone" | "inline" | "pipe" => (0, &[]),
-            "dir" | "link" | "share1" | "share2" | "share3" | "share4" => (0, &[&[0]]),
+            "dir" | "link" | "share1" | "share2" | "share3" | "share4" => (0, &first),
+            "long0" => (0, &flat),
+            "long1" => (1, &long),
+            "big" => (0, &big),
             _ => (0, &small),
         }
     };
@@ -574,8 +694,9 @@ pub(super) fn plant(image: &mut Image, plants: &[Plant<'_>]) {
         let index = (number - 1) % layout.inodes_per_group;
         (index / 16, number % 7, *number)
     });
-    // Neighbors in this order lie far apart.
     let mut free: Vec<usize> = free_blocks(image);
+    let mut long = place_long(&layout, &mut free, plants);
+    // Neighbors in this order lie far apart.
     let count = free.len();
     let step = (count / 5..).find(|step| gcd(*step, count) == 1).unwrap();
     free = (0..count).map(|index| free[index * step % count]).collect();
@@ -595,6 +716,9 @@ pub(super) fn plant(image: &mut Image, plants: &[Plant<'_>]) {
                 record[0x28..0x34].fill(0);
                 record[0x28..0x2d].copy_from_slice(b"there");
             }
+            if plant.name == "long1" {
+                put32(record, 0x20, 0x80000 | HUGE);
+            }
             if plant.name == "pipe" {
                 put32(record, 0x20, 0);
                 record[0x28..0x34].fill(0);
@@ -610,18 +734,22 @@ pub(super) fn plant(image: &mut Image, plants: &[Plant<'_>]) {
             let block = u32::try_from(*block).unwrap();
             change_record(image, number, |record| {
                 put32(record, 0x68, block);
-                put32(record, 0x1c, u32::try_from(layout.block / 512).unwrap());
+                put_blocks(record, 1, &layout);
             });
         }
         let runs: Vec<_> = plant
             .leaves
             .iter()
             .flat_map(|leaf| *leaf)
-            .map(|&logical| Extent {
-                logical: logical % UNWRITTEN,
-                physical: free.next().unwrap(),
-                length: 1,
-                unwritten: logical >= UNWRITTEN,
+            .map(|piece| Extent {
+                logical: piece.logical,
+                physical: if piece.length == 1 {
+                    free.next().unwrap()
+                } else {
+                    long.next().unwrap()
+                },
+                length: piece.length,
+                unwritten: piece.unwritten,
             })
             .collect();
         if !runs.is_empty() {
@@ -636,6 +764,41 @@ pub(super) fn plant(image: &mut Image, plants: &[Plant<'_>]) {
         put16(record, 0x1a, links);
     });
     settle(image);
+}
+
+/// Takes the places of all extents with several blocks, in the order of the
+/// plants. Those over a border come first, because there are few free ones.
+fn place_long(
+    layout: &Layout,
+    free: &mut Vec<usize>,
+    plants: &[Plant<'_>],
+) -> impl Iterator<Item = usize> + use<> {
+    let pieces: Vec<Piece> = plants
+        .iter()
+        .flat_map(|plant| plant.leaves.iter().copied().flatten().copied())
+        .filter(|piece| piece.length > 1)
+        .collect();
+    let mut places = vec![0; pieces.len()];
+    for wanted in [true, false] {
+        for (place, piece) in places.iter_mut().zip(&pieces) {
+            if piece.border.is_some() != wanted {
+                continue;
+            }
+            let length = piece.length;
+            let fits = |&at: &usize| free[at..].get(length - 1) == Some(&(free[at] + length - 1));
+            let borders = piece.border.and_then(|front| {
+                (1..layout.groups)
+                    .map(|group| layout.first + group * layout.per_group - front)
+                    .filter_map(|start| free.binary_search(&start).ok())
+                    .find(fits)
+            });
+            let at = borders.or_else(|| (0..free.len()).find(fits)).unwrap();
+            *place = free[at];
+            free.drain(at..at + length);
+        }
+    }
+
+    places.into_iter()
 }
 
 fn plant_runs(

@@ -10,8 +10,11 @@ use super::super::volume::{Progress, Scope};
 use super::audit::audit;
 use super::bytes::{le32, put_be};
 use super::cuts::Plan;
-use super::disk::span;
-use super::files::{orphan_volume, seal_record};
+use super::disk::{Image, span};
+use super::files::{
+    Attributes, Extent, Plant, Shape, free_blocks, number_of, orphan_volume, plant, plant_tree,
+    seal_record, settle, wide_volume,
+};
 use super::journal;
 use super::life::{Life, Trace};
 use super::recovery::{Checker, Counts, Depth};
@@ -21,22 +24,26 @@ use crate::InodeId;
 
 /// How often a trace makes its steps durable.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Pace {
+pub(super) enum Pace {
     /// After each step, so that every cut finds the work half done.
     EachStep,
     /// At random, with checkpoints, so that steps share transactions.
     Mixed,
 }
 
-struct Script {
-    life: Life,
+pub(super) struct Script {
+    pub(super) life: Life,
     pace: Pace,
     scribbled: usize,
 }
 
 impl Script {
     fn new(name: &str, (pace, stream): (Pace, u64)) -> Self {
-        let mut life = Life::new(orphan_volume(name), stream);
+        Self::on(orphan_volume(name), (pace, stream))
+    }
+
+    pub(super) fn on(image: Image, (pace, stream): (Pace, u64)) -> Self {
+        let mut life = Life::new(image, stream);
         life.open().unwrap();
 
         Self {
@@ -48,7 +55,7 @@ impl Script {
 
     /// Follows every step. The new bytes in freed blocks show each block that
     /// is used too early.
-    fn pause(&mut self) {
+    pub(super) fn pause(&mut self) {
         self.scribbled += self.life.scribble(2);
         let durable = match self.pace {
             Pace::EachStep => true,
@@ -64,14 +71,14 @@ impl Script {
         self.scribbled += self.life.scribble(2);
     }
 
-    fn unlink(&mut self, name: &str, usage: Usage) -> InodeId {
+    pub(super) fn unlink(&mut self, name: &str, usage: Usage) -> InodeId {
         let id = self.life.unlink(name, usage).unwrap();
         self.pause();
 
         id
     }
 
-    fn release(&mut self, id: InodeId) {
+    pub(super) fn release(&mut self, id: InodeId) {
         while self.life.release(id).unwrap() == Progress::More {
             self.pause();
         }
@@ -88,6 +95,19 @@ impl Script {
         self.pause();
     }
 
+    pub(super) fn shorten_to(&mut self, id: InodeId, size: usize) {
+        self.life.shorten_to(id, size as u64).unwrap();
+        self.pause();
+    }
+
+    /// Shortens to an end inside a block, with this many whole blocks before it.
+    fn cut_inside(&mut self, name: &str, blocks: usize) {
+        let id = self.life.planted(name);
+        let size = blocks * self.life.layout().block + 100;
+        self.shorten_to(id, size);
+        self.finish(id);
+    }
+
     fn finish(&mut self, id: InodeId) {
         while self.life.go_on(id).unwrap() == Progress::More {
             self.pause();
@@ -101,7 +121,7 @@ impl Script {
         self.finish(id);
     }
 
-    fn remount(&mut self) {
+    pub(super) fn remount(&mut self) {
         self.life.unmount().unwrap();
         self.life.open().unwrap();
     }
@@ -135,9 +155,22 @@ fn kinds(name: &str) -> Trace {
 
 fn shortenings(name: &str) -> Trace {
     let mut script = Script::new(name, (Pace::EachStep, 92));
-    // Into an extent, behind a hole, to nothing, and to the same blocks.
+    // Behind an extent, into the hole before one, and to nothing.
     for (name, blocks) in [("cut0", 6), ("cut1", 4), ("cut2", 3), ("cut3", 0)] {
         script.cut(name, blocks);
+    }
+    // Into an unwritten extent behind the border of its groups, again in front
+    // of that border, and into a written one.
+    for blocks in [7, 6, 1] {
+        script.cut_inside("long0", blocks);
+    }
+    for blocks in [6, 2] {
+        script.cut_inside("long1", blocks);
+    }
+    // Into the last extent, then below 4 GiB into the hole.
+    let block = script.life.layout().block;
+    for blocks in [(5 << 30) / block + 1, (1 << 30) / block] {
+        script.cut_inside("big", blocks);
     }
     script.life.unmount().unwrap();
 
@@ -150,6 +183,14 @@ fn both(name: &str) -> Trace {
     for (name, blocks) in [("both0", 1), ("both1", 2), ("both2", 5), ("both3", 1)] {
         let id = script.life.planted(name);
         script.shorten(id, blocks);
+        assert_eq!(script.unlink(name, Usage::InUse), id);
+        script.finish(id);
+        script.release(id);
+    }
+    for (name, blocks) in [("long0", 7), ("long1", 2)] {
+        script.cut_inside(name, blocks);
+        let id = script.life.planted(name);
+        script.shorten_to(id, script.life.layout().block + 1);
         assert_eq!(script.unlink(name, Usage::InUse), id);
         script.finish(id);
         script.release(id);
@@ -200,6 +241,9 @@ pub(super) fn short_orphans(name: &str) -> Result<(), String> {
     script.life.scribble(4);
     script.pause();
     script.cut("cut2", 0);
+    for blocks in [7, 1] {
+        script.cut_inside("long0", blocks);
+    }
     for name in ["share1", "dir", "both1"] {
         let id = script.life.planted(name);
         if name == "both1" {
@@ -272,11 +316,84 @@ fn finish(life: &Life) -> Trace {
     life.trace()
 }
 
+/// One step takes blocks from 16 groups at most. The first extent of this file
+/// lies over a border, and the step ends in the middle of it.
+fn wide(name: &str) -> Trace {
+    let mut image = wide_volume(name, 20);
+    plant(
+        &mut image,
+        &[Plant {
+            name: "wide",
+            mode: 0o100_644,
+            depth: 0,
+            leaves: &[],
+            attributes: Attributes::None,
+        }],
+    );
+    let layout = Layout::read(&image);
+    let free = free_blocks(&image);
+    let border = layout.first + 18 * layout.per_group;
+    let mut runs = vec![Extent {
+        logical: 0,
+        physical: border - 6,
+        length: 10,
+        unwritten: true,
+    }];
+    // The groups of the first extent come last.
+    let groups = (0..layout.groups).filter(|group| ![17, 18].contains(group));
+    let places: Vec<usize> = groups
+        .filter_map(|group| {
+            let start = layout.first + group * layout.per_group;
+            let mut own = free.iter().copied();
+            own.find(|block| (start..start + layout.per_group).contains(block))
+        })
+        .collect();
+    runs.extend(
+        (12..)
+            .zip(&places[..14])
+            .map(|(logical, &physical)| Extent {
+                logical,
+                physical,
+                length: 1,
+                unwritten: false,
+            }),
+    );
+    let number = number_of(&image, "lost+found/wide");
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: runs.len(),
+        fanout: 1,
+        depth: 1,
+        free: &[border - 10],
+    };
+    plant_tree(&mut image, number, &shape);
+    settle(&mut image);
+
+    let mut script = Script::on(image.flatten(), (Pace::EachStep, 102));
+    let id = script.life.planted("wide");
+    script.shorten_to(id, 3 * layout.block + 1);
+    let before = script.life.volume.as_ref().unwrap().stats().free_blocks;
+    assert_eq!(script.life.go_on(id), Ok(Progress::More));
+    let after = script.life.volume.as_ref().unwrap().stats().free_blocks;
+    // 14 single blocks, and those of the extent behind the border.
+    assert_eq!(after - before, 14 + 4);
+    script.pause();
+    script.finish(id);
+    script.life.unmount().unwrap();
+
+    script.life.trace()
+}
+
 /// Leaves one file of each kind waiting.
 pub(super) fn waiting_files(life: &mut Life) {
     for (name, blocks) in [("cut1", 1), ("cut2", 0), ("both0", 0)] {
         let id = life.planted(name);
         life.shorten(id, blocks).unwrap();
+    }
+    let block = life.layout().block as u64;
+    for (name, blocks) in [("long0", 7), ("long1", 1)] {
+        life.shorten_to(life.planted(name), blocks * block + 100)
+            .unwrap();
     }
     for name in ["both0", "three", "alone", "share1", "dir", "link", "pipe"] {
         life.unlink(name, Usage::Unused).unwrap();
@@ -286,19 +403,20 @@ pub(super) fn waiting_files(life: &mut Life) {
 pub(super) type Traced = fn(&str) -> Trace;
 
 /// Each trace on volumes with both forms of orphans, and both block sizes for
-/// each form.
-pub(super) const TRACES: [(&str, Traced, [&str; 2]); 7] = [
-    ("removals", removals, ["list-1k", "file-4k"]),
-    ("shortenings", shortenings, ["list-4k", "file-1k"]),
-    ("both", both, ["list-1k", "file-4k"]),
-    ("unmounts", unmounts, ["list-4k", "file-1k"]),
-    ("cleanup", cleanup, ["list-1k", "file-4k"]),
-    ("kinds", kinds, ["list-1k", "file-4k"]),
+/// each form. The form does not matter for the last one.
+pub(super) const TRACES: [(&str, Traced, &[&str]); 8] = [
+    ("removals", removals, &["list-1k", "file-4k"]),
+    ("shortenings", shortenings, &["list-4k", "file-1k"]),
+    ("both", both, &["list-1k", "file-4k"]),
+    ("unmounts", unmounts, &["list-4k", "file-1k"]),
+    ("cleanup", cleanup, &["list-1k", "file-4k"]),
+    ("kinds", kinds, &["list-1k", "file-4k"]),
     (
         "cleanup-at-start-zero",
         cleanup_at_start_zero,
-        ["list-4k", "file-1k"],
+        &["list-4k", "file-1k"],
     ),
+    ("wide", wide, &["list-4k"]),
 ];
 
 pub(super) fn legal(trace: &Trace, plan: Plan) -> Result<Counts, String> {
@@ -390,6 +508,11 @@ fn a_mount_finishes_orphans_with_an_empty_journal_and_a_list() {
 #[test]
 fn a_mount_finishes_orphans_with_an_empty_journal_and_an_orphan_file() {
     every_cut_is_legal(6, 1);
+}
+
+#[test]
+fn a_step_that_ends_inside_an_extent_can_be_cut() {
+    every_cut_is_legal(7, 0);
 }
 
 /// Bytes of a file wait for a commit. Blocks that can have an image in the log

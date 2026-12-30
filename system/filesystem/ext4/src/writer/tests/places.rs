@@ -7,11 +7,10 @@ use super::super::volume::{Progress, Scope};
 use super::super::{OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put_split, put16, put32};
 use super::cuts::Plan;
-use super::damage::wide_volume;
 use super::disk::{Drive, Image, span};
 use super::files::{
     add_files, change_record, change_superblock, empty_file, number_of, orphan_volume,
-    seal_descriptor, seal_record, shrink_orphan_file, volume,
+    seal_descriptor, seal_record, shrink_orphan_file, volume, wide_volume,
 };
 use super::life::{Life, open};
 use super::recovery::{Checker, Depth};
@@ -378,7 +377,7 @@ fn a_file_without_a_name_is_hidden_until_it_waits() {
 /// A volume in use with a list of this many files without a name.
 fn long_list(count: u32) -> Image {
     const FIRST_GROUP: u32 = 20;
-    let mut life = Life::new(wide_volume(), 106);
+    let mut life = Life::new(wide_volume("file-1k", 64), 106);
     life.open().unwrap();
     let mut image = life.drive.image().flatten();
     let layout = Layout::read(&image);
