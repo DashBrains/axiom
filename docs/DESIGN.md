@@ -127,6 +127,10 @@ which address space runs, when its frames can be reclaimed, and how a syscall
 validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
+The x86-64 interrupt design takes its routing from copied ACPI tables.
+The host-tested parser is in place. Firmware copying and the switch to
+APIC interrupts are later steps. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
+
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
 architecture-local entry, serial, and exception code on QEMU. Shared
 initialization begins once the ARM64 adapter supplies the memory map and

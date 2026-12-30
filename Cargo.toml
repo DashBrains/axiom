@@ -6,6 +6,7 @@ members = [
     "drivers/storage/virtio-blk",
     "drivers/virtio/core",
     "kernel",
+    "kernel/acpi-tables",
     "kernel/boot-handoff",
     "kernel/cmos-rtc",
     "kernel/handle-table",

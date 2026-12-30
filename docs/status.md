@@ -43,14 +43,66 @@ Local checks with the pinned toolchain, QEMU 11.1.2, and macOS bash 3.2.57:
   serial. Two fresh earlier `tools/build-image.sh --release` builds produced
   identical 903,792-byte archives with SHA-256
   `ec4a96d34c822993ab25fc342d1bb19e9c0f3c6a7c9e9b49155861338a83b9ab`.
+- After merging the ACPI table parser, layout, formatting, workspace Clippy,
+  and the host tests of the display, decoder, and ACPI crates passed. So did
+  `tools/test-serial.sh boot panic framebuffer-panic framebuffer-boot`.
+- The interactive smoke test passed on the release image with
+  `tools/run-qemu.sh --release --internet`. It covered the shell, the disk,
+  DNS, HTTP, HTTPS, a refused and a timed-out connection, and `reboot`.
 
 Display ownership transfer is future work. The renderer accepts direct
 RGB, BGR, and 8-bit grayscale layouts from 240 × 80 through 4096 × 2160
 pixels. The pinned UEFI loader rejects bitmask and blit-only GOP modes
-before handing control to the kernel. Real hardware, the Ubuntu 24.04
-container checks, and interactive smoke tests remain unverified. The next
-milestone, ABI version notes and user-copy rules, has not started on this
-branch.
+before handing control to the kernel. Real hardware and the release QEMU
+cases on Ubuntu 24.04 remain unverified. CI runs the checks, Miri, and the
+debug QEMU cases on Ubuntu 24.04. The next milestone, ABI version notes and
+user-copy rules, has not started on this branch.
+
+## M38 x86-64 platform, part 1
+
+Complete. The host-tested `acpi-tables` library validates byte slices for
+RSDP, XSDT, MADT, FADT, and MCFG. It selects the first readable header for
+each signature, routes ISA sources to a controller and pin, and reports a
+usable power-management timer port when the FADT describes one. The
+[x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md) defines these rules. The library uses no allocation, unsafe code, or
+dependencies.
+
+- `kernel/acpi-tables/` owns the parser and its tests. `Cargo.toml` and
+  `Cargo.lock` register the library. `tools/check-layout.sh` admits the
+  crate and checks that APIC symbols stay out of common kernel code.
+- `README.md` and `docs/ARCHITECTURE.md` describe the crate's location.
+  `docs/DESIGN.md` describes the planned boot integration. The accepted
+  interrupt design and its entry in `docs/adr/README.md` record the choice.
+- The parser validates the 20-byte legacy RSDP before the caller copies
+  the extended length. Each later copy must preserve the validated prefix,
+  and the full copy must match its declared length.
+- Routing checks the inclusive pin limit, 32-bit range ends, and overlapping
+  controller ranges. Bus-conforming override flags resolve to active high
+  and edge while retaining the override's global interrupt number.
+- A timer port outside the allowed range is unusable. An unusable extended
+  port permits fallback to a usable legacy port.
+
+Local checks on Apple silicon macOS with bash 3.2.57 and the pinned toolchain:
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `cargo clippy -p acpi-tables --all-targets -- -D warnings` passed.
+- `cargo metadata` and `cargo deny check` passed.
+- `cargo test -p acpi-tables` passed 29 host tests. The tests use the
+  byte-identical captures from QEMU 8.2.2 and 11.1.2 and reject each
+  proper prefix of each capture. Tests also cover cuts with repaired lengths
+  and checksums, and the exact 220-byte FADT extended timer boundary.
+- Seventeen mutations each failed a focused `cargo test -p acpi-tables` run.
+  The tests caught omissions of both RSDP checksums and each of the four
+  table checksums, a zero-length MADT entry, a discarded override or one of
+  its fields, and selection of a legacy port over a usable extended port.
+  They also caught 2-byte controller alignment, a 220-byte FADT rejected by
+  the extended timer check, selection of the first controller regardless of
+  the interrupt, overlapping routes, and exclusion of the last pin. The
+  parser was restored and the host tests passed again.
+
+CI runs the full gate, including QEMU. No boot code calls the library yet.
+Firmware copying and boot integration have not started. The host tests exercise COM1 controller and pin
+selection. The interrupt cutover adds and tests the register entry builder.
 
 ## M31 ARM64 boot canary
 

@@ -417,6 +417,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/arch/aarch64/         EL1 entry, PL011, vector table, and QEMU test exit
   loader/                   ARM64 UEFI application with a host-tested loader core
   boot-handoff/             loader-to-kernel record
+  acpi-tables/              no_std ACPI table validation and decoding (host-tested)
   src/boot/                 boot data and initialization order
   src/memory/               frames, kernel paging, heap
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
