@@ -9,7 +9,8 @@
 #           tests, release image build, no vector registers in the kernel,
 #           third-party notices (cargo-about)
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
-#           ext4 volumes with their hashes
+#           ext4 volumes with their hashes, and let e2fsck recover the disks of
+#           the ext4 crash tests
 #   miri    the host tests of the VirtIO drivers and the program heap under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 #   qemu-release  the same cases against release builds; not part of `all`

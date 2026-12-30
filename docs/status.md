@@ -1,5 +1,80 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 2
+
+Complete. A private writer in the `ext4` crate commits, checkpoints and
+recovers. It opens a volume that is clean or that Axiom left behind, replays
+the journal, and takes over a clean volume of another system. It changes
+modes, owners and times. A change goes to the journal first, and `sync` makes
+it durable with two flushes. A failed write or flush freezes the volume until
+the next mount, and reads go on. The writer cannot create, write or remove
+files, and no program can use it.
+
+The tests cut the power at every write and flush of a mix of 200 calls on
+four volumes, with 1 KiB and 4 KiB blocks and with both forms of the orphan
+list. At each cut they lose, keep, reorder and tear the writes that no flush
+covers. They recover every disk, cut many recoveries again, and compare the
+files with a model. The mix checks 2,794 different disks and 1,710 disks with a
+planted older journal. 388 recoveries were cut again, which gave 10,205 more
+disks. Each request of a recovery also fails once, in 2,544 runs that gave
+9,462 disks. A walk with its own parser counts every block, link and free bit.
+
+- `system/filesystem/ext4/src/writer.rs` and `src/writer/` hold the changed
+  blocks, the log, the superblock, the opening of a volume, and the changes.
+  `src/journal/encode.rs` builds the journal records.
+- `src/mistake.rs` names 27 mistakes that only the test build can plant. Each
+  one makes a crash test fail.
+- `src/writer/tests/` holds the crash device, the model, the walk, the journal
+  reader, and the tests. The other system in them is written from the format.
+- The files of the recovery planner now return the journal's identity and block
+  numbers to the writer. `cache.rs`, `inode.rs`, `superblock.rs` and
+  `volume.rs` gained small helpers.
+- `tools/mkext4/fixtures/` builds the four volumes with `mke2fs` and
+  `debugfs`. They and their file lists add 128,106 bytes. `crash.pl` and
+  `tools/ext4-images.sh` give the disks of the crash tests to `e2fsck`.
+- The architecture, design, development and invariant documents describe the
+  writer. Invariants V21 to V26 are new.
+- No dependency was added.
+
+Decisions:
+
+- A commit without changed blocks writes nothing. Axiom's recovery refuses a
+  commit block without images, so an empty transaction would make the volume
+  unusable for the next mount.
+- `sync` without a change sends no flush, because every other write of the
+  writer is already flushed.
+- A volume with an orphan of either form is refused. All checks and allocations
+  of a mount come before its first write. The root directory is checked as it
+  will be after the replay.
+- One step of a mount reads at most 64 blocks, also of a large orphan file. The
+  extent tree of the journal can have at most 60 blocks.
+- `e2fsck` stops at a commit block that is torn across sectors and prints that
+  its transaction was corrupt. The files are right, because `sync` had not
+  returned. The test accepts this line only for that kind of disk.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 200 tests, 111 of them in the library
+  of `ext4`. The simulation takes 13 seconds in a debug build.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `perl -c tools/mkext4/fixtures/crash.pl` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` got
+  3,014 disks of the crash tests, before and after Axiom's recovery, and the
+  files of each one were right.
+- Each check of the writer was removed once in a copy. A test failed for 141 of
+  147 removals. The other six change no guarantee.
+
+Known limits: `e2fsck` is the only other implementation that read these disks,
+and no disk went through a Linux mount. The device of the tests is a model, so
+no real drive lost power. Tests with random sequences of calls and with file
+data belong to the operations that are not built yet. Hosted CI remains
+pending. The next step, freeing blocks and inodes and finishing orphans, is not
+started.
+
 ## M35 messages, step 1
 
 Complete. ABI 1.5 adds `channel_create`, `channel_send`,

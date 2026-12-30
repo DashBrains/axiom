@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compare mkext4 images with e2fsprogs, or build the committed volumes of the
-# ext4 tests with "make". Compatible with bash 3.2.
+# Compare mkext4 images with e2fsprogs, and let e2fsck recover the disks of the
+# ext4 crash tests. Or build the committed volumes of the ext4 tests with "make".
+# Compatible with bash 3.2.
 set -euo pipefail
 export LC_ALL=C TZ=UTC
 
@@ -335,6 +336,36 @@ make_fixtures() {
     trap - EXIT
 }
 
+# The tests write the disks, e2fsck repairs them, and the tests look at the
+# files again.
+check_crashes() {
+    local host="$1" crash="$2" recipe="$repo_root/tools/mkext4/fixtures/crash.pl"
+    mkdir -- "$crash"
+    crash_test "$crash" disks_go_to_other_tools
+    if [[ "$host" == Darwin ]]; then
+        docker run --rm --init --platform linux/amd64 \
+            --mount "type=bind,source=$crash,target=/crash" \
+            --mount "type=bind,source=$recipe,target=/crash.pl,readonly" \
+            --workdir /crash "$fixture_image" perl /crash.pl
+    else
+        (cd "$crash" && perl "$recipe")
+    fi
+    crash_test "$crash" other_tools_find_the_same_files
+    rm -rf -- "$crash"
+}
+
+crash_test() {
+    local crash="$1" name="$2" log="$1.log"
+    AXIOM_EXT4_CRASH_DIR="$crash" cargo test --locked --quiet -p ext4 --lib -- \
+        --exact "writer::tests::tools::$name" >"$log" 2>&1 || {
+        cat "$log" >&2
+        fail "the crash test $name failed"
+    }
+    # A renamed test would run nothing and pass.
+    grep -q '^test result: ok. 1 passed' "$log" || fail "there is no crash test $name"
+    rm -- "$log"
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
@@ -363,6 +394,7 @@ esac
 mkdir -p target
 work="$(mktemp -d "$repo_root/target/ext4.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
+check_crashes "$host" "$work/crash"
 for size in 1024 2048 4096; do
     for set_name in empty tree names attributes sparse groups; do
         image="$work/$set_name-$size"

@@ -385,7 +385,8 @@ every `qemu-test`/`test-*` kernel feature (read from
 kernel`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
 kernel it built (no vector registers), and `tools/notices.sh` (needs
 cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
-and 4 KiB block sizes and the hashes of the committed ext4 volumes.
+and 4 KiB block sizes and the hashes of the committed ext4 volumes, and lets
+`e2fsck` recover the disks of the ext4 crash tests.
 `tools/ci.sh miri` runs the host tests of the VirtIO drivers and of the heap of
 the programs under Miri, with smaller sizes under `cfg(miri)`:
 the ring-wrap tests go around the ring a few hundred times instead of past
@@ -475,7 +476,7 @@ system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capabi
 drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
-system/filesystem/ext4/     no_std read-only ext4 reader (host-tested)
+system/filesystem/ext4/     no_std ext4 reader and private writer (host-tested)
 drivers/display/boot-text/  no_std bounded ASCII text renderer for framebuffer diagnostics
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
