@@ -1,5 +1,6 @@
-//! Version 2.0 of the counting service. A client negotiates with
-//! [`Hello`] and uses one outstanding [`Count`] or [`CountMemory`] request.
+//! Versions 2.0 and 2.1 of the counting service. A client negotiates with
+//! [`Hello`] and uses one outstanding request. Version 2.0 offers [`Count`],
+//! and 2.1 adds [`CountMemory`].
 //! The service answers in order and drops a client whose reply queue is
 //! full. A peer close prevents delivery; it cannot undo a read in progress.
 
@@ -18,11 +19,15 @@ pub use wire::{
 pub const MAX_MESSAGE: usize = abi::channel::MAX_BYTES;
 const MAX_HANDLES: usize = abi::channel::MAX_HANDLES;
 
-pub const VERSION: Version = Version {
+/// The protocol version a file-only client proposes.
+pub const FILE_VERSION: Version = Version {
     protocol: wire::WORD_COUNT,
     major: 2,
     minor: 0,
 };
+
+/// The latest version the service offers.
+pub const VERSION: Version = CountMemory::VERSION;
 
 const RETIRED_CONNECT: u8 = 2;
 const COUNT: u8 = 1;
@@ -107,6 +112,12 @@ record! {
 }
 
 impl CountMemory {
+    /// The minimum version for this operation.
+    pub const VERSION: Version = Version {
+        minor: 1,
+        ..FILE_VERSION
+    };
+
     pub const HANDLES: usize = 1;
     pub const MAX_LENGTH: u64 = 1024 * 1024;
     pub const SIZE: usize = wire::REQUEST_HEADER + <Self as Field>::MAX;

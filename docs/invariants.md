@@ -330,8 +330,8 @@ cited below.
   spaces which can hold references to other objects cannot travel in grants.
   A delegated handle
   is valid only in its destination table. Checked by the `handle-table` host
-  tests and the `user-negative`, `process`, `handles`, and `mem-negative`
-  cases.
+  tests and the `user-negative`, `process`, `handles`, `mem-negative`, and
+  `shm-negative` cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
@@ -357,14 +357,14 @@ the `abi`/`handle-table` host tests check these rules.
   - Only pages inside the window are ever mapped `USER_ACCESSIBLE`. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - `abi::user::range` is the single overflow-safe window check.
-- **U2 — W^X for user pages.** User code pages are present, user, and
-  executable, but not writable. Read-only pages (ELF rodata) are neither
-  writable nor executable. User data and stack pages are writable and
-  no-execute. No user page is both writable and executable. `address_space_map`
-  refuses write with execute, and no call changes the permissions of a mapping
-  yet. Two mappings of one object can differ, so a program with `EXECUTE` and
-  `WRITE` on an object can write a page through one and run it through the
-  other. The page below every user stack is reserved, so nothing is ever mapped
+- **U2 — W^X holds for each user mapping.** User code pages are present,
+  user, and executable, with no write permission. Read-only ELF data has
+  neither write nor execute permission. User data and stack pages allow
+  writes and disallow execution. `address_space_map` refuses write with
+  execute in one mapping. Two mappings of the same object can have
+  different permissions. A program that maps a received object for
+  execution runs what the holder of a writable mapping writes to those
+  frames. The page below every user stack is reserved, so nothing is mapped
   there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
   frame of a memory object, and copies the program into those of a segment,
@@ -768,8 +768,8 @@ on 20,000 damaged ones.
 ## Channels
 
 Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
-`message-queue` and `abi` host tests and the `ipc`, `services`, and
-`service` QEMU cases check these rules.
+`message-queue` and `abi` host tests and the `ipc`, `services`, `service`,
+`shm`, and `shm-negative` QEMU cases check these rules.
 
 - **X1 — Endpoints never keep each other alive, and nothing keeps itself
   alive.**
@@ -841,6 +841,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   Registration and the check share the object lock. The scheduler keeps a
   wake that arrives between unlocking and parking. Each retry checks the
   saved entries against the current table and uses the original deadline.
+  The `shm`, `shm-negative`, and `user-copy` cases exercise this rule.
 
 ## Programs and user spawn
 

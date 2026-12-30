@@ -55,7 +55,38 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   ownership, registration before readiness, waking both writers, and
   deadline handling.
 - Full local suites, the Ubuntu container, and a separate interactive
-  smoke run were outside this run. Hosted CI is pending.
+  smoke run were outside this run.
+
+Follow-up changes:
+
+- Counting protocol 2.1 adds shared counts. File-only clients still propose
+  2.0, and those connections reject operation 3 with `Unsupported`.
+  `wcd` rotates through ready clients and keeps one address space handle.
+  A temporary mapping is released before the reply. If that unmap fails,
+  `wcd` exits so process teardown releases the mapping.
+- `shm` now checks that a client can get a reply during a stream of 1 MiB
+  requests, that resources return while the service still runs, and that a
+  wrong-kind grant or one without `READ` returns `BadRequest`. It also checks
+  a wake from the eighth wait entry and reuse of a killed waiter's slot.
+- `shm-negative` covers non-transferable object kinds and the readiness
+  call's validation order. `user-copy` checks the deadline on an absent
+  wait entry page and refuses a non-transferable spawn grant before waiting
+  for an absent argument page.
+- W^X applies to each mapping. A program executing from a received object
+  executes what a process with a writable mapping writes to the same frames.
+
+Follow-up checks:
+
+- Hosted CI passed on `d636f04`, before these fixes. The fixes passed
+  42 host tests in `abi` and `word-count`, workspace and all-case Clippy,
+  ARM64 loader and kernel Clippy, formatting, layout, and ShellCheck.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh shm shm-negative user-copy`
+  and `tools/test-serial.sh spawn ipc services service` passed in debug.
+  Both groups passed with `--release` too. The test counts are 34 for
+  `shm`, 60 for `shm-negative`, and 165 for `user-copy`.
+- All 23 follow-up mutations failed the intended guest check and were
+  reverted. The existing `spawn` check caught transfer rights that grew
+  when a 1.0 caller omitted `DUPLICATE`.
 
 Limits. Readiness reserves no queue space or message. The counting client
 must keep the shared bytes stable until the reply. The service maps at most

@@ -125,10 +125,12 @@ wait timeouts. [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
 Rust programs. `protocols/network` and `protocols/word-count` define the
-network and counting service protocols. They negotiate version 2.0 with
-HELLO, correlate replies to requests, and share allocation-free encoders
-and decoders from `protocols/wire`. The counting service accepts a file
-or a read-only grant of up to 1 MiB of shared memory in a single request.
+network and counting service protocols. They negotiate with HELLO,
+correlate replies to requests, and share allocation-free encoders and
+decoders from `protocols/wire`. The network protocol is 2.0. File-only
+counting clients propose 2.0. A counting client that proposes 2.1 can
+send a read-only grant of up to 1 MiB of shared memory in a single request.
+The counting service rotates among ready client channels.
 See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.

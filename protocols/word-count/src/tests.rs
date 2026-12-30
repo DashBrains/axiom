@@ -226,3 +226,17 @@ fn count_memory_needs_one_handle_and_a_bounded_length() {
         );
     }
 }
+
+#[test]
+fn the_service_advertises_shared_counts_to_both_versions() {
+    let hello = Hello::new(FILE_VERSION);
+    assert_eq!(hello.encode(), [1, 0, 0, 2, 0, 2, 0]);
+    assert!(!FILE_VERSION.supports(CountMemory::VERSION));
+
+    for version in [FILE_VERSION, CountMemory::VERSION] {
+        let hello = Hello::new(version);
+        let reply = HelloReply::negotiate(hello, VERSION, ClientRoom::Available);
+        assert!(reply.accepted());
+        assert_eq!(reply.encode(hello), [1, 0, 128, 0, 2, 0, 2, 1]);
+    }
+}

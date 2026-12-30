@@ -344,8 +344,9 @@ pub mod syscall {
     /// `close(handle)`: closes a handle in the caller's table.
     pub const CLOSE: u64 = 3;
     /// `duplicate(handle, rights)`: a new handle to the same object with
-    /// `rights`, a subset of the source's (which must hold `DUPLICATE`);
-    /// returns the new handle in `rdx`.
+    /// `rights`, a subset of the source's (which must hold `DUPLICATE`).
+    /// A 1.0 caller naming `DUPLICATE` also preserves the source's
+    /// `TRANSFER`, if present. Returns the new handle in `rdx`.
     pub const DUPLICATE: u64 = 4;
     /// `yield()`: gives up the CPU to the next runnable thread; returns when
     /// the caller is scheduled again.
@@ -364,6 +365,8 @@ pub mod syscall {
     /// directory handle (which needs `READ`, and `WRITE` to create) with the
     /// rights and options in `flags` (see [`crate::fs`]). Returns a new
     /// `File` or `Directory` handle in `rdx`.
+    /// A 1.0 caller naming `DUPLICATE` also preserves the base directory's
+    /// `TRANSFER`, if present.
     pub const OPEN: u64 = 8;
     /// `seek(file, offset, whence)`: sets the file description's offset from
     /// the start, current offset, or end (`offset` is an `i64`). Returns the
@@ -398,7 +401,8 @@ pub mod syscall {
     /// starts it. `grants` points to `grant_count` (at most
     /// [`crate::process::MAX_GRANTS`]) [`crate::process::Grant`] records;
     /// each delegates one of the caller's handles (which needs `DUPLICATE`,
-    /// `TRANSFER`, and every requested right) into the child. `args` is at most
+    /// `TRANSFER`, and every requested right) into the child. A 1.0 caller
+    /// naming `DUPLICATE` also grants the source's `TRANSFER`. `args` is at most
     /// [`crate::process::MAX_ARGS`] bytes, copied to the child. Returns a
     /// `Process` handle with `READ` in `rdx`; closing its last handle kills
     /// the child. `AbiMismatch` if the program was built for a version of
@@ -424,7 +428,8 @@ pub mod syscall {
     /// bytes (at most [`crate::channel::MAX_BYTES`]) and up to
     /// [`crate::channel::MAX_HANDLES`] handles, given as
     /// [`crate::process::Grant`] records like `spawn`'s (each source needs
-    /// `DUPLICATE`, `TRANSFER`, and every right it passes on). A channel endpoint can be
+    /// `DUPLICATE`, `TRANSFER`, and every right it passes on). A 1.0 caller
+    /// naming `DUPLICATE` also grants the source's `TRANSFER`. A channel endpoint can be
     /// sent unless it is the destination itself
     /// (`InvalidArgument`), its own queue holds endpoints, or the
     /// destination sits in a queue (`Busy`). Never blocks: a full queue is

@@ -6,11 +6,12 @@ use abi::channel::{MAX_WAIT, WaitCondition as Ready, WaitEntry};
 use abi::memory::{MapRequest, Permissions, RegionInfo};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
+use handle_table::Access;
 
 use crate::arch::FaultClass;
 use crate::ipc;
 use crate::objects::{self, Object, PROCESS_HANDLES};
-use crate::process::UserReturn;
+use crate::process::{self, UserReturn, usermode::UserContext};
 
 use super::checks::Checks;
 use super::counts;
@@ -29,6 +30,7 @@ pub(super) fn run() {
 
     copies(&mut c, version::LEGACY);
     copies(&mut c, version::CURRENT);
+    refused_kinds(&mut c);
     mapping_permissions(&mut c);
     queue_ownership(&mut c);
     wait_arguments(&mut c);
@@ -149,6 +151,51 @@ fn copies(c: &mut Checks, version: version::Version) {
         c.check("a non-transferable memory object cannot leave by spawn")
             .equals(p.spawn(hello, &[(local, READ)], b""), Err(DENIED));
     }
+}
+
+fn refused_kinds(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = client(&[(boot.root, READ)]);
+    let [root] = grants.as_slice() else {
+        panic!("one root directory")
+    };
+    let hello = p.open(*root, "bin/hello", flags(READ)).expect("open hello");
+    let (send, _) = p.channel().expect("channel");
+
+    let owner = UserContext::new().expect("object owner");
+    let thread = process::thread_handle(owner.handle()).expect("thread");
+    let space = process::address_space_object(owner.handle()).expect("address space");
+    let space = objects::with_objects(|arena, kernel| {
+        arena.retain(space).expect("retain address space");
+        kernel
+            .insert(Access::new(ObjectKind::AddressSpace, READ), space)
+            .expect("kernel space handle")
+    });
+
+    // Production handles to these objects lack the rights to reach the kind check.
+    for (kind, source) in [
+        (ObjectKind::Task, boot.shell),
+        (ObjectKind::Process, owner.handle()),
+        (ObjectKind::Thread, thread),
+        (ObjectKind::AddressSpace, space),
+    ] {
+        let source = process::grant_in(p.process(), Access::new(kind, COPY | READ), source)
+            .expect("test-only handle with transfer rights");
+        c.check("send refuses a non-transferable kind even with both copy rights")
+            .equals(
+                (kind, p.send(send, b"", &[(source, READ)])),
+                (kind, Err(AxiomError::Unsupported)),
+            );
+        c.check("spawn refuses a non-transferable kind even with both copy rights")
+            .equals(
+                (kind, p.spawn(hello, &[(source, READ)], b"")),
+                (kind, Err(AxiomError::Unsupported)),
+            );
+        p.close(source).expect("close test grant");
+    }
+
+    objects::close_kernel_handle(space).expect("close space");
+    objects::close_kernel_handle(thread).expect("close thread");
 }
 
 fn flags(rights: Rights) -> u64 {
@@ -352,6 +399,50 @@ fn wait_arguments(c: &mut Checks) {
             .equals(wait(&mut p, &[send, request], 0), Err(expected));
     }
 
+    c.check("a stale handle takes precedence over an unsupported condition")
+        .equals(
+            wait(
+                &mut p,
+                &[
+                    entry(receive, Ready::PeerHasNoReader),
+                    entry(Handle::from_raw(0), Ready::Receive),
+                ],
+                0,
+            ),
+            Err(AxiomError::InvalidHandle),
+        );
+    c.check("a wrong kind takes precedence over an unsupported condition")
+        .equals(
+            wait(
+                &mut p,
+                &[
+                    entry(receive, Ready::PeerHasNoReader),
+                    entry(memory, Ready::Receive),
+                ],
+                0,
+            ),
+            Err(AxiomError::WrongKind),
+        );
+    c.check("the peer-reader condition requires WRITE even on an old channel")
+        .equals(
+            wait(&mut p, &[entry(only_read, Ready::PeerHasNoReader)], 0),
+            Err(DENIED),
+        );
+    c.check("an invalid record takes precedence over a stale handle")
+        .equals(
+            wait(
+                &mut p,
+                &[
+                    entry(Handle::from_raw(0), Ready::Receive),
+                    WaitEntry {
+                        condition: 4,
+                        ..recv
+                    },
+                ],
+                0,
+            ),
+            Err(INVALID),
+        );
     p.send(handle(send.endpoint), b"", &[])
         .expect("queue one message");
     c.check("wait returns the first of two ready entries")

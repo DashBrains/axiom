@@ -629,6 +629,9 @@ struct ChannelWatches<'a> {
 }
 
 impl ChannelWatches<'_> {
+    /// Avoids waking a slot for a wait that already ended. Killing the
+    /// thread can leave its bits here until a queue wakes and clears them.
+    /// A new thread using the slot rechecks its own conditions on that wake.
     fn withdraw(&mut self, arena: &mut ObjectArena) {
         for watch in self.watches.iter_mut().filter_map(Option::take) {
             if let Some(queue) = ipc::endpoint_mut(arena, watch.queue()) {

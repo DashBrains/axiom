@@ -46,6 +46,8 @@ const READ_BEFORE: u64 = 10;
 const READ_AFTER: u64 = 11;
 #[cfg(feature = "user-page-hooks")]
 const FOUND: u64 = 12;
+#[cfg(feature = "test-shm")]
+const BUSY_SENDS: u64 = 14;
 
 pub(super) struct Proxy {
     context: UserContext,
@@ -434,23 +436,43 @@ impl Proxy {
         bytes: &[u8],
         grants: &[(Handle, Rights)],
     ) -> Result<(), AxiomError> {
+        let args = self.send_args(endpoint, (bytes, grants));
+        self.call(syscall::SEND, args).map(|_| ())
+    }
+
+    fn send_args(
+        &mut self,
+        endpoint: Handle,
+        (bytes, grants): (&[u8], &[(Handle, Rights)]),
+    ) -> [u64; 5] {
         let mut records = alloc::vec::Vec::new();
         for &(handle, rights) in grants {
             records.extend_from_slice(&abi::process::Grant { handle, rights }.encode());
         }
         self.write(DATA, bytes);
         self.write(PATH_B, &records);
-        self.call(
-            syscall::SEND,
-            [
-                raw(endpoint),
-                DATA,
-                bytes.len() as u64,
-                PATH_B,
-                grants.len() as u64,
-            ],
-        )
-        .map(|_| ())
+        [
+            raw(endpoint),
+            DATA,
+            bytes.len() as u64,
+            PATH_B,
+            grants.len() as u64,
+        ]
+    }
+
+    /// Repeatedly sends one message from ring 3 and drains replies whenever
+    /// the queue fills. The proxy stops when its process is closed.
+    #[cfg(feature = "test-shm")]
+    pub(super) fn flood(&mut self, endpoint: Handle, message: (&[u8], &[(Handle, Rights)])) {
+        let args = self.send_args(endpoint, message);
+        self.set_word(BUSY_SENDS, 1);
+        self.post(syscall::SEND, args);
+    }
+
+    /// How often the busy sender filled its request queue.
+    #[cfg(feature = "test-shm")]
+    pub(super) fn busy_sends(&self) -> u64 {
+        self.word(BUSY_SENDS).saturating_sub(1)
     }
 
     /// Posts a store of one byte to `address` after the next system call.

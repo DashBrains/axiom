@@ -74,14 +74,20 @@ pub(super) fn wait(p: &mut Proxy, entries: &[WaitEntry], timeout: u64) -> Result
 mod positive {
     use core::num::NonZeroU16;
 
-    use abi::channel::{FOREVER, MAX_BYTES, QUEUE_MESSAGES, WaitCondition as Ready};
+    use abi::channel::{FOREVER, MAX_BYTES, MAX_WAIT, QUEUE_MESSAGES, WaitCondition as Ready};
     use word_count::{
-        CountMemory, Counts as WordCounts, Hello, HelloReply, RequestHeader, VERSION,
+        Count, CountMemory, Counts as WordCounts, FILE_VERSION, Hello, HelloReply, Outcome,
+        RequestHeader, VERSION, Version,
     };
+
+    use abi::ObjectKind;
 
     use crate::ipc;
     use crate::objects;
-    use crate::process::services::{self, Service};
+    use crate::process::{
+        self,
+        services::{self, Service},
+    };
     use crate::scheduler::{self, Block, ThreadState, clock};
     use crate::tests::{checks::Checks, counts, hooks};
 
@@ -92,8 +98,11 @@ mod positive {
         let mut checks = Checks::new("shm");
 
         count_shared(&mut checks);
+        fair_counting(&mut checks);
         mapping_lifetime(&mut checks);
         waits_for_room(&mut checks);
+        eighth_entry(&mut checks);
+        reused_waiter_slot(&mut checks);
         closes_before_park(&mut checks);
         checks
             .check("all resource counts are back at their start")
@@ -101,24 +110,56 @@ mod positive {
         checks.finish();
     }
 
-    fn count_shared(c: &mut Checks) {
-        services::start(Service::Counting).expect("start wcd");
-        let connect = services::connect(Service::Counting).expect("connect endpoint");
-        let (mut p, handles) = client(&[(connect, Rights::WRITE)]);
-        let [connect] = handles.as_slice() else {
-            panic!("one connect endpoint")
-        };
+    fn connect_to(p: &mut Proxy, connect: Handle, version: Version) -> (Handle, Version) {
         let (channel, service) = p.channel().expect("client channel");
-        let hello = Hello::new(VERSION);
-        p.send(*connect, &hello.encode(), &[(service, RW)])
+        let hello = Hello::new(version);
+        p.send(connect, &hello.encode(), &[(service, RW)])
             .expect("send HELLO");
         p.close(service).expect("close the service end");
         let (reply, _) = p.receive(channel, MAX_BYTES, 0).expect("HELLO reply");
-        assert!(
-            HelloReply::decode(hello, &reply, 0)
-                .expect("decode HELLO")
-                .accepted()
-        );
+        let reply = HelloReply::decode(hello, &reply, 0).expect("decode HELLO");
+        assert!(reply.accepted());
+        (channel, reply.version)
+    }
+
+    fn memory_request(length: u64) -> (RequestHeader, [u8; CountMemory::SIZE]) {
+        let id = NonZeroU16::new(2).expect("nonzero id");
+        let header = CountMemory::header(id).expect("count header");
+        (
+            header,
+            CountMemory { length }.encode(header).expect("encode"),
+        )
+    }
+
+    fn shared_count(
+        p: &mut Proxy,
+        channel: Handle,
+        (object, rights, length): (Handle, Rights, u64),
+    ) -> Result<WordCounts, Outcome> {
+        let (header, request) = memory_request(length);
+        p.send(channel, &request, &[(object, rights)])
+            .expect("send descriptor");
+        let (reply, handles) = p.receive(channel, MAX_BYTES, 0).expect("counts");
+        WordCounts::decode(header, &reply, handles.len()).expect("decode counts")
+    }
+
+    fn count_shared(c: &mut Checks) {
+        services::start(Service::Counting).expect("start wcd");
+        let connect = services::connect(Service::Counting).expect("connect endpoint");
+        let root = objects::boot_handles().expect("boot handles").root;
+        let (mut p, handles) = client(&[(connect, Rights::WRITE), (root, Rights::READ | COPY)]);
+        let [connect, root] = handles.as_slice() else {
+            panic!("connect endpoint and root")
+        };
+        let (channel, advertised) = connect_to(&mut p, *connect, CountMemory::VERSION);
+        c.check("a shared-count client negotiates counting protocol 2.1")
+            .equals(
+                advertised,
+                Version {
+                    minor: 1,
+                    ..FILE_VERSION
+                },
+            );
 
         let length = CountMemory::MAX_LENGTH;
         let memory = create(&mut p, length, ALL);
@@ -132,36 +173,166 @@ mod positive {
             p.write(start + offset, &page);
         }
 
-        let id = NonZeroU16::new(2).expect("nonzero id");
-        let header = CountMemory::header(id).expect("count header");
-        let request = CountMemory { length }.encode(header).expect("encode");
-        p.send(channel, &request, &[(memory, Rights::READ)])
-            .expect("send only the descriptor");
-        p.close(memory).expect("close the source handle");
-        let (reply, handles) = p.receive(channel, MAX_BYTES, 0).expect("counts");
+        let expected = WordCounts {
+            lines: length / 8,
+            words: 3 * length / 8,
+            bytes: length,
+        };
         c.check("wcd counts 1 MiB through a read-only memory grant")
             .equals(
-                WordCounts::decode(header, &reply, handles.len()),
-                Ok(Ok(WordCounts {
-                    lines: length / 8,
-                    words: 3 * length / 8,
-                    bytes: length,
-                })),
+                shared_count(&mut p, channel, (memory, Rights::READ, length)),
+                Ok(expected),
             );
 
-        let wrong = create(&mut p, PAGE, ALL);
-        let header = CountMemory::header(NonZeroU16::new(3).expect("nonzero id")).expect("header");
-        let request = CountMemory { length }.encode(header).expect("encode");
-        p.send(channel, &request, &[(wrong, Rights::READ)])
-            .expect("short object");
-        let (reply, _) = p.receive(channel, MAX_BYTES, 0).expect("refusal");
-        c.check("wcd rejects a count past the end of the object")
-            .equals(
-                RequestHeader::reply(header, &reply).map(|(outcome, _)| outcome.0),
-                Ok(word_count::BAD_REQUEST),
-            );
+        // The first mapping may have allocated page tables the service keeps.
+        let service = services::process(Service::Counting).expect("counting process");
+        let slot = process::thread_slot(service).expect("counting thread slot");
+        blocked_slot(slot);
+        let before = counts();
+        c.check("wcd counts the same object again").equals(
+            shared_count(&mut p, channel, (memory, Rights::READ, length)),
+            Ok(expected),
+        );
+        blocked_slot(slot);
+        c.check("the running service releases each grant and mapping before the next request")
+            .equals(counts(), before);
+        let service = process::object_id(service).expect("counting process id");
+        let local_spaces = objects::with_objects(|arena, _| {
+            let process = arena
+                .get(service)
+                .expect("service exists")
+                .as_process()
+                .expect("process");
+            process.handles.stats().count(ObjectKind::AddressSpace)
+        });
+        c.check("wcd keeps one address space handle between shared requests")
+            .equals(local_spaces, 1);
+        p.close(memory).expect("close the source handle");
 
+        refused_counts(c, (&mut p, channel), *root);
+        file_version(c, (&mut p, *connect), *root);
         drop(p);
+        services::stop(Service::Counting).expect("stop wcd");
+    }
+
+    fn refused_counts(c: &mut Checks, (p, channel): (&mut Proxy, Handle), root: Handle) {
+        let short = create(p, PAGE, ALL);
+        let unreadable = create(p, PAGE, Rights::WRITE | COPY);
+        let file = open_count_file(p, root);
+        for (name, input) in [
+            (
+                "wcd rejects a count past the end of the object",
+                (short, Rights::READ, CountMemory::MAX_LENGTH),
+            ),
+            (
+                "wcd rejects a memory grant without READ",
+                (unreadable, Rights::WRITE, 1),
+            ),
+            (
+                "wcd rejects a file in a shared count request",
+                (file, Rights::READ, 1),
+            ),
+        ] {
+            c.check(name).equals(
+                shared_count(p, channel, input),
+                Err(Outcome(word_count::BAD_REQUEST)),
+            );
+        }
+        for handle in [short, unreadable, file] {
+            p.close(handle).expect("close invalid grant");
+        }
+    }
+
+    fn open_count_file(p: &mut Proxy, root: Handle) -> Handle {
+        p.open(root, "bin/hello", u64::from((Rights::READ | COPY).bits()))
+            .expect("open count file")
+    }
+
+    fn file_version(c: &mut Checks, (p, connect): (&mut Proxy, Handle), root: Handle) {
+        let (channel, advertised) = connect_to(p, connect, FILE_VERSION);
+        c.check("a 2.0 file client still sees the service advertise 2.1")
+            .equals(advertised, VERSION);
+
+        let object = create(p, PAGE, ALL);
+        c.check("a 2.0 connection rejects operation 3").equals(
+            shared_count(p, channel, (object, Rights::READ, 1)),
+            Err(Outcome(word_count::UNSUPPORTED)),
+        );
+        p.close(object).expect("close the memory object");
+
+        let file = open_count_file(p, root);
+        let size = p.stat(file).expect("file size").size;
+        let header = Count::header(NonZeroU16::new(3).expect("request id")).expect("count header");
+        p.send(channel, &header.request_bytes(), &[(file, Rights::READ)])
+            .expect("send file count");
+        let (reply, handles) = p.receive(channel, MAX_BYTES, 0).expect("file count reply");
+        c.check("operation 1 still counts a file on the same 2.0 connection")
+            .equals(
+                WordCounts::decode(header, &reply, handles.len())
+                    .expect("decode")
+                    .map(|counts| counts.bytes),
+                Ok(size),
+            );
+        p.close(file).expect("close file");
+        p.close(channel).expect("close the 2.0 connection");
+    }
+
+    fn fair_counting(c: &mut Checks) {
+        services::start(Service::Counting).expect("start wcd");
+        let connect = services::connect(Service::Counting).expect("connect endpoint");
+        let (mut busy, grants) = client(&[(connect, Rights::WRITE)]);
+        let [busy_connect] = grants.as_slice() else {
+            panic!("busy connect endpoint")
+        };
+        let (busy_channel, _) = connect_to(&mut busy, *busy_connect, CountMemory::VERSION);
+        let large = create(&mut busy, CountMemory::MAX_LENGTH, ALL);
+
+        let (mut other, grants) = client(&[(connect, Rights::WRITE)]);
+        let [other_connect] = grants.as_slice() else {
+            panic!("other connect endpoint")
+        };
+        let (other_channel, _) = connect_to(&mut other, *other_connect, CountMemory::VERSION);
+        let small = create(&mut other, PAGE, ALL);
+
+        let (_, request) = memory_request(CountMemory::MAX_LENGTH);
+        busy.flood(busy_channel, (&request, &[(large, Rights::READ)]));
+        let limit = clock::ticks() + 100;
+        while busy.busy_sends() == 0 {
+            assert!(
+                clock::ticks() < limit,
+                "the busy client's queue never filled"
+            );
+            scheduler::kernel_yield();
+        }
+        let (header, request) = memory_request(1);
+        other
+            .send(other_channel, &request, &[(small, Rights::READ)])
+            .expect("send small count");
+        c.check("the second client is answered while the first keeps its queue full")
+            .equals(
+                wait(&mut other, &[entry(other_channel, Ready::Receive)], 100),
+                Ok(0),
+            );
+        let (reply, handles) = other
+            .receive(other_channel, MAX_BYTES, 0)
+            .expect("small count");
+        let counted =
+            WordCounts::decode(header, &reply, handles.len()).expect("decode small count");
+        let busy_alive = process::try_wait(busy.process())
+            .expect("busy client state")
+            .is_none();
+        assert!(busy_alive, "busy client stopped");
+        assert_eq!(
+            counted,
+            Ok(WordCounts {
+                lines: 0,
+                words: 1,
+                bytes: 1
+            })
+        );
+
+        drop(busy);
+        drop(other);
         services::stop(Service::Counting).expect("stop wcd");
     }
 
@@ -220,9 +391,13 @@ mod positive {
     }
 
     fn blocked(p: &Proxy) {
+        blocked_slot(p.slot());
+    }
+
+    fn blocked_slot(slot: usize) {
         let deadline = clock::ticks() + 500;
         while !matches!(
-            scheduler::state(p.slot()),
+            scheduler::state(slot),
             ThreadState::Blocked(Block::Message { .. })
         ) {
             assert!(clock::ticks() < deadline, "channel wait never parked");
@@ -265,16 +440,29 @@ mod positive {
         for _ in 0..QUEUE_MESSAGES {
             first.send(*write, b"x", &[]).expect("fill the queue");
         }
-        c.check("a full queue is not ready to send").equals(
-            wait(&mut first, &[send_ready], 0),
-            Err(AxiomError::TimedOut),
-        );
+        let args = wait_args(&mut first, &[send_ready], 0);
+        let switches = scheduler::switch_ins(first.slot());
+        first.post(syscall::CHANNEL_WAIT, args);
+        let result = completed(&mut first, "zero timeout waiter");
+        c.check("a full-queue poll returns TimedOut without parking")
+            .equals(
+                (result, scheduler::switch_ins(first.slot()) - switches),
+                (Err(AxiomError::TimedOut), 1),
+            );
         c.check("a channel with a message is ready to receive")
             .equals(wait(&mut reader, &[entry(*read, Ready::Receive)], 0), Ok(0));
 
-        let args = wait_args(&mut first, &[send_ready], FOREVER);
+        while clock::ticks() < 2 {
+            scheduler::kernel_yield();
+        }
+        let args = wait_args(&mut first, &[send_ready], FOREVER - 1);
         first.post(syscall::CHANNEL_WAIT, args);
         blocked(&first);
+        c.check("a long finite deadline saturates without expiring immediately")
+            .equals(
+                scheduler::state(first.slot()),
+                ThreadState::Blocked(Block::Message { deadline: FOREVER }),
+            );
         let args = wait_args(&mut second, &[other_ready], FOREVER);
         second.post(syscall::CHANNEL_WAIT, args);
         blocked(&second);
@@ -317,6 +505,91 @@ mod positive {
             .equals(first.send(*write, b"x", &[]), Err(AxiomError::PeerClosed));
         c.check("receive readiness also sees a closed peer")
             .equals(wait(&mut first, &[entry(*write, Ready::Receive)], 0), Ok(0));
+    }
+
+    fn eighth_entry(c: &mut Checks) {
+        let (receive, send) = ipc::kernel_pair().expect("eighth channel");
+        let (mut reader, grants) = client(&[(receive, Rights::READ)]);
+        let [last] = grants.as_slice() else {
+            panic!("one receiver")
+        };
+        let (mut sender, grants) = client(&[(send, Rights::WRITE)]);
+        let [write] = grants.as_slice() else {
+            panic!("one sender")
+        };
+        objects::close_kernel_handle(receive).expect("close kernel receiver");
+        objects::close_kernel_handle(send).expect("close kernel sender");
+
+        let mut entries = [entry(*last, Ready::Receive); MAX_WAIT];
+        for slot in entries.iter_mut().take(MAX_WAIT - 1) {
+            let (read, _) = reader.channel().expect("idle channel");
+            *slot = entry(read, Ready::Receive);
+        }
+        let args = wait_args(&mut reader, &entries, FOREVER);
+        reader.post(syscall::CHANNEL_WAIT, args);
+        blocked(&reader);
+        sender
+            .send(*write, b"", &[])
+            .expect("signal the eighth entry");
+        c.check("a parked wait wakes for the eighth entry")
+            .equals(completed(&mut reader, "eighth entry waiter"), Ok(7));
+    }
+
+    fn reused_waiter_slot(c: &mut Checks) {
+        let (send, receive) = ipc::kernel_pair().expect("queue to fill");
+        let (listen, signal) = ipc::kernel_pair().expect("unrelated queue");
+        let (mut reader, grants) = client(&[(receive, Rights::READ), (signal, Rights::WRITE)]);
+        let [read, signal_handle] = grants.as_slice() else {
+            panic!("reader and signal handle")
+        };
+        let (mut doomed, grants) = client(&[(send, Rights::WRITE)]);
+        let [write] = grants.as_slice() else {
+            panic!("one writer")
+        };
+        for _ in 0..QUEUE_MESSAGES {
+            doomed.send(*write, b"", &[]).expect("fill the queue");
+        }
+        let args = wait_args(&mut doomed, &[entry(*write, Ready::Send)], FOREVER);
+        doomed.post(syscall::CHANNEL_WAIT, args);
+        blocked(&doomed);
+
+        let slot = doomed.slot();
+        drop(doomed);
+        let (mut fresh, grants) = client(&[(listen, Rights::READ)]);
+        let [listen_handle] = grants.as_slice() else {
+            panic!("one listener")
+        };
+        assert_eq!(fresh.slot(), slot, "replacement must reuse the parked slot");
+        let args = wait_args(
+            &mut fresh,
+            &[entry(*listen_handle, Ready::Receive)],
+            FOREVER,
+        );
+        fresh.post(syscall::CHANNEL_WAIT, args);
+        blocked(&fresh);
+
+        reader.receive(*read, 0, 0).expect("drain the old queue");
+        scheduler::kernel_yield();
+        c.check("draining the old queue cannot complete a reused slot's wait")
+            .equals(
+                (
+                    fresh.is_done(),
+                    matches!(
+                        scheduler::state(slot),
+                        ThreadState::Blocked(Block::Message { .. })
+                    ),
+                ),
+                (false, true),
+            );
+        reader
+            .send(*signal_handle, b"", &[])
+            .expect("signal the new wait");
+        c.check("the replacement still wakes for its own queue")
+            .equals(completed(&mut fresh, "replacement waiter"), Ok(0));
+
+        for endpoint in [send, receive, listen, signal] {
+            objects::close_kernel_handle(endpoint).expect("close the kernel endpoint");
+        }
     }
 
     fn closes_before_park(c: &mut Checks) {

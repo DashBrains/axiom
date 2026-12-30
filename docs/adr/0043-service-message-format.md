@@ -100,14 +100,16 @@ is not built yet.
 
 ### Counting shared memory
 
-Counting protocol 2.0 also accepts `COUNT_MEMORY`, operation 3. The
+Counting protocol 2.1 adds `COUNT_MEMORY`, operation 3. The
 request body is the little-endian `u64` length of the prefix to read,
 from one byte through 1 MiB. The request carries one anonymous memory
 object with `READ`. The service rejects a length outside the object or a
 handle it cannot read. It maps the prefix, rounded up to whole pages,
 with read-only current and maximum permissions. The reply uses the same
-three count fields and correlates with operation 3. An older service
-answers `Unsupported`. The file count still uses operation 1.
+three count fields and correlates with operation 3. A client that needs
+this operation proposes 2.1. The service answers `Unsupported` for
+operation 3 on a connection that proposed 2.0. File-only clients still
+propose 2.0 and send operation 1.
 
 The client keeps the bytes stable until the reply. The service can count
 bytes that change if the client breaks that rule. The mapping uses no

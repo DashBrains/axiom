@@ -4,8 +4,8 @@
 //! - **Builtins:** `help`, `echo`, `clear`, and `exit`.
 //! - **Programs:** any other name runs `/bin/<name>` beneath the base
 //!   directory. The child gets the console and the base directory (READ,
-//!   WRITE, and DUPLICATE, so it can pass them on to helpers and services
-//!   it starts) and the rest of the line as its arguments, plus the boot
+//!   WRITE, DUPLICATE, and TRANSFER, so it can pass them on to helpers and
+//!   services it starts) and the rest of the line as its arguments, plus the boot
 //!   services' connect endpoints it has: the counting service's in slot 2
 //!   and the network service's in slot 3. The shell waits for it and
 //!   reports a non-zero exit or a fault.
