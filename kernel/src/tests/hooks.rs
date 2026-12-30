@@ -5,7 +5,8 @@
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 #[cfg(feature = "thread-hooks")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "thread-hooks")]
 use abi::Rights;
@@ -43,6 +44,19 @@ struct Hook {
 
 static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
+/// Rounds of system calls so far.
+static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(
+    feature = "test-msg",
+    feature = "test-msg-call",
+    feature = "test-threads",
+    feature = "test-udev-reset"
+))]
+pub(super) fn rounds() -> usize {
+    ROUNDS.load(Ordering::Relaxed)
+}
+
 /// Runs `action` after the next `rounds` rounds of system calls.
 pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
     *HOOK.lock() = Some(Hook {
@@ -53,6 +67,7 @@ pub(super) fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
 
 /// Called by the copy loop after each round, with no lock held.
 pub(crate) fn after_round() {
+    ROUNDS.fetch_add(1, Ordering::Relaxed);
     let due = {
         let mut hook = HOOK.lock();
         if let Some(hook) = hook.as_mut() {

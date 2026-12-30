@@ -12,7 +12,9 @@ use abi::{AxiomError, syscall as numbers};
 use core::arch::asm;
 use spin::RelaxStrategy;
 
-use crate::{OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall, yield_now};
+use crate::{
+    Deadline, OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall, yield_now,
+};
 
 /// How a thread waits for a lock of the runtime: it gives up its turn. The thread
 /// with the lock can be in a system call that takes many turns, and there is one
@@ -84,20 +86,17 @@ pub fn thread_exit(code: u64) -> ! {
 /// Blocks until the thread has stopped, and returns how. Afterward the caller can
 /// use its stack again. The handle needs `READ`.
 ///
-/// The timeout is in ticks, with 0 to ask once and `abi::channel::FOREVER` to
-/// wait without a deadline.
-///
 /// # Errors
 ///
 /// `TimedOut` if the thread still runs at the deadline, and `InvalidArgument` for
 /// the calling thread itself.
-pub fn thread_wait(thread: &OwnedHandle, timeout: u64) -> Result<ThreadExit, AxiomError> {
+pub fn thread_wait(thread: &OwnedHandle, deadline: Deadline) -> Result<ThreadExit, AxiomError> {
     let mut record = [0u8; ThreadExit::SIZE];
     syscall(
         numbers::THREAD_WAIT,
         [
             raw(thread.as_handle()?),
-            timeout,
+            deadline.to_raw(),
             address_mut(&mut record),
             0,
             0,

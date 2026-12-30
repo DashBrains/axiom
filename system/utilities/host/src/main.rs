@@ -9,20 +9,22 @@
 #![no_std]
 #![no_main]
 
+use core::time::Duration;
+
 use net_protocol::{
     Ipv4, MAX_MESSAGE, MAX_NAME, Problem, Reply, ReplyError, Request, ResolveReply, Status, VERSION,
 };
 use user_runtime::ServiceRequestError;
 use user_runtime::abi::AxiomError;
 use user_runtime::abi::process;
-use user_runtime::{Out, OwnedHandle, Start, println};
+use user_runtime::{Deadline, Out, OwnedHandle, Start, duration_of_ticks, println};
 
 user_runtime::main!(run);
 
 /// The lookup's timeout, in ticks.
 const TIMEOUT: u16 = 500;
 /// How much longer than the timeout to wait for the service's answer.
-const SLACK: u64 = 100;
+const SLACK: Duration = Duration::from_secs(1);
 
 enum Failure {
     Request(ServiceRequestError),
@@ -57,7 +59,7 @@ fn run(start: &Start) -> u64 {
         return 1;
     };
 
-    let client = match user_runtime::connect_service(network, VERSION, SLACK) {
+    let client = match user_runtime::connect_service(network, VERSION, Deadline::after(SLACK)) {
         Ok(client) => client,
         Err(error) => {
             println!(out, "host: the network service: {}", error);
@@ -145,7 +147,7 @@ fn ask(client: &OwnedHandle, name: &str) -> Result<ResolveReply, Failure> {
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
             transfers: &mut [],
-            timeout: u64::from(TIMEOUT) + SLACK,
+            deadline: Deadline::after(duration_of_ticks(TIMEOUT.into()) + SLACK),
         },
         &mut reply,
     )

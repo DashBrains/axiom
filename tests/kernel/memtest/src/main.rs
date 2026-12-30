@@ -25,7 +25,6 @@ use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use user_runtime::abi::arch::x86_64::ThreadStart;
-use user_runtime::abi::channel::FOREVER;
 use user_runtime::abi::memory::{
     MAP_IN_RESERVED, MapRequest, Permissions, RegionInfo, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
 };
@@ -33,8 +32,8 @@ use user_runtime::abi::thread::ThreadExit;
 use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{
-    OwnedHandle, Start, close_quietly, thread_create, thread_exit, thread_self, thread_set_pointer,
-    thread_start, thread_wait, yield_now,
+    Deadline, OwnedHandle, Start, close_quietly, thread_create, thread_exit, thread_self,
+    thread_set_pointer, thread_start, thread_wait, yield_now,
 };
 
 user_runtime::main!(run);
@@ -624,7 +623,7 @@ fn threads() -> Outcome {
     let reset = unsafe { thread_set_pointer(before) };
 
     for (thread, number) in &siblings {
-        let end = step("thread_wait", thread_wait(thread, FOREVER))?;
+        let end = step("thread_wait", thread_wait(thread, Deadline::NEVER))?;
         expect("the end of a thread", end, ThreadExit::Exited(*number))?;
     }
     step("thread_set_pointer", reset)?;
@@ -635,7 +634,7 @@ fn threads() -> Outcome {
     let own = step("thread_self", thread_self())?;
     expect(
         "a wait for the thread itself",
-        thread_wait(&own, 0),
+        thread_wait(&own, Deadline::PASSED),
         Err(AxiomError::InvalidArgument),
     )
 }

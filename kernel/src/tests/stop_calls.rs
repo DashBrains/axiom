@@ -20,6 +20,7 @@ use crate::objects::{self, with_objects};
 use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
+use crate::tests::deadlines::{FAR, deadline_in};
 use crate::tests::hooks::{exit_beside, has_stopped, is_waiting, registrations, turn, turns_until};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::tests::stop::{channel, current};
@@ -38,8 +39,6 @@ const INFO: u64 = PATH_B + 1024;
 /// How much of the payload allowance the reply takes.
 const CAPACITY: u32 = 4096;
 const _: () = assert!(CAPACITY as usize <= MESSAGE_BYTES);
-/// A deadline that no preparation reaches. The test moves the clock on to it.
-const FAR: u64 = 1 << 20;
 
 /// Where a process is in its call when it ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,8 +226,8 @@ fn write_record(p: &mut Proxy, transfers: &[HandleTransfer]) {
     }
 }
 
-fn post_call(p: &mut Proxy, (end, timeout): (Handle, u64)) {
-    p.post(syscall::CHANNEL_CALL, [raw(end), RECORD, timeout, 0, 0]);
+fn post_call(p: &mut Proxy, (end, deadline): (Handle, u64)) {
+    p.post(syscall::CHANNEL_CALL, [raw(end), RECORD, deadline, 0, 0]);
 }
 
 /// Answers the first call as another thread would, without a turn.
@@ -264,7 +263,7 @@ pub(super) fn closed_at_deadline(c: &mut Checks) {
 
         write_record(&mut p, &[transfer]);
         p.space().change(page, PageChange::Leave);
-        post_call(&mut p, (near, FAR));
+        post_call(&mut p, (near, deadline_in(FAR)));
         assert!(turns_until(|| is_waiting(slot)), "it waits for the page");
         let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(slot) else {
             panic!("the wait for the {name} has a deadline");

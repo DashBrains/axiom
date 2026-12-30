@@ -364,8 +364,8 @@ fn wait(c: &mut Checks) {
         .duplicate(targets.stopped, WRITE | Rights::ADMIN)
         .expect("duplicate");
     let own = handle(p.call(syscall::THREAD_SELF, [0; 5]).expect("thread_self"));
-    let mut call = |thread: Handle, timeout, output| {
-        p.call(syscall::THREAD_WAIT, [raw(thread), timeout, output, 0, 0])
+    let mut call = |thread: Handle, deadline, output| {
+        p.call(syscall::THREAD_WAIT, [raw(thread), deadline, output, 0, 0])
     };
 
     c.check("thread_wait with a stale handle, another kind, or no READ")
@@ -387,7 +387,7 @@ fn wait(c: &mut Checks) {
         .equals(bad.map(|at| call(targets.live, 0, at)), [Err(INVALID); 5]);
     c.check("a thread that waits for itself, before its deadline too")
         .equals(
-            [0, FOREVER].map(|timeout| call(own, timeout, RECORD)),
+            [0, FOREVER].map(|deadline| call(own, deadline, RECORD)),
             [Err(INVALID); 2],
         );
     c.check("a live and a created thread at the deadline")
@@ -396,7 +396,8 @@ fn wait(c: &mut Checks) {
             [Err(AxiomError::TimedOut); 2],
         );
 
-    let on = |thread: Handle, timeout| (syscall::THREAD_WAIT, [raw(thread), timeout, RECORD, 0, 0]);
+    let on =
+        |thread: Handle, deadline| (syscall::THREAD_WAIT, [raw(thread), deadline, RECORD, 0, 0]);
     let refused = without_page(&mut p, on(targets.stopped, FOREVER), |_| ());
     c.check("an output that cannot be supplied")
         .equals(refused, Err(REFUSED));
@@ -405,8 +406,8 @@ fn wait(c: &mut Checks) {
         (own, FOREVER, INVALID),
         (targets.live, 0, AxiomError::TimedOut),
     ]
-    .map(|(thread, timeout, expected)| {
-        without_page(&mut p, on(thread, timeout), |_| ()) == Err(expected)
+    .map(|(thread, deadline, expected)| {
+        without_page(&mut p, on(thread, deadline), |_| ()) == Err(expected)
     });
     c.check("a wait that has nothing to report does not need it")
         .equals(results, [true; 2]);

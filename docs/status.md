@@ -86,6 +86,91 @@ default access list. No disk went through a Linux mount, and no real drive lost
 power. The next step, longer random runs, fuzzing of writes, and measurements, is
 not started.
 
+## M37 waits and clocks, step 1
+
+Complete. A program can read two clocks in nanoseconds: the time since boot and the date.
+The four provisional calls that wait take a deadline, which is a time of the first clock.
+A call that is repeated with the same deadline ends when the first one would have. ABI
+version 1.9 has the two new calls, and they are provisional.
+
+The timer tick stays the only source of time, so `ticks` and the new clock are one counter in
+two units. The date is that clock plus one offset, which the kernel computes once at boot.
+The kernel still counts deadlines in ticks. It rounds each one up once, when the call enters.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the calls 97 and 98, version 1.9, and the new `clock.rs`: the
+  numbers of the clocks, the record `ClockInfo`, the rounding of a deadline, the deadline of
+  a duration, and the range of the offset, each with host tests.
+- `kernel/src/syscall/clock.rs` is new and has both calls. `mod.rs`, `ipc.rs`,
+  `message_call.rs`, `threads.rs`, and `device.rs` there take deadlines.
+- `kernel/src/devices/wall_clock.rs` keeps the offset, and `kernel/src/scheduler/clock.rs`
+  gives the count in nanoseconds. `kernel/src/devices/mod.rs` logs why there is no date.
+- `runtime/native/` has the type `Deadline`, in the new `deadline.rs`, and every wrapper of the
+  four calls takes one. `net`, `host`, `ping`, `fetch`, `nc`, `wc`, and `memtest` use it.
+- `kernel/src/tests/deadlines.rs` is new and has the checks that each of the four calls
+  passes. `clock.rs`, `msg.rs`, `msg_call.rs`, `threads.rs`, `threads_negative.rs`,
+  `stop_calls.rs`, `shm.rs`, `user_copy.rs`, `service_ipc.rs`, and `devices/` there use
+  deadlines or have new checks. `tools/test-serial.sh` has the new numbers of checks.
+- ADR 0061 is new and accepted. ADR 0044, ADR 0046, ADR 0059, ADR 0060, the invariants, the
+  architecture, the design, the development guide, and the README follow it.
+
+Decisions:
+
+- `channel_call` with a deadline that has passed, 0 included, returns `TimedOut` and has no
+  effect. A bad request, a full queue, a closed peer, and missing memory are reported first.
+  Before, 0 was `InvalidArgument`.
+- `sleep`, `wait_any`, and the times in service messages stay ticks from now.
+- A date whose offset is outside 0 to 2^63 - 1 nanoseconds is no date. `time` returned such
+  dates before.
+- `Deadline::after` adds one step of the clock, so a wait lasts at least as long as asked. A time
+  that does not fit never passes.
+- The rounding and the range are functions of the `abi` crate, so its ordinary tests cover
+  them.
+- No dependency was added.
+
+Changed expectations:
+
+- The tests of `abi` expect version 1.9. `abi-version` expects 1.9 as the version of the
+  kernel in its log lines, and 1.10 as the later one that is refused.
+- `msg-call` expected `InvalidArgument` for a timeout of 0. It now expects `TimedOut` and no
+  effect.
+- `shm` gives `channel_wait` the last finite deadline and expects the tick that it rounds up to.
+  With ticks from now the sum was the highest tick.
+- `clock` has 23 checks instead of 11, and 19 instead of 7 without RDRAND. `msg` has 82 instead of
+  72, `msg-call` 149 instead of 139, `threads` 129 instead of 121, `user-copy` 187 instead of
+  185, and `udev-reset` 68 instead of 61, with one more assignment in the log.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test --workspace --exclude kernel` passed 1,017 tests, 74 of them in `abi`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and with the feature of each
+  changed case alone. Clippy passed for the programs on their own target, and for the ARM64
+  kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
+  release kernel, and `tools/check-programs.sh` passed.
+- `clock`, `abi-version`, `msg`, `msg-negative`, `msg-call`, `threads`, `threads-negative`,
+  `stop`, `last-close`, `fault-wait`, `shm`, `shm-negative`, `user-copy`, `udev-reset`,
+  `udev-negative`, `device-reset`, `sched`, `services`, `service`, `ipc`, `netd`, `net`, `dns`,
+  `http`, `https`, `route`, `tcp`, `mem-program`, `thread-program`, `tls`, `boot`, and `shell`
+  passed in debug. `clock`, `msg-call`, `threads`, and `netd` passed in release.
+- 48 wrong changes were tried one at a time, among them a second counter, rounding down,
+  deadlines in ticks or from now, all ones rounded to a tick, a wake that moves a deadline, and
+  an offset that wraps. Each made a check fail.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- The clocks move in steps of 10 ms, and lost ticks stay lost. The date read at boot is good to
+  one second, and nothing corrects it.
+- Atomic waits, wait sets, timers, `object_wait`, and the clock object do not exist yet.
+- The stack depths in the development guide were not measured again.
+- The calls are x86-64 only, because ARM64 has no user mode yet. Nothing was run on hardware.
+
+The next step, atomic waits, has not started.
+
 ## M40 device access, step 2a
 
 Complete. A program with a handle to the devices root can list the PCI functions and get

@@ -57,7 +57,7 @@ fn bind_net() {
 fn read_wall_clock() {
     match wall_clock::init() {
         Ok(civil) => boot_log!("Axiom: clock: {civil} UTC ({})", wall_clock::SOURCE_NAME),
-        Err(error) => boot_log!("Axiom: clock: unavailable ({error:?})"),
+        Err(error) => boot_log!("Axiom: clock: unavailable ({error})"),
     }
 }
 

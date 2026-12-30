@@ -1339,15 +1339,15 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.9, this kernel has 1\.8$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.8$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.10, this kernel has 1\.9$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.9$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 185
-            expect_lines '^test user-copy: 185 checks passed$' 1
+            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 187
+            expect_lines '^test user-copy: 187 checks passed$' 1
             expect_lines 'user-copy: this line appears once' 1
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'quit' 1
@@ -1386,12 +1386,12 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 139
-            expect_lines '^test msg-call: 139 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 149
+            expect_lines '^test msg-call: 149 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=72
+            local message_checks=82
             if [[ "$session" == msg-negative ]]; then
                 message_checks=107
             fi
@@ -1406,7 +1406,7 @@ check_case() {
                 stop) stop_checks=115 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
-                threads) stop_checks=121 ;;
+                threads) stop_checks=129 ;;
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
@@ -1601,12 +1601,12 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             if [[ "$session" == clock ]]; then
                 expect_lines '^Axiom: entropy: RDRAND$' 1
-                expect_lines '^(axiom[$>] )*clock: .* ok$' 11
-                expect_lines '^test clock: 11 checks passed \(RDRAND\)$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 23
+                expect_lines '^test clock: 23 checks passed \(RDRAND\)$' 1
             else
                 expect_lines '^Axiom: entropy: none \(no RDRAND\)$' 1
-                expect_lines '^(axiom[$>] )*clock: .* ok$' 7
-                expect_lines '^test clock: 7 checks passed \(no RDRAND\)$' 1
+                expect_lines '^(axiom[$>] )*clock: .* ok$' 19
+                expect_lines '^test clock: 19 checks passed \(no RDRAND\)$' 1
             fi
             expect_peer_lines 'dhcp discover -> offer 10.0.2.15' 1
             expect_clean_peer
@@ -1735,9 +1735,9 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 61
-            expect_lines '^test udev-reset: 61 checks passed$' 1
-            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 20
+            expect_lines '^udev-reset: .* ok$' 68
+            expect_lines '^test udev-reset: 68 checks passed$' 1
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 21
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 4
             ;;
         udev-negative)

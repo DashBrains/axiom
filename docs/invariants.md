@@ -515,7 +515,9 @@ the `abi`/`handle-table` host tests check these rules.
     before `TimedOut`. The round that delivers the reply ends only if a page is
     still absent (S6). A refused page ends both as in every other call.
   - In the first round, a deadline that has already passed ends the call only if a
-    page is absent, and without a wait.
+    page is absent, and without a wait. With its pages present, a call that would
+    have to wait ends too. `channel_call` then returns `TimedOut` after every
+    other failure and queues nothing.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
@@ -836,6 +838,13 @@ rules.
     is marked, or if the condition of its `Block` holds: input is there, or the
     tick has come. The scheduler looks at all three whenever it chooses the next
     thread, so an event between the check and the park is kept.
+  - The deadline of `channel_call`, `channel_wait`, `thread_wait`, and
+    `device_wait` is a time of the monotonic clock in nanoseconds. The call
+    rounds it up to a tick once, before its first round, and later rounds use that
+    tick. So no wait ends before its deadline by the clock, and a repeated call
+    ends when the first one would have. It has passed when the clock is at or above
+    it. All ones never passes and is not rounded. `sleep` and `wait_any` count
+    ticks from their start (ADR 0061).
   - A wake says only that something changed. The next round decides. So a wake
     does not end `sleep`, and `wait_any` with a network device looks at the
     device each tick without a deadline of its own.
@@ -851,7 +860,8 @@ rules.
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
     The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
-    wait for a device with two threads, a close, and a kill.
+    wait for a device with two threads, a close, and a kill. `msg-call`, `msg`,
+    `threads`, and `udev-reset` give their call every kind of deadline.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
@@ -1196,7 +1206,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   `channel_wait` checks up to eight channels for receive, send, or loss of
   an endpoint's reader. All entries are validated before readiness is
   returned. The thread checks readiness and registers in one hold of `OBJECTS`
-  (S6). It wakes on a relevant change or at its deadline. `wait_any` polls a
+  (S6). It wakes on a relevant change or at its deadline, which `wait_any` counts
+  in ticks and `channel_wait` takes as a time. `wait_any` polls a
   network device at intervals of at most one tick. Neither call consumes
   a message or reserves queue space. Its deadline also bounds a wait for
   an absent entry page (U7).
@@ -1376,15 +1387,22 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     drops new ones. A send with all 16 transmit buffers in flight is
     `Busy`.
   - `NET` comes after `OBJECTS` (readiness in `wait_any`), never before.
-- **D7 — The wall clock is a strict reading or nothing (M24, ADR
-  0028).**
+- **D7 — The wall clock is a strict reading or nothing (M24, ADR 0028,
+  ADR 0061).**
   - The CMOS clock is read once at boot: two readings in a row, each
     outside an update, that agree, within bounded polls and attempts.
   - It is decoded strictly (BCD digits, 12- or 24-hour, the century
     register), and a reading that names no real UTC time from 1970 to
     9999 is refused, never adjusted.
-  - `time` is that reading plus whole elapsed seconds of ticks, or
-    `Unavailable`. Nothing sets the clock.
+  - The monotonic clock is the tick count times 10,000,000, so `ticks` and
+    `clock_read` never disagree. The wall clock is the monotonic clock plus one
+    offset, and `time` is the wall clock in whole seconds.
+  - The kernel computes the offset once at boot, with checked arithmetic. It is
+    from 0 to 2^63 - 1 nanoseconds. Without an offset in that range there is no
+    date. `time` and `clock_read` then return `Unavailable`, and `clock_info` has
+    the source 0. Nothing sets the clock after boot.
+  - Checked by the `clock` case, and by the tests of `abi` for the range and the
+    rounding.
 - **D8 — Random bytes come only from the reviewed source, or not at all
   (M24, ADR 0028).**
   - `random` passes RDRAND's values through: no pool, no mixing, and no
