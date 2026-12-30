@@ -143,8 +143,9 @@ cited below.
   atomic flags set under `OBJECTS`, so the scheduler lock never needs
   `OBJECTS` (X3). The
   device locks come first in their own chain: `PCI` (configuration space),
-  then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
-  driver) is taken alone, after the probe releases `PCI`, and requests take
+  then `MEMORY` (mapping BARs and DMA pages at probe time and mapping the MSI-X
+  table and pending bits during message setup). `BLOCK` (the driver) is taken
+  alone, after the probe releases `PCI`, and requests take
   no other lock while it is held (D4); `NET` (the network driver, M19) is
   taken alone or after `OBJECTS` (D6). The boot services' `RUNNING` lock
   comes before `OBJECTS` (`services::reap` polls the service under it).

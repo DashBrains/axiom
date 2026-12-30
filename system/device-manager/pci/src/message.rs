@@ -21,6 +21,7 @@ const MSIX_ENABLE: u16 = 1 << 15;
 const MSIX_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_ENTRY_MASK: u32 = 1;
 const MSIX_ENTRY_BYTES: usize = 16;
+const MSIX_VECTOR_CONTROL: usize = 12;
 
 /// Why a message capability could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,7 @@ impl fmt::Display for MessageError {
             Self::CapabilityLoop => "loop in PCI capabilities",
             Self::DuplicateCapability => "duplicate PCI message capability",
             Self::InvalidCapabilityLength => "cut or overlapping PCI message capability",
-            Self::InvalidMsiControl => "invalid MSI message capacity or count",
+            Self::InvalidMsiControl => "invalid MSI message capacity",
             Self::Bar(error) => return write!(f, "message capability BAR: {error}"),
             Self::InvalidBarRegion => "MSI-X region outside an assigned memory BAR",
             Self::OverlappingMsixRegions => "MSI-X table and pending bits overlap",
@@ -88,26 +89,46 @@ impl Mask {
 /// The two validated capabilities of an endpoint, either of which may be absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageCapabilities {
-    address: Address,
     pub msi: Option<Msi>,
     pub msix: Option<Msix>,
 }
 
 impl MessageCapabilities {
-    /// Walks the complete list before returning any programmable capability.
+    /// Stops INTx and bus mastering before reading the capability list, then
+    /// turns off both message modes on a valid list. The caller has already
+    /// quiesced the device's own interrupt sources.
     ///
     /// # Errors
     ///
-    /// Rejects invalid pointers, loops, duplicates and cut or overlapping
-    /// message capabilities. Other capabilities are validated as headers only.
-    pub fn read(config: &mut impl ConfigSpace, function: Function) -> Result<Self, MessageError> {
+    /// Refuses other header types without writing to them. Rejects invalid
+    /// pointers, loops, duplicates and cut or overlapping message capabilities.
+    pub fn quiet(config: &mut impl ConfigSpace, function: Function) -> Result<Self, MessageError> {
         if function.header_type != 0 {
             return Err(MessageError::UnsupportedHeader);
         }
 
         let address = function.address;
-        let mut found = Self {
+        let bits = command(config, address);
+        set_command(
+            config,
             address,
+            (bits | COMMAND_INTX_DISABLE) & !COMMAND_BUS_MASTER,
+        );
+
+        let capabilities = Self::read(config, address)?;
+        if let Some(msi) = capabilities.msi {
+            msi.location.update(config, |bits| bits & !MSI_ENABLE);
+        }
+        if let Some(msix) = capabilities.msix {
+            msix.location.update(config, |bits| bits & !MSIX_ENABLE);
+        }
+        Ok(capabilities)
+    }
+
+    /// Walks the complete list before returning any programmable capability.
+    /// Other capabilities are validated as headers only.
+    fn read(config: &mut impl ConfigSpace, address: Address) -> Result<Self, MessageError> {
+        let mut found = Self {
             msi: None,
             msix: None,
         };
@@ -115,11 +136,11 @@ impl MessageCapabilities {
             return Ok(found);
         }
 
-        let mut pointer = read8(config, address, CAPABILITIES_POINTER);
+        let mut pointer = read8(config, address, CAPABILITIES_POINTER) & !3;
         let mut headers = 0u64;
         let mut occupied = 0u64;
         while pointer != 0 {
-            if pointer < 0x40 || !pointer.is_multiple_of(4) {
+            if pointer < 0x40 {
                 return Err(MessageError::InvalidPointer);
             }
             let header_bit = 1u64 << (pointer / 4);
@@ -163,26 +184,9 @@ impl MessageCapabilities {
             }
             occupied |= footprint;
             headers |= header_bit;
-            pointer = low_byte(header >> 8);
+            pointer = low_byte(header >> 8) & !3;
         }
         Ok(found)
-    }
-
-    /// Stops INTx, bus mastering and both message modes before programming.
-    /// The caller has already quiesced the device's own interrupt sources.
-    pub fn quiet(&self, config: &mut impl ConfigSpace) {
-        let bits = command(config, self.address);
-        set_command(
-            config,
-            self.address,
-            (bits | COMMAND_INTX_DISABLE) & !COMMAND_BUS_MASTER,
-        );
-        if let Some(msi) = self.msi {
-            msi.location.update(config, |bits| bits & !MSI_ENABLE);
-        }
-        if let Some(msix) = self.msix {
-            msix.location.update(config, |bits| bits & !MSIX_ENABLE);
-        }
     }
 }
 
@@ -224,8 +228,7 @@ pub struct Msi {
 impl Msi {
     fn decode(location: Location, control: u16) -> Result<(Self, u8), MessageError> {
         let capacity = (control & MSI_MESSAGE_CAPACITY) >> 1;
-        let count = (control & MSI_MESSAGE_COUNT) >> 4;
-        if capacity > 5 || count > capacity {
+        if capacity > 5 {
             return Err(MessageError::InvalidMsiControl);
         }
 
@@ -440,14 +443,15 @@ impl Msix {
         Ok(())
     }
 
-    /// Changes a single entry's mask without changing its reserved bits.
+    /// Masks a single entry without changing its reserved bits. A message
+    /// already in flight may still arrive after this returns.
     ///
     /// # Errors
     ///
     /// Returns `InvalidEntry` when the index falls outside the table.
     pub fn mask_entry(&self, table: &mut impl MsixTable, index: usize) -> Result<(), MessageError> {
         let offset = self.entry_offset(index)?;
-        Self::write_mask(table, offset, Mask::Masked);
+        Self::mask_and_flush(table, offset);
         Ok(())
     }
 
@@ -489,16 +493,24 @@ impl Msix {
     }
 
     fn write_mask(table: &mut impl MsixTable, entry_offset: usize, mask: Mask) {
-        let offset = entry_offset + 12;
+        let offset = entry_offset + MSIX_VECTOR_CONTROL;
         let saved = table.read32(offset);
         table.write32(offset, (saved & !MSIX_ENTRY_MASK) | mask.bit());
     }
 
+    fn mask_and_flush(table: &mut impl MsixTable, entry_offset: usize) {
+        Self::write_mask(table, entry_offset, Mask::Masked);
+
+        // Reading the same device flushes the posted write to Vector Control.
+        let _control = table.read32(entry_offset + MSIX_VECTOR_CONTROL);
+    }
+
     /// Masks the function and the programmed entry, then stops new delivery.
+    /// A message already in flight may still arrive after this returns.
     pub fn disable(&self, config: &mut impl ConfigSpace, table: &mut impl MsixTable) {
         self.location
             .update(config, |bits| bits | MSIX_FUNCTION_MASK);
-        Self::write_mask(table, 0, Mask::Masked);
+        Self::mask_and_flush(table, 0);
         self.location.update(config, |bits| bits & !MSIX_ENABLE);
     }
 }

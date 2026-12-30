@@ -75,7 +75,12 @@ mod messages {
 
     fn wait_for(description: &str, mut done: impl FnMut() -> bool) {
         let deadline = clock::ticks() + u64::from(arch::TICK_HZ);
-        while !done() {
+        loop {
+            arch::disable_interrupts();
+            if done() {
+                arch::enable_interrupts();
+                return;
+            }
             assert!(
                 clock::ticks() < deadline,
                 "timed out waiting for {description}"
@@ -86,14 +91,18 @@ mod messages {
 
     fn wait_ticks(ticks: u64) {
         let end = clock::ticks() + ticks;
+        arch::disable_interrupts();
         while clock::ticks() < end {
             arch::enable_interrupts_and_wait();
+            arch::disable_interrupts();
         }
+        arch::enable_interrupts();
     }
 
     pub(super) fn edu() {
         let (function, registers) = fixture(0x1234, 0x11e8, EDU_IRQ_ACK + 4);
         registers.write32(EDU_IRQ_ACK, u32::MAX);
+        messages::verify_missing_msix_leaves_endpoint_quiet(function);
         let interrupt = messages::enable(function, messages::Mode::Msi).expect("enable EDU MSI");
         assert_eq!(interrupt.deliveries(), 0);
 
@@ -112,6 +121,11 @@ mod messages {
         arch::disable_interrupts();
         registers.write32(EDU_IRQ_RAISE, 1);
         let binding = interrupt.disable().expect("turn off EDU MSI");
+        assert_eq!(
+            binding.message().data,
+            49,
+            "refused EDU MSI-X used a vector"
+        );
         registers.write32(EDU_IRQ_ACK, 1);
         arch::enable_interrupts();
         wait_for("EDU MSI already in flight", || binding.deliveries() >= 3);

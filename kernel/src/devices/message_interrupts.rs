@@ -24,6 +24,11 @@ pub(crate) enum Mode {
     Msix,
 }
 
+enum Capability {
+    Msi(Msi),
+    Msix(Msix),
+}
+
 enum Source {
     Msi(Msi),
     Msix {
@@ -45,32 +50,32 @@ impl DeviceInterrupt {
         self.binding.deliveries()
     }
 
+    /// A message already in flight may still arrive after masking returns.
     pub(crate) fn set_masked(&mut self, mask: Mask) -> Result<(), SetupError> {
-        super::with_config(|config| match &mut self.source {
-            Source::Msi(msi) => msi.set_masked(config, mask),
+        let result = match &mut self.source {
+            Source::Msi(msi) => super::with_config(|config| msi.set_masked(config, mask))
+                .ok_or(SetupError::PciUnavailable)?,
             Source::Msix {
                 capability, table, ..
             } => match mask {
                 Mask::Masked => capability.mask_entry(table, 0),
                 Mask::Unmasked => capability.unmask_entry(table, 0),
             },
-        })
-        .ok_or(SetupError::PciUnavailable)?
-        .map_err(SetupError::Pci)
+        };
+        result.map_err(SetupError::Pci)
     }
 
     #[cfg(feature = "test-apic")]
     pub(crate) fn pending(&mut self) -> Result<bool, SetupError> {
-        super::with_config(|_| match &mut self.source {
+        let result = match &mut self.source {
             Source::Msi(_) => Err(MessageError::MaskUnsupported),
             Source::Msix {
                 capability,
                 pending,
                 ..
             } => capability.pending(pending, 0),
-        })
-        .ok_or(SetupError::PciUnavailable)?
-        .map_err(SetupError::Pci)
+        };
+        result.map_err(SetupError::Pci)
     }
 
     pub(crate) fn disable(mut self) -> Result<MessageInterrupt, SetupError> {
@@ -88,25 +93,28 @@ impl DeviceInterrupt {
 
 /// Binds and enables one message for a PCI endpoint. The caller owns the
 /// endpoint exclusively, has quiesced its device-specific sources and DMA,
-/// and keeps them quiet until this returns successfully.
+/// and keeps them quiet until this returns successfully. On refusal, an
+/// endpoint's INTx and bus mastering stay off.
 pub(crate) fn enable(function: pci::Function, mode: Mode) -> Result<DeviceInterrupt, SetupError> {
     super::with_config(|config| {
-        let capabilities = MessageCapabilities::read(config, function).map_err(SetupError::Pci)?;
+        let capabilities = MessageCapabilities::quiet(config, function).map_err(SetupError::Pci)?;
+        let capability = match mode {
+            Mode::Msi => capabilities.msi.map(Capability::Msi),
+            Mode::Msix => capabilities.msix.map(Capability::Msix),
+        }
+        .ok_or(SetupError::MissingCapability)?;
         let binding = arch::message_interrupt().map_err(SetupError::Bind)?;
-        capabilities.quiet(config);
 
         let InterruptMessage { address, data } = binding.message();
         let message = Message { address, data };
-        let source = match mode {
-            Mode::Msi => {
-                let capability = capabilities.msi.ok_or(SetupError::MissingCapability)?;
+        let source = match capability {
+            Capability::Msi(capability) => {
                 capability
                     .enable(config, message)
                     .map_err(SetupError::Pci)?;
                 Source::Msi(capability)
             }
-            Mode::Msix => {
-                let capability = capabilities.msix.ok_or(SetupError::MissingCapability)?;
+            Capability::Msix(capability) => {
                 let layout = capability.layout(config).map_err(SetupError::Pci)?;
                 let mut table = Region::map(layout.table).map_err(SetupError::Memory)?;
                 let pending = Region::map(layout.pending).map_err(SetupError::Memory)?;
@@ -153,6 +161,36 @@ impl MsixTable for Region {
     fn write32(&mut self, offset: usize, value: u32) {
         self.0.write32(offset, value);
     }
+}
+
+#[cfg(feature = "test-apic")]
+pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(function: pci::Function) {
+    let address = function.address;
+    let command_bits = pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE;
+
+    // EDU has no DMA request running. Write the opposite command bits so
+    // the test can see whether a refusal changes each one.
+    let before = super::with_config(|config| {
+        let bits = pci::command(config, address);
+        pci::set_command(
+            config,
+            address,
+            (bits & !command_bits) | pci::COMMAND_BUS_MASTER,
+        );
+        pci::command(config, address) & command_bits
+    });
+    assert_eq!(before, Some(pci::COMMAND_BUS_MASTER));
+    assert!(matches!(
+        enable(function, Mode::Msix),
+        Err(SetupError::MissingCapability)
+    ));
+
+    let after = super::with_config(|config| pci::command(config, address) & command_bits);
+    assert_eq!(
+        after,
+        Some(pci::COMMAND_INTX_DISABLE),
+        "EDU MSI-X refusal did not quiet the PCI command register"
+    );
 }
 
 #[cfg(feature = "test-apic")]

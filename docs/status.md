@@ -17,29 +17,34 @@ poll for completions.
 - `kernel/src/tests/apic.rs` and `tools/test-serial.sh` check MSI delivery on EDU
   and MSI-X delivery and masking on e1000e. The change adds no dependencies.
 
+Setup disables INTx and bus mastering before reading an endpoint's
+capabilities. With a valid list it turns off both message modes before
+selecting one. Requesting a missing mode leaves the vector pool intact.
+MSI-X masking and disable read Vector Control back to flush the mask write.
+
 Local checks used the pinned Rust toolchain on Apple silicon macOS with
-`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=47501`.
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=47801`.
 
-- `cargo test -p pci` passed all 16 tests. `cargo clippy -p pci --all-targets
-  -- -D warnings` passed.
-- `cargo clippy -p kernel --all-targets -- -D warnings` passed.
-  The same command with `--features test-apic` and with `--features
-  lint-all-cases` plus every test feature also passed.
-- `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
-  passed for the normal image and with `--features qemu-test`,
-  `--features test-breakpoint`, and `--features test-panic` separately.
-  Each run emitted the same 17 unused-dependency warnings as the base revision.
-- `/bin/bash tools/test-serial.sh apic` and `/bin/bash tools/test-serial.sh
-  apic-pit boot block` passed in QEMU 11.1.2 debug images. The APIC case failed
-  with guest status 35 when MSI targeted the wrong vector and when MSI-X left
-  entry 0 masked. Both changes were reverted.
-- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
-  and `git diff --check` passed.
+- `cargo test -p pci` passed all 24 tests. Sixteen separate changes to PCI
+  rules or register ordering each caused a host test to fail.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy --workspace --all-targets --features kernel/test-apic -- -D warnings`
+  passed.
+- `AXIOM_NET_PORT=47801 tools/test-serial.sh apic apic-pit boot block`
+  passed in QEMU 11.1.2 debug images. The APIC case also failed with guest
+  status 35 when setup skipped the PCI command write and when a refused
+  setup took a vector. Both changes were reverted. Earlier debug runs
+  caught a wrong MSI vector and an MSI-X entry left masked.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check`
+  passed.
 
-The full checks, Miri, and QEMU debug and release suites run in the pull
-request's CI. The local runs covered emulation and one vector per PCI endpoint. Physical hardware, interrupt remapping, and delivery to
-multiple CPUs have no evidence from this step. User-space device access
-and vector reuse have not started here.
+The full checks, ext4 fixtures, Miri, and QEMU debug and release suites run
+in the pull request's CI. The local runs covered emulation and one vector
+per PCI endpoint. The periodic timer also wakes the executor, so the message
+wake has no isolated guest test. MSI-X mappings are permanent. Setting up
+the same device again consumes more of the MMIO window. Physical hardware,
+interrupt remapping, and delivery to multiple CPUs have no evidence from
+this step. User-space device access and vector reuse have not started here.
 
 ## M60 ext4 reader, part 3
 

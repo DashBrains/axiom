@@ -44,8 +44,11 @@ impl ConfigSpace for PciConfig {
         select(register);
 
         // SAFETY: port 0xCFC is the PCI CONFIG_DATA register, written right
-        // after selecting the register. Writes go only to the PCI registers
-        // selected by the device layer under the PCI lock.
+        // after selecting the register under the PCI lock. BAR probes run
+        // with decoding off and restore the BAR. Drivers keep DMA within
+        // their own pages and quiesce DMA before enabling bus mastering
+        // during message setup. The architecture binding supplies the
+        // message address for the local interrupt controller.
         unsafe { Port::<u32>::new(DATA_PORT).write(value) };
     }
 

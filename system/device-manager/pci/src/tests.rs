@@ -435,29 +435,29 @@ mod messages {
 
     #[test]
     fn rejects_invalid_pointers_loops_and_duplicates() {
-        let mut config = fixture(0x3c);
+        let mut config = fixture(0x3f);
         assert_eq!(
-            MessageCapabilities::read(&mut config, FUNCTION),
+            MessageCapabilities::quiet(&mut config, FUNCTION),
             Err(MessageError::InvalidPointer)
         );
         for id in [5, 0x11] {
             let mut config = fixture(0x40);
-            config.write32(register(0x40), header(id, 0x81, 0));
+            config.write32(register(0x40), header(id, 0x3f, 0));
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
+                MessageCapabilities::quiet(&mut config, FUNCTION),
                 Err(MessageError::InvalidPointer)
             );
 
             config.write32(register(0x40), header(id, 0x80, 0));
             config.write32(register(0x80), header(1, 0x40, 0));
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
+                MessageCapabilities::quiet(&mut config, FUNCTION),
                 Err(MessageError::CapabilityLoop)
             );
 
             config.write32(register(0x80), header(id, 0, 0));
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
+                MessageCapabilities::quiet(&mut config, FUNCTION),
                 Err(MessageError::DuplicateCapability)
             );
         }
@@ -475,13 +475,13 @@ mod messages {
             let last_legal = 0xfc - 4 * (dwords - 1);
             let mut config = fixture(last_legal);
             config.write32(register(last_legal), header(id, 0, control));
-            assert!(MessageCapabilities::read(&mut config, FUNCTION).is_ok());
+            assert!(MessageCapabilities::quiet(&mut config, FUNCTION).is_ok());
 
             for cut in ((last_legal + 4)..=0xfc).step_by(4) {
                 let mut config = fixture(cut);
                 config.write32(register(cut), header(id, 0, control));
                 assert_eq!(
-                    MessageCapabilities::read(&mut config, FUNCTION),
+                    MessageCapabilities::quiet(&mut config, FUNCTION),
                     Err(MessageError::InvalidCapabilityLength)
                 );
             }
@@ -490,7 +490,7 @@ mod messages {
             config.write32(register(0x40), header(id, 0x44, control));
             config.write32(register(0x44), header(1, 0, 0));
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
+                MessageCapabilities::quiet(&mut config, FUNCTION),
                 Err(MessageError::InvalidCapabilityLength)
             );
 
@@ -498,26 +498,133 @@ mod messages {
             config.write32(register(0x44), header(1, 0x40, 0));
             config.write32(register(0x40), header(id, 0, control));
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
+                MessageCapabilities::quiet(&mut config, FUNCTION),
                 Err(MessageError::InvalidCapabilityLength)
             );
         }
 
         let mut config = fixture(0x40);
-        for control in [0x000c, 0x0010] {
+        config.write32(register(0x40), header(5, 0, 0x000c));
+        assert_eq!(
+            MessageCapabilities::quiet(&mut config, FUNCTION),
+            Err(MessageError::InvalidMsiControl)
+        );
+    }
+
+    #[test]
+    fn accepts_capability_pointers_with_reserved_low_bits() {
+        let mut config = fixture(0x41);
+        config.write32(register(0x40), header(5, 0x83, 0));
+        config.write32(register(0x80), header(0x11, 0, 0));
+
+        let capabilities = MessageCapabilities::quiet(&mut config, FUNCTION).unwrap();
+        assert!(capabilities.msi.is_some());
+        assert!(capabilities.msix.is_some());
+    }
+
+    #[test]
+    fn quiet_leaves_a_bridge_untouched() {
+        let mut config = fixture(0x40);
+        let bridge = Function {
+            header_type: 1,
+            ..FUNCTION
+        };
+        config.write32(register(0x40), header(5, 0, 1));
+
+        assert_eq!(
+            MessageCapabilities::quiet(&mut config, bridge),
+            Err(MessageError::UnsupportedHeader)
+        );
+        assert_eq!(config.reads, 0);
+        assert_eq!(
+            command(&mut config, FUNCTION.address),
+            COMMAND_IO | COMMAND_BUS_MASTER
+        );
+        assert_eq!(read16(&mut config, FUNCTION.address, 0x42), 1);
+    }
+
+    #[test]
+    fn quiet_stops_an_endpoint_without_the_capabilities_status_bit() {
+        let mut config = fixture(0x40);
+        config.functions.get_mut(&(0, 0, 0)).unwrap().regs[1] &= !STATUS_CAPABILITIES;
+        config.write32(register(0x40), header(5, 0, 1));
+
+        let capabilities = MessageCapabilities::quiet(&mut config, FUNCTION).unwrap();
+        assert_eq!(
+            capabilities,
+            MessageCapabilities {
+                msi: None,
+                msix: None
+            }
+        );
+        assert_eq!(config.reads, 2);
+        assert_eq!(
+            command(&mut config, FUNCTION.address),
+            COMMAND_IO | COMMAND_INTX_DISABLE
+        );
+    }
+
+    #[test]
+    fn quiet_stops_an_endpoint_with_a_loop_without_programming_the_list() {
+        let mut config = fixture(0x40);
+        config.write32(register(0x40), header(5, 0x80, 1));
+        config.write32(register(0x80), header(1, 0x80, 0));
+
+        assert_eq!(
+            MessageCapabilities::quiet(&mut config, FUNCTION),
+            Err(MessageError::CapabilityLoop)
+        );
+        assert_eq!(
+            command(&mut config, FUNCTION.address),
+            COMMAND_IO | COMMAND_INTX_DISABLE
+        );
+        assert_eq!(read16(&mut config, FUNCTION.address, 0x42), 1);
+    }
+
+    #[test]
+    fn msi_resets_the_message_count_and_clears_extended_data_when_advertised() {
+        const ENABLE: u16 = 1;
+        const COUNT: u16 = 0x70;
+        const EXTENDED_CAPABLE: u16 = 1 << 9;
+        const EXTENDED_ENABLE: u16 = 1 << 10;
+
+        for (control, expected) in [
+            (
+                COUNT | EXTENDED_CAPABLE | EXTENDED_ENABLE,
+                EXTENDED_CAPABLE | ENABLE,
+            ),
+            (COUNT | EXTENDED_ENABLE, EXTENDED_ENABLE | ENABLE),
+        ] {
+            let mut config = fixture(0x40);
             config.write32(register(0x40), header(5, 0, control));
+            let msi = MessageCapabilities::quiet(&mut config, FUNCTION)
+                .unwrap()
+                .msi
+                .unwrap();
+
             assert_eq!(
-                MessageCapabilities::read(&mut config, FUNCTION),
-                Err(MessageError::InvalidMsiControl)
+                msi.enable(
+                    &mut config,
+                    Message {
+                        address: 0xfee0_0000,
+                        data: 0x31
+                    }
+                ),
+                Ok(())
             );
+            assert_eq!(read16(&mut config, FUNCTION.address, 0x42), expected);
         }
     }
 
-    fn msix_cap(config: &mut FakeConfig, [table, pending]: [u32; 2], count: u16) -> Msix {
+    fn write_msix_cap(config: &mut FakeConfig, [table, pending]: [u32; 2], count: u16) {
         config.write32(register(0x40), header(0x11, 0, (count - 1) | 0x8000));
         config.write32(register(0x44), table);
         config.write32(register(0x48), pending);
-        MessageCapabilities::read(config, FUNCTION)
+    }
+
+    fn msix_cap(config: &mut FakeConfig, offsets: [u32; 2], count: u16) -> Msix {
+        write_msix_cap(config, offsets, count);
+        MessageCapabilities::quiet(config, FUNCTION)
             .unwrap()
             .msix
             .unwrap()
@@ -583,6 +690,77 @@ mod messages {
         );
     }
 
+    #[test]
+    fn msix_pending_size_rounds_up_and_accepts_adjacent_regions() {
+        for (entries, pending_bytes) in [(1, 8), (64, 8), (65, 16)] {
+            let table_bytes = u32::from(entries) * 16;
+            for (table, pending) in [
+                (0x1000, 0x1000 + table_bytes),
+                (0x1000 + pending_bytes, 0x1000),
+            ] {
+                let mut config = fixture(0x40);
+                let msix = msix_cap(&mut config, [table, pending], entries);
+                assert_eq!(
+                    msix.layout(&mut config),
+                    Ok(MsixLayout {
+                        table: BarRegion {
+                            physical: 0x8000_0000 + u64::from(table),
+                            bytes: usize::from(entries) * 16,
+                        },
+                        pending: BarRegion {
+                            physical: 0x8000_0000 + u64::from(pending),
+                            bytes: usize::try_from(pending_bytes).unwrap(),
+                        },
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn msix_rejects_a_table_starting_inside_pending_bits_and_a_misaligned_bar() {
+        let mut config = fixture(0x40);
+        let msix = msix_cap(&mut config, [0x1008, 0x1000], 65);
+        assert_eq!(
+            msix.layout(&mut config),
+            Err(MessageError::OverlappingMsixRegions)
+        );
+
+        let msix = msix_cap(&mut config, [0x1000, 0x2000], 1);
+        config.write32(register(0x10), 0x8000_1000);
+        assert_eq!(
+            msix.layout(&mut config),
+            Err(MessageError::InvalidBarRegion)
+        );
+    }
+
+    #[test]
+    fn msix_accepts_a_64_bit_bar_and_refuses_its_upper_half_as_an_index() {
+        let mut config = fixture(0x40);
+        config.write32(register(0x10), 0x8000_0004);
+        config.write32(register(0x14), 0x10);
+
+        let msix = msix_cap(&mut config, [0x1000, 0x2000], 2);
+        assert_eq!(
+            msix.layout(&mut config),
+            Ok(MsixLayout {
+                table: BarRegion {
+                    physical: 0x10_8000_1000,
+                    bytes: 32
+                },
+                pending: BarRegion {
+                    physical: 0x10_8000_2000,
+                    bytes: 8
+                },
+            })
+        );
+        let upper_half = msix_cap(&mut config, [1, 0x2000], 1);
+        assert_eq!(
+            upper_half.layout(&mut config),
+            Err(MessageError::InvalidBarRegion)
+        );
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum Access {
         Config32(u8, u32),
@@ -619,7 +797,7 @@ mod messages {
     struct TraceTable<'a> {
         words: [u32; 8],
         trace: &'a RefCell<Vec<Access>>,
-        discard_data: bool,
+        discard_at: Option<usize>,
     }
 
     impl MsixTable for TraceTable<'_> {
@@ -634,7 +812,7 @@ mod messages {
                 .borrow_mut()
                 .push(Access::TableWrite(offset, value));
             assert!(offset.is_multiple_of(4));
-            if offset != 8 || !self.discard_data {
+            if self.discard_at != Some(offset) {
                 self.words[offset / 4] = value;
             }
         }
@@ -659,9 +837,8 @@ mod messages {
                 config,
                 trace: &trace,
             };
-            let caps = MessageCapabilities::read(&mut config, FUNCTION).unwrap();
+            let caps = MessageCapabilities::quiet(&mut config, FUNCTION).unwrap();
             let msi = caps.msi.unwrap();
-            caps.quiet(&mut config);
             let high = u32::from(wide);
             let address = (u64::from(high) << 32) | 0xfee0_0000;
             assert_eq!(
@@ -740,21 +917,27 @@ mod messages {
     #[test]
     fn msix_programs_masks_reads_back_and_disables_in_order() {
         use Access::{Config16, Config32, TableRead, TableWrite};
-        for discard_data in [false, true] {
+        for discard_at in [None, Some(0), Some(4), Some(8)] {
             let trace = RefCell::new(Vec::new());
             let mut config = fixture(0x40);
-            let msix = msix_cap(&mut config, [0, 0x100], 2);
+            write_msix_cap(&mut config, [0, 0x100], 2);
             let mut config = TraceConfig {
                 config,
                 trace: &trace,
             };
-            let caps = MessageCapabilities::read(&mut config, FUNCTION).unwrap();
+            let msix = MessageCapabilities::quiet(&mut config, FUNCTION)
+                .unwrap()
+                .msix
+                .unwrap();
+            if discard_at.is_none() {
+                // Exercise the MSI-X Enable clear in the function-mask write.
+                config.config.write16(register(0x42), 0x8001);
+            }
             let mut table = TraceTable {
                 words: [0, 0, 0, 0x40, 0, 0, 0, 0x80],
                 trace: &trace,
-                discard_data,
+                discard_at,
             };
-            caps.quiet(&mut config);
             assert_eq!(
                 msix.unmask_entry(&mut table, 2),
                 Err(MessageError::InvalidEntry)
@@ -788,7 +971,7 @@ mod messages {
                 TableRead(4),
                 TableRead(8),
             ];
-            if discard_data {
+            if discard_at.is_some() {
                 assert_eq!(result, Err(MessageError::TableReadback));
             } else {
                 assert_eq!(result, Ok(()));
@@ -804,10 +987,12 @@ mod messages {
                     TableRead(12),
                     TableWrite(12, 0x41),
                     TableRead(12),
+                    TableRead(12),
                     TableWrite(12, 0x40),
                     Config16(0x42, 0xc001),
                     TableRead(12),
                     TableWrite(12, 0x41),
+                    TableRead(12),
                     Config16(0x42, 0x4001),
                 ]);
             }
@@ -823,7 +1008,7 @@ mod messages {
         let mut pending = TraceTable {
             words: [0, 0x8000_0000, 1, 0, 0, 0, 0, 0],
             trace: &trace,
-            discard_data: false,
+            discard_at: None,
         };
         assert_eq!(capability.pending(&mut pending, 62), Ok(false));
         assert_eq!(capability.pending(&mut pending, 63), Ok(true));

@@ -63,7 +63,7 @@ impl MessageInterrupt {
     }
 
     pub(crate) fn deliveries(&self) -> u64 {
-        self.slot.deliveries.load(Ordering::Relaxed)
+        self.slot.deliveries.load(Ordering::Acquire)
     }
 }
 
@@ -76,9 +76,9 @@ pub(crate) fn message_interrupt() -> Result<MessageInterrupt, MessageInterruptEr
             continue;
         }
         if let Some(slot) = VECTORS.get(usize::from(vector))
-            && !slot.bound.load(Ordering::Relaxed)
+            && let Ok(binding) = slot.bind(vector, cpu)
         {
-            return slot.bind(vector, cpu);
+            return Ok(binding);
         }
     }
     Err(MessageInterruptError::NoFreeVector)
@@ -93,7 +93,7 @@ pub(super) fn count_delivery(vector: u8) -> bool {
         return false;
     }
 
-    slot.deliveries.fetch_add(1, Ordering::Relaxed);
+    slot.deliveries.fetch_add(1, Ordering::Release);
     true
 }
 
