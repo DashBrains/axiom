@@ -68,7 +68,8 @@ user faults by ending the offending program.
 
 The threads of a process share its address space and its handle table. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
-arguments, and waits for its end. It supplies the stack itself. When the last thread
+arguments, and waits for its end. The program supplies the stack, and its runtime does that
+for threads that run a closure. When the last thread
 leaves with `thread_exit`, the process ends with code 0. `exit` and a fault end all
 threads. A thread that no handle names keeps running, but one that was only created
 stops with its last handle. Each thread has a kernel stack of 16 KiB and a save area
@@ -147,7 +148,27 @@ only its mapping keeps alive.
 | Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
 | Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
 | Threads | One lock guards the heap. A thread that finds it taken yields until it is free. |
-| Handles | One, for the address space, from the first segment on. Growing needs one more for the time of the call. |
+| Handles | One, for the address space, from the first segment on. The threads of the runtime use the same one. Growing needs one more for the time of the call. |
+
+`thread::spawn` in `runtime/native` runs a closure as a thread, and `join` waits for it and
+returns its value.
+
+| Property | Value |
+| --- | --- |
+| Memory | One range for each thread: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
+| Return | `join` unmaps the range when `thread_wait` has returned, because the thread never runs again after that. |
+| Without a join | A dropped handle closes the kernel handle, and the thread goes on. Its range stays mapped until the program ends. So does that of a thread that left with `thread_exit`, because its closure did not return and others can rely on values on its stack. |
+| Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. |
+| End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
+
+**Thread-local variables** have a template in the ELF segment `PT_TLS`. The loader checks
+that segment and maps nothing for it. The linker script of each program reserves the block
+of the first thread and the 64 bytes at its pointer in `.bss`, and writes the place, the
+sizes, and the alignment of the template into `.rodata`. The entry code copies the template
+and sets the thread pointer before other Rust code runs. For a later thread, `spawn` copies
+the template into new pages, which are 0. `runtime/native/thread-block` has the layout as
+pure functions, for x86-64 and for ARM64. A program without such variables has only the 64
+bytes and sets its pointer with one call. There are no destructors for these variables.
 | Cost | An allocation tries the free pieces of each segment in turn, and freeing looks for its place among them. The time of one operation grows with the number of free pieces. |
 
 `netd` does not use the heap. Its state is one static value, so that a client

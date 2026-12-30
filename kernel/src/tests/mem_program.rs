@@ -13,78 +13,13 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::{AxiomError, Handle, Rights, syscall};
 use alloc::format;
 use alloc::string::String;
 
-use crate::process::usermode::UserContext;
-use crate::process::{self, ProgramImage, UserReturn, loader};
+use crate::process::UserReturn;
 use crate::tests::checks::Checks;
-use crate::tests::proxy::Proxy;
-use crate::tests::{Counts, counts};
-use crate::{ipc, objects};
-
-const RW: Rights = Rights::READ.union(Rights::WRITE);
-/// Bytes of a reply.
-const REPLY: usize = 256;
-/// Exit status of a program that panicked.
-const PANICKED: u64 = 101;
-
-/// Pages of the largest empty segment that the heap may keep.
-const SPARE_PAGES: u64 = 16;
-
-/// A running `memtest`, and the proxy that talks to it.
-struct Memtest {
-    program: UserContext,
-    proxy: Proxy,
-    channel: Handle,
-}
-
-impl Memtest {
-    fn start() -> Self {
-        let boot = objects::boot_handles().expect("boot handles");
-        let image = loader::boot_program("memtest").expect("memtest in the boot archive");
-        let (ours, theirs) = ipc::kernel_pair().expect("channel");
-        let (proxy, handles) = Proxy::new(&[(ours, RW)]);
-        let grants = [(boot.console, Rights::WRITE), (theirs, RW)];
-        let program = process::spawn_with_args(ProgramImage::Elf(image), &grants, b"")
-            .and_then(process::start_owned)
-            .expect("start memtest");
-        for handle in [ours, theirs] {
-            objects::close_kernel_handle(handle).expect("close");
-        }
-
-        Self {
-            program: UserContext::from_process(program),
-            proxy,
-            channel: *handles.first().expect("one handle"),
-        }
-    }
-
-    /// Gives the program a job and returns its reply.
-    fn ask(&mut self, job: &str) -> Result<String, AxiomError> {
-        self.proxy
-            .send(self.channel, job.as_bytes(), &[])
-            .expect("send");
-
-        let args = Proxy::receive_args(self.channel, REPLY, 0);
-        let received = self.proxy.call(syscall::RECEIVE, args)?;
-        let (bytes, _) = self.proxy.received(received);
-        Ok(String::from_utf8(bytes).expect("a reply in UTF-8"))
-    }
-
-    /// Closes the channel and returns how the program ended: with 0 if
-    /// nothing else ended it before.
-    fn end(self) -> UserReturn {
-        let Self {
-            program,
-            proxy,
-            channel: _,
-        } = self;
-        drop(proxy);
-        program.wait().expect("wait")
-    }
-}
+use crate::tests::counts;
+use crate::tests::job_program::{JobProgram, PANICKED, counts_without_spare};
 
 pub(super) fn run() {
     let baseline = counts();
@@ -98,36 +33,21 @@ pub(super) fn run() {
     c.finish();
 }
 
-/// The counts without the frames of the one empty segment that the heap may
-/// keep. Its size depends on how much memory was free when the heap got it.
-/// `own_pages` are the user pages before the heap had any.
-fn counts_without_spare(own_pages: u64) -> Counts {
-    let counts = counts();
-    let spare = counts.user_pages - own_pages;
-    assert!(spare <= SPARE_PAGES, "the heap kept {spare} pages");
-    Counts {
-        frames_in_use: counts.frames_in_use - spare,
-        object_frames: counts.object_frames - spare,
-        user_pages: own_pages,
-        ..counts
-    }
-}
-
 fn jobs(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
-    let mut memtest = Memtest::start();
+    let mut memtest = JobProgram::start("memtest", b"");
     c.check("a failed first allocation keeps no handle")
         .equals(memtest.ask("slots"), done());
     memtest.end();
 
     // Where its segments lie depends on the timer, so this program ends too.
-    let mut memtest = Memtest::start();
+    let mut memtest = JobProgram::start("memtest", b"");
     c.check("four threads use the heap and their own thread pointers at once")
         .equals(memtest.ask("threads"), done());
     c.check("and the program ends with them")
         .equals(memtest.end(), UserReturn::Exited(0));
 
-    let mut memtest = Memtest::start();
+    let mut memtest = JobProgram::start("memtest", b"");
     let own_pages = counts().user_pages;
     for (name, job) in [
         ("map and map_in_reserved work from a program", "map"),
@@ -172,7 +92,7 @@ fn last_jobs(c: &mut Checks) {
         ("a read of a page without permissions", "read"),
         ("a jump to code that is now data", "run"),
     ] {
-        let mut memtest = Memtest::start();
+        let mut memtest = JobProgram::start("memtest", b"");
         let address = memtest.ask(job).expect("an address");
         let end = memtest.end();
         let UserReturn::Fault(fault) = end else {
@@ -186,7 +106,7 @@ fn last_jobs(c: &mut Checks) {
         ("an allocation that cannot fail ends the program", "panic"),
         ("a panic in the message of a panic does too", "panic twice"),
     ] {
-        let mut memtest = Memtest::start();
+        let mut memtest = JobProgram::start("memtest", b"");
         memtest.ask(job).expect("a reply");
         c.check(name)
             .equals(memtest.end(), UserReturn::Exited(PANICKED));

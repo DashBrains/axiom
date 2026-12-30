@@ -1,5 +1,74 @@
 # Axiom status
 
+## M36 threads and vector state, step 4
+
+Complete. A program can run closures as threads, and each thread has its own copy of
+the program's thread-local variables. `user_runtime::thread::spawn` starts a thread and
+`JoinHandle::join` returns the value of its closure. No system call was added or
+changed, and the ABI version stays 1.7.
+
+Changed files:
+
+- `system/process/elf-check/` accepts one `PT_TLS` segment in a program that is not of
+  version 1.0, checks it, and maps nothing for it.
+- `runtime/native/thread-block/` is a new crate. It has the layout of the variables
+  around a thread pointer as pure functions, for x86-64 and for ARM64.
+- `runtime/native/src/thread.rs` has `spawn` and `join`, and `thread_local.rs` makes the
+  block of each thread. `lib.rs` prepares that of the first thread before other Rust code
+  runs. `memory.rs` keeps the one handle to the address space, which the heap and the
+  threads share.
+- The `link.ld` of every program reserves the block of the first thread and describes the
+  template.
+- `tests/kernel/threadtest/` is a new package with four test programs. The kernel cases
+  `thread-program` and `tls` drive them, and `kernel/src/tests/job_program.rs` is the part
+  that they share with `mem-program`. `tools/build-image.sh` packs the programs only for
+  their cases.
+- The invariants, architecture, design, development guide, README, and ADRs 0035 and
+  0059 describe the change. The entry of step 3 below now names ADR 0048 too.
+
+Decisions:
+
+- `join` frees the range of a thread, because `thread_wait` has returned and the closure
+  has returned its value. The range stays if the handle was dropped, or if the thread left
+  with `thread_exit` or joined itself. In those cases values on its stack can be in use.
+- A start takes the thread first, then its memory, then heap memory for the closure. Each
+  failure gives back what came before it.
+- The runtime goes on if the kernel refuses the thread pointer and the program has no
+  thread-local variables. That is a 1.0 program, which cannot start threads either.
+- No dependency was added. The runtime uses `Once` of `spin`, which was a dependency
+  already.
+
+The archive of the 21 programs grows from 1,006,592 to 1,011,024 bytes. `hello` grows from
+12,808 to 12,824 bytes, and most programs grow by 0 to 64 bytes. `fetch` and `net` grow by
+about one page in the file, and `netd` shrinks by about one.
+
+Every existing case keeps its expected values. The `threads` job of `memtest` puts back the
+thread pointer of the runtime where it wrote 0 before.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p elf-check -p thread-block -p program-heap` passed 81 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and with `test-tls`,
+  `test-thread-program`, and `test-mem-program` alone. ARM64 Clippy passed for the loader
+  and the kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `cargo deny check`, `git diff --check`, and `tools/check-vector-use.sh` on the release
+  kernel passed.
+- These cases passed in debug: `tls` (15 checks), `thread-program` (20), `threads`,
+  `threads-negative`, `spawn`, `process`, `stop`, `last-close`, `mem-program`,
+  `abi-version`, `services`, `userland`, `shell`, `netd`, `https`, `elf`,
+  `elf-malformed`, `fpu-preempt`, and `fault-wait`. In release, `tls`, `thread-program`,
+  `threads`, `spawn`, and `userland` passed.
+
+Not run: the full `tools/ci.sh` targets, the other cases, Ubuntu, and physical hardware.
+
+Known limitations: there is no detach, so the memory of a thread that nobody joins stays
+until the program ends. Thread-local variables have no destructors. `spawn` panics if the
+heap has no memory for the closure. The programs are still built without vector registers,
+so the test of the rounding modes computes in assembly. The next step gives all programs a
+user target with SSE, and has not started.
+
 ## M36 threads and vector state, step 3
 
 Complete. A program can have several threads. ABI 1.7 adds `thread_self` (79),
@@ -33,7 +102,7 @@ Changed files:
   `threads-negative`. A proxy can have several threads. `tests/kernel/memtest/` has a
   job in which four threads share the heap.
 - The invariants, architecture, design, development guide, README, and ADRs 0043,
-  0044, 0045, 0046, and 0059 describe the change.
+  0044, 0045, 0046, 0048, and 0059 describe the change.
 
 Decisions:
 

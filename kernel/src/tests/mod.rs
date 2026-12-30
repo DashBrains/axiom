@@ -36,6 +36,8 @@ mod block;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-tcp",
+    feature = "test-thread-program",
+    feature = "test-tls",
     feature = "test-user-copy",
     feature = "test-user-negative",
     feature = "thread-hooks"
@@ -75,6 +77,12 @@ mod https;
 mod input;
 #[cfg(feature = "test-ipc")]
 mod ipc;
+#[cfg(any(
+    feature = "test-mem-program",
+    feature = "test-thread-program",
+    feature = "test-tls"
+))]
+mod job_program;
 #[cfg(feature = "test-last-close")]
 mod last_close;
 #[cfg(any(
@@ -182,6 +190,8 @@ mod stop;
 mod stop_calls;
 #[cfg(feature = "test-tcp")]
 mod tcp;
+#[cfg(feature = "test-thread-program")]
+mod thread_program;
 #[cfg(feature = "test-threads")]
 mod threads;
 #[cfg(feature = "test-threads")]
@@ -190,6 +200,8 @@ mod threads_beside;
 mod threads_negative;
 #[cfg(feature = "test-timer")]
 mod timer;
+#[cfg(feature = "test-tls")]
+mod tls;
 #[cfg(feature = "test-user")]
 mod user;
 #[cfg(feature = "test-user-copy")]
@@ -364,7 +376,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
     + cfg!(feature = "test-threads") as usize
-    + cfg!(feature = "test-threads-negative") as usize;
+    + cfg!(feature = "test-threads-negative") as usize
+    + cfg!(feature = "test-thread-program") as usize
+    + cfg!(feature = "test-tls") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -497,6 +511,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     threads::run();
     #[cfg(feature = "test-threads-negative")]
     threads_negative::run();
+    #[cfg(feature = "test-thread-program")]
+    thread_program::run();
+    #[cfg(feature = "test-tls")]
+    tls::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

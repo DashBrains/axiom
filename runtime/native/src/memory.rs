@@ -10,7 +10,9 @@ use abi::memory::{
     UNMAP_TO_RESERVED,
 };
 use abi::{AxiomError, Handle, Rights};
+use spin::once::Once;
 
+use crate::threads::Yield;
 use crate::{address, address_mut, close_quietly, handle_from, raw, syscall};
 
 /// Creates a memory object of `size` cleared bytes, which are whole pages.
@@ -39,6 +41,26 @@ pub fn info(object: Handle) -> Result<MemoryInfo, AxiomError> {
         [raw(object), address_mut(&mut record), 0, 0, 0],
     )?;
     Ok(MemoryInfo::decode(&record))
+}
+
+/// The handle that the heap and the threads share. It stays open from the first
+/// use on, so that giving memory back never needs a free handle slot.
+static OWN_SPACE: Once<AddressSpace, Yield> = Once::new();
+
+/// Runs `work` with the shared handle. If the first `work` fails, the program
+/// gets the handle slot back.
+pub(crate) fn with_own_space<T>(
+    work: impl FnOnce(&AddressSpace) -> Result<T, AxiomError>,
+) -> Result<T, AxiomError> {
+    if let Some(space) = OWN_SPACE.get() {
+        return work(space);
+    }
+
+    let space = AddressSpace::own()?;
+    let value = work(&space)?;
+    // If another thread was faster, its handle stays and this one closes.
+    OWN_SPACE.call_once(|| space);
+    Ok(value)
 }
 
 /// What an unmapped range becomes.

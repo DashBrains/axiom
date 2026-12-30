@@ -747,7 +747,9 @@ A thread is a schedulable execution context. ABI 1.7 lets a program create threa
 its own process. No thread has a special role: the first one can leave while others
 go on, and the process ends when the last one has left. No call ends one thread from
 outside, because it could hold a lock that the others need. A fault in one thread ends
-the process for the same reason.
+the process for the same reason. The runtime of the programs builds threads that run a
+closure on these calls. A thread is joined, or its stack stays until the program ends.
+Detached threads that give their stack back need a wait on an address, which comes later.
 [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 An address space is a memory-mapping environment.

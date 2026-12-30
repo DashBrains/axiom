@@ -8,9 +8,12 @@
 //!   `EM_X86_64`; 56-byte program headers; a program header table that lies
 //!   inside the file.
 //! - **Program headers:** `PT_LOAD` segments are loaded. `PT_INTERP`,
-//!   `PT_DYNAMIC`, `PT_TLS`, and `PT_SHLIB` are rejected, because dynamic
-//!   linking and TLS are unsupported. Other types (`PT_GNU_STACK`,
-//!   `PT_GNU_RELRO`, `PT_PHDR`, and so on) are ignored.
+//!   `PT_DYNAMIC`, and `PT_SHLIB` are rejected, because dynamic linking is
+//!   unsupported. Other types (`PT_GNU_STACK`, `PT_GNU_RELRO`, `PT_PHDR`, and
+//!   so on) are ignored.
+//! - **Thread-local storage:** one `PT_TLS` is checked and mapped nowhere,
+//!   because the program's own runtime makes the blocks from the template in a
+//!   `PT_LOAD` ([`thread_local`]). A program of version 1.0 cannot have one.
 //! - **Notes:** every `PT_NOTE` segment is read before any segment is
 //!   checked. At most one note may record an ABI version, and the policy's
 //!   kernel version must serve it ([`notes`]).
@@ -24,7 +27,7 @@
 //!   - it is not both writable and executable.
 //! - **Across segments:** no two `PT_LOAD` segments share a page. The entry
 //!   point lies inside an executable segment. The total page count stays
-//!   within the policy's budget.
+//!   within the policy's budget. The thread-local template lies in one of them.
 //!
 //! No `unsafe`, no allocation.
 
@@ -36,6 +39,7 @@ use core::fmt;
 use abi::version::{self, Version};
 
 mod notes;
+mod thread_local;
 
 /// The page size segments are mapped in.
 pub const PAGE_SIZE: u64 = 4096;
@@ -62,6 +66,7 @@ const PT_TLS: u32 = 7;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+const PF_R: u32 = 4;
 
 /// Why an image was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +89,8 @@ pub enum ElfError {
     BadProgramHeaderCount,
     /// The program header table does not lie inside the image.
     ProgramHeadersOutOfBounds,
-    /// A segment type this loader refuses (dynamic linking, TLS, ...).
+    /// A segment type this loader refuses: dynamic linking, or thread-local
+    /// storage in a program of version 1.0.
     UnsupportedSegment(u32),
     /// More than `MAX_SEGMENTS` loadable segments.
     TooManySegments,
@@ -99,7 +105,8 @@ pub enum ElfError {
     OutsideWindow,
     /// A segment touches a page the policy reserves (for example, the stack).
     OverlapsReserved,
-    /// `p_offset` and `p_vaddr` differ modulo the page size.
+    /// `p_offset` and `p_vaddr` differ modulo the page size, or modulo the
+    /// alignment of the thread-local segment.
     Misaligned,
     WritableAndExecutable,
     /// Two segments share at least one page.
@@ -107,8 +114,19 @@ pub enum ElfError {
     /// The entry point is not inside an executable segment.
     EntryNotExecutable,
     NoLoadableSegments,
-    /// The segments need more pages than the policy allows.
+    /// The segments need more pages than the policy allows, or the
+    /// thread-local segment alone is larger than all of them.
     TooLarge,
+    /// More than one thread-local segment.
+    DuplicateThreadLocal,
+    /// The alignment of the thread-local segment is not 0, 1, or a power of two
+    /// up to a page.
+    BadThreadLocalAlignment,
+    /// The thread-local segment is executable or not readable.
+    BadThreadLocalFlags,
+    /// The template of the thread-local segment does not lie, at its address,
+    /// in the file bytes of one readable `PT_LOAD`.
+    ThreadLocalNotLoaded,
     /// A note, or a segment that holds notes, does not lie inside what
     /// contains it.
     NoteOutOfBounds,
@@ -154,6 +172,16 @@ impl fmt::Display for ElfError {
             Self::EntryNotExecutable => f.write_str("entry point is not in executable code"),
             Self::NoLoadableSegments => f.write_str("no loadable segments"),
             Self::TooLarge => f.write_str("image needs more pages than allowed"),
+            Self::DuplicateThreadLocal => f.write_str("more than one thread-local segment"),
+            Self::BadThreadLocalAlignment => {
+                f.write_str("unsupported thread-local segment alignment")
+            }
+            Self::BadThreadLocalFlags => {
+                f.write_str("thread-local segment is executable or not readable")
+            }
+            Self::ThreadLocalNotLoaded => {
+                f.write_str("thread-local template lies outside every readable segment")
+            }
             Self::NoteOutOfBounds => f.write_str("note lies outside its segment or the image"),
             Self::BadNoteAlignment => f.write_str("unsupported note segment alignment"),
             Self::BadAbiNote => f.write_str("malformed ABI version note"),
@@ -219,6 +247,9 @@ pub struct Segment {
     pub file_offset: u64,
     pub filesz: u64,
     pub permissions: Permissions,
+    /// Whether the program header asks for reads. Every mapped page can be read
+    /// anyway.
+    is_readable: bool,
     /// `vaddr + memsz` rounded up to a page boundary, checked when the
     /// segment is validated.
     page_end: u64,
@@ -278,16 +309,17 @@ impl LoadPlan {
     }
 }
 
-/// The fields of a `PT_LOAD` program header.
-struct LoadHeader {
+/// The fields of a `PT_LOAD` or `PT_TLS` program header.
+struct SegmentHeader {
     flags: u32,
     file_offset: u64,
     vaddr: u64,
     filesz: u64,
     memsz: u64,
+    align: u64,
 }
 
-impl LoadHeader {
+impl SegmentHeader {
     fn parse(header: &[u8]) -> Result<Self, ElfError> {
         let field = |offset| read_u64(header, offset).ok_or(ElfError::ProgramHeadersOutOfBounds);
 
@@ -297,6 +329,7 @@ impl LoadHeader {
             vaddr: field(16)?,
             filesz: field(32)?,
             memsz: field(40)?,
+            align: field(48)?,
         })
     }
 }
@@ -355,8 +388,8 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
 /// documentation lists the checks: a malformed header or program header
 /// table, a malformed note, an ABI version the kernel does not serve, an
 /// unsupported segment type, a loadable segment that violates the policy,
-/// segments that overlap or exceed the page budget, or an entry point
-/// outside executable code.
+/// segments that overlap or exceed the page budget, an entry point outside
+/// executable code, or a thread-local segment that no block can be made from.
 pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
     let (entry, table) = read_header(image)?;
     let (headers, _) = table.as_chunks::<PROGRAM_HEADER_SIZE>();
@@ -378,13 +411,24 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
         segments: [None; MAX_SEGMENTS],
     };
     let mut total_pages: u64 = 0;
+    let mut thread_local = None;
 
     for header in headers {
         let kind = read_u32(header, 0).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
         match kind {
             PT_LOAD => {}
-            PT_DYNAMIC | PT_INTERP | PT_SHLIB | PT_TLS => {
+            PT_DYNAMIC | PT_INTERP | PT_SHLIB => {
                 return Err(ElfError::UnsupportedSegment(kind));
+            }
+            // It has no call to set the thread pointer.
+            PT_TLS if program == version::LEGACY => {
+                return Err(ElfError::UnsupportedSegment(kind));
+            }
+            PT_TLS => {
+                if thread_local.replace(header).is_some() {
+                    return Err(ElfError::DuplicateThreadLocal);
+                }
+                continue;
             }
             // PT_NULL, PT_NOTE, PT_GNU_STACK, PT_GNU_RELRO, PT_PHDR, ...
             _ => continue,
@@ -400,6 +444,9 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
     }
     if !plan.entry_is_executable() {
         return Err(ElfError::EntryNotExecutable);
+    }
+    if let Some(header) = thread_local {
+        thread_local::check(image, header, (&plan, policy))?;
     }
 
     Ok(plan)
@@ -419,13 +466,14 @@ fn add_pages(total: u64, segment: &Segment, max_pages: u64) -> Result<u64, ElfEr
 }
 
 fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segment, ElfError> {
-    let LoadHeader {
+    let SegmentHeader {
         flags,
         file_offset,
         vaddr,
         filesz,
         memsz,
-    } = LoadHeader::parse(header)?;
+        align: _,
+    } = SegmentHeader::parse(header)?;
 
     if memsz == 0 {
         return Err(ElfError::EmptySegment);
@@ -459,6 +507,7 @@ fn load_segment(image: &[u8], header: &[u8], policy: &Policy<'_>) -> Result<Segm
         file_offset,
         filesz,
         permissions: Permissions::from_flags(flags)?,
+        is_readable: flags & PF_R != 0,
         page_end,
     };
 

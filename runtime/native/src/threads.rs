@@ -1,16 +1,29 @@
 //! The threads of a program (ADR 0059). These calls are provisional: a program
 //! that uses them runs only on a kernel of the ABI version it was built for.
 //!
-//! The items follow the calls one by one. The program supplies the stack and the
-//! first instruction of each thread itself, which must be an assembly stub,
-//! because no return address is on the stack.
+//! The items follow the calls one by one. The program supplies the stack, the
+//! block of thread-local variables, and the first instruction of each thread
+//! itself, which must be an assembly stub, because no return address is on the
+//! stack. For a closure as a thread, a program uses [`thread`](crate::thread).
 
 use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
 use abi::thread::ThreadExit;
 use abi::{AxiomError, syscall as numbers};
 use core::arch::asm;
+use spin::RelaxStrategy;
 
-use crate::{OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall};
+use crate::{OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall, yield_now};
+
+/// How a thread waits for a lock of the runtime: it gives up its turn. The thread
+/// with the lock can be in a system call that takes many turns, and there is one
+/// CPU.
+pub(crate) struct Yield;
+
+impl RelaxStrategy for Yield {
+    fn relax() {
+        yield_now();
+    }
+}
 
 /// A handle to the calling thread. It can be neither sent nor granted.
 ///
@@ -98,7 +111,9 @@ pub fn thread_wait(thread: &OwnedHandle, timeout: u64) -> Result<ThreadExit, Axi
 ///
 /// # Safety
 ///
-/// The code of this thread must expect the new value from here on.
+/// The code of this thread must expect the new value from here on. Thread-local
+/// variables lie at fixed distances from it, and the runtime has set it so that
+/// they work.
 ///
 /// # Errors
 ///

@@ -41,7 +41,7 @@ validates executable files again when spawned. See
 
 - Axiom already uses its own loader for ARM64. The common loader work moves x86-64 to that path.
 - The supervisor and the user-space process loader take over normal program installation and start. The kernel retains the supervisor bootstrap.
-- Thread-local storage support extends the static loader. The Linux service adds its own loader for dynamic Linux programs.
+- The static loader checks a thread-local segment and leaves it to the runtime of the program ([ADR 0059](0059-threads-thread-local-storage-and-vector-state.md)). The Linux service adds its own loader for dynamic Linux programs.
 
 ## Evidence and history
 
