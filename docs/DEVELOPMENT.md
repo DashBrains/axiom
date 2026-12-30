@@ -479,7 +479,11 @@ These notes cover the implementation through 0.7.0. The
   `PeerClosed` when the receiver closes its copy. An endpoint sent just
   after connecting can get `Busy` while its peer still sits in the
   connect queue. Retry briefly, as `nc` does, or make a plain request
-  first. ABI timeouts stay relative even though programs can read ticks.
+  first.
+- `sleep`, `wait_any`, and the times in service messages are ticks from now. The
+  provisional calls that wait take a deadline on the monotonic clock. Make it once
+  with `Deadline::after`, and pass the same one when a call has to be repeated. A
+  client that gives a service some ticks waits for that time and a little longer.
 - Channel send has no wake for space becoming free. A service with queued
   output can retry each tick. A blocked cancellation can go unnoticed
   until another timeout when the service does not read that channel.
@@ -603,6 +607,10 @@ These notes cover the implementation through 0.7.0. The
   or the kernel. Use `ipc::kernel_pair` for paired endpoints and
   `process::close_in` to end a proxy's child. A lost wake hangs `finish`
   until the harness's 60-second timeout.
+- `kernel/src/tests/deadlines.rs` has the checks for the deadline of a call.
+  `TimedCall::check` gives a call that has to wait every kind of deadline and moves
+  the clock on by hand. It leaves the call in a wait that never times out, and the
+  case ends that one. Use it for every new call that takes a deadline.
 - The feature `user-page-hooks` adds the hooks in `kernel/src/tests/hooks.rs` to
   the cases that need them. `memory::change_user_page` changes one user page. It
   can leave, arrive, or lose write access. `after_round` runs a queued change

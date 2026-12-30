@@ -46,6 +46,26 @@ mod block;
 mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
+#[cfg(any(
+    feature = "test-ipc",
+    feature = "test-services",
+    feature = "test-shm",
+    feature = "test-clock",
+    feature = "test-dns",
+    feature = "test-http",
+    feature = "test-https",
+    feature = "test-netd",
+    feature = "test-route",
+    feature = "test-tcp",
+    feature = "test-msg",
+    feature = "test-msg-call",
+    feature = "test-stop",
+    feature = "test-threads",
+    feature = "test-udev-negative",
+    feature = "test-udev-reset",
+    feature = "test-user-copy"
+))]
+mod deadlines;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
 #[cfg(any(feature = "test-udev-reset", feature = "test-udev-negative"))]

@@ -33,6 +33,7 @@ use crate::objects::{self, reaper};
 use crate::process;
 use crate::scheduler::{self, Block, clock};
 use crate::tests::checks::Checks;
+use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 use crate::tests::hooks::{
     arm, exit_beside, registrations, resources, settles, turns_until, waits_in, warm_up,
 };
@@ -481,8 +482,25 @@ fn waits(c: &mut Checks, disks: Disks) {
     let held = Hooked::on(&HOLD);
     let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
 
+    TimedCall {
+        caller: &mut p,
+        number: syscall::DEVICE_WAIT,
+        args: wait_args(device, 0),
+        deadline: 1,
+        late: AxiomError::TimedOut,
+        undo: &mut || {},
+    }
+    .check(c);
+    drop(held);
+    assert!(settles(|| p.is_done()), "it wakes");
+    c.check("the device is ready after all of that")
+        .equals(p.finish(), Ok(DeviceState::Ready as u64));
+    p.close(device).expect("close");
+
+    let held = Hooked::on(&HOLD);
+    let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
     p.post(syscall::DEVICE_WAIT, wait_args(device, FOREVER));
-    sibling.post(syscall::DEVICE_WAIT, wait_args(device, 1 << 40));
+    sibling.post(syscall::DEVICE_WAIT, wait_args(device, deadline_in(FAR)));
     let parked = [p.slot(), sibling.slot].map(|slot| waits_in(slot, is_device_wait));
     c.check("two threads wait for one device")
         .equals((parked, registrations()), ([true; 2], 2));

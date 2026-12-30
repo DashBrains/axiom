@@ -8,7 +8,7 @@
 use abi::device::{DeviceInfo, DeviceState};
 use abi::{AxiomError, syscall as numbers};
 
-use crate::{OwnedHandle, address_mut, handle_from, raw, syscall};
+use crate::{Deadline, OwnedHandle, address_mut, handle_from, raw, syscall};
 
 /// What is known of function `index`, of the whole machine for the devices root
 /// and of the device otherwise. The handle needs `READ`.
@@ -56,16 +56,13 @@ pub fn device_assign(root: &OwnedHandle, number: u64) -> Result<OwnedHandle, Axi
 /// Blocks while the device is preparing or stopping, and returns its state. The
 /// handle needs `READ`.
 ///
-/// The timeout is in ticks, with 0 to ask once and `abi::channel::FOREVER` to
-/// wait without a deadline.
-///
 /// # Errors
 ///
 /// `TimedOut` if the state is still one of those two at the deadline.
-pub fn device_wait(device: &OwnedHandle, timeout: u64) -> Result<DeviceState, AxiomError> {
+pub fn device_wait(device: &OwnedHandle, deadline: Deadline) -> Result<DeviceState, AxiomError> {
     let state = syscall(
         numbers::DEVICE_WAIT,
-        [raw(device.as_handle()?), timeout, 0, 0, 0],
+        [raw(device.as_handle()?), deadline.to_raw(), 0, 0, 0],
     )?;
 
     DeviceState::from_raw(state).ok_or(AxiomError::InvalidArgument)

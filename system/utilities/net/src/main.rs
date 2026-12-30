@@ -8,6 +8,8 @@
 #![no_std]
 #![no_main]
 
+use core::time::Duration;
+
 use net_protocol::{
     ArpState, ConfigReply, ConnectionsReply, DropReason, Ipv4, MAX_MESSAGE, Mac, Reply, ReplyError,
     Request, SeedReply, SeedSource, StatusReply, VERSION,
@@ -15,13 +17,13 @@ use net_protocol::{
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle};
 use user_runtime::{
-    Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start, print, println,
+    Deadline, Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start, print, println,
 };
 
 user_runtime::main!(run);
 
-/// How long to wait for the service, in ticks.
-const PATIENCE: u64 = 300;
+/// How long to wait for the service.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 /// Everything the service reports.
 struct Report {
@@ -70,8 +72,8 @@ enum Failure {
 
 /// Asks the network service for everything on a connection of its own.
 fn fetch(network: Handle) -> Result<Report, Failure> {
-    let client =
-        user_runtime::connect_service(network, VERSION, PATIENCE).map_err(Failure::Connect)?;
+    let client = user_runtime::connect_service(network, VERSION, Deadline::after(PATIENCE))
+        .map_err(Failure::Connect)?;
     ask_all(&client)
 }
 
@@ -95,7 +97,7 @@ fn ask<T: Reply>(client: &OwnedHandle, request: Request<'_>) -> Result<T, Failur
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
             transfers: &mut [],
-            timeout: PATIENCE,
+            deadline: Deadline::after(PATIENCE),
         },
         &mut reply,
     )

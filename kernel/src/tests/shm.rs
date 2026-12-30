@@ -60,14 +60,14 @@ pub(super) fn entry(endpoint: Handle, condition: WaitCondition) -> WaitEntry {
     WaitEntry::new(endpoint, condition)
 }
 
-pub(super) fn wait_args(p: &mut Proxy, entries: &[WaitEntry], timeout: u64) -> [u64; 5] {
+pub(super) fn wait_args(p: &mut Proxy, entries: &[WaitEntry], deadline: u64) -> [u64; 5] {
     let records: alloc::vec::Vec<_> = entries.iter().flat_map(|entry| entry.encode()).collect();
     p.write(PATH_A, &records);
-    [PATH_A, entries.len() as u64, timeout, 0, 0]
+    [PATH_A, entries.len() as u64, deadline, 0, 0]
 }
 
-pub(super) fn wait(p: &mut Proxy, entries: &[WaitEntry], timeout: u64) -> Result<u64, AxiomError> {
-    let args = wait_args(p, entries, timeout);
+pub(super) fn wait(p: &mut Proxy, entries: &[WaitEntry], deadline: u64) -> Result<u64, AxiomError> {
+    let args = wait_args(p, entries, deadline);
     p.call(syscall::CHANNEL_WAIT, args)
 }
 
@@ -82,6 +82,7 @@ mod positive {
     };
 
     use abi::ObjectKind;
+    use abi::clock::tick_of_deadline;
 
     use crate::ipc;
     use crate::objects;
@@ -90,7 +91,7 @@ mod positive {
         services::{self, Service},
     };
     use crate::scheduler::{self, Block, ThreadState, clock};
-    use crate::tests::{checks::Checks, counts, hooks};
+    use crate::tests::{checks::Checks, counts, deadlines::deadline_in, hooks};
 
     use super::*;
 
@@ -329,7 +330,11 @@ mod positive {
             .expect("send small count");
         c.check("the second client is answered while the first keeps its queue full")
             .equals(
-                wait(&mut other, &[entry(other_channel, Ready::Receive)], 100),
+                wait(
+                    &mut other,
+                    &[entry(other_channel, Ready::Receive)],
+                    deadline_in(100),
+                ),
                 Ok(0),
             );
         let (reply, handles) = other
@@ -462,7 +467,7 @@ mod positive {
         let args = wait_args(&mut first, &[send_ready], 0);
         let switches = scheduler::switch_ins(first.slot());
         first.post(syscall::CHANNEL_WAIT, args);
-        let result = completed(&mut first, "zero timeout waiter");
+        let result = completed(&mut first, "passed deadline waiter");
         c.check("a full-queue poll returns TimedOut without parking")
             .equals(
                 (result, scheduler::switch_ins(first.slot()) - switches),
@@ -477,10 +482,12 @@ mod positive {
         let args = wait_args(&mut first, &[send_ready], FOREVER - 1);
         first.post(syscall::CHANNEL_WAIT, args);
         blocked(&first);
-        c.check("a long finite deadline saturates without expiring immediately")
+        c.check("the last finite deadline stays finite and does not pass")
             .equals(
                 scheduler::state(first.slot()),
-                ThreadState::Blocked(Block::Message { deadline: FOREVER }),
+                ThreadState::Blocked(Block::Message {
+                    deadline: tick_of_deadline(FOREVER - 1),
+                }),
             );
         let args = wait_args(&mut second, &[other_ready], FOREVER);
         second.post(syscall::CHANNEL_WAIT, args);
@@ -506,7 +513,7 @@ mod positive {
             .expect("cancel message is still queued");
 
         let ticks = clock::ticks();
-        let args = wait_args(&mut first, &[send_ready], 3);
+        let args = wait_args(&mut first, &[send_ready], deadline_in(3));
         first.post(syscall::CHANNEL_WAIT, args);
         c.check("a full queue wait reaches its deadline").equals(
             completed(&mut first, "deadline waiter"),

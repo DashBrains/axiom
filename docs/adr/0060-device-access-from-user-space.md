@@ -231,13 +231,13 @@ uses them again. The IOMMU work can add the call, because it can take a translat
 
 Each interrupt object has a count of deliveries that starts at 0 and only grows.
 
-`interrupt_wait(interrupt, seen, timeout)` acknowledges every delivery up to `seen`. Then it waits
+`interrupt_wait(interrupt, seen, deadline)` acknowledges every delivery up to `seen`. Then it waits
 until the count is above `seen` and returns the count.
 
 ```text
 seen = 0
 loop:
-    seen = interrupt_wait(interrupt, seen, timeout)
+    seen = interrupt_wait(interrupt, seen, deadline)
     handle everything the device has finished
 ```
 
@@ -251,7 +251,7 @@ sets no wake flag.
 an event. The driver looks at its device each time.
 
 **A wait set** will report a source while its count is above the last acknowledgment. A call with
-timeout 0 then acknowledges. If nothing new has come it returns `TimedOut`, and the acknowledgment
+a deadline of 0 then acknowledges. If nothing new has come it returns `TimedOut`, and the acknowledgment
 still holds. This is a normal result.
 
 ### Delivery and masking
@@ -529,7 +529,9 @@ They are emulation results, and no limit follows from them.
 ## Calls and records
 
 The calls get provisional numbers from 85 in this order, in the next minor version after 1.7. A
-timeout counts ticks as in `wait_any`: 0 asks once, and `u64::MAX` never passes.
+deadline is a time of the monotonic clock in nanoseconds ([ADR
+0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#calls-and-units)): with 0 the call asks once,
+and `u64::MAX` never passes.
 
 | Call | Arguments | Right | Result |
 | --- | --- | --- | --- |
@@ -537,13 +539,13 @@ timeout counts ticks as in `wait_any`: 0 asks once, and `u64::MAX` never passes.
 | `device_assign` | root, device number `u64` | `ADMIN` | Device handle with all its rights |
 | `device_start` | device | `WRITE` | 0 |
 | `device_stop` | device | `ADMIN` | 0. The device will end. |
-| `device_wait` | device, timeout | `READ` | The state, once it is not preparing or stopping |
+| `device_wait` | device, deadline | `READ` | The state, once it is not preparing or stopping |
 | `device_config_read` | device, function `u32`, offset `u32`, width `u32` | `READ` | The value |
 | `device_memory` | device, BAR `u32`, offset `u64`, length `u64`, rights `u32` | `WRITE` | Memory handle |
 | `device_ports` | device, BAR `u32` | `WRITE` | The first port |
 | `device_pin` | device, pointer to `PinRequest` | `WRITE` | 0 |
 | `interrupt_create` | device or mediated ports, index `u32` | `WRITE`; `READ` for ports | Interrupt handle |
-| `interrupt_wait` | interrupt, seen `u64`, timeout | `READ` | The count |
+| `interrupt_wait` | interrupt, seen `u64`, deadline | `READ` | The count |
 | `port_read` | mediated ports, row `u32` | `READ` | The value of the row |
 
 A BAR is `function << 8 | number`, and an interrupt index is `function << 16 | table entry`. For
@@ -743,11 +745,9 @@ brings its tests.
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | `port_write(ports, row, value)`. The row defines the values that the kernel accepts. The clock row writes the index and the data in one step and keeps the bit that masks the NMI as it is. The keyboard row refuses the commands that reset the machine or write the output port. | Clock service, input service | The form before the freeze, the rows with those services |
-| An acknowledge call beside the wait. Zircon has both forms: its [wait](https://fuchsia.dev/reference/syscalls/interrupt_wait) acknowledges, and a source that is bound to a port has a [separate call](https://fuchsia.dev/reference/syscalls/interrupt_ack). | Wait set and timer record | Before the freeze |
 | Unpin with a number for each pin, the group of a function in `DeviceInfo`, groups of several functions, low addresses | IOMMU work | Before the freeze |
 | Reset and interrupts for devices without MSI-X or a function-level reset | The first such driver | With that driver |
 | Whether a device interrupt takes the CPU from a busy program | Work on several CPUs | With that work |
-| The unit of timeouts | Atomic waits | Before the freeze |
 
 ## Tests and evidence
 
@@ -767,7 +767,7 @@ it.
 | `udev-blk` | A hook raises the interrupt after the check of the count and before the thread is registered. The wait returns at once. | A wake of registered threads in place of the count, or a park that does not look at the count | |
 | `udev-blk` | The driver completes 100 reads by looking at the queue and never waits. The count stops at 2. Other programs go on. One wait with the count delivers again. | No mask in the handler | Messages on their way when the mask is written |
 | `udev-blk` | A hook raises two deliveries between the flag and the mask word of an unmask. Afterward the flag equals the mask bit in the table, and a source that is never acknowledged stops again. | Interrupts on in that step, in either order of the two writes | |
-| `udev-blk` | Waits with an older `seen`, and with timeout 0. The first leaves the mask. The second returns `TimedOut` and unmasks. | Unmask for every `seen` | |
+| `udev-blk` | Waits with an older `seen`, and with a deadline of 0. The first leaves the mask. The second returns `TimedOut` and unmasks. | Unmask for every `seen` | |
 | `udev-blk` | A masked entry is closed and opened again 200 times. Each time it delivers and stops at 2. An old handle is closed after a new driver has opened the same entry, which still delivers. A hook sends a stray message to a free vector. | A new vector each time, an old acknowledgment or flag, a mask of the new owner's entry, or a panic | A message that is late by itself |
 | `udev-reset` | A hook hides the confirmation and clears the BARs. The device is stuck with its frames, `close` of the driver returns, and all handles go. After the hook ends, `device_assign` frees the frames and gives a working device. | A time limit taken for a confirmation, pins that only a handle can reach, or checks that read the device again | A device that fails |
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |

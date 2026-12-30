@@ -5,11 +5,12 @@
 
 use core::num::NonZeroU16;
 
-use user_runtime::abi::channel::FOREVER;
 use user_runtime::abi::fs::NodeKind;
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{MessageTransfer, Out, OwnedHandle, ServiceConnectError, Start, println};
+use user_runtime::{
+    Deadline, MessageTransfer, Out, OwnedHandle, ServiceConnectError, Start, println,
+};
 use word_count::{Count, Counts, FILE_VERSION, Failure as CountFailure};
 
 user_runtime::main!(run);
@@ -94,8 +95,8 @@ enum Failure {
 
 fn ask(service: Handle, mut file: OwnedHandle) -> Result<Counts, Failure> {
     reject_directory(file.as_handle().map_err(Failure::Channel)?)?;
-    let client =
-        user_runtime::connect_service(service, FILE_VERSION, FOREVER).map_err(Failure::Connect)?;
+    let client = user_runtime::connect_service(service, FILE_VERSION, Deadline::NEVER)
+        .map_err(Failure::Connect)?;
     request(&client, &mut file)
 }
 
@@ -118,7 +119,7 @@ fn request(client: &OwnedHandle, file: &mut OwnedHandle) -> Result<Counts, Failu
     let call = user_runtime::ServiceCall {
         request: &request,
         transfers: &mut transfers,
-        timeout: FOREVER,
+        deadline: Deadline::NEVER,
     };
     let mut reply = [0u8; word_count::MAX_MESSAGE];
     let (length, count) =

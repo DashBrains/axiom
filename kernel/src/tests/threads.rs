@@ -30,6 +30,7 @@ use crate::process::usermode::kernel_stacks_in_use;
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadEnd, ThreadState, clock};
 use crate::tests::checks::Checks;
+use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 use crate::tests::hooks::{
     has_stopped, hold_changes, registrations, release_changes, resources, settles, turns_until,
     waits_in, warm_up,
@@ -63,6 +64,7 @@ pub(super) fn run() {
         ("nor do threads in turn", in_turn),
         ("nor do created threads", created_threads),
         ("nor do waits for a thread", waits_for_threads),
+        ("nor do deadlines", deadlines),
         ("nor do thread pointers", thread_pointers),
         ("nor do changes", threads_beside::changes),
         (
@@ -100,8 +102,8 @@ pub(super) fn handle(value: u64) -> Handle {
 }
 
 /// The arguments of a `thread_wait` that stores its record at `output`.
-pub(super) fn wait_args(thread: Handle, (timeout, output): (u64, u64)) -> [u64; 5] {
-    [raw(thread), timeout, output, 0, 0]
+pub(super) fn wait_args(thread: Handle, (deadline, output): (u64, u64)) -> [u64; 5] {
+    [raw(thread), deadline, output, 0, 0]
 }
 
 /// The record that a `thread_wait` stored.
@@ -518,14 +520,14 @@ fn waits_for_threads(c: &mut Checks) {
     let mut p = current();
     let mut target = p.sibling();
     let [first, second, third] = OUTPUTS;
-    c.check("a wait of 0 ticks for a live thread returns at once")
+    c.check("a deadline of 0 for a live thread returns at once")
         .equals(
             p.call(syscall::THREAD_WAIT, wait_args(target.thread, (0, first))),
             Err(AxiomError::TimedOut),
         );
     p.post(
         syscall::THREAD_WAIT,
-        wait_args(target.thread, (1 << 20, first)),
+        wait_args(target.thread, (deadline_in(FAR), first)),
     );
     let slot = p.slot();
     assert!(waits_in(slot, waits_for_thread), "thread_wait waits");
@@ -556,7 +558,7 @@ fn waits_for_threads(c: &mut Checks) {
             (results, [second, third].map(|output| end_at(&p, output))),
             ([Ok(0); 2], [end; 2]),
         );
-    c.check("a later wait gets it too, also with 0 ticks")
+    c.check("a later wait gets it too, also with a deadline of 0")
         .equals(
             (
                 p.call(syscall::THREAD_WAIT, wait_args(target.thread, (0, first))),
@@ -569,7 +571,7 @@ fn waits_for_threads(c: &mut Checks) {
     space.change(PAGE_3, PageChange::Leave);
     p.post(
         syscall::THREAD_WAIT,
-        wait_args(target.thread, (1 << 20, PAGE_3)),
+        wait_args(target.thread, (deadline_in(FAR), PAGE_3)),
     );
     let is_absent = |block| matches!(block, Block::PageUntil(_));
     assert!(waits_in(slot, is_absent), "it waits for the page");
@@ -580,6 +582,27 @@ fn waits_for_threads(c: &mut Checks) {
     space.change(PAGE_3, PageChange::Arrive);
     c.check("nor does a deadline take the end of a stopped thread away")
         .equals((p.finish(), end_at(&p, PAGE_3)), (Ok(0), end));
+}
+
+/// Every kind of deadline of a wait for a thread that goes on.
+fn deadlines(c: &mut Checks) {
+    let mut p = current();
+    let mut target = p.sibling();
+
+    TimedCall {
+        caller: &mut p,
+        number: syscall::THREAD_WAIT,
+        args: wait_args(target.thread, (0, DATA)),
+        deadline: 1,
+        late: AxiomError::TimedOut,
+        undo: &mut || {},
+    }
+    .check(c);
+    target.post(syscall::THREAD_EXIT, [7, 0, 0, 0, 0]);
+    c.check("the end of the thread still ends the wait").equals(
+        (p.finish(), end_at(&p, DATA)),
+        (Ok(0), Some(ThreadExit::Exited(7))),
+    );
 }
 
 /// Words of the record that [`Program::Pointer`] uses.

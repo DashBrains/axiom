@@ -131,11 +131,11 @@ pub(super) fn wait_args(
     proxy: &mut Proxy,
     endpoint: Handle,
     condition: WaitCondition,
-    timeout: u64,
+    deadline: u64,
 ) -> [u64; 5] {
     let entry = WaitEntry::new(endpoint, condition);
     proxy.write(PATH_A, &entry.encode());
-    [PATH_A, 1, timeout, 0, 0]
+    [PATH_A, 1, deadline, 0, 0]
 }
 
 pub(super) fn handle(raw: u64) -> Handle {
@@ -212,6 +212,7 @@ mod positive {
     use crate::process;
     use crate::scheduler::{self, Block, ThreadState, clock};
     use crate::tests::checks::Checks;
+    use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 
     use super::*;
 
@@ -229,6 +230,9 @@ mod positive {
             .equals(resources(), baseline.clone());
         backpressure(&mut c);
         c.check("backpressure returns frames, objects and heap")
+            .equals(resources(), baseline.clone());
+        deadlines(&mut c);
+        c.check("deadlines return frames, objects and heap")
             .equals(resources(), baseline.clone());
         fault_wakes_send(&mut c);
         c.check("fault teardown returns frames, objects and heap")
@@ -488,6 +492,46 @@ mod positive {
             receive(&mut b, right, 1, 0).expect("receive").0,
             b"y".to_vec(),
         );
+    }
+
+    /// Every kind of deadline of a wait for a message, and a wait that is repeated
+    /// because somebody else took the message.
+    fn deadlines(c: &mut Checks) {
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (left, right) = connect(&mut a, &mut b);
+        let args = wait_args(&mut b, right, WaitCondition::Receive, 0);
+
+        TimedCall {
+            caller: &mut b,
+            number: syscall::CHANNEL_WAIT,
+            args,
+            deadline: 2,
+            late: AxiomError::TimedOut,
+            undo: &mut || {},
+        }
+        .check(c);
+        send(&mut a, left, b"x", &[]).expect("a message");
+        c.check("a message still ends the wait")
+            .equals(finish_woken(&mut b), Ok(0));
+        receive(&mut b, right, 1, 0).expect("take the message");
+
+        let deadline = deadline_in(FAR);
+        let args = wait_args(&mut b, right, WaitCondition::Receive, deadline);
+        b.post(syscall::CHANNEL_WAIT, args);
+        park(&b);
+        let first = scheduler::state(b.slot());
+        send(&mut a, left, b"x", &[]).expect("a message");
+        finish_woken(&mut b).expect("the message ends the wait");
+        receive(&mut b, right, 1, 0).expect("somebody takes the message");
+        clock::advance_to(clock::ticks() + FAR / 2);
+        b.post(syscall::CHANNEL_WAIT, args);
+        park(&b);
+        c.check("a repeated wait ends when the first one would have")
+            .equals(scheduler::state(b.slot()), first);
+        clock::advance_to(clock::ticks() + FAR);
+        c.check("and is over then")
+            .equals(finish_woken(&mut b), Err(AxiomError::TimedOut));
     }
 
     fn fault_wakes_send(c: &mut Checks) {

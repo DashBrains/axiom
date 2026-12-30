@@ -660,7 +660,7 @@ sender's process label in each message and reports the kind and rights of
 the received handles.
 
 `channel_wait` watches for messages, room, or loss of a new channel's
-reader on up to eight channels with a relative deadline. A message on a
+reader on up to eight channels until a deadline. A message on a
 second channel can cancel a wait. A ready entry is a hint, so a later send can
 still find the queue full.
 
@@ -669,7 +669,7 @@ reserves reply memory and handle slots before it queues the request.
 It assigns a request ID and restores the caller's ID on delivery. The
 matching reply can arrive while the caller's ordinary queue is full.
 After the request enters the queue, a failure returns `OutcomeUnknown`.
-A timeout never establishes whether the service acted. The counting and
+A deadline that passes never establishes whether the service acted. The counting and
 network services use a write-only connect grant for clients, accept the
 only reader of each client channel through HELLO, and answer calls with
 the request's ID. Network streams still use ordinary messages for

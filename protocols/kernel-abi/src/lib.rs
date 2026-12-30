@@ -13,6 +13,7 @@ use core::fmt;
 use core::ops::BitOr;
 
 pub mod arch;
+pub mod clock;
 pub mod device;
 pub mod memory;
 mod messages;
@@ -515,13 +516,15 @@ pub mod syscall {
     /// (the handle needs `READ`).
     pub const NET_INFO: u64 = 26;
     /// `ticks()`: returns in `rdx` the timer ticks since boot (100 per
-    /// second), for a program's own deadlines. Timeouts passed to the kernel
-    /// stay relative.
+    /// second), for a program's own deadlines. The times that `sleep` and
+    /// `wait_any` take stay relative. It is the clock
+    /// [`crate::clock::MONOTONIC`] in another unit.
     pub const TICKS: u64 = 27;
     /// `time()`: returns in `rdx` the UTC time in whole seconds since the
     /// Unix epoch (see [`crate::time`]): the CMOS clock as read at boot,
     /// plus the timer ticks since. `Unavailable` if the clock's reading at
-    /// boot was not a valid date and time.
+    /// boot was not a valid date and time up to April 2262. It is the clock
+    /// [`crate::clock::UTC`] in whole seconds.
     pub const TIME: u64 = 28;
     /// `random(pointer, length)`: fills `length` bytes of user memory (at
     /// most [`MAX_RANDOM`]; the buffer must be user-writable) from the
@@ -580,7 +583,7 @@ pub mod syscall {
 
     /// Provisional readiness wait on up to eight channels (ADR 0046).
     /// Arguments are the address of a `channel::WaitEntry` array, its count,
-    /// and a relative timeout in ticks. Returns the first ready index.
+    /// and a deadline (see [`crate::clock`]). Returns the first ready index.
     pub const CHANNEL_WAIT: u64 = PROVISIONAL + 9;
     /// `channel_create(max_bytes, max_handles, pair)`.
     pub const CHANNEL_CREATE: u64 = PROVISIONAL + 10;
@@ -590,7 +593,10 @@ pub mod syscall {
     pub const CHANNEL_RECEIVE: u64 = PROVISIONAL + 12;
     /// `handle_info(handle, info)`.
     pub const HANDLE_INFO: u64 = PROVISIONAL + 13;
-    /// `channel_call(endpoint, request, timeout)`.
+    /// `channel_call(endpoint, request, deadline)`: sends a request and waits
+    /// for its reply (see [`crate::clock`] for the deadline). If the deadline
+    /// has passed before the request is queued, the call returns `TimedOut`
+    /// without an effect.
     pub const CHANNEL_CALL: u64 = PROVISIONAL + 14;
     /// `thread_self()`: returns a handle to the calling thread with
     /// [`crate::thread::RIGHTS`].
@@ -609,9 +615,9 @@ pub mod syscall {
     /// `thread_exit(code)`: ends the calling thread. With the last one, the
     /// process ends with code 0. Does not return.
     pub const THREAD_EXIT: u64 = PROVISIONAL + 18;
-    /// `thread_wait(thread, timeout, pointer)`: blocks until the thread has
+    /// `thread_wait(thread, deadline, pointer)`: blocks until the thread has
     /// stopped and writes a [`crate::thread::ThreadExit`] record (the handle
-    /// needs `READ`). The timeout counts ticks, as in `wait_any`.
+    /// needs `READ`). See [`crate::clock`] for the deadline.
     /// `InvalidArgument` for the calling thread itself.
     pub const THREAD_WAIT: u64 = PROVISIONAL + 19;
     // `PROVISIONAL + 20` belongs to the architecture, see `crate::arch`.
@@ -627,10 +633,17 @@ pub mod syscall {
     /// function, `Busy` if it has an owner, and `Unsupported` if the kernel
     /// cannot give it out. A stuck device can be assigned again.
     pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
-    /// `device_wait(device, timeout)`: blocks while the device is preparing or
+    /// `device_wait(device, deadline)`: blocks while the device is preparing or
     /// stopping and returns its [`crate::device::DeviceState`] (the handle
-    /// needs `READ`). The timeout counts ticks, as in `wait_any`.
+    /// needs `READ`). See [`crate::clock`] for the deadline.
     pub const DEVICE_WAIT: u64 = PROVISIONAL + 25;
+    /// `clock_read(clock)`: returns the value of [`crate::clock::MONOTONIC`]
+    /// or [`crate::clock::UTC`] in nanoseconds. `Unavailable` if the wall clock
+    /// has no date, and `InvalidArgument` for any other clock.
+    pub const CLOCK_READ: u64 = PROVISIONAL + 33;
+    /// `clock_info(clock, pointer)`: writes a [`crate::clock::ClockInfo`]
+    /// record, also for a wall clock without a date.
+    pub const CLOCK_INFO: u64 = PROVISIONAL + 34;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -659,7 +672,7 @@ pub mod channel {
 
     /// Most endpoints one `wait_any` or `channel_wait` watches.
     pub const MAX_WAIT: usize = 8;
-    /// A channel wait timeout that never passes.
+    /// A timeout of `wait_any`, or a deadline, that never passes.
     pub const FOREVER: u64 = u64::MAX;
 
     /// Readiness conditions for `channel_wait`.
@@ -1320,6 +1333,7 @@ mod tests {
             ],
             [85, 86, 89]
         );
+        assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);

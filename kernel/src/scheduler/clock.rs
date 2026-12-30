@@ -1,12 +1,24 @@
-//! Monotonic tick counter driven by the timer interrupt, and the uptime
-//! derived from it (the data source for the `uptime` command).
+//! Monotonic tick counter driven by the timer interrupt, and what is derived
+//! from it: the monotonic clock in nanoseconds (ADR 0061), and the uptime of the
+//! `uptime` command.
+//!
+//! The kernel counts deadlines in ticks. A deadline of a program is in
+//! nanoseconds, and `abi::clock::tick_of_deadline` rounds it up once, where the
+//! call enters.
 //!
 //! Ticks advance at the nominal `arch::TICK_HZ`. Under QEMU's TCG emulation
 //! they follow emulated time, not wall-clock time.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::clock::{TICK_NANOS, tick_start};
+
 use crate::arch;
+
+const _: () = assert!(
+    arch::TICK_HZ as u64 * TICK_NANOS == 1_000_000_000,
+    "the ABI and the timer agree on the length of a tick"
+);
 
 /// A single counter that only ever increases, so relaxed ordering is enough
 /// for every reader to see a non-decreasing sequence.
@@ -23,12 +35,20 @@ pub(crate) fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// The monotonic clock: nanoseconds since the timer started. It is the tick
+/// counter in another unit.
+pub(crate) fn nanos() -> u64 {
+    tick_start(ticks())
+}
+
 /// Moves the clock on to `tick`, unless it is past that already. So a case can
 /// reach a far deadline at once, and its preparation has room on a slow host.
 #[cfg(any(
+    feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-stop",
     feature = "test-threads",
+    feature = "test-udev-reset",
     feature = "test-user-copy"
 ))]
 pub(crate) fn advance_to(tick: u64) {

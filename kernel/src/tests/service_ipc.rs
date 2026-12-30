@@ -6,6 +6,7 @@ use abi::channel::{CallRequest, HandleTransfer, MAX_BYTES, MAX_HANDLES, MessageI
 use abi::{AxiomError, Handle, syscall};
 use alloc::vec::Vec;
 
+use super::deadlines::deadline_in;
 use super::msg::{INFO, create_pair, handle, receive};
 use super::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 
@@ -100,7 +101,7 @@ impl Proxy {
         self.write(address, &record.encode());
         self.post(
             syscall::CHANNEL_CALL,
-            [raw(endpoint), address, timeout, 0, 0],
+            [raw(endpoint), address, deadline_in(timeout), 0, 0],
         );
     }
 

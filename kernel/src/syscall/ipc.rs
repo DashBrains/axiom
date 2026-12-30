@@ -8,6 +8,7 @@
 //! copied once, and every later check uses that copy.
 
 use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT, WaitCondition, WaitEntry};
+use abi::clock::tick_of_deadline;
 use abi::process::Grant;
 use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -538,7 +539,7 @@ impl Watch {
     }
 }
 
-/// `channel_wait(entries, count, timeout)`. Input is copied once. Every
+/// `channel_wait(entries, count, deadline)`. Input is copied once. Every
 /// pass validates all entries, even when the first entry is ready.
 #[expect(
     clippy::too_many_arguments,
@@ -548,13 +549,9 @@ pub(super) fn channel_wait(
     caller: ObjectId,
     pointer: u64,
     count: u64,
-    timeout: u64,
+    deadline: u64,
 ) -> Result<u64, CallError> {
-    let deadline = if timeout == FOREVER {
-        FOREVER
-    } else {
-        clock::ticks().saturating_add(timeout)
-    };
+    let deadline = tick_of_deadline(deadline);
     let count = usize::try_from(count)
         .ok()
         .filter(|count| (1..=MAX_WAIT).contains(count))

@@ -34,6 +34,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
+use core::time::Duration;
 
 use http_client::{Error, Event, Head, Parser, Scheme, Url, UrlError};
 use net_protocol::{
@@ -50,8 +51,8 @@ use user_runtime::abi::fs::{CREATE, EXCLUSIVE};
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle, Rights};
 use user_runtime::{
-    MessageTransfer, Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start, print,
-    println,
+    Deadline, MessageTransfer, Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start,
+    duration_of_ticks, print, println,
 };
 
 user_runtime::main!(run);
@@ -61,7 +62,7 @@ const TIMEOUT: u16 = 500;
 /// Ticks without data before giving up.
 const IDLE: u64 = 500;
 /// How much longer than a timeout to wait for the service's answer.
-const SLACK: u64 = 100;
+const SLACK: Duration = Duration::from_secs(1);
 /// The largest body taken.
 const MAX_BODY: u64 = 16 << 20;
 
@@ -376,8 +377,8 @@ fn encode_request<'b>(url: &Url<'_>, buffer: &'b mut [u8; 512]) -> Result<&'b [u
 
 /// Opens a connection to `host` through the network service.
 fn connect_to(network: Handle, host: &str, port: u16) -> Result<Connection, Failure> {
-    let control =
-        user_runtime::connect_service(network, VERSION, SLACK).map_err(|error| match error {
+    let control = user_runtime::connect_service(network, VERSION, Deadline::after(SLACK)).map_err(
+        |error| match error {
             ServiceConnectError::Channel(AxiomError::PeerClosed) => {
                 Failure::ServiceMessage("the service is gone")
             }
@@ -398,7 +399,8 @@ fn connect_to(network: Handle, host: &str, port: u16) -> Result<Connection, Fail
             ServiceConnectError::Malformed(_) => {
                 Failure::ServiceMessage("invalid connection reply")
             }
-        })?;
+        },
+    )?;
     let address = address_of(&control, host)?;
     let stream = open(&control, address, port)?;
 
@@ -661,7 +663,9 @@ fn receive<'a>(
     connection: &OwnedHandle,
     received: &'a mut [u8; MAX_MESSAGE],
 ) -> Result<Message<'a>, Failure> {
-    if let Err(error) = user_runtime::wait_service(connection, IDLE) {
+    if let Err(error) =
+        user_runtime::wait_service(connection, Deadline::after(duration_of_ticks(IDLE)))
+    {
         if error == AxiomError::TimedOut {
             return Err(Failure::TimedOut);
         }
@@ -1005,7 +1009,7 @@ fn ask<T: Reply>(
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
             transfers,
-            timeout: u64::from(TIMEOUT) + SLACK,
+            deadline: Deadline::after(duration_of_ticks(TIMEOUT.into()) + SLACK),
         },
         &mut reply,
     )

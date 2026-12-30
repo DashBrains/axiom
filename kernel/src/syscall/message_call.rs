@@ -1,9 +1,9 @@
 //! Request commit, arrival wait and delivery for channel calls.
 
 use abi::channel::{
-    CallRequest, FOREVER, HandleTransfer, MESSAGE_BYTES, MESSAGE_HANDLES, MessageInfo,
-    ReceivedHandle,
+    CallRequest, HandleTransfer, MESSAGE_BYTES, MESSAGE_HANDLES, MessageInfo, ReceivedHandle,
 };
+use abi::clock::tick_of_deadline;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::boxed::Box;
 use handle_table::Access;
@@ -22,19 +22,18 @@ use crate::ipc::{
 };
 use crate::objects::wait::{CallError, Event};
 use crate::objects::{self, arena_error, drop_reference};
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{self, Block};
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
 
+/// `channel_call(endpoint, request, deadline)`. A deadline that has passed ends
+/// the call as one that passes during it does: `TimedOut` without an effect,
+/// after every refusal that does not need an absent page.
 pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
-    let [raw, pointer, timeout] = args;
-    let deadline = if timeout == FOREVER {
-        FOREVER
-    } else {
-        clock::ticks().saturating_add(timeout)
-    };
+    let [raw, pointer, deadline] = args;
+    let deadline = tick_of_deadline(deadline);
     let handle = user_handle(raw)?;
-    let (thread, reply) = begin(caller, handle, (pointer, timeout, deadline))?;
+    let (thread, reply) = begin(caller, handle, (pointer, deadline))?;
     #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
     crate::tests::after_call_commit(caller, thread);
     finish_call(caller, thread, (deadline, &reply))
@@ -44,10 +43,10 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
 fn begin(
     caller: ObjectId,
     handle: Handle,
-    timing: (u64, u64, u64),
+    call: (u64, u64),
 ) -> Result<(ObjectId, Outputs), CallError> {
     let mut effects = SendEffects::new();
-    let started = start(caller, handle, (timing, &mut effects))?;
+    let started = start(caller, handle, (call, &mut effects))?;
     effects.release();
     Ok(started)
 }
@@ -56,14 +55,10 @@ fn begin(
 fn start(
     caller: ObjectId,
     handle: Handle,
-    ((pointer, timeout, deadline), effects): ((u64, u64, u64), &mut SendEffects),
+    ((pointer, deadline), effects): ((u64, u64), &mut SendEffects),
 ) -> Result<(ObjectId, Outputs), CallError> {
     let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
-    let (request, requests, reply) = prepare(
-        (caller, handle),
-        (pointer, timeout, deadline),
-        &mut requests,
-    )?;
+    let (request, requests, reply) = prepare((caller, handle), (pointer, deadline), &mut requests)?;
 
     let input = Input {
         handle,
@@ -99,15 +94,12 @@ fn finish_call(
 #[inline(never)]
 fn prepare(
     (caller, handle): (ObjectId, Handle),
-    (pointer, timeout, deadline): (u64, u64, u64),
+    (pointer, deadline): (u64, u64),
     requests: &mut [Request; MESSAGE_HANDLES],
 ) -> Result<(UserBuffer<Read>, &[Request], Outputs), CallError> {
     let (_, limits) = with_own_handles(caller, |arena, handles| {
         native_end(arena, handles, (handle, ACCESS))
     })?;
-    if timeout == 0 {
-        return Err(AxiomError::InvalidArgument.into());
-    }
 
     let shape = read_shape(caller, handle, (pointer, deadline))?;
     let (request, reply) = buffers(shape, limits)?;

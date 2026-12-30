@@ -290,6 +290,8 @@ call must extend it.
 | `memory_create`, `address_space_self` in [ADR 0045](0045-memory-objects-and-user-copy.md) | Create an object, or a handle to the caller's own address space |
 | `domain_create` without a parent in [ADR 0049](0049-revocation-domains.md), `fault_port_create` in [ADR 0050](0050-exceptions-and-foreign-execution.md) | Create an object |
 | `thread_self`, `thread_create`, `thread_exit`, `thread_set_pointer` in [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) | Act on the calling thread, or create a thread in the caller's own process |
+| `clock_read`, `clock_info` in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) | Read a clock |
+| `atomic_wait`, `atomic_wake`, `wait_set_create` in ADR 0061 | Act on memory that the caller has mapped, or create an object |
 | `fault_bind` with the target 0 and the port 0 in ADR 0050 | Ends a binding of the caller |
 
 **`ticks` guarantees** the count of ticks since boot. One tick is 1/100
@@ -297,7 +299,7 @@ second on every architecture, whatever timer the hardware has, because
 service protocols express deadlines in ticks. The count never goes back. If
 one thread reads it and then causes another thread to read it, the second
 value is not smaller, on any CPU. It does not follow changes to the wall
-clock.
+clock. `clock_read` gives the same count in nanoseconds.
 
 **`time` stays a call without a handle** after the clock moves to a service.
 It returns whole seconds of UTC since the Unix epoch, computed by the kernel as
@@ -348,11 +350,11 @@ Linux gives programs a kernel library with versioned symbols, see
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | Native trap instruction on x86-64 | Candidate work, from the measurements | In the candidate |
-| Clock object kind, its set call, the range of the offset, when a new offset takes effect, and the policy that hides the date | Wait set and timer record | Before the candidate |
-| Resolution of both clocks, and the clock during system sleep | Wait set and timer record | Before the candidate |
-| `wait_any`, and `channel_wait` of ADR 0046, kept beside wait sets or removed | Wait set and timer record | Before the candidate |
 | Final start data of a program, in place of `StartData` | Delegated process control record | Before the candidate |
 | How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
+
+ADR 0061 has settled the clocks and their object, their resolution, system sleep, and what becomes
+of `wait_any` and `channel_wait`.
 
 ## Invariants, tests, and evidence
 

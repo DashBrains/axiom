@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod deadline;
 mod devices;
 pub mod heap;
 pub mod memory;
@@ -38,6 +39,7 @@ mod service;
 pub mod thread;
 mod thread_local;
 mod threads;
+pub use deadline::*;
 pub use devices::*;
 pub use messages::*;
 pub use service::*;
@@ -727,9 +729,6 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
 /// peer has room or is gone. A second receive entry can signal cancellation.
 /// Readiness does not reserve a message or queue slot.
 ///
-/// The timeout is in ticks, with 0 to poll and `abi::channel::FOREVER` to
-/// wait without a deadline.
-///
 /// # Errors
 ///
 /// `TimedOut` if nothing is ready at the deadline, `InvalidArgument` for
@@ -737,7 +736,7 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
 /// peer-reader condition on an old channel.
 pub fn channel_wait(
     entries: &[abi::channel::WaitEntry],
-    timeout: u64,
+    deadline: Deadline,
 ) -> Result<usize, AxiomError> {
     use abi::channel::{MAX_WAIT, WaitEntry};
 
@@ -752,7 +751,13 @@ pub fn channel_wait(
 
     let index = syscall(
         syscall::CHANNEL_WAIT,
-        [address(&records), word(entries.len()), timeout, 0, 0],
+        [
+            address(&records),
+            word(entries.len()),
+            deadline.to_raw(),
+            0,
+            0,
+        ],
     )?;
 
     count_from(index)
@@ -808,8 +813,9 @@ pub fn net_info(device: Handle) -> Result<abi::net::Info, AxiomError> {
     abi::net::Info::decode(&record).ok_or(AxiomError::InvalidArgument)
 }
 
-/// Timer ticks since boot (100 per second), for the program's own
-/// deadlines; timeouts passed to the kernel are relative.
+/// Timer ticks since boot (100 per second), for the program's own deadlines.
+/// The times for [`sleep`] and [`wait_any`] are relative, and the other calls
+/// that wait take a [`Deadline`].
 pub fn ticks() -> u64 {
     syscall(syscall::TICKS, [0; 5]).unwrap_or(0)
 }

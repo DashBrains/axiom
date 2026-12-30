@@ -142,12 +142,12 @@ fn assign(p: &mut Proxy, root: Handle, number: u64) -> Result<Handle, AxiomError
         .map(handle)
 }
 
-fn wait_args(device: Handle, timeout: u64) -> [u64; 5] {
-    [raw(device), timeout, 0, 0, 0]
+fn wait_args(device: Handle, deadline: u64) -> [u64; 5] {
+    [raw(device), deadline, 0, 0, 0]
 }
 
-fn wait(p: &mut Proxy, device: Handle, timeout: u64) -> Result<DeviceState, AxiomError> {
-    p.call(syscall::DEVICE_WAIT, wait_args(device, timeout))
+fn wait(p: &mut Proxy, device: Handle, deadline: u64) -> Result<DeviceState, AxiomError> {
+    p.call(syscall::DEVICE_WAIT, wait_args(device, deadline))
         .map(|state| DeviceState::from_raw(state).expect("a known state"))
 }
 

@@ -24,6 +24,7 @@ use crate::objects;
 use crate::process::usermode::CODE_BASE;
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
+use crate::tests::deadlines::deadline_in;
 use crate::tests::hooks::{Fillers, is_waiting, registrations, resources, turns_until, warm_up};
 use crate::tests::proxy::{DATA, Proxy, raw};
 
@@ -332,7 +333,7 @@ fn waiting(c: &mut Checks, disks: Disks) {
     c.check("a device that is preparing, at the deadline")
         .equals(wait(&mut p, device, 0), Err(AxiomError::TimedOut));
     let start = clock::ticks();
-    let result = wait(&mut p, device, 5);
+    let result = wait(&mut p, device, deadline_in(5));
     c.check("and after a deadline of 5 ticks").equals(
         (result, clock::ticks() - start >= 5),
         (Err(AxiomError::TimedOut), true),

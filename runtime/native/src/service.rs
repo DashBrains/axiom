@@ -8,7 +8,7 @@ use wire::{ClientRoom, Hello, HelloReply, HelloStatus, Version};
 
 use crate::messages::send_to;
 use crate::{
-    ChannelCall, MessageTransfer, OwnedHandle, Received, channel_call, channel_create,
+    ChannelCall, Deadline, MessageTransfer, OwnedHandle, Received, channel_call, channel_create,
     channel_receive, channel_send, channel_wait,
 };
 
@@ -62,11 +62,11 @@ impl fmt::Display for ServiceConnectError {
 
 impl core::error::Error for ServiceConnectError {}
 
-/// A request's bytes, handle transfers and deadline in ticks.
+/// A request's bytes, handle transfers and deadline.
 pub struct ServiceCall<'a, 'transfer> {
     pub request: &'a [u8],
     pub transfers: &'a mut [MessageTransfer<'transfer>],
-    pub timeout: u64,
+    pub deadline: Deadline,
 }
 
 /// Creates a pair for the requests and replies of a service.
@@ -99,7 +99,7 @@ pub fn stream_channel() -> Result<(OwnedHandle, OwnedHandle), AxiomError> {
 pub fn connect_service(
     service: Handle,
     version: Version,
-    timeout: u64,
+    deadline: Deadline,
 ) -> Result<OwnedHandle, ServiceConnectError> {
     let (near, mut far) = service_channel().map_err(ServiceConnectError::Channel)?;
     let hello = Hello::new(version);
@@ -111,7 +111,7 @@ pub fn connect_service(
     )
     .map_err(ServiceConnectError::Channel)?;
 
-    wait_service(&near, timeout).map_err(ServiceConnectError::Channel)?;
+    wait_service(&near, deadline).map_err(ServiceConnectError::Channel)?;
     let mut bytes = [0; MAX_BYTES];
     let (length, count) =
         receive_service(&near, &mut bytes).map_err(ServiceConnectError::Channel)?;
@@ -183,9 +183,9 @@ pub fn accept_service(
 /// # Errors
 ///
 /// The errors of `channel_wait`, including `TimedOut`.
-pub fn wait_service(endpoint: &OwnedHandle, timeout: u64) -> Result<(), AxiomError> {
+pub fn wait_service(endpoint: &OwnedHandle, deadline: Deadline) -> Result<(), AxiomError> {
     let entry = endpoint.wait_entry(WaitCondition::Receive)?;
-    channel_wait(&[entry], timeout).map(|_| ())
+    channel_wait(&[entry], deadline).map(|_| ())
 }
 
 /// Receives an ordinary service message. Drops any handles that came with it.
@@ -222,7 +222,7 @@ pub fn request_service(
             transfers: call.transfers,
             reply,
             received: &mut received,
-            timeout: call.timeout,
+            deadline: call.deadline,
         },
     )
     .map_err(|error| {

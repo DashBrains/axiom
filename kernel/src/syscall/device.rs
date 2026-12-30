@@ -1,6 +1,7 @@
 //! The calls for devices (ADR 0060). They are provisional, so only a program
 //! built for this ABI version reaches them.
 
+use abi::clock::tick_of_deadline;
 use abi::device::{DeviceInfo, DeviceState};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
@@ -80,13 +81,12 @@ pub(super) fn assign(caller: ObjectId, root: u64, number: u64) -> Result<u64, Ax
     Ok(u64::from(handle.to_raw()))
 }
 
-/// `device_wait(device, timeout)`. Several threads can wait, and each gets the
+/// `device_wait(device, deadline)`. Several threads can wait, and each gets the
 /// state. A state that ends the wait is reported even if the deadline has
 /// passed.
-pub(super) fn wait(caller: ObjectId, device: u64, timeout: u64) -> Result<u64, CallError> {
+pub(super) fn wait(caller: ObjectId, device: u64, deadline: u64) -> Result<u64, CallError> {
     let handle = user_handle(device)?;
-    // `FOREVER` stays the highest tick count, which never passes.
-    let deadline = clock::ticks().saturating_add(timeout);
+    let deadline = tick_of_deadline(deadline);
 
     complete_before(caller, deadline, |round| {
         let id = round
