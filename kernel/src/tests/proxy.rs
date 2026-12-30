@@ -46,6 +46,8 @@ const READ_BEFORE: u64 = 10;
 const READ_AFTER: u64 = 11;
 #[cfg(feature = "user-page-hooks")]
 const FOUND: u64 = 12;
+#[cfg(feature = "test-shm")]
+const BUSY_SENDS: u64 = 14;
 
 pub(super) struct Proxy {
     context: UserContext,
@@ -55,9 +57,21 @@ pub(super) struct Proxy {
 
 impl Proxy {
     /// Starts a proxy holding `grants` (kernel handles delegated with the
-    /// given rights); returns the handles in its table. It is a 1.0 program.
+    /// given rights and `TRANSFER` for kernel grants that name `DUPLICATE`).
+    /// Returns the handles in the table of this 1.0 program.
     pub(super) fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
-        Self::for_version(LEGACY, grants)
+        let grants: alloc::vec::Vec<_> = grants
+            .iter()
+            .map(|&(handle, rights)| {
+                let rights = if rights.contains(Rights::DUPLICATE) {
+                    rights | Rights::TRANSFER
+                } else {
+                    rights
+                };
+                (handle, rights)
+            })
+            .collect();
+        Self::for_version(LEGACY, &grants)
     }
 
     /// [`new`](Self::new), as a program built for `version`.
@@ -258,7 +272,7 @@ impl Proxy {
 
     /// The kind and rights of each handle a child of the proxy was started
     /// with, and its handle count.
-    #[cfg(feature = "test-spawn")]
+    #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
     pub(super) fn child_grants(
         &self,
         child: Handle,
@@ -422,23 +436,49 @@ impl Proxy {
         bytes: &[u8],
         grants: &[(Handle, Rights)],
     ) -> Result<(), AxiomError> {
+        let args = self.send_args(endpoint, (bytes, grants));
+        self.call(syscall::SEND, args).map(|_| ())
+    }
+
+    fn send_args(
+        &mut self,
+        endpoint: Handle,
+        (bytes, grants): (&[u8], &[(Handle, Rights)]),
+    ) -> [u64; 5] {
         let mut records = alloc::vec::Vec::new();
         for &(handle, rights) in grants {
             records.extend_from_slice(&abi::process::Grant { handle, rights }.encode());
         }
         self.write(DATA, bytes);
         self.write(PATH_B, &records);
-        self.call(
-            syscall::SEND,
-            [
-                raw(endpoint),
-                DATA,
-                bytes.len() as u64,
-                PATH_B,
-                grants.len() as u64,
-            ],
-        )
-        .map(|_| ())
+        [
+            raw(endpoint),
+            DATA,
+            bytes.len() as u64,
+            PATH_B,
+            grants.len() as u64,
+        ]
+    }
+
+    /// Repeatedly sends one message from ring 3 and drains replies whenever
+    /// the queue fills. The proxy stops when its process is closed.
+    #[cfg(feature = "test-shm")]
+    pub(super) fn flood(&mut self, endpoint: Handle, message: (&[u8], &[(Handle, Rights)])) {
+        let args = self.send_args(endpoint, message);
+        self.set_word(BUSY_SENDS, 1);
+        self.post(syscall::SEND, args);
+    }
+
+    /// How often the busy sender filled its request queue.
+    #[cfg(feature = "test-shm")]
+    pub(super) fn busy_sends(&self) -> u64 {
+        self.word(BUSY_SENDS).saturating_sub(1)
+    }
+
+    /// Posts a store of one byte to `address` after the next system call.
+    #[cfg(feature = "test-shm-negative")]
+    pub(super) fn write_after(&mut self, address: u64) {
+        self.set_word(13, address);
     }
 
     /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
@@ -568,7 +608,7 @@ impl Proxy {
     }
 }
 
-fn raw(handle: Handle) -> u64 {
+pub(super) fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
 }
 

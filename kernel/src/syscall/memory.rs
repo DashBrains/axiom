@@ -7,8 +7,8 @@
 //! page.
 
 use abi::memory::{
-    AddressSpaceInfo, CACHE_NORMAL, KIND_ANONYMOUS, MAP_IN_RESERVED, MapRequest, MemoryInfo,
-    OBJECT_RIGHTS, Permissions, RegionInfo, SPACE_RIGHTS, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
+    AddressSpaceInfo, KIND_ANONYMOUS, MAP_IN_RESERVED, MapRequest, MemoryInfo, OBJECT_RIGHTS,
+    Permissions, RegionInfo, SPACE_RIGHTS, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
     UNMAP_TO_RESERVED,
 };
 use abi::{AxiomError, Handle, ObjectKind, Rights, user};
@@ -107,14 +107,15 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, A
         let id = round.handles.get(handle, object_with(Rights::READ))?;
         let destination = round.memory.check(round.arena, &destination)?;
         let object = round.arena.get(id).map_err(arena_error)?;
-        let size = object.as_memory()?.size();
+        let pages = object.as_memory()?;
+        let (size, cache_mode) = (pages.size(), pages.cache_mode());
         let present = round.memory.ready()?;
 
         let info = MemoryInfo {
             size,
             committed: size,
             kind: KIND_ANONYMOUS,
-            cache_mode: CACHE_NORMAL,
+            cache_mode,
             flags: 0,
             reserved: 0,
         };
@@ -354,6 +355,39 @@ pub(super) fn unmap(
     Ok(0)
 }
 
+/// `address_space_protect(space, address, length, permissions)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn protect(
+    caller: ObjectId,
+    space: u64,
+    address: u64,
+    length: u64,
+    permissions: u64,
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    let limits = limits(caller, handle, Rights::WRITE)?;
+    let span = Span::new(address, length)
+        .filter(|span| limits.contains(*span))
+        .ok_or(AxiomError::InvalidArgument)?;
+    let permissions = u32::try_from(permissions)
+        .ok()
+        .and_then(Permissions::from_bits)
+        .filter(|permissions| permissions.is_mappable())
+        .ok_or(AxiomError::InvalidArgument)?;
+
+    let change = complete(caller, |round| {
+        let space = round.handles.get(handle, space_with(Rights::WRITE))?;
+        address_space::begin_protect(round.arena, space, (span, permissions))
+            .map_err(|error| refused(error, &round.memory))
+    })?;
+
+    change.complete(scheduler::yield_now)?;
+    Ok(0)
+}
+
 /// `address_space_query(space, address, pointer)`: the whole range around any
 /// address.
 #[expect(
@@ -382,13 +416,25 @@ pub(super) fn query(
             .mappings()
             .region(address)
             .map_err(|error| refused(error.into(), &round.memory))?;
+        let cache_mode = match region.usage {
+            Usage::Mapped(mapping) => {
+                let object = round.arena.get(mapping.object).map_err(arena_error)?;
+                object.as_memory()?.cache_mode()
+            }
+            Usage::Free | Usage::Reserved => 0,
+        };
         let present = round.memory.ready()?;
 
-        destination.write_from(&present, &region_info(region).encode())?;
+        let info = RegionInfo {
+            cache_mode,
+            ..region_info(region)
+        };
+        destination.write_from(&present, &info.encode())?;
         Ok(0)
     })
 }
 
+/// The record of `region`, without the cache mode, which the object knows.
 fn region_info(region: Region<ObjectId>) -> RegionInfo {
     let range = RegionInfo {
         start: region.span.start(),
@@ -410,7 +456,6 @@ fn region_info(region: Region<ObjectId>) -> RegionInfo {
             permissions: mapping.permissions.bits(),
             maximum: mapping.maximum.bits(),
             kind: KIND_ANONYMOUS,
-            cache_mode: CACHE_NORMAL,
             ..range
         },
     }

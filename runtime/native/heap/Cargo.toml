@@ -1,0 +1,18 @@
+[package]
+name = "program-heap"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+description = "no_std heap of an Axiom program: grows by whole memory objects and gives empty ones back"
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+abi = { path = "../../../protocols/kernel-abi" }
+linked_list_allocator = { version = "=0.10.6", default-features = false }
+
+[lints]
+workspace = true

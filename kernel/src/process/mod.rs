@@ -327,14 +327,10 @@ impl Registration<'_> {
                 objects::delegate(self.arena, delegation, destination)?
             }
             GrantSource::Process(parent) => {
+                let version = version(self.arena, parent)?;
                 with_handles_taken(self.arena, parent, |arena, table| {
-                    check_can_leave(table.attenuate(handle, rights)?.0.kind)?;
-                    let delegation = Delegation {
-                        table,
-                        source: handle,
-                        rights,
-                    };
-                    objects::delegate(arena, delegation, destination)
+                    let resolved = resolve_spawn_grant(table, version, grant)?;
+                    objects::delegate_resolved(arena, resolved, destination)
                 })?
             }
         };
@@ -398,24 +394,53 @@ pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, Axio
     Ok(process_ref(arena, id)?.version)
 }
 
-/// Checks that a handle to an object of `kind` can go to another process. No
-/// memory object can, for now (ADR 0045).
-///
-/// # Errors
-///
-/// `Unsupported` for a memory object.
+/// The rights of a copy after the named rights have been validated. The
+/// compatibility rule in ADR 0046 can only preserve an existing right.
+pub(crate) const fn copied_rights(version: Version, source: Rights, named: Rights) -> Rights {
+    if !version.has_provisional_calls()
+        && named.contains(Rights::DUPLICATE)
+        && source.contains(Rights::TRANSFER)
+    {
+        return named.union(Rights::TRANSFER);
+    }
+
+    named
+}
+
+/// Checks a user spawn grant without taking a reference. The final grant
+/// and the check before a page wait both follow this rule.
+pub(crate) fn resolve_spawn_grant(
+    table: &ProcessHandles,
+    version: Version,
+    grant: (Handle, Rights),
+) -> Result<(Access, ObjectId), AxiomError> {
+    let (handle, rights) = grant;
+    let (kind, held, object) = table.resolve(handle)?;
+    let required = Rights::DUPLICATE | Rights::TRANSFER | rights;
+    if !held.contains(required) {
+        return Err(AxiomError::AccessDenied);
+    }
+    check_can_leave(kind)?;
+
+    Ok((
+        Access::new(kind, copied_rights(version, held, rights)),
+        object,
+    ))
+}
+
+/// Only kinds whose outgoing references cannot form a cycle can travel.
+/// Channel references also need the queue checks in X5.
 pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
     match kind {
-        ObjectKind::MemoryRegion => Err(AxiomError::Unsupported),
-        ObjectKind::Task
-        | ObjectKind::Channel
+        ObjectKind::Channel
         | ObjectKind::Console
-        | ObjectKind::Process
-        | ObjectKind::Thread
-        | ObjectKind::AddressSpace
+        | ObjectKind::MemoryRegion
         | ObjectKind::File
         | ObjectKind::Directory
         | ObjectKind::NetDevice => Ok(()),
+        ObjectKind::Task | ObjectKind::Process | ObjectKind::Thread | ObjectKind::AddressSpace => {
+            Err(AxiomError::Unsupported)
+        }
     }
 }
 
@@ -657,7 +682,7 @@ pub(crate) fn delegate_into(
 /// The kind and rights of each handle a child was started with, read from
 /// its entry registers, and how many handles its table holds (test
 /// kernels). `child` is a handle in `parent`'s own table.
-#[cfg(feature = "test-spawn")]
+#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
 pub(crate) fn child_grants(
     parent: Handle,
     child: Handle,

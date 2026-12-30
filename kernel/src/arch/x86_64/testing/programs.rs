@@ -1,7 +1,9 @@
 //! Position-independent test programs embedded in test kernels. Each entry
 //! is an assembly symbol. Real programs are loaded from the boot archive.
 
-use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WRITE, YIELD};
+use abi::AxiomError;
+use abi::channel::MAX_BYTES;
+use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, RECEIVE, SEND, SLEEP, WAIT_ANY, WRITE, YIELD};
 
 core::arch::global_asm!(
     ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -208,6 +210,9 @@ core::arch::global_asm!(
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
     // Words 10 and 11 can each hold an address to read, right before and
     // right after the syscall. Word 12 gets what the second read found.
+    // Word 13 can hold the address of a store after the syscall.
+    // In the shared-memory case, word 14 starts a busy sender and counts
+    // its attempts on a full queue. The reply buffer begins at word 16.
     // With nothing requested, it yields.
     ".global axiom_user_proxy",
     "axiom_user_proxy:",
@@ -220,6 +225,10 @@ core::arch::global_asm!(
     "int 0x80",
     "jmp 12b",
     "13:",
+    ".if {busy_fixture}",
+    "cmp qword ptr [rbx + 112], 0",
+    "jne .Lbusy_send",
+    ".endif",
     "mov rcx, [rbx + 80]",
     "test rcx, rcx",
     "jz 14f",
@@ -240,9 +249,59 @@ core::arch::global_asm!(
     "mov rcx, [rcx]",
     "mov [rbx + 96], rcx",
     "15:",
+    "mov rcx, [rbx + 104]",
+    "test rcx, rcx",
+    "jz 16f",
+    "mov byte ptr [rcx], 42",
+    "16:",
     "mov rax, [rbx]",
     "mov [rbx + 8], rax",
     "jmp 12b",
+    ".if {busy_fixture}",
+    // Fill the request queue, then drain replies before retrying. A zero
+    // wait timeout lets the sender keep its place even without a reply.
+    ".Lbusy_send:",
+    "mov rdi, [rbx + 24]",
+    "mov rsi, [rbx + 32]",
+    "mov rdx, [rbx + 40]",
+    "mov r10, [rbx + 48]",
+    "mov r8, [rbx + 56]",
+    "mov eax, {send}",
+    "int 0x80",
+    "test eax, eax",
+    "jz .Lbusy_send",
+    "cmp eax, {busy}",
+    "jne .Lbusy_exit",
+    "inc qword ptr [rbx + 112]",
+    ".Lbusy_drain:",
+    "lea rdi, [rbx + 24]",
+    "mov esi, 1",
+    "xor edx, edx",
+    "mov eax, {wait_any}",
+    "int 0x80",
+    "cmp eax, {timed_out}",
+    "je .Lbusy_yield",
+    "test eax, eax",
+    "jnz .Lbusy_exit",
+    "mov rdi, [rbx + 24]",
+    "lea rsi, [rbx + 128]",
+    "mov edx, {message_bytes}",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "mov eax, {receive}",
+    "int 0x80",
+    "test eax, eax",
+    "jz .Lbusy_drain",
+    ".Lbusy_exit:",
+    "mov edi, eax",
+    "mov eax, {exit}",
+    "int 0x80",
+    "ud2",
+    ".Lbusy_yield:",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "jmp .Lbusy_send",
+    ".endif",
     ".global axiom_user_end",
     "axiom_user_end:",
     ".popsection",
@@ -253,6 +312,13 @@ core::arch::global_asm!(
     read = const READ,
     sleep = const SLEEP,
     yield_ = const YIELD,
+    busy_fixture = const cfg!(feature = "test-shm") as u8,
+    send = const SEND,
+    receive = const RECEIVE,
+    wait_any = const WAIT_ANY,
+    busy = const AxiomError::Busy.code(),
+    timed_out = const AxiomError::TimedOut.code(),
+    message_bytes = const MAX_BYTES,
 );
 
 unsafe extern "C" {

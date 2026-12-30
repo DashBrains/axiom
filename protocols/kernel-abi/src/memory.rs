@@ -27,8 +27,13 @@ pub const UNMAP_TO_RESERVED: u32 = 1;
 /// The kind of an ordinary memory object, whose pages are all committed when
 /// it is created. Other values are reserved.
 pub const KIND_ANONYMOUS: u32 = 1;
-/// The cache mode of ordinary memory. Other values are reserved.
+/// The cache mode of ordinary memory, which every object has. The mode belongs
+/// to the object, so all mappings of a page agree on it.
 pub const CACHE_NORMAL: u32 = 0;
+/// Reserved for device memory. No call accepts or returns it.
+pub const CACHE_UNCACHED: u32 = 1;
+/// Reserved for device memory. No call accepts or returns it.
+pub const CACHE_WRITE_COMBINING: u32 = 2;
 
 /// [`RegionInfo::state`]: nothing uses the range.
 pub const STATE_FREE: u32 = 1;
@@ -372,7 +377,11 @@ mod tests {
     fn the_published_values_are_fixed() {
         assert_eq!((MAP_IN_RESERVED, UNMAP_TO_RESERVED), (1, 1));
         assert_eq!((STATE_FREE, STATE_RESERVED, STATE_MAPPED), (1, 2, 3));
-        assert_eq!((KIND_ANONYMOUS, CACHE_NORMAL), (1, 0));
+        assert_eq!(KIND_ANONYMOUS, 1);
+        assert_eq!(
+            [CACHE_NORMAL, CACHE_UNCACHED, CACHE_WRITE_COMBINING],
+            [0, 1, 2]
+        );
     }
 
     #[test]

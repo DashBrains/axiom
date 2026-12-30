@@ -43,6 +43,19 @@ fn unmap(
     Ok(objects)
 }
 
+/// Gives `at` the permissions, and returns the objects of the mappings that
+/// it split.
+fn protect(
+    table: &mut MappingTable<u32>,
+    at: Span,
+    permissions: Permissions,
+) -> Result<[Option<u32>; 2], Refusal> {
+    let split = table.check_protect(at, permissions)?;
+    table.begin_protect(at, permissions)?;
+    table.finish_protect(at, permissions);
+    Ok(split)
+}
+
 fn region(table: &MappingTable<u32>, page: u64) -> Region<u32> {
     table
         .region(BASE + page * PAGE_SIZE)
@@ -214,6 +227,147 @@ fn an_unmap_splits_what_it_cuts() {
     let tail = region(&table, 8);
     assert_eq!(tail.span, span(8, 4));
     assert_eq!(tail.usage, Usage::Mapped(show(1, 4)), "the offset moves");
+}
+
+#[test]
+fn a_protect_in_the_middle_changes_only_the_middle() {
+    let mut table = table();
+    map(&mut table, span(4, 8), 1).expect("map");
+
+    assert_eq!(
+        protect(&mut table, span(6, 2), Permissions::READ_WRITE),
+        Ok([Some(1), Some(1)]),
+        "both ends need a reference"
+    );
+    let writable = Mapping {
+        permissions: Permissions::READ_WRITE,
+        ..show(1, 2)
+    };
+    for (page, at, mapping) in [
+        (5, span(4, 2), show(1, 0)),
+        (6, span(6, 2), writable),
+        (8, span(8, 4), show(1, 4)),
+    ] {
+        let usage = Usage::Mapped(mapping);
+        assert_eq!(region(&table, page), Region { span: at, usage });
+    }
+
+    assert_eq!(
+        protect(&mut table, span(4, 8), Permissions::NONE),
+        Ok([None, None])
+    );
+    assert_eq!(table.ranges(), 3, "neighbours are not merged");
+    assert_eq!(table.mapped_bytes(), 8 * PAGE_SIZE);
+}
+
+#[test]
+fn a_protect_needs_every_page_mapped_and_allowed() {
+    let mut table = table();
+    map(&mut table, span(0, 2), 1).expect("map");
+    table.reserve(span(2, 2)).expect("reserve");
+    map(&mut table, span(4, 2), 2).expect("map");
+    let read_only = Mapping {
+        maximum: Permissions::READ,
+        ..show(3, 0)
+    };
+    let last = Region {
+        span: span(6, 2),
+        usage: Usage::Mapped(read_only),
+    };
+    table.begin_map(last, Placement::InFree).expect("map");
+    table.finish_map(span(6, 2));
+
+    let write = Permissions::READ_WRITE;
+    for (at, refusal) in [
+        (span(2, 1), Refusal::NotFound),
+        (span(1, 2), Refusal::NotFound),
+        (span(0, 6), Refusal::NotFound),
+        (span(20, 1), Refusal::NotFound),
+        // Above the maximum too, but the free page counts first.
+        (span(6, 3), Refusal::NotFound),
+        (span(6, 2), Refusal::AboveMaximum),
+        (span(5, 2), Refusal::AboveMaximum),
+    ] {
+        assert_eq!(protect(&mut table, at, write), Err(refusal), "{at:?}");
+    }
+    assert_eq!(table.ranges(), 4);
+    assert_eq!(region(&table, 5).usage, Usage::Mapped(show(2, 0)));
+
+    assert_eq!(
+        protect(&mut table, span(5, 2), Permissions::READ),
+        Ok([Some(2), Some(3)])
+    );
+}
+
+#[test]
+fn a_protect_in_progress_shows_what_each_part_was() {
+    let mut table = table();
+    map(&mut table, span(4, 4), 1).expect("map");
+    map(&mut table, span(8, 4), 2).expect("map");
+    let at = span(6, 4);
+    table
+        .begin_protect(at, Permissions::READ_WRITE)
+        .expect("begin");
+
+    let parts = |within| table.changing_mappings(within).collect::<Vec<_>>();
+    let all = [(span(6, 2), show(1, 2)), (span(8, 2), show(2, 0))];
+    assert_eq!(parts(at), all);
+    assert_eq!(parts(span(0, PAGES)), all, "nothing beside the change");
+    assert_eq!(parts(span(9, 1)), [(span(9, 1), show(2, 1))]);
+    assert_eq!(
+        table.check_protect(span(5, 2), Permissions::READ),
+        Err(Refusal::Changing)
+    );
+
+    table.finish_protect(at, Permissions::READ_WRITE);
+    assert!(!table.is_changing(span(0, PAGES)));
+    assert_eq!(table.changing_mappings(at).count(), 0);
+}
+
+#[test]
+fn an_unfinished_protect_keeps_its_room() {
+    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    map(&mut table, span(0, 3), 0).expect("map");
+    for index in 1..most - 2 {
+        table.reserve(span(2 + 2 * index, 1)).expect("reserve");
+    }
+
+    let write = Permissions::READ_WRITE;
+    table.begin_protect(span(1, 1), write).expect("begin");
+    assert_eq!(table.ranges(), MAX_RANGES);
+    assert_eq!(table.reserve(span(3, 1)), Err(Refusal::OutOfMemory));
+    table.finish_protect(span(1, 1), write);
+    assert_eq!(
+        protect(&mut table, span(4, 1), write),
+        Err(Refusal::NotFound)
+    );
+    assert_eq!(
+        protect(&mut table, span(0, 3), Permissions::READ),
+        Ok([None, None]),
+        "whole ranges need no room"
+    );
+}
+
+#[test]
+fn a_full_table_refuses_a_protect_that_splits() {
+    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    map(&mut table, span(0, 3), 0).expect("map");
+    for index in 1..most - 1 {
+        table.reserve(span(2 + 2 * index, 1)).expect("reserve");
+    }
+
+    let write = Permissions::READ_WRITE;
+    assert_eq!(
+        protect(&mut table, span(1, 1), write),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(region(&table, 1).span, span(0, 3));
+    assert_eq!(table.ranges(), MAX_RANGES - 1);
+    protect(&mut table, span(0, 1), write).expect("one more range");
 }
 
 #[test]
@@ -531,8 +685,9 @@ fn random_operations_match_a_page_model() {
     enum Page {
         Free,
         Reserved,
-        /// The object and the page of it that is shown.
-        Shows(u32, u64),
+        /// The object, the page of it that is shown, and whether a program
+        /// can write it.
+        Shows(u32, u64, bool),
     }
 
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -553,7 +708,7 @@ fn random_operations_match_a_page_model() {
         let at = span(first, pages);
         let model_range = index(first)..index(first + pages);
         let old = model[model_range.clone()].to_vec();
-        match random(4) {
+        match random(5) {
             0 => {
                 let is_free = old.iter().all(|page| *page == Page::Free);
                 let wanted = is_free.then_some(()).ok_or(Refusal::AlreadyExists);
@@ -587,7 +742,26 @@ fn random_operations_match_a_page_model() {
                     table.finish_map(at);
                     references += 1;
                     for (page, slot) in (offset..).zip(&mut model[model_range]) {
-                        *slot = Page::Shows(object, page);
+                        *slot = Page::Shows(object, page, false);
+                    }
+                }
+            }
+            3 => {
+                let is_writable = random(2) == 0;
+                let permissions = if is_writable {
+                    Permissions::READ_WRITE
+                } else {
+                    Permissions::READ
+                };
+                let is_mapped = old.iter().all(|page| matches!(page, Page::Shows(..)));
+                let split = protect(&mut table, at, permissions);
+                assert_eq!(split.is_ok(), is_mapped);
+                if let Ok(split) = split {
+                    references += i64::try_from(split.iter().flatten().count()).expect("two");
+                    for slot in &mut model[model_range] {
+                        if let Page::Shows(.., writable) = slot {
+                            *writable = is_writable;
+                        }
                     }
                 }
             }
@@ -618,6 +792,7 @@ fn random_operations_match_a_page_model() {
                 Usage::Mapped(mapping) => Page::Shows(
                     mapping.object,
                     (mapping.offset + start - region.span.start()) / PAGE_SIZE,
+                    mapping.permissions == Permissions::READ_WRITE,
                 ),
             };
             assert_eq!(got, want, "page {page}");

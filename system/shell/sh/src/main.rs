@@ -4,8 +4,8 @@
 //! - **Builtins:** `help`, `echo`, `clear`, and `exit`.
 //! - **Programs:** any other name runs `/bin/<name>` beneath the base
 //!   directory. The child gets the console and the base directory (READ,
-//!   WRITE, and DUPLICATE, so it can pass them on to helpers and services
-//!   it starts) and the rest of the line as its arguments, plus the boot
+//!   WRITE, DUPLICATE, and TRANSFER, so it can pass them on to helpers and
+//!   services it starts) and the rest of the line as its arguments, plus the boot
 //!   services' connect endpoints it has: the counting service's in slot 2
 //!   and the network service's in slot 3. The shell waits for it and
 //!   reports a non-zero exit or a fault.
@@ -113,7 +113,7 @@ struct ChildGrants {
 
 impl ChildGrants {
     fn new(sh: &Sh) -> Self {
-        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
         let directory = Grant {
             handle: sh.directory,
             rights,
@@ -130,7 +130,7 @@ impl ChildGrants {
 
         // Positional: the network service's endpoint follows the counting
         // service's.
-        let reach = Rights::WRITE | Rights::DUPLICATE;
+        let reach = Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
         let mut count = 2;
         if let Some(services) = sh.services {
             grants[process::SERVICES_SLOT] = Grant {

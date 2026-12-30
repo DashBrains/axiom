@@ -31,7 +31,9 @@ use abi::channel::{FOREVER, MAX_WAIT};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
-use word_count::{Count, Counts, Hello, HelloReply, HelloStatus, RequestHeader, VERSION};
+use word_count::{
+    Count, Counts, FILE_VERSION, Hello, HelloReply, HelloStatus, RequestHeader, VERSION,
+};
 
 use crate::console;
 use crate::ipc;
@@ -311,7 +313,7 @@ impl Client {
     /// Connects through the connect endpoint; returns this end of the new
     /// channel after negotiation.
     fn connected(&mut self) -> Result<Handle, AxiomError> {
-        let mine = self.send_hello(Hello::new(VERSION))?;
+        let mine = self.send_hello(Hello::new(FILE_VERSION))?;
         assert_eq!(self.hello_result(mine)?, HelloStatus::Accepted.into());
         Ok(mine)
     }
@@ -319,7 +321,7 @@ impl Client {
     fn hello_result(&mut self, channel: Handle) -> Result<word_count::Outcome, AxiomError> {
         let (bytes, handles) = self.p.receive(channel, 64, 0)?;
         Ok(
-            HelloReply::decode(Hello::new(VERSION), &bytes, handles.len())
+            HelloReply::decode(Hello::new(FILE_VERSION), &bytes, handles.len())
                 .expect("hello reply")
                 .status,
         )
@@ -437,7 +439,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
             .expect("open");
     c5.p.send(
         c5.connect,
-        &Hello::new(VERSION).encode(),
+        &Hello::new(FILE_VERSION).encode(),
         &[(file, Rights::READ)],
     )
     .expect("send a file as the endpoint");
@@ -445,7 +447,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     let (mine, theirs) = c5.p.channel().expect("channel");
     c5.p.send(
         c5.connect,
-        &Hello::new(VERSION).encode(),
+        &Hello::new(FILE_VERSION).encode(),
         &[(theirs, Rights::WRITE)],
     )
     .expect("send an endpoint without READ");
@@ -464,7 +466,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     // connection limit below shows that both places are free again.
     let (one, other) = c5.p.channel().expect("channel");
     for end in [one, other] {
-        c5.p.send(c5.connect, &Hello::new(VERSION).encode(), &[(end, RW)])
+        c5.p.send(c5.connect, &Hello::new(FILE_VERSION).encode(), &[(end, RW)])
             .expect("connect one end");
         c5.p.close(end).expect("close");
     }
@@ -479,7 +481,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         held.push(c4.connected().expect("connect"));
     }
     let extra = c4
-        .send_hello(Hello::new(VERSION))
+        .send_hello(Hello::new(FILE_VERSION))
         .expect("send the connect");
 
     c.check("a connection past the limit is refused (closed)")

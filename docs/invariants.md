@@ -75,10 +75,15 @@ cited below.
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
   User mappings live only in address spaces. They are removed by an unmap (G4)
-  or with their address space (U9). The page tables of a marked range always
-  agree with its record. If they do not, the kernel panics. A user page can be
+  or with their address space (U9). A protect changes only what ring 3 may do
+  with a page, never its frame. It removes the entries of pages that lose every
+  permission, and writes them again when the pages get one. Outside a marked
+  range the page tables agree with the record. In one, each page has either its
+  old or its new state, and the change knows which (G4). If a change finds an
+  entry in neither state, the kernel panics. A user page can be
   absent. Its entry keeps the frame and the permissions, a software bit marks
-  it, and the hardware sees no page. An unmap and the teardown handle absent
+  it, and the hardware sees no page. A protect that takes every permission removes
+  the entry and the mark, so a pager will need its own record of absent pages. An unmap and the teardown handle absent
   pages like present ones. No production path makes a page absent yet. The
   `user-copy` and `mem-objects` tests do.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
@@ -324,13 +329,14 @@ cited below.
   `spawn` grant all require `DUPLICATE` on the source and grant a subset
   of its rights. Anything else is `AccessDenied` and allocates nothing.
   Unknown rights bits in a syscall are `InvalidArgument`. So are `EXECUTE` and
-  `TRANSFER` from a program with ABI version 1.0. After these checks, `send` and
-  `spawn` refuse a memory object with `Unsupported`, because none leaves its
-  process yet. A handle to an address space has no `DUPLICATE`, so it cannot
-  leave either. A delegated handle
+  `TRANSFER` when a 1.0 program names them. Every user grant across a process
+  boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
+  preserves `TRANSFER` only if the source holds it. Objects such as address
+  spaces which can hold references to other objects cannot travel in grants.
+  A delegated handle
   is valid only in its destination table. Checked by the `handle-table` host
-  tests and the `user-negative`, `process`, `handles`, and `mem-negative`
-  cases.
+  tests and the `user-negative`, `process`, `handles`, `mem-negative`, and
+  `shm-negative` cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
@@ -356,15 +362,18 @@ the `abi`/`handle-table` host tests check these rules.
   - Only pages inside the window are ever mapped `USER_ACCESSIBLE`. Every
     kernel mapping, the heap, and the physical alias stay supervisor-only.
   - `abi::user::range` is the single overflow-safe window check.
-- **U2 — W^X for user pages.** User code pages are present, user, and
-  executable, but not writable. Read-only pages (ELF rodata) are neither
-  writable nor executable. User data and stack pages are writable and
-  no-execute. No user page is both writable and executable. `address_space_map`
-  refuses write with execute, and no call changes the permissions of a mapping
-  yet. Two mappings of one object can differ, so a program with `EXECUTE` and
-  `WRITE` on an object can write a page through one and run it through the
-  other. The page below every user stack is reserved, so nothing is ever mapped
-  there unless the program asks for that page.
+- **U2 — W^X holds for each user mapping.** User code pages are present,
+  user, and executable, with no write permission. Read-only ELF data has
+  neither write nor execute permission. User data and stack pages allow
+  writes and disallow execution. `address_space_map` and
+  `address_space_protect` refuse write with execute in one mapping. A protect
+  that turns a writable page into code takes the write access away before it
+  gives execute (G4). It never goes above the maximum of the mapping, so a
+  program cannot write its loaded code or run its loaded data (U12). Two
+  mappings of the same object can have different permissions. A program that
+  maps a received object for execution runs what the holder of a writable
+  mapping writes to those frames. The page below every user stack is reserved,
+  so nothing is mapped there unless the program asks for that page.
 - **U3 — User frames are initialized before mapping.** The kernel clears every
   frame of a memory object, and copies the program into those of a segment,
   through the physical alias before any page table can show them. User code
@@ -482,9 +491,10 @@ and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), each process's reference to its address space and thread, and each
-  mapping of a memory object owns exactly one arena reference. An unmap that
-  splits a mapping takes one more. Creating or duplicating a holder takes a
-  reference, and closing or destroying it drops the reference.
+  mapping of a memory object owns exactly one arena reference. An unmap or a
+  protect that splits a mapping takes one more for each new part. Creating or
+  duplicating a holder takes a reference, and closing or destroying it drops the
+  reference.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
@@ -526,12 +536,14 @@ and `handles` QEMU cases check these rules.
 ## Memory objects and address spaces
 
 ADR 0045 defines these rules. The `mapping-table` host tests and the
-`mem-objects` and `mem-negative` QEMU cases check them.
+`mem-objects`, `mem-negative`, and `mem-program` QEMU cases check them.
 
 - **G1 — A memory object owns its frames until the last reference goes.** Its
   size never changes, and it has all its frames from the start. Each handle and
   each mapping holds one reference (O1), so a mapping outlives the handle that
-  made it, and a mapping of one page keeps the whole object.
+  made it, and a mapping of one page keeps the whole object. A queued grant
+  holds a reference too. Each process needs the object rights for the maximum
+  permissions of its mapping, even when its initial permissions are lower.
 - **G2 — An object takes only frames that it was promised.** `memory_create`
   promises all of them in one step or fails with `OutOfMemory`. The kernel then
   takes and clears 64 at a time and gives up the CPU between two groups. No other
@@ -546,7 +558,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   the lowest free range that is long enough, and never one that is reserved or
   changing. A change makes room for the ranges it adds before it begins, so a
   change that adds none, such as the unmap of whole ranges, needs no heap memory.
-  A program
+  A protect splits the mappings at its two ends before it begins, so another call
+  cannot take that room while the protect is unfinished. A program
   names its own address space only through the handle of `address_space_self`,
   which has `READ` and `WRITE` alone.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
@@ -556,6 +569,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
     and the one to extend for several CPUs.
+  - A protect never goes above the maximum of a mapping, and never makes a page
+    writable and executable. For each group it takes the lost access away, makes
+    every CPU forget the old translations, prepares pages that become executable
+    (`arch::synchronize_code`), and only then gives the new access. The record
+    shows the old permissions until the whole range has the new ones.
   - An unmap gives back its objects only when all its entries are gone. The
     last step removes the mark and wakes the calls that wait for the range.
   - Until then, every other call that touches the range waits (U7).
@@ -564,6 +582,14 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     teardown frees all of it (U9).
 - **G5 — Page tables stay until the address space goes.** An unmap leaves empty
   page tables in place, at most 515 for each address space.
+- **G6 — The cache mode belongs to the object.** Every object has the normal mode.
+  `memory_create` refuses any flag, which covers the reserved modes too.
+- **G7 — The heap of a program gives back what is free.** A segment with nothing in
+  use goes back at once, except one spare that is not larger than the next growth.
+  An allocation that fails leaves the heap usable, and if it was the first one, it
+  leaves no handle behind. The heap uses no memory of a segment after its unmap.
+  Checked by the `program-heap` host
+  tests and the `mem-program` case.
 
 ## Scheduling
 
@@ -575,7 +601,8 @@ rules.
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
   `yield`, `sleep`, a syscall that waits for an event or for an absent page,
-  a syscall between two groups of the pages it clears, maps, or unmaps (G2, G4),
+  a syscall between two groups of the pages it clears, maps, protects, or unmaps
+  (G2, G4),
   `exit`, a contained fault,
   timer preemption of ring 3, and the kernel thread's idle step or kernel
   waits. None of these holds a spin lock; the scheduler's own lock is
@@ -770,8 +797,8 @@ the state that replay would leave them.
 ## Channels
 
 Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
-`message-queue` and `abi` host tests and the `ipc`, `services`, and
-`service` QEMU cases check these rules.
+`message-queue` and `abi` host tests and the `ipc`, `services`, `service`,
+`shm`, and `shm-negative` QEMU cases check these rules.
 
 - **X1 — Endpoints never keep each other alive, and nothing keeps itself
   alive.**
@@ -794,13 +821,13 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     queue of an endpoint queued in it: the release batch (72) covers that.
 - **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
   scheduler.**
-  - A send to an endpoint, or its peer's destruction, sets its waiters'
-    wake flags under `OBJECTS`; the scheduler only reads and clears them
-    (A6).
-  - A receiver re-checks its queue after every wake.
+  - Enqueue and peer closure wake readers. Dequeue and destruction of a
+    queue wake senders watching it for room. The kernel sets every affected
+    wake flag under `OBJECTS`. The scheduler only reads and clears them (A6).
+  - A channel wait re-checks readiness after every wake.
 - **X4 — Refusals change nothing.**
   - `send` checks the endpoint, lengths, user memory, and every granted
-    handle (`DUPLICATE` plus the rights passed on; rights never grow)
+    handle (`DUPLICATE`, `TRANSFER`, and the rights passed on)
     before it takes a reference or queues anything.
   - `send` never waits for room. A full queue is `Busy` at once. `send` can wait
     for an absent page of its message or its grants (U7), and it checks the queue
@@ -809,7 +836,7 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     queued. So does a message while a page of the receiver's buffers is
     absent (U7).
   - Queues are allocated when the pair is created; `send`, `receive`, and
-    `wait_any` never allocate.
+    `wait_any` and `channel_wait` never allocate.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
   endpoint `W` enters destination `D`'s queue only if `W` is not `D`,
   `W`'s queue holds no endpoints, and `D` sits in no queue. Each endpoint
@@ -826,9 +853,10 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
-  the network service's in slot 3 (`WRITE` and `DUPLICATE`; slot 3 only
-  after slot 2), and `sh` passes them on. When a service ends, the kernel
-  closes its process and its connect endpoint, so its clients see
+  the network service's in slot 3 (both `WRITE`, `DUPLICATE`, and
+  `TRANSFER`, with slot 3 only after slot 2). The shell passes them on.
+  When a service ends, the kernel closes its process and its connect
+  endpoint, so its clients see
   `PeerClosed`. Kernel-test images start none unless a test does.
 - **X8 — The counting and network connect endpoints only accept HELLO.**
   Requests and replies use correlated ids after negotiation. The service
@@ -836,6 +864,13 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   wrong-direction message. It answers correlated requests with invalid
   fields or handles with `BadRequest` and releases refused handles.
   [ADR 0043](adr/0043-service-message-format.md) defines the format.
+- **X9 — `channel_wait` registers before checking readiness.** The kernel
+  copies up to eight entries and validates every handle and condition before it
+  registers. It watches its own queue to receive and the peer's queue to send.
+  Registration and the check share the object lock. The scheduler keeps a
+  wake that arrives between unlocking and parking. Each retry checks the
+  saved entries against the current table and uses the original deadline.
+  The `shm`, `shm-negative`, and `user-copy` cases exercise this rule.
 
 ## Programs and user spawn
 
@@ -859,9 +894,8 @@ cases check these rules.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
-  `DUPLICATE` and every granted right (H4). U6 gives the order of the errors.
-  The child's table holds exactly
-  the grants, in argument-register order, and nothing else; it has no
+  `DUPLICATE`, `TRANSFER`, and every granted right (H4). U6 gives the order of
+  the errors. The child's table holds just the grants, in argument-register order, and nothing else; it has no
   ambient root (V1).
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
@@ -883,7 +917,7 @@ cases check these rules.
   - The rename also syncs. A storage failure there can leave the new
     contents in place without confirmed durability (V14), and the editor
     says that the file may have been replaced.
-  - Its buffer is a fixed 64 KiB region: a larger file is not opened, and
+  - Its buffer is 64 KiB from the heap and never grows: a larger file is not opened, and
     inserts beyond it are refused. Checked by `edit-core`'s host tests and
     the `edit` QEMU case.
 

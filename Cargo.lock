@@ -834,6 +834,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "program-heap"
+version = "0.7.0"
+dependencies = [
+ "abi",
+ "linked_list_allocator",
+]
+
+[[package]]
 name = "ptr_meta"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1255,6 +1263,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "user-memtest"
+version = "0.7.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
 name = "user-mkdir"
 version = "0.7.0"
 dependencies = [
@@ -1313,6 +1328,8 @@ name = "user-runtime"
 version = "0.7.0"
 dependencies = [
  "abi",
+ "program-heap",
+ "spin",
  "wire",
 ]
 

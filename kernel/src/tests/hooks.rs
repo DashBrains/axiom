@@ -92,14 +92,22 @@ impl Space {
     /// complete.
     pub(super) fn begin_unmap(self, start: u64, length: u64) -> Change {
         let span = Span::new(start, length).expect("whole pages");
-        let begun = with_objects(|arena, _| {
+        begun(with_objects(|arena, _| {
             address_space::begin_unmap(arena, self.id, (span, Afterward::Free))
-        });
-        match begun {
-            Ok(change) => change,
-            Err(Refused::Changing) => panic!("the range is already changing"),
-            Err(Refused::Failed(error)) => panic!("unmap refused: {error:?}"),
-        }
+        }))
+    }
+
+    /// Begins to protect a range, which stays marked until the change is
+    /// complete.
+    pub(super) fn begin_protect(
+        self,
+        (start, length): (u64, u64),
+        permissions: Permissions,
+    ) -> Change {
+        let span = Span::new(start, length).expect("whole pages");
+        begun(with_objects(|arena, _| {
+            address_space::begin_protect(arena, self.id, (span, permissions))
+        }))
     }
 
     /// Maps a new page that starts with `bytes`.
@@ -108,6 +116,14 @@ impl Space {
         pages.write(0, bytes).expect("bytes of one page");
         address_space::map_new_object(self.id, page, Permissions::READ_WRITE, pages)
             .expect("map a page");
+    }
+}
+
+fn begun(result: Result<Change, Refused>) -> Change {
+    match result {
+        Ok(change) => change,
+        Err(Refused::Changing) => panic!("the range is already changing"),
+        Err(Refused::Failed(error)) => panic!("change refused: {error:?}"),
     }
 }
 

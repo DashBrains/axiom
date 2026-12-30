@@ -32,12 +32,13 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
-use abi::channel::FOREVER;
+use abi::channel::{FOREVER, WaitCondition, WaitEntry};
 use abi::fs::{CREATE, SEEK_CURRENT, SEEK_SET, Stat};
 use abi::process::{ExitStatus, Grant};
-use abi::{AxiomError, Handle, Rights, syscall, user};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user, version};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use handle_table::Access;
 
 use crate::arch::paging::PageChange;
 use crate::memory;
@@ -263,6 +264,7 @@ pub(super) fn run() {
     handles_closed(&mut bench);
     argument_closed(&mut bench, handles.root);
     deadlines(&mut bench);
+    channel_wait_deadline(&mut bench);
     late_events(&mut bench);
     empty_buffers(&mut bench, handles);
     console_calls(&mut bench, handles.console);
@@ -623,7 +625,7 @@ fn argument_closed(b: &mut Bench, root: Handle) {
     b.change(PATHS, PageChange::Arrive);
 }
 
-/// The one call with a timeout, `wait_any`.
+/// The timeouts of `wait_any` also bound waits for its input page.
 fn deadlines(b: &mut Bench) {
     let (from, to) = b.proxy.channel().expect("channel");
     b.proxy.send(from, b"m", &[]).expect("send");
@@ -661,6 +663,58 @@ fn deadlines(b: &mut Bench) {
 
     b.proxy.close(from).expect("close");
     b.proxy.close(to).expect("close");
+}
+
+/// The readiness deadline also covers copying the entry array.
+fn channel_wait_deadline(b: &mut Bench) {
+    let (mut p, _) = Proxy::for_version(version::CURRENT, &[]);
+    let (sender, receiver) = p.channel().expect("channel");
+    p.send(sender, b"ready", &[]).expect("queue a message");
+    p.write(
+        DATA,
+        &WaitEntry::new(receiver, WaitCondition::Receive).encode(),
+    );
+    let space = p.space();
+    space.change(DATA, PageChange::Leave);
+    let timeout = 10;
+    p.post(syscall::CHANNEL_WAIT, [DATA, 1, timeout, 0, 0]);
+
+    let limit = clock::ticks() + 100;
+    while !is_waiting(p.slot()) && !p.is_done() {
+        assert!(
+            clock::ticks() < limit,
+            "channel_wait never waited for the entry page"
+        );
+        scheduler::kernel_yield();
+    }
+    assert!(
+        is_waiting(p.slot()),
+        "channel_wait must wait for its absent entries"
+    );
+    while !p.is_done() {
+        assert!(
+            clock::ticks() < limit,
+            "channel_wait outlasted its input deadline"
+        );
+        scheduler::kernel_yield();
+    }
+    b.is(
+        "channel_wait times out on its absent entry page",
+        (p.finish(), Err(AxiomError::TimedOut)),
+    );
+    p.post(syscall::CHANNEL_WAIT, [DATA, 1, 0, 0, 0]);
+    let limit = clock::ticks() + 100;
+    while !p.is_done() {
+        assert!(
+            !is_waiting(p.slot()) && clock::ticks() < limit,
+            "a zero timeout parked on an absent page"
+        );
+        scheduler::kernel_yield();
+    }
+    b.is(
+        "channel_wait polls an absent entry page without waiting",
+        (p.finish(), Err(AxiomError::TimedOut)),
+    );
 }
 
 /// Events around the deadline of a wait. The kernel thread is not preempted,
@@ -1000,6 +1054,29 @@ fn programs(b: &mut Bench, handles: Handles) {
 
     // A grant the caller cannot give ends the call before it waits.
     b.change(DATA, PageChange::Leave);
+    let console = objects::boot_handles().expect("boot handles").console;
+    let local = process::grant_in(
+        b.proxy.process(),
+        Access::new(ObjectKind::Console, Rights::WRITE | Rights::DUPLICATE),
+        console,
+    )
+    .expect("console without transfer authority");
+    b.write_grants(PATH_B, &[(local, Rights::WRITE)]);
+    b.proxy.post(spawn.0, spawn.1);
+    let deadline = clock::ticks() + 100;
+    while !b.proxy.is_done() {
+        assert!(
+            !is_waiting(b.proxy.slot()) && clock::ticks() < deadline,
+            "spawn waited with a non-transferable grant"
+        );
+        scheduler::kernel_yield();
+    }
+    b.finish(
+        "spawn refuses a grant without TRANSFER before waiting for absent arguments",
+        Err(AxiomError::AccessDenied),
+    );
+    b.proxy.close(local).expect("close the local grant");
+
     b.write_grants(PATH_B, &[(hello, Rights::READ)]);
     let result = b.proxy.call(spawn.0, spawn.1);
     b.is(

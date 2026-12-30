@@ -346,7 +346,7 @@ pub(crate) fn register_net_device() -> Result<Handle, AxiomError> {
     let handle = register(
         &mut OBJECTS.lock(),
         Object::NetDevice,
-        Rights::READ | Rights::WRITE | Rights::DUPLICATE,
+        Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER,
     )?;
     Ok(*NET_DEVICE.call_once(|| handle))
 }
@@ -397,7 +397,7 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     let console = register(
         &mut objects,
         Object::Console,
-        Rights::READ | Rights::WRITE | Rights::DUPLICATE,
+        Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER,
     )?;
     let shell = register(
         &mut objects,
@@ -408,7 +408,7 @@ pub(crate) fn init() -> Result<(), AxiomError> {
     let root = register(
         &mut objects,
         Object::Directory(filesystem::open_root()?),
-        Rights::READ | Rights::WRITE | Rights::DUPLICATE,
+        Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER,
     )?;
     BOOT_HANDLES.call_once(|| BootHandles {
         console,
@@ -513,9 +513,19 @@ pub(crate) fn delegate<const N: usize, const M: usize>(
     delegation: Delegation<'_, N>,
     destination: &mut HandleTable<ObjectId, M>,
 ) -> Result<Handle, AxiomError> {
-    let (access, object) = delegation
+    let resolved = delegation
         .table
         .attenuate(delegation.source, delegation.rights)?;
+    delegate_resolved(arena, resolved, destination)
+}
+
+/// Inserts the result of a checked delegation and takes its reference.
+pub(crate) fn delegate_resolved<const N: usize>(
+    arena: &mut ObjectArena,
+    resolved: (Access, ObjectId),
+    destination: &mut HandleTable<ObjectId, N>,
+) -> Result<Handle, AxiomError> {
+    let (access, object) = resolved;
     let handle = destination.insert(access, object)?;
     if let Err(error) = arena.retain(object) {
         undo_insert(destination, handle);
