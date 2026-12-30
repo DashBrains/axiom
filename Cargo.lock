@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "ext4"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crc",
  "mkext4",
@@ -670,7 +670,7 @@ version = "0.7.0"
 
 [[package]]
 name = "mkext4"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crc",
 ]
