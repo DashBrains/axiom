@@ -59,7 +59,7 @@ pub(super) fn read(root: Option<u64>) -> Result<Tables, InterruptError> {
     let madt = Madt::parse(&location.header, &bytes).map_err(|_| InterruptError::BadMadt)?;
 
     // The timer comes from the first table. Of several ones, nobody knows
-    // which names the right ports.
+    // which names the right ports, and a table that cannot be read may be one.
     let search = xsdt.find_all(Fadt::SIGNATURE, read_header)?;
     let fadt = match search.first {
         Some(location) => read_fadt(location)?,
@@ -70,7 +70,7 @@ pub(super) fn read(root: Option<u64>) -> Result<Tables, InterruptError> {
         pm_timer_port: fadt.as_ref().and_then(|table| table.pm_timer_port),
         config_space: read_config_space(&xsdt),
         ports: fadt
-            .filter(|_| !search.is_repeated)
+            .filter(|_| !search.is_repeated && !search.has_unreadable)
             .and_then(|table| Some(table.port_blocks.ok()?.iter().collect())),
     })
 }

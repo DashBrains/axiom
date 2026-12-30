@@ -42,7 +42,7 @@ Decisions:
   stop the machine. So does a BAR whose address is no multiple of its size, and a function
   with an Enhanced Allocation capability.
 - If a function keeps a decoding bit, only its registers of that kind are unknown, and only
-  those with an address.
+  those with an address. A bridge that keeps one has no known register at all.
 - A 64-bit BAR is as large as the lowest address bit that the device takes. Devices can
   have fixed bits above those that they decode.
 - A machine whose MCFG or FADT cannot be used boots as before. The checks then refuse all
