@@ -185,6 +185,31 @@ verify_journal() {
     rm -- journal.dump
 }
 
+verify_foreign_journal() {
+    local image="$1" expected="$2" header bytes result=0
+    header="$(dumpe2fs -h "$image")"
+    if ! awk '
+        /^Filesystem features:/ && /needs_recovery/ { dirty = 1 }
+        /^Journal features:/ && /journal_checksum_v3/ { checksummed = 1 }
+        END { exit !(dirty && checksummed) }
+    ' <<<"$header"; then
+        fail "$image does not have a pending checksum v3 transaction"
+    fi
+
+    cp --sparse=always -- "$image" journal-replay.img
+    e2fsck -fy -E journal_only journal-replay.img >journal-replay.log 2>&1 || result=$?
+    if ((result > 1)) || ! awk '/recovering journal/ { replay = 1 } END { exit !replay }' journal-replay.log; then
+        cat journal-replay.log >&2
+        fail "$image has no transaction that e2fsck can replay"
+    fi
+
+    debugfs_read 'dump /dirty replayed-file' journal-replay.img
+    bytes="$(wc -c <"$expected")"
+    cmp -n "$bytes" "$expected" replayed-file ||
+        fail "$image replay did not restore the logged bytes"
+    rm -- journal-replay.img journal-replay.log replayed-file
+}
+
 verify_windows() {
     local image="$1" list="$2" inode_row="$3" inode size rows offset expected actual
     read -r inode _ _ _ _ _ size _ <<<"$inode_row"

@@ -16,6 +16,12 @@ mod extent;
 mod features;
 mod geometry;
 mod inode;
+// The recovery planner has no production caller until the write path is wired.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "private recovery planner exercised by unit tests")
+)]
+mod journal;
 mod superblock;
 mod volume;
 

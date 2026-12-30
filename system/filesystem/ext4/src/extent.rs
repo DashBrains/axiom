@@ -9,11 +9,11 @@ use crate::disk_bytes::Bytes;
 use crate::geometry::Geometry;
 use crate::{BlockRead, Corruption, Error, Inode, Kind, Unsupported, Volume};
 
-const LOGICAL_END: u64 = 1 << 32;
+pub(crate) const LOGICAL_END: u64 = 1 << 32;
 const INITIALIZED_MAX: u16 = 32_768;
 const READ_BLOCKS: u64 = 64;
 const HEADER: usize = 12;
-const ENTRY: usize = 12;
+pub(crate) const ENTRY: usize = 12;
 
 /// A file and a byte offset for a bounded read.
 pub struct ReadAt<'a> {
@@ -45,7 +45,7 @@ struct Query<'a> {
     source: Source,
 }
 
-enum Source {
+pub(crate) enum Source {
     Root {
         kind: Kind,
     },
@@ -56,30 +56,38 @@ enum Source {
 }
 
 fn parse_node(bytes: Bytes<'_>, query: Query<'_>) -> Option<NodeResult> {
-    let depth = bytes.u16(6)?;
-    if bytes.u16(0)? != 0xf30a || depth != u16::from(query.depth) {
+    let entries = node_entries(bytes, query.depth, &query.source)?;
+    if query.depth == 0 {
+        parse_leaf(entries, query).map(NodeResult::Mapped)
+    } else {
+        parse_index(entries, query)
+    }
+}
+
+pub(crate) fn node_entries<'a>(bytes: Bytes<'a>, depth: u8, source: &Source) -> Option<&'a [u8]> {
+    if bytes.u16(0)? != 0xf30a || bytes.u16(6)? != u16::from(depth) {
         return None;
     }
 
     let maximum = usize::from(bytes.u16(4)?);
     let entries = usize::from(bytes.u16(2)?);
-    let capacity = match query.source {
+    let capacity = match *source {
         Source::Root { .. } => 4,
         Source::Block { seed, .. } => {
             let tail = if seed.is_some() { 4 } else { 0 };
-            (bytes.0.len() - HEADER - tail) / ENTRY
+            bytes.0.len().checked_sub(HEADER + tail)? / ENTRY
         }
     };
     if maximum == 0 || maximum > capacity || entries > maximum {
         return None;
     }
-    if entries == 0 && !(depth == 0 && matches!(query.source, Source::Root { kind: Kind::File })) {
+    if entries == 0 && !(depth == 0 && matches!(*source, Source::Root { kind: Kind::File })) {
         return None;
     }
     if let Source::Block {
         seed: Some(seed),
         checked: false,
-    } = query.source
+    } = *source
     {
         let tail = HEADER + ENTRY * maximum;
         if seed.block_prefix(bytes.0.get(..tail)?) != bytes.u32(tail)? {
@@ -87,12 +95,45 @@ fn parse_node(bytes: Bytes<'_>, query: Query<'_>) -> Option<NodeResult> {
         }
     }
 
-    let entries = bytes.0.get(HEADER..HEADER + ENTRY * entries)?;
-    if depth == 0 {
-        parse_leaf(entries, query).map(NodeResult::Mapped)
-    } else {
-        parse_index(entries, query)
+    bytes.0.get(HEADER..HEADER + ENTRY * entries)
+}
+
+pub(crate) struct ExtentRun {
+    pub(crate) logical: Range<u64>,
+    pub(crate) physical: Range<u64>,
+    pub(crate) unwritten: bool,
+}
+
+impl ExtentRun {
+    pub(crate) fn parse(entry: Bytes<'_>, geometry: &Geometry) -> Option<Self> {
+        let logical = u64::from(entry.u32(0)?);
+        let raw_len = entry.u16(4)?;
+        let unwritten = raw_len > INITIALIZED_MAX;
+        let length = u64::from(if unwritten {
+            raw_len - INITIALIZED_MAX
+        } else {
+            raw_len
+        });
+        let block = u64::from(entry.u32(8)?) | (u64::from(entry.u16(6)?) << 32);
+        let physical = block..block + length;
+        if !geometry.data_range(&physical) {
+            return None;
+        }
+
+        Some(Self {
+            logical: logical..logical + length,
+            physical,
+            unwritten,
+        })
     }
+}
+
+pub(crate) fn index_entry(entry: Bytes<'_>, geometry: &Geometry) -> Option<(u64, u64)> {
+    let logical = u64::from(entry.u32(0)?);
+    let physical = u64::from(entry.u32(4)?) | (u64::from(entry.u16(8)?) << 32);
+    geometry
+        .data_range(&(physical..physical + 1))
+        .then_some((logical, physical))
 }
 
 fn parse_leaf(entries: &[u8], query: Query<'_>) -> Option<Mapping> {
@@ -106,30 +147,19 @@ fn parse_leaf(entries: &[u8], query: Query<'_>) -> Option<Mapping> {
         .iter()
         .map(|entry| Bytes(entry))
     {
-        let logical = u64::from(entry.u32(0)?);
-        let raw_len = entry.u16(4)?;
-        let unwritten = raw_len > INITIALIZED_MAX;
-        let length = u64::from(if unwritten {
-            raw_len - INITIALIZED_MAX
-        } else {
-            raw_len
-        });
-        let physical = u64::from(entry.u32(8)?) | (u64::from(entry.u16(6)?) << 32);
-        if length == 0 || logical < end {
+        let run = ExtentRun::parse(entry, query.geometry)?;
+        let logical = run.logical.start;
+        if logical < end || run.logical.end > query.range.end {
             return None;
         }
-        end = logical.checked_add(length)?;
-        let physical_end = physical.checked_add(length)?;
-        if end > query.range.end || !query.geometry.data_range(&(physical..physical_end)) {
-            return None;
-        }
+        end = run.logical.end;
 
-        if (logical..end).contains(&query.logical) {
+        if run.logical.contains(&query.logical) {
             mapping = Some(Mapping {
-                physical: if unwritten {
+                physical: if run.unwritten {
                     None
                 } else {
-                    Some(physical + query.logical - logical)
+                    Some(run.physical.start + query.logical - logical)
                 },
                 end,
             });
@@ -155,11 +185,9 @@ fn parse_index(entries: &[u8], query: Query<'_>) -> Option<NodeResult> {
         .iter()
         .map(|entry| Bytes(entry))
     {
-        let logical = u64::from(entry.u32(0)?);
-        let physical = u64::from(entry.u32(4)?) | (u64::from(entry.u16(8)?) << 32);
+        let (logical, physical) = index_entry(entry, query.geometry)?;
         if !query.range.contains(&logical)
             || previous_key.is_some_and(|previous| previous >= logical)
-            || !query.geometry.data_range(&(physical..physical + 1))
         {
             return None;
         }

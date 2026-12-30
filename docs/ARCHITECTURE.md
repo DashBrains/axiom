@@ -247,6 +247,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
   library inspects and mounts ext4 volumes through a read-only device trait.
+  Its private `journal/` module identifies pending work, scans committed
+  transactions and checks the resulting block images through an overlay.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
   `system/device-manager/pci` owns PCI enumeration and the validation and

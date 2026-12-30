@@ -1,5 +1,62 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 1
+
+Complete. The private ext4 recovery planner checks the writable feature
+profile, inode 8 and its extent tree, the journal header, and Axiom's
+ownership mark and commit word. It stops at the first incomplete transaction.
+It returns at most 256 checked block images, keeping the last image of each
+block and restoring escaped bytes. The planner issues only reads.
+
+An overlay checks the primary superblock, group descriptors, and orphan file
+in their state after replay. A torn primary superblock needs a committed copy
+with the same identity and geometry. If a flag transaction at start zero
+clears the recovery flags, the result calls for a clean mount after repair.
+State bit `0x4` requests foreign recovery, even when the ownership mark
+matches. The read-only mount keeps its existing checks and error order.
+
+- `system/filesystem/ext4/src/journal.rs` prepares recovery with one fallible
+  heap buffer for the superblock read, block reads, and the copy of inode 8.
+  The `journal/` submodules hold the format checks, extent walk, scan,
+  overlay, and recovery tests. They share the reader's parsers and checksums.
+- `tools/ext4-images.sh` and `tools/mkext4/fixtures/` build and check a
+  checksum-v3 transaction from `debugfs`. The sparse fixture and its manifest
+  add 3,076 bytes. The fixture recipe uses `e2fsck` to replay a copy.
+- The architecture, design, development and invariant documents describe the
+  private planner. ADR 0056 corrects the evidence for `large_file`.
+- [ADR 0058](adr/0058-ext4-writes-journal-and-durability.md) decides the writer: what is
+  durable when, the journal, recovery, allocation, and directories. Only its first step,
+  reading the journal, is built.
+- No registry dependency was added. Journal writes and checkpointing are
+  unstarted.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 136 tests, including 42 journal tests.
+  The journal fuzz test flips one bit at a random position on each of 2,048
+  trials with a fixed seed.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `perl -c tools/mkext4/fixtures/journal-time.pl` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0.
+  Two runs of `tools/ext4-images.sh make` produced byte-identical fixtures.
+- Eight mutations failed their targeted tests and were reverted. They cover
+  the mark and each of its two parts, the commit word, tag and commit
+  checksums, the journal inode, and reading the orphan file at home.
+
+Another 63 individual mutations each failed a targeted test. The tests
+replay the checksum-v3 fixture after adding Axiom's ownership fields and
+check that the returned block matches the fixture's file bytes. The deepest
+measured read on the 4 KiB orphan-file fixture was 13,104 bytes below the
+caller in a debug build and 3,176 bytes in release, on arm64 macOS.
+
+Replay tests use 1 KiB and 4 KiB blocks. The recovery planner requires the
+device contents to stay stable while the caller holds the plan. Hosted CI
+remains pending.
+
 ## M36 threads and vector state, step 1
 
 Complete. Programs on x86-64 may use the x87, SSE, and SSE2 registers. The

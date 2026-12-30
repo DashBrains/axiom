@@ -57,6 +57,18 @@ impl<'a> Superblock<'a> {
     }
 
     pub(crate) fn inspect(&self, device_size: u64) -> Result<CheckedSuperblock, MountError> {
+        let features = self.identify()?;
+        if features.metadata_checksummed() {
+            self.check_checksum_type()?;
+            if !self.checksum_matches() {
+                return Err(SuperblockField::Checksum.into());
+            }
+        }
+
+        self.check_geometry(features, device_size)
+    }
+
+    pub(crate) fn identify(&self) -> Result<FeatureWords, MountError> {
         if self.le16::<0x38>() != 0xef53 {
             return Err(MountError::NotExt4);
         }
@@ -70,20 +82,30 @@ impl<'a> Superblock<'a> {
             return Err(Unsupported::Creator(creator).into());
         }
 
-        let features = FeatureWords {
+        Ok(FeatureWords {
             compatible: self.le32::<0x5c>(),
             incompatible: self.le32::<0x60>(),
             read_only_compatible: self.le32::<0x64>(),
-        };
-        if features.metadata_checksummed() {
-            if self.0[0x175] != 1 {
-                return Err(SuperblockField::ChecksumType.into());
-            }
-            if checksum::superblock(self.0) != self.le32::<0x3fc>() {
-                return Err(SuperblockField::Checksum.into());
-            }
+        })
+    }
+
+    pub(crate) fn check_checksum_type(&self) -> Result<(), MountError> {
+        if self.0[0x175] != 1 {
+            return Err(SuperblockField::ChecksumType.into());
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn checksum_matches(&self) -> bool {
+        checksum::superblock(self.0) == self.le32::<0x3fc>()
+    }
+
+    pub(crate) fn check_geometry(
+        &self,
+        features: FeatureWords,
+        device_size: u64,
+    ) -> Result<CheckedSuperblock, MountError> {
         features.check_support()?;
         features.check_combinations()?;
         let geometry = Geometry::parse(self, features, device_size)?;

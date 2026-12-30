@@ -379,7 +379,11 @@ These notes cover the implementation through 0.7.0. The
   `tools/ext4-images.sh make NEW-DIRECTORY` with Docker, compare the result
   with the committed files, and copy only the new ones. Then update
   `size.index`, `SHA256SUMS`, and the README there. Never replace an old
-  volume to make a test pass.
+  volume to make a test pass. The fixture recipe replays the checksum-v3
+  transaction on a copy with `e2fsck` and compares the file bytes after replay.
+- The ext4 unit tests build journal transactions in memory, including a fixed
+  seed run over the header, descriptor, payload and commit. Run them with
+  `cargo test -p ext4 --lib journal::tests`.
 - `cargo test -p ext4 --test fuzz` damages ext4 volumes in memory. Every run
   uses the same seed and 20,000 cases. A failure prints the seed and the
   case. Set `AXIOM_EXT4_FUZZ_SEED` and `AXIOM_EXT4_FUZZ_CASES` for another
