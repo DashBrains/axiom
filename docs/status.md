@@ -1,5 +1,17 @@
 # Axiom status
 
+## Release cases in CI
+
+Complete. `tools/ci.sh qemu-release` runs the x86-64 cases and the three ARM64
+cases against release builds. CI runs it as a fourth job next to `checks`,
+`miri`, and `qemu`, and the release workflow calls the same target. Before, only
+the release workflow and local runs covered the release builds.
+
+`.github/workflows/`, `tools/ci.sh`, and the documents that list the targets
+changed. ShellCheck and an unknown-target call of the script passed locally. The
+pull request's own CI run is the first run of the new job.
+
+
 ## 0.7.0 release
 
 Prepared, not published. The workspace version is 0.7.0. The release contains

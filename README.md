@@ -343,10 +343,11 @@ failed case and includes the decoded grid for framebuffer cases.
 ## Checks
 
 ```sh
-tools/ci.sh           # everything below, exactly as CI runs it
+tools/ci.sh           # checks, miri, and qemu, exactly as CI runs them
 tools/ci.sh checks    # without Miri or QEMU
 tools/ci.sh miri      # the VirtIO drivers' tests under Miri
 tools/ci.sh qemu      # QEMU cases only
+tools/ci.sh qemu-release  # the QEMU cases against release builds
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
@@ -371,10 +372,11 @@ same machine, `tools/ci.sh all` takes about 12 min.
 ## Continuous integration and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
-  requests, and manual dispatch. Its three jobs run on Ubuntu 24.04:
-  `tools/ci.sh checks`, `tools/ci.sh miri`, and `tools/ci.sh qemu` with the
-  distribution's `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
-  log is uploaded as the `serial-logs` artifact.
+  requests, and manual dispatch. Its four jobs run on Ubuntu 24.04:
+  `tools/ci.sh checks`, `tools/ci.sh miri`, `tools/ci.sh qemu`, and
+  `tools/ci.sh qemu-release`. The QEMU jobs use the distribution's QEMU and
+  UEFI firmware packages. When a QEMU case fails, its serial log is uploaded
+  as the `serial-logs` or `serial-logs-release` artifact.
 - **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
   pushed. The workflow checks that the tag matches the workspace version and
   that `docs/releases/vX.Y.Z.md` exists, runs `tools/ci.sh all` and the

@@ -63,9 +63,7 @@ jobs:
       - name: Run every required check and QEMU case
         run: tools/ci.sh all
       - name: Run the QEMU cases against release builds
-        run: tools/test-serial.sh --release
-      - name: Run the ARM64 QEMU cases against release builds
-        run: tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+        run: tools/ci.sh qemu-release
       - name: Package
         run: |
           mkdir dist
