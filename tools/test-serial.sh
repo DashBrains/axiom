@@ -466,6 +466,10 @@ run_qemu() {
         sleep "$timeout_secs"
         touch "$marker"
         kill "$qemu_pid" 2>/dev/null
+        # QEMU handles SIGTERM in its main loop, which a stuck device write
+        # can block for good.
+        sleep 5
+        kill -KILL "$qemu_pid" 2>/dev/null
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 

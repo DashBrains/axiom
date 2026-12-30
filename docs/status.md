@@ -1,5 +1,16 @@
 # Axiom status
 
+## QEMU timeout in the test script
+
+Complete. When a case exceeds its time limit, `tools/test-serial.sh` sends QEMU
+SIGTERM and, five seconds later, SIGKILL. On macOS, QEMU 11.1.2 blocked in a
+write to its firmware variable file and never handled SIGTERM, so one case held
+the run for more than 30 minutes. The guest had printed nothing. The cause of
+the blocked write is not known.
+
+A stand-in QEMU that ignores SIGTERM ended after the limit with a failed case,
+and the `boot` case still passed with the real one.
+
 ## Release cases in CI
 
 Complete. `tools/ci.sh qemu-release` runs the x86-64 cases and the three ARM64
