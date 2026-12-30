@@ -14,41 +14,67 @@ mod orders;
 mod random;
 mod table;
 
-/// Bits of a place in the numbers and tickets of the tests.
-const PLACE_BITS: u32 = 8;
+/// Bits of a place in the numbers and tickets of the tests, as in the kernel, which
+/// has 1,024 objects.
+const PLACE_BITS: u32 = 10;
 
 #[derive(Default)]
 struct World {
     threads: BTreeMap<ThreadId, ThreadRecord>,
     processes: BTreeMap<ProcessId, ProcessRecord>,
     ports: BTreeMap<PortId, PortRecord>,
+    /// The process that holds the receiver of a port. A port that is not here has
+    /// one that never ends.
+    receivers: BTreeMap<PortId, ProcessId>,
+    /// How often the library asked for a record.
+    lookups: std::cell::Cell<usize>,
+}
+
+impl World {
+    fn count(&self) {
+        self.lookups.set(self.lookups.get() + 1);
+    }
 }
 
 impl Records for World {
     const PLACE_BITS: u32 = PLACE_BITS;
 
     fn thread(&self, thread: ThreadId) -> Option<&ThreadRecord> {
+        self.count();
         self.threads.get(&thread)
     }
 
     fn thread_mut(&mut self, thread: ThreadId) -> Option<&mut ThreadRecord> {
+        self.count();
         self.threads.get_mut(&thread)
     }
 
     fn process(&self, process: ProcessId) -> Option<&ProcessRecord> {
+        self.count();
         self.processes.get(&process)
     }
 
     fn process_mut(&mut self, process: ProcessId) -> Option<&mut ProcessRecord> {
+        self.count();
         self.processes.get_mut(&process)
     }
 
     fn port(&self, port: PortId) -> Option<&PortRecord> {
+        self.count();
         self.ports.get(&port)
     }
 
     fn port_mut(&mut self, port: PortId) -> Option<&mut PortRecord> {
+        self.count();
         self.ports.get_mut(&port)
+    }
+
+    fn receiver_has_ended(&self, port: PortId) -> bool {
+        self.count();
+        self.receivers.get(&port).is_some_and(|process| {
+            let process = self.processes.get(process);
+            process.is_none_or(|process| process.mode().is_none())
+        })
     }
 
     fn place(thread: ThreadId) -> u32 {
@@ -56,6 +82,7 @@ impl Records for World {
     }
 
     fn thread_at(&self, place: u32) -> Option<ThreadId> {
+        self.count();
         self.threads
             .keys()
             .copied()
@@ -115,8 +142,6 @@ struct Kernel {
     skips: BTreeMap<ThreadId, PortId>,
     /// A port of a level around the process, for the form of the way.
     outer: Option<PortId>,
-    /// Ports whose receiver's process has ended, and which are not closed yet.
-    unserved: Vec<PortId>,
     last_number: u32,
 }
 
@@ -129,7 +154,6 @@ impl Kernel {
             process_ports: BTreeMap::new(),
             skips: BTreeMap::new(),
             outer: None,
-            unserved: Vec::new(),
             last_number: 0,
         }
     }
@@ -142,6 +166,13 @@ impl Kernel {
     fn port(&mut self) -> PortId {
         let port = PortId::new(self.number());
         self.world.ports.insert(port, PortRecord::new());
+        port
+    }
+
+    /// A port whose receiver is a handle of `process`.
+    fn port_of(&mut self, process: ProcessId) -> PortId {
+        let port = self.port();
+        self.world.receivers.insert(port, process);
         port
     }
 
@@ -168,21 +199,12 @@ impl Kernel {
 
     fn running(&mut self, process: ProcessId) -> ThreadId {
         let thread = self.created(process);
-        assert_eq!(self.start(thread), Start::Run);
+        self.start(thread);
         thread
     }
 
-    fn start(&mut self, thread: ThreadId) -> Start {
-        start(&mut self.world, thread)
-    }
-
-    fn is_open(&self, port: PortId) -> bool {
-        !self.unserved.contains(&port)
-            && self
-                .world
-                .ports
-                .get(&port)
-                .is_some_and(|port| !port.is_closed())
+    fn start(&mut self, thread: ThreadId) {
+        start(&mut self.world, thread);
     }
 
     fn ports_of(&self, thread: ThreadId) -> Vec<Option<PortId>> {
@@ -197,7 +219,7 @@ impl Kernel {
 
         ports
             .into_iter()
-            .map(|port| port.filter(|&port| self.is_open(port)))
+            .map(|port| port.filter(|port| self.world.ports.contains_key(port)))
             .collect()
     }
 
@@ -339,13 +361,13 @@ impl Kernel {
     }
 
     fn is_readable(&self, port: PortId) -> bool {
-        self.world.ports[&port].is_readable()
+        is_readable(&self.world, port)
     }
 
     fn has_ended(&self, thread: ThreadId) -> bool {
         let record = &self.world.threads[&thread];
-        record.state == ThreadState::Ended
-            || self.world.processes[&record.process()].mode().is_none()
+        let process = self.world.processes.get(&record.process());
+        record.state == ThreadState::Ended || process.is_none_or(|one| one.mode().is_none())
     }
 }
 

@@ -11,7 +11,7 @@ use crate::records::Report;
 
 const PROCESSES: usize = 6;
 const THREADS_PER_PROCESS: usize = 5;
-const PORTS: usize = 5;
+const PORTS: usize = 6;
 const SEEDS: u64 = 32;
 const STEPS: usize = 2_000;
 
@@ -33,6 +33,8 @@ enum Now {
 #[derive(Debug)]
 struct ModelThread {
     process: ProcessId,
+    /// The port of its process if that is foreign. The process can be gone.
+    foreign: Option<PortId>,
     bound: Option<PortId>,
     skip: Option<PortId>,
     now: Now,
@@ -47,6 +49,9 @@ struct ModelProcess {
 
 #[derive(Default, Debug)]
 struct ModelPort {
+    /// The process of its receiver, or `None` for one that never ends.
+    receiver: Option<ProcessId>,
+    /// The mark, which comes later than the end of that process.
     closed: bool,
     line: Vec<ThreadId>,
     /// Foreign processes in the order of their creation.
@@ -55,7 +60,8 @@ struct ModelPort {
 
 #[derive(Clone, Copy, Debug)]
 enum New {
-    Port,
+    /// A port with its receiver in this process, or in one that never ends.
+    Port(Option<ProcessId>),
     /// A foreign process on this port, or a native one.
     Process(Option<PortId>),
     Thread(ProcessId),
@@ -78,13 +84,13 @@ enum Op {
     Reap(PortId),
     EndProcess(ProcessId),
     ForgetProcess(ProcessId),
+    ForgetThread(ThreadId),
     ForgetPort(PortId),
 }
 
 #[derive(PartialEq, Eq, Debug)]
 enum Outcome {
     Nothing,
-    Start(Start),
     Stop(Stopped),
     Receive(Delivery),
     Answer(Answered),
@@ -104,11 +110,14 @@ struct Model {
 
 impl Model {
     fn is_open(&self, port: PortId) -> bool {
-        self.ports.get(&port).is_some_and(|port| !port.closed)
+        self.ports.get(&port).is_some_and(|port| {
+            let ended = |process| self.processes.get(&process).is_none_or(|one| one.ended);
+            !port.closed && !port.receiver.is_some_and(ended)
+        })
     }
 
     fn is_foreign(&self, thread: ThreadId) -> Option<PortId> {
-        self.processes[&self.threads[&thread].process].foreign
+        self.threads[&thread].foreign
     }
 
     fn waits(&self, thread: ThreadId) -> bool {
@@ -313,14 +322,10 @@ impl Model {
         let expected = match op {
             // The numbers come from the kernel, see `Run::add`.
             Op::New(_) => return,
-            Op::Start(thread) => Outcome::Start(match self.threads[&thread].now {
-                Now::Created => {
-                    self.set(thread, Now::Running { requested: false });
-                    Start::Run
-                }
-                Now::Running { .. } | Now::At { .. } => Start::AlreadyStarted,
-                Now::Ended => Start::Ended,
-            }),
+            Op::Start(thread) => {
+                self.set(thread, Now::Running { requested: false });
+                Outcome::Nothing
+            }
             Op::Stop(thread) => Outcome::Stop(self.go(thread, 0)),
             Op::Receive(port) => Outcome::Receive(self.receive(port)),
             Op::Answer(port, ticket, action) => {
@@ -377,7 +382,10 @@ impl Model {
             }
             Op::ForgetProcess(process) => {
                 self.processes.remove(&process);
-                self.threads.retain(|_, record| record.process != process);
+                Outcome::Nothing
+            }
+            Op::ForgetThread(thread) => {
+                self.threads.remove(&thread);
                 Outcome::Nothing
             }
             Op::ForgetPort(port) => {
@@ -463,14 +471,15 @@ impl Run {
         // Half of the runs have a third level, so that threads of a process port
         // have a place to go. A few run out of tickets.
         if seed.is_multiple_of(2) {
-            run.step(Op::New(New::Port));
+            run.step(Op::New(New::Port(None)));
             let outer = run.model.ports.keys().next().copied();
             run.kernel.outer = outer;
             run.model.outer = outer;
         }
         if seed.is_multiple_of(8) {
-            run.kernel.tickets = Tickets::with_left::<World>(100);
-            run.model.count = (u64::MAX >> PLACE_BITS) - 99;
+            let count = (u64::MAX >> PLACE_BITS) - 99;
+            run.kernel.tickets = Tickets::starting_at(count);
+            run.model.count = count;
         }
 
         run
@@ -492,31 +501,40 @@ impl Run {
             .ports
             .keys()
             .copied()
-            .filter(|&port| !model.is_open(port))
+            .filter(|port| model.ports[port].closed)
             .collect();
         let any_thread = |random: &mut Random| random.pick(model.threads.keys().copied());
         let any_port = |random: &mut Random| random.pick(model.ports.keys().copied());
 
         match random.below(100) {
-            0..3 if model.ports.len() < PORTS => Some(Op::New(New::Port)),
+            0..3 if model.ports.len() < PORTS => {
+                let natives = model.processes.keys().copied().filter(live);
+                let natives = natives.filter(|id| model.processes[id].foreign.is_none());
+                let receiver = match random.below(3) {
+                    0 => None,
+                    _ => Some(random.pick(natives)?),
+                };
+                Some(Op::New(New::Port(receiver)))
+            }
             3..5 if model.processes.len() < PROCESSES => Some(Op::New(New::Process(None))),
             5..8 if model.processes.len() < PROCESSES => {
                 Some(Op::New(New::Process(Some(random.pick(open)?))))
             }
-            8..14 => {
+            8..12 => {
                 let process = random.pick(model.processes.keys().copied().filter(live))?;
                 (model.threads_of(process).len() < THREADS_PER_PROCESS)
                     .then_some(Op::New(New::Thread(process)))
+            }
+            12..14 => {
+                let ended = model.threads.iter();
+                let ended = ended.filter(|(_, record)| record.now == Now::Ended);
+                Some(Op::ForgetThread(random.pick(ended)?.0.to_owned()))
             }
             14..20 => {
                 let created = model.threads.iter();
                 let created = created.filter(|(_, record)| record.now == Now::Created);
                 let created = created.map(|(&thread, _)| thread);
-                let thread = match random.below(4) {
-                    0 => any_thread(random),
-                    _ => random.pick(created),
-                };
-                Some(Op::Start(thread?))
+                Some(Op::Start(random.pick(created)?))
             }
             20..40 => {
                 let running = model
@@ -588,6 +606,7 @@ impl Run {
             82..87 => {
                 let thread = any_thread(random)?;
                 let is_free = model.is_foreign(thread).is_none()
+                    && model.threads[&thread].now != Now::Ended
                     && !model.threads[&thread]
                         .bound
                         .is_some_and(|port| model.is_open(port));
@@ -610,11 +629,16 @@ impl Run {
                 let process = random.pick(model.processes.keys().copied())?;
                 (model.processes[&process].foreign.is_none()).then_some(Op::UnbindProcess(process))
             }
+            94 if random.below(3) > 0 => {
+                // The reaper marks a port whose service has ended.
+                let unmarked = model.ports.keys().copied();
+                let unmarked = unmarked.filter(|id| !model.ports[id].closed && !model.is_open(*id));
+                Some(Op::Close(random.pick(unmarked)?))
+            }
             94 => {
                 let port = random.pick(open)?;
                 // The outer port stays longer than the others.
-                let rarely = if model.outer == Some(port) { 40 } else { 3 };
-                (random.below(rarely) == 0).then_some(Op::Close(port))
+                (model.outer != Some(port) || random.below(20) == 0).then_some(Op::Close(port))
             }
             95..97 => Some(Op::Reap(random.pick(closed)?)),
             97 => {
@@ -637,13 +661,17 @@ impl Run {
     }
 
     fn step(&mut self, op: Op) {
+        self.note_gap(op);
         let kernel = &mut self.kernel;
         let outcome = match op {
             Op::New(new) => {
                 self.add(new);
                 Outcome::Nothing
             }
-            Op::Start(thread) => Outcome::Start(kernel.start(thread)),
+            Op::Start(thread) => {
+                kernel.start(thread);
+                Outcome::Nothing
+            }
             Op::Stop(thread) => Outcome::Stop(kernel.stop(thread)),
             Op::Receive(port) => Outcome::Receive(kernel.receive(port)),
             Op::Answer(port, ticket, action) => {
@@ -681,10 +709,10 @@ impl Run {
             }
             Op::ForgetProcess(process) => {
                 kernel.world.processes.remove(&process);
-                kernel
-                    .world
-                    .threads
-                    .retain(|_, record| record.process() != process);
+                Outcome::Nothing
+            }
+            Op::ForgetThread(thread) => {
+                kernel.world.threads.remove(&thread);
                 Outcome::Nothing
             }
             Op::ForgetPort(port) => {
@@ -698,13 +726,74 @@ impl Run {
         self.compare();
     }
 
+    /// Notes an operation at a port whose service has ended and that has no mark, if
+    /// it would do something at an open port.
+    fn note_gap(&mut self, op: Op) {
+        let model = &self.model;
+        let in_gap = |port: PortId| {
+            let record = model.ports.get(&port);
+            record.is_some_and(|record| !record.closed) && !model.is_open(port)
+        };
+
+        let name = match op {
+            Op::Receive(port) if in_gap(port) => {
+                let line = &model.ports[&port].line;
+                line.iter()
+                    .any(|&thread| model.waits(thread))
+                    .then_some("gap: receive")
+            }
+            Op::Answer(at, given, _) if in_gap(at) => {
+                let holds = |record: &ModelThread| {
+                    matches!(record.now, Now::At { port, ticket: Some(ticket), .. }
+                        if port == at && ticket == given)
+                };
+                model.threads.values().any(holds).then_some("gap: look")
+            }
+            Op::Request(port, thread) if in_gap(port) => {
+                let is_live = matches!(
+                    model.threads[&thread].now,
+                    Now::Running { .. } | Now::At { .. }
+                );
+                (is_live && model.is_foreign(thread) == Some(port)).then_some("gap: request")
+            }
+            Op::Stop(thread) => {
+                let mut ports = model.ports_of(thread).into_iter().flatten();
+                ports.any(in_gap).then_some("gap: stop")
+            }
+            Op::New(_)
+            | Op::Start(_)
+            | Op::Receive(_)
+            | Op::Answer(..)
+            | Op::Request(..)
+            | Op::Skip(..)
+            | Op::BindThread(..)
+            | Op::BindProcess(..)
+            | Op::UnbindThread(_)
+            | Op::UnbindProcess(_)
+            | Op::Close(_)
+            | Op::Reap(_)
+            | Op::EndProcess(_)
+            | Op::ForgetProcess(_)
+            | Op::ForgetThread(_)
+            | Op::ForgetPort(_) => None,
+        };
+        self.seen.extend(name);
+    }
+
     /// Makes a record with the same number on both sides. A thread takes the
-    /// lowest free place, as a new generation of it.
+    /// next free place, as a new generation of it.
     fn add(&mut self, new: New) {
         match new {
-            New::Port => {
-                let port = self.kernel.port();
-                self.model.ports.insert(port, ModelPort::default());
+            New::Port(receiver) => {
+                let port = match receiver {
+                    Some(process) => self.kernel.port_of(process),
+                    None => self.kernel.port(),
+                };
+                let record = ModelPort {
+                    receiver,
+                    ..ModelPort::default()
+                };
+                self.model.ports.insert(port, record);
             }
             New::Process(port) => {
                 let process = match port {
@@ -725,8 +814,10 @@ impl Run {
                 );
             }
             New::Thread(process) => {
-                let place = (0..).find(|&place| self.kernel.world.thread_at(place).is_none());
-                let place = place.unwrap();
+                // From the middle of the places on, so that all bits are in use.
+                let places = (1_000..1 << PLACE_BITS).chain(500..1_000);
+                let mut free = places.filter(|&place| self.kernel.world.thread_at(place).is_none());
+                let place = free.next().unwrap();
                 let generation = self.generations.entry(place).or_default();
                 *generation += 1;
                 let number = *generation << PLACE_BITS | place;
@@ -737,6 +828,7 @@ impl Run {
                     thread,
                     ModelThread {
                         process,
+                        foreign: self.model.processes[&process].foreign,
                         bound: None,
                         skip: None,
                         now: Now::Created,
@@ -785,9 +877,6 @@ impl Run {
                 Step::Move(_) => "reaper moves",
                 Step::Done => "reaper done",
             },
-            Outcome::Start(Start::Run) => "start",
-            Outcome::Start(Start::AlreadyStarted) => "already started",
-            Outcome::Start(Start::Ended) => "start of an ended one",
             Outcome::Receive(Delivery::Deliver { .. }) => "delivered",
             Outcome::Receive(Delivery::Empty) => "empty",
             Outcome::Receive(Delivery::NoTicket) => "no ticket",
@@ -923,13 +1012,16 @@ fn random_orders_match_a_model_without_links() {
 
     // The runs reach every result, so a missing one is a fault of the test.
     let results = [
-        "already started",
         "asked at a port",
         "asked while running",
         "behind",
         "delivered",
         "empty",
         "faulted",
+        "gap: look",
+        "gap: receive",
+        "gap: request",
+        "gap: stop",
         "no ticket",
         "passed on",
         "port closed",
@@ -941,8 +1033,6 @@ fn random_orders_match_a_model_without_links() {
         "resumed",
         "satisfied",
         "several moved by unbind",
-        "start",
-        "start of an ended one",
         "thread ended",
         "unsupported",
         "void request",

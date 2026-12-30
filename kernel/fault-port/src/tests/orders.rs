@@ -261,10 +261,9 @@ fn a_foreign_process_without_a_started_thread_ends_with_its_port() {
     kernel.close(port);
 
     // A start just after the close is still right.
-    assert_eq!(kernel.start(thread), Start::Run);
+    kernel.start(thread);
     assert_eq!(kernel.reap(port), (vec![empty, created], vec![]));
     assert!(kernel.has_ended(thread));
-    assert_eq!(kernel.start(thread), Start::Ended);
 }
 
 #[test]
@@ -281,24 +280,6 @@ fn a_foreign_thread_that_stops_after_the_close_ends_its_process_once() {
 
     assert!(kernel.has_ended(waiting));
     assert_eq!(kernel.reap(port), (vec![], vec![]), "nothing is left");
-}
-
-/// The process of the receiver has ended, and the reaper has not marked its ports
-/// yet. The kernel then leaves the port out of the way.
-#[test]
-fn a_port_without_its_serving_process_is_no_way() {
-    let mut kernel = Kernel::new();
-    let port = kernel.port();
-    let (foreign, native) = (kernel.foreign(port), kernel.native());
-    kernel.process_ports.insert(native, port);
-    let threads = [kernel.running(foreign), kernel.running(native)];
-
-    kernel.unserved.push(port);
-
-    assert_eq!(kernel.stop(threads[0]), Stopped::End(EndReason::PortClosed));
-    assert_eq!(kernel.stop(threads[1]), Stopped::End(EndReason::Faulted));
-    kernel.close(port);
-    assert_eq!(kernel.reap(port), (vec![], vec![]));
 }
 
 struct Served {
@@ -546,7 +527,7 @@ fn after_the_last_ticket_the_report_stays() {
         port,
         thread,
     } = served();
-    kernel.tickets = Tickets::with_left::<World>(2);
+    kernel.tickets = Tickets::starting_at((u64::MAX >> PLACE_BITS) - 1);
     let process = kernel.world.threads[&thread].process();
     let (second, third) = (kernel.running(process), kernel.running(process));
     for thread in [thread, second, third] {
@@ -636,6 +617,430 @@ fn a_closed_port_delivers_nothing_and_is_not_readable() {
     assert_eq!(kernel.receive(port), Delivery::Empty);
 }
 
+/// A handle can keep the record of a thread after its process has settled and its
+/// record is gone. So these come from requests of a program and must not panic.
+#[test]
+fn a_thread_whose_process_is_gone_has_ended() {
+    let mut kernel = Kernel::new();
+    let port = kernel.port();
+    let process = kernel.foreign(port);
+    let created = kernel.created(process);
+    let running = kernel.running(process);
+    let delivered = kernel.running(process);
+    kernel.stop(delivered);
+    let ticket = kernel.deliver(port, delivered);
+
+    kernel.end(process);
+    kernel.world.processes.remove(&process);
+
+    for thread in [created, running, delivered] {
+        assert_eq!(kernel.request(port, thread), Request::Void);
+    }
+    assert_eq!(look(&kernel.world, port, ticket), Look::Void);
+}
+
+#[test]
+fn every_bit_of_a_ticket_counts() {
+    let Served {
+        mut kernel,
+        port,
+        thread,
+    } = served();
+    kernel.stop(thread);
+    let ticket = kernel.deliver(port, thread);
+
+    for bit in 0..u64::BITS {
+        let other = ticket ^ (1 << bit);
+        assert_eq!(look(&kernel.world, port, other), Look::Void, "bit {bit}");
+    }
+}
+
+#[test]
+fn the_highest_place_has_a_ticket_of_its_own() {
+    let mut kernel = Kernel::new();
+    let port = kernel.port();
+    let process = kernel.foreign(port);
+    let mut last = 0;
+
+    // 256 is the first place that does not fit into 8 bits.
+    for place in [255, 256, (1 << PLACE_BITS) - 1] {
+        kernel.last_number = place - 1;
+        let thread = kernel.running(process);
+        kernel.stop(thread);
+        let ticket = kernel.deliver(port, thread);
+
+        assert_eq!(ticket & ((1 << PLACE_BITS) - 1), u64::from(place));
+        assert_eq!(ticket >> PLACE_BITS, last + 1);
+        last = ticket >> PLACE_BITS;
+        let held = Look::Held {
+            thread,
+            mode: Mode::Foreign,
+        };
+        assert_eq!(look(&kernel.world, port, ticket), held);
+    }
+}
+
+/// The receiver closes the port, and then its process ends and closes all ports.
+#[test]
+fn a_second_close_changes_nothing() {
+    let mut two = two_levels();
+    two.kernel.stop(two.thread);
+    let ticket = two.kernel.deliver(two.inner, two.thread);
+
+    for _ in 0..3 {
+        two.kernel.close(two.inner);
+
+        assert!(!is_open(&two.kernel.world, two.inner));
+        assert_eq!(look(&two.kernel.world, two.inner, ticket), Look::Void);
+        assert_eq!(two.kernel.line(two.inner), [two.thread]);
+    }
+    two.kernel.reap(two.inner);
+    two.kernel.close(two.inner);
+    assert_eq!(two.kernel.reap(two.inner), (vec![], vec![]));
+}
+
+/// The last answer 3 gives reason 1. A close afterward finds nobody whom it could
+/// give reason 5, because the kernel ended the process in the hold of the answer.
+#[test]
+fn a_close_after_the_last_thread_ended_does_not_end_the_process_again() {
+    let Served {
+        mut kernel,
+        port,
+        thread,
+    } = served();
+    let process = kernel.world.threads[&thread].process();
+    kernel.stop(thread);
+    let ticket = kernel.deliver(port, thread);
+
+    assert_eq!(kernel.answer((port, ticket), Action::End), Answered::Ended);
+    assert_eq!(
+        kernel.foreign_at(port),
+        [process],
+        "the library does not count live threads"
+    );
+    kernel.end(process);
+    kernel.close(port);
+
+    assert_eq!(kernel.reap(port), (vec![], vec![]));
+}
+
+/// How many records each operation asks for, for a process with 16 threads that
+/// stand behind `ahead` threads of another process.
+fn lookups_behind(ahead: usize) -> Vec<(&'static str, usize)> {
+    let mut kernel = Kernel::new();
+    let (port, around) = (kernel.port(), kernel.port());
+    kernel.outer = Some(around);
+    let (other, process) = (kernel.native(), kernel.native());
+    kernel.process_ports.insert(other, port);
+    kernel.process_ports.insert(process, port);
+    for _ in 0..ahead {
+        let thread = kernel.running(other);
+        kernel.stop(thread);
+        kernel.deliver(port, thread);
+    }
+    let threads: Vec<_> = (0..16).map(|_| kernel.running(process)).collect();
+
+    let mut lookups = Vec::new();
+    let mut measure = |name, kernel: &mut Kernel, operation: &mut dyn FnMut(&mut Kernel)| {
+        kernel.world.lookups.set(0);
+        operation(kernel);
+        lookups.push((name, kernel.world.lookups.get()));
+    };
+    measure("stop", &mut kernel, &mut |kernel| {
+        kernel.stop(threads[0]);
+    });
+    for &thread in &threads[1..] {
+        kernel.stop(thread);
+    }
+    let mut ticket = 0;
+    measure("receive", &mut kernel, &mut |kernel| {
+        ticket = kernel.deliver(port, threads[0]);
+    });
+    measure("look", &mut kernel, &mut |kernel| {
+        assert_ne!(look(&kernel.world, port, ticket), Look::Void);
+    });
+    measure("resume", &mut kernel, &mut |kernel| {
+        resume(&mut kernel.world, threads[0]);
+    });
+    measure("next at the port", &mut kernel, &mut |kernel| {
+        let next = next_standing(&kernel.world, process, At::Port(port));
+        assert_eq!(next, Some(threads[1]));
+    });
+    measure("next at the level", &mut kernel, &mut |kernel| {
+        let next = next_standing(&kernel.world, process, At::Level(Level::PROCESS));
+        assert_eq!(next, Some(threads[1]));
+    });
+    measure("no next", &mut kernel, &mut |kernel| {
+        let next = next_standing(&kernel.world, process, At::Port(around));
+        assert_eq!(next, None);
+    });
+    measure("move", &mut kernel, &mut |kernel| {
+        kernel.outward(threads[1]);
+    });
+    measure("end", &mut kernel, &mut |kernel| {
+        kernel.end(process);
+    });
+
+    lookups
+}
+
+#[test]
+fn the_threads_of_other_processes_cost_nothing() {
+    let alone = lookups_behind(0);
+
+    assert_eq!(alone, lookups_behind(100));
+    assert!(alone.iter().all(|&(_, lookups)| lookups > 0));
+}
+
+#[test]
+#[should_panic(expected = "is not new (ADR 0050)")]
+fn a_foreign_process_is_not_created_twice() {
+    let mut kernel = Kernel::new();
+    let (first, second) = (kernel.port(), kernel.port());
+    let process = kernel.foreign(first);
+
+    create_foreign(&mut kernel.world, process, second);
+}
+
+/// A service with a port, and what stands there. The process of the service has
+/// ended, and the reaper has not marked the port yet.
+struct Unserved {
+    kernel: Kernel,
+    port: PortId,
+    foreign: ProcessId,
+    delivered: ThreadId,
+    ticket: u64,
+    waiting: ThreadId,
+    running: ThreadId,
+}
+
+fn unserved() -> Unserved {
+    let mut kernel = Kernel::new();
+    let service = kernel.native();
+    let port = kernel.port_of(service);
+    let foreign = kernel.foreign(port);
+    let [delivered, waiting, running] = [(); 3].map(|()| kernel.running(foreign));
+    kernel.stop(delivered);
+    kernel.stop(waiting);
+    let ticket = kernel.deliver(port, delivered);
+    assert!(is_open(&kernel.world, port) && kernel.is_readable(port));
+
+    kernel.end(service);
+
+    Unserved {
+        kernel,
+        port,
+        foreign,
+        delivered,
+        ticket,
+        waiting,
+        running,
+    }
+}
+
+#[test]
+fn a_port_without_its_service_is_not_open() {
+    let Unserved {
+        mut kernel, port, ..
+    } = unserved();
+
+    assert!(!is_open(&kernel.world, port));
+    assert!(!is_open(&kernel.world, port), "a question changes nothing");
+
+    // The process of the receiver can be gone before a last binding is.
+    let service = kernel.world.receivers[&port];
+    kernel.world.processes.remove(&service);
+    assert!(!is_open(&kernel.world, port));
+}
+
+#[test]
+fn a_port_without_its_service_is_not_readable() {
+    let Unserved {
+        mut kernel,
+        port,
+        delivered,
+        waiting,
+        ..
+    } = unserved();
+
+    assert!(!kernel.is_readable(port));
+    assert_eq!(kernel.line(port), [delivered, waiting]);
+}
+
+#[test]
+fn a_port_without_its_service_delivers_nothing() {
+    let Unserved {
+        mut kernel, port, ..
+    } = unserved();
+
+    assert_eq!(kernel.receive(port), Delivery::Empty);
+}
+
+#[test]
+fn a_port_without_its_service_holds_no_ticket() {
+    let Unserved {
+        kernel,
+        port,
+        ticket,
+        ..
+    } = unserved();
+
+    assert_eq!(look(&kernel.world, port, ticket), Look::Void);
+}
+
+#[test]
+fn a_port_without_its_service_takes_no_request() {
+    let Unserved {
+        mut kernel,
+        port,
+        delivered,
+        waiting,
+        running,
+        ..
+    } = unserved();
+
+    for thread in [delivered, waiting, running] {
+        assert_eq!(kernel.request(port, thread), Request::Void);
+    }
+}
+
+#[test]
+#[should_panic(expected = "is created on a closed port (ADR 0050)")]
+fn a_port_without_its_service_takes_no_foreign_process() {
+    let Unserved {
+        mut kernel, port, ..
+    } = unserved();
+
+    kernel.foreign(port);
+}
+
+#[test]
+fn a_port_without_its_service_stops_no_thread() {
+    let Unserved {
+        mut kernel,
+        port,
+        running,
+        ..
+    } = unserved();
+    let native = kernel.native();
+    kernel.process_ports.insert(native, port);
+    let native = kernel.running(native);
+
+    assert_eq!(kernel.stop(native), Stopped::End(EndReason::Faulted));
+    assert_eq!(kernel.stop(running), Stopped::End(EndReason::PortClosed));
+
+    kernel.close(port);
+    assert_eq!(kernel.reap(port), (vec![], vec![]));
+}
+
+#[test]
+fn a_port_without_its_service_is_passed_by_on_the_way_outward() {
+    let mut kernel = Kernel::new();
+    let service = kernel.native();
+    let (inner, middle, around) = (kernel.port(), kernel.port_of(service), kernel.port());
+    kernel.outer = Some(around);
+    let process = kernel.native();
+    let thread = kernel.running(process);
+    kernel.thread_ports.insert(thread, inner);
+    kernel.process_ports.insert(process, middle);
+    kernel.stop(thread);
+
+    kernel.end(service);
+
+    assert_eq!(kernel.unbind_thread(thread), [(thread, first_at(around))]);
+}
+
+#[test]
+fn a_port_without_its_service_has_its_work_after_the_mark() {
+    let Unserved {
+        mut kernel,
+        port,
+        foreign,
+        ..
+    } = unserved();
+
+    kernel.close(port);
+
+    assert_eq!(kernel.reap(port), (vec![foreign], vec![]));
+}
+
+#[test]
+#[should_panic(expected = "is not marked and has no work (ADR 0050)")]
+fn the_end_of_the_service_alone_is_no_work_for_the_reaper() {
+    let Unserved {
+        mut kernel, port, ..
+    } = unserved();
+
+    kernel.reap_step(port);
+}
+
+/// The threads of the service can stand at its own port, which its end closes too.
+#[test]
+fn a_service_that_ends_at_its_own_port_leaves_it() {
+    let mut kernel = Kernel::new();
+    let service = kernel.native();
+    let port = kernel.port_of(service);
+    kernel.process_ports.insert(service, port);
+    let foreign = kernel.foreign(port);
+    let threads = [kernel.running(service), kernel.running(service)];
+    let child = kernel.running(foreign);
+    kernel.stop(threads[0]);
+    kernel.skips.insert(threads[1], port);
+
+    assert_eq!(kernel.stop(threads[1]), Stopped::End(EndReason::Faulted));
+
+    assert_eq!(kernel.line(port), []);
+    assert_eq!(kernel.stop(child), Stopped::End(EndReason::PortClosed));
+}
+
+#[test]
+fn a_foreign_process_ignores_a_port_of_its_thread() {
+    let Served {
+        mut kernel,
+        port,
+        thread,
+    } = served();
+    let other = kernel.port();
+    let way = Way {
+        ports: &[Some(other), Some(port)],
+        skip: None,
+    };
+
+    assert_eq!(stop(&mut kernel.world, thread, way), first_at(port));
+}
+
+#[test]
+#[should_panic(expected = "is not new (ADR 0050)")]
+fn an_ended_process_does_not_become_foreign() {
+    let mut kernel = Kernel::new();
+    let port = kernel.port();
+    let process = kernel.native();
+    kernel.end(process);
+
+    create_foreign(&mut kernel.world, process, port);
+}
+
+#[test]
+#[should_panic(expected = "is not new (ADR 0050)")]
+fn a_process_with_a_stopped_thread_does_not_become_foreign() {
+    let mut two = two_levels();
+    two.kernel.stop(two.thread);
+
+    create_foreign(&mut two.kernel.world, two.process, two.outer);
+}
+
+#[test]
+#[should_panic(expected = "is started after the end of its process (ADR 0050)")]
+fn a_thread_does_not_start_when_its_process_is_gone() {
+    let mut kernel = Kernel::new();
+    let process = kernel.native();
+    let thread = kernel.created(process);
+    kernel.end(process);
+    kernel.world.processes.remove(&process);
+
+    kernel.start(thread);
+}
+
 #[test]
 fn a_fault_skips_the_port_that_its_thread_serves() {
     // At the inner level, at the outer one, and at both.
@@ -670,6 +1075,7 @@ fn a_longer_way_needs_no_other_call() {
     let thread = kernel.running(native);
     let mut way: Vec<_> = ports.iter().copied().map(Some).collect();
     way[1] = None;
+    // A closed port stays in the way, and the thread passes it by.
     kernel.close(ports[4]);
     let way = Way {
         ports: &way,
@@ -755,6 +1161,9 @@ fn a_place_that_does_not_fit_into_a_ticket_is_no_ticket() {
         }
         fn port_mut(&mut self, port: PortId) -> Option<&mut PortRecord> {
             self.0.port_mut(port)
+        }
+        fn receiver_has_ended(&self, port: PortId) -> bool {
+            self.0.receiver_has_ended(port)
         }
         fn place(thread: ThreadId) -> u32 {
             World::place(thread)

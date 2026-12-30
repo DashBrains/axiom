@@ -64,9 +64,10 @@ const COLUMNS: [Now; 4] = [Created, Running, WaitsNear, Delivered];
 
 #[rustfmt::skip]
 const TABLE: &[(Mode, Event, [Cell; 4])] = &[
-    // `thread_start`, foreign
-    (Foreign, Event::Start, [To(Running), Refused("AlreadyStarted"), Refused("AlreadyStarted"), Refused("AlreadyStarted")]),
-    (Native,  Event::Start, [To(Running), Refused("AlreadyStarted"), Refused("AlreadyStarted"), Refused("AlreadyStarted")]),
+    // `thread_start`, foreign. The kernel says `AlreadyExists` from its own state of
+    // the thread, and calls the library only for a created one.
+    (Foreign, Event::Start, [To(Running), Never, Never, Never]),
+    (Native,  Event::Start, [To(Running), Never, Never, Never]),
     // A fault, a foreign system call, or the start of a foreign thread
     (Native,  Event::Trap,            [Never, To(WaitsNear),    Never, Never]),
     (Foreign, Event::Trap,            [Never, To(WaitsNear),    Never, Never]),
@@ -186,11 +187,10 @@ impl Row {
         let kernel = &mut self.kernel;
 
         match event {
-            Event::Start => match kernel.start(thread) {
-                Start::Run => Ok(None),
-                Start::AlreadyStarted => Err("AlreadyStarted"),
-                Start::Ended => Err("NotFound"),
-            },
+            Event::Start => {
+                kernel.start(thread);
+                Ok(None)
+            }
             Event::Trap => Ok(reason(kernel.stop(thread))),
             Event::TrapWithoutPort => {
                 self.lose_ports();
@@ -333,7 +333,6 @@ fn an_ended_thread_answers_nothing() {
             row.kernel.end(process);
 
             for event in [
-                Event::Start,
                 Event::Resume,
                 Event::PassOn,
                 Event::EndThread,
@@ -343,6 +342,7 @@ fn an_ended_thread_answers_nothing() {
             }
             assert_eq!(row.apply(Event::Receive), Err("Empty"));
             assert_eq!(observe_panic(&mut row, Event::Trap), Never);
+            assert_eq!(observe_panic(&mut row, Event::Start), Never);
 
             assert_eq!(row.apply(Event::ProcessEnds), Ok(None), "again");
             assert_eq!(row.now(), Ended);

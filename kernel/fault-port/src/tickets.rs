@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU64;
 
+use crate::operations::is_open;
 use crate::records::{PortId, Records, Report, ThreadId, port, port_mut, stand_mut};
 
 /// Gives out tickets. The system has one, because a ticket is never used again
@@ -34,23 +35,23 @@ impl Tickets {
         Self { next: 1 }
     }
 
-    /// A count that has `left` tickets more for records with `R`'s places.
+    /// The tests say where the count is, and compute its end themselves.
     #[cfg(test)]
-    pub(crate) fn with_left<R: Records>(left: u64) -> Self {
-        Self {
-            next: last_count::<R>() - left + 1,
-        }
+    pub(crate) const fn starting_at(next: u64) -> Self {
+        Self { next }
     }
 
-    /// Delivers the first report that waits at `port`. A closed port is empty.
+    /// Delivers the first report that waits at a port. One that is not open is empty.
     ///
     /// # Panics
     ///
     /// If a number has no record, or the place of a thread needs more bits than
     /// [`Records::PLACE_BITS`].
     pub fn receive<R: Records>(&mut self, records: &mut R, port_id: PortId) -> Delivery {
-        let record = port(records, port_id);
-        let Some(thread) = record.first_waiting.filter(|_| !record.closed) else {
+        if !is_open(records, port_id) {
+            return Delivery::Empty;
+        }
+        let Some(thread) = port(records, port_id).first_waiting else {
             return Delivery::Empty;
         };
         let Some(ticket) = self.take::<R>(thread) else {
@@ -71,11 +72,11 @@ impl Tickets {
         }
         let place = R::place(thread);
         assert!(
-            place >> R::PLACE_BITS == 0,
+            place >> place_bits::<R>() == 0,
             "the place of {thread:?} does not fit into a ticket (ADR 0050)"
         );
 
-        let ticket = NonZeroU64::new(self.next << R::PLACE_BITS | u64::from(place))?;
+        let ticket = NonZeroU64::new(self.next << place_bits::<R>() | u64::from(place))?;
         // At most one above the last count, which is below 2^63.
         self.next += 1;
 
@@ -91,14 +92,19 @@ impl Default for Tickets {
 
 /// The highest count that leaves room for the place of a thread.
 const fn last_count<R: Records>() -> u64 {
+    u64::MAX >> place_bits::<R>()
+}
+
+/// [`Records::PLACE_BITS`], checked when the kernel is compiled.
+const fn place_bits<R: Records>() -> u32 {
     const { assert!(R::PLACE_BITS > 0 && R::PLACE_BITS < 32) }
 
-    u64::MAX >> R::PLACE_BITS
+    R::PLACE_BITS
 }
 
 /// The place in a ticket, which can be any number from a program.
 pub(crate) fn place_of<R: Records>(ticket: u64) -> u32 {
     let [a, b, c, d, ..] = ticket.to_le_bytes();
 
-    u32::from_le_bytes([a, b, c, d]) & ((1 << R::PLACE_BITS) - 1)
+    u32::from_le_bytes([a, b, c, d]) & ((1 << place_bits::<R>()) - 1)
 }

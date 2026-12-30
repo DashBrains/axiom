@@ -38,7 +38,7 @@ number! {
 
 /// Finds the records by their numbers.
 pub trait Records {
-    /// How many bits a place of a thread has, below 32. A ticket has the place in
+    /// How many bits a place of a thread has, from 1 to 31. A ticket has the place in
     /// these bits and the count above them.
     const PLACE_BITS: u32;
 
@@ -48,6 +48,11 @@ pub trait Records {
     fn process_mut(&mut self, process: ProcessId) -> Option<&mut ProcessRecord>;
     fn port(&self, port: PortId) -> Option<&PortRecord>;
     fn port_mut(&mut self, port: PortId) -> Option<&mut PortRecord>;
+
+    /// Whether the process that holds the receiver of this port has ended, or is
+    /// gone. This is so from the hold that ends it, and the mark of
+    /// [`PortRecord::close`] comes later. The answer must not need a search.
+    fn receiver_has_ended(&self, port: PortId) -> bool;
 
     /// The place of a thread, such as its slot. No two threads that have records
     /// share one, and it never changes.
@@ -118,8 +123,8 @@ pub(crate) enum ThreadState {
         requested: bool,
     },
     Standing(Stand),
-    /// It was ended alone. The threads of an ended process have ended too, which
-    /// the record of the process says.
+    /// It was ended alone, or it stood at a port when its process ended. The other
+    /// threads of an ended process have ended too, which its record says.
     Ended,
 }
 
@@ -198,6 +203,8 @@ impl Default for ProcessRecord {
 /// the first one that waits is always the next to be delivered.
 #[derive(Debug)]
 pub struct PortRecord {
+    /// The mark. A port without it is not always open, see
+    /// [`is_open`](crate::is_open).
     pub(crate) closed: bool,
     pub(crate) threads: Ends<ThreadId>,
     pub(crate) first_waiting: Option<ThreadId>,
@@ -215,21 +222,12 @@ impl PortRecord {
         }
     }
 
-    /// Closes the port for good. From now on every ticket and every binding of it
+    /// Marks the port as closed for good. From now on every ticket and every binding of it
     /// is void. The threads and processes stay on its lists until
     /// [`reaper_step`](crate::reaper_step) takes them. Closing it again changes
     /// nothing.
     pub const fn close(&mut self) {
         self.closed = true;
-    }
-
-    pub const fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    /// Whether the port is open and a report waits.
-    pub const fn is_readable(&self) -> bool {
-        !self.closed && self.first_waiting.is_some()
     }
 }
 

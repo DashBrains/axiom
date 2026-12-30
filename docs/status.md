@@ -26,17 +26,23 @@ Decisions:
   thread to move is found among the threads of one process, and not in the whole line of a port.
 - An operation that ends a process takes it and its threads off all lists itself. Ending a process again
   changes nothing.
+- A port is open if nobody has closed it and the process of its receiver has not ended. Every operation
+  asks this itself, and the kernel answers for the process. So a port counts as closed from the hold that
+  ends its service, also before the reaper has marked it.
+- The kernel's own state of a thread decides what `thread_start` refuses. The library only takes a
+  created thread to running.
 - A call that the table of states calls impossible panics, as a broken rule of the kernel does in the
   other libraries. A ticket from a program goes through a look first, which never panics for its value.
 - A native thread uses the levels that the kernel names, however many there are. A foreign one has only
-  the port that its process was created on. So jobs need no other form of the calls.
+  the port that its process was created on. More levels need no other form. When the binding of a job
+  ends and its threads move later, `look` and `receive` will need the binding too.
 - No dependency was added.
 
 Checks:
 
-- `cargo test -p fault-port` passed 34 tests. One has the table of states of ADR 0050 row by row. One
+- `cargo test -p fault-port` passed 55 tests. One has the table of states of ADR 0050 row by row. One
   compares 32 random runs of about 1,000 operations each with a model that has no links.
-- 31 mistakes were put into the library one at a time, and each made at least one test fail.
+- 57 mistakes were put into the library one at a time, and each made at least one test fail.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, and Clippy for the library on
   `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/check-layout.sh`, and
@@ -45,10 +51,11 @@ Checks:
 
 Limits:
 
-- The library trusts the kernel to call it under one lock and to name the open ports of a thread. Host
-  tests cannot show that the kernel does.
-- The record of a thread needs 40 bytes for the library, with the ticket. ADR 0050 estimated 24 without
-  it.
+- The library trusts the kernel to call it under one lock, to name the ports of a thread, and to say when
+  the process of a receiver has ended. Host tests cannot show that the kernel does.
+- The library has 40 bytes in the record of a thread, with the ticket. With the registers, and a report
+  that leaves out the ticket and the two labels, the record has 248 of its 256 bytes.
+- The library does not hear of a native thread that ends by itself. The kernel answers for it.
 
 Step 2, the entries and returns of the x86-64 kernel, has not started.
 

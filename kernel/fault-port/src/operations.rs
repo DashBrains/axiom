@@ -10,10 +10,10 @@ use crate::tickets::place_of;
 /// The ports that a fault of one thread can reach.
 #[derive(Clone, Copy, Debug)]
 pub struct Way<'a> {
-    /// The open port of each level, from the inside out: the thread, its process,
-    /// and what comes to be around it. `None` for a level without a binding, or
-    /// with one to a port that is closed. A port counts as closed from the hold
-    /// that ends the process of its receiver, which only the kernel knows.
+    /// The port of each level, from the inside out: the thread, its process, and
+    /// what comes to be around it. `None` for a level without a binding, or with
+    /// one to a port that is gone and has no record. A port that is not open can be
+    /// here, and the thread passes it by.
     ///
     /// Of a foreign process only the level of the process counts, with the port
     /// that it was created on.
@@ -49,17 +49,6 @@ pub enum Stopped {
     End(EndReason),
 }
 
-/// What became of a start.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Start {
-    /// The thread runs.
-    Run,
-    /// It was started before.
-    AlreadyStarted,
-    /// It has ended.
-    Ended,
-}
-
 /// What a ticket is good for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {
@@ -79,7 +68,7 @@ pub enum Request {
         /// the kernel ends, or run on a CPU that the kernel asks.
         stands_at_port: bool,
     },
-    /// The port is closed, or the thread is not a started and live one of a
+    /// The port is not open, or the thread is not a started and live one of a
     /// foreign process on this port.
     Void,
 }
@@ -89,7 +78,9 @@ pub enum Request {
 pub enum At {
     /// Those that stand at this port.
     Port(PortId),
-    /// Those that stand at the binding of this level, whichever port it named.
+    /// Those that stand at a binding of this level, whichever port it named. At
+    /// [`Level::THREAD`] these are threads with different bindings. For the binding
+    /// of one thread, look at [`ThreadRecord::standing_at`](crate::ThreadRecord::standing_at).
     Level(Level),
 }
 
@@ -106,23 +97,46 @@ pub enum Step {
     Done,
 }
 
-/// Starts a thread.
+/// Whether a port is open: nobody has closed it, and the process of its receiver
+/// has not ended. Every operation here asks this.
 ///
 /// # Panics
 ///
-/// If the thread has no record.
-pub fn start<R: Records>(records: &mut R, id: ThreadId) -> Start {
-    if has_ended(records, id) {
-        return Start::Ended;
-    }
+/// If the port has no record.
+pub fn is_open<R: Records>(records: &R, port_id: PortId) -> bool {
+    !port(records, port_id).closed && !records.receiver_has_ended(port_id)
+}
 
-    let state = &mut thread_mut(records, id).state;
-    if *state != ThreadState::Created {
-        return Start::AlreadyStarted;
-    }
-    *state = ThreadState::Running { requested: false };
+/// Whether a port is open and a report waits there.
+///
+/// # Panics
+///
+/// If the port has no record.
+pub fn is_readable<R: Records>(records: &R, port_id: PortId) -> bool {
+    is_open(records, port_id) && port(records, port_id).first_waiting.is_some()
+}
 
-    Start::Run
+/// Lets a created thread run for the first time.
+///
+/// What `thread_start` refuses is not decided here. The kernel looks at its own
+/// state of the thread first, in the same hold, because the library does not know
+/// a native thread that left with `thread_exit`.
+///
+/// # Panics
+///
+/// If the thread was started before, it or its process has ended, or it has no
+/// record.
+pub fn start<R: Records>(records: &mut R, id: ThreadId) {
+    assert!(
+        thread(records, id).state == ThreadState::Created,
+        "{id:?} is started and is not new (ADR 0050)"
+    );
+    assert!(
+        !has_ended(records, id),
+        "{id:?} is started after the end of its process (ADR 0050)"
+    );
+
+    thread_mut(records, id).state = ThreadState::Running { requested: false };
 }
 
 /// Stops a running thread, and puts it at the first open port of its way. The
@@ -150,7 +164,7 @@ pub fn stop<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> Stopped 
         return end_without_port(records, owner);
     };
 
-    let became_readable = !port(records, found.port).is_readable();
+    let became_readable = !is_readable(records, found.port);
     join(records, id, found);
 
     Stopped::Wait {
@@ -185,7 +199,7 @@ pub fn move_outward<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> 
     };
 
     // It can be the port that the thread leaves, bound at two levels.
-    let became_readable = !port(records, found.port).is_readable();
+    let became_readable = !is_readable(records, found.port);
     leave(records, id);
     join(records, id, found);
 
@@ -202,7 +216,7 @@ pub fn move_outward<R: Records>(records: &mut R, id: ThreadId, way: Way<'_>) -> 
 ///
 /// If a number of the kernel has no record.
 pub fn look<R: Records>(records: &R, port_id: PortId, ticket: u64) -> Look {
-    if port(records, port_id).closed {
+    if !is_open(records, port_id) {
         return Look::Void;
     }
     let Some(id) = records.thread_at(place_of::<R>(ticket)) else {
@@ -238,8 +252,10 @@ pub fn resume<R: Records>(records: &mut R, id: ThreadId) {
     thread_mut(records, id).state = ThreadState::Running { requested };
 }
 
-/// Ends a foreign thread whose ticket was [`Look::Held`]. The kernel stops it, and
-/// ends the process with the last one.
+/// Ends a foreign thread whose ticket was [`Look::Held`]. The kernel stops it.
+/// If it was the last live one, the kernel calls [`end_process`] in the same hold.
+/// Until then the process is on the list of its port, and a close would give it
+/// [`EndReason::PortClosed`].
 ///
 /// # Panics
 ///
@@ -259,11 +275,15 @@ pub fn end_thread<R: Records>(records: &mut R, id: ThreadId) {
 
 /// Asks a foreign thread of this port for a new report.
 ///
+/// This is no question, because each call asks for one more report. To find out
+/// later whether the port or the thread has ended, the kernel asks [`is_open`] and
+/// looks at its own state of the thread and the process.
+///
 /// # Panics
 ///
 /// If a number has no record.
 pub fn request<R: Records>(records: &mut R, port_id: PortId, id: ThreadId) -> Request {
-    if port(records, port_id).closed || has_ended(records, id) {
+    if !is_open(records, port_id) || has_ended(records, id) {
         return Request::Void;
     }
     let owner = thread(records, id).process;
@@ -319,16 +339,17 @@ pub fn next_standing<R: Records>(records: &R, id: ProcessId, at: At) -> Option<T
     None
 }
 
-/// The next piece of work for a closed port.
+/// The next piece of work for a port that [`PortRecord::close`](crate::PortRecord::close)
+/// has marked. The end of its receiver's process alone is not enough.
 ///
 /// # Panics
 ///
-/// If the port is open, or a number has no record.
+/// If the port is not marked, or a number has no record.
 pub fn reaper_step<R: Records>(records: &mut R, port_id: PortId) -> Step {
     let record = port(records, port_id);
     assert!(
         record.closed,
-        "{port_id:?} is open and has no work (ADR 0050)"
+        "{port_id:?} is not marked and has no work (ADR 0050)"
     );
     let (foreign, standing) = (record.foreign.first, record.threads.first);
 
@@ -345,7 +366,8 @@ pub fn reaper_step<R: Records>(records: &mut R, port_id: PortId) -> Step {
     }
 }
 
-/// Makes a new process a foreign one that is served through `port_id`.
+/// Makes a new process a foreign one that is served through `port_id`, which
+/// [`is_open`] in the same hold.
 ///
 /// # Panics
 ///
@@ -353,7 +375,7 @@ pub fn reaper_step<R: Records>(records: &mut R, port_id: PortId) -> Step {
 /// threads stands at a port, or a number has no record.
 pub fn create_foreign<R: Records>(records: &mut R, id: ProcessId, port_id: PortId) {
     assert!(
-        !port(records, port_id).closed,
+        is_open(records, port_id),
         "{id:?} is created on a closed port (ADR 0050)"
     );
     let record = process_mut(records, id);
@@ -452,7 +474,7 @@ fn next_port<R: Records>(records: &R, owner: ProcessId, rest: Rest<'_>) -> Optio
             );
         }
 
-        if rest.way.skip != Some(id) && !port(records, id).closed {
+        if rest.way.skip != Some(id) && is_open(records, id) {
             return Some(Found {
                 port: id,
                 level: Level::from_index(index),
