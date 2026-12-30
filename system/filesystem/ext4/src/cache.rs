@@ -20,6 +20,10 @@ impl Budget {
 
     fn visit(&mut self) -> Result<(), Error> {
         // Callers reserve each unit's largest cost before making a visit.
+        debug_assert!(
+            self.fits(1),
+            "metadata unit exceeded its reserved visit budget"
+        );
         self.0 = self.0.checked_sub(1).ok_or(Error::InvalidPosition)?;
         Ok(())
     }
@@ -42,7 +46,10 @@ pub(crate) struct Block {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Slot(usize);
+pub(crate) struct Slot {
+    index: usize,
+    pub(crate) checked: bool,
+}
 
 #[derive(Clone, Copy)]
 struct Record {
@@ -89,7 +96,10 @@ impl Cache {
             .get_mut(..=order_index)
             .ok_or(Error::Device)?
             .rotate_right(1);
-        let slot = Slot(index);
+        let slot = Slot {
+            index,
+            checked: hit.is_some(),
+        };
         if hit.is_none() {
             *self.slots.get_mut(index).ok_or(Error::Device)? = None;
             let size = request.block_bytes;
@@ -110,22 +120,182 @@ impl Cache {
     }
 
     pub(crate) fn confirm(&mut self, slot: Slot) {
-        if let Some(Some(record)) = self.slots.get_mut(slot.0) {
+        if let Some(Some(record)) = self.slots.get_mut(slot.index) {
             record.checked = true;
         }
     }
 
     pub(crate) fn bytes(&self, slot: Slot, size: usize) -> Result<&[u8], Error> {
-        let start = slot.0 * SLOT_BYTES;
+        let start = slot.index * SLOT_BYTES;
         self.bytes.get(start..start + size).ok_or(Error::Device)
     }
 
     fn bytes_mut(&mut self, slot: Slot, size: usize) -> Result<&mut [u8], Error> {
-        let start = slot.0 * SLOT_BYTES;
+        let start = slot.index * SLOT_BYTES;
         self.bytes.get_mut(start..start + size).ok_or(Error::Device)
     }
 
     pub(crate) fn spare(&mut self, size: usize) -> Result<&mut [u8], Error> {
-        self.bytes_mut(Slot(SLOTS), size)
+        self.bytes_mut(
+            Slot {
+                index: SLOTS,
+                checked: false,
+            },
+            size,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeviceError, InodeNumber};
+
+    #[derive(Default)]
+    struct Device {
+        reads: usize,
+        fail: bool,
+    }
+
+    impl BlockRead for Device {
+        fn size(&self) -> u64 {
+            100 * 4096
+        }
+
+        fn read(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), DeviceError> {
+            self.reads += 1;
+            bytes.fill(0xff);
+            if self.fail {
+                return Err(DeviceError);
+            }
+            bytes[..8].copy_from_slice(&offset.to_le_bytes());
+            Ok(())
+        }
+    }
+
+    fn request(block: Block, budget: &mut Budget) -> Request<'_> {
+        Request {
+            block,
+            block_bytes: 1024,
+            budget,
+        }
+    }
+
+    fn table(physical: u64) -> Block {
+        Block {
+            physical,
+            kind: Kind::InodeTable,
+        }
+    }
+
+    #[test]
+    fn cache_hits_require_a_confirmed_kind_and_owner() {
+        let mut cache = Cache::new(alloc::vec![0; MOUNT_BYTES]);
+        let mut device = Device::default();
+        let mut budget = Budget::new();
+        let owner = |number| InodeId {
+            number: InodeNumber(number),
+            generation: 1,
+        };
+        let original = Block {
+            physical: 4,
+            kind: Kind::Extent(owner(12)),
+        };
+        let different = Block {
+            physical: 4,
+            kind: Kind::Extent(owner(13)),
+        };
+
+        let first = cache
+            .visit(&mut device, request(original, &mut budget))
+            .unwrap();
+        assert!(!first.checked);
+        let unconfirmed = cache
+            .visit(&mut device, request(original, &mut budget))
+            .unwrap();
+        assert!(!unconfirmed.checked);
+        cache.confirm(unconfirmed);
+
+        assert!(
+            cache
+                .visit(&mut device, request(original, &mut budget))
+                .unwrap()
+                .checked
+        );
+        assert!(
+            !cache
+                .visit(&mut device, request(different, &mut budget))
+                .unwrap()
+                .checked
+        );
+        assert!(
+            !cache
+                .visit(&mut device, request(table(4), &mut budget))
+                .unwrap()
+                .checked
+        );
+        assert_eq!(device.reads, 4);
+    }
+
+    #[test]
+    fn recently_used_slots_survive_eviction_and_failed_replacements_are_empty() {
+        let mut cache = Cache::new(alloc::vec![0; MOUNT_BYTES]);
+        let mut device = Device::default();
+        let mut budget = Budget::new();
+        for block in 1..=16 {
+            let slot = cache
+                .visit(&mut device, request(table(block), &mut budget))
+                .unwrap();
+            cache.confirm(slot);
+        }
+        assert!(
+            cache
+                .visit(&mut device, request(table(1), &mut budget))
+                .unwrap()
+                .checked
+        );
+
+        device.fail = true;
+        assert!(matches!(
+            cache.visit(&mut device, request(table(17), &mut budget)),
+            Err(Error::Device)
+        ));
+        device.fail = false;
+
+        assert!(
+            cache
+                .visit(&mut device, request(table(1), &mut budget))
+                .unwrap()
+                .checked
+        );
+        let slot = cache
+            .visit(&mut device, request(table(2), &mut budget))
+            .unwrap();
+        assert!(!slot.checked);
+        assert_eq!(
+            &cache.bytes(slot, 1024).unwrap()[..8],
+            &(2 * 1024_u64).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn cached_hits_use_the_same_visit_budget_as_reads() {
+        let mut cache = Cache::new(alloc::vec![0; MOUNT_BYTES]);
+        let mut device = Device::default();
+        let mut budget = Budget::new();
+        let slot = cache
+            .visit(&mut device, request(table(1), &mut budget))
+            .unwrap();
+        cache.confirm(slot);
+        assert!(budget.fits(63));
+        assert!(!budget.fits(64));
+        for _ in 0..63 {
+            let slot = cache
+                .visit(&mut device, request(table(1), &mut budget))
+                .unwrap();
+            assert!(slot.checked);
+        }
+        assert!(!budget.fits(1));
+        assert_eq!(device.reads, 1);
     }
 }

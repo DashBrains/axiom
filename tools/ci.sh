@@ -7,7 +7,8 @@
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, and all of them at once), host unit
 #           tests, release image build, third-party notices (cargo-about)
-#   ext4    compare generated ext4 images with e2fsprogs
+#   ext4    compare generated ext4 images with e2fsprogs, and the committed
+#           ext4 volumes with their hashes
 #   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
@@ -42,9 +43,9 @@ run_checks() {
     step "cargo fmt --all --check"
     cargo fmt --all --check
 
-    step "shellcheck tools/*.sh"
+    step "shellcheck tools/*.sh tools/mkext4/fixtures/*.sh"
     require "brew install shellcheck, or apt-get install shellcheck" shellcheck
-    shellcheck tools/*.sh
+    shellcheck tools/*.sh tools/mkext4/fixtures/*.sh
 
     step "cargo metadata"
     cargo metadata --format-version 1 --no-deps >/dev/null

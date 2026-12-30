@@ -267,7 +267,10 @@ impl<D: BlockRead> Volume<D> {
     ) -> Result<AttributeStep, Error> {
         let inode = at.inode;
         self.check_mount(inode)?;
-        if at.at.mount != self.mount || at.at.inode != inode.id {
+        if at.at.mount != self.mount {
+            return Err(Error::WrongVolume);
+        }
+        if at.at.inode != inode.id {
             return Err(Error::InvalidPosition);
         }
         inode.contents()?;
@@ -371,7 +374,8 @@ impl<D: BlockRead> Volume<D> {
             let invalid = Corruption::AttributeBlock(inode.attribute_block);
             let bytes = self.cache.bytes(slot, self.sb.geometry.block_bytes())?;
             let block = Area::block(bytes).ok_or(invalid)?;
-            if let Some(seed) = self.sb.checksums.seed()
+            if !slot.checked
+                && let Some(seed) = self.sb.checksums.seed()
                 && seed.attribute_block(inode.attribute_block, bytes) != Bytes(bytes).u32(0x10)
             {
                 return Err(invalid.into());

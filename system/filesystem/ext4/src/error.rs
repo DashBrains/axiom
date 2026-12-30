@@ -199,7 +199,23 @@ impl fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Corrupted(cause) => Some(cause),
+            Self::Unsupported(cause) => Some(cause),
+            Self::Device
+            | Self::NotFound
+            | Self::NotDirectory
+            | Self::NotFile
+            | Self::NotSymlink
+            | Self::InvalidName
+            | Self::InvalidPosition
+            | Self::WrongVolume
+            | Self::BufferTooSmall { .. } => None,
+        }
+    }
+}
 
 impl From<Corruption> for Error {
     fn from(corruption: Corruption) -> Self {

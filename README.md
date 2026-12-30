@@ -342,16 +342,17 @@ tools/ci.sh qemu      # QEMU cases only
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
-`shellcheck tools/*.sh`, `cargo metadata`, `cargo deny check` (advisories,
-licenses, bans, and sources, per `deny.toml`), and
+`shellcheck` on `tools/*.sh` and the ext4 fixture scripts, `cargo metadata`,
+`cargo deny check` (advisories, licenses, bans, and sources, per `deny.toml`), and
 `cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
 every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`) and once for all of them together with
 `lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
 kernel`, `tools/build-image.sh --release`, and `tools/notices.sh` (needs
 cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
-and 4 KiB block sizes. `tools/ci.sh miri` runs all the
-VirtIO drivers' host tests under Miri, with smaller sizes under `cfg(miri)`:
+and 4 KiB block sizes and the hashes of the committed ext4 volumes.
+`tools/ci.sh miri` runs all the VirtIO drivers' host tests under Miri, with
+smaller sizes under `cfg(miri)`:
 the ring-wrap tests go around the ring a few hundred times instead of past
 the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
@@ -460,7 +461,7 @@ tools/test-serial.sh        automated QEMU test cases
 tools/qemu-env.sh           shared QEMU/firmware discovery (sourced)
 tools/notices.sh            the third-party notices a release ships (cargo-about, about.toml)
 tools/check-layout.sh       source-layout and rule-8 check (first CI step)
-tools/ext4-images.sh        compare ext4 test volumes with e2fsprogs
+tools/ext4-images.sh        compare ext4 test volumes with e2fsprogs, or build the committed ones
 tools/ci.sh                 every required check, as run by CI
 .github/workflows/          CI and tag-driven release workflows
 docs/                       architecture, design, development, status, invariants, ADRs, release notes

@@ -11,7 +11,7 @@ it relies on and limits the work of each call. It writes nothing.
 
 | Part | State |
 | --- | --- |
-| Feature table, reader, `mkext4` test tool, fixtures, fuzz test | Decided here, not built yet |
+| Feature table, reader, `mkext4` test tool, fixtures, fuzz test | Decided here and built |
 | Allocation, writes, journal replay and commit, orphan files | Later write record |
 | Service, paths, permission checks, mapping of errors to the kernel ABI | Later filesystem service |
 | Formatting a disk on a running system | Later. `mkext4` is a host tool. |
@@ -374,7 +374,7 @@ Private names can change during the work. The rules below are the contract.
 | `Inode` | A checked copy of the inode. It and all positions carry the tag of their mount, a number from a static counter. Another mount gives `WrongVolume`. |
 | `DirEntry` | Inode number, type hint, and the name in a fixed value of 255 bytes |
 | `DirPosition` | The directory's `InodeId` and a byte offset. A service can store the offset and build the position again from an `Inode`. The reader walks the block's records from their start to it. An offset beyond the size, between records, or for another directory is `InvalidPosition`. |
-| `AttributePosition` | Opaque, for one inode of one mount. Else `InvalidPosition`. |
+| `AttributePosition` | Opaque, for one inode of one mount. Another mount gives `WrongVolume`. Another inode of the same mount gives `InvalidPosition`. |
 | `lookup` | An empty name, one above 255 bytes, or one with `/` or a zero byte is `InvalidName`, before any read |
 | `read` | 0 means the end of the file or an empty buffer. A short count is normal. |
 | `read_link` | The whole target, or `BufferTooSmall` with nothing copied |
@@ -480,25 +480,24 @@ includes it, and `tools/ci.sh checks` does not, so that `checks` needs no Docker
 
 `tools/ext4-images.sh make` builds them for `linux/amd64` in `ubuntu:24.04`, pinned as
 `sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a`. The image already has
-e2fsprogs 1.47.0-2.4~exp1ubuntu4.1. No step needs a mount or privileges. The numbers below are from
-a trial build without the FIFO and the access lists of `noble-4k`, which `debugfs` can create. Step
-6 replaces them with those of the final files.
+e2fsprogs 1.47.0-2.4~exp1ubuntu4.1. No step needs a mount or privileges. The numbers below are those
+of the final files.
 
 | Fixture | Decoded | Records | File bytes | Purpose |
 | --- | ---: | ---: | ---: | --- |
-| `noble-4k` | 16 MiB | 74 | 31,450 | Ubuntu 24.04 default with the cases of `tree` and `attributes`, an all-hole file, and blocks beyond the file size. `debugfs` cannot create a socket. |
-| `resolute-4k` | 16 MiB | 78 | 10,290 | Adds `metadata_csum_seed` and `orphan_file`, UUID changed later |
-| `index-1k` | 16 MiB | 397 | 164,074 | Index with levels 1, 700 names, a file of extent depth 2 |
-| `index-nocsum-1k` | 8 MiB | 246 | 154,892 | The same index without checksums, with an emptied leaf |
-| `frag-2k` | 8 MiB | 44 | 7,526 | External extent block, unwritten extent over old bytes |
-| `old-4k` | 8 MiB | 49 | 23,547 | No `metadata_csum`, no `64bit`, 128-byte inodes |
-| `inode128-csum-4k` | 8 MiB | 35 | 9,451 | 16-bit checksums |
-| `uninit-1k` | 24 MiB | 150 | 4,752 | `gdt_csum` in 3 groups |
-| `odd-4k` | 8 MiB | 38 | 25,900 | A verity file and a block-mapped file |
-| `dirty-4k` | 8 MiB | 38 | 9,614 | `needs_recovery`, one committed block in the journal |
-| 10 superblocks | 4 KiB each | | 212 to 368 each | `bigalloc`, `meta_bg`, `mmp`, `ea_inode`, `large_dir`, `inline_data`, `encrypt`, `casefold`, ext3, `journal_dev` |
+| `noble-4k` | 16 MiB | 70 | 12,357 | Ubuntu 24.04 default with the cases of `tree` and `attributes`, an all-hole file, and blocks beyond the file size. `debugfs` cannot create a socket. |
+| `resolute-4k` | 16 MiB | 76 | 10,193 | Adds `metadata_csum_seed` and `orphan_file`, UUID changed later |
+| `index-1k` | 16 MiB | 380 | 185,907 | Index with levels 1, 700 names, a file of extent depth 2 |
+| `index-nocsum-1k` | 8 MiB | 218 | 176,741 | The same index without checksums, with an emptied leaf |
+| `frag-2k` | 8 MiB | 45 | 7,279 | External extent block, unwritten extent over old bytes |
+| `old-4k` | 8 MiB | 23 | 8,807 | No `metadata_csum`, no `64bit`, 128-byte inodes |
+| `inode128-csum-4k` | 8 MiB | 32 | 9,019 | 16-bit checksums |
+| `uninit-1k` | 24 MiB | 242 | 6,375 | `gdt_csum` in 3 groups |
+| `odd-4k` | 8 MiB | 40 | 9,422 | A verity file and a block-mapped file |
+| `dirty-4k` | 8 MiB | 41 | 9,423 | `needs_recovery`, one committed block in the journal |
+| 10 superblocks | 4 KiB each | | 212 to 369 each | `bigalloc`, `meta_bg`, `mmp`, `ea_inode`, `large_dir`, `inline_data`, `encrypt`, `casefold`, ext3, `journal_dev` |
 
-Together that is 444,876 bytes for 126 MB decoded. The committed set is
+Together that is 438,876 bytes for 126 MB decoded. The committed set is
 `system/filesystem/ext4/tests/images/`, with an index of source commands and SHA-256 sums and with
 expected lists that the script writes from `debugfs`. The whole directory may have 1.5 MiB. A test
 checks that limit and those in this table.
@@ -512,9 +511,10 @@ A run ends at 16 or more zero bytes. The test serves missing bytes as zeros and 
 image. Host tests need no container.
 
 `make` fills images from fixed `debugfs` command lists, since `mke2fs -d` copies times and order
-from the host. It sets the superblock's write time, last check, and checksum, where two trial builds
-differed. `E2FSPROGS_FAKE_TIME`, which is not in the manual, fixes the other times. CI does not
-rebuild fixtures. An old one is never replaced to make a test pass.
+from the host. It sets the superblock's write time, last check, and checksum, and the time in the
+commit block of `dirty-4k`, where two trial builds differed. `E2FSPROGS_FAKE_TIME`, which is not in
+the manual, fixes the other times. CI does not rebuild fixtures. An old one is never replaced to make
+a test pass.
 
 ### Fuzz test
 
@@ -524,10 +524,10 @@ rebuild fixtures. An old one is never replaced to make a test pass.
 | Item | Value |
 | --- | --- |
 | Seed | `0x4158494F4D455854`. A variable sets another seed and count for local runs. |
-| Cases | 20,000 at most. The last step measures the time on the CI runner and lowers the number until a debug build needs at most 30 seconds. The final number is a constant. |
+| Cases | 20,000, a constant. A debug build must need at most 30 seconds on the CI runner, else the number is lowered. It took 8 seconds on an Apple M2 Pro. The CI runner is not measured yet. |
 | Limits per case | 64 inodes, 256 calls, 1 MiB of data, 4,096 block visits |
 | Watchdog | Ends the process with a failure after 120 seconds and names the case |
-| Changes | A known field set to 0, 1, its limit, one more, or all bits. Random bits. One block copied over another. A shorter device. Half of the cases get correct checksums again. |
+| Changes | A known field set to 0, 1, its limit, one more, or all bits. Random bits. One block copied over another. A shorter device. Three of four cases get correct checksums again if the damaged structure has one, which is a little over half of all cases. |
 | Must hold | No panic or overflow, no read outside the device, no call above its budget, and equal results when the first 100 cases run twice |
 
 A failure names the seed and the case. Each fault that is found becomes a small test of its own.
@@ -563,6 +563,8 @@ or later. Axiom's code is under MPL-2.0, see [ADR 0042](0042-component-licensing
 - Do not read the source of Linux, e2fsprogs, or other GPL implementations. Running the programs and
   looking at their images is fine.
 - Name the page and its date in the module that uses it.
+- The pages give no rule for the hash of an attribute entry. `mkext4` uses one that was found from the
+  hashes that e2fsprogs stores for chosen names and values, and checked with other values.
 
 ## Plan
 

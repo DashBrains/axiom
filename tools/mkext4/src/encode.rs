@@ -2,6 +2,11 @@
 //! Format sources: "Index Nodes", "The Contents of inode.i_block", "Directory
 //! Entries", "Extended Attributes", and "Checksums", Linux ext4 documentation,
 //! read 2026-12-29.
+//!
+//! Those pages give no rule for the hash of an attribute entry. It was found
+//! from the hashes that e2fsprogs 1.47.0 stores for chosen names and values.
+//! `fixtures/attribute-hash.md` has the commands, the observations, and the
+//! values that check the rule.
 
 use std::fmt::Write as _;
 
@@ -174,8 +179,9 @@ impl Node {
             u32_at(block, 0, 0xea02_0000);
             u32_at(block, 4, 1);
             u32_at(block, 8, 1);
-            let hash = attribute_entries(block, &self.external, AttrStorage::Block);
-            u32_at(block, 0x0c, hash);
+            // The external attribute blocks created by debugfs leave the
+            // block hash zero, including blocks with several entries.
+            attribute_entries(block, &self.external, AttrStorage::Block);
             let checksum = crc32c(
                 seed,
                 [&u64::from(self.attribute_block).to_le_bytes(), block],
@@ -438,14 +444,13 @@ enum AttrStorage {
     clippy::expect_used,
     reason = "attribute recipe sizes fit the chosen storage"
 )]
-fn attribute_entries(bytes: &mut [u8], attrs: &[Attribute], storage: AttrStorage) -> u32 {
+fn attribute_entries(bytes: &mut [u8], attrs: &[Attribute], storage: AttrStorage) {
     let mut next_entry = if matches!(storage, AttrStorage::Block) {
         32
     } else {
         0
     };
     let mut next_value = bytes.len();
-    let mut sum = 0_u32;
     for attr in attrs {
         next_value -= attr.value.len().next_multiple_of(4);
         bytes[next_value..next_value + attr.value.len()].copy_from_slice(&attr.value);
@@ -466,18 +471,11 @@ fn attribute_entries(bytes: &mut [u8], attrs: &[Attribute], storage: AttrStorage
         let start = next_entry + 16;
         bytes[start..start + attr.name.len()].copy_from_slice(attr.name);
         if matches!(storage, AttrStorage::Block) {
-            let mut hash = 0_u32;
-            for &byte in attr.name {
-                hash = hash.rotate_left(5) ^ u32::from(byte);
-            }
-            for &word in bytes[next_value..next_value + attr.value.len().next_multiple_of(4)]
-                .as_chunks::<4>()
-                .0
-            {
-                hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
-            }
-            u32_at(bytes, next_entry + 12, hash);
-            sum = sum.rotate_left(16) ^ hash;
+            u32_at(
+                bytes,
+                next_entry + 12,
+                attribute_hash(attr.name, &attr.value),
+            );
         }
         next_entry = start + attr.name.len().next_multiple_of(4);
     }
@@ -485,8 +483,22 @@ fn attribute_entries(bytes: &mut [u8], attrs: &[Attribute], storage: AttrStorage
         next_entry + 4 <= next_value,
         "attribute entries and values overlap"
     );
+}
 
-    sum
+// The rule follows from the observations in fixtures/attribute-hash.md.
+fn attribute_hash(name: &[u8], value: &[u8]) -> u32 {
+    let mut hash = name
+        .iter()
+        .fold(0_u32, |sum, &byte| sum.rotate_left(5) ^ u32::from(byte));
+    for bytes in value.chunks(4) {
+        let mut word = [0; 4];
+        if let Some(destination) = word.get_mut(..bytes.len()) {
+            destination.copy_from_slice(bytes);
+        }
+        hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
+    }
+
+    hash
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -498,4 +510,47 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
 
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        if text == "-" {
+            return Vec::new();
+        }
+        text.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let pair = str::from_utf8(pair).unwrap();
+                u8::from_str_radix(pair, 16).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attribute_hashes_match_the_words_that_e2fsprogs_stores() {
+        let mut holdouts = 0;
+        let mut observations = 0;
+        for row in include_str!("../fixtures/attribute-hash.tsv")
+            .lines()
+            .filter(|row| !row.starts_with('#'))
+        {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let name = hex_bytes(fields[2]);
+            let value = hex_bytes(fields[3]);
+            let expected = u32::from_str_radix(fields[4], 16).unwrap();
+            assert_eq!(attribute_hash(&name, &value), expected, "{row}");
+            assert_eq!(fields[5], "00000000", "{row}");
+            if fields[0].starts_with("holdout-") {
+                holdouts += 1;
+            } else {
+                observations += 1;
+            }
+        }
+        assert_eq!((observations, holdouts), (13, 12));
+    }
 }

@@ -220,6 +220,7 @@ impl<D: BlockRead> Volume<D> {
                 inodes_per_group: per_group,
                 index,
                 wide: geometry.descriptor_size == 64,
+                checked: slot.checked,
             },
         )?;
         self.cache.confirm(slot);

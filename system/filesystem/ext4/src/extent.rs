@@ -46,8 +46,13 @@ struct Query<'a> {
 }
 
 enum Source {
-    Root { kind: Kind },
-    Block(Option<InodeSeed>),
+    Root {
+        kind: Kind,
+    },
+    Block {
+        seed: Option<InodeSeed>,
+        checked: bool,
+    },
 }
 
 fn parse_node(bytes: Bytes<'_>, query: Query<'_>) -> Option<NodeResult> {
@@ -60,7 +65,7 @@ fn parse_node(bytes: Bytes<'_>, query: Query<'_>) -> Option<NodeResult> {
     let entries = usize::from(bytes.u16(2)?);
     let capacity = match query.source {
         Source::Root { .. } => 4,
-        Source::Block(seed) => {
+        Source::Block { seed, .. } => {
             let tail = if seed.is_some() { 4 } else { 0 };
             (bytes.0.len() - HEADER - tail) / ENTRY
         }
@@ -71,7 +76,11 @@ fn parse_node(bytes: Bytes<'_>, query: Query<'_>) -> Option<NodeResult> {
     if entries == 0 && !(depth == 0 && matches!(query.source, Source::Root { kind: Kind::File })) {
         return None;
     }
-    if let Source::Block(Some(seed)) = query.source {
+    if let Source::Block {
+        seed: Some(seed),
+        checked: false,
+    } = query.source
+    {
         let tail = HEADER + ENTRY * maximum;
         if seed.block_prefix(bytes.0.get(..tail)?) != bytes.u32(tail)? {
             return None;
@@ -233,7 +242,10 @@ impl<D: BlockRead> Volume<D> {
                     logical: at.logical,
                     range: child.range,
                     depth: child.depth,
-                    source: Source::Block(at.inode.seed),
+                    source: Source::Block {
+                        seed: at.inode.seed,
+                        checked: slot.checked,
+                    },
                 },
             )
             .ok_or(Corruption::Extent(child.block))?;

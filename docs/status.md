@@ -1,5 +1,64 @@
 # Axiom status
 
+## M60 ext4 reader, part 3
+
+Complete. The full check set runs in the pull request's own CI, because the
+build machine had too little free disk for it.
+
+The ext4 reader now has a committed set of volumes from e2fsprogs and a
+seeded test that damages volumes in memory. Each rule in the tables of ADR
+0056 has a test that breaks only that rule. This was the last step of the
+record's plan. No service uses the library yet.
+
+- `system/filesystem/ext4/tests/images/` holds ten volumes and ten
+  superblocks from e2fsprogs 1.47.0, with lists that `debugfs` wrote.
+  They take 1.1 MB of the allowed 1.5 MiB. `tests/fixtures.rs` compares
+  the reader with the lists on every host, without Docker. The README there
+  has the command and the hash of each volume.
+- `tools/ext4-images.sh make` builds these files. Two builds gave the same
+  bytes. The recipe is in `tools/mkext4/fixtures/`, and `tools/ci.sh checks`
+  now runs ShellCheck on it.
+- `tests/fuzz.rs` with `tests/support/` runs 20,000 damaged volumes with a
+  fixed seed. 13,693 of them mounted, 11,949 got past a directory block, and
+  10,597 read file data. There was no panic, no read outside the device, and
+  no call above its budget.
+- `tests/mounted.rs` breaks single rules, repeats every device read with a
+  failure, and covers extents of several blocks.
+- The reader computes the checksum of a cached block only once for the same
+  kind and owner. An attribute position of another mount gives
+  `WrongVolume`. `Error` gives its cause as the source. A unit of work that
+  costs more than was reserved is a debug assertion.
+- `mkext4` uses a rule for the hash of attribute entries that was found from
+  the hashes that e2fsprogs stores. `tools/mkext4/fixtures/attribute-hash.md`
+  has the observations and the check with other values.
+- `tools/ext4-images.sh check` fails if a list names an inode without its
+  metadata row, or if a committed volume differs from its hash.
+- ADR 0056 has the final fixture numbers, the measured fuzz test, and the
+  error for a foreign attribute position. `docs/invariants.md` has the rules
+  V16 to V20. The README and the development guide cover the new commands.
+  No dependency was added.
+
+Verification on an Apple M2 Pro:
+
+- `tools/ci.sh ext4` exited 0. It checked 18 generated images with e2fsprogs
+  1.47.0 and the hashes of the committed volumes.
+- All tests of `ext4` and `mkext4` passed on the final code, with 20,000 fuzz
+  cases. The seeds 1, 2 and 3 passed before the last change to
+  `tests/support/fuzz_disk.rs`, which changes one case.
+- Of 249 deliberate changes to the reader's rules, 239 made a test fail. The
+  other ten do not change behavior, judged by reading the code.
+- `cargo clippy --locked -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, `cargo deny check`, and
+  `git diff --check` exited 0.
+
+The QEMU cases and Miri were skipped locally because no kernel or driver code
+changed.
+
+Known limits: the reader is not connected to a service, and no test uses a
+volume that a Linux kernel wrote. The next step, a file service that uses the
+reader, is not started.
+
 ## M60 ext4 reader, part 2
 
 Complete. The ext4 library mounts clean volumes and reads files,

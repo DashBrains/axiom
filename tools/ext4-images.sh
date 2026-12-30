@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compare mkext4 images with e2fsprogs. Compatible with bash 3.2.
+# Compare mkext4 images with e2fsprogs, or build the committed volumes of the
+# ext4 tests with "make". Compatible with bash 3.2.
 set -euo pipefail
 export LC_ALL=C TZ=UTC
 
@@ -143,9 +144,16 @@ verify_directory() {
     want="$(awk -v number="$number" '$1 == "dir" && $2 == number' "$list")"
     [[ -n "$want" ]] || fail "$list has no entries for directory $number"
     debugfs_read "dump <$number> directory.dump" "$image"
+    actual="$(directory_records "$number")"
+    [[ "$actual" == "$want" ]] || fail "$image directory $number differs from the manifest"
+    rm -- directory.dump
+}
+
+directory_records() {
+    local number="$1"
     # A dump preserves names containing newlines and invalid UTF-8. Parse
     # the raw records without interpreting the name bytes as text.
-    actual="$(od -An -v -t u1 directory.dump | awk -v number="$number" '
+    od -An -v -t u1 directory.dump | awk -v number="$number" '
         { for (i = 1; i <= NF; i++) byte[n++] = $i }
         END {
             for (at = 0; at < n; at += len) {
@@ -160,9 +168,7 @@ verify_directory() {
                 printf "\n"
             }
         }
-    ')"
-    [[ "$actual" == "$want" ]] || fail "$image directory $number differs from the manifest"
-    rm -- directory.dump
+    '
 }
 
 verify_journal() {
@@ -244,7 +250,13 @@ verify_images() {
                     sub(/^inode /, "")
                     print
                 }
-                END { exit (invalid || !(seen[2] && seen[8] && seen[11])) }
+                $1 == "dir" { referenced[$2] = 1; referenced[$3] = 1 }
+                $1 ~ /^(data|link|window|extent|attribute)$/ { referenced[$2] = 1 }
+                END {
+                    for (inode in referenced)
+                        if (!seen[inode]) invalid = 1
+                    exit (invalid || !(seen[2] && seen[8] && seen[11]))
+                }
             ' "$list")" || fail "$list is missing required inode metadata"
             while IFS= read -r row; do
                 verify_inode "$image" "$list" "$row"
@@ -270,24 +282,56 @@ verify_images() {
     rm -- bad-checksum.img bad-checksum.log debugfs.stderr
 }
 
+fixture_image=ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+
+require_docker() {
+    command -v docker >/dev/null || fail "install Docker to run e2fsprogs in Ubuntu"
+    docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
+        fail "start Docker to run e2fsprogs in the Ubuntu container"
+}
+
+make_fixtures() {
+    local destination="$1" absolute work
+    require_docker
+    mkdir -- "$destination" || fail "choose a new fixture output directory"
+    absolute="$(cd "$destination" && pwd)"
+    mkdir -p "$repo_root/target"
+    work="$(mktemp -d "$repo_root/target/ext4-make.XXXXXX")"
+    trap 'rm -rf -- "$work"' EXIT
+    docker run --rm --platform linux/amd64 --hostname axiom-ext4-fixtures \
+        --user "$(id -u):$(id -g)" --workdir /work \
+        --mount "type=bind,source=$work,target=/work" \
+        --mount "type=bind,source=$absolute,target=/output" \
+        --mount "type=bind,source=$repo_root/tools/ext4-images.sh,target=/check.sh,readonly" \
+        --mount "type=bind,source=$repo_root/tools/mkext4/fixtures,target=/recipe,readonly" \
+        "$fixture_image" bash /recipe/make.sh
+    echo "$absolute"
+    rm -rf -- "$work"
+    trap - EXIT
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$#" == 2 && "$1" == make ]]; then
+    make_fixtures "$2"
+    exit 0
+fi
 if [[ "$#" != 1 || "$1" != check ]]; then
-    echo "usage: $0 check" >&2
+    echo "usage: $0 check | make <new-output-directory>" >&2
     exit 2
 fi
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+(cd system/filesystem/ext4/tests/images && shasum -a 256 -c SHA256SUMS >/dev/null) ||
+    fail "a committed ext4 volume or list differs from SHA256SUMS"
+
 host="$(uname -s)"
 case "$host" in
     Linux) require_e2fsprogs ;;
-    Darwin)
-        command -v docker >/dev/null || fail "install Docker to run e2fsprogs in Ubuntu"
-        docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
-            fail "start Docker to run e2fsprogs in the Ubuntu container"
-        ;;
+    Darwin) require_docker ;;
     *) fail "the image check supports Linux and macOS" ;;
 esac
 
@@ -302,11 +346,10 @@ for size in 1024 2048 4096; do
 done
 
 if [[ "$host" == Darwin ]]; then
-    ubuntu=ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
     docker run --rm --platform linux/amd64 \
         --mount "type=bind,source=$work,target=/images" \
         --mount "type=bind,source=$repo_root/tools/ext4-images.sh,target=/check.sh,readonly" \
-        --workdir /images "$ubuntu" bash -c 'source /check.sh; verify_images'
+        --workdir /images "$fixture_image" bash -c 'source /check.sh; verify_images'
 else
     cd "$work"
     verify_images

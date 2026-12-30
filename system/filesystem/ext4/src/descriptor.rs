@@ -89,7 +89,9 @@ impl Descriptor {
         let bitmap = bytes
             .get(..(query.inodes_per_group / 8) as usize)
             .ok_or(invalid)?;
-        if let MetadataChecksums::Crc32c(seed) = query.checksums {
+        if !query.checked
+            && let MetadataChecksums::Crc32c(seed) = query.checksums
+        {
             let sum = seed.inode_bitmap(bitmap);
             let observed = if query.wide { sum } else { sum & 0xffff };
             if observed != self.bitmap_checksum {
@@ -107,6 +109,7 @@ pub(crate) struct BitmapQuery {
     pub(crate) inodes_per_group: u32,
     pub(crate) index: u32,
     pub(crate) wide: bool,
+    pub(crate) checked: bool,
 }
 
 fn physical(bytes: Bytes<'_>, at: usize, width: DescriptorWidth) -> Option<u64> {

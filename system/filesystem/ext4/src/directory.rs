@@ -106,6 +106,7 @@ struct Directory<'a> {
     sb: &'a CheckedSuperblock,
     blocks: u64,
     block: u64,
+    checked: bool,
 }
 
 struct Record<'a> {
@@ -182,7 +183,7 @@ impl Directory<'_> {
             if tail.u32(0) != Some(0)
                 || tail.u16(4) != Some(12)
                 || tail.u16(6) != Some(0xde00)
-                || tail.u32(8) != Some(seed.block_prefix(body))
+                || (!self.checked && tail.u32(8) != Some(seed.block_prefix(body)))
             {
                 return Err(invalid.into());
             }
@@ -252,6 +253,7 @@ impl Directory<'_> {
             IndexContext {
                 start: 0x20,
                 seed: self.inode.seed,
+                checked: self.checked,
                 blocks: self.blocks,
             },
         )
@@ -279,6 +281,7 @@ impl Directory<'_> {
             IndexContext {
                 start: 8,
                 seed: self.inode.seed,
+                checked: self.checked,
                 blocks: self.blocks,
             },
         )
@@ -324,6 +327,7 @@ impl IndexRoot<'_> {
 struct IndexContext {
     start: usize,
     seed: Option<InodeSeed>,
+    checked: bool,
     blocks: u64,
 }
 
@@ -350,7 +354,9 @@ fn index_children(bytes: &[u8], context: IndexContext) -> Option<IndexChildren<'
     }
 
     let used = start + count * 8;
-    if let Some(seed) = context.seed {
+    if let Some(seed) = context.seed
+        && !context.checked
+    {
         let tail = start + limit * 8;
         let tail = header.array::<8>(tail)?;
         if Bytes(&tail).u32(4)? != seed.directory_index(bytes.get(..used)?, &tail) {
@@ -485,6 +491,7 @@ impl<D: BlockRead> Volume<D> {
                 sb: &self.sb,
                 blocks: context.blocks,
                 block: physical,
+                checked: slot.checked,
             };
             let bytes = self.cache.bytes(slot, size)?;
             let interior = view.index_root(bytes)?.interior(lookup);
@@ -500,6 +507,7 @@ impl<D: BlockRead> Volume<D> {
             sb: &self.sb,
             blocks: context.blocks,
             block: physical,
+            checked: slot.checked,
         };
         let bytes = self.cache.bytes(slot, size)?;
         let result = if dir.is_indexed() && lookup == 0 {
