@@ -681,6 +681,42 @@ pub fn wait_any(endpoints: &[Handle], timeout: u64) -> Result<usize, AxiomError>
     count_from(index)
 }
 
+/// Returns the index of the first ready channel entry. Receive is ready
+/// when a message is queued or the peer is gone. Send is ready when the
+/// peer has room or is gone. A second receive entry can signal cancellation.
+/// Readiness does not reserve a message or queue slot.
+///
+/// The timeout is in ticks, with 0 to poll and `abi::channel::FOREVER` to
+/// wait without a deadline.
+///
+/// # Errors
+///
+/// `TimedOut` if nothing is ready at the deadline, `InvalidArgument` for
+/// an empty, oversized, or malformed set, and `Unsupported` for the
+/// peer-reader condition on an old channel.
+pub fn channel_wait(
+    entries: &[abi::channel::WaitEntry],
+    timeout: u64,
+) -> Result<usize, AxiomError> {
+    use abi::channel::{MAX_WAIT, WaitEntry};
+
+    if entries.is_empty() || entries.len() > MAX_WAIT {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    let mut records = [[0; WaitEntry::SIZE]; MAX_WAIT];
+    for (record, entry) in records.iter_mut().zip(entries) {
+        *record = entry.encode();
+    }
+
+    let index = syscall(
+        syscall::CHANNEL_WAIT,
+        [address(&records), word(entries.len()), timeout, 0, 0],
+    )?;
+
+    count_from(index)
+}
+
 /// Whether `handle` can join a [`wait_any`] set, which refuses the whole
 /// set if one member is of the wrong kind or lacks `READ`.
 ///

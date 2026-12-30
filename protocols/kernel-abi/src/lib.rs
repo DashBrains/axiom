@@ -63,8 +63,7 @@ impl Rights {
     pub const DUPLICATE: Self = Self(1 << 3);
     /// Permits an executable mapping of a memory object. Provisional.
     pub const EXECUTE: Self = Self(1 << 4);
-    /// Permits sending the handle to another process. Nothing checks it yet,
-    /// because no object that carries it can leave its process. Provisional.
+    /// Permits granting the handle to another process. Provisional.
     pub const TRANSFER: Self = Self(1 << 5);
     pub const ALL: Self = Self(0b11_1111);
     /// The rights of ABI version 1.0. A program built for it can name no
@@ -398,8 +397,8 @@ pub mod syscall {
     /// program in a file handle (which needs `READ`) as a new process and
     /// starts it. `grants` points to `grant_count` (at most
     /// [`crate::process::MAX_GRANTS`]) [`crate::process::Grant`] records;
-    /// each delegates one of the caller's handles (which needs `DUPLICATE`
-    /// and every requested right) into the child. `args` is at most
+    /// each delegates one of the caller's handles (which needs `DUPLICATE`,
+    /// `TRANSFER`, and every requested right) into the child. `args` is at most
     /// [`crate::process::MAX_ARGS`] bytes, copied to the child. Returns a
     /// `Process` handle with `READ` in `rdx`; closing its last handle kills
     /// the child. `AbiMismatch` if the program was built for a version of
@@ -425,7 +424,7 @@ pub mod syscall {
     /// bytes (at most [`crate::channel::MAX_BYTES`]) and up to
     /// [`crate::channel::MAX_HANDLES`] handles, given as
     /// [`crate::process::Grant`] records like `spawn`'s (each source needs
-    /// `DUPLICATE` and every right it passes on). A channel endpoint can be
+    /// `DUPLICATE`, `TRANSFER`, and every right it passes on). A channel endpoint can be
     /// sent unless it is the destination itself
     /// (`InvalidArgument`), its own queue holds endpoints, or the
     /// destination sits in a queue (`Busy`). Never blocks: a full queue is
@@ -520,6 +519,11 @@ pub mod syscall {
     /// [`crate::memory::RegionInfo`] record for the whole range around any
     /// address (the handle needs `READ`).
     pub const ADDRESS_SPACE_QUERY: u64 = PROVISIONAL + 7;
+
+    /// Provisional readiness wait on up to eight channels (ADR 0046).
+    /// Arguments are the address of a `channel::WaitEntry` array, its count,
+    /// and a relative timeout in ticks. Returns the first ready index.
+    pub const CHANNEL_WAIT: u64 = PROVISIONAL + 9;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -539,13 +543,79 @@ pub mod channel {
     /// Messages an endpoint holds before `send` to it is `Busy`.
     pub const QUEUE_MESSAGES: usize = 4;
     /// Rights on each endpoint `channel` returns: `READ` to receive,
-    /// `WRITE` to send, `DUPLICATE` to pass it to a process at `spawn`.
-    pub const ENDPOINT_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+    /// `WRITE` to send, and `DUPLICATE` and `TRANSFER` to copy it out.
+    pub const ENDPOINT_RIGHTS: Rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER);
 
-    /// Most endpoints one `wait_any` watches.
+    /// Most endpoints one `wait_any` or `channel_wait` watches.
     pub const MAX_WAIT: usize = 8;
-    /// A `wait_any` timeout that never passes.
+    /// A channel wait timeout that never passes.
     pub const FOREVER: u64 = u64::MAX;
+
+    /// Readiness conditions for `channel_wait`.
+    #[repr(u32)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum WaitCondition {
+        Receive = 1,
+        Send = 2,
+        /// Requires a channel with a dedicated reader.
+        PeerHasNoReader = 3,
+    }
+
+    /// One entry in a `channel_wait` array (ADR 0046).
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct WaitEntry {
+        pub endpoint: u64,
+        pub condition: u32,
+        pub reserved: u32,
+    }
+
+    impl WaitEntry {
+        pub const SIZE: usize = 16;
+
+        pub const fn new(endpoint: crate::Handle, condition: WaitCondition) -> Self {
+            Self {
+                endpoint: endpoint.to_raw() as u64,
+                condition: condition as u32,
+                reserved: 0,
+            }
+        }
+
+        pub fn encode(self) -> [u8; Self::SIZE] {
+            let mut bytes = [0; Self::SIZE];
+            let (endpoint, rest) = bytes.split_at_mut(8);
+            let (condition, reserved) = rest.split_at_mut(4);
+            endpoint.copy_from_slice(&self.endpoint.to_le_bytes());
+            condition.copy_from_slice(&self.condition.to_le_bytes());
+            reserved.copy_from_slice(&self.reserved.to_le_bytes());
+            bytes
+        }
+
+        pub const fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
+            Self {
+                endpoint: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+                condition: u32::from_le_bytes([i, j, k, l]),
+                reserved: u32::from_le_bytes([m, n, o, p]),
+            }
+        }
+
+        pub const fn readiness(self) -> Option<WaitCondition> {
+            if self.reserved != 0 {
+                return None;
+            }
+
+            match self.condition {
+                1 => Some(WaitCondition::Receive),
+                2 => Some(WaitCondition::Send),
+                3 => Some(WaitCondition::PeerHasNoReader),
+                _ => None,
+            }
+        }
+    }
 
     /// Splits a two-handle or two-count return value (low 32 bits first).
     pub const fn split(value: u64) -> (u32, u32) {
@@ -778,7 +848,10 @@ pub mod fs {
 
     /// Rights a file or directory handle can hold; `open` requests a subset
     /// of these in the low 16 bits of its flags.
-    pub const OPEN_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLICATE);
+    pub const OPEN_RIGHTS: Rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER);
     /// Create the file if the name does not exist.
     pub const CREATE: u64 = 1 << 16;
     /// With `CREATE`: fail with `AlreadyExists` if the name exists.
@@ -1108,9 +1181,39 @@ mod tests {
             [64, 65, 66, 67, 68, 69, 70, 71]
         );
 
+        assert_eq!(syscall::CHANNEL_WAIT, 73);
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
+    }
+
+    #[test]
+    fn channel_wait_entry_records_are_fixed() {
+        use channel::{WaitCondition, WaitEntry};
+
+        let entry = WaitEntry::new(Handle::from_raw(0x1234_5678), WaitCondition::Send);
+        let bytes = [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(size_of::<WaitEntry>(), 16);
+        assert_eq!(align_of::<WaitEntry>(), 8);
+        assert_eq!(entry.encode(), bytes);
+        assert_eq!(WaitEntry::decode(&bytes), entry);
+        assert_eq!(entry.readiness(), Some(WaitCondition::Send));
+        assert_eq!(
+            WaitEntry {
+                reserved: 1,
+                ..entry
+            }
+            .readiness(),
+            None
+        );
+        assert_eq!(
+            WaitEntry {
+                condition: 4,
+                ..entry
+            }
+            .readiness(),
+            None
+        );
     }
 
     #[test]
@@ -1423,7 +1526,7 @@ mod tests {
         assert_eq!(fs::OPTIONS & 0xffff, 0);
         assert_eq!(
             fs::OPEN_RIGHTS,
-            Rights::READ | Rights::WRITE | Rights::DUPLICATE
+            Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER
         );
         assert!(!fs::OPEN_RIGHTS.contains(Rights::ADMIN));
     }

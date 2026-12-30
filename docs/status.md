@@ -1,5 +1,68 @@
 # Axiom status
 
+## M34 shared memory and IPC readiness
+
+Complete. Memory object handles can travel in old channel messages and at
+spawn. Both calls require `DUPLICATE` and `TRANSFER` on the source. A 1.0
+caller naming `DUPLICATE` preserves `TRANSFER` if the source holds it. A
+current caller names the rights it grants. The receiver can map the same
+frames with a lower maximum permission. A message holds its object reference
+until it is received or the queue is destroyed. The existing rules for
+channel cycles still apply.
+
+The kernel ABI is 1.4. Provisional call 73, `channel_wait`, returns the first
+ready entry in a set of up to eight channels. It checks for a message or
+room to send and treats a closed peer as ready. It uses a relative deadline.
+A client can wait for a cancellation message on a second channel. The
+counting service counted 1 MiB through a read-only mapping. Its file request
+still works.
+
+Changed files and decisions:
+
+- `protocols/kernel-abi/`, `runtime/native/src/lib.rs`, and
+  `kernel/src/syscall/` define and dispatch `channel_wait`. Call number 72
+  is reserved for address-space protection. Reader loss as a separate
+  condition returns `Unsupported` on old channels.
+- `kernel/src/ipc/` wakes every reader or writer of a queue when the
+  relevant state changes. The object and process code checks grants and
+  manages references. `sh` and `wc` name `TRANSFER` where their handles
+  must travel.
+- `protocols/word-count/` and `system/utilities/wcd/` add the
+  `COUNT_MEMORY` request and leave file counting available.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise the transfer,
+  mapping, lifetime, and wait rules. The memory refusal case checks that a
+  memory object without `TRANSFER` stays local. The ABI version case checks
+  1.4 in its log.
+- ADRs 0043 and 0046 record the protocol addition and call number. The
+  architecture, design, invariants, development guide, and README
+  describe the new behavior. No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p user-runtime -p word-count -p user-sh -p user-wc -p user-wcd`
+  passed 41 host tests. The executable crates have no host test targets.
+- `cargo clippy --workspace --all-targets -- -D warnings` and the same
+  command with `--features kernel/lint-all-cases,<every kernel test feature>`
+  passed. ARM64 loader and kernel Clippy passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed `shm`,
+  `shm-negative`, `ipc`, `services`, `service`, `mem-objects`,
+  `mem-negative`, `spawn`, `userland`, and `boot` in debug.
+  `tools/test-serial.sh --release shm shm-negative` passed both cases.
+- Ten mutations each failed a guest check and were reverted. They
+  cover grant authority, rights narrowing, both sides of queued memory
+  ownership, registration before readiness, waking both writers, and
+  deadline handling.
+- Full local suites, the Ubuntu container, and a separate interactive
+  smoke run were outside this run. Hosted CI is pending.
+
+Limits. Readiness reserves no queue space or message. The counting client
+must keep the shared bytes stable until the reply. The service maps at most
+1 MiB per request.
+
+The next milestone, new message operations, has not started.
+
 ## M33 memory objects, step 2
 
 Complete. A ring-3 program can now create memory objects and map, reserve, unmap,

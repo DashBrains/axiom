@@ -28,7 +28,7 @@ fn run(start: &Start) -> u64 {
         return 2;
     };
 
-    let rights = Rights::READ | Rights::DUPLICATE;
+    let rights = Rights::READ | Rights::DUPLICATE | Rights::TRANSFER;
     let file = match user_runtime::open(directory, path, u64::from(rights.bits())) {
         Ok(file) => file,
         Err(error) => {

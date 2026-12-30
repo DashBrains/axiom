@@ -269,6 +269,29 @@ thread can take the message or the room first, so the next call can still return
 `Busy`, and the program waits again. A service whose client lost its reader sees
 that at the next send.
 
+### Provisional ABI 1.4
+
+`channel_wait` uses provisional call number 73. Number 72 is reserved for
+`address_space_protect`. In a `WaitEntry`, the 32-bit handle from the
+caller's table is widened to fill the 64-bit endpoint field. The other two
+fields are little-endian `u32` values. The 1.0 dispatcher refuses the call.
+
+For old channels, the receive condition watches this end's queue and the
+send condition watches the peer's queue. The loss of the last reference
+to the peer makes either condition ready. Condition 3 is reserved for the
+new channels and returns `Unsupported` on an old endpoint. The kernel
+copies the entries once, checks every handle on each pass, and registers
+before checking readiness in the same hold of the object lock. A ready
+entry wins over an expired deadline in that pass. A wait for an input page
+uses the same deadline.
+
+Old `send` and `spawn` continue to copy grants. A memory object owns
+frames and holds no references to other objects, so it can travel on the
+same paths as a file. Each message owns its copy until receipt or queue
+destruction. The receiver can map the object, but its handle must contain
+the rights for the requested maximum, including permissions the mapping
+does not initially use.
+
 ## Sender label
 
 Each process, thread, job, and domain gets a label when it is created, from one count. It
@@ -568,8 +591,10 @@ stay.
 | Old and new operations on each other's channels | `Unsupported` |
 | The existing `ipc` checks of the old calls | Unchanged results |
 
-Tests with two threads need the thread work and come with it. A compile check
-confirmed the record sizes and offsets. Nothing else here has been built or run.
+The shared-memory and readiness checks run as `shm` and `shm-negative`
+on the old channels. See [status](../status.md) for results. Tests with
+two threads in one process need the thread work. The new message operations
+remain design here.
 
 This record extends [ADR 0033](0033-kernel-abi-transition.md). It revisits
 [0020](../archive/adr/0020-channels-and-first-service.md) and

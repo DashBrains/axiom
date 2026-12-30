@@ -99,6 +99,8 @@ readonly x86_session_table=(
     'user-copy|self|batch|peer|fat|-|calls whose pages are absent, leave, or change wait, retry, or fail without effect'
     'mem-objects|self|batch|-|fat|-|ring-3 programs create, map, share, split, and unmap memory objects, and leave none behind'
     'mem-negative|self|batch|-|fat|-|the memory calls refuse bad arguments, overlaps, and exhausted limits in order and without effect'
+    'shm|self|batch|-|fat|-|a 1 MiB shared count request, object lifetimes, and channel readiness'
+    'shm-negative|self|batch|-|fat|-|refused authority, permissions, waits, and capacity limits on shared memory'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1281,8 +1283,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
             expect_lines '^test abi-version: 18 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.3, this kernel has 1\.2$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.2$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.5, this kernel has 1\.4$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.4$' 4
             expect_lines '^hello from user mode$' 3
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1305,6 +1307,18 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^mem-negative: .* ok$' 133
             expect_lines '^test mem-negative: 133 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        shm)
+            expect_status "$status_success"
+            expect_lines '^shm: .* ok$' 20
+            expect_lines '^test shm: 20 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        shm-negative)
+            expect_status "$status_success"
+            expect_lines '^shm-negative: .* ok$' 48
+            expect_lines '^test shm-negative: 48 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         net)

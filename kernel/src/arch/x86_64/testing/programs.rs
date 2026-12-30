@@ -208,6 +208,7 @@ core::arch::global_asm!(
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
     // Words 10 and 11 can each hold an address to read, right before and
     // right after the syscall. Word 12 gets what the second read found.
+    // Word 13 can hold the address of a store after the syscall.
     // With nothing requested, it yields.
     ".global axiom_user_proxy",
     "axiom_user_proxy:",
@@ -240,6 +241,11 @@ core::arch::global_asm!(
     "mov rcx, [rcx]",
     "mov [rbx + 96], rcx",
     "15:",
+    "mov rcx, [rbx + 104]",
+    "test rcx, rcx",
+    "jz 16f",
+    "mov byte ptr [rcx], 42",
+    "16:",
     "mov rax, [rbx]",
     "mov [rbx + 8], rax",
     "jmp 12b",

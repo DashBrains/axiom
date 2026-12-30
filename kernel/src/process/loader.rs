@@ -256,18 +256,18 @@ fn find_in_bin(fs: &mut Namespace, name: &str) -> Result<Option<NodeId>, AxiomEr
 }
 
 /// Starts `/bin/<name>` with `args`, the console, and the root directory
-/// (each with READ, WRITE, and DUPLICATE, so a shell can pass them on).
+/// (each with READ, WRITE, DUPLICATE, and TRANSFER so a shell can pass them on).
 /// Returns the kernel's process handle; the caller reaps and closes it.
 pub(crate) fn start_program(name: &str, args: &[u8]) -> Result<Handle, LoadError> {
     let image = program_image(name)?;
     let boot = objects::boot_handles().ok_or(LoadError::Map(AxiomError::Busy))?;
-    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
 
     // The boot services' connect endpoints, if they run, go in
     // `SERVICES_SLOT` and `NETWORK_SLOT`: enough to send each a channel, and
     // to pass it on. Grants are positional, so the network service's follows
     // the counting service's.
-    let reach = Rights::WRITE | Rights::DUPLICATE;
+    let reach = Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
     let mut grants = [
         (boot.console, rights),
         (boot.root, rights),

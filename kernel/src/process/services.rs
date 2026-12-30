@@ -6,8 +6,8 @@
 //!   service's *connect endpoint*. The services are `wcd` (counting) and
 //!   `netd` (the network service, only with a network device).
 //! - **Reach:** `usermode` grants the connect endpoints in
-//!   `abi::process::SERVICES_SLOT` and `NETWORK_SLOT` (`WRITE` and
-//!   `DUPLICATE`), and `sh` passes them on. A client creates a channel of
+//!   `abi::process::SERVICES_SLOT` and `NETWORK_SLOT` (`WRITE`, `DUPLICATE`,
+//!   and `TRANSFER`), and `sh` passes them on. A client creates a channel of
 //!   its own and sends one end to a connect endpoint; the service serves it
 //!   there. Each service has its own slot, so authority to reach it is
 //!   granted separately; there is no broker or naming service (ADR 0024).

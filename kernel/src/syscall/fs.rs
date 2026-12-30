@@ -31,9 +31,10 @@ use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename,
 use super::user_memory::{
     MAX_COPY, NEVER, Read, Round, Stop, UserBuffer, Write, attempt, complete,
 };
-use super::{user_handle, with_own_handles};
+use super::{check_rights, user_handle, with_own_handles};
 use crate::filesystem::{self, close, with_fs};
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
+use crate::process as task;
 
 /// An open file or directory that a call uses while it holds no lock: the
 /// object, which it keeps alive with its own reference, and a copy of `T`,
@@ -261,7 +262,11 @@ pub(super) fn open(
     } else {
         Rights::READ
     };
-    check_handle(process, base_handle, directory(needed | rights))?;
+    let version = with_own_handles(process, |arena, handles| {
+        check_rights(arena, process, rights)?;
+        handles.get(base_handle, directory(needed | rights))?;
+        task::version(arena, process)
+    })?;
     let source = path_buffer(pointer, length)?;
 
     // Creating or truncating changes the volume and cannot be undone, so the
@@ -270,8 +275,10 @@ pub(super) fn open(
     // free here are still free then.
     let changes_volume = options.create || options.truncate;
     let mut buffer = [0u8; MAX_PATH];
-    let base = Held::new(complete(process, |round| {
+    let (base, new_rights) = complete(process, |round| {
         let id = round.handles.get(base_handle, directory(needed | rights))?;
+        let (_, held, _) = round.handles.resolve(base_handle)?;
+        let new_rights = task::copied_rights(version, held, rights);
         let source = round.memory.check(round.arena, &source)?;
         if changes_volume && !(round.arena.has_free_slot() && round.handles.has_free_slot()) {
             return Err(AxiomError::OutOfMemory.into());
@@ -279,8 +286,9 @@ pub(super) fn open(
         let present = round.memory.ready()?;
 
         source.read_to(&present, &mut buffer)?;
-        take_node(round.arena, id)
-    })?);
+        Ok((take_node(round.arena, id)?, new_rights))
+    })?;
+    let base = Held::new(base);
     let path = buffer
         .get(..source.len())
         .ok_or(AxiomError::InvalidArgument)?;
@@ -306,7 +314,7 @@ pub(super) fn open(
 
         let id = arena.insert(object).map_err(arena_error)?;
         handles
-            .insert(Access::new(kind, rights), id)
+            .insert(Access::new(kind, new_rights), id)
             // Only this function knows the id, so this is its last reference;
             // dropping the object leaves the pin to undo.
             .inspect_err(|_| drop_reference(arena, id))

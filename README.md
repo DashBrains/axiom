@@ -123,7 +123,8 @@ axiom>
 | `crash` | Write to an unmapped address; the page fault ends only this program |
 
 Programs run from `sh` get the console and the base directory with `READ`,
-`WRITE`, and `DUPLICATE`, so they can pass them on to programs they start.
+`WRITE`, `DUPLICATE`, and `TRANSFER`, so they can pass them on to programs
+they start.
 When the kernel shell starts, it starts the boot service, `/bin/wcd`
 (`Axiom: services: wcd started`; ADR 0021). Programs started by `usermode`,
 and by `sh`, get its connect endpoint in grant slot 2. `wc` creates a
@@ -131,7 +132,9 @@ channel, sends one end to the connect endpoint, sends the file over its own
 channel with `READ` only, and prints the answer; without slot 2 it starts a
 `wcd` of its own. `wcd` holds nothing but its endpoints and what clients
 send it, serves up to 7 clients at once (`wait_any`), and disconnects
-clients that stop reading.
+clients that stop reading. It also counts up to 1 MiB through a read-only
+shared memory grant. Run `tools/test-serial.sh shm` to see that request and
+the channel waits for queue space, a deadline, or cancellation.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
@@ -329,7 +332,9 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 | `user-copy` | 162 checks on what a call does when a page of its buffer is absent, leaves, or changes, from ring 3 and against `netpeer`: every kind of call with a buffer waits, shows no effect meanwhile, and then completes once; a page that cannot be supplied is `PageUnavailable`, and a passed deadline `TimedOut`; an unmap, a protect, or a closed handle during the wait ends the call with its error; an arrival between the check and the sleep is not lost; grant records are read once; a file call checks its handle and output again after the disk work; the kernel never uses a user address and marks the pages it writes; a waiter killed before or after its disk work leaves nothing; the first outcome of a wait stays, and no wake moves a deadline; a call goes on with interrupts enabled after a wait; counts at baseline | 33 |
 | `mem-objects` | 74 checks on memory objects and the mappings of a program, from ring 3: zeroed objects of a fixed size; mappings at chosen and fixed addresses, of parts, and twice of one page; a mapping outlives its handle, and the last one frees the frames; unmaps in the middle and over several ranges; reservations; the access that each permission gives to a page, which a call obeys too; a fault on an unmapped page that was just in use; calls that wait for a range in an unfinished change; more than 1,024 freed frames come back; a program killed while an object is cleared, or in the middle of a map or an unmap, leaves nothing | 33 |
-| `mem-negative` | 133 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a memory object stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
+| `mem-negative` | 133 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a memory object without `TRANSFER` stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
+| `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |
+| `shm-negative` | Version 1.0 and current transfer rights, receive with a full table or arena, queued-handle cleanup, a read-only mapping that faults on a write, and refused readiness requests | 33 |
 
 The `fat-write`, `persist`, and `editor` cases boot more than once against
 one data disk, which is never rebuilt between their boots (logs

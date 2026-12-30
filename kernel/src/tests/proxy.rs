@@ -55,9 +55,21 @@ pub(super) struct Proxy {
 
 impl Proxy {
     /// Starts a proxy holding `grants` (kernel handles delegated with the
-    /// given rights); returns the handles in its table. It is a 1.0 program.
+    /// given rights and `TRANSFER` for kernel grants that name `DUPLICATE`).
+    /// Returns the handles in the table of this 1.0 program.
     pub(super) fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
-        Self::for_version(LEGACY, grants)
+        let grants: alloc::vec::Vec<_> = grants
+            .iter()
+            .map(|&(handle, rights)| {
+                let rights = if rights.contains(Rights::DUPLICATE) {
+                    rights | Rights::TRANSFER
+                } else {
+                    rights
+                };
+                (handle, rights)
+            })
+            .collect();
+        Self::for_version(LEGACY, &grants)
     }
 
     /// [`new`](Self::new), as a program built for `version`.
@@ -258,7 +270,7 @@ impl Proxy {
 
     /// The kind and rights of each handle a child of the proxy was started
     /// with, and its handle count.
-    #[cfg(feature = "test-spawn")]
+    #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
     pub(super) fn child_grants(
         &self,
         child: Handle,
@@ -441,6 +453,12 @@ impl Proxy {
         .map(|_| ())
     }
 
+    /// Posts a store of one byte to `address` after the next system call.
+    #[cfg(feature = "test-shm-negative")]
+    pub(super) fn write_after(&mut self, address: u64) {
+        self.set_word(13, address);
+    }
+
     /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
     /// (handles), for `post`.
     pub(super) fn receive_args(endpoint: Handle, length: usize, handles: usize) -> [u64; 5] {
@@ -568,7 +586,7 @@ impl Proxy {
     }
 }
 
-fn raw(handle: Handle) -> u64 {
+pub(super) fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
 }
 

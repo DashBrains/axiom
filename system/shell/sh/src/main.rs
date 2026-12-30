@@ -113,7 +113,7 @@ struct ChildGrants {
 
 impl ChildGrants {
     fn new(sh: &Sh) -> Self {
-        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+        let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
         let directory = Grant {
             handle: sh.directory,
             rights,
@@ -130,7 +130,7 @@ impl ChildGrants {
 
         // Positional: the network service's endpoint follows the counting
         // service's.
-        let reach = Rights::WRITE | Rights::DUPLICATE;
+        let reach = Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
         let mut count = 2;
         if let Some(services) = sh.services {
             grants[process::SERVICES_SLOT] = Grant {

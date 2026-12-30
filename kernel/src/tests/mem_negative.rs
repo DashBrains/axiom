@@ -504,9 +504,9 @@ fn reservations_and_queries(c: &mut Checks, p: &mut Client) {
         .equals(p.space_info(), before);
 }
 
-/// No memory object, and no address space, reaches another process.
+/// A local memory object and an address space stay in their process.
 fn never_leaves(c: &mut Checks, p: &mut Client, root: Handle) {
-    let object = p.create(PAGE, ALL).expect("create");
+    let object = p.create(PAGE, RW | Rights::DUPLICATE).expect("create");
     let kept = p.create(PAGE, RW).expect("create");
     let space = p.space;
     let (from, to) = p.proxy.channel().expect("channel");
@@ -516,10 +516,11 @@ fn never_leaves(c: &mut Checks, p: &mut Client, root: Handle) {
         .expect("open");
     let before = counts();
 
-    c.check("a memory object cannot be sent").equals(
-        p.proxy.send(from, b"x", &[(object, Rights::READ)]),
-        Err(AxiomError::Unsupported),
-    );
+    c.check("a memory object without TRANSFER cannot be sent")
+        .equals(
+            p.proxy.send(from, b"x", &[(object, Rights::READ)]),
+            Err(AxiomError::AccessDenied),
+        );
     c.check("a handle without DUPLICATE is refused first")
         .equals(
             p.proxy.send(from, b"x", &[(kept, Rights::READ)]),
@@ -529,9 +530,9 @@ fn never_leaves(c: &mut Checks, p: &mut Client, root: Handle) {
         p.proxy.send(from, b"x", &[(space, Rights::READ)]),
         Err(AxiomError::AccessDenied),
     );
-    c.check("nor can a child get a memory object").equals(
+    c.check("nor can a child get that memory object").equals(
         p.proxy.spawn(hello, &[(object, Rights::READ)], b""),
-        Err(AxiomError::Unsupported),
+        Err(AxiomError::AccessDenied),
     );
     c.check("or an address space").equals(
         p.proxy.spawn(hello, &[(space, Rights::READ)], b""),

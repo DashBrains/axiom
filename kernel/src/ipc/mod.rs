@@ -15,9 +15,9 @@
 //!   with no such edges of its own, so the edges never form a cycle (no
 //!   endpoint keeps itself alive), and an endpoint in a queue never holds
 //!   endpoints (nesting is one level deep, which bounds release chains).
-//! - **Waiting:** a receiver registers its scheduler slot on its endpoint
-//!   and blocks (`Block::Message`). A send, or the peer's destruction,
-//!   sets the waiters' wake flags (scheduler), all under `OBJECTS`.
+//! - **Waiting:** a receiver watches its own queue and a sender watches
+//!   the peer's queue. Enqueue, dequeue, and endpoint destruction wake the
+//!   affected slots under `OBJECTS`.
 //! - **Bounds:** at most [`QUEUE_MESSAGES`] messages of [`MAX_BYTES`]
 //!   bytes and [`MAX_HANDLES`] handles per endpoint, allocated when the
 //!   pair is created, so no send or receive allocates.
@@ -62,14 +62,21 @@ const _: () = assert!(QUEUE_MESSAGES * MAX_HANDLES <= PROCESS_HANDLES + 2);
 // Waiters are a bit mask of user thread slots.
 const _: () = assert!(KERNEL_STACK_SLOTS <= u16::BITS as usize);
 
+/// Which change a waiter watches on this queue.
+#[derive(Clone, Copy)]
+pub(crate) enum Interest {
+    Message,
+    Room,
+}
+
 /// One end of a channel.
 pub(crate) struct Endpoint {
     /// The other end; stale once it is destroyed.
     peer: ObjectId,
     /// Messages sent to this end, oldest first.
     queue: MessageQueue,
-    /// Scheduler slots blocked receiving on this end.
-    waiters: u16,
+    readers: u16,
+    writers: u16,
     /// Endpoints carried by the messages in `queue`.
     holds: u16,
     /// Queued messages (anywhere) that carry this endpoint.
@@ -81,7 +88,8 @@ impl Endpoint {
         Self {
             peer,
             queue,
-            waiters: 0,
+            readers: 0,
+            writers: 0,
             holds: 0,
             queued_in: 0,
         }
@@ -99,17 +107,24 @@ impl Endpoint {
         &mut self.queue
     }
 
-    /// Registers the running thread as a waiter.
-    pub(crate) fn add_waiter(&mut self, slot: usize) {
-        if slot < KERNEL_STACK_SLOTS {
-            self.waiters |= 1 << slot;
+    fn waiters(&mut self, interest: Interest) -> &mut u16 {
+        match interest {
+            Interest::Message => &mut self.readers,
+            Interest::Room => &mut self.writers,
         }
     }
 
-    /// Withdraws a waiter that stopped waiting here (`wait_any`).
-    pub(crate) fn remove_waiter(&mut self, slot: usize) {
+    /// Registers the running thread as a waiter.
+    pub(crate) fn add_waiter(&mut self, interest: Interest, slot: usize) {
         if slot < KERNEL_STACK_SLOTS {
-            self.waiters &= !(1 << slot);
+            *self.waiters(interest) |= 1 << slot;
+        }
+    }
+
+    /// Withdraws a waiter that stopped waiting here.
+    pub(crate) fn remove_waiter(&mut self, interest: Interest, slot: usize) {
+        if slot < KERNEL_STACK_SLOTS {
+            *self.waiters(interest) &= !(1 << slot);
         }
     }
 
@@ -148,9 +163,8 @@ impl Endpoint {
     }
 
     /// Wakes every waiter (each re-checks and re-registers if needed).
-    pub(crate) fn wake(&mut self) {
-        scheduler::wake_message_waiters(self.waiters);
-        self.waiters = 0;
+    pub(crate) fn wake(&mut self, interest: Interest) {
+        scheduler::wake_message_waiters(core::mem::take(self.waiters(interest)));
     }
 }
 
@@ -232,8 +246,8 @@ pub(crate) fn open_pair<const N: usize>(
 
 /// Destroys an endpoint that lost its last reference (outside the
 /// `OBJECTS` lock): hands its queued handles to `release`, marks the
-/// endpoints among them as out of its queue, then wakes the peer's
-/// waiters, which now see `PeerClosed` once their queue is empty.
+/// endpoints among them as out of its queue. Wakes writers watching its
+/// queue and readers on the peer, which can still drain the peer's queue.
 pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
     let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
     let mut count = 0;
@@ -254,8 +268,9 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)
                 carried.leave_queue();
             }
         }
+        endpoint.wake(Interest::Room);
         if let Some(peer) = endpoint_mut(arena, endpoint.peer) {
-            peer.wake();
+            peer.wake(Interest::Message);
         }
     });
 }

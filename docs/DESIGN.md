@@ -634,8 +634,19 @@ The kernel mediates the transfer of explicitly delegated handles and
 capabilities. It also tells the receiver who sent a message. That label names
 only the direct sender, and it grants nothing.
 
-Sending a handle takes it away from the sender, and a copy is an explicit
-request. Only one handle can receive from each channel end.
+The current channel operations copy granted handles. A copy into another
+process, in a message or at spawn, requires `DUPLICATE` and `TRANSFER`.
+A queued memory handle keeps its frames alive until receipt or queue
+destruction. The receiver can map them with a lower maximum permission.
+The counting service reads a shared memory grant of up to 1 MiB while
+the channel carries only the length, handle, and reply.
+
+`channel_wait` watches for messages and room on up to eight channels,
+with a relative deadline. A message on a second channel can cancel a wait.
+A ready entry is a hint, so a later send can still find the queue full.
+
+In the future channel operations, sending a handle takes it away from
+the sender, and a copy is an explicit request. Only one handle can receive from each channel end.
 [ADR 0046](adr/0046-handles-and-messages.md) defines these rules and the call
 that sends a request and waits for its reply.
 

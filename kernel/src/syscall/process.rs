@@ -20,7 +20,8 @@ use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::objects;
 use crate::process::loader::{self, LoadError};
 use crate::process::{
-    GrantSource, NewProcess, Poll, ProgramImage, check_can_leave, create, peek, poll, start_locked,
+    self, GrantSource, NewProcess, Poll, ProgramImage, create, peek, poll, resolve_spawn_grant,
+    start_locked,
 };
 use crate::scheduler::Block;
 
@@ -89,9 +90,9 @@ pub(super) fn spawn(
         // call that would wait checks them first, so that it never waits for
         // a page with a grant that is closed or that it may not give.
         if round.memory.must_wait() {
-            for &(handle, rights) in grants {
-                let (access, _) = round.handles.attenuate(handle, rights)?;
-                check_can_leave(access.kind)?;
+            let version = process::version(round.arena, caller)?;
+            for &grant in grants {
+                resolve_spawn_grant(round.handles, version, grant)?;
             }
         }
         let present = round.memory.ready()?;

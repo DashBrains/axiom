@@ -64,6 +64,17 @@ fn assigned_numbers_and_golden_vectors_agree() {
                 assert_eq!(header.operation(), assigned);
                 assert_eq!(header.request_bytes().as_slice(), bytes);
             }
+            "request.count_memory" => {
+                code(assigned, OPERATIONS, &mut requests);
+                let (header, body) = RequestHeader::read(&bytes).unwrap();
+                let expected = CountMemory {
+                    length: CountMemory::MAX_LENGTH,
+                };
+                assert_eq!(header, CountMemory::header(id).unwrap());
+                assert_eq!(header.operation(), assigned);
+                assert_eq!(CountMemory::decode(header, body, 1), Ok(expected));
+                assert_eq!(expected.encode(header).unwrap().as_slice(), bytes);
+            }
             name if name.starts_with("hello.") => {
                 code(assigned, HelloStatus::CODES, &mut hello_statuses);
                 let status = match name {
@@ -165,6 +176,14 @@ fn every_single_bit_change_is_rejected_or_canonical() {
                                 Some(header.request_bytes().to_vec())
                             })
                     }
+                    "request.count_memory" => {
+                        RequestHeader::read(&changed)
+                            .ok()
+                            .and_then(|(header, body)| {
+                                let request = CountMemory::decode(header, body, 1).ok()?;
+                                Some(request.encode(header).ok()?.to_vec())
+                            })
+                    }
                     name if name.starts_with("hello.") => HelloReply::decode(hello, &changed, 0)
                         .ok()
                         .map(|value| value.encode(hello).to_vec()),
@@ -184,5 +203,26 @@ fn every_single_bit_change_is_rejected_or_canonical() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn count_memory_needs_one_handle_and_a_bounded_length() {
+    let header = CountMemory::header(NonZeroU16::new(2).unwrap()).unwrap();
+    for length in [0, CountMemory::MAX_LENGTH + 1, u64::MAX] {
+        assert_eq!(
+            CountMemory { length }.encode(header),
+            Err(Error::InvalidValue)
+        );
+        assert_eq!(
+            CountMemory::decode(header, &length.to_le_bytes(), 1),
+            Err(Error::InvalidValue)
+        );
+    }
+    for count in [0, 2] {
+        assert_eq!(
+            CountMemory::decode(header, &1u64.to_le_bytes(), count),
+            Err(Error::WrongHandles)
+        );
     }
 }

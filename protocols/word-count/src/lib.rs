@@ -1,5 +1,5 @@
 //! Version 2.0 of the counting service. A client negotiates with
-//! [`Hello`] and uses one outstanding [`Count`] request at a time.
+//! [`Hello`] and uses one outstanding [`Count`] or [`CountMemory`] request.
 //! The service answers in order and drops a client whose reply queue is
 //! full. A peer close prevents delivery; it cannot undo a read in progress.
 
@@ -26,12 +26,16 @@ pub const VERSION: Version = Version {
 
 const RETIRED_CONNECT: u8 = 2;
 const COUNT: u8 = 1;
-const OPERATIONS: &[u8] = &[wire::HELLO, COUNT];
+const COUNT_MEMORY: u8 = 3;
+const OPERATIONS: &[u8] = &[wire::HELLO, COUNT, COUNT_MEMORY];
 
 const _: () = {
     wire::assert_unique(OPERATIONS);
     assert!(COUNT != RETIRED_CONNECT && COUNT < 128);
+    assert!(COUNT_MEMORY != RETIRED_CONNECT && COUNT_MEMORY < 128);
     assert!(Count::HANDLES <= MAX_HANDLES);
+    assert!(CountMemory::HANDLES <= MAX_HANDLES);
+    assert!(CountMemory::SIZE <= MAX_MESSAGE);
     assert!(Counts::SIZE <= MAX_MESSAGE);
     assert!(Hello::SIZE <= MAX_MESSAGE);
     assert!(HelloReply::SIZE <= MAX_MESSAGE);
@@ -93,7 +97,63 @@ impl Count {
 }
 
 record! {
-    /// A successful COUNT reply, with no handles. The three totals are
+    /// Counts the first `length` bytes of one memory object granted with
+    /// `READ`. The client keeps the bytes stable until the reply. The
+    /// service only reads, unmaps before replying, and closes its grant.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CountMemory {
+        pub length: u64,
+    }
+}
+
+impl CountMemory {
+    pub const HANDLES: usize = 1;
+    pub const MAX_LENGTH: u64 = 1024 * 1024;
+    pub const SIZE: usize = wire::REQUEST_HEADER + <Self as Field>::MAX;
+
+    /// # Errors
+    ///
+    /// Returns a wire error for a reserved request id.
+    pub const fn header(id: NonZeroU16) -> Result<RequestHeader, Error> {
+        RequestHeader::new(id, COUNT_MEMORY)
+    }
+
+    /// # Errors
+    ///
+    /// Returns a wire error for an out-of-range length or the wrong header.
+    pub fn encode(self, header: RequestHeader) -> Result<[u8; Self::SIZE], Error> {
+        if header.operation() != COUNT_MEMORY || !(1..=Self::MAX_LENGTH).contains(&self.length) {
+            return Err(Error::InvalidValue);
+        }
+
+        let mut bytes = [0; Self::SIZE];
+        let mut writer = Writer::new(&mut bytes);
+        header.write(&mut writer)?;
+        self.write(&mut writer)?;
+        Ok(bytes)
+    }
+
+    /// # Errors
+    ///
+    /// Returns a wire error for an unknown operation or invalid fields.
+    pub fn decode(header: RequestHeader, body: &[u8], count: usize) -> Result<Self, Error> {
+        if header.operation() != COUNT_MEMORY {
+            return Err(Error::UnknownTag);
+        }
+        handles(count, Self::HANDLES)?;
+        let mut reader = Reader::new(body);
+        let request = Self::read(&mut reader)?;
+        reader.finish()?;
+        if !(1..=Self::MAX_LENGTH).contains(&request.length) {
+            return Err(Error::InvalidValue);
+        }
+
+        Ok(request)
+    }
+}
+
+record! {
+    /// A successful count reply, with no handles. The three totals are
     /// unsigned 64-bit fields. Every failure has an empty body.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct Counts {
