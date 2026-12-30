@@ -5,6 +5,8 @@ use abi::Handle;
 use super::*;
 use abi::conditions::Conditions;
 
+mod timers;
+
 const OWNER: ObjectId = ObjectId::from_raw(1);
 const OTHER: ObjectId = ObjectId::from_raw(2);
 const SET: ObjectId = ObjectId::from_raw(10);
@@ -16,6 +18,8 @@ struct World {
     watchers: BTreeMap<u32, Watchers>,
     holding: BTreeMap<u32, u32>,
     woken: Vec<ObjectId>,
+    /// The time of every scan.
+    now: u64,
 }
 
 impl Store for World {
@@ -68,22 +72,30 @@ impl World {
         *self.holding.entry(object.to_raw()).or_default() &= !bits;
     }
 
-    /// One scan of the set `id` for `count` events: the numbers of the entries,
-    /// their conditions, and how many looks it took.
-    fn scan(&mut self, id: ObjectId, count: usize) -> (Vec<(u64, u32)>, usize) {
-        let mut looks = 0;
+    /// One scan of the set `id` for `count` events, and how many looks it took.
+    fn scan_all(&mut self, id: ObjectId, count: usize) -> (Vec<Found>, usize) {
         let mut events = Vec::new();
-        let mut scan = Scan::start(self, id);
+        let now = self.now;
+        let mut scan = Scan::start(self, (id, now));
         while events.len() < count {
-            let found = scan.find(self, |world, watch| {
-                looks += 1;
-                world.holds(watch)
-            });
-            let Some(found) = found else { break };
-            events.push((found.entry, found.conditions.bits()));
+            let Some(found) = scan.find(self, |world, watch| world.holds(watch)) else {
+                break;
+            };
+            events.push(found);
             scan.report(self);
         }
-        (events, looks)
+        (events, scan.looks)
+    }
+
+    /// The same for a set without timers: the numbers of the entries, and their
+    /// conditions.
+    fn scan(&mut self, id: ObjectId, count: usize) -> (Vec<(u64, u32)>, usize) {
+        let (events, looks) = self.scan_all(id, count);
+        let events = events.into_iter().map(|found| match found.news {
+            News::Holds(conditions) => (found.entry, conditions.bits()),
+            News::Due(_) => panic!("no timer was added"),
+        });
+        (events.collect(), looks)
     }
 
     fn entries(&mut self, id: ObjectId, count: usize) -> Vec<u64> {
@@ -137,7 +149,7 @@ fn a_number_never_comes_twice() {
         assert!(remove(&mut world, (SET, first)));
         assert!(!remove(&mut world, (SET, first)));
         let third = world.add(SET, reading(3)).expect("room");
-        assert!(world.set(SET).watch(first).is_none());
+        assert!(world.set(SET).source(first).is_none());
         assert!(remove(&mut world, (SET, second)));
         assert!(remove(&mut world, (SET, third)));
         numbers.extend([first, second, third]);
@@ -250,14 +262,14 @@ fn a_paused_entry_hears_nothing_and_a_change_replaces_its_conditions() {
     world.raise(object(1), 1);
     assert!(!world.set(SET).has_ready());
     world.raise(object(1), 2);
-    let mut scan = Scan::start(&mut world, SET);
+    let mut scan = Scan::start(&mut world, (SET, 0));
     let found = scan.find(&mut world, |world, watch| world.holds(watch));
     assert_eq!(
         found,
         Some(Found {
             key: 7,
             entry,
-            conditions: Conditions::WRITABLE
+            news: News::Holds(Conditions::WRITABLE)
         })
     );
 
@@ -313,7 +325,7 @@ fn an_entry_goes_with_its_handle_and_its_owner() {
     assert_eq!(count(&mut world, OTHER, object(1)), 1);
 
     forget(&mut world, OWNER, (Handle::from_raw(1), object(1)));
-    assert!(gone.iter().all(|&n| world.set(SET).watch(n).is_none()));
+    assert!(gone.iter().all(|&n| world.set(SET).source(n).is_none()));
     world.raise(object(1), 1);
     assert_eq!(world.entries(SET, 64), [stays]);
     assert_eq!(world.entries(other_set, 64), [others]);
@@ -560,7 +572,7 @@ fn run(mut state: u64) {
             assert_eq!(set.has_polled(), !model.polled.is_empty());
             assert_eq!(set.is_full(), model.entries.len() == model.capacity);
             for &(entry, watch) in &model.entries {
-                assert_eq!(set.watch(entry), Some(watch));
+                assert_eq!(set.source(entry), Some(Source::Object(watch)));
             }
         }
         for number in 0..OBJECTS {

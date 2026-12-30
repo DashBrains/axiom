@@ -18,6 +18,7 @@ use crate::scheduler::clock;
     feature = "test-threads",
     feature = "test-udev-reset",
     feature = "test-user-copy",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 pub(super) const FAR: u64 = 1 << 20;

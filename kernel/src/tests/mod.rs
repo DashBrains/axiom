@@ -66,6 +66,7 @@ mod clock;
     feature = "test-udev-negative",
     feature = "test-udev-reset",
     feature = "test-user-copy",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 mod deadlines;
@@ -114,6 +115,7 @@ mod ipc;
     feature = "test-mem-program",
     feature = "test-thread-program",
     feature = "test-tls",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 mod job_program;
@@ -154,6 +156,7 @@ mod memory;
     feature = "test-msg-call",
     feature = "test-shm-negative",
     feature = "test-threads",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 mod msg;
@@ -181,6 +184,7 @@ mod process;
     feature = "test-delegate-end",
     feature = "test-last-close",
     feature = "test-stop",
+    feature = "test-timers",
     feature = "test-waitset"
 ))]
 mod processes;
@@ -226,6 +230,8 @@ mod service_ipc;
 pub(crate) use service_ipc::stop::after_call_commit;
 #[cfg(feature = "test-services")]
 mod services;
+#[cfg(any(feature = "test-timers", feature = "test-waitset"))]
+mod set_client;
 #[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]
 mod shm;
 #[cfg(feature = "test-shm-negative")]
@@ -252,6 +258,8 @@ mod threads_beside;
 mod threads_negative;
 #[cfg(feature = "test-timer")]
 mod timer;
+#[cfg(feature = "test-timers")]
+mod timers;
 #[cfg(feature = "test-tls")]
 mod tls;
 #[cfg(feature = "test-user")]
@@ -440,6 +448,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-tls") as usize
     + cfg!(feature = "test-futex") as usize
     + cfg!(feature = "test-waitset") as usize
+    + cfg!(feature = "test-timers") as usize
     + cfg!(feature = "test-smp-lock") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -591,6 +600,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     futex::run();
     #[cfg(feature = "test-waitset")]
     waitset::run();
+    #[cfg(feature = "test-timers")]
+    timers::run();
     #[cfg(feature = "test-smp-lock")]
     smp_lock::run();
 

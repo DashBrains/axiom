@@ -1,9 +1,12 @@
-//! Wait sets: one wait for many objects (ADR 0061). They are provisional.
+//! Wait sets: one wait for many objects and timers (ADR 0061). They are provisional.
 //!
 //! An entry names an object of the process and the
 //! [`Conditions`](crate::conditions::Conditions) to watch. A wait reports the
 //! entries for which one of them holds, and reports them again for as long as it
 //! holds. Nothing is lost if a program handles only a part of its events.
+//!
+//! An entry with [`TIMER`] is a timer and names no object. A wait reports it once for
+//! all the times that it was due since its last report.
 
 use crate::Rights;
 use crate::record::{Reader, Writer};
@@ -21,6 +24,10 @@ pub const MAX_EVENTS: usize = 64;
 /// it again.
 pub const ONCE: u32 = 1;
 
+/// [`SetEntry::conditions`] and [`SetEvent::conditions`] of a timer. It is no
+/// condition of an object, so it stands alone, and `object_wait` does not know it.
+pub const TIMER: u32 = 16;
+
 /// Rights of the handle that `wait_set_create` returns: `READ` to wait, and `WRITE`
 /// to add, change, and remove entries. `TRANSFER` is missing, because the entries
 /// name handles of one process.
@@ -30,17 +37,19 @@ pub const RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::DUPLI
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SetEntry {
-    /// The object to watch.
+    /// The object to watch. 0 for a timer.
     pub handle: u64,
     /// Any value. Each event of the entry has it.
     pub key: u64,
-    /// The conditions to watch. 0 pauses the entry.
+    /// The conditions to watch, or [`TIMER`]. 0 pauses the entry of an object.
     pub conditions: u32,
-    /// 0 or [`ONCE`].
+    /// 0, or [`ONCE`] for an object.
     pub flags: u32,
-    /// 0.
+    /// The first time at which the timer is due, in nanoseconds of the monotonic
+    /// clock. All ones is never. 0 for an object.
     pub deadline: u64,
-    /// 0.
+    /// Nanoseconds from one time to the next. 0 for a timer that is due once, and for
+    /// an object.
     pub period: u64,
     /// 0.
     pub reserved: u64,
@@ -83,11 +92,11 @@ pub struct SetEvent {
     pub key: u64,
     /// The number of the entry.
     pub entry: u64,
-    /// The watched conditions that hold.
+    /// The watched conditions that hold, or [`TIMER`].
     pub conditions: u32,
     /// 0.
     pub flags: u32,
-    /// 0.
+    /// How many times a timer was due since its last report. 0 for an object.
     pub value: u64,
 }
 
@@ -184,7 +193,8 @@ mod tests {
     fn the_limits_are_fixed() {
         assert_eq!([MAX_CAPACITY, PROCESS_ENTRIES], [1024, 2048]);
         assert_eq!([OBJECT_ENTRIES, MAX_EVENTS], [4, 64]);
-        assert_eq!(ONCE, 1);
+        assert_eq!([ONCE, TIMER], [1, 16]);
+        assert!(crate::conditions::Conditions::from_bits(TIMER).is_none());
         assert_eq!(RIGHTS.bits(), 0b1011);
     }
 }

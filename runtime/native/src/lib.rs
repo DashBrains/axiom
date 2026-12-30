@@ -51,7 +51,7 @@ pub use objects::*;
 pub use service::*;
 pub use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 pub use threads::*;
-pub use wait_set::{Event, Interest, WaitEntry, WaitSet};
+pub use wait_set::{Event, Interest, Timer, TimerEntry, WaitEntry, WaitSet};
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;

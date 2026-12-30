@@ -1,4 +1,4 @@
-//! `wait-sets`: threads that wait at many objects with one wait set.
+//! `wait-sets`: threads that wait at many objects and timers with one wait set.
 //!
 //! The kernel test gives it the jobs one by one, see [`jobs`].
 
@@ -11,6 +11,8 @@ extern crate alloc;
 #[path = "../jobs.rs"]
 #[expect(dead_code, reason = "the helpers for thread pointers")]
 mod jobs;
+#[path = "../timers.rs"]
+mod timers;
 
 use alloc::format;
 use alloc::string::String;
@@ -52,6 +54,10 @@ fn run(start: &Start) -> u64 {
         b"entries" => entries(),
         b"refusals" => refusals(),
         b"drop" => dropped(),
+        b"timers" => timers::beside_a_channel(),
+        b"timer changes" => timers::changes(),
+        b"timer threads" => timers::threads(),
+        b"timer refusals" => timers::refusals(),
         _ => Err(String::from("an unknown job")),
     })
 }

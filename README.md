@@ -139,7 +139,7 @@ grant. The service rotates
 among ready clients. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a message, or a deadline.
 
-The provisional kernel ABI 1.12 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.13 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
@@ -158,6 +158,10 @@ for handles of its own to a set, and `wait_set_wait` returns up to 64 events wit
 the program chose. Channels, processes, threads, and the network device can be in a set.
 `user_runtime::WaitSet` is the type for it. Run `tools/test-serial.sh waitset` to see it with a
 service of eight clients and with three threads that share one set.
+
+A set can also have timers, which are due once or at an interval. An event says how many times
+the timer was due since the last one. `WaitSet::add_timer` adds one. Run
+`tools/test-serial.sh timers` to see timers beside channels and with several threads.
 
 `clock_read` gives the time since boot or the date in nanoseconds, in steps of
 10 ms, and `clock_info` describes each clock. Deadlines of the provisional calls
@@ -393,6 +397,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `tls` | 17 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own, beside Rust code that rounds to nearest; two programs that keep different sums in SSE registers while each is switched in 50 times | 33 |
 | `futex` | 283 checks on threads that wait for a word in memory, most of them for a private wait and for one through the memory object: a store and a wake before the call, and between the check and the park; two programs that have one object at different addresses; words, pages, addresses, and programs that must not meet; the number of threads that a wake takes, and their order; 30 threads at one word; a thread that has to stop, before and after a wake chose it; every kind of deadline; an unmap, a protect, and a new use of the address, before the thread runs; changes elsewhere, closed and moved handles, which must not wake it; a change that is not finished; a page that is absent, leaves, comes back with another value, comes late, or never comes; the last handle to the object; the other kinds of wait beside it; bad addresses, flags, values, and counts; a program of version 1.0; an ordinary program that uses the calls of the runtime; mutex contention and its syscall-free fast path, condition notifications, one-time initialization, and detached-thread cleanup; counts at baseline after each group | 33 |
 | `waitset` | 184 checks on wait sets, from ring 3 and with a program that uses the type of the runtime: a set with 64 channels that get a message one after another and all at once; the same number of looks for one message with 8, 64, and 900 entries; the order of reports, and entries that report once; a condition that comes true before the add, between the check and the park, and before an entry is armed again; two and three threads that share a set; 300 entries that are ready no more; an absent page for the events, every kind of deadline, a wait for room that a message on another channel cancels, and the network device; handles that are closed, moved in a message or a call, or replaced by a new one in the same slot; each condition of a channel, a process, and a thread, by a call, a close, and the end of a process; a set with 900 entries that closes, and its thread or its process ends meanwhile, with at most 64 entries in each hold; the limits of 4 entries for an object, 2,048 for a process, and 8,192 in all; every refusal, and which of two reasons wins; a program of version 1.0; counts at baseline after each group | 33 |
+| `timers` | 92 checks on timers in wait sets, most of them with a clock that the test moves on by hand: a timer beside a channel; one event for all the times that a program missed, and an interval that keeps its grid, also with one and a half ticks for 100 periods; 200 timers that are due at each tick; 1,000 timers in shuffled order, of which some are removed or changed; a timer and a channel that take turns; deadlines around a tick, of 0, of long ago, and of all ones, and an interval whose next time does not fit; an absent page for the events; timers that are added, changed, and removed while a thread waits, and after they were due; a deadline of the wait before, at, and after a timer; three threads that share a timer, and one that fails; a set with 900 timers that closes, and a process that ends with one; every refusal, and which of two reasons wins; a program that uses the types of the runtime while the clock runs; counts at baseline after each group | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a wait for a message and for space at once, a deadline, and peer closure | 33 |
 | `shm-negative` | Version 1.0 and current transfer rights, receive with a full table or arena, queued-handle cleanup, a read-only mapping that faults on a write, and refused readiness requests | 33 |
 
@@ -548,7 +553,7 @@ runtime/targets/            the compiler target of the programs, x86_64-axiom-us
 runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
 runtime/native/thread-block/ no_std layout of the thread-local variables around a thread pointer (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
-tests/kernel/threadtest/    the programs of the thread-program, tls, futex, and waitset cases (package user-threadtest)
+tests/kernel/threadtest/    the programs of the thread-program, tls, futex, waitset, and timers cases (package user-threadtest)
 tests/kernel/archived/      version 1.0 programs that the abi-version and delegate-end cases run
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text

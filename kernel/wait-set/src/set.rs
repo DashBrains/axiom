@@ -1,4 +1,5 @@
-//! One set: its slots, and the lists that are linked through them.
+//! One set: its slots, and the lists that are linked through them. The heap of its
+//! timers is in [`crate::timer`].
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -8,6 +9,7 @@ use abi::Handle;
 use abi::conditions::Conditions;
 use object_arena::ObjectId;
 
+use crate::timer::Timer;
 use crate::watchers::Link;
 
 /// The most entries of one set.
@@ -17,7 +19,7 @@ const SLOT_BITS: u32 = MAX_CAPACITY.trailing_zeros();
 
 const _: () = assert!(MAX_CAPACITY.is_power_of_two());
 
-/// What an entry watches, and what it reports.
+/// What an entry of an object watches, and what it reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watch {
     /// The handle through which the process of the set names the object.
@@ -30,6 +32,13 @@ pub struct Watch {
     pub is_once: bool,
     /// The object gives no signal, so every scan looks at it.
     pub is_polled: bool,
+}
+
+/// The two forms of an entry. An entry keeps its form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Object(Watch),
+    Timer(Timer),
 }
 
 /// A slot of a set, by its index plus one.
@@ -47,25 +56,69 @@ impl Place {
     }
 }
 
-/// The list in which an entry is.
+/// A list that is linked through the slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Queue {
-    /// None. It is paused, or nothing has happened for it.
-    Nowhere,
+pub(crate) enum List {
     Ready,
     Polled,
 }
 
+/// Where an entry waits for its turn. It is in one place at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Queue {
+    /// It is paused or never due, or nothing has happened for it.
+    Nowhere,
+    In(List),
+    /// A timer that is not due, or that no scan has found due yet: its position in
+    /// the heap.
+    Timers(u16),
+}
+
 pub(crate) struct Entry {
-    number: u64,
-    pub(crate) watch: Watch,
+    pub(crate) number: u64,
+    pub(crate) form: Form,
     pub(crate) queue: Queue,
-    /// The neighbors in its queue.
+    /// The neighbors in its list.
     pub(crate) before: Option<Place>,
     after: Option<Place>,
-    /// The neighbors in the list of its object.
+}
+
+/// What only one form of an entry needs. So a timer takes no more room than an
+/// object.
+pub(crate) enum Form {
+    Object(Watched),
+    Timer(Timer),
+}
+
+pub(crate) struct Watched {
+    pub(crate) watch: Watch,
+    /// The neighbors in the list of the object.
     pub(crate) previous: Option<Link>,
     pub(crate) next: Option<Link>,
+}
+
+impl Entry {
+    pub(crate) const fn source(&self) -> Source {
+        match &self.form {
+            Form::Object(watched) => Source::Object(watched.watch),
+            Form::Timer(timer) => Source::Timer(*timer),
+        }
+    }
+
+    /// The entry as one of an object. `None` for a timer, which no object knows.
+    pub(crate) const fn watched(&self) -> Option<&Watched> {
+        match &self.form {
+            Form::Object(watched) => Some(watched),
+            Form::Timer(_) => None,
+        }
+    }
+
+    pub(crate) const fn watched_mut(&mut self) -> Option<&mut Watched> {
+        match &mut self.form {
+            Form::Object(watched) => Some(watched),
+            Form::Timer(_) => None,
+        }
+    }
 }
 
 enum Slot {
@@ -73,8 +126,8 @@ enum Slot {
     Used(Entry),
 }
 
-// 8,192 entries are the most that the kernel allows, and 512 KiB of its heap is
-// their share.
+// 8,192 entries are the most that the kernel allows. Their slots take 512 KiB of its
+// heap, and their places in the heaps of timers another 16 KiB.
 const _: () = assert!(size_of::<Slot>() <= 64);
 
 /// A list of entries of one set, linked through them.
@@ -94,6 +147,9 @@ pub struct Set {
     adds: u64,
     ready: Ends,
     polled: Ends,
+    /// The timers that are not on the ready list, as a binary heap with the first
+    /// deadline at the front.
+    pub(crate) timers: Vec<Place>,
     owner: ObjectId,
     is_closed: bool,
 }
@@ -109,6 +165,8 @@ impl Set {
         let capacity = capacity.min(MAX_CAPACITY);
         let mut slots = Vec::new();
         slots.try_reserve_exact(usize::from(capacity))?;
+        let mut timers = Vec::new();
+        timers.try_reserve_exact(usize::from(capacity))?;
         Ok(Self {
             slots,
             capacity,
@@ -116,6 +174,7 @@ impl Set {
             adds: 0,
             ready: Ends::default(),
             polled: Ends::default(),
+            timers,
             owner,
             is_closed: false,
         })
@@ -129,7 +188,7 @@ impl Set {
         self.capacity
     }
 
-    /// Whether [`add`](crate::add) would find no slot.
+    /// Whether an add would find no slot.
     pub fn is_full(&self) -> bool {
         self.free.is_none() && self.slots.len() >= usize::from(self.capacity)
     }
@@ -155,8 +214,8 @@ impl Set {
     }
 
     /// What the entry `number` watches. `None` if it does not exist any more.
-    pub fn watch(&self, number: u64) -> Option<Watch> {
-        self.entry(self.place_of(number)?).map(|entry| entry.watch)
+    pub fn source(&self, number: u64) -> Option<Source> {
+        self.entry(self.place_of(number)?).map(Entry::source)
     }
 
     /// The place of the entry `number`.
@@ -184,8 +243,8 @@ impl Set {
         }
     }
 
-    /// Stores a new entry, which is in no list. `None` if the set is full or closed.
-    pub(crate) fn store(&mut self, watch: Watch) -> Option<Place> {
+    /// Stores a new entry, which waits nowhere. `None` if the set is full or closed.
+    pub(crate) fn store(&mut self, form: Form) -> Option<Place> {
         if self.is_closed || self.is_full() {
             return None;
         }
@@ -194,12 +253,10 @@ impl Set {
         self.adds += 1;
         let slot = Slot::Used(Entry {
             number: (self.adds << SLOT_BITS) | place.index() as u64,
-            watch,
+            form,
             queue: Queue::Nowhere,
             before: None,
             after: None,
-            previous: None,
-            next: None,
         });
         match self.slots.get_mut(place.index()) {
             Some(free) => {
@@ -225,7 +282,8 @@ impl Set {
     }
 
     /// Takes the last slot off a closed set: `None` if there is none, and otherwise
-    /// the entry in it. The lists through the slots are not used any more.
+    /// the entry in it. The lists through the slots and the heap of the timers are not
+    /// used any more.
     pub(crate) fn pop(&mut self) -> Option<Option<Entry>> {
         Some(match self.slots.pop()? {
             Slot::Used(entry) => Some(entry),
@@ -250,19 +308,16 @@ impl Set {
         self.polled.first
     }
 
-    fn ends(&mut self, queue: Queue) -> Option<&mut Ends> {
-        match queue {
-            Queue::Nowhere => None,
-            Queue::Ready => Some(&mut self.ready),
-            Queue::Polled => Some(&mut self.polled),
+    const fn ends(&mut self, list: List) -> &mut Ends {
+        match list {
+            List::Ready => &mut self.ready,
+            List::Polled => &mut self.polled,
         }
     }
 
-    /// Puts the entry at `place`, which is in no queue, at the end of `queue`.
-    pub(crate) fn enqueue(&mut self, place: Place, queue: Queue) {
-        let Some(ends) = self.ends(queue) else {
-            return;
-        };
+    /// Puts the entry at `place`, which waits nowhere, at the end of `list`.
+    pub(crate) fn enqueue(&mut self, place: Place, list: List) {
+        let ends = self.ends(list);
         let last = ends.last.replace(place);
         if last.is_none() {
             ends.first = Some(place);
@@ -272,13 +327,14 @@ impl Set {
             last.after = Some(place);
         }
         if let Some(entry) = self.entry_mut(place) {
-            entry.queue = queue;
+            entry.queue = Queue::In(list);
             entry.before = last;
             entry.after = None;
         }
     }
 
-    /// Takes the entry at `place` out of its queue, if it is in one.
+    /// Takes the entry at `place` off the list or out of the heap in which it waits, if
+    /// it is in one.
     pub(crate) fn unqueue(&mut self, place: Place) {
         // The slots of a closed set go one by one, and nobody reads its queues.
         if self.is_closed {
@@ -287,12 +343,14 @@ impl Set {
         let Some(entry) = self.entry_mut(place) else {
             return;
         };
-        let (queue, before, after) = (entry.queue, entry.before.take(), entry.after.take());
-        entry.queue = Queue::Nowhere;
-        let Some(ends) = self.ends(queue) else {
-            return;
+        let (before, after) = (entry.before.take(), entry.after.take());
+        let list = match core::mem::replace(&mut entry.queue, Queue::Nowhere) {
+            Queue::Nowhere => return,
+            Queue::Timers(at) => return self.take_timer(at.into()),
+            Queue::In(list) => list,
         };
 
+        let ends = self.ends(list);
         if before.is_none() {
             ends.first = after;
         }

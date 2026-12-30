@@ -672,6 +672,12 @@ the entry again, which threads that share a set need. The cost of a wait does
 not grow with the number of entries. An entry goes with its handle.
 [Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
 
+An entry can also be a timer, so a service waits for its clients and for its own
+times with one call. A timer is due once or at a fixed interval. A service that
+was late gets one event with the number of times it missed, and the interval
+does not shift. Timers and channels take turns, so neither can hold up the other.
+[Timers](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#timers)
+
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.
 It assigns a request ID and restores the caller's ID on delivery. The
