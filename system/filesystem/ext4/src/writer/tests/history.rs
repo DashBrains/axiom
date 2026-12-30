@@ -139,7 +139,7 @@ impl History {
     fn clear_tail(&mut self, (inode, node): (u32, &Node), (size, state): (u64, usize)) {
         let old = usize::try_from(node.size).unwrap();
         let (logical, keep) = (old / self.block, old % self.block);
-        if size <= node.size || keep == 0 || !is_written(node, logical) {
+        if size <= node.size || !is_written(node, logical) {
             return;
         }
         let key = (inode, logical);
@@ -333,7 +333,7 @@ pub(super) fn visible(start: usize, size: usize, block: usize) -> usize {
     size.saturating_sub(start).min(block)
 }
 
-fn is_written(node: &Node, logical: usize) -> bool {
+pub(super) fn is_written(node: &Node, logical: usize) -> bool {
     node.content
         .binary_search_by_key(&logical, |&(logical, _)| logical)
         .is_ok_and(|at| node.content[at].1.is_some())

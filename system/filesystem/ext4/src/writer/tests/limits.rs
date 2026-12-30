@@ -11,8 +11,8 @@ use super::super::{Cause, WriteError};
 use super::bytes::{Rng, put16, put32};
 use super::disk::{Fault, Image, Requests};
 use super::files::{
-    Extent, HOLE, change_record, free_blocks, number_of, plant_filler, plant_full_path, settle,
-    wide_volume,
+    Extent, HOLE, Shape, change_record, free_blocks, number_of, plant_filler, plant_full_path,
+    plant_tree, settle, wide_volume,
 };
 use super::life::{Cost, Life, NOTHING};
 use super::std::eprintln;
@@ -240,7 +240,7 @@ fn a_tree_without_room_refuses_an_extent() {
 #[test]
 fn a_failed_read_leaves_the_file_as_it_was() {
     type Call = fn(&mut Life) -> Result<(), WriteError>;
-    let calls: [Call; 5] = [
+    let calls: [Call; 6] = [
         // Both ends of what is there lie inside a block.
         |life| {
             let id = life.planted("long0");
@@ -261,6 +261,13 @@ fn a_failed_read_leaves_the_file_as_it_was() {
         |life| {
             let id = life.planted("long1");
             life.grow(id, 1 << 20)
+        },
+        // From inside a block to behind the end, which lies in the next one.
+        |life| {
+            let id = life.planted("long1");
+            let block = life.layout().block;
+            let start = 10 * block + 100;
+            life.write(id, (start as u64, block + 600)).map(drop)
         },
         |life| {
             let id = life.planted("two");
@@ -448,6 +455,112 @@ fn a_split_finds_the_old_last_block() {
         .unwrap();
     life.read_bytes(id, ((last * block) as u64, 2 * block))
         .unwrap();
+    life.unmount().unwrap();
+    assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+}
+
+/// The block of a freed leaf becomes a leaf of the same file again. The reader
+/// must not see the old one, which it still has in memory.
+#[test]
+fn a_leaf_in_the_block_of_an_old_leaf_is_new() {
+    let mut image = data_volume("list-1k");
+    let number = number_of(&image, "empty");
+    let block = Layout::read(&image).block;
+    let room = (block - 16) / 12;
+    let mut free = free_blocks(&image);
+    // The lowest ones, so that the next node gets the first of them.
+    let nodes = [free[1], free[0]];
+    free.drain(..2);
+    let long = free
+        .windows(5)
+        .position(|run| run[4] == run[0] + 4)
+        .unwrap();
+    let long: Vec<_> = free.drain(long..long + 5).collect();
+    let mut runs: Vec<_> = (0..room + 1)
+        .map(|index| Extent {
+            logical: 2 * index,
+            physical: free[2 * index],
+            ..WRITTEN
+        })
+        .collect();
+    runs[room - 1] = Extent {
+        logical: 2 * (room - 1),
+        physical: long[0],
+        length: 5,
+        unwritten: true,
+    };
+    runs[room].logical = 2 * room + 9;
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: room,
+        fanout: 2,
+        depth: 1,
+        free: &nodes,
+    };
+    plant_tree(&mut image, number, &shape);
+    settle(&mut image);
+
+    let mut life = Life::new(image.flatten(), 314);
+    life.open().unwrap();
+    let id = life.planted_root("empty");
+    let middle = (2 * (room - 1) + 2) * block;
+    shorten_whole(&mut life, id, middle + 3 * block);
+    life.sync(Scope::All).unwrap();
+    life.volume.as_mut().unwrap().checkpoint().unwrap();
+    life.write_all(id, (middle as u64, block)).unwrap();
+    life.read_bytes(id, (0, middle + 3 * block)).unwrap();
+    life.unmount().unwrap();
+    let image = life.drive.image();
+    let walked = walk(&image).unwrap();
+    assert!(walked.tree == *life.tree());
+    assert!(walked.metadata.contains(&nodes[1]));
+}
+
+/// A part of an unwritten extent becomes up to three extents. The root has room
+/// for one more, so a node must come from the blocks that wait.
+#[test]
+fn a_split_extent_counts_two_new_entries() {
+    let mut image = data_volume("list-1k");
+    let number = number_of(&image, "empty");
+    let free = free_blocks(&image);
+    let long = free.windows(3).find(|run| run[2] == run[0] + 2).unwrap();
+    let single: Vec<_> = free.iter().filter(|block| !long.contains(block)).collect();
+    let runs = [
+        Extent {
+            physical: *single[0],
+            ..WRITTEN
+        },
+        Extent {
+            logical: 2,
+            physical: long[0],
+            ..UNWRITTEN
+        },
+        Extent {
+            logical: 6,
+            physical: *single[1],
+            ..WRITTEN
+        },
+    ];
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: 4,
+        fanout: 1,
+        depth: 0,
+        free: &[],
+    };
+    plant_tree(&mut image, number, &shape);
+    settle(&mut image);
+    plant_filler(&mut image, &[]);
+
+    let mut life = Life::new(image.flatten(), 315);
+    life.open().unwrap();
+    let block = life.layout().block as u64;
+    let other = life.planted("flat");
+    shorten_whole(&mut life, other, 0);
+    let id = life.planted_root("empty");
+    let done = life.write(id, (3 * block, 100));
+    assert_eq!(done, Ok(WriteStep::Written(100)));
+    life.read_bytes(id, (0, 7 * life.layout().block)).unwrap();
     life.unmount().unwrap();
     assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
 }

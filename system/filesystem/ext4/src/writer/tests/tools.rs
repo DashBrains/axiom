@@ -160,12 +160,13 @@ fn end_of(node: &Node, layout: &Layout) -> u64 {
         .map_or(0, |(logical, _)| ((logical + 1) * layout.block) as u64)
 }
 
-/// True for a written block behind the end. An unwritten one can lie there, also
-/// when nothing waits.
+/// True for a written block behind the end that `e2fsck` always refuses. It
+/// accepts unwritten ones, and one that starts exactly there if the tree has no
+/// node. The walk knows the difference.
 fn is_too_long(node: &Node, layout: &Layout) -> bool {
     node.content.iter().any(|&(logical, sum)| {
         let start = (logical * layout.block) as u64;
-        sum.is_some() && start >= node.size
+        sum.is_some() && start > node.size
     })
 }
 

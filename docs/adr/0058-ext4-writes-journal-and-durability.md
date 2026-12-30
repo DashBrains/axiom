@@ -76,6 +76,11 @@ another or a removed file never appear, also after a crash. Three rules give thi
    a call commits before it writes anything behind the old end in that block, zeros or data. So a commit
    can come too often, but never too late.
 
+   If the old end lies between two blocks, the file can still have the next one, with old bytes (see
+   "Extents"). Then that whole block is written as zeros, or the caller's bytes with zeros around them.
+   This needs no commit first. A shortening by Axiom frees such a block, and the file grows only after
+   that. So no size that a power cut can bring back shows it.
+
 Emptying a file and rewriting it appear together only if both fit in one transaction and the disk has
 other free blocks. Else a crash can leave the file empty or partly written.
 
@@ -98,7 +103,8 @@ This list is checked before the first write. Anything else is `Unsupported` for 
 Other conditions:
 
 - Inodes of 256 bytes or more. `s_min_extra_isize` and `s_want_extra_isize` are at most the inode size
-  less 128. A new inode gets the larger of them, and at least 32.
+  less 128. A new inode gets the larger of them, and at least 32. This number is a multiple of 4,
+  because the reader refuses any other extra size.
 - At most 64 groups in a flexible group, and bitmaps and inode tables inside their own, as `mke2fs`
   makes them (tested).
 - The journal is in inode 8, with superblock version 2, block size `bs`, no holes or unwritten blocks,
@@ -385,7 +391,9 @@ transaction. So choosing a group reads no block.
   next 16. Then the following groups.
 
 A tree has at most depth 5, and an extent at most 32,768 blocks. A file that would need more is
-`NoSpace`.
+`NoSpace`. If all nodes on the way to a block are full at depth 5, a write into a hole or an unwritten
+extent there is `NoSpace` too, also if it needs no new entry. The check assumes the most entries that
+such a write can add.
 
 **Bitmaps and counters.** One transaction changes the bitmap, its checksum in the descriptor, the
 group's free counts, for a directory its `bg_used_dirs_count`, the descriptor's checksum, and the
@@ -398,7 +406,8 @@ and clears the flag.
 - **`BLOCK_UNINIT`.** By physical place: the group's own superblock backup with descriptors and reserved
   descriptor blocks, every bitmap and table block of any group of the flexible group that lies inside
   it, and all bits behind its last block.
-- **`INODE_UNINIT`.** Reserved inode numbers in the first group, and all bits behind the last inode.
+- **`INODE_UNINIT`.** Reserved inode numbers, which small groups can be full of, and all bits behind the
+  last inode.
 
 `mke2fs` never leaves the last group without a bitmap, nor a group that holds tables of another one.
 `e2fsck` complains about both (tested). The library computes such a bitmap too.
@@ -432,9 +441,18 @@ fail.
 - **Keys.** The key in a parent equals the first logical block of its child. `e2fsck` rejects a lower
   key and an empty leaf (tested).
 
-`e2fsck` rejects written blocks beyond the end of the file (tested). So size and new extent change in
-one operation, and a shorter size without freed blocks needs an orphan entry. `i_blocks` counts data,
-tree, and attribute blocks in units of 512 bytes. If the inode uses block units, they stay.
+`e2fsck` rejects written blocks beyond the end of the file, with one exception. It accepts one block
+that starts exactly at the end while the inode has all extents. It rejects two such blocks, one in a
+tree with nodes, and one behind an end inside a block (tested). So size and new extent change in one
+operation, and a shorter size without freed blocks needs an orphan entry.
+
+A file can come with that one block. Rule 3 under "What a reader can see" keeps its old bytes hidden
+when the file grows. A new extent in front of the end can move the extents to a node, and `e2fsck` would
+then reject the file. So before such a write, the call frees everything behind the end, writes nothing,
+and the caller repeats it. The tree is valid after each such call, so this needs no orphan entry.
+
+`i_blocks` counts data, tree, and attribute blocks in units of 512 bytes. If the inode uses block units,
+they stay.
 
 ## Directories and inodes
 
@@ -651,7 +669,7 @@ blocks.
 
 | Work in one call | Limit |
 | --- | --- |
-| Metadata visits | 192. An allocation needs at most 10: two for the descriptor, and two rounds over the 4 descriptor blocks of its flexible group, if it computes the bitmap. With a bitmap on the disk it needs 8. 256 for dropping an index. Scans keep the reader's 64. |
+| Metadata visits | 192. An allocation needs at most 15: 5 for the group of the wanted block, if that block is taken, and 10 for the group it chooses. The 10 are two for the descriptor, and two rounds over the 4 descriptor blocks of its flexible group, if it computes the bitmap. With bitmaps on the disk it needs 10 in all. 256 for dropping an index. Scans keep the reader's 64. |
 | File data in `write` | One run of at most 64 blocks |
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
 | `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
@@ -765,6 +783,8 @@ was aborted.` and exits with 0. The files are right, because `sync` had not retu
 - File data written after the commit. A freed data block used before the commit, or a freed metadata
   block before the checkpoint.
 - A tail changed in place after an uncommitted truncate, or not cleared in a new block.
+- A block at the end that keeps its old bytes when the file grows, or that stays when a write in front of
+  it adds an extent.
 - A shortening that frees blocks the file keeps, leaves the old length in the last extent, makes an
   unwritten extent written, or rounds the size down to whole blocks.
 - Growing before a shortening is finished. A second orphan entry, or one removed too early.

@@ -1068,9 +1068,11 @@ plant.
   the commit that names it. When a file grows, the bytes from its old end to
   the end of that block become zeros or new data before the commit. If a
   shortening that is not durable yet ended inside a block, a commit comes
-  before anything is written there. A file does not grow while blocks behind
-  its end still have to be freed. Once an earlier write may be lost, reads of
-  file data fail.
+  before anything is written there. A file can also have one written block that
+  starts exactly at its end. All of it becomes zeros or new data then. It is
+  freed before a write in front of the end adds an extent. A file does not grow
+  while blocks behind its end still have to be freed. Once an earlier write may
+  be lost, reads of file data fail.
 
 ## Channels
 

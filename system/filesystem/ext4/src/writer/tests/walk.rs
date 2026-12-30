@@ -39,6 +39,8 @@ pub(super) struct Layout {
     pub(super) inodes_per_group: u32,
     pub(super) groups: usize,
     pub(super) first_inode: u32,
+    /// The extra size of a new inode.
+    pub(super) new_extra: u16,
     pub(super) inode_tables: Vec<usize>,
     pub(super) seed: u32,
     pub(super) orphan_file: Option<u32>,
@@ -69,6 +71,7 @@ impl Layout {
             inodes_per_group: le32(&sb, 0x28),
             groups: (blocks - first).div_ceil(per_group),
             first_inode: le32(&sb, 0x54),
+            new_extra: le16(&sb, 0x15c).max(le16(&sb, 0x15e)),
             inode_tables: Vec::new(),
             seed,
             orphan_file: (le32(&sb, 0x5c) & 0x1000 != 0).then(|| le32(&sb, 0x280)),
@@ -245,6 +248,7 @@ impl ExtentReader<'_> {
         let bytes = node.bytes;
         ensure!(le16(bytes, 0) == 0xf30a, "extent magic");
         let count = usize::from(le16(bytes, 2));
+        ensure!(count <= usize::from(le16(bytes, 4)), "extent count");
         let depth = le16(bytes, 6);
         ensure!(node.depth.is_none_or(|want| want == depth), "extent depth");
         self.found.untidy |= count == 0 && (node.depth.is_some() || depth > 0);
@@ -252,6 +256,8 @@ impl ExtentReader<'_> {
         for (index, entry) in entries.iter().enumerate() {
             let logical = le32(entry, 0) as usize;
             self.found.untidy |= !node.keys.contains(&logical);
+            // The key in the parent is the first one of its child.
+            self.found.untidy |= node.depth.is_some() && index == 0 && logical != node.keys.start;
             if depth == 0 {
                 let raw = le16(entry, 4);
                 let unwritten = raw > 32768;
@@ -579,6 +585,11 @@ impl Walk<'_> {
             crc(seed, &plain) == split16(&record, 0x7c, 0x82),
             "inode {number} checksum"
         );
+        let extra = usize::from(le16(&record, 0x80));
+        ensure!(
+            extra.is_multiple_of(4) && 128 + extra <= RECORD,
+            "inode {number} has {extra} extra bytes"
+        );
 
         let kind = le16(&record, 0) >> 12;
         let flags = le32(&record, 0x20);
@@ -603,10 +614,13 @@ impl Walk<'_> {
                     }
                     blocks += 1;
                     let place = logical + block - physical;
-                    // Other tools refuse a written block behind the end.
+                    // Other tools refuse a written block behind the end. If the
+                    // tree has no node, they accept one that starts exactly
+                    // there. The model knows of each.
                     let start = place * layout.block;
+                    let accepted = start < size || start == size && extents.nodes.is_empty();
                     ensure!(
-                        unwritten || start < size || !self.finished,
+                        unwritten || accepted || !self.finished,
                         "inode {number} has block {place} behind its end"
                     );
                     let shown = visible(start, size, layout.block);

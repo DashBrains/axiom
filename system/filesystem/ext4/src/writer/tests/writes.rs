@@ -1,18 +1,18 @@
 //! Files that are written and grown, cut at every write and flush.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use super::super::WriteError;
 use super::super::allocate::NewKind;
 use super::super::orphans::Usage;
 use super::super::volume::{Progress, Scope};
-use super::super::write::WriteStep;
+use super::super::write::{ReadFrom, WriteStep};
 use super::audit::audit;
-use super::bytes::{le16, put32, split16};
+use super::bytes::{le16, put16, put32, split16};
 use super::cuts::Plan;
-use super::disk::Image;
+use super::disk::{Image, span};
 use super::files::{
     Extent, Shape, VOLUMES, change_record, change_superblock, free_blocks, fresh_volume, number_of,
     plant_filler, plant_tree, roomy_volume, settle, volume,
@@ -21,8 +21,9 @@ use super::life::{Cost, Life, NOTHING, Trace};
 use super::orphans::{Pace, Script, Traced};
 use super::recovery::{Checker, Counts, Depth};
 use super::std::{eprintln, thread};
-use super::walk::Layout;
+use super::walk::{Layout, walk};
 use crate::InodeId;
+use crate::mistake::{Mistake, with};
 
 /// Where a write or a new size ends, seen from the end of the block that a
 /// shortening ended in.
@@ -142,9 +143,172 @@ fn edges(name: &str) -> Trace {
             }
         }
     }
+
+    // A second file that ends between two blocks does not end the wait of the
+    // first one.
+    let other = script.life.planted("flat");
+    for id in [id, other] {
+        script.life.shorten(id, 1).unwrap();
+        script.write(id, (0, 2 * block));
+    }
+    script.life.sync(Scope::All).unwrap();
+    script.life.shorten_to(id, block as u64 + 100).unwrap();
+    script.life.shorten(other, 1).unwrap();
+    script.life.write_all(id, (block as u64 + 300, 50)).unwrap();
     script.life.unmount().unwrap();
 
     script.life.trace()
+}
+
+/// Files with one written block right behind their end, which lies between two
+/// blocks. `e2fsck` accepts them. The number is that of the block.
+const HIDDEN: [(&str, usize); 10] = [
+    ("share1", 0),
+    ("share2", 0),
+    ("share3", 0),
+    ("share4", 0),
+    ("flat", 5),
+    ("cut0", 5),
+    ("both0", 5),
+    ("twice", 5),
+    ("tail", 5),
+    ("long0", 14),
+];
+
+/// The volume with these files, and old bytes in the blocks behind their ends.
+pub(super) fn hidden_volume(name: &str) -> Image {
+    let mut image = data_volume(name);
+    let layout = Layout::read(&image);
+    let places = walk(&image).unwrap().places;
+    for (name, blocks) in HIDDEN {
+        let number = number_of(&image, &format!("lost+found/{name}"));
+        let place = places[&(number, blocks)];
+        image.edit(span(place * layout.block, layout.block), |bytes| {
+            bytes.fill(0xa5);
+        });
+        change_record(&mut image, number, |record| {
+            put32(record, 4, u32::try_from(blocks * layout.block).unwrap());
+        });
+    }
+
+    image.flatten()
+}
+
+/// Makes these files longer in each way, and shortens and removes one.
+fn hidden(name: &str) -> Trace {
+    let mut script = Script::on(hidden_volume(name), (Pace::Mixed, 212));
+    script.life.allow_writes();
+    let block = script.life.layout().block;
+    let end = |name: &str| {
+        let (_, blocks) = HIDDEN.iter().find(|(file, _)| *file == name).unwrap();
+        blocks * block
+    };
+
+    // Into the block, and far behind it.
+    for (name, more) in [("share1", 100), ("flat", 3 * block + 9)] {
+        let id = script.life.planted(name);
+        let size = (end(name) + more) as u64;
+        script.life.grow(id, size).unwrap();
+        script.life.read_around(id, (size, 1)).unwrap();
+        script.pause();
+    }
+    for (name, start, length) in [
+        // Behind the block, in a hole and next to it.
+        ("share3", 20 * block + 7, 50),
+        ("share4", block, block),
+        // From its middle, from its start, and from the block in front of it.
+        ("share2", 100, 50),
+        ("cut0", 5 * block, 10),
+        ("long0", 13 * block + 100, block),
+        // Into the hole in front of it, up to the end and over it.
+        ("twice", 3 * block, block),
+        ("tail", 3 * block + 5, 3 * block),
+    ] {
+        script.write(script.life.planted(name), (start, length));
+        script.life.sync(Scope::Data).unwrap();
+    }
+    script.remount();
+    // Both blocks go: the one behind the old end, and those behind the new one.
+    let id = script.life.planted("both0");
+    script.shorten_to(id, block + 9);
+    while script.life.go_on(id).unwrap() == Progress::More {}
+    script.life.grow(id, 6 * block as u64).unwrap();
+    script.life.read_bytes(id, (0, 7 * block)).unwrap();
+    script.pause();
+    let id = script.unlink("share3", Usage::Unused);
+    script.release(id);
+    script.life.unmount().unwrap();
+
+    script.life.trace()
+}
+
+/// Each way in which a file can grow over a block behind its end, and whether the
+/// writer has to look for that block. A write that starts in it finds it anyway.
+#[test]
+fn each_way_to_grow_hides_the_block_behind_the_end() {
+    type Way = fn(&mut Life, InodeId, u64) -> Result<(), WriteError>;
+    let ways: [(Way, bool); 6] = [
+        (|life, id, end| life.grow(id, end + 100), true),
+        (|life, id, end| life.grow(id, end + 100_000), true),
+        (|life, id, end| life.write_all(id, (end + 100_000, 9)), true),
+        (|life, id, end| life.write_all(id, (end + 100, 9)), false),
+        (|life, id, end| life.write_all(id, (end, 9)), false),
+        (|life, id, end| life.write_all(id, (end - 50, 100)), false),
+    ];
+    for name in ["list-1k", "file-4k"] {
+        let image = hidden_volume(name);
+        let shows = |way: Way| {
+            let mut life = Life::new(image.clone(), 213);
+            life.open().unwrap();
+            let id = life.planted("long0");
+            let end = life.tree().nodes[&id.number.0].size;
+            way(&mut life, id, end).unwrap();
+            let file = life.handle(id);
+            let mut bytes = vec![0; 2 * life.layout().block];
+            let at = ReadFrom { file, offset: end };
+            let count = life.volume.as_mut().unwrap().read(at, &mut bytes).unwrap();
+            bytes[..count].windows(20).any(|bytes| bytes == [0xa5; 20])
+        };
+        for (index, (way, looks)) in ways.into_iter().enumerate() {
+            assert!(!shows(way), "way {index}");
+            let forgotten = with(Mistake::KeepBlockAtEnd, || shows(way));
+            assert_eq!(forgotten, looks, "way {index}");
+        }
+    }
+}
+
+/// Other tools accept a block behind the end only in a tree without nodes.
+#[test]
+fn a_new_extent_in_front_of_the_end_frees_the_block_behind_it() {
+    for name in ["list-1k", "file-4k"] {
+        let image = hidden_volume(name);
+        let written = |file: &str, logical: usize| {
+            let mut life = Life::new(image.clone(), 214);
+            life.open().unwrap();
+            let id = life.planted(file);
+            let span = ((logical * life.layout().block) as u64, 9);
+            let first = life.write(id, span).unwrap();
+            life.write_all(id, span).unwrap();
+            life.unmount().unwrap();
+
+            (first, walk(&life.drive.image()))
+        };
+        // Into a hole and into an unwritten extent. Both trees get a node.
+        for (file, logical) in [("flat", 3), ("long0", 7)] {
+            let (first, walked) = written(file, logical);
+            assert_eq!(first, WriteStep::More, "{file}");
+            walked.unwrap();
+            let kept = with(Mistake::KeepBlockForNode, || written(file, logical));
+            assert_eq!(kept.0, WriteStep::Written(9), "{file}");
+            let error = kept.1.err().unwrap();
+            assert!(error.contains("behind its end"), "{file}: {error}");
+        }
+        // A write in place needs no extent.
+        let (first, walked) = written("long0", 13);
+        assert_eq!(first, WriteStep::Written(9));
+        let number = number_of(&image, "lost+found/long0");
+        assert!(walked.unwrap().places.contains_key(&(number, 14)));
+    }
 }
 
 /// Gives the file `empty` a block and a half, and an extent of up to four
@@ -354,7 +518,12 @@ fn groups(name: &str) -> Trace {
 
 /// Uses every group for which `mke2fs` wrote no bitmap.
 fn first_use(name: &str) -> Trace {
-    let start = volume(name);
+    let mut start = volume(name);
+    if name == "list-4k" {
+        // More than the 32 bytes of the inodes that are there.
+        change_superblock(&mut start, |sb| put16(sb, 0x15e, 40));
+    }
+    let start = start.flatten();
     let mut script = Script::on(start.clone(), (Pace::Mixed, 209));
     script.life.allow_writes();
     let layout = script.life.layout().clone();
@@ -528,7 +697,7 @@ fn largest(name: &str) -> Trace {
 const NO_BITMAPS: u16 = 3;
 
 /// The traces for other tools, each on volumes with both forms of orphans.
-pub(super) const WRITES: [(&str, Traced, &[&str]); 7] = [
+pub(super) const WRITES: [(&str, Traced, &[&str]); 8] = [
     ("edges", edges, &["list-4k", "file-1k"]),
     ("holes", holes, &["list-1k", "file-4k"]),
     ("data-syncs", data_syncs, &["list-4k"]),
@@ -536,6 +705,7 @@ pub(super) const WRITES: [(&str, Traced, &[&str]); 7] = [
     ("first-use", first_use, &["list-4k", "file-1k"]),
     ("full", full, &["list-1k", "file-4k"]),
     ("largest", largest, &["list-1k", "file-4k"]),
+    ("hidden", hidden, &["list-4k", "file-1k"]),
 ];
 
 fn check(trace: &Trace, (depth, plan): (Depth, Plan)) -> Result<Counts, String> {
@@ -553,6 +723,7 @@ pub(super) enum Part {
     Rewriting,
     Full,
     Groups,
+    Hidden,
 }
 
 /// One trace, and every required cut of it.
@@ -564,6 +735,7 @@ pub(super) fn part(part: Part) -> Result<(), String> {
         Part::Rewriting => rewriting("file-4k"),
         Part::Full => full("list-1k"),
         Part::Groups => groups("list-4k"),
+        Part::Hidden => hidden("list-1k"),
     };
 
     check(&trace, (Depth::Flat, Plan::full(20, 211))).map(drop)
@@ -593,6 +765,11 @@ fn on_all_volumes(what: &str, traced: fn(&str) -> Trace) {
 #[test]
 fn a_file_grows_from_an_end_inside_a_block() {
     on_all_volumes("edges", edges);
+}
+
+#[test]
+fn a_block_behind_the_end_becomes_zeros() {
+    on_all_volumes("hidden", hidden);
 }
 
 #[test]

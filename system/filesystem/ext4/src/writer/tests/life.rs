@@ -22,7 +22,7 @@ use super::super::write::{ReadFrom, Reserve, SetSize, WriteAt, WriteStep};
 use super::super::{OpenError, WriteError};
 use super::bytes::{Rng, crc, le16, le32, put16, put32};
 use super::disk::{Drive, Event, Image, Note, SECTOR};
-use super::history::{History, NewBytes};
+use super::history::{History, NewBytes, is_written};
 use super::walk::{Layout, Node, RECORD, Time, Tree, Walked, walk};
 use crate::cache::{Block, Budget, Kind as BlockKind};
 use crate::mistake::{Mistake, planted};
@@ -533,6 +533,7 @@ impl Life {
             Ok(WriteStep::Written(count)) => count,
             Ok(WriteStep::More) => {
                 self.end_of_shortening(id);
+                self.lose_block_at_end(number);
                 return Ok(WriteStep::More);
             }
             Err(error) => {
@@ -567,6 +568,22 @@ impl Life {
         self.push_as(tree, need);
 
         Ok(WriteStep::Written(count))
+    }
+
+    /// A write in front of the end can free a whole written block behind it.
+    fn lose_block_at_end(&mut self, number: u32) {
+        let mut tree = self.tree().clone();
+        let Some(node) = tree.nodes.get_mut(&number) else {
+            return;
+        };
+        let end = usize::try_from(node.size)
+            .unwrap()
+            .div_ceil(self.layout.block);
+        if is_written(node, end) {
+            let node = Rc::make_mut(node);
+            node.content.retain(|&(logical, _)| logical < end);
+            self.push(tree);
+        }
     }
 
     /// The last state of a file with a name.
@@ -719,6 +736,7 @@ impl Life {
             let new = volume.allocate_inode((near, kind), &mut budget)?;
             let id = new.id;
             let mut record = new_record(id, (kind, now));
+            put16(&mut record, 0x80, layout.new_extra);
             if kind == NewKind::Directory {
                 let wanted = Wanted {
                     goal: None,
@@ -1023,7 +1041,6 @@ fn new_record(id: InodeId, (kind, now): (NewKind, Timestamp)) -> Vec<u8> {
     put16(&mut record, 0x28, 0xf30a);
     put16(&mut record, 0x2c, 4);
     put32(&mut record, 0x64, id.generation);
-    put16(&mut record, 0x80, 32);
     for fields in [[0x08, 0x8c], [0x0c, 0x84], [0x10, 0x88], [0x90, 0x94]] {
         put_time(&mut record, fields, now).unwrap();
     }

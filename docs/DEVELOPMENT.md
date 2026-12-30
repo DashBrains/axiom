@@ -80,7 +80,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
   rejects an image with a damaged superblock checksum and that the committed
   volumes of the ext4 tests still have their recorded hashes. It gives about
-  12,500 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
+  12,800 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
   recovery, and compares the files with the model. Linux requires
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,

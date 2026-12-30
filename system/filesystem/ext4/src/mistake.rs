@@ -88,6 +88,10 @@ pub(crate) enum Mistake {
     DataAfterCommit,
     /// Leaves old bytes behind the old end when a file grows.
     KeepOldTail,
+    /// The same for a whole block that starts exactly at the old end.
+    KeepBlockAtEnd,
+    /// Adds an extent in front of the end, but keeps such a block.
+    KeepBlockForNode,
     /// Does not note that a shortening ends inside a block.
     ForgetShortTail,
     /// Writes zeros behind an end that is not durable yet.

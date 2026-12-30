@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::super::WriteError;
-use super::super::allocate::NewKind;
+use super::super::allocate::{NewKind, reserved_inodes};
 use super::super::volume::Scope;
 use super::super::write::WriteStep;
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
@@ -328,8 +328,9 @@ fn only_a_block_of_the_file_gets_new_bytes() {
                 let length = le16(record, at + 4);
                 put16(record, at + 4, length & 0x8000 | 1);
                 put32(record, at + 8, u32::try_from(place).unwrap());
-                // The last extent has the end of the file.
+                // The last extent has the end of the file, and nothing behind it.
                 put32(record, 0x4c, 14);
+                put16(record, 0x50, 1);
             });
             let mut life = mounted(&image, &walked);
             let one = life.planted("one");
@@ -500,6 +501,20 @@ fn a_node_in_fixed_metadata_gets_no_extent() {
         life.drive.image().bytes(place * layout.block, layout.block),
         node
     );
+}
+
+/// Ten inodes have fixed numbers, or more. They can fill the first groups.
+#[test]
+fn small_groups_can_be_full_of_reserved_inodes() {
+    for (first_unreserved, per_group, expected) in [
+        (11, 8, [8, 2, 0]),
+        (11, 128, [10, 0, 0]),
+        (17, 8, [8, 8, 0]),
+        (18, 8, [8, 8, 1]),
+    ] {
+        let reserved = [0, 1, 2].map(|group| reserved_inodes(first_unreserved, (group, per_group)));
+        assert_eq!(reserved, expected);
+    }
 }
 
 /// The orphan file has an inode number that a new file could get.

@@ -14,27 +14,30 @@ of the volume free.
 
 New blocks go to the disk whole, before the commit that names them. Old bytes
 behind the end of a file become zeros when it grows. If the file became shorter
-in the same transaction, a commit comes first. Reads of files fail once an
-earlier write may be lost. The writer still has no call for names, so tests put
-new files into a directory themselves. No program can use the writer.
+in the same transaction, a commit comes first. A file of another system can also
+have one whole block of old bytes behind its end. That block becomes zeros too,
+or the writer frees it. Reads of files fail once an earlier write may be lost.
+The writer still has no call for names, so tests put new files into a directory
+themselves. No program can use the writer.
 
-The tests cut the power at every write and flush of 8 runs of writes on four
-volumes, which gave 32,711 different disks. They cover writes at both ends of a
+The tests cut the power at every write and flush of 9 runs of writes on four
+volumes, which gave 35,553 different disks. They cover writes at both ends of a
 block, holes, unwritten extents, writes in place, `fdatasync`, a full disk,
-groups without bitmaps, and the largest file. 446 of the recoveries were cut
-again, which gave 23,253 more disks. Each request of a mix with writes also
-fails once, in three ways, which gave 2,974 disks. In a random test, 1,440 calls
-with 798 writes gave 23,997 disks. Another random test does 1,200 calls at the
-end of files with full tree nodes, which split nodes 48 times, and compares all
-bytes there after each call.
+groups without bitmaps, old blocks behind the end, and the largest file. 491 of
+the recoveries were cut again, which gave 25,871 more disks. Each request of two
+mixes with writes also fails once, in three ways, which gave 4,208 disks. In a
+random test, 1,440 calls with 798 writes gave 23,983 disks. Another random test
+does 1,200 calls at the end of files with full tree nodes, which split nodes 48
+times, and compares all bytes there after each call.
 
 - `system/filesystem/ext4/src/writer/` has three new files. `allocate.rs` takes
   blocks and inodes, `insert.rs` finds and adds extents, and `write.rs` has the
   calls and the rules for file data. `space.rs` chooses the group, and `free.rs`
   checks a block before it is taken or written in place.
 - The recovery planner also returns the number of reserved blocks and the extra
-  size of new inodes.
-- `src/mistake.rs` names 66 mistakes. The 22 new ones are old bytes in a new
+  size of new inodes. A volume that asks for an extra size that is no multiple
+  of 4 is not writable.
+- `src/mistake.rs` names 68 mistakes. The 24 new ones are old bytes in a new
   block or behind an old end, data written too early or too late, a sync that
   forgets a change or a flush, a wrong count, flag, key or checksum of an
   allocation, and a full disk that gives up at once.
@@ -51,6 +54,10 @@ Decisions:
 
 - A file has at most 2^32 - 1 blocks. ADR 0058 allowed one more, but `e2fsck`
   refuses such a file.
+- `e2fsck` accepts one written block that starts exactly at the end of a file,
+  but only while the inode has all extents. Before a write in front of the end
+  adds an extent to such a file, the writer frees what lies behind the end,
+  because the extents can move to a node.
 - The block after the previous extent is taken even if fewer blocks than wanted
   are free there. A write is then shorter, and the caller repeats the call.
 - Setting the size that a file already has changes nothing, also no time.
@@ -60,12 +67,12 @@ Decisions:
 - `sync` flushes data that was written in place, also when there is nothing to
   commit.
 - The dearest write of the tests changes 21 blocks and makes 73 metadata visits.
-  The limits are 48 and 192. One allocation makes up to 10 visits, and ADR 0058
+  The limits are 48 and 192. One allocation makes up to 15 visits, and ADR 0058
   had 6.
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 290 tests, 201 of them in the library of
+- `cargo test -p ext4 -p mkext4` passed 297 tests, 208 of them in the library of
   `ext4`. These take 23 seconds with four threads.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy -p ext4 -- -D warnings`,
@@ -75,12 +82,16 @@ Checks on arm64 macOS with the pinned Rust toolchain:
   `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
   `perl -c tools/mkext4/fixtures/crash.pl` passed.
 - `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` or
-  `debugfs` got 12,510 disks of the crash tests.
+  `debugfs` got 12,765 disks of the crash tests.
 - Each of 39 checks of the new code was removed once. A test failed for 35 of
   them. The other four change no guarantee, because an earlier or
   later check refuses the same volume.
+- Nine faults in later corrections were put back one at a time. A test failed
+  for eight. The ninth only costs visits.
 
-Known limits: `e2fsck` complains about a group without a block bitmap that holds
+Known limits: if all nodes on the way to a block are full at depth 5, a write
+into a hole or an unwritten extent there fails with `NoSpace`, also if it needs
+no new entry. `e2fsck` complains about a group without a block bitmap that holds
 tables of another group. `mke2fs` makes no such group, so only the crash tests
 cover it. New inodes have a test, but no call of the writer makes one yet. No
 disk went through a Linux mount, and no real drive lost power. Hosted CI remains

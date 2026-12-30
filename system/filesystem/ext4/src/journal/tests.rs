@@ -429,9 +429,16 @@ fn feature_masks_and_writable_inode_limits_are_checked() {
     let mut disk = Disk::fixture(NOBLE);
     disk.change_super(|sb| sb[0x174] = 7);
     refuse(&mut disk, Refusal::Unsupported);
-    let mut disk = Disk::fixture(NOBLE);
-    disk.change_super(|sb| sb[0x15e..0x160].copy_from_slice(&129_u16.to_le_bytes()));
-    refuse(&mut disk, Refusal::Unsupported);
+
+    // Too large for the record, or no multiple of 4. New inodes get the larger one.
+    for (at, size) in [(0x15e, 129_u16), (0x15e, 132), (0x15e, 34), (0x15c, 34)] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.change_super(|sb| {
+            sb[0x15c..0x160].fill(0);
+            sb[at..at + 2].copy_from_slice(&size.to_le_bytes());
+        });
+        refuse(&mut disk, Refusal::Unsupported);
+    }
 }
 
 #[test]

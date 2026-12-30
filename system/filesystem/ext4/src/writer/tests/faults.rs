@@ -15,7 +15,7 @@ use super::life::{Life, NOTHING};
 use super::recovery::{Checker, Depth};
 use super::std;
 use super::walk::Tree;
-use super::writes::data_volume;
+use super::writes::{data_volume, hidden_volume};
 use crate::InodeId;
 use crate::journal::Refusal;
 
@@ -117,6 +117,29 @@ const WRITES: Mix = Mix {
         Call::ReadBytes("one"),
         Call::Sync(Scope::All),
         Call::Write("one", 0, 2),
+        Call::Unmount,
+    ],
+    from: 1,
+};
+
+/// Files with a whole block of old bytes behind the end.
+const HIDDEN: Mix = Mix {
+    volume: hidden_volume,
+    calls: &[
+        Call::Open,
+        // The new size ends inside that block, and far behind it.
+        Call::Grow("share1", 1),
+        Call::Grow("flat", 17),
+        // Far behind it, and from its middle on.
+        Call::Write("share3", 41, 1),
+        Call::Write("share2", 1, 1),
+        // In front of it, where the tree gets a node.
+        Call::Write("twice", 6, 1),
+        Call::ReadBytes("share1"),
+        Call::ReadBytes("flat"),
+        Call::Sync(Scope::Data),
+        Call::ReadBytes("share3"),
+        Call::ReadBytes("twice"),
         Call::Unmount,
     ],
     from: 1,
@@ -326,6 +349,14 @@ fn one_fault_in(name: &str, mix: Mix) -> Result<usize, String> {
 /// The same for a short mix of writes.
 pub(super) fn one_fault_in_writes(name: &str) -> Result<usize, String> {
     one_fault_in(name, WRITES)
+}
+
+#[test]
+fn every_request_fails_once_with_a_block_behind_the_end() {
+    for name in ["list-1k", "file-4k"] {
+        let disks = one_fault_in(name, HIDDEN).unwrap();
+        std::eprintln!("faults with a block behind the end on {name}: {disks} disks");
+    }
 }
 
 #[test]

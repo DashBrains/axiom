@@ -69,6 +69,10 @@ fn groups() -> Result<(), String> {
     part(Part::Groups)
 }
 
+fn hidden() -> Result<(), String> {
+    part(Part::Hidden)
+}
+
 fn start_zero() -> Result<(), String> {
     let trace = cleanup_at_start_zero("file-1k");
 
@@ -78,7 +82,7 @@ fn start_zero() -> Result<(), String> {
 }
 
 /// Each mistake, with the scenario that must find it.
-const MISTAKES: [(Mistake, Scenario); 72] = [
+const MISTAKES: [(Mistake, Scenario); 74] = [
     (Mistake::NoFlushBeforeCommit, mix),
     (Mistake::NoFlushAfterCommit, mix),
     (Mistake::NoFlushAfterHomes, mix),
@@ -138,6 +142,8 @@ const MISTAKES: [(Mistake, Scenario); 72] = [
     (Mistake::KeepBlocksOfNew, holes),
     (Mistake::DataAfterCommit, holes),
     (Mistake::KeepOldTail, edges),
+    (Mistake::KeepBlockAtEnd, hidden),
+    (Mistake::KeepBlockForNode, hidden),
     (Mistake::ForgetShortTail, edges),
     (Mistake::ZeroTailEarly, edges),
     (Mistake::WriteTailEarly, edges),
@@ -212,6 +218,7 @@ fn the_scenarios_pass_without_a_mistake() {
         rewriting,
         full,
         groups,
+        hidden,
     ] {
         scenario().unwrap();
     }

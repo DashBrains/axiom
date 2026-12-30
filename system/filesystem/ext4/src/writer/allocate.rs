@@ -110,7 +110,8 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// False also at the end of the volume.
     fn may_start_at(&self, block: u64) -> bool {
-        self.space.usable(self.space.group_of(block)) > 0
+        block < self.reader.sb.geometry.block_count
+            && self.space.usable(self.space.group_of(block)) > 0
     }
 
     /// Fills the scratch block with the bitmap of a group. Blocks that wait and
@@ -299,12 +300,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     ) -> Result<u32, WriteError> {
         let geometry = &self.reader.sb.geometry;
         let per_group = geometry.inodes_per_group;
-        // The first group has the inodes with fixed numbers.
-        let reserved = if group == 0 {
-            geometry.first_unreserved_inode - 1
-        } else {
-            0
-        };
+        let reserved = reserved_inodes(geometry.first_unreserved_inode, (group, per_group));
         let wrong_count =
             WriteError::Corrupted(Corruption::Descriptor(descriptor_block(geometry, group)));
         let covered = (per_group / 8) as usize;
@@ -476,6 +472,14 @@ impl<D: BlockWrite> Volume<Live<D>> {
             .and_then(|record| Bytes(record).u32(0x64))
             .ok_or(WriteError::Device)
     }
+}
+
+/// The inodes at the start of a group that have fixed numbers. Small groups can be
+/// full of them.
+pub(super) fn reserved_inodes(first_unreserved: u32, (group, per_group): (u32, u32)) -> u32 {
+    (first_unreserved - 1)
+        .saturating_sub(group * per_group)
+        .min(per_group)
 }
 
 fn clear_flag(raw: &mut [u8], flag: u16) -> Option<()> {

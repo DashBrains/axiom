@@ -482,10 +482,13 @@ fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<Profil
     let features = sb.info.features;
     let geo = &sb.geometry;
     let flex_log = Bytes(home.0).byte(0x174).ok_or(Refusal::Corrupted)?;
+    // At least room for complete times and the creation time.
+    let new_extra = home.le16::<0x15c>().max(home.le16::<0x15e>()).max(32);
     if !writable(features)
         || geo.inode_size < 256
         || (features.incompatible & FLEX_BG != 0 && flex_log > 6)
-        || home.le16::<0x15e>() > geo.inode_size - 128
+        || new_extra > geo.inode_size - 128
+        || !new_extra.is_multiple_of(4)
         || home.le32::<0xe0>() != JOURNAL_INODE
         || home.le32::<0xe4>() != 0
     {
@@ -502,8 +505,7 @@ fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<Profil
             1 << flex_log
         },
         reserved_blocks: reserved,
-        // At least room for complete times and the creation time.
-        new_extra: home.le16::<0x15c>().max(home.le16::<0x15e>()).max(32),
+        new_extra,
     })
 }
 

@@ -43,11 +43,11 @@ pub(crate) enum Reserve {
 /// What a call of [`WritableVolume::write`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteStep {
-    /// It did a part of an earlier shortening, and nothing is written yet. The
-    /// caller repeats the call.
+    /// It freed blocks behind the end, and nothing is written yet. The caller
+    /// repeats the call.
     More,
     /// The file has this many of the bytes, from the first one on. That can be
-    /// fewer than all, but not 0.
+    /// fewer than all, and 0 only if there are none.
     Written(usize),
 }
 
@@ -269,13 +269,19 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(())
     }
 
-    /// The block that the file ends inside, if it has bytes on the disk. Anyone
-    /// can have left old bytes behind the end.
+    /// The block of the end, if it has bytes on the disk. Anyone can have left
+    /// old bytes behind the end. If the file ends exactly in front of a block,
+    /// other tools accept that one too, but no more.
     fn old_tail(&mut self, work: &mut Work<'_>) -> Result<Option<Tail>, WriteError> {
         let size = work.inode.metadata.size;
         let block_size = u64::from(self.reader.sb.geometry.block_size);
         let keep = usize::try_from(size % block_size).map_err(|_| WriteError::Device)?;
-        if keep == 0 || planted(Mistake::KeepOldTail) {
+        let forgotten = if keep == 0 {
+            planted(Mistake::KeepBlockAtEnd)
+        } else {
+            planted(Mistake::KeepOldTail)
+        };
+        if forgotten {
             return Ok(None);
         }
         let logical = size / block_size;
@@ -287,6 +293,28 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.check_data(&(physical..physical + 1), work)?;
 
         Ok(Some(Tail { physical, keep }))
+    }
+
+    /// Frees what lies behind an aligned end if a written block starts there.
+    /// Other tools accept one only while the inode itself has all extents, and a
+    /// new extent can move them to a node. Such a tree is valid after each step,
+    /// so no orphan entry is needed.
+    fn free_block_at_end(&mut self, work: &mut Work<'_>) -> Result<bool, WriteError> {
+        let size = work.inode.metadata.size;
+        let block_size = u64::from(self.reader.sb.geometry.block_size);
+        let depth = work.inode.extent_depth().map_err(WriteError::from_read)?;
+        if depth > 0 || !size.is_multiple_of(block_size) || planted(Mistake::KeepBlockForNode) {
+            return Ok(false);
+        }
+        let end = size / block_size;
+        let position = self.reader.find(end, work)?;
+        if !matches!(position.found, Found::Written(_)) {
+            return Ok(false);
+        }
+
+        self.cut_tree(end, work)?;
+
+        Ok(true)
     }
 
     fn write_run(&mut self, at: &WriteAt<'_>) -> Result<(WriteStep, Changes), WriteError> {
@@ -333,6 +361,10 @@ impl<D: BlockWrite> WritableVolume<D> {
             None
         };
         let position = self.reader.find(first, &mut work)?;
+        let is_new = !matches!(position.found, Found::Written(_));
+        if is_new && first < size / block_size && self.free_block_at_end(&mut work)? {
+            return Ok((WriteStep::More, Changes::Data));
+        }
         let last = end.div_ceil(block_size).min(first + RUN);
         let run = first..match &position.found {
             Found::Written(run) | Found::Unwritten(run) => last.min(run.logical.end),
@@ -370,17 +402,16 @@ impl<D: BlockWrite> WritableVolume<D> {
         let size = work.inode.metadata.size;
         let block_size = u64::from(self.reader.sb.geometry.block_size);
         let mut stop = end.min(run.end * block_size);
-        let grows = stop > size;
         // One block at most needs its old bytes, so that a failed read comes
         // before the first write.
-        if !grows
-            && run.end - run.start > 1
+        if run.end - run.start > 1
             && !at.offset.is_multiple_of(block_size)
             && !stop.is_multiple_of(block_size)
         {
             run.end -= 1;
             stop = run.end * block_size;
         }
+        let grows = stop > size;
         let blocks = physical..physical + (run.end - run.start);
         self.check_data(&blocks, work)?;
         let target = Target {
@@ -594,7 +625,9 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Writes zeros behind the old end of a file.
     fn clear_tail(&mut self, tail: &Tail) -> Result<(), WriteError> {
-        self.load_block(tail.physical)?;
+        if tail.keep > 0 {
+            self.load_block(tail.physical)?;
+        }
         if let Some(behind) = self.scratch.get_mut(tail.keep..) {
             behind.fill(0);
         }
