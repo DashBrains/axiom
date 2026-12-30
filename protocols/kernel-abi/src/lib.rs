@@ -15,6 +15,7 @@ use core::ops::BitOr;
 pub mod arch;
 pub mod memory;
 mod messages;
+pub mod thread;
 pub mod version;
 
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
@@ -567,6 +568,28 @@ pub mod syscall {
     pub const HANDLE_INFO: u64 = PROVISIONAL + 13;
     /// `channel_call(endpoint, request, timeout)`.
     pub const CHANNEL_CALL: u64 = PROVISIONAL + 14;
+    /// `thread_self()`: returns a handle to the calling thread with
+    /// [`crate::thread::RIGHTS`].
+    pub const THREAD_SELF: u64 = PROVISIONAL + 15;
+    /// `thread_create(process, flags)`: creates a thread in the caller's
+    /// process and returns a handle to it with [`crate::thread::RIGHTS`]. It
+    /// runs after `thread_start`, and is gone if its last handle closes before
+    /// that. Both arguments are 0. `OutOfMemory` at the limit of the process
+    /// or of the system, or without a free handle slot.
+    pub const THREAD_CREATE: u64 = PROVISIONAL + 16;
+    /// `thread_start(thread, pointer)`: starts a created thread as the
+    /// `ThreadStart` of the architecture at `pointer` says (the handle needs
+    /// `ADMIN`). `AlreadyExists` if it was started, and `NotFound` if it has
+    /// stopped.
+    pub const THREAD_START: u64 = PROVISIONAL + 17;
+    /// `thread_exit(code)`: ends the calling thread. With the last one, the
+    /// process ends with code 0. Does not return.
+    pub const THREAD_EXIT: u64 = PROVISIONAL + 18;
+    /// `thread_wait(thread, timeout, pointer)`: blocks until the thread has
+    /// stopped and writes a [`crate::thread::ThreadExit`] record (the handle
+    /// needs `READ`). The timeout counts ticks, as in `wait_any`.
+    /// `InvalidArgument` for the calling thread itself.
+    pub const THREAD_WAIT: u64 = PROVISIONAL + 19;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1236,6 +1259,17 @@ mod tests {
                 syscall::CHANNEL_CALL,
             ],
             [73, 74, 75, 76, 77, 78]
+        );
+        assert_eq!(
+            [
+                syscall::THREAD_SELF,
+                syscall::THREAD_CREATE,
+                syscall::THREAD_START,
+                syscall::THREAD_EXIT,
+                syscall::THREAD_WAIT,
+                arch::x86_64::THREAD_SET_POINTER,
+            ],
+            [79, 80, 81, 82, 83, 84]
         );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);

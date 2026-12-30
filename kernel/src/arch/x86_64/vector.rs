@@ -1,4 +1,4 @@
-//! The x87, SSE, and SSE2 state of user threads (I7).
+//! The x87, SSE, and SSE2 state of user threads, and their thread pointer (I7).
 //!
 //! Programs may use these registers. The kernel is built without them, so
 //! they hold the state of the last user thread until the next one is switched
@@ -11,7 +11,8 @@ use core::arch::naked_asm;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use abi::arch::x86_64::MxcsrMask;
+use abi::AxiomError;
+use abi::arch::x86_64::{MxcsrMask, is_thread_pointer};
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags, Efer, EferFlags};
@@ -97,22 +98,32 @@ pub(super) fn mxcsr_mask() -> MxcsrMask {
     MxcsrMask::from_saved(SAVED_MXCSR_MASK.load(Ordering::Relaxed))
 }
 
-/// The registers of a user thread that is not running, as the CPU writes
-/// them. The content is always one that the CPU can load: zeros, the initial
-/// state, or what a save wrote.
+/// The registers of a user thread that is not running, and its thread pointer,
+/// which is the base of `fs`.
 #[repr(C, align(16))]
-pub(crate) struct SaveArea([AtomicU64; AREA_WORDS]);
+pub(crate) struct SaveArea {
+    /// As the CPU writes them. The content is always one that the CPU can load:
+    /// zeros, the initial state, or what a save wrote.
+    registers: [AtomicU64; AREA_WORDS],
+    /// A program changes it only by a call, so it is right here at any time,
+    /// also while the thread runs. A save leaves it alone.
+    thread_pointer: AtomicU64,
+}
 
 impl SaveArea {
     /// An unused area. [`reset`](Self::reset) prepares it for a thread.
     pub(crate) const fn new() -> Self {
-        Self([const { AtomicU64::new(0) }; AREA_WORDS])
+        Self {
+            registers: [const { AtomicU64::new(0) }; AREA_WORDS],
+            thread_pointer: AtomicU64::new(0),
+        }
     }
 
     /// Writes the state in which a new thread starts, over all that an earlier
-    /// thread left.
-    pub(crate) fn reset(&self) {
-        for (index, word) in self.0.iter().enumerate() {
+    /// thread left. The thread pointer has been checked.
+    pub(crate) fn reset(&self, thread_pointer: u64) {
+        self.thread_pointer.store(thread_pointer, Ordering::Relaxed);
+        for (index, word) in self.registers.iter().enumerate() {
             let value = match index {
                 CONTROL_WORD => INITIAL_CONTROL,
                 MXCSR_WORD => INITIAL_MXCSR,
@@ -129,13 +140,13 @@ impl SaveArea {
     ///
     /// Interrupts must be masked, and nothing else may use the area.
     pub(crate) unsafe fn save(&self) {
-        // SAFETY: the area is 512 writable bytes, aligned to 16, that no one
-        // else uses.
-        unsafe { save_registers(self.0.as_ptr().cast_mut()) };
+        // SAFETY: the registers are 512 writable bytes, aligned to 16, that no
+        // one else uses.
+        unsafe { save_registers(self.registers.as_ptr().cast_mut()) };
     }
 
-    /// Loads the registers of the user thread that runs next, and clears its
-    /// segment selectors and the bases of `fs` and `gs`.
+    /// Loads the registers and the thread pointer of the user thread that runs
+    /// next, and clears its segment selectors and the base of `gs`.
     ///
     /// # Safety
     ///
@@ -143,11 +154,32 @@ impl SaveArea {
     /// write the area. The registers of the thread that ran last must be saved
     /// or no longer needed.
     pub(crate) unsafe fn load(&self) {
-        // SAFETY: the area is 512 readable bytes, aligned to 16, with a state
-        // that the CPU accepts (see the type). The kernel uses no register
+        // SAFETY: the registers are 512 readable bytes, aligned to 16, with a
+        // state that the CPU accepts (see the type). The kernel uses no register
         // that this changes.
-        unsafe { load_registers(self.0.as_ptr()) };
-        clear_segments();
+        unsafe { load_registers(self.registers.as_ptr()) };
+        load_segments(self.thread_pointer.load(Ordering::Relaxed));
+    }
+
+    /// Sets the thread pointer of the running thread, here and in the CPU.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a value that is not 0 and not below the end of the
+    /// addresses of a program.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts must be masked, and the area must be that of the running
+    /// thread.
+    pub(crate) unsafe fn set_thread_pointer(&self, value: u64) -> Result<(), AxiomError> {
+        if !is_thread_pointer(value) {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        self.thread_pointer.store(value, Ordering::Relaxed);
+        FsBase::write(VirtAddr::new_truncate(value));
+        Ok(())
     }
 
     /// What the last save or reset wrote.
@@ -155,23 +187,24 @@ impl SaveArea {
     pub(super) fn bytes(&self) -> [u8; AREA_WORDS * 8] {
         let mut bytes = [0; AREA_WORDS * 8];
         let (words, _) = bytes.as_chunks_mut::<8>();
-        for (to, word) in words.iter_mut().zip(&self.0) {
+        for (to, word) in words.iter_mut().zip(&self.registers) {
             *to = word.load(Ordering::Relaxed).to_le_bytes();
         }
         bytes
     }
 
     fn word(&self, index: usize) -> u64 {
-        self.0
+        self.registers
             .get(index)
             .map_or(0, |word| word.load(Ordering::Relaxed))
     }
 }
 
-/// Gives the next program none of the selectors and bases of the last one.
-/// The bases are written after the selectors, because AMD can keep the old
-/// base when 0 is loaded.
-fn clear_segments() {
+/// Gives the next thread its own thread pointer, and none of the selectors and
+/// bases of the last one. The bases are written after the selectors, because
+/// loading a selector can clear the base, and AMD can keep the old base when 0
+/// is loaded.
+fn load_segments(thread_pointer: u64) {
     // SAFETY: 64-bit code does not use the segment in `ds`.
     unsafe { DS::set_reg(SegmentSelector::NULL) };
 
@@ -184,7 +217,8 @@ fn clear_segments() {
     // SAFETY: the kernel has no address relative to `gs`.
     unsafe { GS::set_reg(SegmentSelector::NULL) };
 
-    FsBase::write(VirtAddr::zero());
+    // Below the end of the addresses of a program, so nothing is cut off.
+    FsBase::write(VirtAddr::new_truncate(thread_pointer));
     GsBase::write(VirtAddr::zero());
 }
 

@@ -32,7 +32,7 @@ A client matches both the id and operation. It chooses ids from 1 to
 channel. It discards replies to abandoned requests and closes their
 handles. If every id is in use, it reconnects. Services copy every
 nonzero id, including the range reserved for kernel-originated calls,
-without checking its range or looking for duplicates. ABI 1.6 uses
+without checking its range or looking for duplicates. Since ABI 1.6 the kernel uses
 0x8000 through 0xFFFF for `channel_call`. It restores the client's
 original ID on delivery. An ID does not make a request safe to repeat.
 [Handles and messages](0046-handles-and-messages.md#channel_call)
@@ -219,7 +219,7 @@ one-byte stream tag keeps the full data payload in 256 bytes.
 A header with a four-byte id would cut the name to 248 bytes under the
 same limit. A per-message version would cut the stream payload to 254.
 Omitting a HELLO response saves one exchange but loses the distinction
-between acceptance, refusal, and service death. ABI 1.6 uses the same
+between acceptance, refusal, and service death. ABI 1.6 and later use the same
 two-byte ID field for kernel reply matching.
 [Kernel ABI transition](0033-kernel-abi-transition.md)
 

@@ -74,7 +74,7 @@ impl OwnedHandle {
         Ok(channel::WaitEntry::new(self.live()?, condition))
     }
 
-    fn live(&self) -> Result<Handle, AxiomError> {
+    pub(crate) fn live(&self) -> Result<Handle, AxiomError> {
         self.handle.ok_or(AxiomError::InvalidHandle)
     }
 }

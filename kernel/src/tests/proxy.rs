@@ -5,6 +5,9 @@
 //!
 //! The kernel test writes the request and bumps the request sequence, then
 //! lets user threads run until the proxy reports the same sequence done.
+//!
+//! A proxy can start more threads ([`Proxy::sibling`]). Each runs the same
+//! program with a mailbox of its own.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(
@@ -15,10 +18,17 @@
 use abi::version::{LEGACY, Version};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 
+#[cfg(feature = "proxy-siblings")]
+use crate::arch::testing::programs;
 use crate::arch::testing::programs::Program;
+#[cfg(feature = "proxy-siblings")]
+use crate::arch::user::ThreadStart;
 use crate::memory::{self, Pages};
+use crate::process;
 #[cfg(feature = "user-page-hooks")]
 use crate::process::UserReturn;
+#[cfg(feature = "proxy-siblings")]
+use crate::process::usermode::CODE_BASE;
 use crate::process::usermode::UserContext;
 use crate::scheduler;
 
@@ -46,13 +56,165 @@ const READ_BEFORE: u64 = 10;
 const READ_AFTER: u64 = 11;
 #[cfg(feature = "user-page-hooks")]
 const FOUND: u64 = 12;
+#[cfg(any(
+    feature = "test-shm-negative",
+    feature = "test-msg",
+    feature = "test-threads"
+))]
+const WRITE_AFTER: u64 = 13;
 #[cfg(feature = "test-shm")]
 const BUSY_SENDS: u64 = 14;
 
+/// How a thread enters `program`, on a stack that it hardly uses.
+#[cfg(feature = "proxy-siblings")]
+pub(super) fn start_of(program: Program, args: [u64; 2]) -> ThreadStart {
+    ThreadStart {
+        entry: CODE_BASE + programs::offset(program),
+        stack: DATA,
+        args,
+        ..ThreadStart::default()
+    }
+}
+
+/// Threads of a proxy that have a mailbox.
+#[cfg(feature = "proxy-siblings")]
+const MAILBOXES: u64 = 16;
+/// Each mailbox has a part of the mailbox page. The second half of the first one
+/// is for the record that starts a thread.
+#[cfg(feature = "proxy-siblings")]
+const MAILBOX_SIZE: u64 = 256;
+#[cfg(feature = "proxy-siblings")]
+const START_RECORD: u64 = 128;
+
+/// One thread that makes the calls in its mailbox.
+struct Caller {
+    /// The address space of its process.
+    root: u64,
+    mailbox: u64,
+    sequence: u64,
+}
+
+impl Caller {
+    fn word(&self, index: u64) -> u64 {
+        let mut value = [0u8; 8];
+        read(self.root, (self.mailbox + index * 8, &mut value));
+        u64::from_le_bytes(value)
+    }
+
+    fn set_word(&self, index: u64, value: u64) {
+        write(self.root, (self.mailbox + index * 8, &value.to_le_bytes()));
+    }
+
+    fn post(&mut self, number: u64, args: [u64; 5]) {
+        self.sequence += 1;
+        self.set_word(NUMBER, number);
+        for (index, arg) in (ARGS..).zip(args) {
+            self.set_word(index, arg);
+        }
+        self.set_word(REQUEST, self.sequence);
+    }
+
+    /// The sixth argument goes into r9.
+    #[cfg(any(
+        feature = "test-msg",
+        feature = "test-msg-negative",
+        feature = "test-msg-call",
+        feature = "test-threads"
+    ))]
+    fn post_six(&mut self, number: u64, args: [u64; 6]) {
+        let [a, b, c, d, e, f] = args;
+        self.set_word(15, f);
+        self.post(number, [a, b, c, d, e]);
+    }
+
+    fn is_done(&self) -> bool {
+        self.word(DONE) == self.sequence
+    }
+
+    /// Runs the user threads until the posted call has returned.
+    fn finish(&self, process: Handle) -> Result<u64, AxiomError> {
+        while !self.is_done() {
+            if let Ok(Some(result)) = process::try_wait(process) {
+                panic!("the syscall proxy stopped: {result:?}");
+            }
+            scheduler::kernel_yield();
+        }
+        match self.word(RAX) {
+            syscall::STATUS_OK => Ok(self.word(RDX)),
+            status => Err(u32::try_from(status)
+                .ok()
+                .and_then(AxiomError::from_code)
+                .expect("a known error code")),
+        }
+    }
+}
+
+/// Another thread of a proxy, which makes calls beside the first one.
+#[cfg(feature = "proxy-siblings")]
+pub(super) struct Sibling {
+    caller: Caller,
+    process: Handle,
+    /// The handle to it in the table of the proxy.
+    pub(super) thread: Handle,
+    /// Its scheduler slot.
+    pub(super) slot: usize,
+}
+
+#[cfg(feature = "proxy-siblings")]
+impl Sibling {
+    /// As [`Proxy::post`].
+    pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
+        self.caller.post(number, args);
+    }
+
+    /// As [`Proxy::post_six`].
+    #[cfg(feature = "test-threads")]
+    pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
+        self.caller.post_six(number, args);
+    }
+
+    /// As [`Proxy::is_done`].
+    pub(super) fn is_done(&self) -> bool {
+        self.caller.is_done()
+    }
+
+    /// As [`Proxy::finish`].
+    pub(super) fn finish(&mut self) -> Result<u64, AxiomError> {
+        self.caller.finish(self.process)
+    }
+
+    /// As [`Proxy::read_around`].
+    #[cfg(feature = "test-threads")]
+    pub(super) fn read_around(&mut self, before: u64, after: u64) {
+        self.caller.set_word(READ_BEFORE, before);
+        self.caller.set_word(READ_AFTER, after);
+    }
+
+    /// As [`Proxy::found`].
+    #[cfg(feature = "test-threads")]
+    pub(super) fn found(&self) -> u64 {
+        self.caller.word(FOUND)
+    }
+
+    /// As [`Proxy::write_after`].
+    #[cfg(feature = "test-threads")]
+    pub(super) fn write_after(&mut self, address: u64) {
+        self.caller.set_word(WRITE_AFTER, address);
+    }
+
+    /// As [`Proxy::call`].
+    pub(super) fn call(&mut self, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+        self.post(number, args);
+        self.finish()
+    }
+}
+
 pub(super) struct Proxy {
     context: UserContext,
-    root: u64,
-    sequence: u64,
+    first: Caller,
+    /// The number of the last sibling.
+    #[cfg(feature = "proxy-siblings")]
+    siblings: u64,
 }
 
 impl Proxy {
@@ -97,21 +259,62 @@ impl Proxy {
         (
             Self {
                 context,
-                root,
-                sequence: 0,
+                first: Caller {
+                    root,
+                    mailbox: MAILBOX,
+                    sequence: 0,
+                },
+                #[cfg(feature = "proxy-siblings")]
+                siblings: 0,
             },
             handles,
         )
     }
 
-    fn word(&self, index: u64) -> u64 {
-        let mut value = [0u8; 8];
-        self.read(MAILBOX + index * 8, &mut value);
-        u64::from_le_bytes(value)
+    /// Creates another thread. The program must be one for this ABI version.
+    #[cfg(feature = "proxy-siblings")]
+    pub(super) fn create_thread(&mut self) -> Result<Handle, AxiomError> {
+        self.call(syscall::THREAD_CREATE, [0; 5]).map(handle_from)
     }
 
-    fn set_word(&mut self, index: u64, value: u64) {
-        self.write(MAILBOX + index * 8, &value.to_le_bytes());
+    /// The arguments of a `thread_start` with `start`, which is now in memory.
+    #[cfg(feature = "proxy-siblings")]
+    pub(super) fn start_args(&mut self, thread: Handle, start: &ThreadStart) -> [u64; 5] {
+        let record = MAILBOX + START_RECORD;
+        self.write(record, &start.encode());
+        [raw(thread), record, 0, 0, 0]
+    }
+
+    /// Starts another thread that makes calls. The mailbox is that of the one
+    /// 15 threads ago, which must be gone.
+    #[cfg(feature = "proxy-siblings")]
+    pub(super) fn sibling(&mut self) -> Sibling {
+        let thread = self.create_thread().expect("thread_create");
+        self.siblings = self.siblings % (MAILBOXES - 1) + 1;
+        let caller = Caller {
+            root: self.first.root,
+            mailbox: MAILBOX + self.siblings * MAILBOX_SIZE,
+            sequence: 0,
+        };
+        self.write(caller.mailbox, &alloc::vec![0; to_usize(MAILBOX_SIZE)]);
+        let slot = self.slot_behind(thread);
+
+        let start = start_of(Program::Proxy, [caller.mailbox, 0]);
+        let args = self.start_args(thread, &start);
+        self.call(syscall::THREAD_START, args)
+            .expect("thread_start");
+        Sibling {
+            caller,
+            process: self.context.handle(),
+            thread,
+            slot,
+        }
+    }
+
+    /// The scheduler slot of the thread behind `thread`.
+    #[cfg(feature = "proxy-siblings")]
+    pub(super) fn slot_behind(&self, thread: Handle) -> usize {
+        process::slot_behind(self.context.handle(), thread).expect("its slot")
     }
 
     /// Makes syscall `number` with up to five arguments from ring 3.
@@ -124,7 +327,8 @@ impl Proxy {
     #[cfg(any(
         feature = "test-msg",
         feature = "test-msg-negative",
-        feature = "test-msg-call"
+        feature = "test-msg-call",
+        feature = "test-threads"
     ))]
     pub(super) fn call_six(&mut self, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         self.post_six(number, args);
@@ -135,26 +339,20 @@ impl Proxy {
     #[cfg(any(
         feature = "test-msg",
         feature = "test-msg-negative",
-        feature = "test-msg-call"
+        feature = "test-msg-call",
+        feature = "test-threads"
     ))]
     pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
-        let [a, b, c, d, e, f] = args;
-        self.set_word(15, f);
-        self.post(number, [a, b, c, d, e]);
+        self.first.post_six(number, args);
     }
 
     /// Posts syscall `number` without waiting for it (it may block); the
     /// next `finish` waits for its result.
     pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
-        self.sequence += 1;
-        self.set_word(NUMBER, number);
-        for (index, arg) in (ARGS..).zip(args) {
-            self.set_word(index, arg);
-        }
-        self.set_word(REQUEST, self.sequence);
+        self.first.post(number, args);
     }
 
-    /// The proxy process's scheduler slot.
+    /// The scheduler slot of the first thread.
     pub(super) fn slot(&self) -> usize {
         self.context.slot().expect("proxy slot")
     }
@@ -174,7 +372,7 @@ impl Proxy {
     pub(super) fn space(&self) -> super::hooks::Space {
         super::hooks::Space {
             id: self.context.space().expect("proxy address space"),
-            root: self.root,
+            root: self.first.root,
         }
     }
 
@@ -182,14 +380,14 @@ impl Proxy {
     /// `after` right after it, from ring 3. 0 reads nothing.
     #[cfg(feature = "user-page-hooks")]
     pub(super) fn read_around(&mut self, before: u64, after: u64) {
-        self.set_word(READ_BEFORE, before);
-        self.set_word(READ_AFTER, after);
+        self.first.set_word(READ_BEFORE, before);
+        self.first.set_word(READ_AFTER, after);
     }
 
     /// What the read after the last call found.
     #[cfg(feature = "user-page-hooks")]
     pub(super) fn found(&self) -> u64 {
-        self.word(FOUND)
+        self.first.word(FOUND)
     }
 
     /// How the proxy ended, once it has.
@@ -201,7 +399,7 @@ impl Proxy {
     /// Whether the posted syscall has returned.
     #[cfg(feature = "user-page-hooks")]
     pub(super) fn is_done(&self) -> bool {
-        self.word(DONE) == self.sequence
+        self.first.is_done()
     }
 
     /// Waits for the posted syscall's result, and looks for it before each turn
@@ -219,49 +417,17 @@ impl Proxy {
 
     /// Waits for the posted syscall's result.
     pub(super) fn finish(&mut self) -> Result<u64, AxiomError> {
-        while self.word(DONE) != self.sequence {
-            if let Ok(Some(result)) = self.context.try_wait() {
-                panic!("the syscall proxy stopped: {result:?}");
-            }
-            scheduler::kernel_yield();
-        }
-        match self.word(RAX) {
-            syscall::STATUS_OK => Ok(self.word(RDX)),
-            status => Err(u32::try_from(status)
-                .ok()
-                .and_then(AxiomError::from_code)
-                .expect("a known error code")),
-        }
+        self.first.finish(self.context.handle())
     }
 
     /// Copies `bytes` into the proxy's memory at `virt` (any page span).
-    pub(super) fn write(&mut self, mut virt: u64, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let within = page_offset(virt);
-            let take = bytes.len().min(to_usize(user::PAGE_SIZE) - within);
-            let (now, rest) = bytes.split_at(take);
-            memory::with_user_page(self.root, virt, |page| {
-                page[within..within + take].copy_from_slice(now);
-            })
-            .expect("proxy page mapped");
-            virt += take as u64;
-            bytes = rest;
-        }
+    pub(super) fn write(&mut self, virt: u64, bytes: &[u8]) {
+        write(self.first.root, (virt, bytes));
     }
 
     /// Copies the proxy's memory at `virt` into `out`.
-    pub(super) fn read(&self, mut virt: u64, mut out: &mut [u8]) {
-        while !out.is_empty() {
-            let within = page_offset(virt);
-            let take = out.len().min(to_usize(user::PAGE_SIZE) - within);
-            let (now, rest) = out.split_at_mut(take);
-            memory::with_user_page(self.root, virt, |page| {
-                now.copy_from_slice(&page[within..within + take]);
-            })
-            .expect("proxy page mapped");
-            virt += take as u64;
-            out = rest;
-        }
+    pub(super) fn read(&self, virt: u64, out: &mut [u8]) {
+        read(self.first.root, (virt, out));
     }
 
     /// Stores `path` in slot `at` and returns its pointer and length.
@@ -313,7 +479,7 @@ impl Proxy {
         &self,
         child: Handle,
     ) -> Result<(alloc::vec::Vec<(abi::ObjectKind, Rights)>, usize), AxiomError> {
-        crate::process::child_grants(self.context.handle(), child)
+        process::child_grants(self.context.handle(), child)
     }
 
     // Typed wrappers for the file syscalls.
@@ -501,20 +667,20 @@ impl Proxy {
     #[cfg(feature = "test-shm")]
     pub(super) fn flood(&mut self, endpoint: Handle, message: (&[u8], &[(Handle, Rights)])) {
         let args = self.send_args(endpoint, message);
-        self.set_word(BUSY_SENDS, 1);
+        self.first.set_word(BUSY_SENDS, 1);
         self.post(syscall::SEND, args);
     }
 
     /// How often the busy sender filled its request queue.
     #[cfg(feature = "test-shm")]
     pub(super) fn busy_sends(&self) -> u64 {
-        self.word(BUSY_SENDS).saturating_sub(1)
+        self.first.word(BUSY_SENDS).saturating_sub(1)
     }
 
     /// Posts a store of one byte to `address` after the next system call.
     #[cfg(any(feature = "test-shm-negative", feature = "test-msg"))]
     pub(super) fn write_after(&mut self, address: u64) {
-        self.set_word(13, address);
+        self.first.set_word(WRITE_AFTER, address);
     }
 
     /// The arguments of a `receive` into `DATA` (bytes) and `PATH_B`
@@ -641,6 +807,36 @@ impl Proxy {
             [raw(dir), from_pointer, from_length, to_pointer, to_length],
         )
         .map(|_| ())
+    }
+}
+
+/// Copies `bytes` to `virt` in the address space `root`.
+fn write(root: u64, (mut virt, mut bytes): (u64, &[u8])) {
+    while !bytes.is_empty() {
+        let within = page_offset(virt);
+        let take = bytes.len().min(to_usize(user::PAGE_SIZE) - within);
+        let (now, rest) = bytes.split_at(take);
+        memory::with_user_page(root, virt, |page| {
+            page[within..within + take].copy_from_slice(now);
+        })
+        .expect("proxy page mapped");
+        virt += take as u64;
+        bytes = rest;
+    }
+}
+
+/// Copies the memory at `virt` in the address space `root` into `out`.
+fn read(root: u64, (mut virt, mut out): (u64, &mut [u8])) {
+    while !out.is_empty() {
+        let within = page_offset(virt);
+        let take = out.len().min(to_usize(user::PAGE_SIZE) - within);
+        let (now, rest) = out.split_at_mut(take);
+        memory::with_user_page(root, virt, |page| {
+            now.copy_from_slice(&page[within..within + take]);
+        })
+        .expect("proxy page mapped");
+        virt += take as u64;
+        out = rest;
     }
 }
 

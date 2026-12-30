@@ -58,6 +58,8 @@ const WRITE: u64 = Rights::WRITE.bits() as u64;
 const DATA_2: u64 = DATA + user::PAGE_SIZE;
 /// The page of both path slots.
 const PATHS: u64 = PATH_A;
+/// A deadline that a test does not wait for.
+const FAR: u64 = 1 << 20;
 /// Ticks to give a call before a check fails.
 const PATIENCE: u64 = 2_000;
 /// Printed by a console `write` that first fails and then waits. The harness
@@ -109,22 +111,28 @@ fn yield_until(mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Posts `wait_any` or `channel_wait` with one absent record at `DATA`, and
-/// returns the deadline of its wait. On a slow host the call can be over before
-/// the test sees it wait. Then it is made again with more time.
+/// returns the deadline of its wait. No preparation reaches it, however slow the
+/// host is. The test moves the clock on to it.
 fn post_timed(proxy: &mut Proxy, number: u64) -> Option<u64> {
-    for timeout in [10, 40, 160, 640] {
-        proxy.post(number, [DATA, 1, timeout, 0, 0]);
-        while !proxy.is_done() {
-            if let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(proxy.slot())
-                && clock::ticks() + timeout / 2 < deadline
-            {
-                return Some(deadline);
-            }
-            scheduler::kernel_yield();
-        }
-        assert_eq!(proxy.finish(), Err(AxiomError::TimedOut));
+    proxy.post(number, [DATA, 1, FAR, 0, 0]);
+    let mut found = None;
+    yield_until(|| {
+        found = timed_wait(proxy);
+        found.is_some()
+    });
+    found
+}
+
+/// The deadline of the page wait that the call is in.
+fn timed_wait(proxy: &Proxy) -> Option<u64> {
+    match scheduler::state(proxy.slot()) {
+        ThreadState::Blocked(Block::PageUntil(deadline)) => Some(deadline),
+        ThreadState::Free
+        | ThreadState::Runnable
+        | ThreadState::Running
+        | ThreadState::Blocked(_)
+        | ThreadState::Stopped(_) => None,
     }
-    None
 }
 
 /// The proxy, its address space, and what the test does to them.
@@ -707,13 +715,13 @@ fn channel_wait_deadline(b: &mut Bench) {
     let space = p.space();
     space.change(DATA, PageChange::Leave);
     let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
-    pass(deadline.expect("channel_wait waits for its absent entries"));
+    clock::advance_to(deadline.expect("channel_wait waits for its absent entries"));
     b.is(
         "channel_wait times out on its absent entry page",
         (p.finish(), Err(AxiomError::TimedOut)),
     );
     let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
-    pass(deadline.expect("channel_wait waits again"));
+    clock::advance_to(deadline.expect("channel_wait waits again"));
     space.unmap(DATA);
     b.is(
         "an unmap of its entries at the deadline is InvalidArgument",
@@ -736,14 +744,6 @@ fn channel_wait_deadline(b: &mut Bench) {
     );
 }
 
-/// Waits for the tick `deadline`. The kernel thread is not preempted, so no
-/// program runs meanwhile.
-fn pass(deadline: u64) {
-    while clock::ticks() < deadline {
-        core::hint::spin_loop();
-    }
-}
-
 /// Events around the deadline of a wait. The kernel thread is not preempted,
 /// so the waiting thread runs only when the test lets it.
 fn late_events(b: &mut Bench) {
@@ -753,7 +753,7 @@ fn late_events(b: &mut Bench) {
 
     b.change(DATA, PageChange::Leave);
     let deadline = b.post_timed("a call with a deadline waits");
-    pass(deadline);
+    clock::advance_to(deadline);
     b.change(DATA, PageChange::Arrive);
     b.finish(
         "a page that arrives after the deadline is too late",
@@ -763,13 +763,13 @@ fn late_events(b: &mut Bench) {
     b.change(DATA, PageChange::Leave);
     let deadline = b.post_timed("it waits again");
     b.refuse();
-    pass(deadline);
+    clock::advance_to(deadline);
     b.finish(
         "a refusal before the deadline stays",
         Err(AxiomError::PageUnavailable),
     );
     let deadline = b.post_timed("also this one waits");
-    pass(deadline);
+    clock::advance_to(deadline);
     b.refuse();
     b.finish(
         "a refusal after the deadline is TimedOut",
@@ -777,7 +777,7 @@ fn late_events(b: &mut Bench) {
     );
     let space = b.space;
     arm(1, move || {
-        pass(clock::ticks() + 4);
+        clock::advance_to(clock::ticks() + 4);
         space.refuse();
     });
     let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 3, 0, 0]);
@@ -786,22 +786,19 @@ fn late_events(b: &mut Bench) {
         (result, Err(AxiomError::TimedOut)),
     );
 
-    b.post_timed("and once more");
-    let limit = clock::ticks() + PATIENCE;
-    while !b.proxy.is_done() && clock::ticks() < limit {
-        b.space.wake();
-        scheduler::kernel_yield();
-    }
+    let deadline = b.post_timed("and once more");
+    let again = (0..3).all(|_| b.waits_again_after(|b| b.space.wake()));
     b.is(
         "wakes for other pages do not extend the deadline",
-        (b.proxy.is_done(), true),
+        ((again, timed_wait(&b.proxy)), (true, Some(deadline))),
     );
+    clock::advance_to(deadline);
     b.finish("which ends the call", Err(AxiomError::TimedOut));
 
     // The waiting thread does not run between these events.
     let deadline = b.post_timed("and a last time");
     b.space.wake();
-    pass(deadline);
+    clock::advance_to(deadline);
     b.change(DATA, PageChange::Arrive);
     b.finish(
         "a wake for another page does not let a late page win",
@@ -818,7 +815,7 @@ fn late_events(b: &mut Bench) {
 fn checks_first(b: &mut Bench, root: Handle) {
     b.change(DATA, PageChange::Leave);
     let deadline = b.post_timed("a call waits for its array");
-    pass(deadline);
+    clock::advance_to(deadline);
     b.unmap(DATA);
     b.finish(
         "an unmap at the deadline is InvalidArgument",
@@ -828,7 +825,7 @@ fn checks_first(b: &mut Bench, root: Handle) {
 
     b.change(DATA, PageChange::Leave);
     let deadline = b.post_timed("it waits for the new page");
-    pass(deadline);
+    clock::advance_to(deadline);
     let range = (DATA, user::PAGE_SIZE);
     let protect = |b: &Bench, permissions| {
         b.space

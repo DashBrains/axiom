@@ -1,5 +1,6 @@
-//! The stored vector state of an x86-64 thread. No call takes or returns it
-//! yet, and it is provisional.
+//! What starts an x86-64 thread, its thread pointer, and its stored vector
+//! state. All of it is provisional, and no call takes or returns the vector
+//! state yet.
 //!
 //! What the CPU saves is not fit to hand out: its layout has fields that the
 //! CPU may leave as they were, and on AMD some of them keep values of an
@@ -10,7 +11,12 @@
 
 use core::mem::offset_of;
 
-use crate::AxiomError;
+use crate::{AxiomError, syscall, user};
+
+/// `thread_set_pointer(value)`: sets the thread pointer of the calling thread,
+/// which is the base of `fs`. The value is 0 or below [`user::WINDOW_END`], and
+/// otherwise the call is `InvalidArgument`.
+pub const THREAD_SET_POINTER: u64 = syscall::PROVISIONAL + 20;
 
 /// Size of the image, which has the offsets of `FXSAVE64`.
 pub const IMAGE_SIZE: usize = 512;
@@ -20,6 +26,90 @@ pub const FORMAT_FXSAVE: u32 = 1;
 pub const COMPONENT_X87: u64 = 1 << 0;
 /// [`VectorState::components`]: the XMM registers and `MXCSR`.
 pub const COMPONENT_SSE: u64 = 1 << 1;
+
+/// Whether a thread can have this thread pointer. It need not name memory.
+pub const fn is_thread_pointer(value: u64) -> bool {
+    value < user::WINDOW_END
+}
+
+/// How `thread_start` enters a thread. The other general registers are 0, and
+/// there is no return address.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ThreadStart {
+    /// The first instruction.
+    pub entry: u64,
+    /// `rsp`, a multiple of 16 above the lowest address. It can be the end of
+    /// the range itself.
+    pub stack: u64,
+    /// As for [`THREAD_SET_POINTER`].
+    pub thread_pointer: u64,
+    /// `rdi` and `rsi`.
+    pub args: [u64; 2],
+    /// 0.
+    pub flags: u32,
+    /// 0.
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<ThreadStart>() == ThreadStart::SIZE);
+
+impl ThreadStart {
+    pub const SIZE: usize = 48;
+
+    /// Checks every field. The program supplies the stack, so only its number
+    /// is checked.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a value that is not accepted.
+    pub const fn check(&self) -> Result<(), AxiomError> {
+        let has_entry = user::WINDOW_START <= self.entry && self.entry < user::WINDOW_END;
+        let has_stack = self.stack.is_multiple_of(16)
+            && user::WINDOW_START < self.stack
+            && self.stack <= user::WINDOW_END;
+        let is_accepted = has_entry
+            && has_stack
+            && is_thread_pointer(self.thread_pointer)
+            && self.flags == 0
+            && self.reserved == 0;
+
+        if is_accepted {
+            Ok(())
+        } else {
+            Err(AxiomError::InvalidArgument)
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let [first, second] = self.args;
+        let words = [self.entry, self.stack, self.thread_pointer, first, second];
+
+        let mut bytes = [0; Self::SIZE];
+        let (slots, _) = bytes.as_chunks_mut::<8>();
+        for (slot, word) in slots.iter_mut().zip(words) {
+            *slot = word.to_le_bytes();
+        }
+        bytes[40..44].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[44..].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes
+    }
+
+    /// The record in `bytes`, which need no alignment. Nothing is checked.
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        Self {
+            entry: long(bytes, offset_of!(Self, entry)),
+            stack: long(bytes, offset_of!(Self, stack)),
+            thread_pointer: long(bytes, offset_of!(Self, thread_pointer)),
+            args: [
+                long(bytes, offset_of!(Self, args)),
+                long(bytes, offset_of!(Self, args) + 8),
+            ],
+            flags: word(bytes, offset_of!(Self, flags)),
+            reserved: word(bytes, offset_of!(Self, reserved)),
+        }
+    }
+}
 
 /// The x87 error masks, bits 0 to 5 of the control word. The status word has
 /// the error flags at the same bits.

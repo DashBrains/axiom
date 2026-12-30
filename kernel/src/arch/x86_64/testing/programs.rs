@@ -2,8 +2,11 @@
 //! is an assembly symbol. Real programs are loaded from the boot archive.
 
 use abi::AxiomError;
+use abi::arch::x86_64::THREAD_SET_POINTER;
 use abi::channel::MAX_BYTES;
-use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, RECEIVE, SEND, SLEEP, WAIT_ANY, WRITE, YIELD};
+use abi::syscall::{
+    CLOSE, DUPLICATE, EXIT, READ, RECEIVE, SEND, SLEEP, THREAD_EXIT, WAIT_ANY, WRITE, YIELD,
+};
 
 core::arch::global_asm!(
     ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -382,6 +385,75 @@ core::arch::global_asm!(
     "int 0x80",
     "ud2",
     ".endif",
+    ".if {thread_fixture}",
+    // arrive(record, value): stores what the thread starts with, and leaves.
+    // Words: 0 rsi, 1 rsp, 2 rflags, 3 the other registers, 4 the word at
+    // the thread pointer.
+    ".global axiom_user_arrive",
+    "axiom_user_arrive:",
+    "mov [rdi], rsi",
+    "mov [rdi + 8], rsp",
+    "pushfq",
+    "pop qword ptr [rdi + 16]",
+    ".irp register, rbx, rcx, rdx, rbp, r8, r9, r10, r11, r12, r13, r14, r15",
+    "or rax, \\register",
+    ".endr",
+    "mov [rdi + 24], rax",
+    "mov rax, fs:[0]",
+    "mov [rdi + 32], rax",
+    "xor edi, edi",
+    "mov eax, {thread_exit}",
+    "int 0x80",
+    "ud2",
+    // pointer(own, end): the thread pointer is `own`, and the word there too.
+    // Compares it until the word at `end` is not 0. Then it sets the pointer in
+    // word 3 of `own`, and one that is refused, and leaves with 0 if that was
+    // all as it should be. Words of `own`: 1 rounds, 2 whether to yield in each
+    // round, 3 the next pointer, 4 the word there directly after the call, 5
+    // after a yield, 6 after the refused call, 7 the status of that one.
+    ".global axiom_user_pointer",
+    "axiom_user_pointer:",
+    "mov rbx, rdi",
+    "mov r12, rsi",
+    ".Lkeep_pointer:",
+    "cmp fs:[0], rbx",
+    "jne .Lother_pointer",
+    "inc qword ptr [rbx + 8]",
+    "cmp qword ptr [r12], 0",
+    "jne .Lnext_pointer",
+    "cmp qword ptr [rbx + 16], 0",
+    "je .Lkeep_pointer",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "jmp .Lkeep_pointer",
+    ".Lnext_pointer:",
+    "mov rdi, [rbx + 24]",
+    "mov eax, {set_pointer}",
+    "int 0x80",
+    "mov rcx, fs:[0]",
+    "mov [rbx + 32], rcx",
+    "mov edi, eax",
+    "mov eax, {yield_}",
+    "int 0x80",
+    "mov rcx, fs:[0]",
+    "mov [rbx + 40], rcx",
+    "test edi, edi",
+    "jnz .Lpointer_exit",
+    "mov rdi, -1",
+    "mov eax, {set_pointer}",
+    "int 0x80",
+    "mov [rbx + 56], rax",
+    "mov rcx, fs:[0]",
+    "mov [rbx + 48], rcx",
+    "xor edi, edi",
+    ".Lpointer_exit:",
+    "mov eax, {thread_exit}",
+    "int 0x80",
+    "ud2",
+    ".Lother_pointer:",
+    "mov edi, 1",
+    "jmp .Lpointer_exit",
+    ".endif",
     // proxy(mailbox): runs syscalls on request (test kernels drive it).
     // Mailbox words: 0 request sequence (written by the kernel), 1 done
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
@@ -490,6 +562,9 @@ core::arch::global_asm!(
     read = const READ,
     sleep = const SLEEP,
     yield_ = const YIELD,
+    thread_fixture = const cfg!(feature = "test-threads") as u8,
+    thread_exit = const THREAD_EXIT,
+    set_pointer = const THREAD_SET_POINTER,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
     send = const SEND,
@@ -534,6 +609,12 @@ unsafe extern "C" {
     static axiom_user_pending: u8;
     static axiom_user_selectors: u8;
     static axiom_user_read_selectors: u8;
+}
+
+#[cfg(feature = "test-threads")]
+unsafe extern "C" {
+    static axiom_user_arrive: u8;
+    static axiom_user_pointer: u8;
 }
 
 /// An entry point in the program image.
@@ -591,6 +672,13 @@ pub(crate) enum Program {
     /// Exits with the selectors it starts with.
     #[cfg(feature = "test-fpu-preempt")]
     ReadSelectors,
+    /// `arrive(record, value)`: stores the registers it starts with.
+    #[cfg(feature = "test-threads")]
+    Arrive,
+    /// `pointer(own, end)`: keeps its thread pointer until told to end, and
+    /// then sets another one.
+    #[cfg(feature = "test-threads")]
+    Pointer,
     /// `proxy(mailbox)`: makes the syscalls the kernel posts to the
     /// mailbox page, forever.
     Proxy,
@@ -643,6 +731,10 @@ pub(crate) fn offset(program: Program) -> u64 {
         Program::Selectors => &raw const axiom_user_selectors,
         #[cfg(feature = "test-fpu-preempt")]
         Program::ReadSelectors => &raw const axiom_user_read_selectors,
+        #[cfg(feature = "test-threads")]
+        Program::Arrive => &raw const axiom_user_arrive,
+        #[cfg(feature = "test-threads")]
+        Program::Pointer => &raw const axiom_user_pointer,
         Program::Proxy => &raw const axiom_user_proxy,
         Program::Load => &raw const axiom_user_load,
         Program::Store => &raw const axiom_user_store,

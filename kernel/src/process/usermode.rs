@@ -48,8 +48,9 @@ pub(crate) const STACK_REGION: (u64, u64) = abi::process::STACK_REGION;
 const KERNEL_STACK_BASE: u64 = KERNEL_MANAGED_START + 0x4000_0000;
 const KERNEL_STACK_STRIDE: u64 = 0x1_0000;
 const KERNEL_STACK_PAGES: u64 = 4;
-/// Threads that can exist at once (one kernel stack each).
-pub(crate) const KERNEL_STACK_SLOTS: usize = 8;
+/// User threads that can exist at once, created and live. Each has one kernel
+/// stack, and all of them are mapped at boot (P6).
+pub(crate) const KERNEL_STACK_SLOTS: usize = 32;
 
 /// The kernel stack slots in use. The lock is taken alone or after `OBJECTS`,
 /// and nothing is taken after it.
@@ -96,6 +97,50 @@ pub(crate) fn free_kernel_stack(slot: usize) {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_stacks_in_use() -> u32 {
     KERNEL_STACKS_USED.lock().len()
+}
+
+/// Kernel stack slots that a test takes away from the threads, so that few are
+/// free.
+#[cfg(any(
+    feature = "test-spawn",
+    feature = "test-services",
+    feature = "thread-hooks"
+))]
+pub(crate) struct TakenStacks(ThreadSet);
+
+#[cfg(any(
+    feature = "test-spawn",
+    feature = "test-services",
+    feature = "thread-hooks"
+))]
+impl TakenStacks {
+    /// Leaves at most `free` slots.
+    pub(crate) fn all_but(free: usize) -> Self {
+        let mut taken = ThreadSet::EMPTY;
+        while (kernel_stacks_in_use() as usize) < KERNEL_STACK_SLOTS - free {
+            if let Ok(slot) = allocate_kernel_stack() {
+                taken.insert(slot);
+            }
+        }
+        Self(taken)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0.len() as usize
+    }
+}
+
+#[cfg(any(
+    feature = "test-spawn",
+    feature = "test-services",
+    feature = "thread-hooks"
+))]
+impl Drop for TakenStacks {
+    fn drop(&mut self) {
+        for slot in (0..KERNEL_STACK_SLOTS).filter(|&slot| self.0.contains(slot)) {
+            free_kernel_stack(slot);
+        }
+    }
 }
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the
@@ -167,12 +212,6 @@ impl UserContext {
     }
 
     /// The kernel's handle to the process (test kernels).
-    #[cfg(any(
-        feature = "test-spawn",
-        feature = "test-ipc",
-        feature = "test-services",
-        feature = "user-page-hooks"
-    ))]
     pub(crate) fn handle(&self) -> Handle {
         self.process
     }

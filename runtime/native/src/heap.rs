@@ -11,6 +11,9 @@
 //! `Vec::try_reserve` and the like report it, and the program can go on. The
 //! other allocating functions panic, which ends the program with
 //! [`PANIC_STATUS`](crate::PANIC_STATUS).
+//!
+//! All threads of a program share the heap. A lock lets one in at a time, and the
+//! others give up their turns meanwhile.
 
 #![expect(
     clippy::too_many_arguments,
@@ -23,10 +26,11 @@ use core::ptr::{self, NonNull};
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Rights};
 use program_heap::{Memory, ProgramHeap};
-use spin::Mutex;
+use spin::RelaxStrategy;
+use spin::mutex::Mutex;
 
 use crate::memory::{self, AddressSpace, Afterward};
-use crate::{close_quietly, raw, word};
+use crate::{close_quietly, raw, word, yield_now};
 
 /// Memory objects that only their mapping keeps alive.
 struct Objects {
@@ -87,7 +91,17 @@ unsafe impl Memory for Objects {
     }
 }
 
-struct GlobalHeap(Mutex<ProgramHeap<Objects>>);
+/// How a thread waits for the lock: it gives up its turn. The thread with the
+/// lock can be in a system call that takes many turns, and there is one CPU.
+struct Yield;
+
+impl RelaxStrategy for Yield {
+    fn relax() {
+        yield_now();
+    }
+}
+
+struct GlobalHeap(Mutex<ProgramHeap<Objects>, Yield>);
 
 #[global_allocator]
 static HEAP: GlobalHeap = GlobalHeap(Mutex::new(ProgramHeap::new(Objects { space: None })));

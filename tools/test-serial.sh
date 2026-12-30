@@ -108,6 +108,8 @@ readonly x86_session_table=(
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
+    'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
+    'threads-negative|self|batch|-|fat|-|the thread calls refuse bad arguments, wrong states, and exhausted limits in order'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1297,8 +1299,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
             expect_lines '^test abi-version: 18 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.7, this kernel has 1\.6$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.6$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.8, this kernel has 1\.7$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.7$' 4
             expect_lines '^hello from user mode$' 3
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1325,8 +1327,8 @@ check_case() {
             ;;
         mem-program)
             expect_status "$status_success"
-            expect_lines '^mem-program: .* ok$' 20
-            expect_lines '^test mem-program: 20 checks passed$' 1
+            expect_lines '^mem-program: .* ok$' 22
+            expect_lines '^test mem-program: 22 checks passed$' 1
             expect_lines 'memory allocation of 1099511627776 bytes failed' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1344,8 +1346,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 136
-            expect_lines '^test msg-call: 136 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 139
+            expect_lines '^test msg-call: 139 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
@@ -1358,12 +1360,14 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | fault-wait)
+        stop | last-close | fault-wait | threads | threads-negative)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=115 ;;
                 last-close) stop_checks=22 ;;
                 fault-wait) stop_checks=31 ;;
+                threads) stop_checks=111 ;;
+                threads-negative) stop_checks=61 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"

@@ -1,5 +1,101 @@
 # Axiom status
 
+## M36 threads and vector state, step 3
+
+Complete. A program can have several threads. ABI 1.7 adds `thread_self` (79),
+`thread_create` (80), `thread_start` (81), `thread_exit` (82), `thread_wait` (83),
+and `thread_set_pointer` (84). A program of version 1.0 gets the same
+results as before. 32 user threads can exist, and 16 in one process.
+
+The threads of a process share its memory and its handles. The program supplies the
+stack of each thread. A process ends with code 0 when its last thread leaves with
+`thread_exit`. `exit` and a fault end all of them. The last handle to a thread that
+was only created stops it, and the last handle to a running one does not. The switch
+loads the thread pointer, the base of `fs`. The heap of the runtime works with
+several threads, and a thread that finds it taken yields.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the numbers, `ThreadStart`, `ThreadExit`, the rights of
+  a thread handle, the check of a thread pointer, and version 1.7.
+- `kernel/src/syscall/threads.rs` holds the calls, and
+  `kernel/src/process/mod.rs` creates, starts, stops, and forgets threads.
+- `kernel/src/objects/` keeps the exit record and the waiters of a thread, and the
+  record of a process on the kernel heap.
+- `kernel/src/arch/x86_64/vector.rs`, `user.rs`, and `kernel/src/scheduler/` keep and
+  load the thread pointer. `kernel/src/process/usermode.rs` has 32 kernel stacks.
+- `runtime/native/src/threads.rs` has a typed function for each call, and `heap.rs`
+  the lock that yields.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the cases `threads` and
+  `threads-negative`. A proxy can have several threads. `tests/kernel/memtest/` has a
+  job in which four threads share the heap.
+- The invariants, architecture, design, development guide, README, and ADRs 0043,
+  0044, 0045, 0046, and 0059 describe the change.
+
+Decisions:
+
+- The record of a process lies on the kernel heap, 416 bytes each. With places for 16
+  threads in the table of objects, `spawn` needed 13,832 bytes of kernel stack in
+  debug, because each move of any object took the size of the largest one.
+- The thread pointer lies in the save area of the slot, which grows from 512 to 528
+  bytes.
+- `thread_self`, `thread_create`, `thread_exit`, and `thread_set_pointer` are in the
+  closed list of ADR 0044 now.
+- The kernel stacks take 512 KiB instead of 128, and the save areas 16.5 KiB instead
+  of 4. The table of objects is 20 KiB smaller.
+- No dependency was added.
+
+Changed expectations: `msg-call` has 139 checks instead of 136, and `mem-program` 22
+instead of 20. `spawn` fills all but seven slots before it counts how many children
+fit, so the number stays the same with 32 slots. `services`, `last-close`, and `stop`
+take slots directly in place of a program for each one. `abi-version` names 1.7 and
+1.8. Every other expected value is the same, and the version 1.0 parent still runs.
+In `stop`, `last-close`, and `msg-call`, real threads replace the hooks wherever they
+reach the same point.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p handle-table -p mapping-table -p object-arena -p program-heap`
+  passed 143 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and for the kernel
+  with each of its 57 test features alone. ARM64 Clippy passed for the loader and for
+  the kernel, also with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, and `tools/check-vector-use.sh` on the release kernel passed.
+- With ports from 47701 up, these cases passed in debug: `threads` (111 checks),
+  `threads-negative` (61), `stop` (115), `last-close` (22), `fault-wait` (31), `sched`,
+  `fpu-preempt`, `spawn` (45), `process`, `user-copy` (185), `ipc`, `services`, `shm`,
+  `msg`, `msg-negative`, `msg-call` (139), `mem-program` (22), `mem-objects`,
+  `mem-negative`, `abi-version`, `boot`, `userland`, and `fat-write`. In release,
+  `threads`, `threads-negative`, `stop`, `last-close`, `sched`, `spawn`, and
+  `msg-call` passed, and so did `mem-program`.
+- `threads` and `threads-negative` passed six more times in a row on a busy host.
+- 41 deliberate mistakes each failed their case and were reverted.
+- The deepest measured call is still the `rename` on the FAT32 volume with 13,960
+  bytes of kernel stack in debug, and 5,504 in release. `spawn` needs 11,416 in debug,
+  against 11,912 before this step, `read` 7,336 against 9,792, and `channel_call`
+  9,488 against 8,952. DEVELOPMENT.md has the other paths.
+- In release, a program needs 25 microseconds to create a thread, 34 to start it, 30
+  until it has ended and the wait has returned, and 27 to close the handle (medians on
+  QEMU, each with the way through the test program). One cycle of `bin/hello` takes
+  212, 30, and 58 microseconds for `spawn`, `wait`, and `close`, against 215, 27, and
+  57 before. The way from the kernel thread to a program and back takes 13.4
+  microseconds, against 12.2 before.
+
+Limits:
+
+- Hosted CI, the ext4 comparison, Miri, and the other QEMU cases have not run for
+  these changes. ARM64 was not booted.
+- The programs in the image still have one thread each. The runtime has no
+  thread-local storage, no closures as threads, and no lock for programs.
+- The heap of a program is one lock. A panic in one thread can cut off the panic
+  message of another one that ends at the same time.
+- QEMU clears the base of `fs` with its selector. So no test fails if the kernel does
+  not write a base of 0.
+- The next step, `PT_TLS`, the linker scripts, and threads in the runtime, is not
+  started.
+
 ## M36 threads and vector state, step 2
 
 Complete. A thread now stops in one way. The end of a process marks its thread.

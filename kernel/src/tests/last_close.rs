@@ -19,16 +19,17 @@
 
 use abi::memory::MapRequest;
 use abi::process::PROCESS_RIGHTS;
-use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use crate::arch::testing::programs::Program;
 use crate::console;
 use crate::objects::address_space::CHANGE_GROUP;
 use crate::objects::{self, Object, reaper, with_objects};
-use crate::process::usermode::{KERNEL_STACK_SLOTS, UserContext, kernel_stacks_in_use};
+use crate::process::usermode::{
+    KERNEL_STACK_SLOTS, TakenStacks, UserContext, kernel_stacks_in_use,
+};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
@@ -101,15 +102,8 @@ fn repeats(c: &mut Checks) {
         (boot.root, READ | WRITE | COPY),
     ]);
     let (console, root) = (handles[0], handles[1]);
-    let sleepers: Vec<UserContext> = (0..KERNEL_STACK_SLOTS - FAMILY)
-        .map(|_| {
-            let mut sleeper = UserContext::new().expect("context");
-            sleeper
-                .start(Program::Sleeper, [u64::MAX, 0, 0, 0])
-                .expect("start");
-            sleeper
-        })
-        .collect();
+    // The proxy has a slot already.
+    let taken = TakenStacks::all_but(FAMILY - 1);
     let file = p
         .open(root, "bin/sh", u64::from(READ.bits()))
         .expect("open");
@@ -153,7 +147,7 @@ fn repeats(c: &mut Checks) {
     }
     c.check("a close of a child with a child returns when both are gone")
         .equals(good, REPEATS);
-    drop(sleepers);
+    drop(taken);
 }
 
 /// Whether every slot is in use, one shell waits for its child, and the child
@@ -252,7 +246,8 @@ fn closers_that_end(c: &mut Checks) {
         hold_changes();
         let dropped = slow(2);
         let dropped_id = id(&dropped.proxy);
-        let (mut closer, _) = Proxy::new(&[]);
+        let (mut closer, _) = Proxy::for_version(version::CURRENT, &[]);
+        let mut sibling = closer.sibling();
         let (closer_id, slot) = (id(&closer), closer.slot());
         let handle = hold(&closer, &dropped.proxy);
         drop(dropped);
@@ -261,7 +256,7 @@ fn closers_that_end(c: &mut Checks) {
         if is_waiting {
             let waits = || scheduler::state(slot) == ThreadState::Blocked(Block::Process);
             assert!(turns_until(waits), "the close waits");
-            exit_beside(closer_id, ENDED);
+            sibling.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
         } else {
             // The first hook runs after the drop, and before the wait.
             arm(1, move || exit_beside(closer_id, ENDED));

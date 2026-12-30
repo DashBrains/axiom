@@ -30,7 +30,9 @@
 pub mod heap;
 pub mod memory;
 mod messages;
+mod threads;
 pub use messages::*;
+pub use threads::*;
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;

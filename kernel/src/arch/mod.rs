@@ -74,15 +74,19 @@ pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no
-/// locks held.
+/// locks held. `user::UserEntry` decodes and checks the record of
+/// `thread_start`, and `user::THREAD_SET_POINTER` is the number of the call
+/// that sets the thread pointer. Both belong to the ABI of the architecture.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
 
-/// The registers of a user thread that the kernel itself does not use. The
-/// scheduler has one area for each user thread and resets it before the
-/// thread starts. In a switch, with IRQs off and no locks held, it saves the
-/// state of the old thread unless that has ended, and loads that of the new
-/// one. The kernel thread has no such state. An area allocates nothing.
+/// The registers of a user thread that the kernel itself does not use, and its
+/// thread pointer. The scheduler has one area for each user thread and resets
+/// it before the thread starts. `set_thread_pointer` checks a value and sets it
+/// for the running thread, in its area and in the CPU, with IRQs off. In a
+/// switch, with IRQs off and no locks held, it saves the state of the old
+/// thread unless that has ended, and loads that of the new one. The kernel
+/// thread has no such state. An area allocates nothing.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::SaveArea;
 
