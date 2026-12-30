@@ -664,7 +664,11 @@ reserves reply memory and handle slots before it queues the request.
 It assigns a request ID and restores the caller's ID on delivery. The
 matching reply can arrive while the caller's ordinary queue is full.
 After the request enters the queue, a failure returns `OutcomeUnknown`.
-A timeout never establishes whether the service acted.
+A timeout never establishes whether the service acted. The counting and
+network services use a write-only connect grant for clients, accept the
+only reader of each client channel through HELLO, and answer calls with
+the request's ID. Network streams still use ordinary messages for
+backpressure.
 [Handles and messages](adr/0046-handles-and-messages.md)
 
 ### Performance compared with Linux

@@ -15,9 +15,9 @@
 use net_protocol::{
     MAX_MESSAGE, OpenReply, Reply, ReplyError, Request, ResolveReply, Status, VERSION, stream,
 };
-use user_runtime::abi::process::{self, Grant};
-use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, ServiceRequestError, Start, println};
+use user_runtime::abi::process;
+use user_runtime::abi::{AxiomError, Rights};
+use user_runtime::{MessageTransfer, Out, OwnedHandle, ServiceRequestError, Start, println};
 
 user_runtime::main!(run);
 
@@ -71,10 +71,7 @@ fn run(start: &Start) -> u64 {
         }
     };
 
-    let status = session(&mut out, control, &arguments);
-    user_runtime::close_quietly(control);
-
-    status
+    session(&mut out, &control, &arguments)
 }
 
 fn parse_arguments(start: &Start) -> Option<Arguments<'static>> {
@@ -95,7 +92,7 @@ fn parse_arguments(start: &Start) -> Option<Arguments<'static>> {
 
 /// Runs one connection to the end; prints why it failed, if it did, and
 /// returns the exit status.
-fn session(out: &mut Out, control: Handle, arguments: &Arguments<'_>) -> u64 {
+fn session(out: &mut Out, control: &OwnedHandle, arguments: &Arguments<'_>) -> u64 {
     match connect_and_exchange(out, control, arguments) {
         Ok(()) => 0,
         Err(failure) => {
@@ -107,16 +104,13 @@ fn session(out: &mut Out, control: Handle, arguments: &Arguments<'_>) -> u64 {
 
 fn connect_and_exchange(
     out: &mut Out,
-    control: Handle,
+    control: &OwnedHandle,
     arguments: &Arguments<'_>,
 ) -> Result<(), Failure> {
     let address = resolve_host(control, arguments.host)?;
     let connection = open(control, address, arguments.port)?;
 
-    let ended = exchange(out, connection, arguments.text).map_err(Failure::Stream);
-    user_runtime::close_quietly(connection);
-
-    let status = ended?;
+    let status = exchange(out, &connection, arguments.text).map_err(Failure::Stream)?;
     if status != Status::Ok {
         return Err(Failure::Connection(status));
     }
@@ -157,7 +151,7 @@ fn why(status: Status) -> &'static str {
 
 /// The address `host` names: itself if it is one, else the service's DNS
 /// answer.
-fn resolve_host(control: Handle, host: &str) -> Result<[u8; 4], Failure> {
+fn resolve_host(control: &OwnedHandle, host: &str) -> Result<[u8; 4], Failure> {
     if let Some(address) = net_protocol::parse_ipv4(host) {
         return Ok(address);
     }
@@ -172,7 +166,11 @@ fn resolve_host(control: Handle, host: &str) -> Result<[u8; 4], Failure> {
 
 /// Sends `text` (and a newline), closes our side, and prints what comes
 /// back until the connection ends; returns how it ended.
-fn exchange(out: &mut Out, connection: Handle, text: Option<&str>) -> Result<Status, AxiomError> {
+fn exchange(
+    out: &mut Out,
+    connection: &OwnedHandle,
+    text: Option<&str>,
+) -> Result<Status, AxiomError> {
     if let Some(text) = text {
         send_text(connection, text)?;
     }
@@ -181,7 +179,7 @@ fn exchange(out: &mut Out, connection: Handle, text: Option<&str>) -> Result<Sta
 }
 
 /// Sends `text`, a newline, and then our FIN.
-fn send_text(connection: Handle, text: &str) -> Result<(), AxiomError> {
+fn send_text(connection: &OwnedHandle, text: &str) -> Result<(), AxiomError> {
     for chunk in text.as_bytes().chunks(stream::MAX_DATA - 1) {
         send_data(connection, chunk)?;
     }
@@ -191,7 +189,7 @@ fn send_text(connection: Handle, text: &str) -> Result<(), AxiomError> {
 }
 
 /// Sends one `DATA` message carrying `data` (at most `MAX_DATA - 1` bytes).
-fn send_data(connection: Handle, data: &[u8]) -> Result<(), AxiomError> {
+fn send_data(connection: &OwnedHandle, data: &[u8]) -> Result<(), AxiomError> {
     let mut message = [0u8; MAX_MESSAGE];
     let length = (stream::Message::Data { bytes: data })
         .encode(&mut message)
@@ -203,10 +201,11 @@ fn send_data(connection: Handle, data: &[u8]) -> Result<(), AxiomError> {
 
 /// Prints the peer's data until it closes; returns how the connection
 /// ended.
-fn receive_until_close(out: &mut Out, connection: Handle) -> Result<Status, AxiomError> {
+fn receive_until_close(out: &mut Out, connection: &OwnedHandle) -> Result<Status, AxiomError> {
     let mut message = [0u8; MAX_MESSAGE];
 
     loop {
+        user_runtime::wait_service(connection, user_runtime::abi::channel::FOREVER)?;
         let (length, count) = match user_runtime::receive_service(connection, &mut message) {
             Ok(received) => received,
             Err(AxiomError::PeerClosed) => return Ok(Status::OutcomeUnknown),
@@ -222,26 +221,23 @@ fn receive_until_close(out: &mut Out, connection: Handle) -> Result<Status, Axio
 }
 
 /// Sends a message, waiting while the service has no room for it.
-fn send_patiently(connection: Handle, message: &[u8]) -> Result<(), AxiomError> {
+fn send_patiently(connection: &OwnedHandle, message: &[u8]) -> Result<(), AxiomError> {
     let deadline = user_runtime::ticks() + SEND_PATIENCE;
 
     loop {
-        match user_runtime::send(connection, message, &[]) {
+        match user_runtime::channel_send(connection, message, &mut []) {
             Err(AxiomError::Busy) if user_runtime::ticks() < deadline => user_runtime::sleep(1),
             result => return result,
         }
     }
 }
 
-fn grant(handle: Handle) -> Grant {
-    Grant {
-        handle,
-        rights: Rights::READ | Rights::WRITE,
-    }
-}
-
 /// Sends one control request and takes its correlated reply.
-fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Result<T, Failure> {
+fn ask<T: Reply>(
+    control: &OwnedHandle,
+    request: Request<'_>,
+    transfers: &mut [MessageTransfer<'_>],
+) -> Result<T, Failure> {
     let mut message = [0; MAX_MESSAGE];
     let length = request
         .encode(&mut message)
@@ -251,7 +247,7 @@ fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Res
         control,
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
-            grants,
+            transfers,
             timeout: u64::from(TIMEOUT) + SLACK,
         },
         &mut reply,
@@ -261,31 +257,31 @@ fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Res
     T::decode(reply.get(..length).unwrap_or(&[]), count).map_err(Failure::Reply)
 }
 
-fn resolve(control: Handle, name: &str) -> Result<ResolveReply, Failure> {
+fn resolve(control: &OwnedHandle, name: &str) -> Result<ResolveReply, Failure> {
     let request = Request::Resolve {
         timeout: TIMEOUT,
         name: name.as_bytes(),
     };
-    ask(control, request, &[])
+    ask(control, request, &mut [])
 }
 
 /// Opens a connection and owns its handle until the service accepts it.
-fn open(control: Handle, address: [u8; 4], port: u16) -> Result<Handle, Failure> {
-    let (mine, theirs) = user_runtime::channel().map_err(Failure::Service)?;
+fn open(control: &OwnedHandle, address: [u8; 4], port: u16) -> Result<OwnedHandle, Failure> {
+    let (mine, mut theirs) = user_runtime::service_channel().map_err(Failure::Service)?;
     let request = Request::Open {
         to: address,
         port,
         timeout: TIMEOUT,
     };
-    let asked: Result<OpenReply, Failure> = ask(control, request, &[grant(theirs)]);
-    user_runtime::close_quietly(theirs);
+    let rights = Rights::READ | Rights::WRITE;
+    let reply: OpenReply = ask(
+        control,
+        request,
+        &mut [MessageTransfer::Move(&mut theirs, rights)],
+    )?;
+    if reply.status == Status::Ok {
+        return Ok(mine);
+    }
 
-    let failure = match asked {
-        Ok(reply) if reply.status == Status::Ok => return Ok(mine),
-        Ok(reply) => Failure::Connection(reply.status),
-        Err(failure) => failure,
-    };
-    user_runtime::close_quietly(mine);
-
-    Err(failure)
+    Err(Failure::Connection(reply.status))
 }

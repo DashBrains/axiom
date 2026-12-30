@@ -7,15 +7,14 @@
 
 use core::ops::ControlFlow;
 
-use user_runtime::Start;
 use user_runtime::abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
-use user_runtime::abi::fs::NodeKind;
 use user_runtime::abi::memory::{KIND_ANONYMOUS, MapRequest, Permissions};
-use user_runtime::abi::{AxiomError, Handle, user};
+use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
+use user_runtime::{OwnedHandle, Received, Start, accept_service, channel_receive, channel_send};
 use word_count::{
-    ClientRoom, Count, CountMemory, Counts, Error, Failure, Hello, HelloReply, RequestHeader,
-    UNSUPPORTED, VERSION, Version,
+    ClientRoom, Count, CountMemory, Counts, Error, Failure, RequestHeader, UNSUPPORTED, VERSION,
+    Version,
 };
 
 user_runtime::main!(run);
@@ -37,7 +36,7 @@ fn run(start: &Start) -> u64 {
         return EXIT_FAILURE;
     };
 
-    Service::new(entry, space).serve()
+    Service::new(OwnedHandle::adopt(entry), space).serve()
 }
 
 /// Which channel a message arrived on.
@@ -62,36 +61,32 @@ impl WaitSet {
     }
 
     /// The channel at `index` and where it came from.
-    fn member(&self, index: usize) -> Option<(Handle, Source)> {
+    fn member(&self, index: usize) -> Option<Source> {
         if index >= self.len {
             return None;
         }
 
-        Some((*self.handles.get(index)?, *self.sources.get(index)?))
+        self.sources.get(index).copied()
     }
 }
 
-#[derive(Clone, Copy)]
 struct Client {
-    endpoint: Handle,
+    endpoint: OwnedHandle,
     version: Version,
 }
 
 struct Service {
-    entry: Handle,
-    /// Whether slot 0's peer is still alive.
-    entry_open: bool,
+    entry: OwnedHandle,
     clients: [Option<Client>; MAX_CLIENTS],
     space: AddressSpace,
     next_client: usize,
 }
 
 impl Service {
-    fn new(entry: Handle, space: AddressSpace) -> Self {
+    fn new(entry: OwnedHandle, space: AddressSpace) -> Self {
         Self {
             entry,
-            entry_open: true,
-            clients: [None; MAX_CLIENTS],
+            clients: [const { None }; MAX_CLIENTS],
             space,
             next_client: 0,
         }
@@ -110,53 +105,25 @@ impl Service {
     /// Waits for one channel and handles its message.
     fn serve_next(&mut self) -> ControlFlow<u64> {
         let set = self.wait_set();
-        if set.len == 0 {
-            return ControlFlow::Break(0);
-        }
-
         let Ok(ready) = user_runtime::wait_any(set.handles(), FOREVER) else {
             return ControlFlow::Break(EXIT_FAILURE);
         };
-        let Some((channel, source)) = set.member(ready) else {
-            return ControlFlow::Break(EXIT_FAILURE);
-        };
-
-        let mut request = [0u8; MAX_BYTES];
-        let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let received = user_runtime::receive(channel, &mut request, &mut handles);
-        let (length, count) = match (received, source) {
-            (Ok(received), _) => received,
-            (Err(AxiomError::PeerClosed), _) => {
-                self.drop_source(source);
-                return ControlFlow::Continue(());
-            }
-            // A client's endpoint that cannot be read (a device, say)
-            // fails that client alone.
-            (Err(_), Source::Client(index)) => {
-                self.disconnect(index);
-                return ControlFlow::Continue(());
-            }
-            (Err(_), Source::Entry) => return ControlFlow::Break(EXIT_FAILURE),
-        };
-        let (Some(message), Some(received)) = (request.get(..length), handles.get(..count)) else {
-            return ControlFlow::Break(EXIT_FAILURE);
-        };
-
-        match source {
-            Source::Entry => self.accept(message, received),
-            Source::Client(index) => {
+        match set.member(ready) {
+            Some(Source::Entry) => match self.accept() {
+                Ok(()) | Err(AxiomError::Busy) => {}
+                Err(AxiomError::PeerClosed) => return ControlFlow::Break(0),
+                Err(_) => return ControlFlow::Break(EXIT_FAILURE),
+            },
+            Some(Source::Client(index)) => {
                 self.next_client = (index + 1) % MAX_CLIENTS;
-                let answered = self
-                    .clients
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|client| answer(client, (message, received), &self.space));
-                close_all(received);
-                if !answered {
-                    self.disconnect(index);
+                if let Some(slot) = self.clients.get_mut(index)
+                    && let Some(client) = slot
+                    && !serve_client(client, &self.space)
+                {
+                    *slot = None;
                 }
             }
+            None => return ControlFlow::Break(EXIT_FAILURE),
         }
 
         ControlFlow::Continue(())
@@ -170,7 +137,11 @@ impl Service {
             len: 0,
         };
 
-        let entry = self.entry_open.then_some((self.entry, Source::Entry));
+        let entry = self
+            .entry
+            .as_handle()
+            .ok()
+            .map(|handle| (handle, Source::Entry));
         let clients = self
             .clients
             .iter()
@@ -179,7 +150,10 @@ impl Service {
             .skip(self.next_client)
             .take(MAX_CLIENTS)
             .filter_map(|(index, client)| {
-                client.map(|client| (client.endpoint, Source::Client(index)))
+                client
+                    .as_ref()
+                    .and_then(|client| client.endpoint.as_handle().ok())
+                    .map(|handle| (handle, Source::Client(index)))
             });
 
         // The set has room for slot 0 and every client slot, so the zip
@@ -196,64 +170,52 @@ impl Service {
         set
     }
 
-    /// Forgets a channel whose peer is gone.
-    fn drop_source(&mut self, source: Source) {
-        match source {
-            Source::Entry => self.entry_open = false,
-            Source::Client(index) => self.disconnect(index),
-        }
-    }
-
-    fn disconnect(&mut self, index: usize) {
-        let Some(client) = self.clients.get_mut(index).and_then(Option::take) else {
-            return;
+    fn accept(&mut self) -> Result<(), AxiomError> {
+        let slot = self.clients.iter_mut().find(|slot| slot.is_none());
+        let room = if slot.is_some() {
+            ClientRoom::Available
+        } else {
+            ClientRoom::Full
         };
-
-        user_runtime::close_quietly(client.endpoint);
-    }
-
-    /// Answers on the new channel and keeps it only after successful negotiation.
-    fn accept(&mut self, message: &[u8], received: &[Handle]) {
-        let hello = Hello::decode(message, received.len());
-        if let (Ok(hello), [endpoint]) = (hello, received)
-            && user_runtime::is_waitable(*endpoint)
-        {
-            let slot = self.clients.iter_mut().find(|slot| slot.is_none());
-            let room = if slot.is_some() {
-                ClientRoom::Available
-            } else {
-                ClientRoom::Full
-            };
-            let reply = HelloReply::negotiate(hello, VERSION, room);
-            let sent = user_runtime::send(*endpoint, &reply.encode(hello), &[]);
-            if let (Ok(()), true, Some(slot)) = (sent, reply.accepted(), slot) {
-                *slot = Some(Client {
-                    endpoint: *endpoint,
-                    version: hello.version,
-                });
-                return;
-            }
+        if let (Some(slot), Some((endpoint, version))) = (
+            slot,
+            accept_service(&self.entry, VERSION, (Counts::SIZE, room))?,
+        ) {
+            *slot = Some(Client { endpoint, version });
         }
-
-        close_all(received);
+        Ok(())
     }
 }
 
-fn close_all(handles: &[Handle]) {
-    for &handle in handles {
-        user_runtime::close_quietly(handle);
-    }
+fn serve_client(client: &Client, space: &AddressSpace) -> bool {
+    let mut bytes = [0; MAX_BYTES];
+    let mut handles = [const { None }; MAX_HANDLES];
+    let message = match channel_receive(&client.endpoint, &mut bytes, &mut handles) {
+        Ok(message) => message,
+        Err(AxiomError::Busy) => return true,
+        Err(_) => return false,
+    };
+    let (Some(bytes), Some(handles)) = (bytes.get(..message.bytes), handles.get(..message.handles))
+    else {
+        return false;
+    };
+
+    answer(client, (bytes, handles), space)
 }
 
 /// Returns whether the client's channel can stay open.
-fn answer(client: Client, (message, handles): (&[u8], &[Handle]), space: &AddressSpace) -> bool {
-    let endpoint = client.endpoint;
+fn answer(
+    client: &Client,
+    (message, handles): (&[u8], &[Option<Received>]),
+    space: &AddressSpace,
+) -> bool {
+    let endpoint = &client.endpoint;
     let Ok((header, body)) = RequestHeader::read(message) else {
         return false;
     };
     let mut out = [0; Counts::SIZE];
     let result = match (Count::decode(header, body, handles.len()), handles) {
-        (Ok(Count), &[file]) => count_file(file),
+        (Ok(Count), [Some(file)]) => checked_read(file, ObjectKind::File).and_then(count_file),
         (Err(Error::UnknownTag), _) => {
             let request = if client.version.supports(CountMemory::VERSION) {
                 CountMemory::decode(header, body, handles.len())
@@ -261,9 +223,10 @@ fn answer(client: Client, (message, handles): (&[u8], &[Handle]), space: &Addres
                 Err(Error::UnknownTag)
             };
             match (request, handles) {
-                (Ok(request), &[object]) => count_memory(space, object, request.length),
+                (Ok(request), [Some(object)]) => checked_read(object, ObjectKind::MemoryRegion)
+                    .and_then(|handle| count_memory(space, handle, request.length)),
                 (Err(Error::UnknownTag), _) => {
-                    return user_runtime::send(endpoint, &header.reply_bytes(UNSUPPORTED), &[])
+                    return channel_send(endpoint, &header.reply_bytes(UNSUPPORTED), &mut [])
                         .is_ok();
                 }
                 _ => Err(Failure::BadRequest),
@@ -274,21 +237,22 @@ fn answer(client: Client, (message, handles): (&[u8], &[Handle]), space: &Addres
 
     match result {
         Ok(counts) => {
-            counts.encode(header, &mut out).is_ok()
-                && user_runtime::send(endpoint, &out, &[]).is_ok()
+            counts.encode(header, &mut out).is_ok() && channel_send(endpoint, &out, &mut []).is_ok()
         }
-        Err(failure) => {
-            user_runtime::send(endpoint, &header.reply_bytes(failure as u8), &[]).is_ok()
-        }
+        Err(failure) => channel_send(endpoint, &header.reply_bytes(failure as u8), &mut []).is_ok(),
     }
+}
+
+fn checked_read(received: &Received, kind: ObjectKind) -> Result<Handle, Failure> {
+    if received.kind() != Some(kind) || !received.rights().is_some_and(|r| r.contains(Rights::READ))
+    {
+        return Err(Failure::BadRequest);
+    }
+    received.handle.as_handle().map_err(|_| Failure::BadRequest)
 }
 
 /// Lines, words, and bytes of the file, read from its current offset.
 fn count_file(file: Handle) -> Result<Counts, Failure> {
-    if !user_runtime::stat(file).is_ok_and(|stat| stat.kind == NodeKind::File) {
-        return Err(Failure::BadRequest);
-    }
-
     let mut buffer = [0u8; 1024];
     let mut tally = Tally::new();
 

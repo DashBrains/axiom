@@ -321,8 +321,8 @@ handles still follow the process object's lifetime.
 
 The rows for revoked handles, a fifth guard, fault-port receivers, and job
 quotas apply when their mechanisms exist. Until then, the guard flag is clear
-and lent memory is checked as specified above. Updating the services to use
-the message calls is future work.
+and lent memory is checked as specified above. The boot services and their
+clients use the message calls.
 
 ## Sender label
 
@@ -511,10 +511,14 @@ the handle in the process, also if a 1.0 program holds it.
 Old calls keep their meaning and their order of writes. A client of a service that
 has moved to new channels must be rebuilt.
 
-The network service and the counting service move to new channels together, so no
-boot service keeps the known fault. The kernel moves the reader of a connect
-channel into the service when it starts one. `wc` no longer starts a private
-counting service.
+The network and counting boot services use new channels. The kernel
+creates a connect channel with room for one HELLO and one handle per
+message. It moves the only reader into the service and keeps a writer
+that can be passed on. Clients move the service end of their own
+256-byte, four-handle channel in HELLO. They use `channel_call` for
+correlated requests. Streams use `channel_send` and `channel_receive`.
+`wc` reports that there is no counting service when it has no connect
+grant, and a gone service when the grant has lost its peer.
 
 ## Alternatives
 
@@ -566,8 +570,6 @@ single-use reply capabilities, see the
   writer wakes the calls that wait on the other end.
 - A message of 8,192 bytes does not fit on the 16 KiB kernel stack beside other
   data. The kernel copies it straight into its allocated memory.
-- ADR 0043 says that no query for rights exists, and the security policy names the
-  kept copy as a known fault. Both need an update when this work lands.
 
 ## Open decisions
 
@@ -625,8 +627,9 @@ stay.
 | Old and new operations on each other's channels | `Unsupported` |
 | The existing `ipc` checks of the old calls | Unchanged results |
 
-The shared-memory and readiness checks run as `shm` and `shm-negative`
-on the old channels. See [status](../status.md) for results. Tests with
+The `shm` case counts shared memory through the boot counting service.
+The readiness checks in `shm` and `shm-negative` still exercise old
+channels. See [status](../status.md) for results. Tests with
 two threads in one process need the thread work. The `msg` and
 `msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
 The `msg-call` case exercises the ABI 1.6 call through a ring-3 proxy.

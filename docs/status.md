@@ -1,5 +1,58 @@
 # Axiom status
 
+## M35 messages, step 3
+
+Complete. The boot counting and network services use the provisional
+native message ABI 1.6. The kernel moves the only connect reader into
+each service. Clients get a writer and move a reader in HELLO. Requests
+use `channel_call`, and streams use ordinary sends and receives.
+Neither service waits on an individual client's reply queue.
+`wc` uses the boot counting service and reports `wc: no counting service`
+with exit status 1 when it has no connect grant.
+
+- `kernel/src/ipc/` and `kernel/src/process/` create and transfer the
+  boot service endpoints. `runtime/native/` handles the capability moves,
+  HELLO validation, and typed requests.
+- `system/networking/netd/` and `system/utilities/` migrate the services
+  and clients. The protocol encodings and versions are unchanged. The
+  new HELLO path refuses a channel that cannot carry the largest reply.
+- The guest fixtures check refusal, transfer ownership, full queues,
+  peer loss, and continued service for other clients. The typed `wc`
+  test verifies a kernel-assigned request ID and an unknown outcome
+  without a repeat. The `services` case checks 67 conditions and
+  `netd` checks 52. The 49 `ipc` and 34 `shm` checks still pass.
+- The README, security policy, design, development notes, architecture,
+  invariants, and ADRs 0043 and 0046 describe the current behavior.
+  The retained-reader issue was removed from the security policy.
+  No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and Bash 3.2.57:
+
+- `cargo test -p abi -p handle-table -p wire -p word-count -p net-protocol
+  -p user-runtime` passed 110 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with its
+  default features and with `kernel/lint-all-cases` and every kernel test
+  feature. ARM64 Clippy passed for `axiom-loader` and for the default,
+  `qemu-test`, `test-breakpoint`, and `test-panic` kernel builds.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed
+  `services netd ipc`, `shm msg msg-call`, `service net https`, and
+  `userland shell abi-version` in debug. The release cases
+  `services netd https` passed. The HTTPS check in each profile includes
+  a second boot without RDRAND. `netclient` is a test helper compiled with the
+  network cases.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed. All six mutation runs failed the intended checks and were
+  reverted. Hosted CI covers the remaining cases and full suites.
+
+A parent can still use the old channel calls with a service that supports
+them. The kernel's reader move is limited to starting a boot service.
+Job quotas, revocation, a live pager, and sibling-thread cases await
+their respective mechanisms.
+
 ## M35 messages, step 2
 
 Complete. ABI 1.6 adds `channel_call` as syscall 78 and introduces

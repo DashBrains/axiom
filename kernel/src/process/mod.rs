@@ -134,6 +134,10 @@ impl<'a> ValidatedImage<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum GrantSource {
     Kernel,
+    /// Kernel grants with one existing reader moved into a boot service.
+    BootService {
+        reader: Handle,
+    },
     Process(ObjectId),
 }
 
@@ -184,10 +188,18 @@ pub(crate) fn spawn_with_args(
     grants: &[(Handle, Rights)],
     args: &[u8],
 ) -> Result<Handle, LoadError> {
+    spawn_kernel(image, args, (GrantSource::Kernel, grants))
+}
+
+fn spawn_kernel(
+    image: ProgramImage<'_>,
+    args: &[u8],
+    (source, grants): (GrantSource, &[(Handle, Rights)]),
+) -> Result<Handle, LoadError> {
     let id = create(NewProcess {
         image,
         args,
-        source: GrantSource::Kernel,
+        source,
         grants,
     })?;
 
@@ -317,7 +329,7 @@ impl Undo {
 /// lock. Each reference taken is recorded in `undo`.
 struct Registration<'a> {
     arena: &'a mut ObjectArena,
-    kernel: &'a HandleTable<ObjectId, { objects::CAPACITY }>,
+    kernel: &'a mut HandleTable<ObjectId, { objects::CAPACITY }>,
     source: GrantSource,
     undo: &'a mut Undo,
 }
@@ -337,7 +349,19 @@ impl Registration<'_> {
     ) -> Result<Handle, AxiomError> {
         let (handle, rights) = grant;
         let delegated = match self.source {
-            GrantSource::Kernel => {
+            GrantSource::BootService { reader } if handle == reader => {
+                let access = Access::new(ObjectKind::Channel, rights);
+                let (kind, held, id) = self.kernel.resolve(handle)?;
+                if kind != access.kind || held != rights {
+                    return Err(AxiomError::AccessDenied);
+                }
+
+                let target = destination.insert(access, id)?;
+                // The same reader reference now belongs to the new table.
+                self.kernel.close(handle)?;
+                target
+            }
+            GrantSource::Kernel | GrantSource::BootService { .. } => {
                 let delegation = Delegation {
                     table: self.kernel,
                     source: handle,

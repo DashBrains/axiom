@@ -27,7 +27,10 @@ use crate::ipc;
 use crate::objects;
 use crate::process::UserReturn;
 use crate::process::loader::{self, LoadError};
-use crate::process::{self, ProgramImage};
+use crate::process::{self, GrantSource, ProgramImage};
+
+// HELLO has a two-byte ID, one operation byte and four version bytes.
+const HELLO_BYTES: u32 = 7;
 
 /// The boot services, in the order they start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,16 +107,21 @@ pub(crate) fn start(service: Service) -> Result<bool, LoadError> {
         }
     };
     let image = loader::program_image(service.program())?;
-    let (connect, end) = ipc::kernel_pair().map_err(LoadError::Map)?;
+    let (connect, end) = ipc::service_pair(HELLO_BYTES).map_err(LoadError::Map)?;
 
     let rights = Rights::READ | Rights::WRITE;
     let image = ProgramImage::Elf(&image);
+    let source = GrantSource::BootService { reader: end };
     let spawned = match device {
-        Some(device) => process::spawn_with_args(image, &[(end, rights), (device, rights)], b""),
-        None => process::spawn_with_args(image, &[(end, rights)], b""),
+        Some(device) => {
+            process::spawn_kernel(image, b"", (source, &[(end, rights), (device, rights)]))
+        }
+        None => process::spawn_kernel(image, b"", (source, &[(end, rights)])),
     };
-    // The service holds its own reference now (or the spawn failed).
-    process::close_quietly(end);
+    if spawned.is_err() {
+        // Creation may have failed before it moved the reader.
+        process::close_quietly(end);
+    }
 
     match spawned.and_then(process::start_owned) {
         Ok(process) => {

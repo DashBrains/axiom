@@ -83,6 +83,16 @@ mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(any(
+    feature = "test-ipc",
+    feature = "test-services",
+    feature = "test-shm",
+    feature = "test-clock",
+    feature = "test-dns",
+    feature = "test-http",
+    feature = "test-https",
+    feature = "test-netd",
+    feature = "test-route",
+    feature = "test-tcp",
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call"
@@ -133,6 +143,19 @@ mod proxy;
 mod route;
 #[cfg(feature = "test-sched")]
 mod sched;
+#[cfg(any(
+    feature = "test-ipc",
+    feature = "test-services",
+    feature = "test-shm",
+    feature = "test-clock",
+    feature = "test-dns",
+    feature = "test-http",
+    feature = "test-https",
+    feature = "test-netd",
+    feature = "test-route",
+    feature = "test-tcp",
+))]
+mod service_ipc;
 #[cfg(feature = "test-services")]
 mod services;
 #[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]

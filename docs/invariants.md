@@ -972,13 +972,16 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   `usermode` grants the counting service's connect endpoint in slot 2 and
   the network service's in slot 3 (both `WRITE`, `DUPLICATE`, and
   `TRANSFER`, with slot 3 only after slot 2). The shell passes them on.
-  When a service ends, the kernel closes its process and its connect
-  endpoint, so its clients see
-  `PeerClosed`. Kernel-test images start none unless a test does.
+  The kernel moves each connect reader into its service at startup.
+  Clients move a dedicated reader in HELLO. If a service ends, a later
+  request sees `PeerClosed` and a committed call waiting for a reply sees
+  `OutcomeUnknown`. Kernel-test images start no service unless a test does.
 - **X8 — The counting and network connect endpoints only accept HELLO.**
-  Requests and replies use correlated ids after negotiation. The service
-  closes an individual client that sends an uncorrelatable or
-  wrong-direction message. It answers correlated requests with invalid
+  Each connect channel carries up to seven HELLO bytes and one handle.
+  The service checks the endpoint's rights and the largest reply it can
+  carry before accepting it. Requests use kernel-assigned IDs after
+  negotiation. The service closes an individual client that sends an
+  uncorrelatable or wrong-direction message. It answers correlated requests with invalid
   fields or handles with `BadRequest` and releases refused handles.
   [ADR 0043](adr/0043-service-message-format.md) defines the format.
 - **X9 — `channel_wait` registers before checking readiness.** The kernel

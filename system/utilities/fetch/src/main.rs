@@ -45,9 +45,12 @@ use tls_client::{
     Suite, TlsConnection, TlsError, TrustAnchor, Verifier, WRITE_BUFFER,
 };
 use user_runtime::abi::fs::{CREATE, EXCLUSIVE};
-use user_runtime::abi::process::{self, Grant};
+use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, ServiceConnectError, ServiceRequestError, Start, print, println};
+use user_runtime::{
+    MessageTransfer, Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start, print,
+    println,
+};
 
 user_runtime::main!(run);
 
@@ -327,10 +330,7 @@ fn fetch(job: &Job<'_>, response: &mut Response) -> Result<Option<u64>, Failure>
         Some(file) => Some(saving_for(file, job.directory, &mut name_buffer)?),
         None => None,
     };
-    let sink = open_sink(job.console, saving).map_err(|error| {
-        user_runtime::close_quietly(connection);
-        Failure::Write(error)
-    })?;
+    let sink = open_sink(job.console, saving).map_err(Failure::Write)?;
 
     let transport = match tls {
         None => Ok(Transport::Plain(connection)),
@@ -345,9 +345,6 @@ fn fetch(job: &Job<'_>, response: &mut Response) -> Result<Option<u64>, Failure>
         transport.send(request)?;
         exchange(&mut transport, &mut receiver)
     });
-
-    // Closing the connection aborts it if it is still open.
-    user_runtime::close_quietly(connection);
 
     finish(receiver.sink, saving, result)
 }
@@ -368,7 +365,7 @@ fn encode_request<'b>(url: &Url<'_>, buffer: &'b mut [u8; 512]) -> Result<&'b [u
 }
 
 /// Opens a connection to `host` through the network service.
-fn connect_to(network: Handle, host: &str, port: u16) -> Result<Handle, Failure> {
+fn connect_to(network: Handle, host: &str, port: u16) -> Result<OwnedHandle, Failure> {
     let control =
         user_runtime::connect_service(network, VERSION, SLACK).map_err(|error| match error {
             ServiceConnectError::Channel(AxiomError::PeerClosed) => {
@@ -392,14 +389,12 @@ fn connect_to(network: Handle, host: &str, port: u16) -> Result<Handle, Failure>
                 Failure::ServiceMessage("invalid connection reply")
             }
         })?;
-    let connection = address_of(control, host).and_then(|address| open(control, address, port));
-    user_runtime::close_quietly(control);
-
-    connection
+    let address = address_of(&control, host)?;
+    open(&control, address, port)
 }
 
 /// `host` as an address: itself if it is one, else resolved by the service.
-fn address_of(control: Handle, host: &str) -> Result<[u8; 4], Failure> {
+fn address_of(control: &OwnedHandle, host: &str) -> Result<[u8; 4], Failure> {
     if let Some(address) = net_protocol::parse_ipv4(host) {
         return Ok(address);
     }
@@ -570,7 +565,7 @@ type Tls<'a> = TlsConnection<'a, Stream, Suite>;
 
 /// How the response arrives: connection messages, or TLS records on them.
 enum Transport<'a> {
-    Plain(Handle),
+    Plain(OwnedHandle),
     Tls(Box<Tls<'a>>),
 }
 
@@ -594,7 +589,7 @@ impl Transport<'_> {
                 for chunk in request.chunks(stream::MAX_DATA) {
                     let message = data_message(chunk, &mut buffer)
                         .ok_or(Failure::Service(AxiomError::InvalidArgument))?;
-                    send_patiently(*connection, message).map_err(Failure::Service)?;
+                    send_patiently(connection, message).map_err(Failure::Service)?;
                 }
                 Ok(())
             }
@@ -612,7 +607,7 @@ impl Transport<'_> {
             Self::Plain(connection) => {
                 let mut received = [0u8; MAX_MESSAGE];
 
-                match receive(*connection, &mut received)? {
+                match receive(connection, &mut received)? {
                     Message::Data(data) => {
                         let copy = buffer
                             .get_mut(..data.len())
@@ -650,8 +645,11 @@ enum Message<'b> {
 }
 
 /// Waits (at most [`IDLE`] ticks) for the next message.
-fn receive(connection: Handle, received: &mut [u8; MAX_MESSAGE]) -> Result<Message<'_>, Failure> {
-    if let Err(error) = user_runtime::wait_any(&[connection], IDLE) {
+fn receive<'a>(
+    connection: &OwnedHandle,
+    received: &'a mut [u8; MAX_MESSAGE],
+) -> Result<Message<'a>, Failure> {
+    if let Err(error) = user_runtime::wait_service(connection, IDLE) {
         if error == AxiomError::TimedOut {
             return Err(Failure::TimedOut);
         }
@@ -706,7 +704,7 @@ fn tls_failure(error: TlsError) -> Failure {
 
 /// The connection's channel as a byte stream, for TLS.
 struct Stream {
-    connection: Handle,
+    connection: OwnedHandle,
     buffer: [u8; MAX_MESSAGE],
     start: usize,
     end: usize,
@@ -727,7 +725,7 @@ impl embedded_io::Read for Stream {
             }
 
             let mut received = [0u8; MAX_MESSAGE];
-            match receive(self.connection, &mut received) {
+            match receive(&self.connection, &mut received) {
                 Ok(Message::Data(data)) => {
                     let copy = self
                         .buffer
@@ -764,7 +762,7 @@ impl embedded_io::Write for Stream {
         let mut buffer = [0u8; MAX_MESSAGE];
         let message = data_message(chunk, &mut buffer).ok_or(ErrorKind::InvalidData)?;
 
-        send_patiently(self.connection, message).map_err(|_| ErrorKind::BrokenPipe)?;
+        send_patiently(&self.connection, message).map_err(|_| ErrorKind::BrokenPipe)?;
         Ok(n)
     }
 
@@ -914,7 +912,11 @@ fn read_whole(handle: Handle, most: usize) -> Option<Vec<u8>> {
 
 /// The TLS handshake over `connection`, for `host` (sent as SNI unless it
 /// is an address).
-fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<'static>, Failure> {
+fn handshake(
+    tls: TlsStart,
+    connection: OwnedHandle,
+    host: &str,
+) -> Result<Transport<'static>, Failure> {
     let TlsStart {
         read,
         write,
@@ -962,26 +964,22 @@ fn write_all(file: Handle, mut data: &[u8]) -> Result<(), AxiomError> {
 }
 
 /// Sends a message, waiting while the service has no room for it.
-fn send_patiently(connection: Handle, message: &[u8]) -> Result<(), AxiomError> {
+fn send_patiently(connection: &OwnedHandle, message: &[u8]) -> Result<(), AxiomError> {
     let deadline = user_runtime::ticks() + IDLE;
     loop {
-        match user_runtime::send(connection, message, &[]) {
+        match user_runtime::channel_send(connection, message, &mut []) {
             Err(AxiomError::Busy) if user_runtime::ticks() < deadline => user_runtime::sleep(1),
             result => return result,
         }
     }
 }
 
-/// `handle` with the rights the service needs on a channel end.
-fn grant(handle: Handle) -> Grant {
-    Grant {
-        handle,
-        rights: Rights::READ | Rights::WRITE,
-    }
-}
-
 /// Sends one control request and takes its correlated reply.
-fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Result<T, Failure> {
+fn ask<T: Reply>(
+    control: &OwnedHandle,
+    request: Request<'_>,
+    transfers: &mut [MessageTransfer<'_>],
+) -> Result<T, Failure> {
     let mut message = [0; MAX_MESSAGE];
     let length = request
         .encode(&mut message)
@@ -991,7 +989,7 @@ fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Res
         control,
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
-            grants,
+            transfers,
             timeout: u64::from(TIMEOUT) + SLACK,
         },
         &mut reply,
@@ -1006,31 +1004,31 @@ fn ask<T: Reply>(control: Handle, request: Request<'_>, grants: &[Grant]) -> Res
     })
 }
 
-fn resolve(control: Handle, name: &str) -> Result<ResolveReply, Failure> {
+fn resolve(control: &OwnedHandle, name: &str) -> Result<ResolveReply, Failure> {
     let request = Request::Resolve {
         timeout: TIMEOUT,
         name: name.as_bytes(),
     };
-    ask(control, request, &[])
+    ask(control, request, &mut [])
 }
 
 /// Opens a connection and owns its handle until the service accepts it.
-fn open(control: Handle, to: [u8; 4], port: u16) -> Result<Handle, Failure> {
-    let (mine, theirs) = user_runtime::channel().map_err(Failure::Service)?;
+fn open(control: &OwnedHandle, to: [u8; 4], port: u16) -> Result<OwnedHandle, Failure> {
+    let (mine, mut theirs) = user_runtime::service_channel().map_err(Failure::Service)?;
     let request = Request::Open {
         to,
         port,
         timeout: TIMEOUT,
     };
-    let asked: Result<OpenReply, Failure> = ask(control, request, &[grant(theirs)]);
-    user_runtime::close_quietly(theirs);
+    let rights = Rights::READ | Rights::WRITE;
+    let reply: OpenReply = ask(
+        control,
+        request,
+        &mut [MessageTransfer::Move(&mut theirs, rights)],
+    )?;
+    if reply.status == Status::Ok {
+        return Ok(mine);
+    }
 
-    let failure = match asked {
-        Ok(reply) if reply.status == Status::Ok => return Ok(mine),
-        Ok(reply) => Failure::Network(reply.status),
-        Err(failure) => failure,
-    };
-    user_runtime::close_quietly(mine);
-
-    Err(failure)
+    Err(Failure::Network(reply.status))
 }

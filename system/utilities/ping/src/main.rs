@@ -15,9 +15,9 @@
 #![no_main]
 
 use net_protocol::{Ipv4, MAX_MESSAGE, PingReply, Reply, ReplyError, Request, Status, VERSION};
+use user_runtime::abi::AxiomError;
 use user_runtime::abi::process;
-use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Out, ServiceRequestError, Start, println};
+use user_runtime::{Out, OwnedHandle, ServiceRequestError, Start, println};
 
 user_runtime::main!(run);
 
@@ -35,7 +35,7 @@ const TICK_MS: u32 = 10;
 
 /// The host to ping and the connection to the network service that does it.
 struct Pinger {
-    client: Handle,
+    client: OwnedHandle,
     address: [u8; 4],
     data: [u8; DATA_BYTES],
 }
@@ -83,10 +83,7 @@ fn run(start: &Start) -> u64 {
         }
     };
 
-    let status = Pinger::new(client, address).run(&mut out, count);
-    user_runtime::close_quietly(client);
-
-    status
+    Pinger::new(client, address).run(&mut out, count)
 }
 
 /// The address and request count, if the arguments are `<address> [count]`.
@@ -108,7 +105,7 @@ fn parse_arguments(start: &Start) -> Option<([u8; 4], u16)> {
 }
 
 impl Pinger {
-    fn new(client: Handle, address: [u8; 4]) -> Self {
+    fn new(client: OwnedHandle, address: [u8; 4]) -> Self {
         let mut data = [0u8; DATA_BYTES];
         for (byte, letter) in data.iter_mut().zip((b'a'..=b'z').cycle()) {
             *byte = letter;
@@ -224,10 +221,10 @@ impl Pinger {
         })?;
         let mut reply = [0u8; MAX_MESSAGE];
         let (length, count) = user_runtime::request_service(
-            self.client,
+            &self.client,
             user_runtime::ServiceCall {
                 request: message.get(..length).unwrap_or(&[]),
-                grants: &[],
+                transfers: &mut [],
                 timeout: u64::from(TIMEOUT) + SLACK,
             },
             &mut reply,

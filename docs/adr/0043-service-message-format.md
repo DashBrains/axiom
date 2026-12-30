@@ -51,8 +51,10 @@ The connect endpoint is only for HELLO. The service sends the reply on
 the new channel with zero handles. The reply carries the service's
 protocol, major, and highest minor as fields after its outcome. It uses
 outcome 0 to accept, 4 if full, and 7 for another protocol, another
-major, or a minor above its own. An accepted connection uses the minor
-the client proposed. The service sends only events and outcomes of
+major, a minor above its own, or a channel too small for the service's
+largest reply. If the refusal cannot fit, the service closes the channel.
+An accepted connection uses the minor the client proposed. The service
+sends only events and outcomes of
 that minor version. Any nonzero outcome is a refusal, including a
 number the client has never seen. The service closes the new endpoint
 after a refusal without starting work. If the channel closes and no answer
@@ -60,9 +62,9 @@ to HELLO was queued, the client reports that the service is gone.
 
 Clients may queue requests before the reply. They wait for acceptance
 before transferring another endpoint, so the kernel can first remove
-the HELLO endpoint from the connect queue. A private counting service
-uses the same handshake. A channel handed over by an operation inherits
-that connection's protocol and version. It does not negotiate again.
+the HELLO endpoint from the connect queue. A channel handed over by an
+operation inherits that connection's protocol and version. It does not
+negotiate again.
 
 ### Fields and handles
 
@@ -93,11 +95,11 @@ the problem.
 A handle travels in the kernel's handle array. Definitions specify order,
 kind, and rights. Services refuse a wrong number of handles or any handle
 they can identify as unusable before work. The receiver closes each
-handle it does not keep. ABI 1.5 adds `handle_info` and returns the kind and
-rights of handles received on new channels. The current services still use
-the old operations. They check waitability for read access and end the
-connection if a later send fails. [ADR 0046](0046-handles-and-messages.md)
-defines the new operations.
+handle it does not keep. Both boot services check received kinds and
+rights before performing work. They use `handle_info` to read channel
+limits. Clients move the service reader in HELLO, then use `channel_call`
+for requests with replies. The service copies the kernel's ID into the
+reply. [ADR 0046](0046-handles-and-messages.md) defines the channel operations.
 
 ### Counting shared memory
 
@@ -246,12 +248,11 @@ data beyond the channel envelope belongs in a memory object.
 
 Host tests verify number inventories, golden encodings, strict lengths,
 canonical fields, and single-bit changes. QEMU cases exercise the service
-loops, refusals, and isolation between clients. The `netd` guest proves
-that a reply sent in the request direction closes only that client. The
-`tcp` guest verifies that failed delivery on a read-only stream does not
-stop other clients, and that a socket closing leaves its sibling visible
-in the connection list. Ownership of a retained channel copy is a separate
-kernel issue. See [the security policy](../../SECURITY.md).
+loops, refusals, and isolation between clients. The `netd` and `services`
+guests check that a reply sent in the request direction closes only that client.
+The `tcp` guest checks that the service rejects a read-only stream grant
+before opening a connection and that a closed stream leaves its sibling
+visible in the connection list.
 
 The first v2 release image used 117 pages for `fetch`, compared with 116
 at the starting revision. It keeps three of the 120 permitted pages

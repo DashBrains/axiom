@@ -15,6 +15,7 @@ use net_protocol::{
 };
 
 use crate::scheduler::{self, clock};
+use crate::tests::msg::moving;
 use crate::tests::proxy::Proxy;
 
 pub(super) const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
@@ -56,10 +57,10 @@ pub(super) fn send_hello(
     entry: Handle,
     version: Version,
 ) -> Result<Handle, AxiomError> {
-    let (mine, theirs) = p.channel()?;
-    let sent = p.send(entry, &Hello::new(version).encode(), &[(theirs, RW)]);
-    p.close(theirs)?;
+    let (mine, theirs) = p.service_channel()?;
+    let sent = p.send_native(entry, &Hello::new(version).encode(), &[moving(theirs, RW)]);
     if let Err(error) = sent {
+        p.close(theirs)?;
         p.close(mine)?;
         return Err(error);
     }
@@ -77,13 +78,12 @@ pub(super) fn receive_hello(
 
 /// Sends `request` and returns the reply's bytes.
 pub(super) fn ask(p: &mut Proxy, channel: Handle, request: &[u8]) -> Result<Vec<u8>, AxiomError> {
-    p.send(channel, request, &[])?;
+    p.send_native(channel, request, &[])?;
     reply(p, channel)
 }
 
 pub(super) fn reply(p: &mut Proxy, channel: Handle) -> Result<Vec<u8>, AxiomError> {
-    p.wait_any(&[channel], PATIENCE)?;
-    p.receive(channel, MAX_MESSAGE, 0).map(|(bytes, _)| bytes)
+    p.wait_native(channel, PATIENCE)
 }
 
 pub(super) fn encode(request: &Request<'_>) -> Vec<u8> {
@@ -180,10 +180,9 @@ pub(super) fn open(
         port: destination.port,
         timeout: destination.timeout,
     };
-    let (mine, theirs) = p.channel().expect("channel");
-    p.send(channel, &encode(&request), &[(theirs, RW)])
+    let (mine, theirs) = p.service_channel().expect("channel");
+    p.send_native(channel, &encode(&request), &[moving(theirs, RW)])
         .expect("open");
-    p.close(theirs).expect("close");
     let bytes = reply(p, channel).expect("open reply");
     let reply = net_protocol::OpenReply::decode(&bytes, 0).expect("an open reply");
     (reply, mine)
@@ -201,7 +200,7 @@ pub(super) fn send_data(p: &mut Proxy, connection: Handle, data: &[u8]) {
         let message = &out[..length];
         let deadline = clock::ticks() + PATIENCE;
         loop {
-            match p.send(connection, message, &[]) {
+            match p.send_native(connection, message, &[]) {
                 Ok(()) => break,
                 Err(AxiomError::Busy) if clock::ticks() < deadline => idle(1),
                 Err(error) => panic!("send: {error:?}"),

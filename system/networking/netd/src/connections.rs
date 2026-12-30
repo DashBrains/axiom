@@ -25,10 +25,11 @@ use net_protocol::{
     stream,
 };
 use net_stack::{SendError, Sent, tcp};
+use user_runtime::abi::AxiomError;
 use user_runtime::abi::channel::MAX_HANDLES;
-use user_runtime::abi::{AxiomError, Handle};
+use user_runtime::{OwnedHandle, channel_receive, channel_send};
 
-use super::{Activity, Service, close_all, ignore_failure};
+use super::{Activity, Service, ignore_failure};
 
 /// Segments sent for one connection per pass, at most.
 const SEGMENTS_PER_PASS: usize = 8;
@@ -79,7 +80,7 @@ enum Phase {
 pub(super) struct Slot {
     active: bool,
     tcp: tcp::Connection,
-    pub(super) channel: Handle,
+    pub(super) channel: Option<OwnedHandle>,
     /// The client whose `OPEN` made the connection.
     owner: usize,
     phase: Phase,
@@ -97,7 +98,7 @@ impl Slot {
     const EMPTY: Self = Self {
         active: false,
         tcp: tcp::Connection::new(),
-        channel: Handle::from_raw(0),
+        channel: None,
         owner: 0,
         phase: Phase::Ending,
         deadline: 0,
@@ -108,10 +109,15 @@ impl Slot {
         blocked: false,
     };
 
+    fn send(&self, bytes: &[u8]) -> Result<(), AxiomError> {
+        let channel = self.channel.as_ref().ok_or(AxiomError::PeerClosed)?;
+        channel_send(channel, bytes, &mut [])
+    }
+
     /// Takes the slot for the connection `open` asks for, on `local_port`.
-    fn begin(&mut self, open: &OpenRequest, local_port: u16) {
+    fn begin(&mut self, open: OpenRequest, local_port: u16) {
         self.active = true;
-        self.channel = open.channel;
+        self.channel = Some(open.channel);
         self.owner = open.client;
         self.phase = Phase::Resolving;
         self.deadline = open.now + u64::from(open.timeout);
@@ -225,7 +231,7 @@ pub(super) struct Arrival<'a> {
 /// the connection's channel.
 pub(super) struct OpenRequest {
     pub(super) client: usize,
-    pub(super) channel: Handle,
+    pub(super) channel: OwnedHandle,
     pub(super) to: [u8; 4],
     pub(super) port: u16,
     pub(super) timeout: u16,
@@ -256,15 +262,8 @@ fn tcp_status(error: tcp::Error) -> Status {
 
 impl Service {
     /// Starts an `OPEN`; the reply now if it fails at once.
-    pub(super) fn start_open(&mut self, open: &OpenRequest) -> Option<OpenReply> {
-        let refuse = |status| {
-            user_runtime::close_quietly(open.channel);
-            Some(OpenReply::failed(status))
-        };
-
-        if !user_runtime::is_waitable(open.channel) {
-            return refuse(Status::BadRequest);
-        }
+    pub(super) fn start_open(&mut self, open: OpenRequest) -> Option<OpenReply> {
+        let refuse = |status| Some(OpenReply::failed(status));
         if self.device.is_failed() {
             return refuse(Status::DeviceFailed);
         }
@@ -282,12 +281,13 @@ impl Service {
             return refuse(Status::Busy);
         };
 
+        let (owner, now) = (open.client, open.now);
         self.connections[id].begin(open, local_port);
         self.tcp_totals.opened = self.tcp_totals.opened.wrapping_add(1);
-        if let Some(Some(client)) = self.clients.get_mut(open.client) {
+        if let Some(Some(client)) = self.clients.get_mut(owner) {
             client.activity = Activity::Opening;
         }
-        self.step_connection(id, open.now);
+        self.step_connection(id, now);
 
         None
     }
@@ -466,7 +466,7 @@ impl Service {
                 return;
             };
 
-            match user_runtime::send(connection.channel, data, &[]) {
+            match connection.send(data) {
                 Ok(()) => connection.tcp.consume(n),
                 Err(AxiomError::Busy) => {
                     connection.blocked = true;
@@ -484,18 +484,23 @@ impl Service {
     /// Reads one message the client sent on the connection's channel.
     pub(super) fn read_connection(&mut self, id: SlotId, now: u64) {
         let mut message = [0u8; MAX_MESSAGE];
-        let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let channel = self.connections[id].channel;
-        let Ok((length, count)) = user_runtime::receive(channel, &mut message, &mut handles) else {
-            // The client closed its end: cancel.
-            self.abort(id);
+        let mut handles = [const { None }; MAX_HANDLES];
+        let connection = &mut self.connections[id];
+        let Some(channel) = connection.channel.as_ref() else {
             return;
         };
-        close_all(handles.get(..count).unwrap_or(&[]));
+        let received = match channel_receive(channel, &mut message, &mut handles) {
+            Ok(received) => received,
+            Err(AxiomError::Busy) => return,
+            Err(_) => {
+                self.abort(id);
+                return;
+            }
+        };
+        drop(handles);
 
-        let connection = &mut self.connections[id];
-        let bytes = message.get(..length).unwrap_or(&[]);
-        match stream::Message::from_client(bytes, count, connection.input) {
+        let bytes = message.get(..received.bytes).unwrap_or(&[]);
+        match stream::Message::from_client(bytes, received.handles, connection.input) {
             Ok(stream::Message::Data { bytes }) => {
                 connection.tcp.send(bytes);
             }
@@ -504,11 +509,7 @@ impl Service {
                 connection.input = stream::InputState::Finished;
             }
             _ => {
-                ignore_failure(user_runtime::send(
-                    channel,
-                    &stream::close(Status::BadRequest),
-                    &[],
-                ));
+                ignore_failure(connection.send(&stream::close(Status::BadRequest)));
                 self.abort(id);
                 return;
             }
@@ -550,7 +551,7 @@ impl Service {
             }
 
             connection.tcp.abort(&mut self.segment);
-            user_runtime::close_quietly(connection.channel);
+            drop(connection.channel.take());
             self.tcp_totals.aborted = self.tcp_totals.aborted.wrapping_add(1);
             self.free(id);
         }
@@ -570,9 +571,9 @@ impl Service {
             );
         }
 
-        let connection = &self.connections[id];
+        let connection = &mut self.connections[id];
         if connection.phase != Phase::Ending {
-            user_runtime::close_quietly(connection.channel);
+            drop(connection.channel.take());
         }
         self.tcp_totals.aborted = self.tcp_totals.aborted.wrapping_add(1);
         self.free(id);
@@ -587,7 +588,7 @@ impl Service {
             return;
         }
 
-        let sent = user_runtime::send(connection.channel, &stream::close(status), &[]);
+        let sent = connection.send(&stream::close(status));
         match sent {
             Ok(()) => self.close_channel(id, status),
             Err(AxiomError::Busy) => connection.blocked = true,
@@ -603,11 +604,7 @@ impl Service {
             return;
         }
 
-        ignore_failure(user_runtime::send(
-            connection.channel,
-            &stream::close(status),
-            &[],
-        ));
+        ignore_failure(connection.send(&stream::close(status)));
         self.close_channel(id, status);
     }
 
@@ -615,7 +612,7 @@ impl Service {
     /// done.
     fn close_channel(&mut self, id: SlotId, status: Status) {
         let connection = &mut self.connections[id];
-        user_runtime::close_quietly(connection.channel);
+        drop(connection.channel.take());
         connection.phase = Phase::Ending;
         connection.blocked = false;
 
@@ -632,9 +629,9 @@ impl Service {
 
     /// Answers the client's `OPEN` with a failure and drops the slot.
     fn fail_open(&mut self, id: SlotId, status: Status) {
-        let connection = &self.connections[id];
+        let connection = &mut self.connections[id];
         let owner = connection.owner;
-        user_runtime::close_quietly(connection.channel);
+        drop(connection.channel.take());
 
         if status == Status::Refused {
             self.tcp_totals.refused = self.tcp_totals.refused.wrapping_add(1);

@@ -29,15 +29,18 @@
 )]
 
 use abi::channel::{MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
-use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
 use word_count::{Count, Counts, FILE_VERSION, Hello, HelloReply, HelloStatus, UNSUPPORTED};
 
+use super::msg::{current, moving};
 use crate::ipc;
 use crate::objects::{self, Object};
-use crate::process;
+use crate::process::{
+    self,
+    services::{self, Service},
+};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -47,13 +50,6 @@ const READ: u64 = Rights::READ.bits() as u64;
 const DUP: u64 = Rights::DUPLICATE.bits() as u64;
 /// Ticks a blocked receiver must stay off the CPU.
 const QUIET_TICKS: u64 = 10;
-
-/// The handles the proxy holds for the service case.
-#[derive(Clone, Copy)]
-struct Handles {
-    root: Handle,
-    console: Handle,
-}
 
 fn channels() -> usize {
     objects::stats().live(ObjectKind::Channel)
@@ -69,16 +65,13 @@ pub(super) fn run() {
             (boot.root, Rights::READ | Rights::WRITE | Rights::DUPLICATE),
             (boot.console, Rights::WRITE | Rights::DUPLICATE),
         ]);
-        let handles = Handles {
-            root: handles[0],
-            console: handles[1],
-        };
+        let root = handles[0];
 
-        basics(&mut c, &mut p, handles.root);
-        transfers(&mut c, &mut p, handles.root);
+        basics(&mut c, &mut p, root);
+        transfers(&mut c, &mut p, root);
         exhaustion(&mut c, &mut p);
-        service(&mut c, &mut p, handles);
     }
+    service(&mut c, boot);
 
     two_processes(&mut c, boot);
 
@@ -307,46 +300,39 @@ fn exhaustion(c: &mut Checks, p: &mut Proxy) {
     c.check("and leaves no endpoint").equals(channels(), before);
 }
 
-fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
-    let Handles { root, console } = handles;
-
-    let start = |p: &mut Proxy| -> (Handle, Handle) {
-        let (client, service) = p.channel().expect("channel");
-        let program = p.open(root, "bin/wcd", READ).expect("open wcd");
-        let child = p
-            .spawn(program, &[(service, Rights::READ | Rights::WRITE)], b"")
-            .expect("spawn wcd");
-        p.close(program).expect("close");
-        p.close(service).expect("close");
-        let (mine, theirs) = p.channel().expect("client channel");
-        let hello = Hello::new(FILE_VERSION);
-        p.send(
-            client,
+fn service(c: &mut Checks, boot: &objects::BootHandles) {
+    services::start(Service::Counting).expect("start wcd");
+    let entry = services::connect(Service::Counting).expect("connect endpoint");
+    let rights = Rights::READ | Rights::TRANSFER;
+    let (mut p, grants) = current(&[(entry, Rights::WRITE), (boot.root, rights)]);
+    let (entry, root) = (grants[0], grants[1]);
+    let hello = Hello::new(FILE_VERSION);
+    let connect = |p: &mut Proxy, entry: Handle| {
+        let (mine, far) = p.service_channel().expect("client channel");
+        p.send_native(
+            entry,
             &hello.encode(),
-            &[(theirs, Rights::READ | Rights::WRITE)],
+            &[moving(far, Rights::READ | Rights::WRITE)],
         )
-        .expect("send hello");
-        p.close(theirs).expect("close");
-        p.close(client).expect("close");
-        let (reply, handles) = p.receive(mine, 64, 0).expect("hello reply");
+        .expect("move the service end");
+        let reply = p.wait_native(mine, 500).expect("HELLO reply");
         assert_eq!(
-            HelloReply::decode(hello, &reply, handles.len())
+            HelloReply::decode(hello, &reply, 0)
                 .expect("decode hello")
                 .status,
             HelloStatus::Accepted.into(),
         );
-        (mine, child)
+        mine
     };
 
     let count = Count::header(NonZeroU16::new(2).expect("nonzero")).expect("request");
     let request = count.request_bytes();
-    let (client, child) = start(p);
+    let client = connect(&mut p, entry);
     let file = p
-        .open(root, "disk/notes/todo.txt", READ | DUP)
+        .open(root, "disk/notes/todo.txt", u64::from(rights.bits()))
         .expect("open");
-    p.send(client, &request, &[(file, Rights::READ)])
-        .expect("request");
-    let reply = p.receive(client, 64, 0).expect("reply").0;
+    p.start_service_call(client, (&request, &[moving(file, Rights::READ)], 500));
+    let reply = p.finish_service_call().expect("reply");
     c.check("the service counts a transferred file").equals(
         (reply.len(), Counts::decode(count, &reply, 0)),
         (
@@ -358,62 +344,54 @@ fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
             })),
         ),
     );
-
-    p.send(client, &[3, 0, 9], &[]).expect("unknown operation");
+    p.start_service_call(client, (&[3, 0, 9], &[], 500));
     c.check("an unknown operation gets a correlated refusal")
         .equals(
-            p.receive(client, 64, 0).map(|(reply, _)| reply),
+            p.finish_service_call(),
             Ok([3, 0, 137, UNSUPPORTED].to_vec()),
         );
 
+    let owner = services::process(Service::Counting).expect("service process");
     p.close(client).expect("close client");
-    c.check("the service ends cleanly when its client closes")
-        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
-    p.close(child).expect("close child");
+    super::service_ipc::await_handle_count(owner, 2);
+    c.check("the service releases its connection when the client closes")
+        .equals(super::service_ipc::handle_count(owner), 2);
 
-    // The client is gone before the reply.
-    let (client, child) = start(p);
-    p.send(client, &request, &[(file, Rights::READ)])
+    let leaving = connect(&mut p, entry);
+    let file = p
+        .open(root, "disk/notes/todo.txt", u64::from(rights.bits()))
+        .expect("open");
+    p.send_native(leaving, &request, &[moving(file, Rights::READ)])
         .expect("request");
-    p.close(client).expect("close client");
-    c.check("and when its client is gone before the reply")
-        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
-    p.close(child).expect("close child");
+    p.close(leaving).expect("close before taking reply");
+    super::service_ipc::await_handle_count(owner, 2);
+    c.check("the service releases the request when the client leaves early")
+        .equals(super::service_ipc::handle_count(owner), 2);
 
-    // The client process dies (a crash holding the only client endpoint).
-    let (client, child) = start(p);
+    let (mut faulting, handles) = current(&[(
+        services::connect(Service::Counting).expect("entry"),
+        Rights::WRITE,
+    )]);
+    let _client = connect(&mut faulting, handles[0]);
+    faulting.write_after(1);
+    faulting.post(syscall::YIELD, [0; 5]);
+    c.check("a client that faults is gone").equals(
+        faulting.end().status(),
+        abi::process::ExitStatus::Faulted(14),
+    );
+    drop(faulting);
+    super::service_ipc::await_handle_count(owner, 2);
+    c.check("the service releases a faulted client's connection")
+        .equals(super::service_ipc::handle_count(owner), 2);
 
-    let crash = p.open(root, "bin/crash", READ).expect("open crash");
-    let crasher = p
-        .spawn(
-            crash,
-            &[
-                (console, Rights::WRITE),
-                (client, Rights::READ | Rights::WRITE),
-            ],
-            b"",
-        )
-        .expect("spawn crash");
-    p.close(crash).expect("close");
-    p.close(client).expect("close client");
-    c.check("a client that faults is gone")
-        .equals(p.wait(crasher), Ok(ExitStatus::Faulted(14)));
-    p.close(crasher).expect("close");
-    c.check("and the service ends cleanly")
-        .equals(p.wait(child), Ok(ExitStatus::Exited(0)));
-    p.close(child).expect("close child");
-
-    // The service dies while its client waits: kill it from the kernel.
-    let (client, child) = start(p);
-    p.post(syscall::RECEIVE, Proxy::receive_args(client, 64, 0));
+    let client = connect(&mut p, entry);
+    scheduler::remove(process::thread_slot(owner).expect("slot"));
+    p.start_service_call(client, (&request, &[], 500));
     wait_blocked(p.slot());
-    process::close_in(p.process(), child).expect("kill the service");
-
-    c.check("the service's death wakes its blocked client with PeerClosed")
-        .equals(p.finish(), Err(AxiomError::PeerClosed));
-
+    services::stop(Service::Counting).expect("stop wcd");
+    c.check("service death ends a committed request with OutcomeUnknown")
+        .equals(p.finish_service_call(), Err(AxiomError::OutcomeUnknown));
     p.close(client).expect("close client");
-    p.close(file).expect("close file");
 }
 
 /// Waits until the thread in `slot` blocks on a channel.

@@ -39,6 +39,7 @@ use crate::process::services::{self, Service};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::msg::{copying, moving};
 use crate::tests::netclient::{
     Destination, PATIENCE, PEER, connected, connections, encode, idle, open, read_close, read_data,
     reply, send_data, wait_configured,
@@ -75,10 +76,13 @@ pub(super) fn run() {
     let entry = services::connect(Service::Network).expect("connect endpoint");
     let boot = objects::boot_handles().expect("boot handles");
     {
-        let (mut p, handles) = Proxy::new(&[
-            (entry, Rights::WRITE),
-            (boot.root, Rights::READ.union(Rights::DUPLICATE)),
-        ]);
+        let (mut p, handles) = Proxy::for_version(
+            abi::version::CURRENT,
+            &[
+                (entry, Rights::WRITE),
+                (boot.root, Rights::READ.union(Rights::DUPLICATE)),
+            ],
+        );
         let ch = connected(&mut p, handles[0]).expect("connect");
         wait_configured(&mut p, ch);
 
@@ -133,7 +137,8 @@ fn exchange(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     c.check("3,000 bytes (three segments) come back exactly")
         .equals(echoed == data, true);
 
-    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
+    p.send_native(conn, &stream::shutdown(), &[])
+        .expect("shutdown");
     c.check("after our FIN, the peer's: CLOSE Ok, and the channel closes")
         .equals(
             (read_close(p, conn), reply(p, conn).map(|_| ())),
@@ -166,7 +171,8 @@ fn loss(c: &mut Checks, p: &mut Proxy, ch: Handle) {
             (&b"lost once, sent twice"[..], 1),
         );
 
-    p.send(conn, &stream::shutdown(), &[]).expect("shutdown");
+    p.send_native(conn, &stream::shutdown(), &[])
+        .expect("shutdown");
     assert_eq!(read_close(p, conn), Some(Status::Ok));
     p.close(conn).expect("close");
 }
@@ -268,15 +274,14 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
     let refused = Ok(Some(Status::BadRequest));
     let status = |bytes: Vec<u8>| OpenReply::decode(&bytes, 0).ok().map(|reply| reply.status);
 
-    p.send(ch, &request, &[(directory, Rights::READ)])
+    p.send_native(ch, &request, &[copying(directory, Rights::READ)])
         .expect("send a directory as the channel");
     c.check("an OPEN with a directory is refused")
         .equals(reply(p, ch).map(status), refused);
 
-    let (mine, theirs) = p.channel().expect("channel");
-    p.send(ch, &request, &[(theirs, Rights::WRITE)])
+    let (mine, theirs) = p.service_channel().expect("channel");
+    p.send_native(ch, &request, &[moving(theirs, Rights::WRITE)])
         .expect("send a channel without READ");
-    p.close(theirs).expect("close");
     c.check("an OPEN with a channel without READ is refused, and closed")
         .equals(
             (reply(p, ch).map(status), reply_closed(p, mine)),
@@ -335,7 +340,7 @@ fn limits(c: &mut Checks, p: &mut Proxy, session: Session) {
         .equals(connections(p, ch).counters.aborted - aborted, 2);
 }
 
-/// A waitable but read-only endpoint fails only its own stream.
+/// Refuses a read-only endpoint before opening a TCP connection.
 fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
     let control = connected(p, session.entry).expect("connect second client");
     let request = encode(&Request::Open {
@@ -343,20 +348,19 @@ fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
         port: ECHO,
         timeout: TIMEOUT,
     });
-    let (mine, theirs) = p.channel().expect("channel");
-    p.send(control, &request, &[(theirs, Rights::READ)])
+    let (mine, theirs) = p.service_channel().expect("channel");
+    p.send_native(control, &request, &[moving(theirs, Rights::READ)])
         .expect("open");
-    p.close(theirs).expect("close");
     let open = reply(p, control).expect("open reply");
-    assert_eq!(
-        OpenReply::decode(&open, 0).expect("decode open").status,
-        Status::Ok
-    );
-    send_data(p, mine, b"one byte");
-
-    c.check("a stream without WRITE ends on the first delivery")
-        .equals(reply(p, mine).map(|_| ()), Err(AxiomError::PeerClosed));
-    c.check("another client is still served after the stream send fails")
+    c.check("an OPEN with a channel without WRITE is refused and closed")
+        .equals(
+            (
+                OpenReply::decode(&open, 0).expect("decode open").status,
+                reply_closed(p, mine),
+            ),
+            (Status::BadRequest, true),
+        );
+    c.check("another client is still served after the stream refusal")
         .equals(
             crate::tests::netclient::status(p, session.ch).device_ok,
             true,
@@ -372,8 +376,9 @@ fn shutdown_order(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     let (opened, channel) = open(p, ch, target());
     assert_eq!(opened.status, Status::Ok);
     send_data(p, channel, b"x");
-    p.send(channel, &stream::shutdown(), &[]).expect("shutdown");
-    p.send(channel, &stream::shutdown(), &[])
+    p.send_native(channel, &stream::shutdown(), &[])
+        .expect("shutdown");
+    p.send_native(channel, &stream::shutdown(), &[])
         .expect("late shutdown");
     c.check("a message after shutdown ends the stream as BadRequest")
         .equals(read_close(p, channel), Some(Status::BadRequest));
@@ -383,7 +388,8 @@ fn shutdown_order(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     assert_eq!(opened.status, Status::Ok);
     let aborted = connections(p, ch).counters.aborted;
     send_data(p, channel, b"x");
-    p.send(channel, &stream::shutdown(), &[]).expect("shutdown");
+    p.send_native(channel, &stream::shutdown(), &[])
+        .expect("shutdown");
     p.close(channel).expect("close after shutdown");
     idle(10);
     c.check("closing after shutdown aborts the connection")
@@ -406,7 +412,7 @@ fn zero_window(c: &mut Checks, p: &mut Proxy, ch: Handle) {
 
     let mut accepted = 0;
     let busy = loop {
-        match p.send(conn, message, &[]) {
+        match p.send_native(conn, message, &[]) {
             Ok(()) => accepted += 1,
             Err(error) => break error,
         }

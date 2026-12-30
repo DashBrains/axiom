@@ -111,12 +111,15 @@ mod positive {
     }
 
     fn connect_to(p: &mut Proxy, connect: Handle, version: Version) -> (Handle, Version) {
-        let (channel, service) = p.channel().expect("client channel");
+        let (channel, service) = p.service_channel().expect("client channel");
         let hello = Hello::new(version);
-        p.send(connect, &hello.encode(), &[(service, RW)])
-            .expect("send HELLO");
-        p.close(service).expect("close the service end");
-        let (reply, _) = p.receive(channel, MAX_BYTES, 0).expect("HELLO reply");
+        p.send_native(
+            connect,
+            &hello.encode(),
+            &[super::super::msg::moving(service, RW)],
+        )
+        .expect("send HELLO");
+        let reply = p.wait_native(channel, 600).expect("HELLO reply");
         let reply = HelloReply::decode(hello, &reply, 0).expect("decode HELLO");
         assert!(reply.accepted());
         (channel, reply.version)
@@ -137,10 +140,14 @@ mod positive {
         (object, rights, length): (Handle, Rights, u64),
     ) -> Result<WordCounts, Outcome> {
         let (header, request) = memory_request(length);
-        p.send(channel, &request, &[(object, rights)])
-            .expect("send descriptor");
-        let (reply, handles) = p.receive(channel, MAX_BYTES, 0).expect("counts");
-        WordCounts::decode(header, &reply, handles.len()).expect("decode counts")
+        p.send_native(
+            channel,
+            &request,
+            &[super::super::msg::copying(object, rights)],
+        )
+        .expect("send descriptor");
+        let reply = p.wait_native(channel, 600).expect("counts");
+        WordCounts::decode(header, &reply, 0).expect("decode counts")
     }
 
     fn count_shared(c: &mut Checks) {
@@ -263,12 +270,16 @@ mod positive {
         let file = open_count_file(p, root);
         let size = p.stat(file).expect("file size").size;
         let header = Count::header(NonZeroU16::new(3).expect("request id")).expect("count header");
-        p.send(channel, &header.request_bytes(), &[(file, Rights::READ)])
-            .expect("send file count");
-        let (reply, handles) = p.receive(channel, MAX_BYTES, 0).expect("file count reply");
+        p.send_native(
+            channel,
+            &header.request_bytes(),
+            &[super::super::msg::copying(file, Rights::READ)],
+        )
+        .expect("send file count");
+        let reply = p.wait_native(channel, 600).expect("file count reply");
         c.check("operation 1 still counts a file on the same 2.0 connection")
             .equals(
-                WordCounts::decode(header, &reply, handles.len())
+                WordCounts::decode(header, &reply, 0)
                     .expect("decode")
                     .map(|counts| counts.bytes),
                 Ok(size),
@@ -295,7 +306,10 @@ mod positive {
         let small = create(&mut other, PAGE, ALL);
 
         let (_, request) = memory_request(CountMemory::MAX_LENGTH);
-        busy.flood(busy_channel, (&request, &[(large, Rights::READ)]));
+        busy.flood(
+            busy_channel,
+            (&request, &[super::super::msg::copying(large, Rights::READ)]),
+        );
         let limit = clock::ticks() + 100;
         while busy.busy_sends() == 0 {
             assert!(
@@ -306,7 +320,11 @@ mod positive {
         }
         let (header, request) = memory_request(1);
         other
-            .send(other_channel, &request, &[(small, Rights::READ)])
+            .send_native(
+                other_channel,
+                &request,
+                &[super::super::msg::copying(small, Rights::READ)],
+            )
             .expect("send small count");
         c.check("the second client is answered while the first keeps its queue full")
             .equals(
@@ -314,7 +332,7 @@ mod positive {
                 Ok(0),
             );
         let (reply, handles) = other
-            .receive(other_channel, MAX_BYTES, 0)
+            .receive_native(other_channel, MAX_BYTES, 0)
             .expect("small count");
         let counted =
             WordCounts::decode(header, &reply, handles.len()).expect("decode small count");

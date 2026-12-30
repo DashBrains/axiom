@@ -183,6 +183,7 @@ impl UserContext {
     #[cfg(any(
         feature = "test-spawn",
         feature = "test-ipc",
+        feature = "test-netd",
         feature = "test-services",
         feature = "user-page-hooks"
     ))]
