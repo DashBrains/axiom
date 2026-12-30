@@ -271,8 +271,8 @@ that at the next send.
 
 ### Provisional ABI 1.4
 
-`channel_wait` uses provisional call number 73. Number 72 is reserved for
-`address_space_protect`. In a `WaitEntry`, the 32-bit handle from the
+`channel_wait` uses provisional call number 73, after `address_space_protect`.
+In a `WaitEntry`, the 32-bit handle from the
 caller's table is widened to fill the 64-bit endpoint field. The other two
 fields are little-endian `u32` values. The 1.0 dispatcher refuses the call.
 

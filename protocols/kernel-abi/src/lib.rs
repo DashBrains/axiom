@@ -524,6 +524,13 @@ pub mod syscall {
     /// [`crate::memory::RegionInfo`] record for the whole range around any
     /// address (the handle needs `READ`).
     pub const ADDRESS_SPACE_QUERY: u64 = PROVISIONAL + 7;
+    /// `address_space_protect(space, address, length, permissions)`: gives
+    /// every page of the range the [`crate::memory::Permissions`] (the handle
+    /// needs `WRITE`). The range can be part of a mapping, or cover several.
+    /// `NotFound` if a page of it is not mapped, and `AccessDenied` for
+    /// permissions above the maximum of a mapping. When the call returns, no
+    /// thread can use the old permissions, and code in the range can run.
+    pub const ADDRESS_SPACE_PROTECT: u64 = PROVISIONAL + 8;
 
     /// Provisional readiness wait on up to eight channels (ADR 0046).
     /// Arguments are the address of a `channel::WaitEntry` array, its count,
@@ -1182,8 +1189,9 @@ mod tests {
                 syscall::ADDRESS_SPACE_RESERVE,
                 syscall::ADDRESS_SPACE_UNMAP,
                 syscall::ADDRESS_SPACE_QUERY,
+                syscall::ADDRESS_SPACE_PROTECT,
             ],
-            [64, 65, 66, 67, 68, 69, 70, 71]
+            [64, 65, 66, 67, 68, 69, 70, 71, 72]
         );
 
         assert_eq!(syscall::CHANNEL_WAIT, 73);

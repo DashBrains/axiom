@@ -6,6 +6,8 @@
 //! - **Order:** a call with several mistakes returns the error of the first
 //!   one in the table of the ADR.
 //! - **Ranges:** overlaps, free pages, and reservations.
+//! - **Permissions:** a protect never goes above the maximum of a mapping, so
+//!   program code never becomes writable, and data never executable.
 //! - **Limits:** ranges, handles, objects, frames, and addresses. After each,
 //!   the program goes on.
 //! - **Isolation:** no memory object leaves its process, and a 1.0 program
@@ -13,7 +15,10 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::memory::{MAP_IN_RESERVED, MapRequest, Permissions, STATE_FREE, STATE_MAPPED};
+use abi::memory::{
+    CACHE_NORMAL, CACHE_UNCACHED, CACHE_WRITE_COMBINING, MAP_IN_RESERVED, MapRequest, Permissions,
+    STATE_FREE, STATE_MAPPED,
+};
 use abi::{AxiomError, Handle, Rights, process as layout, syscall, user};
 use alloc::vec::Vec;
 
@@ -50,6 +55,8 @@ pub(super) fn run() {
     order(&mut c, &mut p, console);
     overlaps(&mut c, &mut p);
     unmaps(&mut c, &mut p);
+    protects(&mut c, &mut p);
+    cache_modes(&mut c, &mut p);
     reservations_and_queries(&mut c, &mut p);
     never_leaves(&mut c, &mut p, root);
     ranges_run_out(&mut c, &mut p);
@@ -133,6 +140,7 @@ fn handles_refused(c: &mut Checks, p: &mut Client, console: Handle) {
         ("to reserve in", syscall::ADDRESS_SPACE_RESERVE),
         ("to unmap in", syscall::ADDRESS_SPACE_UNMAP),
         ("to query", syscall::ADDRESS_SPACE_QUERY),
+        ("to protect in", syscall::ADDRESS_SPACE_PROTECT),
         ("or to describe", syscall::ADDRESS_SPACE_INFO),
     ] {
         // Every other argument is wrong too, and the handle decides.
@@ -467,6 +475,125 @@ fn unmaps(c: &mut Checks, p: &mut Client) {
     p.unmap(FREE, 2 * PAGE).expect("unmap");
 }
 
+fn protects(c: &mut Checks, p: &mut Client) {
+    // Two mappings, the second one never writable, and then a reservation.
+    let object = p.create(4 * PAGE, ALL).expect("create");
+    p.map(MapRequest {
+        address: FREE,
+        ..read_write(object, 2 * PAGE)
+    })
+    .expect("map");
+    p.map(MapRequest {
+        address: FREE + 2 * PAGE,
+        permissions: 1,
+        maximum: 5,
+        ..read_write(object, 2 * PAGE)
+    })
+    .expect("map");
+    p.reserve(FREE + 4 * PAGE, PAGE).expect("reserve");
+    let state = |p: &mut Client| {
+        let ranges = [0, 2, 4].map(|page| p.query(FREE + page * PAGE));
+        (counts(), p.space_info(), ranges)
+    };
+    let before = state(p);
+
+    let missing = AxiomError::NotFound;
+    let denied = AxiomError::AccessDenied;
+    let (guard, end) = layout::STACK_REGION;
+    for (name, (address, length), permissions, error) in [
+        ("a protect of nothing", (FREE, 0), 1, INVALID),
+        ("of a part of a page", (FREE, 8), 1, INVALID),
+        ("from inside a page", (FREE + 8, PAGE), 1, INVALID),
+        ("at address zero", (0, PAGE), 1, INVALID),
+        ("beyond the window", (user::WINDOW_END, PAGE), 1, INVALID),
+        ("of a kernel page", (KERNEL, PAGE), 1, INVALID),
+        (
+            "that wraps around",
+            (FREE, u64::MAX - (PAGE - 1)),
+            1,
+            INVALID,
+        ),
+        ("with an unknown permission", (FREE, PAGE), 8, INVALID),
+        ("with one above 32 bits", (FREE, PAGE), 1 << 32 | 1, INVALID),
+        ("to write without read", (FREE, PAGE), 2, INVALID),
+        ("to execute without read", (FREE, PAGE), 4, INVALID),
+        ("to write and execute", (FREE, PAGE), 7, INVALID),
+        ("of a free page", (FREE + 5 * PAGE, PAGE), 1, missing),
+        ("of a reserved page", (FREE + 4 * PAGE, PAGE), 1, missing),
+        ("with a reserved page last", (FREE, 5 * PAGE), 1, missing),
+        (
+            "with a free page first",
+            (FREE - PAGE, 2 * PAGE),
+            1,
+            missing,
+        ),
+        ("of the guard page", (guard, PAGE), 1, missing),
+        ("above the maximum", (FREE, PAGE), 5, denied),
+        (
+            "above it in the last page alone",
+            (FREE, 3 * PAGE),
+            3,
+            denied,
+        ),
+        ("of program code, to write it", (CODE_BASE, PAGE), 3, denied),
+        ("of the stack, to run it", (end - PAGE, PAGE), 5, denied),
+        // With two mistakes, the first in the table counts.
+        ("in a wrong range with a wrong set", (FREE, 0), 7, INVALID),
+        (
+            "of a free page, to write and execute",
+            (0x1000, PAGE),
+            7,
+            INVALID,
+        ),
+        (
+            "of a reserved page above a maximum",
+            (FREE + 3 * PAGE, 2 * PAGE),
+            3,
+            missing,
+        ),
+    ] {
+        let args = [raw(p.space), address, length, permissions, 0];
+        c.check(name).equals(
+            p.proxy.call(syscall::ADDRESS_SPACE_PROTECT, args),
+            Err(error),
+        );
+    }
+    c.check("no refused protect had an effect")
+        .equals(state(p), before);
+
+    p.unmap(FREE, 5 * PAGE).expect("unmap");
+    p.proxy.close(object).expect("close");
+}
+
+/// Every object is ordinary memory. The other modes are for device memory,
+/// and nothing accepts them.
+fn cache_modes(c: &mut Checks, p: &mut Client) {
+    let object = p.create(PAGE, RW).expect("create");
+    p.map(MapRequest {
+        address: FREE,
+        ..read_write(object, PAGE)
+    })
+    .expect("map");
+    c.check("an object and its mapping have the normal cache mode")
+        .equals(
+            (
+                p.info(object).map(|info| info.cache_mode),
+                p.query(FREE).map(|region| region.cache_mode),
+            ),
+            (Ok(CACHE_NORMAL), Ok(CACHE_NORMAL)),
+        );
+    for (name, mode) in [
+        ("no creation takes the uncached mode", CACHE_UNCACHED),
+        ("nor the write-combining one", CACHE_WRITE_COMBINING),
+    ] {
+        let args = [PAGE, u64::from(RW.bits()), u64::from(mode), 0, 0];
+        c.check(name)
+            .equals(p.proxy.call(syscall::MEMORY_CREATE, args), Err(INVALID));
+    }
+    p.unmap(FREE, PAGE).expect("unmap");
+    p.proxy.close(object).expect("close");
+}
+
 fn reservations_and_queries(c: &mut Checks, p: &mut Client) {
     let before = p.space_info();
     let window = user::WINDOW_END - user::WINDOW_START;
@@ -582,6 +709,10 @@ fn ranges_run_out(c: &mut Checks, p: &mut Client) {
         .equals(p.unmap(FREE - 3 * PAGE, PAGE), Err(AxiomError::OutOfMemory));
     c.check("nor one at the edge of a range, which is a range until it is done")
         .equals(p.unmap(FREE - 4 * PAGE, PAGE), Err(AxiomError::OutOfMemory));
+    c.check("nor a protect in its middle").equals(
+        p.protect((FREE - 3 * PAGE, PAGE), Permissions::READ),
+        Err(AxiomError::OutOfMemory),
+    );
     c.check("and none has an effect")
         .equals((counts(), p.space_info()), before);
     c.check("a map inside a reservation of its size needs no room")
@@ -710,6 +841,22 @@ fn frames_run_out(c: &mut Checks, p: &mut Client) {
         .equals((counts(), p.space_info()), full);
     c.check("its range is free")
         .equals(p.query(across).map(|range| range.state), Ok(STATE_FREE));
+    p.map(MapRequest {
+        permissions: 0,
+        ..far(across)
+    })
+    .expect("a map without permissions needs no page table");
+    c.check("a protect without a frame for its page tables is refused too")
+        .equals(
+            p.protect((across, 4 * PAGE), Permissions::READ),
+            Err(AxiomError::OutOfMemory),
+        );
+    c.check("and leaves the permissions as they were").equals(
+        p.query(across)
+            .map(|range| (range.length, range.permissions)),
+        Ok((4 * PAGE, 0)),
+    );
+    p.unmap(across, 4 * PAGE).expect("unmap");
     memory::give_back(taken);
     c.check("with frames, the same map succeeds")
         .equals(p.map(far(across)), Ok(across));
@@ -733,7 +880,7 @@ fn old_program(c: &mut Checks) {
         Proxy::new(&[(boot.root, Rights::READ | Rights::WRITE | Rights::DUPLICATE)]);
     let root = *handles.first().expect("one handle");
     let before = counts();
-    for number in syscall::PROVISIONAL..=syscall::ADDRESS_SPACE_QUERY + 1 {
+    for number in syscall::PROVISIONAL..=syscall::ADDRESS_SPACE_PROTECT + 1 {
         assert_eq!(
             p.call(number, [PAGE, u64::from(RW.bits()), 0, 0, 0]),
             Err(INVALID),

@@ -99,6 +99,7 @@ readonly x86_session_table=(
     'user-copy|self|batch|peer|fat|-|calls whose pages are absent, leave, or change wait, retry, or fail without effect'
     'mem-objects|self|batch|-|fat|-|ring-3 programs create, map, share, split, and unmap memory objects, and leave none behind'
     'mem-negative|self|batch|-|fat|-|the memory calls refuse bad arguments, overlaps, and exhausted limits in order and without effect'
+    'mem-program|self|batch|-|fat|-|an ordinary program maps, protects, runs its own code, and grows, empties, and exhausts its heap'
     'shm|self|batch|-|fat|-|a 1 MiB shared count request, object lifetimes, and channel readiness'
     'shm-negative|self|batch|-|fat|-|refused authority, permissions, waits, and capacity limits on shared memory'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
@@ -1299,14 +1300,21 @@ check_case() {
             ;;
         mem-objects)
             expect_status "$status_success"
-            expect_lines '^mem-objects: .* ok$' 74
-            expect_lines '^test mem-objects: 74 checks passed$' 1
+            expect_lines '^mem-objects: .* ok$' 121
+            expect_lines '^test mem-objects: 121 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 133
-            expect_lines '^test mem-negative: 133 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 165
+            expect_lines '^test mem-negative: 165 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        mem-program)
+            expect_status "$status_success"
+            expect_lines '^mem-program: .* ok$' 20
+            expect_lines '^test mem-program: 20 checks passed$' 1
+            expect_lines 'memory allocation of 1099511627776 bytes failed' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         shm)

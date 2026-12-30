@@ -115,6 +115,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, Ax
         syscall::ADDRESS_SPACE_RESERVE => memory::reserve(process, arg0, arg1, arg2),
         syscall::ADDRESS_SPACE_UNMAP => memory::unmap(process, arg0, arg1, arg2, arg3),
         syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
+        syscall::ADDRESS_SPACE_PROTECT => memory::protect(process, arg0, arg1, arg2, arg3),
         syscall::CHANNEL_WAIT => ipc::channel_wait(process, arg0, arg1, arg2),
         _ => Err(AxiomError::InvalidArgument),
     }

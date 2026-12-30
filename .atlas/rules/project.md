@@ -67,7 +67,7 @@ Run targeted checks. CI runs the `checks`, `ext4`, `miri`, `qemu`, and `qemu-rel
 | `tools/test-serial.sh [--release] [CASE...]` | Named or all QEMU cases (`AXIOM_NET_PORT` shifts UDP 47201/47202) |
 | `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image, third-party notices |
 | `tools/ci.sh ext4` | Compare `mkext4` test volumes with e2fsprogs 1.47.0 or later. macOS uses Docker. |
-| `tools/ci.sh miri` / `qemu` / `qemu-release` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`), all QEMU cases, the same cases in release, or `checks`, `ext4`, `miri`, and `qemu` in sequence |
+| `tools/ci.sh miri` / `qemu` / `qemu-release` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`) and the program heap (`program-heap`), all QEMU cases, the same cases in release, or `checks`, `ext4`, `miri`, and `qemu` in sequence |
 | `tools/run-qemu.sh [--release] [--keep-disk] [--net \| --internet]` | Interactive QEMU boot (not a deterministic check) |
 
 - Never weaken a lint, test or CI step to make a check pass.
