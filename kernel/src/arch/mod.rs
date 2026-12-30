@@ -23,6 +23,11 @@
 //! exit support. Its entry bypasses common boot until it can supply the memory
 //! map and mappings required by ADR 0047.
 
+#[cfg(target_arch = "x86_64")]
+use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
+use core::ops::Range;
+
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
@@ -126,10 +131,35 @@ pub(crate) use crate::console::framebuffer::draw_panic;
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn draw_panic(_info: &core::panic::PanicInfo<'_>) {}
 
-/// The probe serializes PCI configuration access. Clock sampling runs on
-/// the boot or test thread. Neither operation allocates or runs in an IRQ.
+/// Access to PCI configuration space, through `pci::ConfigSpace`. The device
+/// registry serializes it. It allocates nothing and does not run in an IRQ.
 #[cfg(target_arch = "x86_64")]
-pub(crate) use self::machine::{cmos, pci_config::PciConfig};
+pub(crate) use self::machine::pci_config::PciConfig as ConfigAccess;
+
+/// What the firmware tables keep from drivers. The backend reads the tables
+/// once, in `start_interrupts`, and a table that it cannot use does not stop
+/// the boot.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::firmware_ranges;
+
+/// The ranges of [`firmware_ranges`]. `None` stands for a table that cannot
+/// be used, and nothing that depends on it is allowed.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug)]
+pub(crate) struct FirmwareRanges {
+    /// Memory-mapped configuration space and the interrupt controllers. A
+    /// machine without the table for the first is ordinary and has only the
+    /// second.
+    pub(crate) controllers: Option<Vec<Range<u64>>>,
+    /// The I/O ports that the firmware uses itself. `None` also if there is no
+    /// table that names them.
+    pub(crate) ports: Option<Vec<Range<u32>>>,
+}
+
+/// Clock sampling runs on the boot or test thread. It allocates nothing and
+/// does not run in an IRQ.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::cmos;
 
 /// Boot probes the source. Later attempts are valid only if it is present.
 /// Each attempt is bounded and uses no heap or locks.

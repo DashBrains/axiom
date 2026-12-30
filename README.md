@@ -36,7 +36,9 @@ paths.
 tools/run-qemu.sh
 ```
 
-This builds the kernel for `x86_64-unknown-none`, wraps it into a UEFI disk
+This builds the kernel for `x86_64-unknown-none` and the programs for
+`x86_64-axiom-user` ([target file](runtime/targets/x86_64-axiom-user.json)), with
+`core` and `alloc` from the `rust-src` component. It wraps both into a UEFI disk
 image at `target/axiom-uefi-debug.img`, and boots it headless in QEMU with
 the serial port on your terminal. A 34 MiB FAT32 data volume
 (`target/fat-disk.img`, rebuilt by `tools/mkfatdisk` on every run unless
@@ -145,13 +147,14 @@ reply until a deadline. Both boot services use these operations. Run
 `tools/test-serial.sh msg msg-negative msg-call` to exercise
 the message operations through ring 3.
 
-A program can have up to 16 threads, and all programs together 32. They share the
-memory and the handles of the program. Each thread has its own x87 and SSE registers
-and its own thread pointer. `user_runtime::thread::spawn` runs a closure as a thread,
-with a stack of 64 KiB and its own copy of the thread-local variables, and `join`
-returns its value. The programs in the image still use one thread each. Run
-`tools/test-serial.sh threads threads-negative` to exercise the calls through ring 3,
-and `tools/test-serial.sh thread-program tls` for the threads of the runtime.
+A program can have up to 16 threads, and all programs together 32. They share the memory
+and the handles of the program. Each thread has its own x87 and SSE registers and its
+own thread pointer. The programs are compiled to use SSE and SSE2.
+`user_runtime::thread::spawn` runs a closure as a thread, with a stack of 64 KiB and its
+own copy of the thread-local variables, and `join` returns its value. The programs in
+the image still use one thread each. Run `tools/test-serial.sh threads threads-negative`
+to exercise the calls through ring 3, and `tools/test-serial.sh thread-program tls` for
+the threads of the runtime.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
@@ -318,7 +321,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `user` | A ring-3 program writes through `int 0x80` and exits 7; timer ticks are taken in ring 3; the kernel stays responsive | 33 |
 | `elf` | `hello` from the boot archive is validated, mapped W^X (checked page by page), run twice (exit 42), and the kernel stays responsive | 33 |
 | `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped; three malformed archives install nothing, and a malformed program inside a valid archive is skipped | 33 |
-| `abi-version` | 18 checks on `spawn` and the ABI version note, from ring 3, with patched copies of `hello`: this kernel's version, a 1.0 note, and no note run; a later provisional version, the next major version, and major version 0 are `AbiMismatch`, and the console names both versions; a note with flags and a second note are `InvalidImage`; the provisional call numbers are `InvalidArgument` for a program of version 1.0; a refused program creates nothing | 33 |
+| `abi-version` | 21 checks on `spawn` and the ABI version note, from ring 3, with patched copies of `hello`: this kernel's version, a 1.0 note, and no note run; `hello` and the archived `hello` of release 0.7.0, which is of version 1.0, run side by side, and every earlier version since 1.1 refuses the first and accepts the second; a later provisional version, the next major version, and major version 0 are `AbiMismatch`, and the console names both versions; a note with flags and a second note are `InvalidImage`; the provisional call numbers are `InvalidArgument` for a program of version 1.0; a refused program creates nothing | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
@@ -334,6 +337,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `editor` | Two interactive boots of one writable volume. Boot 1: `edit` through `sh` with raw keystrokes (End, typing, Ctrl-S), then a change discarded with a second Ctrl-Q; `cat` shows the saved text, and the host check passes, clean. Boot 2: the edit is still there | 0, then 0 |
 | `persist` | Two interactive boots of one writable volume. Boot 1: `sh` creates `/disk/notes/hello.txt` and `MixedCase.md`, removes a file and a directory, refuses a non-empty `rmdir`, runs `sync`, and the kernel shell reboots. The host lists the exact names and case, and its check passes, clean. Boot 2: the same content reads back, read-write | 0, then 0 |
 | `block` | 46 checks on the VirtIO block device and the fixture data disk: only the virtio-blk function is bound (not the boot disk's AHCI controller), writes are gated on the `axiom-data` ID, RAM is refused as device memory; known sectors (single, 11-sector, 64-sector) match the fixture; a scratch sector is written, flushed, and reread; out-of-range and badly sized requests never reach the device; device `IOERR`/`UNSUPP` fail cleanly; a lost notification times out within 100 ticks and a bogus completion is rejected, both resetting the device, which works again after re-initialization; no request allocates | 33 |
+| `device-reset` | 39 checks with two more disks behind root ports that no driver owns: the kernel's disk and the function behind the screen cannot be claimed or reset; the ranges of the firmware tables; the checks of groups, register pages, and ports; six confirmed resets with the settings back and the content still readable; a hidden confirmation is a failure, and the next reset succeeds; nobody can claim or reset a function during its reset; the MSI-X table is mapped once | 33 |
 | `userland` | Interactive: `usermode sh`, then the acceptance transcript (`mkdir`, `write`, `cat`, `ls`, `stat`), `hello`, `date` (on the pinned clock) and its usage, `crash`, an unknown program, and failing programs; `exit` back to the kernel shell with the same objects and frames in use; a second `sh` still reads the file; then `reboot` | 0 (reset) |
 | `ipc` | 49 checks on channels from ring 3 (the syscall proxy): messages both ways and in order, the 4-message queue limit (`Busy`), refusals (oversized payloads, too many handles, bad pointers, wrong kinds, missing rights) that queue nothing, messages that do not fit staying queued, file handles transferred with reduced rights, every transfer refusal (rights not held, no `DUPLICATE`, endpoints, invalid handles), a full receiver table, `channel` with one free handle or arena slot; between two processes, a blocked receiver off the CPU until a message arrives, `PeerClosed` on the peer's death, messages delivered before it, and queued handles released with their endpoint; native counting requests, file transfers and client and service closure; counts at baseline | 33 |
 | `net` | 28 checks on the VirtIO network device from ring 3, against `netpeer` (a host process on QEMU's `dgram` netdev, ADR 0023): the MAC; exact echoes of short, minimum, and full-size frames; refused sizes, pointers, kinds, and rights; a frame that does not fit staying; `wait_any` on the device beside a channel, and a waiter blocked on it woken by a frame; a 40-frame burst left unread filling exactly the 16 receive buffers, then arriving whole and in order; an injected malformed completion failing the device (`Io`) until re-initialized; counts at baseline. The peer's log must show the burst, the quit, and no stray frames | 33 |
@@ -357,8 +361,8 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `fault-wait` | 31 checks on page faults in a range that is changing: loads, stores, and jumps during a map, protect, and unmap wait if the finished change allows them, and end the program at once if not; no page is writable while another view is executable; a later change hides no fault; a protect over mixed permissions and over two views of the same frames | 33 |
 | `threads` | 121 checks on programs with several threads: the registers, stack, and thread pointer of a new thread; the first thread leaves first, and the last one ends the process with 0; one of three threads faults; `exit` beside a created thread and beside threads in each kind of wait; 200 threads in turn without a handle; the last handle to a created thread; several threads wait for one; each thread keeps its thread pointer over 50 switches; loads, stores, and jumps beside a map, protect, and unmap, also while the changes repeat; a call whose output lies in a changing range; two threads that change one range, create memory objects, use one endpoint, read one file, or wait for one child; a handle that another thread closes during a wait; a `spawn` beside the end of its process; counts at baseline after each group | 33 |
 | `threads-negative` | 61 checks on refusals of the thread calls: a version 1.0 program has none of them; each row of the failure tables and pairs of rows, where the first one wins; 16 threads in a process, 32 in the system, no free object, and no free handle; missing rights; no message and no grant carries a thread; a refused call changes nothing | 33 |
-| `thread-program` | 20 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; a dropped handle, which leaves the thread and its memory; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a panic, and an `exit` in one thread end the program | 33 |
-| `tls` | 15 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own | 33 |
+| `thread-program` | 21 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; a dropped handle, which leaves the thread and its memory; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a frame that is larger than the guard page, a panic, and an `exit` in one thread end the program | 33 |
+| `tls` | 17 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own, beside Rust code that rounds to nearest; two programs that keep different sums in SSE registers while each is switched in 50 times | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |
 | `shm-negative` | Version 1.0 and current transfer rights, receive with a full table or arena, queued-handle cleanup, a read-only mapping that faults on a write, and refused readiness requests | 33 |
 
@@ -392,22 +396,22 @@ tools/ci.sh qemu-release  # the QEMU cases against release builds
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
-`shellcheck` on `tools/*.sh` and the ext4 fixture scripts, `cargo metadata`,
-`cargo deny check` (advisories, licenses, bans, and sources, per `deny.toml`), and
-`cargo clippy --workspace --all-targets -- -D warnings`. It repeats clippy for
-every `qemu-test`/`test-*` kernel feature (read from
-`kernel/Cargo.toml`) and once for all of them together with
-`lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
-kernel`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
-kernel it built (no vector registers), and `tools/notices.sh` (needs
-cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
-and 4 KiB block sizes and the hashes of the committed ext4 volumes, and lets
-`e2fsck` recover the disks of the ext4 crash tests.
-`tools/ci.sh miri` runs the host tests of the VirtIO drivers and of the heap of
-the programs under Miri, with smaller sizes under `cfg(miri)`:
-the ring-wrap tests go around the ring a few hundred times instead of past
-the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
-`tools/test-serial.sh`.
+`shellcheck` on `tools/*.sh` and the ext4 fixture scripts, `cargo metadata`, `cargo
+deny check` (advisories, licenses, bans, and sources, per `deny.toml`), and `cargo
+clippy --workspace --all-targets -- -D warnings`. It repeats clippy for every
+`qemu-test`/`test-*` kernel feature (read from `kernel/Cargo.toml`) and once for all
+of them together with `lint-all-cases` (dead code across the test code), and checks
+the programs for their own target. Then it runs `cargo test --workspace --exclude
+kernel`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the kernel
+it built (no vector registers), `tools/check-programs.sh` on the programs (no AES,
+carry-less multiply, SHA, or AVX instructions, and no paths of the build machine),
+and `tools/notices.sh` (needs cargo-about 0.9.3). `tools/ci.sh ext4` checks the
+generated images at 1, 2, and 4 KiB block sizes and the hashes of the committed ext4
+volumes, and lets `e2fsck` recover the disks of the ext4 crash tests. `tools/ci.sh
+miri` runs the host tests of the VirtIO drivers and of the heap of the programs
+under Miri, with smaller sizes under `cfg(miri)`: the ring-wrap tests go around the
+ring a few hundred times instead of past the 16-bit index wrap, and virtio-blk's
+simulated disk has 256 sectors. `tools/ci.sh qemu` runs `tools/test-serial.sh`.
 
 Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
 25 s, `miri` about 6 min, `qemu` about 5 min, and `tools/ci.sh all` about
@@ -507,10 +511,12 @@ system/shell/sh/            the user shell (package user-sh)
 system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, wc, wcd, ping, net, host, nc, fetch, date, hello, crash (packages user-<name>)
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
 runtime/native/             no_std user runtime: entry, syscall wrappers, heap, threads, panic handler
+runtime/targets/            the compiler target of the programs, x86_64-axiom-user
 runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
 runtime/native/thread-block/ no_std layout of the thread-local variables around a thread pointer (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
 tests/kernel/threadtest/    the programs of the thread-program and tls cases (package user-threadtest)
+tests/kernel/archived/      programs of released images that the abi-version case runs
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
@@ -519,10 +525,12 @@ tools/mkfatdisk/            host tool: builds, lists, and checks the determinist
 tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP, TLS, a router with one host behind it; test certificates in certs/)
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
 tools/build-image.sh        build the programs (release), the archive, the kernel, and the image
+tools/programs.sh           the list of programs, their target, and its cargo settings (sourced)
 tools/run-qemu.sh           build and boot in QEMU (--net: with the NIC and netpeer; --internet: on QEMU's user networking)
 tools/test-serial.sh        automated QEMU test cases
 tools/qemu-env.sh           shared QEMU/firmware discovery (sourced)
 tools/notices.sh            the third-party notices a release ships (cargo-about, about.toml)
+tools/check-programs.sh     no crypto or AVX instructions and no host paths in built programs
 tools/check-layout.sh       source-layout and rule-8 check (first CI step)
 tools/ext4-images.sh        compare ext4 test volumes with e2fsprogs, or build the committed ones
 tools/ci.sh                 every required check, as run by CI

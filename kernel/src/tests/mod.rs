@@ -12,6 +12,7 @@ mod block;
     feature = "test-abi-version",
     feature = "test-block",
     feature = "test-clock",
+    feature = "test-device-reset",
     feature = "test-dns",
     feature = "test-edit",
     feature = "test-fat",
@@ -45,6 +46,8 @@ mod block;
 mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
+#[cfg(feature = "test-device-reset")]
+mod device_reset;
 #[cfg(feature = "test-dns")]
 mod dns;
 #[cfg(feature = "test-edit")]
@@ -351,6 +354,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-block") as usize
     + cfg!(feature = "test-fat") as usize
     + cfg!(feature = "test-disk") as usize
+    + cfg!(feature = "test-device-reset") as usize
     + cfg!(feature = "test-fat-write") as usize
     + cfg!(feature = "test-edit") as usize
     + cfg!(feature = "test-ipc") as usize
@@ -457,6 +461,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     spawn::run();
     #[cfg(feature = "test-block")]
     block::run();
+    #[cfg(feature = "test-device-reset")]
+    device_reset::run();
     #[cfg(feature = "test-fat")]
     fat::run();
     #[cfg(feature = "test-fat-write")]

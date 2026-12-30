@@ -86,8 +86,11 @@ time. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
 user thread that leaves and has not stopped, and loads those of a user thread
 that comes. The kernel thread has none. A new thread starts in a fixed state.
-AVX is off. The kernel itself is built without these registers, and so are the
-programs in the boot archive for now. The switch also loads the thread pointer, which
+AVX is off. The kernel itself is built without these registers. The programs in the
+boot archive are built for the target `x86_64-axiom-user` in `runtime/targets/`, which
+has them, with `core` and `alloc` from the library source of the pinned toolchain. Each
+records the ABI version of its kernel, so no earlier kernel since 1.1 starts one. A 1.0
+kernel ignores the record, and the program faults at its first SSE instruction. The switch also loads the thread pointer, which
 is the base of `fs`. `thread_set_pointer` changes it. The selector registers `ds`,
 `es`, `fs`, and `gs` are not part of the kernel interface and read as 0 after a switch.
 `VectorState` in `abi::arch::x86_64` is the provisional record for stored
@@ -251,8 +254,10 @@ kernel internals.
    ACPI tables from firmware RAM, masks the legacy PIC, drains inherited
    interrupts, and loads the final IDT. The I/O APIC routes COM1. The local
    APIC timer starts after calibration against the ACPI power-management timer
-   or PIT channel 2. The kernel then scans PCI, binds available VirtIO devices,
-   reads CMOS, probes for RDRAND, and attempts the FAT32 mount at `/disk`.
+   or PIT channel 2. The kernel then records every PCI function in the device
+   registry, with its owner, its settings, and the lengths of its BARs. It binds
+   available VirtIO devices, reads CMOS, probes for RDRAND, and attempts the
+   FAT32 mount at `/disk`.
 3. In normal images, the kernel shell starts `wcd` and starts `netd` if a
    network device handle is available. It retains one connect endpoint for
    each service. Programs launched by the shell receive the console and base
@@ -276,7 +281,7 @@ areas, including directories that only appear when they gain code.
 | `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
-| `runtime/` | `native/`, `libc/`, `posix/` |
+| `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |
 | `sdk/` | `c/`, `rust/`, `cpp/` |
 | `protocols/` | `kernel-abi/`, `filesystem/`, `device/`, `process/`, `network/`, `wire/`, `word-count/` |
 | `tools/` | `boot-image/`, `mkinitramfs/`, `mkdatadisk/`, `mkext4/`, `mkfatdisk/`, `netpeer/`, `package-manager/`, `debugger/` |
@@ -301,7 +306,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `process/` | Processes, program loading, and boot services. |
 | `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
-| `devices/` | PCI, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
+| `devices/` | The registry of PCI functions and their owners, function-level resets, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
 
 - Use `kernel/src/<subsystem>/mod.rs` for kernel subsystems. Only `main.rs`
@@ -323,8 +328,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   own parser, journal reader, and model.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
-  `system/device-manager/pci` owns PCI enumeration and the validation and
-  programming of message capabilities. The x86-64 adapter binds and counts
+  `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
+  the validation and programming of message capabilities, the steps of a
+  confirmed reset, and the checks before a function, its registers, or its
+  ports are given out. No program can get a device yet
+  ([ADR 0060](adr/0060-device-access-from-user-space.md)). The x86-64 adapter binds and counts
   message vectors. `drivers/` owns the VirtIO libraries and
   `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter
   owns the framebuffer mapping and volatile writes.

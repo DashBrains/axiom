@@ -246,7 +246,9 @@ fn firmware_memory(acpi_root: Option<u64>) {
     );
     memory::test_firmware_coverage();
 
-    let framebuffer = memory::framebuffer_start().expect("QEMU supplies a framebuffer");
+    let framebuffer = memory::framebuffer()
+        .expect("QEMU supplies a framebuffer")
+        .start;
     assert_eq!(
         memory::copy_firmware(framebuffer, 1),
         Err(FirmwareCopyError::InvalidRange)

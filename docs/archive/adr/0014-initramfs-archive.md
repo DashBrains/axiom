@@ -68,7 +68,12 @@ host-tested), little-endian:
   were the remaining risk: cargo's crate metadata depends on the host
   triple, which reorders generic instances. `tools/build-image.sh` now
   gives target crates host-independent metadata and remaps the cargo home
-  (ADR 0029).
+  (ADR 0029). *Amended with ADR 0059:* the programs are now built for
+  `x86_64-axiom-user`, with `core` and `alloc` from the local `rust-src`.
+  Their panic locations are real paths there, so the script also remaps the
+  library source to `/rustc/<commit>`, the form above. The flag in
+  `.cargo/config.toml` applies to both targets. `tools/check-programs.sh`
+  refuses a program that still names a path of the build machine.
 
 **Where programs live: copied into `/bin`.**
 - At boot, `loader::install_boot_programs` parses the archive completely.

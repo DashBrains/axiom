@@ -5,11 +5,13 @@
 //! Every file must pass `elf-check` under the kernel's loading policy
 //! (the user window, minus the stack region; at most
 //! `abi::process::MAX_PROGRAM_PAGES` pages), so a program that the kernel
-//! would refuse never reaches an image. Every file must also record its
-//! kernel ABI version, although the kernel loads a program without one as
-//! 1.0. Only a program from a released archive has a reason to lack it, and
-//! `--archived` names each of those. The output is canonical: the same
-//! inputs always produce the same bytes.
+//! would refuse never reaches an image. Every file must also record the kernel
+//! ABI version of this tree, although the kernel loads a program of version 1.0
+//! or without a version too. The programs use registers that a 1.0 kernel does
+//! not keep for them, so an old note would let one start there and fault. Only a
+//! program from a released 1.0 archive has a reason to carry another version or
+//! none, and `--archived` names each of those. The output is canonical: the
+//! same inputs always produce the same bytes.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -36,20 +38,35 @@ fn policy() -> Policy<'static> {
 struct Manifest {
     /// Every program: its name and its ELF image.
     files: Vec<(String, Vec<u8>)>,
-    /// The names of the programs that may lack an ABI version note.
+    /// The names of the programs from an archive of ABI version 1.0.
     archived: Vec<String>,
 }
 
-/// Refuses a program the kernel would not load, and a program without an ABI
-/// version note unless it is `archived`.
+/// Refuses a program the kernel would not load, and one whose ABI version note
+/// is not that of an `archived` 1.0 program or of a program of this tree.
 fn check_program(manifest: &Manifest, name: &str, bytes: &[u8]) -> Result<(), String> {
     let plan = elf_check::validate(bytes, &policy())
         .map_err(|error| format!("{name}: not a loadable program: {error}"))?;
     let is_archived = manifest.archived.iter().any(|archived| archived == name);
-    if plan.abi_note.is_none() && !is_archived {
-        return Err(format!(
-            "{name}: no ABI version note; its linker script must keep `.note.axiom`"
-        ));
+    match (plan.abi_note, is_archived) {
+        (Some(version::CURRENT), false) | (None | Some(version::LEGACY), true) => {}
+        (None, false) => {
+            return Err(format!(
+                "{name}: no ABI version note; its linker script must keep `.note.axiom`"
+            ));
+        }
+        (Some(found), false) => {
+            return Err(format!(
+                "{name}: built for kernel ABI {found} instead of {}",
+                version::CURRENT
+            ));
+        }
+        (Some(found), true) => {
+            return Err(format!(
+                "{name}: built for kernel ABI {found}, so it is no archived {} program",
+                version::LEGACY
+            ));
+        }
     }
     if bytes.len() as u64 > process::MAX_PROGRAM_BYTES {
         return Err(format!(
@@ -128,10 +145,25 @@ mod tests {
 
     use super::*;
 
-    /// A program of one executable page, with `note` as its version note.
-    fn program(note: Option<Version>) -> Vec<u8> {
+    /// The note of a program for `version`.
+    fn note(Version { major, minor }: Version) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for field in [6u32, 8, 1] {
+            bytes.extend(field.to_le_bytes());
+        }
+        bytes.extend(b"Axiom\0\0\0");
+        bytes.extend(major.to_le_bytes());
+        bytes.extend(minor.to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes
+    }
+
+    /// A program of one executable page, with one segment for `notes` if there
+    /// are any.
+    fn program(notes: Option<&[u8]>) -> Vec<u8> {
         const HEADERS: usize = 64 + 2 * 56;
         let base = user::WINDOW_START + 0x1000_0000;
+        let notes_size = notes.map_or(0, <[u8]>::len) as u64;
         let mut bytes = Vec::new();
         bytes.extend(b"\x7fELF\x02\x01\x01");
         bytes.resize(16, 0);
@@ -141,7 +173,16 @@ mod tests {
         for field in [base + 0x1000, 64, 0] {
             bytes.extend(field.to_le_bytes());
         }
-        for field in [0u16, 0, 64, 56, if note.is_some() { 2 } else { 1 }, 0, 0, 0] {
+        for field in [
+            0u16,
+            0,
+            64,
+            56,
+            if notes.is_some() { 2 } else { 1 },
+            0,
+            0,
+            0,
+        ] {
             bytes.extend(field.to_le_bytes());
         }
         // PT_LOAD, readable and executable.
@@ -151,19 +192,19 @@ mod tests {
             [0x1000, base + 0x1000, 0, 16, 16, 0x1000],
         );
         // PT_NOTE.
-        segment(&mut bytes, (4, 4), [HEADERS as u64, 0, 0, 28, 28, 4]);
+        segment(
+            &mut bytes,
+            (4, 4),
+            [HEADERS as u64, 0, 0, notes_size, notes_size, 4],
+        );
         assert_eq!(bytes.len(), HEADERS);
-        if let Some(Version { major, minor }) = note {
-            for field in [6u32, 8, 1] {
-                bytes.extend(field.to_le_bytes());
-            }
-            bytes.extend(b"Axiom\0\0\0");
-            bytes.extend(major.to_le_bytes());
-            bytes.extend(minor.to_le_bytes());
-            bytes.extend([0; 4]);
-        }
+        bytes.extend(notes.unwrap_or(&[]));
         bytes.resize(0x1010, 0x90);
         bytes
+    }
+
+    fn program_for(version: Version) -> Vec<u8> {
+        program(Some(&note(version)))
     }
 
     fn segment(bytes: &mut Vec<u8>, (kind, flags): (u32, u32), fields: [u64; 6]) {
@@ -181,38 +222,113 @@ mod tests {
         }
     }
 
+    fn error_for(manifest: &Manifest) -> String {
+        pack(manifest).unwrap_err()
+    }
+
     #[test]
-    fn programs_with_a_served_version_pack() {
-        for version in [version::CURRENT, LEGACY] {
-            pack(&one_program("hello", program(Some(version)))).unwrap();
-        }
+    fn a_program_for_this_version_packs() {
+        pack(&one_program("hello", program_for(version::CURRENT))).unwrap();
     }
 
     #[test]
     fn a_program_without_a_note_packs_only_when_archived() {
         let mut manifest = one_program("hello", program(None));
-        let error = pack(&manifest).unwrap_err();
+        let error = error_for(&manifest);
         assert!(error.starts_with("hello: no ABI version note"), "{error}");
 
         manifest.archived.push("hello".into());
         pack(&manifest).unwrap();
 
         manifest.archived.push("other".into());
-        let error = pack(&manifest).unwrap_err();
-        assert_eq!(error, "--archived other: no such program");
+        assert_eq!(error_for(&manifest), "--archived other: no such program");
+    }
+
+    #[test]
+    fn a_program_of_version_1_0_packs_only_when_archived() {
+        let mut manifest = one_program("hello", program_for(LEGACY));
+        assert_eq!(
+            error_for(&manifest),
+            format!(
+                "hello: built for kernel ABI 1.0 instead of {}",
+                version::CURRENT
+            )
+        );
+
+        // The name of another program does not help.
+        manifest.files.push(("other".into(), program_for(LEGACY)));
+        manifest.archived.push("other".into());
+        assert!(error_for(&manifest).starts_with("hello: "));
+
+        manifest.archived.push("hello".into());
+        pack(&manifest).unwrap();
+    }
+
+    #[test]
+    fn a_program_for_this_version_is_not_archived() {
+        let mut manifest = one_program("hello", program_for(version::CURRENT));
+        manifest.archived.push("hello".into());
+        let error = error_for(&manifest);
+        assert!(
+            error.ends_with("so it is no archived 1.0 program"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_program_for_another_version_is_refused_even_when_archived() {
-        let later = Version::new(version::CURRENT.major, version::CURRENT.minor + 1);
-        let mut manifest = one_program("hello", program(Some(later)));
-        manifest.archived.push("hello".into());
+        let Version { major, minor } = version::CURRENT;
+        let later = [
+            Version::new(major, minor + 1),
+            Version::new(major + 1, 0),
+            Version::new(major + 1, minor),
+        ];
+        let earlier = (1..minor).map(|minor| Version::new(major, minor));
+        for other in earlier.chain(later) {
+            let mut manifest = one_program("hello", program_for(other));
+            for _ in 0..2 {
+                let error = error_for(&manifest);
+                assert!(
+                    error.contains(&format!("built for kernel ABI {other},")),
+                    "{error}"
+                );
+                manifest.archived.push("hello".into());
+            }
+        }
+    }
 
-        let error = pack(&manifest).unwrap_err();
-        assert!(
-            error.contains(&format!("built for kernel ABI {later}")),
-            "{error}"
-        );
+    #[test]
+    fn a_doubled_note_is_refused_even_when_archived() {
+        for (first, second) in [
+            (version::CURRENT, version::CURRENT),
+            (version::CURRENT, LEGACY),
+            (LEGACY, version::CURRENT),
+        ] {
+            let notes = [note(first), note(second)].concat();
+            let mut manifest = one_program("hello", program(Some(&notes)));
+            for _ in 0..2 {
+                let error = error_for(&manifest);
+                assert!(error.starts_with("hello: not a loadable"), "{error}");
+                manifest.archived.push("hello".into());
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_that_is_cut_off_is_refused_even_when_archived() {
+        let whole = note(version::CURRENT);
+        for length in 1..whole.len() {
+            let mut manifest = one_program("hello", program(Some(&whole[..length])));
+            for _ in 0..2 {
+                let error = error_for(&manifest);
+                assert!(error.starts_with("hello: not a loadable"), "{error}");
+                manifest.archived.push("hello".into());
+            }
+        }
+
+        // An empty segment has no note.
+        let error = error_for(&one_program("hello", program(Some(&[]))));
+        assert!(error.starts_with("hello: no ABI version note"), "{error}");
     }
 
     #[test]

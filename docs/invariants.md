@@ -128,7 +128,7 @@ cited below.
   (`process::loader`, R2), prints the banner and memory summary, and calls
   `arch::start_interrupts`, which reads ACPI, takes over the controllers,
   calibrates the timer, and enables interrupts. Last come `devices::init`
-  (the PCI scan, the block and network devices, D4, the clock, and the
+  (the device registry, D9, the block and network devices, D4, the clock, and the
   entropy source), which needs ticks to bound its requests, then
   `objects::register_net_device` if there is a network device, and then `filesystem::mount_disk` (the
   FAT32 volume at `/disk`, V7). Nothing allocates before
@@ -170,9 +170,10 @@ cited below.
   change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
   page tables (G4). Wakes and marks are set under `OBJECTS`, and the scheduler
   never takes `OBJECTS` itself (X3, S6). The device
-  locks come first in their own chain: `PCI` (configuration space), then
-  `MEMORY` (mapping BARs and DMA pages at probe time, and the MSI-X table and
-  pending bits during message setup). `BLOCK` (the driver) is taken alone,
+  locks come first in their own chain: `PCI` (the device registry and
+  configuration space), then `MEMORY` (mapping BARs at probe time, the MSI-X
+  table and pending bits during message setup, and the memory map for the
+  check of a page range). `BLOCK` (the driver) is taken alone,
   after the probe releases `PCI`, and requests take no other lock while it is
   held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
   (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
@@ -244,12 +245,17 @@ cited below.
 - **I7. Each program has its own x87 and SSE state, and the kernel uses
   none.** ([ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md))
   - The kernel target (`x86_64-unknown-none`) is soft-float and has no red
-    zone. So a call, a handler, or a panic changes no vector register, and an
+    zone, unlike that of the programs. So a call, a handler, or a panic changes no vector register, and an
     entry that returns to the same thread saves none. The kernel has no
     address relative to `fs` or `gs`. `tools/check-vector-use.sh` reads the
     disassembly of the release kernel for this. It also wants `FXSAVE64` at
     the start of the save, and the two instructions of the load at the start
     of the load.
+  - The programs of the image are built for `x86_64-axiom-user`
+    (`runtime/targets/`), which has SSE2, stack probes, and a red zone of 128
+    bytes. The red zone is safe because every entry from ring 3 switches to the
+    kernel stack of the thread (U4), and the kernel writes nothing below a user
+    stack pointer. `tools/check-programs.sh` refuses AVX in them.
   - `arch::init` stops the boot, before it changes `CR4`, on a CPU without
     FPU, FXSR, SSE, or SSE2, and names what is missing. It clears `CR0.EM` and
     `CR0.TS` and sets `CR0.MP` and `CR0.NE`. It sets `CR4.OSFXSR` and
@@ -1206,8 +1212,9 @@ cases check these rules.
   malformed archive leaves the file system as it was. Inside a valid
   archive, a program that fails `elf-check` is reported and skipped. The host
   packer refuses both, so neither reaches a built image. The packer also
-  refuses a program without a version note, unless `--archived` names it, so a
-  note that a linker script drops stops the build.
+  refuses a program whose version note is missing or not that of its own
+  tree, so a note that a linker script drops, or an old build, stops the image
+  build. `--archived` names a program without a note or with version 1.0.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
@@ -1243,9 +1250,9 @@ cases check these rules.
 ## Devices
 
 Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
-0028). The `pci`, `virtio-core`, `virtio-blk`, `virtio-net`, `cmos-rtc`,
-and `abi` host tests and the `block`, `shell`, `net`, and `clock` QEMU
-cases check these rules.
+0028), and by the device registry (ADR 0060). The `pci`, `virtio-core`,
+`virtio-blk`, `virtio-net`, `cmos-rtc`, and `abi` host tests and the `block`,
+`shell`, `net`, `clock`, and `device-reset` QEMU cases check these rules.
 
 - **D1 — Device memory is never RAM.** `memory::mmio::map` refuses an
   unaligned start, overflow, or any mapped page that overlaps `Usable`,
@@ -1261,6 +1268,8 @@ cases check these rules.
     named by its capabilities, and each device region must lie inside its BAR.
     MSI-X maps the table and pending bits only after verifying each physical
     range against its memory BAR and checking that the ranges do not overlap.
+    The registry keeps the mapping, also if the setup fails later, so no page
+    of them is mapped twice. If both share a page, one mapping holds both.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
@@ -1271,7 +1280,12 @@ cases check these rules.
     heap.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
-    validated (`pci`). Message setup rejects a loop, a duplicate capability,
+    validated (`pci`). A BAR whose address is no multiple of its size is not
+    known. The boot measures each BAR once, before a driver uses
+    it, and puts every register back. Decoding is off and interrupts are masked
+    meanwhile, so no write to the screen is lost. Drivers, checks, and resets
+    use these values and never probe a BAR again.
+    Message setup rejects a loop, a duplicate capability,
     or a message capability that crosses a config-space boundary or overlaps
     another listed header.
   - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
@@ -1342,6 +1356,34 @@ cases check these rules.
   - It is all or nothing: bytes are gathered on the ring-0 stack and
     copied to the (checked, writable) user buffer only when every one
     was filled. At most 256 bytes per call.
+- **D9. Each PCI function has one owner (ADR 0060).**
+  - The registry (`devices/registry.rs`) has one entry for each function of the
+    boot scan. A driver of the kernel claims its function before it touches it,
+    and a second claim is `Busy`. The kernel keeps a function whose setup
+    failed. A reset owns its function until it ends or is dropped.
+  - The function whose BAR holds the boot screen belongs to the kernel from the
+    start. If no measured BAR holds the screen, every display function does.
+  - The registry has room for 128 functions. If the scan finds more, the boot
+    log says so, and no function passes the check for being given out.
+  - The checks of pages and ports (`pci`) refuse whatever is not known. Pages
+    and ports need the ranges of every other function. An unknown BAR of the
+    function itself refuses only that BAR, and an unknown ROM of it every page.
+    Pages also need an MCFG that is absent or can be used, and ports need an
+    FADT that is there and can be used. More than one of a table counts as one
+    that cannot be used. The boot log names the first function and each table.
+  - RAM, firmware memory, and the screen are never given out. A range that the
+    firmware's memory map reserves otherwise refuses a page only if it does not
+    contain the whole BAR.
+- **D10. A reset counts only if the device shows it (ADR 0060).**
+  - Before the reset the kernel writes the saved BARs, turns MSI-X on with the
+    mask bit of the whole function, and reads both back. The reset is confirmed
+    if afterward the BAR of the MSI-X table has no address, MSI-X is off, and
+    the command register has no decoding and no bus mastering. The command
+    register alone and a time limit prove nothing.
+  - One step of a reset holds `PCI` and never waits. The kernel does not reset a
+    function that it owns.
+  - Checked by the `pci` host tests against a made-up device and by the
+    `device-reset` case.
 
 ## The network service
 
@@ -1444,7 +1486,8 @@ host tests check N7.
     - prove the key with `CertificateVerify` over the handshake transcript.
   - A body that ends with the connection must end with `close_notify`.
   - TLS state lives in the program, in statics. Its cryptography uses
-    portable backends only, because the programs are built soft-float.
+    portable backends only, so what runs does not depend on the CPU.
+    `tools/check-programs.sh` checks the disassembly of the release programs.
 - **N8 — A packet goes to its next hop, and only to a host (M26, ADR
   0030).**
   - A destination on the local network is sent to its own MAC; any other

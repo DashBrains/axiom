@@ -2,7 +2,7 @@
 //! serves raw Ethernet frames through the kernel's one `NetDevice` object.
 //!
 //! - **Binding:** vendor `0x1af4`, device `0x1041` (modern virtio-net), the
-//!   first one found. No interrupts.
+//!   first one found, which it claims in the registry. No interrupts.
 //! - **Polling:** the device is polled whenever the object is used: each
 //!   send and receive, and each readiness check by `wait_any`. A thread
 //!   waiting on the device in `wait_any` is woken every tick to poll
@@ -20,7 +20,7 @@ use core::fmt;
 use spin::Mutex;
 use virtio_net::{Pages, RX_PAGES, Stats, TX_PAGES, VirtioNet};
 
-use super::virtio::{Region, SetupError, VIRTIO_VENDOR, dma_page, regions};
+use super::virtio::{Region, SetupError, VIRTIO_VENDOR, claim, dma_page};
 use crate::memory::MemoryError;
 
 /// Device ID of a modern (non-transitional) virtio-net device.
@@ -84,18 +84,11 @@ static NET: Mutex<Option<Net>> = Mutex::new(None);
 
 /// Finds and binds the network device. Called once by `devices::init`.
 pub(super) fn probe() -> Result<Info, NetError> {
-    let (functions, count) = super::functions();
-    let function = functions
-        .iter()
-        .take(count)
-        .flatten()
+    let function = super::functions()
         .find(|f| f.vendor_id == VIRTIO_VENDOR && f.device_id == VIRTIO_NET_MODERN)
-        .copied()
         .ok_or(NetError::NoDevice)?;
 
-    let regions = super::with_config(|config| regions(config, function.address, 6))
-        .ok_or(NetError::NoDevice)?
-        .map_err(NetError::Setup)?;
+    let regions = claim(function.address, 6).map_err(NetError::Setup)?;
     let pages = dma_pages().map_err(|error| NetError::Setup(SetupError::Memory(error)))?;
 
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into

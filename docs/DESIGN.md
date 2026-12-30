@@ -130,7 +130,10 @@ operations. [Kernel architecture interface](adr/0047-kernel-architecture-interfa
 On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
 leaves the CPU and has not stopped, and loads them when one comes. It does not
 use them itself. It never waits for the first use, because a program could then
-find out that another one used them. AVX needs a larger save area and stays off. Each
+find out that another one used them. AVX needs a larger save area and stays off. The
+programs of the image use SSE and SSE2. Their target is Axiom's own, because the
+kernel's target has no vector registers, and a Linux target would make libraries issue
+Linux calls. Their cryptography stays portable code that does not depend on the CPU. Each
 thread also has a thread pointer of its own, which programs use for thread-local data.
 ARM64 gets the same rules with its user mode.
 
@@ -1202,9 +1205,10 @@ still a separate process and can still be restarted, but it is not contained.
 Axiom says so in the boot log and labels the machine's profile as weaker. A
 strict profile refuses such drivers instead.
 
-Drivers use the same contract in both cases. They receive opaque device
-addresses, never physical ones. When a driver stops, the device is quiesced
-first, and only then is its memory reused.
+Drivers use the same contract in both cases. They receive device addresses and
+must not take them for physical ones. Without an IOMMU the two are equal, and
+with one they are not. When a driver stops, the device is quiesced first, and
+only then is its memory reused.
 
 ---
 

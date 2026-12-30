@@ -2,10 +2,11 @@
 //! capability walk that maps them, and the drivers' DMA pages. The device
 //! logic is in `virtio-core` and the device crates.
 
-use pci::ConfigSpace;
+use pci::{ConfigSpace, Survey};
 use virtio_core::{CAP_COMMON, CAP_DEVICE, CAP_NOTIFY, Capability, DmaPage, Regions, Registers};
 
-use crate::arch;
+use super::registry::{self, Device, Owner, OwnerError};
+use crate::arch::{self, ConfigAccess};
 use crate::memory::mmio::{self, MmioRange, MmioRegion};
 use crate::memory::{MemoryError, dma};
 
@@ -44,22 +45,33 @@ impl Registers for Region {
 /// Why binding failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
+    /// The kernel cannot have the function.
+    Owner(OwnerError),
     /// A required VirtIO capability is missing or malformed.
     Capability,
-    /// A BAR could not be decoded, is not memory, or a region lies outside
+    /// A BAR could not be measured, is not memory, or a region lies outside
     /// it.
     Bar,
     Memory(MemoryError),
 }
 
-/// Enables the function and maps the regions its VirtIO capabilities name;
-/// the device-specific region must hold `device_config` bytes.
-pub(crate) fn regions(
-    config: &mut arch::PciConfig,
+/// Claims the function for a driver of the kernel, maps the regions that its
+/// VirtIO capabilities name, and then enables it. The device-specific region
+/// must hold `device_config` bytes.
+pub(crate) fn claim(
     address: pci::Address,
     device_config: usize,
 ) -> Result<Regions<Region>, SetupError> {
-    enable_function(config, address);
+    registry::claim(address).map_err(SetupError::Owner)?;
+    registry::with_device(address, Owner::Kernel, |device| {
+        regions(device, device_config)
+    })
+    .map_err(SetupError::Owner)?
+}
+
+fn regions(device: Device<'_>, device_config: usize) -> Result<Regions<Region>, SetupError> {
+    let Device { config, survey, .. } = device;
+    let address = survey.function.address;
     let found = find_capabilities(config, address);
 
     let [Some(common), Some(notify), Some(device)] = [CAP_COMMON, CAP_NOTIFY, CAP_DEVICE]
@@ -69,21 +81,32 @@ pub(crate) fn regions(
     };
 
     let mut bars = BarMaps {
-        config,
-        address,
+        survey,
         mapped: [None; pci::BAR_COUNT as usize],
     };
-    Ok(Regions {
+    let regions = Regions {
         common: bars.region(common, virtio_core::common::LENGTH)?,
         notify: bars.region(notify, 2)?,
         notify_multiplier: notify.notify_multiplier,
         device: bars.region(device, device_config)?,
+    };
+
+    enable_function(config, address);
+    Ok(regions)
+}
+
+/// Enables a function that the kernel has claimed (test kernels).
+#[cfg(feature = "test-device-reset")]
+pub(super) fn enable(address: pci::Address) -> Result<(), SetupError> {
+    registry::with_device(address, Owner::Kernel, |device| {
+        enable_function(device.config, address);
     })
+    .map_err(SetupError::Owner)
 }
 
 /// Turns on memory decoding and bus mastering, and turns off I/O decoding
 /// and legacy interrupts.
-fn enable_function(config: &mut arch::PciConfig, address: pci::Address) {
+fn enable_function(config: &mut ConfigAccess, address: pci::Address) {
     let command = pci::command(config, address);
     let enabled =
         (command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE)
@@ -93,10 +116,7 @@ fn enable_function(config: &mut arch::PciConfig, address: pci::Address) {
 }
 
 /// The first VirtIO capability of each configuration type, indexed by type.
-fn find_capabilities(
-    config: &mut arch::PciConfig,
-    address: pci::Address,
-) -> [Option<Capability>; 5] {
+fn find_capabilities(config: &mut ConfigAccess, address: pci::Address) -> [Option<Capability>; 5] {
     let mut list = [pci::Capability { id: 0, offset: 0 }; pci::MAX_CAPABILITIES];
     let count = pci::capabilities(config, address, &mut list);
     let mut found: [Option<Capability>; 5] = [None; 5];
@@ -123,8 +143,7 @@ fn find_capabilities(
 /// The BARs of one function that have been mapped so far, each with its
 /// size, so several capabilities in one BAR share one mapping.
 struct BarMaps<'a> {
-    config: &'a mut arch::PciConfig,
-    address: pci::Address,
+    survey: &'a Survey,
     mapped: [Option<(MmioRange, u64)>; pci::BAR_COUNT as usize],
 }
 
@@ -138,8 +157,7 @@ impl BarMaps<'_> {
             .ok_or(SetupError::Bar)?;
 
         if slot.is_none() {
-            let pci::Bar::Memory { base, size, .. } =
-                pci::bar(self.config, self.address, capability.bar).map_err(|_| SetupError::Bar)?
+            let Ok(pci::Bar::Memory { base, size, .. }) = self.survey.bars.get(capability.bar)
             else {
                 return Err(SetupError::Bar);
             };

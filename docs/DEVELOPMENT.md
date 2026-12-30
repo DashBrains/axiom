@@ -70,11 +70,13 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   It runs workspace Clippy with warnings denied for the normal image, each
   x86-64 kernel test feature, and all x86-64 cases together with
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
-  normal and three test configurations. It then
-  runs `cargo test --workspace --exclude kernel` and the host tests of UART
-  polling, APIC register validation, timer calibration, and the CPU features
-  for vector state. It builds the release image, checks that its kernel uses
-  no vector register, and generates third-party notices against `about.toml`.
+  normal and three test configurations, and every program for
+  `x86_64-axiom-user`. It then runs `cargo test --workspace --exclude kernel` and
+  the host tests of UART polling, APIC register validation, timer calibration, and
+  the CPU features for vector state. It builds the release image, prints the SHA-256
+  of its boot archive for a comparison with other machines, checks that its kernel uses
+  no vector register, runs `tools/check-programs.sh` on its programs, and
+  generates third-party notices against `about.toml`.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
@@ -131,6 +133,16 @@ The runner adds both PCI devices to that session. The guest tests delivery,
 masking, pending bits, and a message that arrives after the source is
 disabled. `cargo test -p pci` checks malformed capabilities and the order of
 the configuration and table accesses.
+
+### Device reset case
+
+Run `tools/test-serial.sh device-reset` to reset two disks that no driver owns.
+The runner puts each one behind a `pcie-root-port`, because QEMU's
+`virtio-blk-pci` has a function-level reset only there. The second disk has
+`disable-legacy=off`, which gives it an I/O BAR. The other cases keep their
+machine, and the kernel still binds the first modern disk on bus 0. A hook hides
+the confirmation of one reset. `cargo test -p pci` runs the same steps against a
+made-up device and clock, and holds the tests of every check.
 
 ### ARM64 boot cases
 
@@ -231,36 +243,62 @@ These notes cover the implementation through 0.7.0. The
   `default-target` and `test = false` so mixed workspace commands can
   build host tools on ARM64 hosts. Use Cargo `--target` to override the
   package default. The layout check rejects `forced-target`.
-- Build an x86-64 image with `tools/build-image.sh` or pass
-  `--target x86_64-unknown-none` explicitly. The script uses the same triple
-  for freestanding builds and artifact paths. It runs the packers for the
+- Build an x86-64 image with `tools/build-image.sh`, or pass
+  `--target x86_64-unknown-none` explicitly. That is the target of the kernel. The
+  programs always get `x86_64-axiom-user`. The script runs the packers for the
   host and rejects unsupported image targets before it writes artifacts.
   `--target aarch64-unknown-none-softfloat` selects the ARM64 image explicitly.
-- Register new programs in the `programs` list in `tools/build-image.sh` and
+- `tools/programs.sh` has the list of programs, the target file, and the cargo
+  settings for it. The image build and the Clippy step for programs in `tools/ci.sh`
+  share them. The compiler flags are in `.cargo/config.toml` below the name of the
+  target. Cargo builds `core` and `alloc` for it from `rust-src`, which takes about 10
+  seconds once in a new `target` folder.
+- Plain commands such as `cargo clippy --workspace` check the programs for their Cargo
+  default, `x86_64-unknown-none`. No setting is needed, because the toolchain has a
+  `core` for it. They skip only code behind a condition that differs between the two
+  targets, such as `target_feature = "sse2"`. To check a program as it ships, run:
+
+  ```sh
+  cargo clippy --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec \
+      -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+      -p user-hello -- -D warnings
+  ```
+
+- The format of the target file is not stable. After a toolchain update, compare it
+  with `rustc -Zunstable-options --print target-spec-json --target
+  x86_64-unknown-none`, and check the data layout first.
+- Register new programs in the list in `tools/programs.sh` and
   in the README program table. Archive names drop the `user-` prefix.
   Programs always build in release. Debug programs would consume most of
-  the RAM filesystem's data budget. `mkinitramfs` refuses a program without a
-  version note. `--archived NAME` accepts one by name, for a program binary
-  kept from ABI 1.0. A change to the version in `abi::version` needs a rebuild
+  the RAM filesystem's data budget. `mkinitramfs` refuses a program whose
+  version note is missing or not the present version, also 1.0. `--archived NAME`
+  accepts one program without a note or with version 1.0, for a binary kept from a
+  release. `tests/kernel/archived` has one. A change to the version in `abi::version` needs a rebuild
   of every program, because a 1.n note must match the kernel exactly.
 - Build reproducible archives through `tools/build-image.sh`. rustc can
   translate `/rustc/<commit>/...` panic locations into a machine-local
   toolchain path when `rust-src` is installed. The target rustflags keep
-  the untranslated form. Recheck the flag after toolchain changes. Cargo's
+  the untranslated form. `core` and `alloc` of the programs are built from the local
+  source, so the script replaces that path with the same form. Recheck the flag after toolchain changes. Cargo's
   `trim-paths` changed `edit`'s code only on Linux and was rejected.
 - Cargo mixes host triples into build-script and proc-macro crate metadata.
   Those hashes propagate to dependent symbols and can change rustc's ordering
   of generic instances. `tools/rustc-stable-metadata.sh` supplies stable
   metadata for target crates. The image build also remaps cargo-home paths
   from registry panic locations. Cargo does not fingerprint the wrapper.
-  After editing it, rebuild with a clean `target/x86_64-unknown-none`. If
+  After editing it, rebuild with a clean `target/x86_64-axiom-user` and
+  `target/x86_64-unknown-none`. If
   archives differ, compare each program, its strings, and its disassembly.
-- The kernel saves x87 and SSE state for programs, but the programs in the
-  boot archive are still built for a soft-float target. AES, GHASH, and SHA-2
-  use portable backends. Some SIMD paths fail to compile for that target.
-  Turning SSE on with a target feature is not supported there. Check target
-  disassembly for `xmm`, `ymm`, `pclmul`, `aesenc`, `sha1rnds4`, and
-  `sha256rnds2` when adding a dependency that can select these instructions.
+- The programs use SSE and SSE2, and the kernel saves these registers. AES, GHASH,
+  and SHA-2 use portable backends. `tools/check-programs.sh PROGRAM...` disassembles
+  built programs and refuses AES, carry-less multiply, SHA, and AVX instructions. It
+  also refuses a program that names the checkout, the cargo home, or the toolchain of
+  the build machine. Run it after adding a dependency that can select such
+  instructions. Turning SSE on for `x86_64-unknown-none` with a target feature is not
+  supported.
+- Rust code expects round to nearest and masked errors. Code that changes `MXCSR` or
+  the x87 control word has to be assembly that puts the old value back before it
+  returns to Rust. `tests/kernel/threadtest/src/rounding.rs` is an example.
 - `tools/check-vector-use.sh KERNEL...` disassembles a built x86-64 kernel
   with `llvm-objdump` from the pinned toolchain. It refuses every vector
   register, every address relative to `fs` or `gs`, and the instructions for
@@ -399,7 +437,7 @@ These notes cover the implementation through 0.7.0. The
   first start takes another one for the address space, if the heap has not. The
   program ends when `run` returns, also if threads still run. A new thread starts with
   the default rounding modes, whatever the thread that started it uses.
-- `#[thread_local]` works with the pinned toolchain on `x86_64-unknown-none`, and needs
+- `#[thread_local]` works with the pinned toolchain on both x86-64 targets, and needs
   `#![feature(thread_local)]`. Such a static needs no `Sync`, so use `Cell` or
   `RefCell`. Never hold a reference to one across an `await`: the pinned compiler
   accepts that, and the future could use the variable after its thread is gone. The

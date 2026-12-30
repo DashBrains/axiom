@@ -32,7 +32,7 @@ allowed_in() {
         kernel) echo "src acpi-tables boot-handoff handle-table loader mapping-table object-arena message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
-        runtime) echo "native libc posix" ;;
+        runtime) echo "native targets libc posix" ;;
         sdk) echo "c rust cpp" ;;
         protocols) echo "kernel-abi filesystem device process network wire word-count" ;;
         tools) echo "boot-image mkinitramfs mkdatadisk mkext4 mkfatdisk netpeer package-manager debugger" ;;
@@ -209,11 +209,6 @@ if ((${#kernel_sources[@]})); then
                         return 1
                 }
             }
-
-            # User-space device access replaces the kernel PCI transport.
-            if (symbol == "PciConfig")
-                return token[i+1] != "as" &&
-                    (path == "kernel/src/devices/mod.rs" || path == "kernel/src/devices/virtio.rs")
 
             # The clock service takes over from this RTC sample.
             if (path == "kernel/src/devices/wall_clock.rs") {

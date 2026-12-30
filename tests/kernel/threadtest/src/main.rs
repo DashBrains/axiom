@@ -7,7 +7,7 @@
 #![no_main]
 #![expect(
     unsafe_code,
-    reason = "the jobs read the thread pointer, and unmap ranges that they reserved"
+    reason = "the jobs read the thread pointer, unmap ranges that they reserved, and write to a large frame"
 )]
 
 extern crate alloc;
@@ -19,10 +19,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::hint::black_box;
+use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
-use user_runtime::abi::memory::{STATE_MAPPED, STATE_RESERVED};
+use user_runtime::abi::memory::{MapRequest, Permissions, STATE_MAPPED, STATE_RESERVED};
 use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::thread::{self, JoinHandle, STACK_BYTES};
@@ -474,6 +475,48 @@ fn running() -> Outcome {
     step("spawn", thread).map(drop)
 }
 
+/// A frame that reaches from the start of a stack past the guard page.
+const LEAP: usize = 0x1_3000;
+
+/// Has a frame of [`LEAP`] bytes, and uses only its lowest one. Without an access
+/// to every page on the way, this would write below the guard page.
+#[inline(never)]
+fn leap() {
+    let mut frame = MaybeUninit::<[u8; LEAP]>::uninit();
+    let lowest = black_box(&mut frame).as_mut_ptr().cast::<u8>();
+    // SAFETY: the byte is the first one of `frame`.
+    unsafe { lowest.write_volatile(1) };
+    black_box(&mut frame);
+}
+
+/// Bytes below the guard page that [`leap`] could reach.
+const BELOW: u64 = 4 * PAGE;
+
+/// Maps [`BELOW`] bytes at the lowest free address. The memory of a thread that
+/// starts next comes directly above.
+fn map_below() -> Outcome {
+    let memory = memory::create(BELOW, Rights::READ.union(Rights::WRITE));
+    let request = MapRequest {
+        object: u64::from(step("memory", memory)?.to_raw()),
+        length: BELOW,
+        permissions: Permissions::READ_WRITE.bits(),
+        maximum: Permissions::READ_WRITE.bits(),
+        ..MapRequest::default()
+    };
+    step("map", own_space()?.map(&request)).map(drop)
+}
+
+/// Whether a write anywhere below the guard page at `guard`, as far as [`leap`]
+/// reaches, would succeed. Then only the guard page can stop it.
+fn is_writable_below(guard: u64) -> bool {
+    let region = own_space().and_then(|space| step("query", space.query(guard - 1)));
+    region.is_ok_and(|region| {
+        region.start == guard - BELOW
+            && region.state == STATE_MAPPED
+            && region.permissions == Permissions::READ_WRITE.bits()
+    })
+}
+
 /// The jobs that end the program from a thread. The first thread waits in a join,
 /// so the reply comes from the other one.
 fn last_job(job: &[u8], channel: Handle) -> Outcome {
@@ -482,6 +525,14 @@ fn last_job(job: &[u8], channel: Handle) -> Outcome {
             let guard = stack_start().map_or(0, |start| start - PAGE);
             arm(channel, guard);
             black_box(use_stack(u64::MAX));
+        },
+        b"leap" => |channel| {
+            let guard = stack_start().map_or(0, |start| start - PAGE);
+            if !is_writable_below(guard) {
+                user_runtime::exit(6);
+            }
+            arm(channel, guard);
+            leap();
         },
         b"panic" => |channel| {
             arm(channel, 0);
@@ -494,6 +545,7 @@ fn last_job(job: &[u8], channel: Handle) -> Outcome {
         _ => return Err(String::from("an unknown job")),
     };
 
+    map_below()?;
     let thread = step("spawn", thread::spawn(move || work(channel)))?;
     step("join", thread.join())?;
     Err(String::from("the program goes on"))

@@ -184,8 +184,7 @@ fn reap_child(kernel: &mut Kernel) {
 }
 
 fn devices_command(inv: &mut Invocation<'_, Kernel>) {
-    let (functions, count) = devices::functions();
-    for function in functions.iter().take(count).flatten() {
+    for function in devices::functions() {
         let pci::Address {
             bus,
             device,
