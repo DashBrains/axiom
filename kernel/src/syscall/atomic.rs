@@ -1,0 +1,164 @@
+//! The calls for a word in memory on which threads wait (ADR 0061). They are
+//! provisional, so only a program built for this ABI version reaches them. They
+//! need no handle: a program can wait where it can read, and wake others where it
+//! can write.
+
+use abi::AxiomError;
+use abi::atomic::{CHANGED, PRIVATE, WOKEN, WORD_BYTES};
+use abi::clock::tick_of_deadline;
+use abi::memory::Permissions;
+use abi::user;
+use mapping_table::Usage;
+use object_arena::ObjectId;
+
+use super::memory::refused;
+use super::user_memory::{Read, Stop, UserBuffer, UserMemory, complete, complete_before};
+use crate::objects::wait::{CallError, NEVER};
+use crate::objects::word::{self, Key, WordEnd};
+use crate::objects::{ObjectArena, with_objects};
+use crate::process;
+use crate::scheduler::{Block, clock};
+
+/// Who can meet at a word.
+#[derive(Clone, Copy)]
+enum Scope {
+    /// The threads of one program, by the address.
+    Private,
+    /// Everyone who has mapped the memory object, by the place in it.
+    Object,
+}
+
+/// The address of a word, inside the window, and the scope that the program has
+/// stated for it.
+#[derive(Clone, Copy)]
+struct Word {
+    address: u64,
+    scope: Scope,
+}
+
+impl Word {
+    /// # Errors
+    ///
+    /// `InvalidArgument` for an unknown flag, and for an address that is no
+    /// multiple of 4 or outside the window.
+    fn new(address: u64, flags: u64) -> Result<Self, AxiomError> {
+        let scope = match u32::try_from(flags) {
+            Ok(0) => Scope::Object,
+            Ok(PRIVATE) => Scope::Private,
+            _ => return Err(AxiomError::InvalidArgument),
+        };
+        if !address.is_multiple_of(WORD_BYTES) {
+            return Err(AxiomError::InvalidArgument);
+        }
+        user::range(address, WORD_BYTES)?;
+
+        Ok(Self { address, scope })
+    }
+
+    /// The key for a program that needs `access` to the word. A private key needs
+    /// no look at the mapping.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the word is not mapped with `access`. If its range is
+    /// changing, the round ends to wait.
+    fn key(
+        self,
+        arena: &ObjectArena,
+        (memory, access): (&UserMemory, Permissions),
+    ) -> Result<Key, Stop> {
+        let address = self.address;
+        if matches!(self.scope, Scope::Private) {
+            let space = memory.space();
+            return Ok(Key::Private { space, address });
+        }
+
+        let region = memory
+            .mappings(arena)?
+            .region(address)
+            .map_err(|refusal| refused(refusal.into(), memory))?;
+        match region.usage {
+            Usage::Mapped(mapping) if mapping.permissions.contains(access) => Ok(Key::Object {
+                object: mapping.object,
+                offset: mapping.offset + (address - region.span.start()),
+            }),
+            Usage::Mapped(_) | Usage::Reserved | Usage::Free => {
+                Err(AxiomError::InvalidArgument.into())
+            }
+        }
+    }
+}
+
+/// `atomic_wait(address, expected, flags, deadline)`. The load and the
+/// registration are in one hold, and so is the search of a wake. So a wake that
+/// follows a store finds the thread, or the thread finds the store.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn wait(
+    caller: ObjectId,
+    address: u64,
+    expected: u64,
+    flags: u64,
+    deadline: u64,
+) -> Result<u64, CallError> {
+    let word = Word::new(address, flags)?;
+    let expected = u32::try_from(expected).map_err(|_| AxiomError::InvalidArgument)?;
+    let buffer = UserBuffer::<Read>::new(address, WORD_BYTES)?;
+    let deadline = tick_of_deadline(deadline);
+
+    complete_before(caller, deadline, |round| {
+        match round.wait.word_end() {
+            Some(WordEnd::Chosen) => return Ok(WOKEN),
+            Some(WordEnd::Unmapped) => return Err(AxiomError::InvalidArgument.into()),
+            None => {}
+        }
+
+        let source = round.memory.check(round.arena, &buffer)?;
+        let present = round.memory.ready_past_deadline()?;
+        if source.load_word(&present) != expected {
+            return Ok(CHANGED);
+        }
+        if deadline != NEVER && clock::ticks() >= deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+
+        let key = word.key(round.arena, (&round.memory, Permissions::READ))?;
+        let place = (key, round.memory.space(), address);
+        round.wait.register_word(round.arena, place);
+        Err(Stop::Event(Block::Word { deadline }))
+    })
+}
+
+/// `atomic_wake(address, count, flags)`. The word itself is not looked at, so its
+/// page can be absent. A private wake does not look at the mapping either.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn wake(
+    caller: ObjectId,
+    address: u64,
+    count: u64,
+    flags: u64,
+) -> Result<u64, CallError> {
+    let word = Word::new(address, flags)?;
+    let count = u32::try_from(count)
+        .ok()
+        .filter(|&count| count != 0)
+        .ok_or(AxiomError::InvalidArgument)?;
+
+    if matches!(word.scope, Scope::Private) {
+        let woken = with_objects(|arena, _| {
+            let space = process::address_space_id(arena, caller)?;
+            Ok::<_, AxiomError>(word::wake(arena, Key::Private { space, address }, count))
+        })?;
+        return Ok(woken.into());
+    }
+
+    complete(caller, |round| {
+        let key = word.key(round.arena, (&round.memory, Permissions::WRITE))?;
+        Ok(word::wake(round.arena, key, count).into())
+    })
+}

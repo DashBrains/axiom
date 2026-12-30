@@ -83,9 +83,9 @@ can add a call.
 
 ### A stop is a result
 
-A wake says only that something changed. For a mark, every kernel function that waits returns the
-result *ended*, and every caller passes that up after it has given back what it holds. No program
-sees this result.
+A wake says only that something changed, except one [for a word](#one-form-for-every-wait). For a
+mark, every kernel function that waits returns the result *ended*, and every caller passes that up
+after it has given back what it holds. No program sees this result.
 
 The mark is checked before a wait is registered, before the thread parks, after it wakes, and at the
 start of each round of a call. These checks only return *ended*.
@@ -97,8 +97,9 @@ saved place.
 
 ### One form for every wait
 
-Page waits, `receive`, `wait_any`, `channel_wait`, `channel_call`, `wait`, `thread_wait`, `sleep`,
-the console `read`, and the wait inside `close` use one loop. Each thread has one wake flag.
+Page waits, `receive`, `wait_any`, `channel_wait`, `channel_call`, `wait`, `thread_wait`,
+`device_wait`, `atomic_wait`, `sleep`, the console `read`, and the wait inside `close` use one loop.
+Each thread has one wake flag.
 
 1. In a hold of `OBJECTS`, check the mark, the handles, whether the call can finish, and the
    deadline, in this order. If one of them ends the call, go to step 5.
@@ -132,8 +133,13 @@ with interrupts masked, as today: whether a console reader has input, and whethe
 passed. A wait for the network device also leaves the park at the next poll time. That time is
 separate from the caller's deadline and never ends the call.
 
+**A wake for a word is more than a hint.** `atomic_wake` chooses the thread, takes it out of its
+registrations, and notes that in its record. The next round returns 1, or passes the wake on if the
+thread has a mark ([ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#no-wake-is-lost)).
+
 `sleep` returns only at its deadline or for a mark. Any other wake parks it again. `close`, and any
-other call that removes or narrows a handle, wakes every waiting thread of the process. An endpoint
+other call that removes or narrows a handle, wakes every waiting thread of the process, except those
+that wait for a word. Such a wait depends on no handle. An endpoint
 that is destroyed also wakes the threads registered at itself, not only at its peer.
 
 ### How long a stop can take
@@ -487,7 +493,7 @@ and the block with the 64 bytes. It copies the template and zeroes the rest.
 frees the range. A dropped join handle closes the kernel handle, but the stack and the block stay
 mapped until the process ends, and the documentation says so. The same holds for a thread that
 leaves with `thread_exit` inside its closure, because values on its stack can still be in use.
-Detaching comes with atomic waits.
+Detaching comes with the locks of the runtime, which use atomic waits.
 
 A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
 lets it run without a pointer.

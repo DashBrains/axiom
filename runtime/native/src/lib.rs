@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod atomic;
 mod deadline;
 mod devices;
 pub mod heap;
@@ -39,6 +40,7 @@ mod service;
 pub mod thread;
 mod thread_local;
 mod threads;
+pub use atomic::*;
 pub use deadline::*;
 pub use devices::*;
 pub use messages::*;

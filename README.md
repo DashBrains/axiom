@@ -139,7 +139,7 @@ grant. The service rotates
 among ready clients. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a deadline, or cancellation.
 
-The provisional kernel ABI 1.9 offers channels with up to 8,192 bytes
+The provisional kernel ABI 1.10 offers channels with up to 8,192 bytes
 and eight handles per message. Each end has one reader. A message can move
 or copy handles with the same or fewer rights. The receiver sees the direct
 sender's process label. `channel_call` sends a request and waits for its
@@ -159,6 +159,11 @@ own copy of the thread-local variables, and `join` returns its value. The progra
 the image still use one thread each. Run `tools/test-serial.sh threads threads-negative`
 to exercise the calls through ring 3, and `tools/test-serial.sh thread-program tls` for
 the threads of the runtime.
+
+`atomic_wait` lets a thread sleep until another one changes a word in memory and calls
+`atomic_wake`. The two threads can be in one program, or in two that share a memory object.
+The runtime has no `Mutex` on top of these calls yet. Run `tools/test-serial.sh futex` to
+exercise them.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
@@ -370,6 +375,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `smp-lock` | Nine boots for the order of the kernel locks. Boot 1: two locks in order, a replaced hook, which locks this CPU holds, and which code is an interrupt handler. Boots 2 to 9 make one mistake each: a lock out of order, two locks of one rank, a lock held at a park, at a switch, and at the return to a program, a lock in an interrupt handler, once while the console is locked, and a lock that the CPU already holds. A debug kernel panics with the names of the locks. A release kernel has no checker and goes on. | 33, then 35 (33 in release) |
 | `thread-program` | 21 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; a dropped handle, which leaves the thread and its memory; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a frame that is larger than the guard page, a panic, and an `exit` in one thread end the program | 33 |
 | `tls` | 17 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own, beside Rust code that rounds to nearest; two programs that keep different sums in SSE registers while each is switched in 50 times | 33 |
+| `futex` | 256 checks on threads that wait for a word in memory, most of them for a private wait and for one through the memory object: a store and a wake before the call, and between the check and the park; two programs that have one object at different addresses; words, pages, addresses, and programs that must not meet; the number of threads that a wake takes, and their order; 30 threads at one word; a thread that has to stop, before and after a wake chose it; every kind of deadline; an unmap, a protect, and a new use of the address, before the thread runs; changes elsewhere, closed and moved handles, which must not wake it; a change that is not finished; a page that is absent, leaves, comes back with another value, comes late, or never comes; the last handle to the object; the other kinds of wait beside it; bad addresses, flags, values, and counts; a program of version 1.0; an ordinary program that uses the calls of the runtime; counts at baseline after each group | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |
 | `shm-negative` | Version 1.0 and current transfer rights, receive with a full table or arena, queued-handle cleanup, a read-only mapping that faults on a write, and refused readiness requests | 33 |
 
@@ -524,7 +530,7 @@ runtime/targets/            the compiler target of the programs, x86_64-axiom-us
 runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
 runtime/native/thread-block/ no_std layout of the thread-local variables around a thread pointer (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
-tests/kernel/threadtest/    the programs of the thread-program and tls cases (package user-threadtest)
+tests/kernel/threadtest/    the programs of the thread-program, tls, and futex cases (package user-threadtest)
 tests/kernel/archived/      programs of released images that the abi-version case runs
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text

@@ -378,13 +378,14 @@ These notes cover the implementation through 0.7.0. The
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU. They are measured paths
-  and no upper bounds. A timer interrupt adds 472 bytes at any depth. They are from before
-  the checker of the lock order. By the frame sizes in the disassembly, it adds 16 bytes to the
-  timer and at most 480 to a path that ends in a lock.
+  and no upper bounds. A timer interrupt adds 472 bytes at any depth. `spawn`, `atomic_wait`, and
+  `atomic_wake` were measured with the checker of the lock order, and the others before it. By the
+  frame sizes in the disassembly, it adds 16 bytes to the timer and at most 480 to a path that ends in
+  a lock.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,416 |
+  | `spawn` | 11,576 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 9,488 |
   | `open` that creates a file on the FAT32 volume | 9,384 |
   | `map` | 8,600 |
@@ -396,8 +397,10 @@ These notes cover the implementation through 0.7.0. The
   | `mkdir` on the FAT32 volume | 6,696 |
   | `channel_receive` | 6,584 |
   | `channel_wait` | 6,336 |
+  | `atomic_wait` | 5,688 |
   | `close` of the last handle to a process | 5,520 |
   | `thread_start` | 5,064 |
+  | `atomic_wake` | 4,920 |
   | `thread_wait` | 4,456 |
   | `thread_create` | 3,752 |
   | `sync` of the FAT32 volume | 3,024 |
@@ -405,7 +408,7 @@ These notes cover the implementation through 0.7.0. The
   | `thread_exit` | 1,408 |
   | The reaper on the kernel thread, whose stack has 80 KiB | 18,520 |
 
-  With a timer interrupt, the deepest of these leaves 4,496 bytes of the 16 KiB in
+  With a timer interrupt, the deepest of these leaves 4,320 bytes of the 16 KiB in
   debug. Measure again after a change on one of these paths. In debug, each move of
   a value takes its size again. So a large record in `Object` or in a process makes
   every path deeper that releases a reference.
@@ -644,13 +647,18 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `fault-wait`, `threads`, and `threads-negative` need. `exit_beside` ends a process in the exact
+  `fault-wait`, `threads`, `threads-negative`, and `futex` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
   a call has left when it returns. Compare `resources` before and after each
   group, and check that `registrations` is 0.
-- `mem-program`, `thread-program`, and `tls` drive ordinary programs through
+- `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
+  from the kernel thread, so no program runs between two steps of a check. Use it where a check says
+  what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
+  clock past its deadline, and returns the result. So a lost wake is `TimedOut` and no hang.
+  `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
+- `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
   `tools/build-image.sh` packs each one only into the image of its case. An ended

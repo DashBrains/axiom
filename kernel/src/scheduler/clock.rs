@@ -44,6 +44,7 @@ pub(crate) fn nanos() -> u64 {
 /// Moves the clock on to `tick`, unless it is past that already. So a case can
 /// reach a far deadline at once, and its preparation has room on a slow host.
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-stop",

@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod jobs;
+mod words;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -59,6 +60,9 @@ fn run(start: &Start) -> u64 {
         b"left" => left(),
         b"itself" => itself(),
         b"running" => running(),
+        b"turns" => words::turns(),
+        b"everyone" => words::everyone(),
+        b"scopes" => words::scopes(),
         _ => last_job(job, channel),
     })
 }

@@ -291,7 +291,7 @@ call must extend it.
 | `domain_create` without a parent in [ADR 0049](0049-revocation-domains.md), `fault_port_create` in [ADR 0050](0050-exceptions-and-foreign-execution.md) | Create an object |
 | `thread_self`, `thread_create`, `thread_exit`, `thread_set_pointer` in [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) | Act on the calling thread, or create a thread in the caller's own process |
 | `clock_read`, `clock_info` in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) | Read a clock |
-| `atomic_wait`, `atomic_wake`, `wait_set_create` in ADR 0061 | Act on memory that the caller has mapped, or create an object |
+| `atomic_wait`, `atomic_wake`, `wait_set_create` in ADR 0061 | Act on memory that the caller has mapped, wake threads of the caller's own process, or create an object |
 | `fault_bind` with the target 0 and the port 0 in ADR 0050 | Ends a binding of the caller |
 
 **`ticks` guarantees** the count of ticks since boot. One tick is 1/100

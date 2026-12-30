@@ -64,6 +64,9 @@ pub(crate) enum Block {
     /// Until the reset of a device ends, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Device { deadline: u64 },
+    /// Until a wake for a word chooses the thread or its mapping ends, or the
+    /// tick count reaches `deadline` (`u64::MAX`: never).
+    Word { deadline: u64 },
 }
 
 impl Block {
@@ -85,7 +88,8 @@ impl Block {
             | Self::Message { deadline }
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
-            | Self::Device { deadline } => clock::ticks() >= deadline,
+            | Self::Device { deadline }
+            | Self::Word { deadline } => clock::ticks() >= deadline,
             Self::Page | Self::Process => false,
         }
     }
@@ -408,11 +412,35 @@ pub(crate) fn wake(threads: ThreadSet) {
     }
 }
 
+/// A thread of a [`ThreadSet`].
+#[derive(Clone, Copy)]
+pub(crate) struct Member {
+    pub(crate) thread: ObjectId,
+    /// It has to stop.
+    pub(crate) is_marked: bool,
+}
+
+/// The threads of `threads`, each at the place of its slot.
+pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
+    let scheduler = SCHEDULER.lock();
+    core::array::from_fn(|index| {
+        let slot = scheduler
+            .slots
+            .get(index)
+            .filter(|_| threads.contains(index))?;
+        Some(Member {
+            thread: ObjectId::from_raw(slot.thread),
+            is_marked: slot.mark.is_some(),
+        })
+    })
+}
+
 /// Wakes `threads`, because no page can be supplied. This ends the call of a
 /// thread that waits for a page, unless its deadline has passed, whether it has
 /// parked, has not parked yet, or can run again. A thread that waits for the
 /// change of a mapping looks again.
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-user-copy",
     feature = "test-msg-negative",
     feature = "test-msg-call",

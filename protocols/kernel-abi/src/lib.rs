@@ -13,6 +13,7 @@ use core::fmt;
 use core::ops::BitOr;
 
 pub mod arch;
+pub mod atomic;
 pub mod clock;
 pub mod device;
 pub mod memory;
@@ -644,6 +645,18 @@ pub mod syscall {
     /// `clock_info(clock, pointer)`: writes a [`crate::clock::ClockInfo`]
     /// record, also for a wall clock without a date.
     pub const CLOCK_INFO: u64 = PROVISIONAL + 34;
+    /// `atomic_wait(address, expected, flags, deadline)`: blocks while the
+    /// 32-bit word at `address` holds `expected`, until `atomic_wake` chooses the
+    /// thread. Returns [`crate::atomic::WOKEN`] then, and
+    /// [`crate::atomic::CHANGED`] if the word holds something else. The page
+    /// needs read access. `InvalidArgument` if it is unmapped or loses that
+    /// access, also during the wait. See [`crate::clock`] for the deadline and
+    /// [`crate::atomic`] for the flags.
+    pub const ATOMIC_WAIT: u64 = PROVISIONAL + 35;
+    /// `atomic_wake(address, count, flags)`: wakes at most `count` threads that
+    /// wait for the word, 1 or more, and returns their number. Without
+    /// [`crate::atomic::PRIVATE`] the word needs write access.
+    pub const ATOMIC_WAKE: u64 = PROVISIONAL + 36;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1334,6 +1347,7 @@ mod tests {
             [85, 86, 89]
         );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
+        assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);

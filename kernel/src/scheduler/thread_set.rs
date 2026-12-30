@@ -32,6 +32,11 @@ impl ThreadSet {
         self.0 &= !Self::only(slot).0;
     }
 
+    /// The threads of this set that are not in `other`.
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     /// The lowest slot that is not in the set.
     pub(crate) fn first_missing(self) -> Option<usize> {
         (0..USER_THREADS).find(|&slot| !self.contains(slot))
