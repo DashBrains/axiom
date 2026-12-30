@@ -1,5 +1,74 @@
 # Axiom status
 
+## FAT32 kernel stack use
+
+Complete. Debug kernel stack use dropped on both FAT32 `rename` into a
+growing directory and `open` creating a file without adding heap
+allocations, dependencies, `unsafe`, or public interface changes.
+
+- `system/filesystem/fat32/src/lib.rs` shrinks `Entry` from 264 bytes to
+  24 bytes of fixed metadata (`attr`, `kind`, `first_cluster`, `size`,
+  `location`). `Fat32::scan` passes a borrowed `Visited` view holding the
+  name and long-name slot slice instead of copying them into each `Entry`.
+  `readdir` copies directly into the caller buffer.
+- `system/filesystem/fat32/src/write.rs` keeps long-name slot locations in
+  a caller-owned `LfnSlots` buffer filled through `find_for_delete` only
+  for `remove` and `move_entry`, passing borrowed `Deletable` handles to
+  `rename_in_place`, `replace_file`, and `relocate`. `find_slots` fills a
+  caller-provided `&mut [u64]` slice bounded to 6 slots (`MAX_NAME` UTF-16
+  units plus the short slot) instead of returning a 21-slot `Slots` struct
+  by value. `add_entry` takes the already-validated directory cluster from
+  its four private callers instead of repeating `directory` and `find`.
+  `make_directory` reads the directory again after it has cleared the new
+  cluster, because on a damaged volume that cluster can be one that a
+  directory above still uses. It then reports `NotFound`, as before.
+- `system/filesystem/fat32/src/tests/writes.rs` adds a host test for
+  renaming a long-named file into a full directory that must grow, plus the
+  `NoSpace` refusal when no free cluster remains. Two more tests cover the
+  checks before the first write, the longest name, a free run broken by a
+  live entry, and `mkdir` on a volume whose FAT is damaged.
+- `kernel/src/tests/fat_write.rs`, `tools/test-serial.sh`, and `README.md`
+  add a ring-3 rename into a growing directory to `fat-write` (67 checks).
+- No dependency was added.
+
+Debug kernel `sub rsp` sums from `llvm-objdump -d --demangle --no-show-raw-insn`
+(`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`):
+
+- `Fat32::move_entry` dropped from 3,848 to 760 bytes, `add_entry` from
+  2,680 to 984 bytes, `create_file` from 1,176 to 200 bytes, `find` from
+  600 to 120 bytes, `find_slots` from 920 to 296 bytes, `scan` from 1,560
+  to 1,336 bytes, and `directory` from 1,080 to 120 bytes.
+- `rename` worst path from `syscall_trampoline` dropped from 13,848 to
+  7,728 bytes (6,120 bytes less). Along `add_entry -> find_slots`, the sum
+  dropped from 13,000 to 7,576 bytes (5,424 bytes less).
+- `open` (create) worst path from `syscall::fs::open` dropped from 12,808
+  to 8,800 bytes (4,008 bytes less; 13,144 to 9,136 bytes from
+  `syscall_trampoline`). Along `add_entry -> find_slots`, the sum dropped
+  from 11,960 to 8,648 bytes (3,312 bytes less).
+
+The sums leave out pushes and return addresses. A probe that is not in the tree
+measured the painted stack in the debug `fat-write` case, after the merge with
+step 2 of the thread work. `rename` needs 7,960 bytes, against
+13,624 with the old FAT32 code, `open` 9,384 against 13,032, and `mkdir` 6,696
+against 9,976.
+
+Checks on arm64 macOS with Bash 3.2.57 and QEMU 11.1.2:
+
+- `cargo test -p fat32` passed 32 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with `--features kernel/test-fat-write`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- With `AXIOM_NET_PORT=48800`, `tools/test-serial.sh fat-write` and
+  `tools/test-serial.sh --release fat-write` passed (67 checks, 2 boots).
+- Full `tools/ci.sh all`, Ubuntu 24.04 container, and release disassembly
+  were left to CI.
+
+Known limitation: `Fat32::scan` still keeps a 524-byte `LongName` buffer
+and 160-byte `lfn` array on the stack (1,336 bytes total), and
+`kernel::syscall::fs::open` (2,248 bytes) and `vfs::open` (1,304 bytes)
+remain the largest frames on the `open` path.
+
 ## M36 threads and vector state, step 2
 
 Complete. A thread now stops in one way. The end of a process marks its thread.

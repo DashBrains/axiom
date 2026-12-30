@@ -477,16 +477,11 @@ enum Next {
     End,
 }
 
-/// A directory entry, decoded and validated as far as presenting it goes.
+/// A directory entry's fixed metadata (without its name or long-name slots).
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    name: [u8; MAX_NAME],
-    name_len: usize,
     /// The attribute byte.
     attr: u8,
-    /// Locations of the long-name entries in front of it, in disk order.
-    lfn: [u64; LFN_MAX_ENTRIES],
-    lfn_count: usize,
     kind: NodeKind,
     first_cluster: u32,
     size: u32,
@@ -494,23 +489,15 @@ struct Entry {
 }
 
 impl Entry {
-    /// The entry in a short slot, without a name or long-name entries.
+    /// The entry in a short slot.
     fn from_raw(raw: &RawEntry, location: u64) -> Self {
         Self {
-            name: [0; MAX_NAME],
-            name_len: 0,
             attr: raw.attr(),
-            lfn: [0; LFN_MAX_ENTRIES],
-            lfn_count: 0,
             kind: raw.kind(),
             first_cluster: raw.first_cluster(),
             size: raw.size(),
             location,
         }
-    }
-
-    fn name(&self) -> &[u8] {
-        self.name.get(..self.name_len).unwrap_or(&[])
     }
 
     fn contents(&self) -> Contents {
@@ -519,6 +506,13 @@ impl Entry {
             size: self.size,
         }
     }
+}
+
+/// One presented directory entry seen during [`Fat32::scan`].
+struct Visited<'a> {
+    entry: Entry,
+    name: &'a [u8],
+    lfn: &'a [u64],
 }
 
 /// Accumulates a long name across its entries (stored last part first).
@@ -956,7 +950,11 @@ impl<D: Disk> Fat32<D> {
     /// Calls `visit` for each presented entry of the directory starting at
     /// `start`, in disk order, until it returns `true`. Bounded by
     /// `MAX_DIRECTORY_BYTES`.
-    fn scan(&self, start: u32, mut visit: impl FnMut(&Entry) -> bool) -> Result<(), AxiomError> {
+    fn scan(
+        &self,
+        start: u32,
+        mut visit: impl FnMut(&Visited<'_>) -> bool,
+    ) -> Result<(), AxiomError> {
         if !self.geometry.is_cluster(start) {
             return Err(AxiomError::Corrupted);
         }
@@ -965,6 +963,7 @@ impl<D: Disk> Fat32<D> {
         let mut long = LongName::new();
         let mut lfn = [0u64; LFN_MAX_ENTRIES];
         let mut lfn_count = 0;
+        let mut name = [0u8; MAX_NAME];
         let mut cluster = start;
 
         for _ in 0..max_clusters {
@@ -1000,21 +999,21 @@ impl<D: Disk> Fat32<D> {
                         continue;
                     }
 
-                    let mut entry = Entry::from_raw(&raw, location);
-                    entry.lfn = lfn;
-                    let name_len = match long.take(&raw.short_name(), &mut entry.name) {
-                        Some(len) => {
-                            entry.lfn_count = lfn_count;
-                            Some(len)
-                        }
-                        None => short_name(&raw, &mut entry.name),
+                    let (name_len, entry_lfn_count) = match long.take(&raw.short_name(), &mut name)
+                    {
+                        Some(len) => (Some(len), lfn_count),
+                        None => (short_name(&raw, &mut name), 0),
                     };
                     lfn_count = 0;
                     let Some(name_len) = name_len else {
                         continue; // No presentable name: hidden.
                     };
-                    entry.name_len = name_len;
-                    if visit(&entry) {
+                    let visited = Visited {
+                        entry: Entry::from_raw(&raw, location),
+                        name: name.get(..name_len).unwrap_or(&[]),
+                        lfn: lfn.get(..entry_lfn_count).unwrap_or(&[]),
+                    };
+                    if visit(&visited) {
                         return Ok(());
                     }
                 }
@@ -1117,10 +1116,10 @@ impl<D: Disk> FileSystem for Fat32<D> {
     fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, AxiomError> {
         let start = self.directory(dir.to_raw())?;
         let mut found = None;
-        self.scan(start, |entry| {
-            let hit = entry.name().eq_ignore_ascii_case(name.as_bytes());
+        self.scan(start, |visited| {
+            let hit = visited.name.eq_ignore_ascii_case(name.as_bytes());
             if hit {
-                found = Some(entry.location);
+                found = Some(visited.entry.location);
             }
             hit
         })?;
@@ -1248,22 +1247,23 @@ impl<D: Disk> FileSystem for Fat32<D> {
         let start = self.directory(at.node.to_raw())?;
         let mut seen = 0;
         let mut found = None;
-        self.scan(start, |entry| {
+        self.scan(start, |visited| {
             if seen == at.offset {
-                found = Some(*entry);
+                let result = match name.get_mut(..visited.name.len()) {
+                    Some(target) => {
+                        target.copy_from_slice(visited.name);
+                        Ok((visited.entry.kind, visited.name.len()))
+                    }
+                    None => Err(AxiomError::InvalidArgument),
+                };
+                found = Some(result);
                 return true;
             }
             seen += 1;
             false
         })?;
 
-        let Some(entry) = found else {
-            return Ok(None);
-        };
-        name.get_mut(..entry.name_len)
-            .ok_or(AxiomError::InvalidArgument)?
-            .copy_from_slice(entry.name());
-        Ok(Some((entry.kind, entry.name_len)))
+        found.transpose()
     }
 }
 
