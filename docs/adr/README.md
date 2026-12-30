@@ -58,6 +58,7 @@ records the choice. Tests and the status log record implementation evidence.
 | [0055](0055-x86-64-interrupts-and-acpi.md) | x86-64 ACPI, APIC, and message interrupts |
 | [0056](0056-ext4-feature-profile.md) | ext4 feature profile and reader |
 | [0057](0057-framebuffer-emergency-output.md) | Framebuffer emergency output |
+| [0058](0058-ext4-writes-journal-and-durability.md) | ext4 writes, journal, and durability |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the
