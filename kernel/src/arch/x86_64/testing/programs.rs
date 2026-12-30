@@ -3,7 +3,7 @@
 
 use abi::AxiomError;
 use abi::channel::MAX_BYTES;
-use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, RECEIVE, SEND, SLEEP, WAIT_ANY, WRITE, YIELD};
+use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, WAIT_ANY, WRITE, YIELD};
 
 core::arch::global_asm!(
     ".pushsection .rodata.axiom_user_code, \"a\"",
@@ -466,6 +466,7 @@ core::arch::global_asm!(
     "mov edx, {message_bytes}",
     "xor r10d, r10d",
     "xor r8d, r8d",
+    "lea r9, [rbx + 384]",
     "mov eax, {receive}",
     "int 0x80",
     "test eax, eax",
@@ -492,8 +493,8 @@ core::arch::global_asm!(
     yield_ = const YIELD,
     vector_fixture = const cfg!(feature = "test-fpu-preempt") as u8,
     busy_fixture = const cfg!(feature = "test-shm") as u8,
-    send = const SEND,
-    receive = const RECEIVE,
+    send = const abi::syscall::CHANNEL_SEND,
+    receive = const abi::syscall::CHANNEL_RECEIVE,
     wait_any = const WAIT_ANY,
     busy = const AxiomError::Busy.code(),
     timed_out = const AxiomError::TimedOut.code(),

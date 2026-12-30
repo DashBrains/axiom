@@ -50,7 +50,7 @@ impl OwnedHandle {
     ///
     /// `InvalidHandle` if this owner no longer has a live handle.
     pub fn info(&self) -> Result<HandleInfo, AxiomError> {
-        handle_info(self.live()?)
+        handle_info(self.as_handle()?)
     }
 
     /// Duplicates this handle with the requested rights.
@@ -59,7 +59,7 @@ impl OwnedHandle {
     ///
     /// The errors of [`duplicate`], or `InvalidHandle` after a move.
     pub fn duplicate(&self, rights: Rights) -> Result<Self, AxiomError> {
-        duplicate(self.live()?, rights).map(Self::adopt)
+        duplicate(self.as_handle()?, rights).map(Self::adopt)
     }
 
     /// Builds a readiness entry for [`crate::channel_wait`].
@@ -71,10 +71,15 @@ impl OwnedHandle {
         &self,
         condition: channel::WaitCondition,
     ) -> Result<channel::WaitEntry, AxiomError> {
-        Ok(channel::WaitEntry::new(self.live()?, condition))
+        Ok(channel::WaitEntry::new(self.as_handle()?, condition))
     }
 
-    fn live(&self) -> Result<Handle, AxiomError> {
+    /// Borrows the raw value for an operation that accepts a raw handle.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidHandle` if this owner has moved the handle.
+    pub fn as_handle(&self) -> Result<Handle, AxiomError> {
         self.handle.ok_or(AxiomError::InvalidHandle)
     }
 }
@@ -104,7 +109,7 @@ impl MessageTransfer<'_> {
             Self::MoveLent(owner, rights) => (TransferOperation::MoveLent, &**owner, *rights),
             Self::CopyLent(owner, rights) => (TransferOperation::CopyLent, *owner, *rights),
         };
-        Ok(HandleTransfer::new(owner.live()?, operation, rights))
+        Ok(HandleTransfer::new(owner.as_handle()?, operation, rights))
     }
 
     fn sent(&mut self) {
@@ -203,7 +208,14 @@ pub fn channel_send(
     bytes: &[u8],
     transfers: &mut [MessageTransfer<'_>],
 ) -> Result<(), AxiomError> {
-    let endpoint = endpoint.live()?;
+    send_to(endpoint.as_handle()?, bytes, transfers)
+}
+
+pub(crate) fn send_to(
+    endpoint: Handle,
+    bytes: &[u8],
+    transfers: &mut [MessageTransfer<'_>],
+) -> Result<(), AxiomError> {
     let mut records = [HandleTransfer::default(); MESSAGE_HANDLES];
     let records = encode_transfers(transfers, &mut records)?;
     let length = u32::try_from(bytes.len()).map_err(|_| AxiomError::InvalidArgument)?;
@@ -234,7 +246,7 @@ pub fn channel_receive(
     bytes: &mut [u8],
     handles: &mut [Option<Received>],
 ) -> Result<Message, AxiomError> {
-    let endpoint = endpoint.live()?;
+    let endpoint = endpoint.as_handle()?;
     let mut records = [ReceivedHandle::default(); MESSAGE_HANDLES];
     let count = handles.len().min(MESSAGE_HANDLES);
     let length = u32::try_from(bytes.len()).map_err(|_| AxiomError::InvalidArgument)?;
@@ -273,7 +285,7 @@ pub fn channel_call(
     endpoint: &OwnedHandle,
     call: ChannelCall<'_, '_>,
 ) -> Result<Message, AxiomError> {
-    let endpoint = endpoint.live()?;
+    let endpoint = endpoint.as_handle()?;
     let mut transfers = [HandleTransfer::default(); MESSAGE_HANDLES];
     let transfers = encode_transfers(call.transfers, &mut transfers)?;
     let mut received = [ReceivedHandle::default(); MESSAGE_HANDLES];

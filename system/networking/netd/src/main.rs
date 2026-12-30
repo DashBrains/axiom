@@ -37,8 +37,8 @@
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use net_protocol::{
-    ArpEntry, ClientRoom, ConfigReply, Hello, HelloReply, MAX_ARP, MAX_CONNECTIONS, MAX_MESSAGE,
-    MAX_PING_DATA, PingReply, Problem, Reply, Request, RequestHeader, ResolveReply, SeedReply,
+    ArpEntry, ClientRoom, ConfigReply, MAX_ARP, MAX_CONNECTIONS, MAX_MESSAGE, MAX_PING_DATA,
+    OpenReply, PingReply, Problem, Reply, Request, RequestHeader, ResolveReply, SeedReply,
     SeedSource, Status, StatusReply, TcpCounters, VERSION,
 };
 use net_stack::dhcp::{self, Change, Destination};
@@ -47,8 +47,10 @@ use net_stack::{
     Event, Interface, Link, MAX_FRAME, PingRequest, SendError, Sent, Stack, ipv4, tcp, udp,
 };
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
-use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Start, Static};
+use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights};
+use user_runtime::{
+    OwnedHandle, Received, Start, Static, accept_service, channel_receive, channel_send,
+};
 
 use connections::{Connections, SlotId, Xorshift};
 
@@ -65,6 +67,26 @@ const PROBE_TICKS: u64 = 100;
 const SEND_ATTEMPTS: u32 = 4;
 /// Frames read per wake, at most: the device's receive buffers.
 const RECEIVE_BURST: usize = 16;
+/// Largest response to a control request on this protocol.
+const MAX_REPLY: usize = {
+    let mut sizes: &[usize] = &[
+        PingReply::MAX_SIZE,
+        ResolveReply::MAX_SIZE,
+        OpenReply::MAX_SIZE,
+        StatusReply::MAX_SIZE,
+        ConfigReply::MAX_SIZE,
+        net_protocol::ConnectionsReply::MAX_SIZE,
+        SeedReply::MAX_SIZE,
+    ];
+    let mut maximum = 0;
+    while let Some((&size, remaining)) = sizes.split_first() {
+        if size > maximum {
+            maximum = size;
+        }
+        sizes = remaining;
+    }
+    maximum
+};
 /// Echo identifiers: this base plus the client's slot.
 const IDENT_BASE: u16 = 0x4e00;
 
@@ -152,9 +174,8 @@ enum Activity {
     Opening,
 }
 
-#[derive(Clone, Copy)]
 struct Client {
-    endpoint: Handle,
+    endpoint: OwnedHandle,
     header: Option<RequestHeader>,
     activity: Activity,
 }
@@ -269,7 +290,7 @@ impl Service {
         dhcp: dhcp::Client::new([0; 6], 1),
         dhcp_unsent: None,
         resolver: Resolver::new(1),
-        clients: [None; MAX_CLIENTS],
+        clients: [const { None }; MAX_CLIENTS],
         frame: [0; MAX_FRAME],
         connections: Connections::EMPTY,
         segment: [0; tcp::MAX_SEGMENT],
@@ -286,7 +307,7 @@ static SERVICE: Static<Service> = Static::new(Service::EMPTY);
 /// it carried.
 struct Message<'a> {
     bytes: &'a [u8],
-    handles: &'a [Handle],
+    handles: &'a mut [Option<Received>],
     now: u64,
 }
 
@@ -336,7 +357,7 @@ fn run(start: &Start) -> u64 {
 
     service.initialize(handle, info.mac);
 
-    service.main_loop(entry)
+    service.main_loop(OwnedHandle::adopt(entry))
 }
 
 impl Service {
@@ -356,7 +377,7 @@ impl Service {
 
     /// Serves until the connect endpoint's peer is gone and no client is
     /// left; returns the exit status.
-    fn main_loop(&mut self, entry: Handle) -> u64 {
+    fn main_loop(&mut self, entry: OwnedHandle) -> u64 {
         let mut entry = Some(entry);
 
         loop {
@@ -365,7 +386,7 @@ impl Service {
                 return 0;
             }
 
-            let wait = self.wait_set(entry);
+            let wait = self.wait_set(entry.as_ref());
             let timeout = match self.next_deadline() {
                 Some(deadline) => deadline.saturating_sub(user_runtime::ticks()),
                 None => FOREVER,
@@ -389,7 +410,7 @@ impl Service {
             match owner {
                 Owner::Device => self.receive_frames(),
                 Owner::Entry => {
-                    if let Some(handle) = entry
+                    if let Some(handle) = entry.as_ref()
                         && !self.accept(handle)
                     {
                         entry = None;
@@ -424,28 +445,34 @@ impl Service {
 
     /// The wait set: the device (unless failed), the connect endpoint (until
     /// its peer is gone), and every client without a request in progress.
-    fn wait_set(&self, entry: Option<Handle>) -> WaitSet {
+    fn wait_set(&self, entry: Option<&OwnedHandle>) -> WaitSet {
         let mut wait = WaitSet::new();
 
         if !self.device.is_failed() {
             wait.push(self.device.handle, Owner::Device);
         }
-        if let Some(entry) = entry {
-            wait.push(entry, Owner::Entry);
+        if let Some(handle) = entry.and_then(|endpoint| endpoint.as_handle().ok()) {
+            wait.push(handle, Owner::Entry);
         }
 
         for (index, client) in self.clients.iter().enumerate() {
             if let Some(client) = client
                 && !client.is_busy()
+                && let Ok(handle) = client.endpoint.as_handle()
             {
-                wait.push(client.endpoint, Owner::Client(index));
+                wait.push(handle, Owner::Client(index));
             }
         }
 
         for id in Connections::ids() {
             let connection = &self.connections[id];
-            if connection.readable() {
-                wait.push(connection.channel, Owner::Connection(id));
+            if connection.readable()
+                && let Some(handle) = connection
+                    .channel
+                    .as_ref()
+                    .and_then(|owner| owner.as_handle().ok())
+            {
+                wait.push(handle, Owner::Connection(id));
             }
         }
 
@@ -671,38 +698,27 @@ impl Service {
 
     /// Takes a connect request on the connect endpoint. False once its
     /// peer is gone.
-    fn accept(&mut self, entry: Handle) -> bool {
-        let mut message = [0u8; MAX_MESSAGE];
-        let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let Ok((length, count)) = user_runtime::receive(entry, &mut message, &mut handles) else {
-            return false;
+    fn accept(&mut self, entry: &OwnedHandle) -> bool {
+        let slot = self.clients.iter_mut().find(|slot| slot.is_none());
+        let room = if slot.is_some() {
+            ClientRoom::Available
+        } else {
+            ClientRoom::Full
         };
-
-        let received = handles.get(..count).unwrap_or(&[]);
-        let hello = Hello::decode(message.get(..length).unwrap_or(&[]), count);
-        if let (Ok(hello), &[endpoint]) = (hello, received)
-            && user_runtime::is_waitable(endpoint)
-        {
-            let free = self.clients.iter_mut().find(|slot| slot.is_none());
-            let room = if free.is_some() {
-                ClientRoom::Available
-            } else {
-                ClientRoom::Full
-            };
-            let reply = HelloReply::negotiate(hello, VERSION, room);
-            let sent = user_runtime::send(endpoint, &reply.encode(hello), &[]);
-            if let (Ok(()), true, Some(slot)) = (sent, reply.accepted(), free) {
-                *slot = Some(Client {
-                    endpoint,
-                    header: None,
-                    activity: Activity::Idle,
-                });
-                return true;
+        match accept_service(entry, VERSION, (MAX_REPLY, room)) {
+            Ok(Some((endpoint, _))) => {
+                if let Some(slot) = slot {
+                    *slot = Some(Client {
+                        endpoint,
+                        header: None,
+                        activity: Activity::Idle,
+                    });
+                }
+                true
             }
+            Ok(None) | Err(AxiomError::Busy) => true,
+            Err(_) => false,
         }
-
-        close_all(received);
-        true
     }
 
     /// Reads and answers (or starts) one request from a client.
@@ -712,44 +728,44 @@ impl Service {
         };
 
         let mut bytes = [0u8; MAX_MESSAGE];
-        let mut handles = [Handle::from_raw(0); MAX_HANDLES];
-        let Ok((length, count)) = user_runtime::receive(client.endpoint, &mut bytes, &mut handles)
-        else {
-            self.disconnect(index);
-            return;
+        let mut handles = [const { None }; MAX_HANDLES];
+        let received = match channel_receive(&client.endpoint, &mut bytes, &mut handles) {
+            Ok(message) => message,
+            Err(AxiomError::Busy) => return,
+            Err(_) => {
+                self.disconnect(index);
+                return;
+            }
         };
 
         let message = Message {
-            bytes: bytes.get(..length).unwrap_or(&[]),
-            handles: handles.get(..count).unwrap_or(&[]),
+            bytes: bytes.get(..received.bytes).unwrap_or(&[]),
+            handles: handles.get_mut(..received.handles).unwrap_or(&mut []),
             now: user_runtime::ticks(),
         };
-        self.answer(index, &message);
+        self.answer(index, message);
     }
 
     /// Answers a client's message, or starts its request.
-    fn answer(&mut self, index: usize, message: &Message<'_>) {
+    fn answer(&mut self, index: usize, message: Message<'_>) {
         let Ok((header, body)) = RequestHeader::read(message.bytes) else {
-            close_all(message.handles);
             self.disconnect(index);
             return;
         };
 
         let request = Request::decode_body(header, body, message.handles.len());
         let Some(Some(client)) = self.clients.get_mut(index) else {
-            close_all(message.handles);
             return;
         };
         let request = match request {
             Ok(request) => request,
             Err(error) => {
-                close_all(message.handles);
                 let status = if error == net_protocol::Error::UnknownTag {
                     Status::Unsupported
                 } else {
                     Status::BadRequest
                 };
-                if user_runtime::send(client.endpoint, &header.reply_bytes(status as u8), &[])
+                if channel_send(&client.endpoint, &header.reply_bytes(status as u8), &mut [])
                     .is_err()
                 {
                     self.disconnect(index);
@@ -807,21 +823,46 @@ impl Service {
                 },
             ),
             Request::Open { to, port, timeout } => {
-                if let &[channel] = message.handles {
-                    let open = connections::OpenRequest {
-                        client: index,
-                        channel,
-                        to,
-                        port,
-                        timeout,
-                        now: message.now,
-                    };
-                    if let Some(reply) = self.start_open(&open) {
-                        self.reply(index, &reply);
-                    }
+                let [slot] = message.handles else {
+                    return;
+                };
+                let Some(received) = slot.take().filter(Self::is_stream) else {
+                    self.reply(index, &OpenReply::failed(Status::BadRequest));
+                    return;
+                };
+                let open = connections::OpenRequest {
+                    client: index,
+                    channel: received.handle,
+                    to,
+                    port,
+                    timeout,
+                    now: message.now,
+                };
+                if let Some(reply) = self.start_open(open) {
+                    self.reply(index, &reply);
                 }
             }
         }
+    }
+
+    /// Whether an `OPEN` can use `received` as its stream: a channel both
+    /// sides can use, with room for every stream message and for no handles.
+    fn is_stream(received: &Received) -> bool {
+        let needed = Rights::READ | Rights::WRITE;
+        if received.kind() != Some(ObjectKind::Channel)
+            || !received
+                .rights()
+                .is_some_and(|rights| rights.contains(needed))
+        {
+            return false;
+        }
+        let Ok(info) = received.handle.info() else {
+            return false;
+        };
+
+        // A client could leave its own control end in the queue of a stream,
+        // or make that of another client a stream. Neither would ever end.
+        info.max_handles == 0 && info.max_bytes as usize >= MAX_MESSAGE && !info.peer_has_no_reader
     }
 
     /// Starts a lookup; the reply now if it is answered or refused at once.
@@ -1020,26 +1061,26 @@ impl Service {
             .ok()
             .and_then(|length| out.get(..length));
         let sent =
-            bytes.is_some_and(|bytes| user_runtime::send(client.endpoint, bytes, &[]).is_ok());
+            bytes.is_some_and(|bytes| channel_send(&client.endpoint, bytes, &mut []).is_ok());
         if !sent {
             self.disconnect(index);
         }
     }
 
-    /// Closes a client's channel and cancels its request.
+    /// Closes a client's channel, cancels its request, and aborts its
+    /// connections. All of it is done before the slot can be given to
+    /// another client.
     fn disconnect(&mut self, index: usize) {
         let Some(slot) = self.clients.get_mut(index) else {
             return;
         };
-        let Some(client) = slot.take() else {
+        if slot.take().is_none() {
             return;
-        };
-
-        user_runtime::close_quietly(client.endpoint);
+        }
         if let Some(port) = self.resolver.cancel(index) {
             self.stack.unbind(port);
         }
-        self.cancel_opens(index);
+        self.abort_owned(index);
     }
 }
 
@@ -1115,13 +1156,6 @@ fn resolve_reply(outcome: Outcome) -> ResolveReply {
     };
 
     ResolveReply::failed(status, problem)
-}
-
-/// Closes handles a message carried that nothing will use.
-fn close_all(handles: &[Handle]) {
-    for &handle in handles {
-        user_runtime::close_quietly(handle);
-    }
 }
 
 /// Drops a result whose failure nothing can act on: a send to a peer that

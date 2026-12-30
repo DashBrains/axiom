@@ -17,7 +17,6 @@ use abi::{AxiomError, Handle, Rights, syscall, user};
 
 use crate::arch::testing::programs::Program;
 use crate::memory::{self, Pages};
-#[cfg(feature = "user-page-hooks")]
 use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::scheduler;
@@ -121,22 +120,12 @@ impl Proxy {
     }
 
     /// Makes a syscall whose sixth argument is passed in r9.
-    #[cfg(any(
-        feature = "test-msg",
-        feature = "test-msg-negative",
-        feature = "test-msg-call"
-    ))]
     pub(super) fn call_six(&mut self, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         self.post_six(number, args);
         self.finish()
     }
 
     /// Posts a syscall whose sixth argument is passed in r9.
-    #[cfg(any(
-        feature = "test-msg",
-        feature = "test-msg-negative",
-        feature = "test-msg-call"
-    ))]
     pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
         let [a, b, c, d, e, f] = args;
         self.set_word(15, f);
@@ -162,7 +151,9 @@ impl Proxy {
     /// The kernel's handle to the proxy process.
     #[cfg(any(
         feature = "test-ipc",
+        feature = "test-netd",
         feature = "test-services",
+        feature = "test-tcp",
         feature = "user-page-hooks"
     ))]
     pub(super) fn process(&self) -> Handle {
@@ -193,13 +184,11 @@ impl Proxy {
     }
 
     /// How the proxy ended, once it has.
-    #[cfg(feature = "user-page-hooks")]
     pub(super) fn end(&self) -> UserReturn {
         self.context.wait().expect("the proxy ends")
     }
 
     /// Whether the posted syscall has returned.
-    #[cfg(feature = "user-page-hooks")]
     pub(super) fn is_done(&self) -> bool {
         self.word(DONE) == self.sequence
     }
@@ -499,10 +488,14 @@ impl Proxy {
     /// Repeatedly sends one message from ring 3 and drains replies whenever
     /// the queue fills. The proxy stops when its process is closed.
     #[cfg(feature = "test-shm")]
-    pub(super) fn flood(&mut self, endpoint: Handle, message: (&[u8], &[(Handle, Rights)])) {
-        let args = self.send_args(endpoint, message);
+    pub(super) fn flood(
+        &mut self,
+        endpoint: Handle,
+        (bytes, transfers): (&[u8], &[abi::channel::HandleTransfer]),
+    ) {
+        let args = self.native_send_args(endpoint, (bytes, transfers));
         self.set_word(BUSY_SENDS, 1);
-        self.post(syscall::SEND, args);
+        self.post(syscall::CHANNEL_SEND, args);
     }
 
     /// How often the busy sender filled its request queue.
@@ -512,7 +505,11 @@ impl Proxy {
     }
 
     /// Posts a store of one byte to `address` after the next system call.
-    #[cfg(any(feature = "test-shm-negative", feature = "test-msg"))]
+    #[cfg(any(
+        feature = "test-ipc",
+        feature = "test-shm-negative",
+        feature = "test-msg"
+    ))]
     pub(super) fn write_after(&mut self, address: u64) {
         self.set_word(13, address);
     }
@@ -555,17 +552,6 @@ impl Proxy {
 
     /// The arguments of a `wait_any` on `endpoints` (written to `PATH_A`),
     /// for `post`.
-    #[cfg(any(
-        feature = "test-services",
-        feature = "test-net",
-        feature = "test-netd",
-        feature = "test-dns",
-        feature = "test-tcp",
-        feature = "test-http",
-        feature = "test-clock",
-        feature = "test-https",
-        feature = "test-route"
-    ))]
     pub(super) fn wait_any_args(&mut self, endpoints: &[Handle], timeout: u64) -> [u64; 5] {
         let mut words = alloc::vec::Vec::new();
         for handle in endpoints {
@@ -576,17 +562,6 @@ impl Proxy {
     }
 
     /// Waits on `endpoints`; returns the ready index.
-    #[cfg(any(
-        feature = "test-services",
-        feature = "test-net",
-        feature = "test-netd",
-        feature = "test-dns",
-        feature = "test-tcp",
-        feature = "test-http",
-        feature = "test-clock",
-        feature = "test-https",
-        feature = "test-route"
-    ))]
     pub(super) fn wait_any(
         &mut self,
         endpoints: &[Handle],

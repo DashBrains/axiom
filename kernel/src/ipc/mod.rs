@@ -175,7 +175,7 @@ enum Messages {
 }
 
 impl Messages {
-    fn new(limits: Option<Limits>) -> Result<Self, AxiomError> {
+    fn new(limits: Option<Limits>, rights: Rights) -> Result<Self, AxiomError> {
         let Some(limits) = limits else {
             return MessageQueue::new(QUEUE_MESSAGES)
                 .map(Self::Legacy)
@@ -188,8 +188,8 @@ impl Messages {
             .map_err(|_| AxiomError::OutOfMemory)?;
         Ok(Self::Native(NativeEnd {
             limits,
-            reader: true,
-            writers: 1,
+            reader: rights.contains(Rights::READ),
+            writers: u32::from(rights.contains(Rights::WRITE)),
             queue,
             calls: None,
         }))
@@ -502,12 +502,13 @@ pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<Nativ
 fn create_pair(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
     limits: Option<Limits>,
+    [left, right]: [Rights; 2],
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
     // The queues own heap memory, so they are made only if both ends fit.
     if !arena.has_free_slots(2) {
         return Err(AxiomError::OutOfMemory);
     }
-    let (first_queue, second_queue) = (Messages::new(limits)?, Messages::new(limits)?);
+    let (first_queue, second_queue) = (Messages::new(limits, left)?, Messages::new(limits, right)?);
 
     let first = arena
         .insert(Object::Channel(Endpoint::new(
@@ -537,12 +538,20 @@ pub(crate) fn open_pair<const N: usize>(
     handles: &mut HandleTable<ObjectId, N>,
     limits: Option<Limits>,
 ) -> Result<(Handle, Handle), AxiomError> {
-    let (first, second) = create_pair(arena, limits)?;
-    let access = Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS);
+    open_with_rights(arena, handles, (limits, [ENDPOINT_RIGHTS; 2]))
+}
+
+fn open_with_rights<const N: usize>(
+    arena: &mut ObjectArena,
+    handles: &mut HandleTable<ObjectId, N>,
+    (limits, rights): (Option<Limits>, [Rights; 2]),
+) -> Result<(Handle, Handle), AxiomError> {
+    let (first, second) = create_pair(arena, limits, rights)?;
+    let [left, right] = rights.map(|rights| Access::new(ObjectKind::Channel, rights));
 
     // Neither endpoint was ever shared: dropping them here frees only their
     // (empty) queues.
-    let first_handle = match handles.insert(access, first) {
+    let first_handle = match handles.insert(left, first) {
         Ok(handle) => handle,
         Err(error) => {
             drop_reference(arena, first);
@@ -550,7 +559,7 @@ pub(crate) fn open_pair<const N: usize>(
             return Err(error);
         }
     };
-    match handles.insert(access, second) {
+    match handles.insert(right, second) {
         Ok(second_handle) => Ok((first_handle, second_handle)),
         Err(error) => {
             undo_insert(handles, first_handle);
@@ -603,8 +612,19 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef
     });
 }
 
-/// A pair in the kernel's own handle table, to hand to user contexts by
-/// delegation (boot services; test kernels).
+/// The kernel keeps a write-only connect handle. The other end has
+/// the only reader and is moved into the service before it runs.
+pub(crate) fn service_pair(bytes: u32) -> Result<(Handle, Handle), AxiomError> {
+    let writer = Rights::WRITE | Rights::DUPLICATE | Rights::TRANSFER;
+    let reader = Rights::READ | Rights::WRITE;
+    let limits = Limits { bytes, handles: 1 };
+    objects::with_objects(|arena, handles| {
+        open_with_rights(arena, handles, (Some(limits), [writer, reader]))
+    })
+}
+
+/// A legacy pair in the kernel's table for delegation to test programs.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_pair() -> Result<(Handle, Handle), AxiomError> {
     objects::with_objects(|arena, handles| open_pair(arena, handles, None))
 }

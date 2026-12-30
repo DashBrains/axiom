@@ -22,8 +22,9 @@
 //! - **The device:** an injected failure is reported (`DeviceFailed`)
 //!   without the service spinning, and it recovers once the kernel
 //!   re-initializes the device.
-//! - **Leaks:** stopping the service closes its clients' channels, and
-//!   every count returns to its baseline.
+//! - **The end of the service:** a request it had not read has an unknown
+//!   outcome, a later one finds no peer, and every count returns to its
+//!   baseline.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(
@@ -31,11 +32,12 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
+use abi::channel::PEER_HAS_NO_READER;
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
     ArpEntry, ArpState, DropReason, Hello, HelloStatus, MAX_MESSAGE, PING, PingReply, Reply,
-    Request, STATUS, Status, VERSION,
+    Request, STATUS, Status, StatusReply, VERSION,
 };
 
 use crate::devices::net;
@@ -44,9 +46,10 @@ use crate::process::services::{self, Service};
 use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::msg::{copying, create_pair, moving, query};
 use crate::tests::netclient::{
-    ADDRESS, Echo, MAC, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping, reply,
-    status, wait_configured,
+    ADDRESS, Echo, MAC, PATIENCE, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping,
+    reply, status, wait_configured,
 };
 use crate::tests::proxy::Proxy;
 
@@ -80,10 +83,16 @@ pub(super) fn run() {
     let entry = services::connect(Service::Network).expect("connect endpoint");
     let boot = objects::boot_handles().expect("boot handles");
     {
-        let (mut p, handles) = Proxy::new(&[
-            (entry, Rights::WRITE),
-            (boot.root, Rights::READ.union(Rights::DUPLICATE)),
-        ]);
+        let (mut p, handles) = Proxy::for_version(
+            abi::version::CURRENT,
+            &[
+                (entry, Rights::WRITE),
+                (
+                    boot.root,
+                    Rights::READ | Rights::DUPLICATE | Rights::TRANSFER,
+                ),
+            ],
+        );
         let (entry, directory) = (handles[0], handles[1]);
         let ch = connected(&mut p, entry).expect("connect");
 
@@ -96,7 +105,9 @@ pub(super) fn run() {
         };
         protocol(&mut c, &mut p, session);
         not_channels(&mut c, &mut p, session);
+        admission(&mut c, &mut p, session);
         clients(&mut c, &mut p, session);
+        largest_reply(&mut c, &mut p, session);
         device(&mut c, &mut p, ch);
 
         c.check("the peer is told to quit").equals(
@@ -113,9 +124,15 @@ pub(super) fn run() {
             Status::Ok,
         );
 
-        services::stop(Service::Network).expect("stop");
-        c.check("stopping the service closes its clients' channels")
-            .equals(reply(&mut p, ch).map(|_| ()), Err(AxiomError::PeerClosed));
+        let request = encode(&Request::Status);
+        c.check("service death leaves a committed network request's outcome unknown")
+            .equals(
+                super::service_ipc::stop::call(&mut p, Service::Network, (ch, &request)),
+                Err(AxiomError::OutcomeUnknown),
+            );
+        p.start_service_call(ch, (&request, &[], PATIENCE));
+        c.check("a later network request finds no peer")
+            .equals(p.finish_service_call(), Err(AxiomError::PeerClosed));
     }
 
     c.check("every count is back at its baseline")
@@ -417,11 +434,9 @@ fn protocol(c: &mut Checks, p: &mut Proxy, session: Session) {
         p.close(channel).expect("close");
     }
 
-    let (a, b) = p.channel().expect("channel");
-    p.send(ch, &encode(&Request::Status), &[(b, RW)])
+    let (a, b) = p.service_channel().expect("channel");
+    p.send_native(ch, &encode(&Request::Status), &[moving(b, RW)])
         .expect("send");
-    // Transfer copies: the service holds the only other reference now.
-    p.close(b).expect("close");
     c.check("a request carrying a handle is refused, and the handle closed")
         .equals(
             (reply(p, ch), reply(p, a).map(|_| ())),
@@ -445,23 +460,22 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
         directory,
     } = session;
 
-    p.send(
+    p.send_native(
         entry,
         &Hello::new(VERSION).encode(),
-        &[(directory, Rights::READ)],
+        &[copying(directory, Rights::READ)],
     )
     .expect("send a directory as the endpoint");
     c.check("a directory sent to connect stops nothing")
         .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
 
-    let (mine, theirs) = p.channel().expect("channel");
-    p.send(
+    let (mine, theirs) = p.service_channel().expect("channel");
+    p.send_native(
         entry,
         &Hello::new(VERSION).encode(),
-        &[(theirs, Rights::WRITE)],
+        &[moving(theirs, Rights::WRITE)],
     )
     .expect("send an endpoint without READ");
-    p.close(theirs).expect("close");
     c.check("an endpoint without READ is refused (closed)")
         .equals(reply(p, mine).map(|_| ()), Err(AxiomError::PeerClosed));
     p.close(mine).expect("close");
@@ -473,24 +487,159 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
     // is also a client. It must close both instead of answering itself. A
     // service that does not still answers this client, but it never gets to
     // the network device, so the next ping times out.
-    let (one, other) = p.channel().expect("channel");
+    let (one, other) = p.service_channel().expect("channel");
     for end in [one, other] {
-        p.send(entry, &Hello::new(VERSION).encode(), &[(end, RW)])
+        p.send_native(entry, &Hello::new(VERSION).encode(), &[moving(end, RW)])
             .expect("connect one end");
-        p.close(end).expect("close");
     }
     c.check("both ends of one channel as two clients stop nothing")
         .equals(ask(p, ch, &encode(&Request::Status)).is_ok(), true);
+}
+
+fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session {
+        entry,
+        ch,
+        directory,
+    } = session;
+    let hello = Hello::new(VERSION);
+    c.check("boot starts netd with the only connect reader")
+        .equals(super::service_ipc::connect_reader_refs(Service::Network), 1);
+    let (near, far) = p.service_channel().expect("new connection");
+    let spare = p.duplicate(far, Rights::WRITE).expect("keep a writer");
+    c.check("a network client cannot copy the service end's reader")
+        .equals(
+            p.duplicate(far, Rights::READ),
+            Err(AxiomError::AccessDenied),
+        );
+    p.send_native(entry, &hello.encode(), &[moving(far, RW)])
+        .expect("move reader");
+    p.send_native(near, &encode(&Request::Status), &[])
+        .expect("queue a request behind HELLO");
+    c.check("neither the moved handle nor the retained writer can take the request")
+        .equals(
+            (p.receive_native(far, 64, 0), p.receive_native(spare, 64, 0)),
+            (
+                Err(AxiomError::InvalidHandle),
+                Err(AxiomError::AccessDenied),
+            ),
+        );
+    assert!(
+        super::netclient::receive_hello(p, near, hello)
+            .expect("HELLO")
+            .accepted()
+    );
+    c.check("the service got the request, and the original client is served too")
+        .equals(
+            (
+                reply(p, near).map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
+                status(p, ch).device_ok,
+            ),
+            (Ok(true), true),
+        );
+    p.close(near).expect("close near");
+    p.close(spare).expect("close the spare writer");
+
+    let unsupported = Ok(HelloStatus::Unsupported.into());
+    for (limit, expected) in [
+        (StatusReply::MAX_SIZE - 1, unsupported),
+        (net_protocol::HelloReply::SIZE, unsupported),
+        (
+            net_protocol::HelloReply::SIZE - 1,
+            Err(AxiomError::PeerClosed),
+        ),
+    ] {
+        let limit = u32::try_from(limit).expect("a message size");
+        let (near, far) = create_pair(p, limit, 1).expect("small channel");
+        p.send_native(entry, &hello.encode(), &[moving(far, RW)])
+            .expect("move reader");
+        c.check("netd refuses or closes a channel too small for replies")
+            .equals(
+                (
+                    super::netclient::receive_hello(p, near, hello).map(|reply| reply.status),
+                    reply(p, near),
+                ),
+                (expected, Err(AxiomError::PeerClosed)),
+            );
+        c.check("another network client is served after the refusal")
+            .equals(status(p, ch).device_ok, true);
+        p.close(near).expect("close small channel");
+    }
+
+    let wrong = connected(p, entry).expect("connect wrong-direction client");
+    p.start_service_call(wrong, (&[2, 0, 130, 0], &[], PATIENCE));
+    c.check("a reply in the request direction leaves an unknown outcome")
+        .equals(
+            (p.finish_service_call(), status(p, ch).device_ok),
+            (Err(AxiomError::OutcomeUnknown), true),
+        );
+    p.close(wrong).expect("close wrong-direction client");
+
+    let running = services::process(Service::Network).expect("netd process");
+    super::service_ipc::await_handle_count(running, 3);
+    for _ in 0..12 {
+        let next = connected(p, entry).expect("open transient client");
+        assert!(status(p, next).device_ok);
+        p.close(next).expect("close transient client");
+    }
+    super::service_ipc::await_handle_count(running, 3);
+    c.check("netd returns to its original handle count")
+        .equals(super::service_ipc::handle_count(running), 3);
+
+    let offender = connected(p, entry).expect("connect offender");
+    let mut fillers = Vec::new();
+    for _ in super::service_ipc::handle_count(running)..objects::PROCESS_HANDLES {
+        fillers.push(
+            crate::process::delegate_into(
+                running,
+                objects::boot_handles().expect("boot").root,
+                Rights::READ,
+            )
+            .expect("fill netd table"),
+        );
+    }
+    assert_eq!(
+        super::service_ipc::handle_count(running),
+        objects::PROCESS_HANDLES
+    );
+    let copies = [0; 3].map(|_| {
+        p.duplicate(
+            directory,
+            Rights::READ | Rights::DUPLICATE | Rights::TRANSFER,
+        )
+        .expect("duplicate directory")
+    });
+    p.send_native(
+        offender,
+        &encode(&Request::Status),
+        &copies.map(|handle| copying(handle, Rights::READ)),
+    )
+    .expect("queue a request too large for the handle table");
+    c.check("netd disconnects a client whose handles do not fit")
+        .equals(
+            (reply(p, offender), status(p, ch).device_ok),
+            (Err(AxiomError::PeerClosed), true),
+        );
+    for handle in fillers {
+        crate::process::close_in(running, handle).expect("restore handle space");
+    }
+    for handle in copies {
+        p.close(handle).expect("close temporary directory");
+    }
+    p.close(offender).expect("close offender");
 }
 
 fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
     let Session { entry, ch, .. } = session;
 
     // A second process's client is answered while the first waits for ARP.
-    let (mut p2, handles) = Proxy::new(&[(
-        services::connect(Service::Network).expect("entry"),
-        Rights::WRITE,
-    )]);
+    let (mut p2, handles) = Proxy::for_version(
+        abi::version::CURRENT,
+        &[(
+            services::connect(Service::Network).expect("entry"),
+            Rights::WRITE,
+        )],
+    );
     let ch2 = connected(&mut p2, handles[0]).expect("connect");
     let slow = Request::Ping {
         to: [10, 0, 2, 4],
@@ -498,7 +647,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         timeout: TIMEOUT,
         data: b"",
     };
-    p.send(ch, &encode(&slow), &[]).expect("send");
+    p.send_native(ch, &encode(&slow), &[]).expect("send");
 
     c.check("two clients are served at once").equals(
         (
@@ -552,7 +701,8 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         timeout: TIMEOUT,
         data: b"",
     };
-    p.send(leaving, &encode(&request), &[]).expect("send");
+    p.send_native(leaving, &encode(&request), &[])
+        .expect("send");
     p.close(leaving).expect("close");
     idle(200);
     c.check("a client that left with a ping in progress is dropped")
@@ -572,20 +722,36 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         let length = Request::Status
             .encode_for(core::num::NonZeroU16::new(id).expect("nonzero"), &mut bytes)
             .expect("encode status");
-        p.send(deaf, &bytes[..length], &[]).expect("send");
+        p.send_native(deaf, &bytes[..length], &[]).expect("send");
     }
 
-    // Its queue now holds 4 replies; the 5th request's reply has no room.
-    idle(20);
+    super::service_ipc::await_full_queue(p, deaf);
+    p.start_service_call(deaf, (&encode(&Request::Status), &[], PATIENCE));
+    c.check("a network call gets its reply with a full ordinary queue")
+        .equals(
+            p.finish_service_call()
+                .map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
+            Ok(true),
+        );
+    // A further ordinary reply has no room.
     let mut bytes = [0; MAX_MESSAGE];
     let length = Request::Status
         .encode_for(core::num::NonZeroU16::new(6).expect("nonzero"), &mut bytes)
         .expect("encode status");
-    p.send(deaf, &bytes[..length], &[]).expect("send");
-    idle(20);
+    p.send_native(deaf, &bytes[..length], &[]).expect("send");
+    // Its queue is read only once the service has closed its end, because
+    // reading makes room for the reply.
+    let deadline = scheduler::clock::ticks() + PATIENCE;
+    while query(p, deaf).expect("channel info").flags & PEER_HAS_NO_READER == 0 {
+        assert!(
+            scheduler::clock::ticks() < deadline,
+            "the client that does not read was never disconnected"
+        );
+        idle(1);
+    }
     let mut replies = 0;
     let end = loop {
-        match p.receive(deaf, MAX_MESSAGE, 0) {
+        match p.receive_native(deaf, MAX_MESSAGE, 0) {
             Ok(_) => replies += 1,
             Err(error) => break error,
         }
@@ -612,6 +778,42 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         .status,
         Status::Ok,
     );
+}
+
+/// A channel with room for exactly the largest reply is accepted, and
+/// carries that reply: a status with a full ARP table.
+fn largest_reply(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { entry, ch, .. } = session;
+    let limit = u32::try_from(StatusReply::MAX_SIZE).expect("a message size");
+    let (near, far) = create_pair(p, limit, 1).expect("exact channel");
+    let hello = Hello::new(VERSION);
+    p.send_native(entry, &hello.encode(), &[moving(far, RW)])
+        .expect("HELLO");
+    let accepted = crate::tests::netclient::receive_hello(p, near, hello);
+
+    // Old entries leave the table with time, so the loop looks at the length
+    // of the reply itself.
+    let mut host = 20;
+    let largest = loop {
+        let length = ask(p, near, &encode(&Request::Status)).map(|bytes| bytes.len());
+        if host == 60 || length.is_err() || length == Ok(StatusReply::MAX_SIZE) {
+            break length;
+        }
+        let request = Request::Ping {
+            to: [10, 0, 2, host],
+            seq: 24,
+            timeout: 1,
+            data: b"",
+        };
+        ask(p, ch, &encode(&request)).expect("a ping that times out");
+        host += 1;
+    };
+    c.check("a channel of exactly the largest reply is accepted, and carries it")
+        .equals(
+            (accepted.map(|reply| reply.accepted()), largest),
+            (Ok(true), Ok(StatusReply::MAX_SIZE)),
+        );
+    p.close(near).expect("close");
 }
 
 fn device(c: &mut Checks, p: &mut Proxy, ch: Handle) {

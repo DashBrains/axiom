@@ -107,8 +107,24 @@ every protocol.
 
 The kernel does not prevent this. A process normally holds both ends when it
 creates a channel, and the kernel cannot tell that case from a client that
-connects both ends to one service. The message format already handles it. The
-service sees a reply where it expects a request, and closes that client.
+connects both ends to one service. The services handle it.
+
+If both ends come in a HELLO, the message format shows it. Each service sends
+its answer into the other end. There it is a reply where the service expects a
+request, and the service closes that client.
+
+A stream carries no such answer, and two ends in two `OPEN` requests can stay
+silent for good. The rule on owners in [ADR 0043](0043-service-message-format.md#streams)
+covers that. A stream ends with the control channel of the client that opened
+it. So it does not matter who holds the other end, also when that is a client
+of another service. Such a chain ends from the client that is gone.
+
+Two cases would have no first end. Two clients of the network service could make
+each other's control end a stream. A client could also move its own control end
+into the queue of a stream that the service does not read, because the TCP
+connection takes no more data. The service therefore accepts only a stream on a
+channel for zero handles. No endpoint can enter its queue, and a control channel
+that has sent an `OPEN` is never such a channel.
 
 ## Messages
 
@@ -138,7 +154,10 @@ discarding its queue returns its charge.
 
 One program can use up this allowance for all programs. The charge caps
 the heap memory that queued payloads can hold. Job quotas will replace
-the shared limit.
+the shared limit. Until then a new request can fail with `OutOfMemory`. If
+a boot service cannot send the answer to a HELLO or an ordinary reply for that
+reason, it closes that client's channel, which also ends its streams. Data
+on an open stream waits instead.
 
 ### Calls
 
@@ -321,8 +340,8 @@ handles still follow the process object's lifetime.
 
 The rows for revoked handles, a fifth guard, fault-port receivers, and job
 quotas apply when their mechanisms exist. Until then, the guard flag is clear
-and lent memory is checked as specified above. Updating the services to use
-the message calls is future work.
+and lent memory is checked as specified above. The boot services and their
+clients use the message calls.
 
 ## Sender label
 
@@ -512,10 +531,14 @@ the handle in the process, also if a 1.0 program holds it.
 Old calls keep their meaning and their order of writes. A client of a service that
 has moved to new channels must be rebuilt.
 
-The network service and the counting service move to new channels together, so no
-boot service keeps the known fault. The kernel moves the reader of a connect
-channel into the service when it starts one. `wc` no longer starts a private
-counting service.
+The network and counting boot services use new channels. The kernel
+creates a connect channel with room for one HELLO and one handle per
+message. It moves the only reader into the service and keeps a writer
+that can be passed on. Clients move the service end of their own
+256-byte, four-handle channel in HELLO. They use `channel_call` for
+correlated requests. Streams use `channel_send` and `channel_receive`.
+`wc` reports that there is no counting service when it has no connect
+grant, and a gone service when the grant has lost its peer.
 
 ## Alternatives
 
@@ -567,8 +590,6 @@ single-use reply capabilities, see the
   writer wakes the calls that wait on the other end.
 - A message of 8,192 bytes does not fit on the 16 KiB kernel stack beside other
   data. The kernel copies it straight into its allocated memory.
-- ADR 0043 says that no query for rights exists, and the security policy names the
-  kept copy as a known fault. Both need an update when this work lands.
 
 ## Open decisions
 
@@ -594,7 +615,12 @@ stay.
 | Ask for a second reader by duplicate, copy, and `spawn` | `AccessDenied` each time |
 | A client keeps what it can of an endpoint it handed over, and tries to receive first | The service gets its message, and another client is served, for both services |
 | A client connects both ends of one channel | The service closes that client, and another client is served |
-| A client connects a channel that is too small for a reply | The service refuses or closes it, and another client is served |
+| A client gives both ends of one channel to the network service as streams, or one of them to the counting service in a HELLO, and ends | Both services have their places back, and another client can open a stream |
+| Two clients of one program try to make each other's control end a stream | `BadRequest`, and all places are free once the program has ended |
+| A client opens a stream on a channel that can carry a handle | `BadRequest`, and the channel is closed |
+| Message memory is used up during a transfer on a stream | All bytes and the `CLOSE` arrive once there is memory again |
+| A client connects a channel that is too small for a reply, by one byte and by more | The service refuses or closes it, and another client is served |
+| A client connects a channel that just fits the largest reply | The service accepts it, and that reply arrives |
 | Each closed state, reached by close, move, and process end, with a writer left over | The stated results, and every listed wait wakes |
 | Two threads wait on one endpoint and one message arrives | One gets it and the other gets `Busy` |
 | A message at each limit, and one over it | It arrives whole, or is refused |
@@ -626,8 +652,9 @@ stay.
 | Old and new operations on each other's channels | `Unsupported` |
 | The existing `ipc` checks of the old calls | Unchanged results |
 
-The shared-memory and readiness checks run as `shm` and `shm-negative`
-on the old channels. See [status](../status.md) for results. Tests with
+The `shm` case counts shared memory through the boot counting service.
+The readiness checks in `shm` and `shm-negative` still exercise old
+channels. See [status](../status.md) for results. Tests with
 two threads in one process need the thread work. The `msg` and
 `msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
 The `msg-call` case exercises the ABI 1.6 call through a ring-3 proxy.

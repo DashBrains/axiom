@@ -158,8 +158,8 @@ in this release.
 
 Channels are pairs of kernel endpoint objects with bounded queues. The old
 operations copy up to 256 bytes and grant up to four handles per message.
-Their receive blocks for a message or peer death. The counting and network
-services use these operations.
+Their receive blocks for a message or peer death. The boot services use
+the new channel operations.
 
 ABI 1.5 also provides `channel_create`, `channel_send`, `channel_receive`,
 and `handle_info`. The creator chooses limits up to 8,192 bytes and eight
@@ -186,8 +186,10 @@ include a receive entry on a separate channel to cancel its wait.
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
 Rust programs. `protocols/network` and `protocols/word-count` define the
-network and counting service protocols. They negotiate with HELLO,
-correlate replies to requests, and share allocation-free encoders and
+network and counting service protocols. The kernel gives each service the
+only reader of its connect channel. Programs get a writer. They move the
+service end of their own channel in HELLO and use `channel_call` for
+requests. The protocols share allocation-free encoders and
 decoders from `protocols/wire`. The network protocol is 2.0. File-only
 counting clients propose 2.0. A counting client that proposes 2.1 can
 send a read-only grant of up to 1 MiB of shared memory in a single request.
@@ -223,7 +225,8 @@ kernel internals.
 4. A client makes its own channel pair and transfers one end over a connect
    endpoint. The kernel shell polls service exits, reports them, and closes
    the service and connect handles. When a service's endpoint is destroyed,
-   its peers see `PeerClosed`. The shell does not restart services. Test
+   its peers see `PeerClosed`. A `channel_call` that is already queued ends
+   with `OutcomeUnknown`. The shell does not restart services. Test
    images start no services unless the case asks for one.
 
 ## Source layout

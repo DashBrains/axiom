@@ -221,7 +221,8 @@ fn seed(c: &mut Checks, want: SeedSource) {
         .equals(services::start(Service::Network).map_err(|_| ()), Ok(true));
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
-    let (mut net, handles) = Proxy::new(&[(entry, abi::Rights::WRITE)]);
+    let (mut net, handles) =
+        Proxy::for_version(abi::version::CURRENT, &[(entry, abi::Rights::WRITE)]);
     let channel = connected(&mut net, handles[0]).expect("connect");
     let reply = ask(
         &mut net,
