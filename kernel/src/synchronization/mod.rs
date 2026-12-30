@@ -3,6 +3,7 @@
 //! Every lock is a [`Lock`] and is made with its [`LockName`], which has a rank
 //! in the lock order. CPUs get a lock in the order in which they asked for it.
 //! `clippy.toml` refuses the lock types of `spin` in the rest of the kernel.
+//! `spin::Once` has no rank, so only the boot CPU may initialize one, during boot.
 //!
 //! In a debug build a checker (`checked.rs`) knows the locks that this CPU
 //! holds. It panics, with the names, for a lock that is taken out of order or
@@ -15,6 +16,7 @@ mod order;
 #[cfg(not(debug_assertions))]
 mod unchecked;
 
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
 #[cfg(debug_assertions)]
@@ -68,10 +70,12 @@ impl<T> Lock<T> {
         LockGuard {
             value: self.ticket.lock(),
             _held: self.place.hold(),
+            _stays_here: PhantomData,
         }
     }
 
-    /// Whether this CPU holds the lock. Only a debug build knows.
+    /// Whether this CPU holds the lock, or another one with its name. Only a debug
+    /// build knows.
     #[cfg(all(
         debug_assertions,
         any(feature = "user-page-hooks", feature = "device-hooks")
@@ -86,6 +90,8 @@ pub(crate) struct LockGuard<'a, T> {
     value: TicketGuard<'a, T>,
     /// Dropped after the lock is released.
     _held: checker::Held,
+    /// The CPU that took the lock releases it, so a guard is not `Send`.
+    _stays_here: PhantomData<*const ()>,
 }
 
 impl<T> Deref for LockGuard<'_, T> {

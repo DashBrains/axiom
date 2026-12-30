@@ -13,7 +13,7 @@ pub(crate) fn verify_interrupt_timer() {
 /// vectors.
 #[cfg(all(feature = "test-smp-lock", debug_assertions))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
-pub(crate) fn enter_each_handler() -> [u8; 5] {
+pub(crate) fn enter_each_handler() -> [u8; 6] {
     let binding = super::message_interrupts::message_interrupt().expect("a free vector");
     let device = u8::try_from(binding.message().data).expect("a vector");
     super::interrupts::enter_each_handler(device)

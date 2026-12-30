@@ -635,7 +635,8 @@ These notes cover the implementation through 0.7.0. The
   build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
   the old hook after it releases its own lock, because that frees heap memory.
 - `smp-lock` boots nine times and sends the number of a step each time. The first step
-  does what is allowed, and enters every interrupt handler that returns. Each of the others
+  does what is allowed, and enters every interrupt handler that returns, except those that only the start of the
+  APIC uses. Each of the others
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
 - The feature `proxy-siblings` lets a proxy have more threads. `Proxy::sibling`

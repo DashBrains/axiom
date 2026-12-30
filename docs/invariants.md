@@ -188,6 +188,8 @@ cited below.
   - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
     program on another CPU would wait for the serial port with them. The global allocator
     takes only the heap lock. The checker does not know these two rules.
+  - `spin::Once` has no rank, and a CPU that waits for one checks nothing. Each is
+    initialized during boot by the only CPU that runs, and only read later.
   - Every call on a device, the close of its last handle, and the end of a reset hold
     `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`. `PCI` is held over
     `MEMORY` to map BARs, to set up messages, and to check a page range.
@@ -242,7 +244,7 @@ cited below.
   checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
   that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
-  those for spurious vectors and the start of the APIC. A page fault of a program that
+  those for the start of the APIC, because they are gone by then. A page fault of a program that
   waits also returns, but it is in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
   with interrupts disabled for its whole critical section, and needs an update here
   first.

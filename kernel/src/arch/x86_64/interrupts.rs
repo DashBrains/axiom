@@ -760,11 +760,13 @@ fn check_error_delivery() {
 const BREAKPOINT_VECTOR: u8 = 3;
 
 /// Enters every handler that returns, one after the other: the breakpoint, the
-/// timer, COM1, the APIC error, and `device`, a bound message vector. Returns the
-/// vectors.
+/// spurious vector, the timer, COM1, the APIC error, and `device`, a bound message
+/// vector. Returns the vectors.
 #[cfg(all(feature = "test-smp-lock", debug_assertions))]
-pub(super) fn enter_each_handler(device: u8) -> [u8; 5] {
+pub(super) fn enter_each_handler(device: u8) -> [u8; 6] {
     cpu_interrupts::int3();
+    // SAFETY: the handler of vector 255 returns here and does nothing else.
+    unsafe { core::arch::asm!("int {vector}", vector = const SPURIOUS_VECTOR) };
     let sent = [TIMER_VECTOR, COM1_VECTOR, ERROR_VECTOR, device];
     for vector in sent {
         local().send_to_self(vector);
@@ -775,5 +777,12 @@ pub(super) fn enter_each_handler(device: u8) -> [u8; 5] {
     }
 
     let [timer, serial, error, device] = sent;
-    [BREAKPOINT_VECTOR, timer, serial, error, device]
+    [
+        BREAKPOINT_VECTOR,
+        SPURIOUS_VECTOR,
+        timer,
+        serial,
+        error,
+        device,
+    ]
 }

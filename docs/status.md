@@ -36,6 +36,7 @@ Decisions:
   second one the other locks of the crate are ticket locks too. No dependency was added, and
   `Cargo.lock` did not change. Programs keep `spin_mutex`.
 - A lock is made with a name from one list, and a name without a rank does not compile.
+- A held lock cannot be sent to another thread or CPU, so the CPU that took it releases it.
 - The code of the timer after its acknowledgement is not part of the handler, because it runs only
   if the tick interrupted ring 3. So a tick can still take the scheduler lock there.
 - `hooks::arm` freed the action that it replaced while it held its own lock, against the order. It
