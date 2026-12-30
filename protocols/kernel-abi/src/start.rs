@@ -24,6 +24,7 @@
 
 use core::fmt;
 use core::mem;
+use core::slice;
 
 use crate::Handle;
 use crate::process::MAX_GRANTS;
@@ -289,6 +290,9 @@ fn parse_header(header: &[u8; HEADER_SIZE]) -> Result<(usize, usize), StartError
     if length < HEADER_SIZE + items * ITEM_SIZE {
         return Err(StartError::LengthTooShort);
     }
+    if items == 0 && length > HEADER_SIZE {
+        return Err(StartError::LengthNotExact);
+    }
 
     Ok((length, items))
 }
@@ -414,14 +418,20 @@ impl<'a> StartRecord<'a> {
 pub fn encoded_len(handles: usize, arguments: &[&[u8]]) -> Result<usize, StartError> {
     let table = [handles, arguments.len()].map(|count| usize::from(count > 0) * ITEM_SIZE);
     let handles_bytes = handles.checked_mul(HANDLE_ENTRY_SIZE);
-
-    arguments
+    let arguments = arguments
         .iter()
-        .map(|argument| argument.len().checked_add(ARGUMENT_OVERHEAD))
+        .map(|argument| argument.len().checked_add(ARGUMENT_OVERHEAD));
+
+    // Stops at the limit, however many arguments follow.
+    table
+        .map(Some)
+        .into_iter()
         .chain([handles_bytes])
-        .chain(table.map(Some))
-        .try_fold(HEADER_SIZE, |sum, part| sum.checked_add(part?))
-        .filter(|&length| length <= MAX_LENGTH)
+        .chain(arguments)
+        .try_fold(HEADER_SIZE, |sum, part| {
+            sum.checked_add(part?)
+                .filter(|&length| length <= MAX_LENGTH)
+        })
         .ok_or(StartError::LengthTooLarge)
 }
 
@@ -536,6 +546,7 @@ fn to_word(value: usize) -> Result<u32, StartError> {
     u32::try_from(value).map_err(|_| StartError::LengthTooLarge)
 }
 
+/// The known roles that a record has given already, each of which it has once.
 #[derive(Default)]
 struct SeenRoles {
     control: bool,
@@ -549,48 +560,20 @@ fn validate_handle_entry(entry: HandleEntry, seen: &mut SeenRoles) -> Result<(),
         return Err(StartError::ZeroHandle);
     }
 
-    match entry.role {
-        Role::CONTROL => {
-            if entry.argument != 0 {
-                return Err(StartError::InvalidRoleArgument);
-            }
-            if seen.control {
-                return Err(StartError::DuplicateRole);
-            }
-            seen.control = true;
-        }
-        Role::DIRECTORY => {
-            if entry.argument != 0 {
-                return Err(StartError::InvalidRoleArgument);
-            }
-            if seen.directory {
-                return Err(StartError::DuplicateRole);
-            }
-            seen.directory = true;
-        }
-        Role::DOMAIN => {
-            if entry.argument != 0 {
-                return Err(StartError::InvalidRoleArgument);
-            }
-            if seen.domain {
-                return Err(StartError::DuplicateRole);
-            }
-            seen.domain = true;
-        }
-        Role::GRANT => {
-            let place = usize::try_from(entry.argument)
-                .ok()
-                .filter(|&place| place < MAX_GRANTS)
-                .ok_or(StartError::InvalidRoleArgument)?;
-            let Some(slot) = seen.grants.get_mut(place) else {
-                return Err(StartError::InvalidRoleArgument);
-            };
-            if *slot {
-                return Err(StartError::DuplicateRole);
-            }
-            *slot = true;
-        }
-        _ => {}
+    let place = usize::try_from(entry.argument).map_err(|_| StartError::InvalidRoleArgument)?;
+    // The valid arguments of the role are the indexes of these.
+    let places = match entry.role {
+        Role::CONTROL => slice::from_mut(&mut seen.control),
+        Role::DIRECTORY => slice::from_mut(&mut seen.directory),
+        Role::DOMAIN => slice::from_mut(&mut seen.domain),
+        Role::GRANT => &mut seen.grants[..],
+        _ => return Ok(()),
+    };
+    let seen = places
+        .get_mut(place)
+        .ok_or(StartError::InvalidRoleArgument)?;
+    if mem::replace(seen, true) {
+        return Err(StartError::DuplicateRole);
     }
 
     Ok(())
@@ -1012,6 +995,10 @@ mod tests {
             put_u32(&mut buf, 0, FORMAT);
             put_u32(&mut buf, 4, u32::try_from(bad_long).unwrap());
             assert_eq!(
+                block_length(buf.first_chunk().unwrap()),
+                Err(StartError::LengthNotExact)
+            );
+            assert_eq!(
                 StartRecord::parse(&buf).unwrap_err(),
                 StartError::LengthNotExact
             );
@@ -1154,6 +1141,7 @@ mod tests {
 
         let mut overlap = raw_record(&[(10, 1, &[1; 24]), (11, 1, &[2; 16])]);
         put_u32(&mut overlap, HEADER_SIZE + ITEM_SIZE + 8, 56);
+        put_u32(&mut overlap, HEADER_SIZE + ITEM_SIZE + 12, 32);
         assert_eq!(
             StartRecord::parse(&overlap).unwrap_err(),
             StartError::ItemsOverlap
@@ -1439,12 +1427,13 @@ mod tests {
             encoded_len(0, &[over_arg.as_slice()]),
             Err(StartError::LengthTooLarge)
         );
-        let mut over_buf = vec![0u8; MAX_LENGTH + 8];
+        let mut over_buf = arg_buf.clone();
+        over_buf.extend([0; 8]);
         assert_eq!(
             write(&[], &[over_arg.as_slice()], &mut over_buf),
             Err(StartError::LengthTooLarge)
         );
-        assert!(StartRecord::parse(&over_buf).is_err());
+        assert_eq!(over_buf[..HEADER_SIZE], [0; HEADER_SIZE]);
 
         let over_raw = raw_record(&[(99, 1, &vec![0u8; MAX_LENGTH - 32 + 8])]);
         assert_eq!(over_raw.len(), MAX_LENGTH + 8);
@@ -1538,10 +1527,8 @@ mod tests {
                 write(&good_h, &[b"ok"], &mut buf[..short]),
                 Err(StartError::BufferTooSmall)
             );
-            assert!(StartRecord::parse(&buf[..short]).is_err());
-            if short > 0 {
-                assert!(StartRecord::parse(&buf).is_err());
-            }
+            let cleared = short.min(HEADER_SIZE);
+            assert!(buf[..cleared].iter().all(|&byte| byte == 0));
         }
 
         let bad_cases: &[(&[HandleEntry], StartError)] = &[
@@ -1576,7 +1563,7 @@ mod tests {
         for &(entries, err) in bad_cases {
             let mut buf = make_stale();
             assert_eq!(write(entries, &[], &mut buf), Err(err));
-            assert!(StartRecord::parse(&buf).is_err());
+            assert_eq!(buf[..HEADER_SIZE], [0; HEADER_SIZE]);
         }
     }
 

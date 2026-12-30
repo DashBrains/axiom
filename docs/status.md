@@ -34,21 +34,21 @@ Decisions:
 - A non-zero reserved word in the header is refused, and duplicate item kinds are refused for
   unknown kinds as well as known ones.
 - Unknown item kinds require a count of at least 1 and a valid aligned non-overlapping range, and
-  may have byte length 0 if the next item starts at a strictly higher offset.
+  may have byte length 0. The next item, if there is one, starts at a strictly higher offset.
 - The declared block length must equal the end of the last item, or 16 when there are no items.
   The parser ignores bytes past the declared length and does not reject non-zero bytes in
   alignment gaps between items. In the writer, header, item directory, and handle entries are all
   multiples of 8 bytes (checked by compile-time assertions) and arguments come last, so there are
   no gap bytes between items.
-- No `spawn`-specific wrapper sits in `abi`: `encoded_len` takes a handle count, and `spawn` maps
-  empty argument bytes to `&[]` and non-empty bytes to `&[args]`.
+- No `spawn`-specific wrapper sits in `abi`. `encoded_len` takes a handle count. In the next step
+  `spawn` will pass `&[]` for empty argument bytes and `&[args]` for others.
 - No dependency and no `unsafe` code were added.
 
 Checks on arm64 macOS:
 
 - `cargo test -p abi` passed 89 tests (14 new tests in `start`, covering a hand-written byte
-  fixture, a 4-grant `MAX_ARGS` record, exact block length in both directions, every rule broken
-  alone including non-adjacent duplicate kinds and roles, second-entry zero handles, second-string
+  fixture, a 4-grant `MAX_ARGS` record, exact block length in both directions, a case for each
+  refusal including non-adjacent duplicate kinds and roles, second-entry zero handles, second-string
   unterminated arguments, and 0-item lengths below 16, a valid block cut at every length, every
   field changed, unknown kinds and roles, zero bytes in arguments, empty and absent arguments, 32
   and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near `u32::MAX`, unaligned
@@ -58,7 +58,7 @@ Checks on arm64 macOS:
 - `cargo clippy --lib --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p abi -- -D warnings`
   passed.
 - `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check` passed.
-- 22 wrong changes (12 initial plus 10 covering non-adjacent duplicates, second-entry checks,
+- 25 wrong changes (12 initial plus 13 covering non-adjacent duplicates, second-entry checks,
   exact length, and writer failures) were tried one at a time in scratch copies of
   `protocols/kernel-abi/src/`, and the `start` host tests caught every one.
 - No kernel image, user program, QEMU case, or Miri run was executed because nothing outside `abi`
