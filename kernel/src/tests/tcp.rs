@@ -80,7 +80,10 @@ pub(super) fn run() {
             abi::version::CURRENT,
             &[
                 (entry, Rights::WRITE),
-                (boot.root, Rights::READ.union(Rights::DUPLICATE)),
+                (
+                    boot.root,
+                    Rights::READ | Rights::DUPLICATE | Rights::TRANSFER,
+                ),
             ],
         );
         let ch = connected(&mut p, handles[0]).expect("connect");
@@ -255,7 +258,7 @@ fn failures(c: &mut Checks, p: &mut Proxy, ch: Handle) {
     );
 }
 
-/// Whether the connection's channel was closed by the service.
+/// Checks for peer closure and closes the local handle.
 fn reply_closed(p: &mut Proxy, conn: Handle) -> bool {
     let closed = reply(p, conn) == Err(AxiomError::PeerClosed);
     p.close(conn).expect("close");
@@ -365,7 +368,6 @@ fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
             crate::tests::netclient::status(p, session.ch).device_ok,
             true,
         );
-    p.close(mine).expect("close stream");
     p.close(control).expect("close control");
 }
 

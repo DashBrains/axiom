@@ -34,6 +34,7 @@
 
 use abi::channel::{FOREVER, WaitCondition, WaitEntry};
 use abi::fs::{CREATE, SEEK_CURRENT, SEEK_SET, Stat};
+use abi::memory::Permissions;
 use abi::process::{ExitStatus, Grant};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, user, version};
 use alloc::vec::Vec;
@@ -47,7 +48,7 @@ use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::hooks::{Space, arm, is_waiting};
+use crate::tests::hooks::{Space, arm, is_waiting, page_waits};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern};
 use crate::{arch, console};
 
@@ -57,8 +58,8 @@ const WRITE: u64 = Rights::WRITE.bits() as u64;
 const DATA_2: u64 = DATA + user::PAGE_SIZE;
 /// The page of both path slots.
 const PATHS: u64 = PATH_A;
-/// Turns to give a call before deciding that it does not wait.
-const PATIENCE: usize = 200;
+/// Ticks to give a call before a check fails.
+const PATIENCE: u64 = 2_000;
 /// Printed by a console `write` that first fails and then waits. The harness
 /// expects it once.
 const LINE: &[u8] = b"user-copy: this line appears once\n";
@@ -94,6 +95,38 @@ impl Drop for HiddenUserHalf {
     }
 }
 
+/// Lets the other threads run until `done` holds. `false` if that takes too
+/// long.
+fn yield_until(mut done: impl FnMut() -> bool) -> bool {
+    let end = clock::ticks() + PATIENCE;
+    while !done() {
+        if clock::ticks() > end {
+            return false;
+        }
+        scheduler::kernel_yield();
+    }
+    true
+}
+
+/// Posts `wait_any` or `channel_wait` with one absent record at `DATA`, and
+/// returns the deadline of its wait. On a slow host the call can be over before
+/// the test sees it wait. Then it is made again with more time.
+fn post_timed(proxy: &mut Proxy, number: u64) -> Option<u64> {
+    for timeout in [10, 40, 160, 640] {
+        proxy.post(number, [DATA, 1, timeout, 0, 0]);
+        while !proxy.is_done() {
+            if let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(proxy.slot())
+                && clock::ticks() + timeout / 2 < deadline
+            {
+                return Some(deadline);
+            }
+            scheduler::kernel_yield();
+        }
+        assert_eq!(proxy.finish(), Err(AxiomError::TimedOut));
+    }
+    None
+}
+
 /// The proxy, its address space, and what the test does to them.
 struct Bench {
     checks: Checks,
@@ -104,13 +137,7 @@ struct Bench {
 impl Bench {
     /// Whether the proxy's call waits for a page.
     fn waits(&self) -> bool {
-        for _ in 0..PATIENCE {
-            if is_waiting(self.proxy.slot()) {
-                return true;
-            }
-            scheduler::kernel_yield();
-        }
-        false
+        yield_until(|| is_waiting(self.proxy.slot()))
     }
 
     /// Whether the call runs another round and then waits again. `wake`
@@ -119,13 +146,7 @@ impl Bench {
         let slot = self.proxy.slot();
         let before = scheduler::switch_ins(slot);
         wake(self);
-        for _ in 0..PATIENCE {
-            if scheduler::switch_ins(slot) != before {
-                return self.waits();
-            }
-            scheduler::kernel_yield();
-        }
-        false
+        yield_until(|| scheduler::switch_ins(slot) != before) && self.waits()
     }
 
     /// Changes the proxy's page at `page`, and starts the next round of a
@@ -136,7 +157,7 @@ impl Bench {
 
     /// Says that the page a call waits for cannot be supplied.
     fn refuse(&self) {
-        scheduler::refuse_page_waiters(self.space.root);
+        self.space.refuse();
     }
 
     /// Maps a new data page that starts with `bytes`.
@@ -159,6 +180,14 @@ impl Bench {
         self.proxy.post(number, args);
         let waits = self.waits();
         self.checks.check(name).equals(waits, true);
+    }
+
+    /// Posts a `wait_any` whose handle array at `DATA` is absent, and returns
+    /// its deadline, which has not passed. See [`post_timed`].
+    fn post_timed(&mut self, name: &str) -> u64 {
+        let deadline = post_timed(&mut self.proxy, syscall::WAIT_ANY);
+        self.is(name, (deadline.is_some(), true));
+        deadline.expect("a deadline")
     }
 
     /// Checks the result of the posted call.
@@ -266,6 +295,8 @@ pub(super) fn run() {
     deadlines(&mut bench);
     channel_wait_deadline(&mut bench);
     late_events(&mut bench);
+    checks_first(&mut bench, handles.root);
+    refused_beside_a_change(&mut bench);
     empty_buffers(&mut bench, handles);
     console_calls(&mut bench, handles.console);
     random(&mut bench);
@@ -282,7 +313,7 @@ pub(super) fn run() {
     drop(proxy);
     checks
         .check("no page wait is left registered")
-        .equals(scheduler::page_waits(), 0);
+        .equals(page_waits(), 0);
     checks
         .check("every count is back at its baseline")
         .equals(counts(), baseline);
@@ -305,7 +336,7 @@ fn inputs(b: &mut Bench) {
         "nothing is visible during the wait",
         (queued(), queued_before),
     );
-    let again = b.waits_again_after(|b| scheduler::wake_page_waiters(b.space.root));
+    let again = b.waits_again_after(|b| b.space.wake());
     b.is("a wake without the page starts another wait", (again, true));
     b.proxy.write(DATA, b"later");
     b.change(DATA, PageChange::Arrive);
@@ -445,10 +476,9 @@ fn outputs(b: &mut Bench) {
     // The call waits for the message first, and then for the page.
     b.change(DATA, PageChange::Leave);
     b.proxy.post(syscall::RECEIVE, two_buffers);
-    for _ in 0..PATIENCE {
-        scheduler::kernel_yield();
-    }
-    let state = scheduler::state(b.proxy.slot());
+    let slot = b.proxy.slot();
+    yield_until(|| matches!(scheduler::state(slot), ThreadState::Blocked(_)));
+    let state = scheduler::state(slot);
     b.is(
         "a receive with no message waits for one",
         (
@@ -637,7 +667,7 @@ fn deadlines(b: &mut Bench) {
         "a deadline ends the wait for a page",
         (result, Err(AxiomError::TimedOut)),
     );
-    b.is("and removes the registration", (scheduler::page_waits(), 0));
+    b.is("and removes the registration", (page_waits(), 0));
     b.post(
         "a call without a deadline waits on",
         (syscall::WAIT_ANY, [DATA, 1, FOREVER, 0, 0]),
@@ -649,7 +679,7 @@ fn deadlines(b: &mut Bench) {
     b.is("a zero timeout succeeds on a present page", (result, Ok(0)));
     b.change(DATA, PageChange::Leave);
     SEEN.store(usize::MAX, Ordering::Relaxed);
-    arm(1, || SEEN.store(scheduler::page_waits(), Ordering::Relaxed));
+    arm(1, || SEEN.store(page_waits(), Ordering::Relaxed));
     let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 0, 0, 0]);
     b.is(
         "a zero timeout on an absent page is TimedOut",
@@ -676,34 +706,23 @@ fn channel_wait_deadline(b: &mut Bench) {
     );
     let space = p.space();
     space.change(DATA, PageChange::Leave);
-    let timeout = 10;
-    p.post(syscall::CHANNEL_WAIT, [DATA, 1, timeout, 0, 0]);
-
-    let limit = clock::ticks() + 100;
-    while !is_waiting(p.slot()) && !p.is_done() {
-        assert!(
-            clock::ticks() < limit,
-            "channel_wait never waited for the entry page"
-        );
-        scheduler::kernel_yield();
-    }
-    assert!(
-        is_waiting(p.slot()),
-        "channel_wait must wait for its absent entries"
-    );
-    while !p.is_done() {
-        assert!(
-            clock::ticks() < limit,
-            "channel_wait outlasted its input deadline"
-        );
-        scheduler::kernel_yield();
-    }
+    let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
+    pass(deadline.expect("channel_wait waits for its absent entries"));
     b.is(
         "channel_wait times out on its absent entry page",
         (p.finish(), Err(AxiomError::TimedOut)),
     );
+    let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
+    pass(deadline.expect("channel_wait waits again"));
+    space.unmap(DATA);
+    b.is(
+        "an unmap of its entries at the deadline is InvalidArgument",
+        (p.finish(), Err(AxiomError::InvalidArgument)),
+    );
+    space.map(DATA, b"");
+    space.change(DATA, PageChange::Leave);
     p.post(syscall::CHANNEL_WAIT, [DATA, 1, 0, 0, 0]);
-    let limit = clock::ticks() + 100;
+    let limit = clock::ticks() + PATIENCE;
     while !p.is_done() {
         assert!(
             !is_waiting(p.slot()) && clock::ticks() < limit,
@@ -717,24 +736,24 @@ fn channel_wait_deadline(b: &mut Bench) {
     );
 }
 
+/// Waits for the tick `deadline`. The kernel thread is not preempted, so no
+/// program runs meanwhile.
+fn pass(deadline: u64) {
+    while clock::ticks() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
 /// Events around the deadline of a wait. The kernel thread is not preempted,
 /// so the waiting thread runs only when the test lets it.
 fn late_events(b: &mut Bench) {
-    const TIMEOUT: u64 = 3;
     let (from, to) = b.proxy.channel().expect("channel");
     b.proxy.send(from, b"m", &[]).expect("send");
     b.proxy.write(DATA, &to.to_raw().to_le_bytes());
-    let wait = (syscall::WAIT_ANY, [DATA, 1, TIMEOUT, 0, 0]);
-    let pass_deadline = || {
-        let deadline = clock::ticks() + TIMEOUT;
-        while clock::ticks() <= deadline {
-            core::hint::spin_loop();
-        }
-    };
 
     b.change(DATA, PageChange::Leave);
-    b.post("a call with a deadline waits", wait);
-    pass_deadline();
+    let deadline = b.post_timed("a call with a deadline waits");
+    pass(deadline);
     b.change(DATA, PageChange::Arrive);
     b.finish(
         "a page that arrives after the deadline is too late",
@@ -742,18 +761,35 @@ fn late_events(b: &mut Bench) {
     );
 
     b.change(DATA, PageChange::Leave);
-    b.post("it waits again", wait);
+    let deadline = b.post_timed("it waits again");
     b.refuse();
-    pass_deadline();
+    pass(deadline);
     b.finish(
         "a refusal before the deadline stays",
         Err(AxiomError::PageUnavailable),
     );
+    let deadline = b.post_timed("also this one waits");
+    pass(deadline);
+    b.refuse();
+    b.finish(
+        "a refusal after the deadline is TimedOut",
+        Err(AxiomError::TimedOut),
+    );
+    let space = b.space;
+    arm(1, move || {
+        pass(clock::ticks() + 4);
+        space.refuse();
+    });
+    let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 3, 0, 0]);
+    b.is(
+        "also if the thread has not parked yet",
+        (result, Err(AxiomError::TimedOut)),
+    );
 
-    b.post("and once more", wait);
-    let started = clock::ticks();
-    while !b.proxy.is_done() && clock::ticks() < started + 50 * TIMEOUT {
-        scheduler::wake_page_waiters(b.space.root);
+    b.post_timed("and once more");
+    let limit = clock::ticks() + PATIENCE;
+    while !b.proxy.is_done() && clock::ticks() < limit {
+        b.space.wake();
         scheduler::kernel_yield();
     }
     b.is(
@@ -763,16 +799,112 @@ fn late_events(b: &mut Bench) {
     b.finish("which ends the call", Err(AxiomError::TimedOut));
 
     // The waiting thread does not run between these events.
-    b.post("and a last time", wait);
-    scheduler::wake_page_waiters(b.space.root);
-    pass_deadline();
+    let deadline = b.post_timed("and a last time");
+    b.space.wake();
+    pass(deadline);
     b.change(DATA, PageChange::Arrive);
     b.finish(
         "a wake for another page does not let a late page win",
         Err(AxiomError::TimedOut),
     );
-    b.is("no registration is left", (scheduler::page_waits(), 0));
+    b.is("no registration is left", (page_waits(), 0));
 
+    b.proxy.close(from).expect("close");
+    b.proxy.close(to).expect("close");
+}
+
+/// After a wait that ended without its page, a call still reports a handle or a
+/// buffer that is no longer good.
+fn checks_first(b: &mut Bench, root: Handle) {
+    b.change(DATA, PageChange::Leave);
+    let deadline = b.post_timed("a call waits for its array");
+    pass(deadline);
+    b.unmap(DATA);
+    b.finish(
+        "an unmap at the deadline is InvalidArgument",
+        Err(AxiomError::InvalidArgument),
+    );
+    b.map(DATA, b"");
+
+    b.change(DATA, PageChange::Leave);
+    let deadline = b.post_timed("it waits for the new page");
+    pass(deadline);
+    let range = (DATA, user::PAGE_SIZE);
+    let protect = |b: &Bench, permissions| {
+        b.space
+            .begin_protect(range, permissions)
+            .complete(|| ())
+            .expect("protect");
+    };
+    protect(b, Permissions::NONE);
+    b.finish(
+        "a loss of READ at the deadline is InvalidArgument",
+        Err(AxiomError::InvalidArgument),
+    );
+    protect(b, Permissions::READ_WRITE);
+
+    let (from, to) = b.proxy.channel().expect("channel");
+    let send = (syscall::SEND, [raw(from), DATA, 1, 0, 0]);
+    b.change(DATA, PageChange::Leave);
+    b.post("a send waits for its bytes", send);
+    b.refuse();
+    b.unmap(DATA);
+    b.finish(
+        "an unmap after the refusal is InvalidArgument",
+        Err(AxiomError::InvalidArgument),
+    );
+    b.map(DATA, b"");
+    b.change(DATA, PageChange::Leave);
+    b.post("and once more", send);
+    b.refuse();
+    b.closer(from)();
+    b.finish(
+        "a close after the refusal is InvalidHandle",
+        Err(AxiomError::InvalidHandle),
+    );
+    b.change(DATA, PageChange::Arrive);
+    b.proxy.close(to).expect("close");
+
+    // The last round of a read, after the device work.
+    let space = b.space;
+    let file = b.proxy.open(root, "bin/hello", READ).expect("open");
+    let read = (syscall::READ, [raw(file), DATA, 8, 0, 0]);
+    arm(1, move || space.change(DATA, PageChange::Leave));
+    b.post("a read waits after its device work", read);
+    b.refuse();
+    b.finish("and can be refused there", Err(AxiomError::PageUnavailable));
+    b.change(DATA, PageChange::Arrive);
+    arm(1, move || space.change(DATA, PageChange::Leave));
+    b.post("it waits there again", read);
+    b.refuse();
+    b.closer(file)();
+    b.finish(
+        "a close after that refusal is InvalidHandle too",
+        Err(AxiomError::InvalidHandle),
+    );
+    b.change(DATA, PageChange::Arrive);
+    b.is("and no registration is left", (page_waits(), 0));
+}
+
+/// A refused page says nothing about a range that is changing.
+fn refused_beside_a_change(b: &mut Bench) {
+    let (from, to) = b.proxy.channel().expect("channel");
+    b.proxy.write(DATA, b"r");
+    let range = (DATA, user::PAGE_SIZE);
+    let change = b.space.begin_protect(range, Permissions::READ);
+    b.post(
+        "a call waits for a change of its buffer",
+        (syscall::SEND, [raw(from), DATA, 1, 0, 0]),
+    );
+    let again = b.waits_again_after(Bench::refuse);
+    b.is("a refused page does not end it", (again, true));
+    change.complete(|| ()).expect("protect");
+    b.finish("the end of the change does", Ok(0));
+
+    b.space
+        .begin_protect(range, Permissions::READ_WRITE)
+        .complete(|| ())
+        .expect("protect");
     b.proxy.close(from).expect("close");
     b.proxy.close(to).expect("close");
 }
@@ -1063,7 +1195,7 @@ fn programs(b: &mut Bench, handles: Handles) {
     .expect("console without transfer authority");
     b.write_grants(PATH_B, &[(local, Rights::WRITE)]);
     b.proxy.post(spawn.0, spawn.1);
-    let deadline = clock::ticks() + 100;
+    let deadline = clock::ticks() + PATIENCE;
     while !b.proxy.is_done() {
         assert!(
             !is_waiting(b.proxy.slot()) && clock::ticks() < deadline,
@@ -1108,14 +1240,12 @@ fn programs(b: &mut Bench, handles: Handles) {
     let child = child.expect("a child");
 
     let wait = (syscall::WAIT, [raw(child), DATA, 0, 0, 0]);
-    for _ in 0..PATIENCE {
-        scheduler::kernel_yield();
-    }
-    let ended = ended_threads();
+    yield_until(|| process::unreported_ends() > 0);
+    let ended = process::unreported_ends();
     b.refused("wait can be refused", (DATA, wait));
     b.is(
         "and does not reap the child",
-        ((ended, ended_threads()), (1, 1)),
+        ((ended, process::unreported_ends()), (1, 1)),
     );
     b.change(DATA, PageChange::Leave);
     b.post("wait waits for its output", wait);
@@ -1185,13 +1315,6 @@ fn network(b: &mut Bench, device: Handle) {
         .expect("quit");
 }
 
-/// User threads that have ended and are not reaped.
-fn ended_threads() -> usize {
-    (0..process::usermode::KERNEL_STACK_SLOTS)
-        .filter(|&slot| matches!(scheduler::state(slot), ThreadState::Finished(_)))
-        .count()
-}
-
 /// A process destroyed while a file call waits for its output, after the
 /// device work. Its open files and directories are its own.
 fn killed_after_device_work(b: &mut Bench) {
@@ -1215,14 +1338,9 @@ fn killed_after_device_work(b: &mut Bench) {
         let space = doomed.space();
         arm(1, move || space.change(DATA, PageChange::Leave));
         doomed.post(number, args);
-        for _ in 0..PATIENCE {
-            if is_waiting(doomed.slot()) {
-                break;
-            }
-            scheduler::kernel_yield();
-        }
+        yield_until(|| is_waiting(doomed.slot()));
 
-        let waits = scheduler::page_waits();
+        let waits = page_waits();
         drop(doomed);
         b.is(
             &alloc::format!("a killed {name} that waits keeps no reference"),
@@ -1240,20 +1358,9 @@ fn killed(b: &mut Bench) {
     let (mut doomed, _) = Proxy::new(&[]);
     doomed.space().change(DATA, PageChange::Leave);
     doomed.post(syscall::WAIT_ANY, [DATA, 1, FOREVER, 0, 0]);
-    for _ in 0..PATIENCE {
-        if is_waiting(doomed.slot()) {
-            break;
-        }
-        scheduler::kernel_yield();
-    }
-    b.is(
-        "a second process waits for its page",
-        (scheduler::page_waits(), 1),
-    );
+    yield_until(|| is_waiting(doomed.slot()));
+    b.is("a second process waits for its page", (page_waits(), 1));
     drop(doomed);
-    b.is(
-        "killing it removes the registration",
-        (scheduler::page_waits(), 0),
-    );
+    b.is("killing it removes the registration", (page_waits(), 0));
     b.is("and frees its absent page", (counts(), before));
 }

@@ -169,7 +169,7 @@ fn report_end(service: Service, running: Running, ended: UserReturn) {
         "\nservices: {} ended: {ended:?}\n",
         service.program()
     ));
-    // Destroying it destroys its endpoints: clients see `PeerClosed`.
+    // The reaper has withdrawn the ended process's channel rights.
     for handle in [running.connect, running.process] {
         if let Err(error) = objects::close_kernel_handle(handle) {
             console::write_fmt(format_args!("services: close failed: {error:?}\n"));
@@ -177,8 +177,8 @@ fn report_end(service: Service, running: Running, ended: UserReturn) {
     }
 }
 
-/// Stops a service (test kernels): closing its process handle destroys
-/// it, and its endpoints with it.
+/// Stops a service from the kernel thread (test kernels). Closing its last
+/// process handle marks it and waits for the reaper to finish.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn stop(service: Service) -> Result<(), AxiomError> {
     let running = RUNNING

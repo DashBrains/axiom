@@ -128,7 +128,7 @@ validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
 On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
-leaves the CPU and has not finished, and loads them when one comes. It does not
+leaves the CPU and has not stopped, and loads them when one comes. It does not
 use them itself. It never waits for the first use, because a program could then
 find out that another one used them. AVX needs a larger save area and stays off. ARM64 gets the same rule with
 its user mode.

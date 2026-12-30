@@ -18,8 +18,8 @@
 //!   destroyed with queued handles releases them.
 //! - **The service:** `wcd` answers a count request on a transferred file,
 //!   answers a bad request with an error, ends cleanly when its client
-//!   closes (even before reading the reply) or dies, and its death wakes a
-//!   blocked client with `PeerClosed`.
+//!   closes (even before reading the reply) or dies, and its death leaves
+//!   the outcome of a committed call unknown.
 //! - **Leaks:** every count, channels included, returns to its baseline.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
@@ -37,10 +37,7 @@ use word_count::{Count, Counts, FILE_VERSION, Hello, HelloReply, HelloStatus, UN
 use super::msg::{current, moving};
 use crate::ipc;
 use crate::objects::{self, Object};
-use crate::process::{
-    self,
-    services::{self, Service},
-};
+use crate::process::services::{self, Service};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -385,12 +382,11 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         .equals(super::service_ipc::handle_count(owner), 2);
 
     let client = connect(&mut p, entry);
-    scheduler::remove(process::thread_slot(owner).expect("slot"));
-    p.start_service_call(client, (&request, &[], 500));
-    wait_blocked(p.slot());
-    services::stop(Service::Counting).expect("stop wcd");
     c.check("service death ends a committed request with OutcomeUnknown")
-        .equals(p.finish_service_call(), Err(AxiomError::OutcomeUnknown));
+        .equals(
+            super::service_ipc::stop::call(&mut p, Service::Counting, (client, &request)),
+            Err(AxiomError::OutcomeUnknown),
+        );
     p.close(client).expect("close client");
 }
 

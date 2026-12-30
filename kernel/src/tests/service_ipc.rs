@@ -149,22 +149,89 @@ pub(super) fn await_handle_count(process: Handle, expected: usize) {
     }
 }
 
-pub(super) fn park_call(proxy: &Proxy) {
-    use crate::scheduler::{self, Block, ThreadState, clock};
+#[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
+pub(crate) mod stop {
+    use abi::Rights;
+    use abi::channel::FOREVER;
+    use object_arena::ObjectId;
+    use spin::Mutex;
 
-    let until = clock::ticks() + 500;
-    loop {
-        if matches!(
-            scheduler::state(proxy.slot()),
-            ThreadState::Blocked(Block::Message { .. })
-        ) {
-            return;
-        }
+    use super::{AxiomError, Handle, Proxy, Vec};
+    use crate::ipc::{self, calls};
+    use crate::objects::{self, ProcessState};
+    use crate::process::{
+        self, UserReturn,
+        services::{self, Service},
+    };
+
+    struct PendingEnd {
+        caller: ObjectId,
+        service: ObjectId,
+    }
+
+    static PENDING: Mutex<Option<PendingEnd>> = Mutex::new(None);
+
+    /// Ends the receiving service after this call queues its request.
+    pub(in crate::tests) fn call(
+        proxy: &mut Proxy,
+        service: Service,
+        (endpoint, request): (Handle, &[u8]),
+    ) -> Result<Vec<u8>, AxiomError> {
+        let caller = process::object_id(proxy.process()).expect("caller process");
+        let running = services::process(service).expect("running service");
+        let receiver = process::object_id(running).expect("service process");
+        let pending = PendingEnd {
+            caller,
+            service: receiver,
+        };
         assert!(
-            !proxy.is_done() && clock::ticks() < until,
-            "the call did not park"
+            PENDING.lock().replace(pending).is_none(),
+            "the earlier call did not commit"
         );
-        scheduler::kernel_yield();
+
+        proxy.start_service_call(endpoint, (request, &[], FOREVER));
+        let reply = proxy.finish_service_call();
+        assert!(PENDING.lock().is_none(), "the service call did not commit");
+        services::stop(service).expect("release the service");
+        reply
+    }
+
+    /// Marks the service before the caller can park and give it a turn.
+    pub(crate) fn after_call_commit(caller: ObjectId, thread: ObjectId) {
+        let Some(pending) = PENDING.lock().take_if(|pending| pending.caller == caller) else {
+            return;
+        };
+
+        objects::with_objects(|arena, _| {
+            let call = calls::get(arena, thread);
+            let peer = ipc::endpoint(arena, call.peer).expect("live service endpoint");
+            let queue = peer.native_queue().expect("native service queue");
+            let request = queue.front().expect("committed service request");
+            assert!(
+                request
+                    .payload
+                    .as_slice()
+                    .starts_with(&call.id.to_le_bytes()),
+                "the service has not read the call's request"
+            );
+            let service = arena
+                .get(pending.service)
+                .expect("service object")
+                .as_process()
+                .expect("service process");
+            assert!(
+                service.handles.iter().any(|(access, id)| {
+                    id == call.peer && access.rights.contains(Rights::READ)
+                }),
+                "the service holds the queued request's reader"
+            );
+
+            process::end(
+                arena,
+                pending.service,
+                ProcessState::Finished(UserReturn::Exited(0)),
+            );
+        });
     }
 }
 

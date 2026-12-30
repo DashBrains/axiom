@@ -66,8 +66,16 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
+The end of a process only marks its thread. The thread leaves its wait, unwinds
+its system call, and stops at the return to user mode. A change of a mapping that
+has begun is finished first. All waits use one loop in `objects::wait`, which
+checks a condition and registers the thread in one hold of the object lock. The
+reaper in `objects::reaper` runs on the kernel thread. It frees the stacks of
+stopped threads, and destroys ended processes without handles one reference at a
+time. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
+
 A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
-user thread that leaves and has not finished, and loads those of a user thread
+user thread that leaves and has not stopped, and loads those of a user thread
 that comes. The kernel thread has none. A new thread starts in a fixed state.
 AVX is off. The kernel itself is built without these registers, and so are the
 programs in the boot archive for now. The registers `ds`, `es`, `fs`, and `gs`
@@ -88,7 +96,8 @@ protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
 The range stays marked until the change is complete, and any other call that touches
-it waits. A memory object can be granted in a message or at spawn. Both processes
+it waits. So does a page fault, if the finished change allows the access. A protect
+first takes the lost access away in the whole range, and then gives the new access. A memory object can be granted in a message or at spawn. Both processes
 can map the same frames. The mapping's maximum permissions derive from the
 receiver's handle.
 
@@ -111,8 +120,9 @@ resources on last close. Closing one handle
 leaves other valid references intact.
 
 A child receives only its listed grants. Its read-only process handle lets
-the parent wait for it. Closing the last reference to that handle or destroying
-the parent ends the child and releases its resources. Programs have one
+the parent wait for it. Closing the last handle or destroying
+the parent ends the child and releases its resources. When `close` returns, the
+child is gone, and so is every process that only the child kept alive. Programs have one
 argument byte string and up to four positional grants. The ABI fixes the stack
 size and program page budget.
 

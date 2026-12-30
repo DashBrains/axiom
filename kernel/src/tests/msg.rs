@@ -578,11 +578,13 @@ mod positive {
         let (_, right) = connect(&mut a, &mut b);
         a.write_after(user::WINDOW_END);
         a.post(syscall::TICKS, [0; 5]);
+        // One turn of the kernel thread, with the thread's turn before it.
+        scheduler::kernel_yield();
         b.post(syscall::HANDLE_INFO, [raw(right), INFO, 0, 0, 0]);
         b.finish().expect("handle info after fault");
         let mut info = [0; HandleInfo::SIZE];
         b.read(INFO, &mut info);
-        c.check("syscall entry cleans the fault before reporting reader loss")
+        c.check("the next turn of the kernel thread after a fault withdraws the reader")
             .equals(word(&info, 24), PEER_HAS_NO_READER);
     }
 

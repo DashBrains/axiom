@@ -121,14 +121,12 @@ pub(super) fn run() {
             Status::Ok,
         );
 
-        let running = services::process(Service::Network).expect("netd");
-        scheduler::remove(crate::process::thread_slot(running).expect("service thread"));
         let request = encode(&Request::Status);
-        p.start_service_call(ch, (&request, &[], PATIENCE));
-        super::service_ipc::park_call(&p);
-        services::stop(Service::Network).expect("stop");
         c.check("service death leaves a committed network request's outcome unknown")
-            .equals(p.finish_service_call(), Err(AxiomError::OutcomeUnknown));
+            .equals(
+                super::service_ipc::stop::call(&mut p, Service::Network, (ch, &request)),
+                Err(AxiomError::OutcomeUnknown),
+            );
         p.start_service_call(ch, (&request, &[], PATIENCE));
         c.check("a later network request finds no peer")
             .equals(p.finish_service_call(), Err(AxiomError::PeerClosed));

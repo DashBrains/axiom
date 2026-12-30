@@ -4,6 +4,7 @@ mod firmware;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use abi::memory::Permissions;
 use acpi_tables::{Error as AcpiError, IoApicRoute, Madt, Trigger};
 use spin::Once;
 use x86_64::instructions::interrupts as cpu_interrupts;
@@ -240,7 +241,18 @@ extern "x86-interrupt" fn page_fault_handler(
             address: Some(Cr2::read_raw()),
             error: error.bits(),
         };
-        user::contain_fault(FaultKind::PageFault, site);
+        if error.contains(PageFaultErrorCode::MALFORMED_TABLE) {
+            user::contain_fault(FaultKind::PageFault, site);
+        }
+        let access = if error.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
+            Permissions::EXECUTE
+        } else if error.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
+            Permissions::WRITE
+        } else {
+            Permissions::READ
+        };
+        user::page_fault(site, access);
+        return;
     }
 
     match Cr2::read() {
@@ -330,6 +342,7 @@ extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     if frame.is_from_user() {
         crate::scheduler::charge_tick();
         crate::scheduler::preempt();
+        crate::scheduler::stop_if_marked();
     }
 }
 

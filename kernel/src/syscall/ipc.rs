@@ -15,17 +15,17 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::user_memory::{
-    CheckedBuffer, NEVER, PagesPresent, Read, Record, Round, Stop, UserBuffer, Write, complete,
-    copy_in,
+    CheckedBuffer, PagesPresent, Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in,
 };
 use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::devices;
 use crate::ipc::{self, Interest, Message, Transfer};
+use crate::objects::wait::{CallError, Event, NEVER};
 use crate::objects::{
     Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
 };
 use crate::process::{self, check_can_leave, copied_rights};
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{Block, clock};
 
 /// Bytes a handle takes in user memory.
 const HANDLE_SIZE: usize = 4;
@@ -62,7 +62,7 @@ pub(super) fn send(
     length: u64,
     grants_pointer: u64,
     grant_count: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let endpoint = user_handle(endpoint)?;
     let sender = Access::new(ObjectKind::Channel, Rights::WRITE);
     with_own_handles(caller, |arena, handles| {
@@ -104,6 +104,7 @@ pub(super) fn send(
             arena,
             handles,
             memory,
+            ..
         } = round;
         let id = handles.get(endpoint, sender)?;
         let message = memory.check(arena, &message)?;
@@ -246,7 +247,7 @@ pub(super) fn receive(
     length: u64,
     handles_pointer: u64,
     handle_count: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let endpoint = user_handle(endpoint)?;
     let receiver = Access::new(ObjectKind::Channel, Rights::READ);
     with_own_handles(caller, |arena, handles| {
@@ -266,13 +267,15 @@ pub(super) fn receive(
         let Round {
             arena,
             handles,
+            wait,
             memory,
         } = round;
         let id = handles.get(endpoint, receiver)?;
         let bytes_out = memory.check(arena, &byte_buffer)?;
         let handles_out = memory.check(arena, &handle_buffer)?;
-        let Some(message) = front_or_register(arena, id)? else {
-            return Err(Stop::Event(Block::Message { deadline: u64::MAX }));
+        let Some(message) = front(arena, id)? else {
+            wait.register(arena, (id, Event::Channel(Interest::Message)));
+            return Err(Stop::Event(Block::Message { deadline: FOREVER }));
         };
         if message.bytes().len() > bytes_out.len() || message.handles().len() > count {
             return Err(AxiomError::InvalidArgument.into());
@@ -292,13 +295,13 @@ pub(super) fn receive(
     })
 }
 
-/// The first message queued on the endpoint `id`. With none, registers the
-/// caller as a waiter and returns `None`.
+/// The first message queued on the endpoint `id`, or `None` if one can still
+/// come.
 ///
 /// # Errors
 ///
 /// `PeerClosed` if no message is queued and none can come.
-fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomError> {
+fn front(arena: &ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomError> {
     let endpoint = arena.get(id).map_err(arena_error)?.as_channel()?;
     if let Some(message) = endpoint.queue()?.front() {
         return Ok(Some(*message));
@@ -307,10 +310,6 @@ fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Mes
         return Err(AxiomError::PeerClosed);
     }
 
-    scheduler::prepare_message_wait();
-    if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-        endpoint.add_waiter(Interest::Message, scheduler::current_slot());
-    }
     Ok(None)
 }
 
@@ -383,96 +382,46 @@ pub(super) fn insert_received<const N: usize>(
     Ok(received)
 }
 
-/// The outcome of one pass over a `wait_any` set.
-enum Wait {
-    Ready(usize),
-    /// Nothing is ready; `polls_device` if the set holds the network
-    /// device, which has no interrupt to wake a waiter.
-    Pending {
-        polls_device: bool,
-    },
-}
-
-/// The handles of a `wait_any` and the slot of the waiting thread.
-struct WaitSet<'a> {
-    handles: &'a [Handle],
-    slot: usize,
-}
-
-impl WaitSet<'_> {
-    /// Checks every handle (on every pass, before anything waits), then
-    /// returns the first ready entry. When none is ready, registers the
-    /// caller as a waiter on each endpoint; otherwise withdraws it.
-    fn poll(&self, arena: &mut ObjectArena, handles: &ProcessHandles) -> Result<Wait, AxiomError> {
-        let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
-        for (&handle, id) in self.handles.iter().zip(ids.iter_mut()) {
-            let (kind, _, _) = handles.resolve(handle)?;
-            if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
-                return Err(AxiomError::WrongKind);
-            }
-            *id = handles.get(handle, Access::new(kind, Rights::READ))?;
+/// The objects behind the handles of a `wait_any`.
+///
+/// # Errors
+///
+/// The first handle that is stale, that names neither an endpoint nor the
+/// network device, or that lacks `READ`.
+fn waited_objects(
+    handles: &ProcessHandles,
+    set: &[Handle],
+) -> Result<[ObjectId; MAX_WAIT], AxiomError> {
+    let mut ids = [ObjectId::from_raw(0); MAX_WAIT];
+    for (&handle, id) in set.iter().zip(ids.iter_mut()) {
+        let (kind, _, _) = handles.resolve(handle)?;
+        if kind != ObjectKind::Channel && kind != ObjectKind::NetDevice {
+            return Err(AxiomError::WrongKind);
         }
-        let ids = ids
-            .get(..self.handles.len())
-            .ok_or(AxiomError::InvalidArgument)?;
-
-        let mut polls_device = false;
-        let mut ready = None;
-        for (index, &id) in ids.iter().enumerate() {
-            let is_ready = match arena.get(id).map_err(arena_error)? {
-                Object::Channel(endpoint) => {
-                    endpoint.has_message() || !ipc::peer_has_writer(arena, endpoint)
-                }
-                // A polled device: `NET` comes after `OBJECTS`.
-                Object::NetDevice => {
-                    polls_device = true;
-                    devices::net::ready()
-                }
-                Object::Console
-                | Object::KernelTask
-                | Object::Heap
-                | Object::Process(_)
-                | Object::Thread(_)
-                | Object::AddressSpace(_)
-                | Object::Memory(_)
-                | Object::File(_)
-                | Object::Directory(_) => return Err(AxiomError::WrongKind),
-            };
-            if is_ready {
-                ready = Some(index);
-                break;
-            }
-        }
-
-        if ready.is_none() {
-            scheduler::prepare_message_wait();
-        }
-        for &id in ids {
-            let Some(endpoint) = ipc::endpoint_mut(arena, id) else {
-                continue;
-            };
-            match ready {
-                Some(_) => endpoint.remove_waiter(Interest::Message, self.slot),
-                None => endpoint.add_waiter(Interest::Message, self.slot),
-            }
-        }
-
-        match ready {
-            Some(index) => Ok(Wait::Ready(index)),
-            None => Ok(Wait::Pending { polls_device }),
-        }
+        *id = handles.get(handle, Access::new(kind, Rights::READ))?;
     }
 
-    /// Withdraws the caller as a waiter from every endpoint in the set.
-    fn withdraw(&self, arena: &mut ObjectArena, handles: &ProcessHandles) {
-        for &handle in self.handles {
-            let Ok((_, _, id)) = handles.resolve(handle) else {
-                continue;
-            };
-            if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-                endpoint.remove_waiter(Interest::Message, self.slot);
-            }
+    Ok(ids)
+}
+
+/// Whether `wait_any` reports `object`: a message or a frame is there, or no
+/// message can come.
+fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
+    match object {
+        Object::Channel(endpoint) => {
+            Ok(endpoint.has_message() || !ipc::peer_has_writer(arena, endpoint))
         }
+        // A polled device: `NET` comes after `OBJECTS`.
+        Object::NetDevice => Ok(devices::net::ready()),
+        Object::Console
+        | Object::KernelTask
+        | Object::Heap
+        | Object::Process(_)
+        | Object::Thread(_)
+        | Object::AddressSpace(_)
+        | Object::Memory(_)
+        | Object::File(_)
+        | Object::Directory(_) => Err(AxiomError::WrongKind),
     }
 }
 
@@ -487,7 +436,7 @@ pub(super) fn wait_any(
     pointer: u64,
     count: u64,
     timeout: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let count = usize::try_from(count)
         .ok()
         .filter(|count| (1..=MAX_WAIT).contains(count))
@@ -511,35 +460,45 @@ pub(super) fn wait_any(
     for (word, handle) in words.iter().zip(set.iter_mut()) {
         *handle = Handle::from_raw(u32::from_le_bytes(*word));
     }
-    let set = WaitSet {
-        handles: set.get(..count).ok_or(AxiomError::InvalidArgument)?,
-        slot: scheduler::current_slot(),
-    };
+    let set = set.get(..count).ok_or(AxiomError::InvalidArgument)?;
 
-    loop {
-        let wait = with_own_handles(caller, |arena, handles| set.poll(arena, handles))?;
-        let polls_device = match wait {
-            Wait::Ready(index) => return Ok(index as u64),
-            Wait::Pending { polls_device } => polls_device,
-        };
-
-        if deadline != FOREVER && clock::ticks() >= deadline {
-            with_own_handles(caller, |arena, handles| {
-                set.withdraw(arena, handles);
-                Ok(())
-            })?;
-            return Err(AxiomError::TimedOut);
+    // Every round checks every handle before it looks for a ready one.
+    complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            wait,
+            ..
+        } = round;
+        let ids = waited_objects(handles, set)?;
+        let ids = ids.get(..count).ok_or(AxiomError::InvalidArgument)?;
+        let mut polls_device = false;
+        for (index, &id) in ids.iter().enumerate() {
+            let object = arena.get(id).map_err(arena_error)?;
+            if is_ready(arena, object)? {
+                return Ok(index as u64);
+            }
+            polls_device |= matches!(object, Object::NetDevice);
+        }
+        let now = clock::ticks();
+        if deadline != FOREVER && now >= deadline {
+            return Err(AxiomError::TimedOut.into());
         }
 
-        // The device has no interrupt to wake a waiter: poll it again after
-        // `POLL_TICKS`.
-        let wake = if polls_device {
-            deadline.min(clock::ticks().saturating_add(devices::net::POLL_TICKS))
+        for &id in ids {
+            wait.register(arena, (id, Event::Channel(Interest::Message)));
+        }
+        // The device has no interrupt to wake a waiter, so the thread looks
+        // again after `POLL_TICKS`. That time never ends the call.
+        let next_look = if polls_device {
+            deadline.min(now.saturating_add(devices::net::POLL_TICKS))
         } else {
             deadline
         };
-        scheduler::block_current(Block::Message { deadline: wake });
-    }
+        Err(Stop::Event(Block::Message {
+            deadline: next_look,
+        }))
+    })
 }
 
 /// A channel and the condition to check. The queue checked for room belongs
@@ -587,7 +546,7 @@ pub(super) fn channel_wait(
     pointer: u64,
     count: u64,
     timeout: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let deadline = if timeout == FOREVER {
         FOREVER
     } else {
@@ -620,112 +579,70 @@ pub(super) fn channel_wait(
         let condition = entry.readiness().ok_or(AxiomError::InvalidArgument)?;
         *slot = (entry.endpoint, condition);
     }
-    let mut registrations = ChannelWatches {
-        watches: [None; MAX_WAIT],
-        slot: scheduler::current_slot(),
-        entries,
-        deadline,
-    };
-
-    loop {
-        let ready = with_own_handles(caller, |arena, handles| {
-            registrations.withdraw(arena);
-            registrations.poll(arena, handles)
-        })?;
-        if let Some(index) = ready {
+    complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            wait,
+            ..
+        } = round;
+        let watches = resolve_watches(arena, handles, entries)?;
+        let watches = watches.iter().flatten();
+        if let Some(index) = watches.clone().position(|watch| watch.ready(arena)) {
             return Ok(index as u64);
         }
-
-        #[cfg(feature = "test-shm")]
-        crate::tests::hooks::after_round();
-        scheduler::block_current(Block::Message { deadline });
-    }
-}
-
-/// Old registrations are tracked by object id so a closed handle cannot
-/// prevent their removal. Nothing in a watch keeps an endpoint alive.
-struct ChannelWatches<'a> {
-    watches: [Option<Watch>; MAX_WAIT],
-    slot: usize,
-    entries: &'a [(u64, WaitCondition)],
-    deadline: u64,
-}
-
-impl ChannelWatches<'_> {
-    /// Avoids waking a slot for a wait that already ended. Killing the
-    /// thread can leave its bits here until a queue wakes and clears them.
-    /// A new thread using the slot rechecks its own conditions on that wake.
-    fn withdraw(&mut self, arena: &mut ObjectArena) {
-        for watch in self.watches.iter_mut().filter_map(Option::take) {
-            if let Some(queue) = ipc::endpoint_mut(arena, watch.queue()) {
-                queue.remove_waiter(watch.interest, self.slot);
-            }
+        if deadline != FOREVER && clock::ticks() >= deadline {
+            return Err(AxiomError::TimedOut.into());
         }
-    }
 
-    fn poll(
-        &mut self,
-        arena: &mut ObjectArena,
-        handles: &ProcessHandles,
-    ) -> Result<Option<usize>, AxiomError> {
-        let mut watches = [None; MAX_WAIT];
-        let mut unsupported = false;
-        for (&(raw, condition), watch) in self.entries.iter().zip(watches.iter_mut()) {
-            let right = match condition {
-                WaitCondition::Receive => Rights::READ,
-                WaitCondition::Send | WaitCondition::PeerHasNoReader => Rights::WRITE,
-            };
-            let end = handles.get(user_handle(raw)?, Access::new(ObjectKind::Channel, right))?;
-            let endpoint = arena.get(end).map_err(arena_error)?.as_channel()?;
-            let interest = match condition {
-                WaitCondition::Receive => Interest::Message,
-                WaitCondition::Send => Interest::Room,
-                WaitCondition::PeerHasNoReader => {
-                    if !endpoint.is_native() {
-                        unsupported = true;
-                        continue;
-                    }
-                    Interest::ReaderLoss
+        for watch in watches {
+            wait.register(arena, (watch.queue(), Event::Channel(watch.interest)));
+        }
+        Err(Stop::Event(Block::Message { deadline }))
+    })
+}
+
+/// What each entry of a `channel_wait` watches, in order.
+///
+/// # Errors
+///
+/// The first entry whose handle is refused, and then `Unsupported` if an
+/// entry asks an old channel for the loss of its reader.
+fn resolve_watches(
+    arena: &ObjectArena,
+    handles: &ProcessHandles,
+    entries: &[(u64, WaitCondition)],
+) -> Result<[Option<Watch>; MAX_WAIT], AxiomError> {
+    let mut watches = [None; MAX_WAIT];
+    let mut unsupported = false;
+    for (&(raw, condition), watch) in entries.iter().zip(watches.iter_mut()) {
+        let right = match condition {
+            WaitCondition::Receive => Rights::READ,
+            WaitCondition::Send | WaitCondition::PeerHasNoReader => Rights::WRITE,
+        };
+        let end = handles.get(user_handle(raw)?, Access::new(ObjectKind::Channel, right))?;
+        let endpoint = arena.get(end).map_err(arena_error)?.as_channel()?;
+        let interest = match condition {
+            WaitCondition::Receive => Interest::Message,
+            WaitCondition::Send => Interest::Room,
+            WaitCondition::PeerHasNoReader => {
+                if !endpoint.is_native() {
+                    unsupported = true;
+                    continue;
                 }
-            };
-
-            *watch = Some(Watch {
-                end,
-                peer: endpoint.peer(),
-                interest,
-            });
-        }
-        if unsupported {
-            return Err(AxiomError::Unsupported);
-        }
-
-        self.watches = watches;
-        self.register(arena);
-
-        let ready = self
-            .watches
-            .iter()
-            .position(|watch| watch.is_some_and(|watch| watch.ready(arena)));
-        if ready.is_some() {
-            self.withdraw(arena);
-            return Ok(ready);
-        }
-        if self.deadline != FOREVER && clock::ticks() >= self.deadline {
-            self.withdraw(arena);
-            return Err(AxiomError::TimedOut);
-        }
-
-        Ok(None)
-    }
-
-    fn register(&self, arena: &mut ObjectArena) {
-        // A change after registration sets the wake flag even if the
-        // scheduler has not parked us yet. The check shares this lock.
-        scheduler::prepare_message_wait();
-        for watch in self.watches.iter().flatten() {
-            if let Some(queue) = ipc::endpoint_mut(arena, watch.queue()) {
-                queue.add_waiter(watch.interest, self.slot);
+                Interest::ReaderLoss
             }
-        }
+        };
+
+        *watch = Some(Watch {
+            end,
+            peer: endpoint.peer(),
+            interest,
+        });
     }
+    if unsupported {
+        return Err(AxiomError::Unsupported);
+    }
+
+    Ok(watches)
 }

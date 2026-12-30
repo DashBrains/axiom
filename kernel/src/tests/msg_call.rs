@@ -13,11 +13,13 @@ use object_arena::ObjectId;
 
 use crate::arch::paging::PageChange;
 use crate::ipc::{self, calls};
-use crate::objects;
+use crate::objects::wait::CallError;
+use crate::objects::{self, ObjectArena};
 use crate::process;
-use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
 
 use super::checks::Checks;
+use super::hooks::is_waiting;
 use super::msg::{
     ALL, COPY, INFO, READ, WRITE, connect, copying, current, handle, moving, pair, query, receive,
     resources, send,
@@ -32,12 +34,19 @@ const INVALID: AxiomError = AxiomError::InvalidArgument;
 const TIMED_OUT: AxiomError = AxiomError::TimedOut;
 const BUSY: AxiomError = AxiomError::Busy;
 const REPLY: u32 = 32;
+/// A deadline that no preparation reaches, however slow the host is. The test
+/// moves the clock on to it.
+const FAR: u64 = 1 << 20;
+/// Ticks until a check gives up.
+const PATIENCE: u64 = 2_000;
 
 pub(super) fn run() {
     let mut c = Checks::new("msg-call");
     let baseline = (resources(), ipc::payload_bytes());
     validations(&mut c);
     request_precedence(&mut c);
+    late_request_page(&mut c);
+    refused_body(&mut c);
     changing_output(&mut c);
     c.check("validation returns resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
@@ -114,12 +123,13 @@ fn post(p: &mut Proxy, end: Handle, timeout: u64) {
 }
 
 fn park(p: &Proxy, blocked: Block) {
-    let latest = clock::ticks() + 500;
+    let latest = clock::ticks() + PATIENCE;
     loop {
         let state = scheduler::state(p.slot());
         let wanted = match blocked {
             Block::Message { .. } => matches!(state, ThreadState::Blocked(Block::Message { .. })),
-            Block::Input | Block::Until(_) | Block::Child(_) | Block::Page => {
+            Block::Page | Block::PageUntil(_) => is_waiting(p.slot()),
+            Block::Input | Block::Until(_) | Block::Process => {
                 state == ThreadState::Blocked(blocked)
             }
         };
@@ -133,7 +143,7 @@ fn park(p: &Proxy, blocked: Block) {
 }
 
 fn complete(p: &mut Proxy) -> Result<u64, AxiomError> {
-    let latest = clock::ticks() + 500;
+    let latest = clock::ticks() + PATIENCE;
     while !p.is_done() {
         assert!(clock::ticks() < latest, "call did not wake");
         scheduler::kernel_yield();
@@ -160,16 +170,34 @@ fn process_id(p: &Proxy) -> ObjectId {
 }
 
 fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
-    let process = process_id(p);
+    edit_call_of(process_id(p), edit);
+}
+
+/// Changes the call of the only thread of `process`.
+fn edit_call_of(process: ObjectId, edit: impl FnOnce(&mut calls::Call)) {
     objects::with_objects(|arena, _| {
-        let thread = arena
-            .get(process)
-            .expect("process")
-            .as_process()
-            .expect("proxy")
-            .thread;
+        let thread = only_thread(arena, process);
         edit(calls::get_mut(arena, thread));
     });
+}
+
+fn only_thread(arena: &ObjectArena, process: ObjectId) -> ObjectId {
+    let process = arena.get(process).expect("process");
+    let [thread] = process.as_process().expect("proxy").threads;
+    thread.expect("a live thread")
+}
+
+/// Starts the next round of the wait of `p`.
+fn wake(p: &Proxy) {
+    scheduler::wake(ThreadSet::only(p.slot()));
+}
+
+/// The result as a program would see it. No thread of the kernel is marked.
+fn from_sibling(result: Result<u64, CallError>) -> Result<u64, AxiomError> {
+    result.map_err(|error| match error {
+        CallError::Failed(error) => error,
+        CallError::Ended => panic!("the kernel thread is marked"),
+    })
 }
 
 fn validations(c: &mut Checks) {
@@ -353,6 +381,78 @@ fn request_precedence(c: &mut Checks) {
         .equals(
             (query(&mut a, source).is_ok(), receive(&mut b, right, 32, 1)),
             (true, Err(BUSY)),
+        );
+}
+
+/// The page of the request arrives, but only after the deadline.
+fn late_request_page(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let space = a.space();
+    let call = |a: &mut Proxy| {
+        a.write(DATA, b"xy");
+        space.change(DATA, PageChange::Leave);
+        let input = args(a, left, (shape(), FAR));
+        a.post(syscall::CHANNEL_CALL, input);
+        park(a, Block::Page);
+        let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(a.slot()) else {
+            panic!("the wait for the request has a deadline");
+        };
+        clock::advance_to(deadline);
+        space.change(DATA, PageChange::Arrive);
+        complete(a)
+    };
+
+    c.check("a request page that arrives after the deadline does not save the call")
+        .equals(
+            (call(&mut a), receive(&mut b, right, 32, 0)),
+            (Err(TIMED_OUT), Err(BUSY)),
+        );
+    let held = objects::with_objects(|_, _| {
+        ipc::Payload::allocate(ipc::PAYLOAD_LIMIT - 16).expect("fill shared allowance")
+    });
+    c.check("a failed allocation takes precedence over that deadline")
+        .equals(call(&mut a), Err(AxiomError::OutOfMemory));
+    drop(held);
+}
+
+/// The queue fills while a send waits for the end of its message. Its first two
+/// bytes are there, so the round gets to the queue before the refused page.
+fn refused_body(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    abandoned((&mut a, left), (&mut b, right));
+    let split = DATA + user::PAGE_SIZE - 2;
+    b.write(split, b"normal");
+    let space = b.space();
+    space.change(DATA + user::PAGE_SIZE, PageChange::Leave);
+    b.post(syscall::CHANNEL_SEND, [raw(right), split, 6, 0, 0]);
+    park(&b, Block::Page);
+    for _ in 0..QUEUE_MESSAGES {
+        let args = [raw(right), split, 2, 0, 0];
+        from_sibling(crate::syscall::send_as(process_id(&b), args)).expect("fill the queue");
+    }
+    space.refuse();
+    c.check("a full queue takes precedence over a refused page behind the prefix")
+        .equals(complete(&mut b), Err(BUSY));
+    space.change(DATA + user::PAGE_SIZE, PageChange::Arrive);
+
+    for _ in 0..QUEUE_MESSAGES {
+        request(&mut a, left);
+    }
+    b.write(split, b"normal");
+    let change = space.begin_protect(
+        (DATA + user::PAGE_SIZE, user::PAGE_SIZE),
+        abi::memory::Permissions::READ,
+    );
+    b.post(syscall::CHANNEL_SEND, [raw(right), split, 6, 0, 0]);
+    park(&b, Block::Page);
+    let early = receive(&mut a, left, 32, 0);
+    change
+        .complete(|| ())
+        .expect("protect the end of the message");
+    c.check("an unfinished change behind the prefix delays the message")
+        .equals(
+            (early, complete(&mut b), request(&mut a, left)),
+            (Err(BUSY), Ok(0), b"normal".to_vec()),
         );
 }
 
@@ -569,7 +669,7 @@ fn drop_reply(
 
 fn expire(p: &Proxy) {
     edit_call(p, |call| call.deadline = clock::ticks());
-    scheduler::wake_message_waiters(1 << p.slot());
+    wake(p);
 }
 
 fn discard_replies(c: &mut Checks) {
@@ -775,7 +875,7 @@ fn deadlines(c: &mut Checks) {
         ("a reply at its deadline is late", 0, Err(UNKNOWN)),
         ("a reply after its deadline is late", 1, Err(UNKNOWN)),
     ] {
-        post(&mut a, left, 1000);
+        post(&mut a, left, FAR);
         park(&a, Block::Message { deadline: FOREVER });
         let wire = request(&mut b, right);
         edit_call(&a, |call| {
@@ -788,15 +888,7 @@ fn deadlines(c: &mut Checks) {
         if offset < 0 {
             let process = process_id(&a);
             super::hooks::arm(1, move || {
-                objects::with_objects(|arena, _| {
-                    let thread = arena
-                        .get(process)
-                        .expect("process")
-                        .as_process()
-                        .expect("proxy")
-                        .thread;
-                    calls::get_mut(arena, thread).deadline = clock::ticks();
-                });
+                edit_call_of(process, |call| call.deadline = clock::ticks());
             });
         }
         send(&mut b, right, &wire, &[]).expect("send at selected tick");
@@ -807,22 +899,16 @@ fn deadlines(c: &mut Checks) {
     request(&mut b, right);
     edit_call(&a, |call| call.deadline = clock::ticks() + 20);
     // The waiter must re-register with the test's newly selected deadline.
-    scheduler::wake_message_waiters(1 << a.slot());
+    wake(&a);
     c.check("a real deadline wakes a call without a reply")
         .equals(complete(&mut a), Err(UNKNOWN));
-}
-
-fn wait_for_tick(deadline: u64) {
-    while clock::ticks() < deadline {
-        core::hint::spin_loop();
-    }
 }
 
 fn delivery_after_deadline(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
     space.change(OUTPUT, PageChange::Leave);
-    post(&mut a, left, 150);
+    post(&mut a, left, FAR);
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[]).expect("reply before the deadline");
@@ -835,8 +921,8 @@ fn delivery_after_deadline(c: &mut Checks) {
         clock::ticks() < deadline,
         "page must arrive before the deadline"
     );
-    // The kernel thread keeps the CPU so the caller runs after the deadline.
-    wait_for_tick(deadline);
+    // The kernel thread keeps the CPU, so the caller runs after the deadline.
+    clock::advance_to(deadline);
     c.check("a supplied reply page wins when the caller runs after its deadline")
         .equals(complete(&mut a), Ok(0));
 }
@@ -921,7 +1007,8 @@ fn lost_caller_handle(c: &mut Checks) {
 
 fn send_reply_before_caller(b: &mut Proxy, right: Handle, wire: &[u8]) -> Result<u64, AxiomError> {
     b.write(DATA, wire);
-    crate::syscall::send_as(process_id(b), [raw(right), DATA, wire.len() as u64, 0, 0])
+    let args = [raw(right), DATA, wire.len() as u64, 0, 0];
+    from_sibling(crate::syscall::send_as(process_id(b), args))
 }
 
 fn arrival_after_loss(c: &mut Checks) {
@@ -984,11 +1071,11 @@ fn caller_still_reads(c: &mut Checks) {
                 end,
             )
             .expect("keep caller's reader");
-        let thread = p.thread;
+        let thread = only_thread(arena, id);
         assert!(ipc::remove_rights(arena, end, WRITE).is_none());
         calls::get_mut(arena, thread).handle = source;
     });
-    scheduler::wake_message_waiters(1 << a.slot());
+    wake(&a);
     scheduler::kernel_yield();
     c.check("a waiting call keeps its reply right when the caller keeps READ")
         .equals(a.is_done(), false);
@@ -1040,11 +1127,11 @@ fn delivery(c: &mut Checks) {
     c.check("closing the caller's handle after arrival preserves the reply")
         .equals(complete(&mut a), Ok(0));
 
-    for mode in [0, 1, 2] {
+    for mode in [0, 1, 2, 3] {
         let (mut a, left, mut b, right) = fixture();
         let space = a.space();
         space.change(OUTPUT, PageChange::Leave);
-        let timeout = if mode == 2 { 200 } else { FOREVER };
+        let timeout = if mode == 3 { FAR } else { FOREVER };
         let slots = free_slots(&a);
         a.write(DATA, b"xy");
         let record = CallRequest {
@@ -1058,9 +1145,14 @@ fn delivery(c: &mut Checks) {
         send(&mut b, right, &wire, &[]).expect("reply");
         park(&a, Block::Page);
         match mode {
-            0 => scheduler::refuse_page_waiters(space.root),
+            0 => space.refuse(),
             1 => space.unmap(OUTPUT),
-            _ => {}
+            2 => {
+                // The page comes too late for a wait that was refused.
+                space.refuse();
+                space.change(OUTPUT, PageChange::Arrive);
+            }
+            _ => edit_call(&a, |call| clock::advance_to(call.deadline)),
         }
         c.check("failed reply delivery reports only OutcomeUnknown")
             .equals(complete(&mut a), Err(UNKNOWN));
@@ -1094,6 +1186,8 @@ fn delivery_endpoint_counts(c: &mut Checks) {
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[moving(spare, WRITE)]).expect("reply with endpoint");
     park(&a, Block::Page);
+    // The queue goes with the reader. The reply that waits does not.
+    send(&mut b, right, b"ordinary", &[]).expect("queue a message");
     crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller reader");
 
     c.check("closing the caller reader preserves the arrived reply's held count")
@@ -1106,7 +1200,7 @@ fn delivery_endpoint_counts(c: &mut Checks) {
             send(&mut b, towards, b"", &[moving(nested, ALL)]),
             Err(AxiomError::TransferBlocked),
         );
-    scheduler::refuse_page_waiters(space.root);
+    space.refuse();
     c.check("discarding the reply removes both endpoint counts")
         .equals(
             (
@@ -1309,7 +1403,7 @@ fn reservations(c: &mut Checks) {
         .equals(receive(&mut b, right, 32, 0), Err(BUSY));
     a.write(DATA, b"xy");
     let input = args(&mut a, left, (shape(), 20));
-    super::hooks::arm(1, || wait_for_tick(clock::ticks() + 20));
+    super::hooks::arm(1, || clock::advance_to(clock::ticks() + 20));
     c.check("allocation failure with present pages takes precedence over timeout")
         .equals(
             a.call(syscall::CHANNEL_CALL, input),

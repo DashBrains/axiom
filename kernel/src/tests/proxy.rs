@@ -192,6 +192,19 @@ impl Proxy {
         self.word(DONE) == self.sequence
     }
 
+    /// Waits for the posted syscall's result, and looks for it before each turn
+    /// of the reaper. So the kernel is as the call has left it.
+    #[cfg(feature = "test-last-close")]
+    pub(super) fn returned(&mut self) -> Result<u64, AxiomError> {
+        loop {
+            scheduler::yield_now();
+            if self.is_done() {
+                return self.finish();
+            }
+            crate::objects::reaper::run();
+        }
+    }
+
     /// Waits for the posted syscall's result.
     pub(super) fn finish(&mut self) -> Result<u64, AxiomError> {
         while self.word(DONE) != self.sequence {

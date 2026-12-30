@@ -10,8 +10,9 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::messages::{
-    Request, Route, SendEffects, Sender, Transfers, check_cycles, check_room, copied_ids, enqueue,
+    Request, Route, SendEffects, Transfers, check_cycles, check_room, copied_ids, enqueue,
     move_or_copy, native_end, peer_reader, read_requests, resolve_transfers, retain_copies,
+    sender_label, wake_moves,
 };
 use super::user_memory::{Read, Round, Stop, UserBuffer, Write, complete_before};
 use super::{user_handle, with_own_handles};
@@ -19,12 +20,13 @@ use crate::ipc::{
     self, Interest, NativeMessage, Payload,
     calls::{self, Call, Entries, Phase},
 };
-use crate::objects::{self, ObjectArena, ProcessHandles, arena_error, drop_reference};
+use crate::objects::wait::{CallError, Event};
+use crate::objects::{self, arena_error, drop_reference};
 use crate::scheduler::{self, Block, clock};
 
 const ACCESS: Access = Access::new(ObjectKind::Channel, Rights::READ.union(Rights::WRITE));
 
-pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, AxiomError> {
+pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     let [raw, pointer, timeout] = args;
     let deadline = if timeout == FOREVER {
         FOREVER
@@ -33,6 +35,8 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, AxiomError> 
     };
     let handle = user_handle(raw)?;
     let (thread, reply) = begin(caller, handle, (pointer, timeout, deadline))?;
+    #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
+    crate::tests::after_call_commit(caller, thread);
     finish_call(caller, thread, (deadline, &reply))
 }
 
@@ -41,7 +45,7 @@ fn begin(
     caller: ObjectId,
     handle: Handle,
     timing: (u64, u64, u64),
-) -> Result<(ObjectId, Outputs), AxiomError> {
+) -> Result<(ObjectId, Outputs), CallError> {
     let mut effects = SendEffects::new();
     let started = start(caller, handle, (timing, &mut effects))?;
     effects.release();
@@ -53,7 +57,7 @@ fn start(
     caller: ObjectId,
     handle: Handle,
     ((pointer, timeout, deadline), effects): ((u64, u64, u64), &mut SendEffects),
-) -> Result<(ObjectId, Outputs), AxiomError> {
+) -> Result<(ObjectId, Outputs), CallError> {
     let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
     let (request, requests, reply) = prepare(
         (caller, handle),
@@ -74,23 +78,22 @@ fn start(
     Ok((thread, reply))
 }
 
+/// Everything after the request is queued. The call belongs to the thread until
+/// [`finish`] takes it back, which also happens if the thread has to stop.
 #[inline(never)]
 fn finish_call(
     caller: ObjectId,
     thread: ObjectId,
     (deadline, output): (u64, &Outputs),
-) -> Result<u64, AxiomError> {
-    let result = wait_for_reply(caller, thread).and_then(|()| {
-        let mut delivery = |round: &mut Round<'_>| deliver(round, thread, output);
-        match complete_before(caller, deadline, &mut delivery) {
-            // The reply already arrived. A woken page wait can time out
-            // before the caller runs, so check once more (S6).
-            Err(AxiomError::TimedOut) => complete_before(caller, deadline, delivery),
-            result => result,
-        }
-    });
+) -> Result<u64, CallError> {
+    let delivered = complete_before(caller, deadline, |round| reply_round(round, thread, output));
     finish(caller, thread);
-    result.map(|()| 0).map_err(|_| AxiomError::OutcomeUnknown)
+
+    match delivered {
+        Ok(()) => Ok(0),
+        Err(CallError::Failed(_)) => Err(AxiomError::OutcomeUnknown.into()),
+        Err(CallError::Ended) => Err(CallError::Ended),
+    }
 }
 
 #[inline(never)]
@@ -98,12 +101,12 @@ fn prepare(
     (caller, handle): (ObjectId, Handle),
     (pointer, timeout, deadline): (u64, u64, u64),
     requests: &mut [Request; MESSAGE_HANDLES],
-) -> Result<(UserBuffer<Read>, &[Request], Outputs), AxiomError> {
+) -> Result<(UserBuffer<Read>, &[Request], Outputs), CallError> {
     let (_, limits) = with_own_handles(caller, |arena, handles| {
         native_end(arena, handles, (handle, ACCESS))
     })?;
     if timeout == 0 {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
 
     let shape = read_shape(caller, handle, (pointer, deadline))?;
@@ -125,7 +128,7 @@ fn read_shape(
     caller: ObjectId,
     handle: Handle,
     (pointer, deadline): (u64, u64),
-) -> Result<CallRequest, AxiomError> {
+) -> Result<CallRequest, CallError> {
     let source = UserBuffer::<Read>::new(pointer, CallRequest::SIZE as u64)?;
     let mut raw = [0; CallRequest::SIZE];
     complete_before(caller, deadline, |round| {
@@ -237,16 +240,16 @@ fn request_round(
     if round.handles.free_slots() < reply.capacity {
         return Err(AxiomError::OutOfMemory.into());
     }
-    let present = round.memory.ready()?;
+    // `OutOfMemory` comes before `TimedOut`. A passed deadline ends the call below,
+    // after the allocations.
+    let present = round.memory.ready_past_deadline()?;
 
     let new_entries = if here.calls().is_none() {
         Some(Entries::allocate()?)
     } else {
         None
     };
-    let process = round.arena.get(caller).map_err(arena_error)?.as_process()?;
-    let thread = process.thread;
-    let sender = Sender::read(round.arena, caller)?;
+    let label = sender_label(round.arena, caller)?;
     let mut payload = Payload::allocate(request.len())?;
     request.read_part(&present, (0, payload.as_mut_slice()));
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
@@ -284,6 +287,7 @@ fn request_round(
     let Some(entries) = here.calls_mut() else {
         panic!("validated call table disappeared");
     };
+    let thread = scheduler::current_thread();
     call.id = entries.register(thread);
     *prefix = call.id.to_le_bytes();
 
@@ -310,11 +314,10 @@ fn request_round(
             payload,
             transfers: transfers.entries,
             count: input.requests.len(),
-            sender_label: sender.label,
+            sender_label: label,
         },
     );
-    sender.wake_moves(input.requests);
-    register(round.arena, route.peer);
+    wake_moves(round, caller, input.requests);
     Ok(thread)
 }
 
@@ -339,49 +342,27 @@ fn reserve_reply(
     })
 }
 
-fn register(arena: &mut ObjectArena, peer: ObjectId) {
-    scheduler::prepare_message_wait();
-    if let Some(end) = ipc::endpoint_mut(arena, peer) {
-        end.add_waiter(Interest::CallPeer, scheduler::current_slot());
-    }
-}
-
+/// Waits for the reply and delivers it, in one hold if its pages are there. From
+/// here on only the record of the call and its deadline count.
 #[inline(never)]
-fn wait_for_reply(caller: ObjectId, thread: ObjectId) -> Result<(), AxiomError> {
-    loop {
-        let deadline = with_own_handles(caller, |arena, handles| poll(arena, handles, thread))?;
-        let Some(deadline) = deadline else {
-            return Ok(());
-        };
-        #[cfg(feature = "test-msg-call")]
-        crate::tests::hooks::after_round();
-        scheduler::block_current(Block::Message { deadline });
-    }
-}
-
-fn poll(
-    arena: &mut ObjectArena,
-    handles: &ProcessHandles,
-    thread: ObjectId,
-) -> Result<Option<u64>, AxiomError> {
-    let peer = calls::get(arena, thread).peer;
-    if let Some(end) = ipc::endpoint_mut(arena, peer) {
-        end.remove_waiter(Interest::CallPeer, scheduler::current_slot());
-    }
-    let call = calls::get(arena, thread);
+fn reply_round(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<(), Stop> {
+    let call = calls::get(round.arena, thread);
     match call.phase {
-        Phase::Arrived(_) => return Ok(None),
-        Phase::Failed => return Err(AxiomError::OutcomeUnknown),
+        Phase::Arrived(_) => return deliver(round, thread, output),
+        Phase::Failed => return Err(AxiomError::OutcomeUnknown.into()),
         Phase::Waiting => {}
         Phase::Delivered => panic!("delivered call waited for a reply"),
     }
-    if !call.handle_live(handles) || !call.peer_open(arena) || call.expired() {
-        return Err(AxiomError::OutcomeUnknown);
+    if !call.handle_live(round.handles) || !call.peer_open(round.arena) || call.expired() {
+        return Err(AxiomError::OutcomeUnknown.into());
     }
 
-    let deadline = call.deadline;
-    register(arena, peer);
-    Ok(Some(deadline))
+    // The reply wakes this thread itself, because it finds the call by its entry.
+    let (peer, deadline) = (call.peer, call.deadline);
+    round
+        .wait
+        .register(round.arena, (peer, Event::Channel(Interest::CallPeer)));
+    Err(Stop::Event(Block::Message { deadline }))
 }
 
 #[inline(never)]
@@ -389,7 +370,8 @@ fn deliver(round: &mut Round<'_>, thread: ObjectId, output: &Outputs) -> Result<
     let bytes = round.memory.check(round.arena, &output.bytes)?;
     let records = round.memory.check(round.arena, &output.records)?;
     let info = round.memory.check(round.arena, &output.info)?;
-    let present = round.memory.ready()?;
+    // The reply arrived in time, so the deadline ends only a wait for a page.
+    let present = round.memory.ready_past_deadline()?;
 
     let call = calls::get_mut(round.arena, thread);
     let Phase::Arrived(reply) = &call.phase else {
@@ -447,5 +429,7 @@ fn finish(caller: ObjectId, thread: ObjectId) {
         panic!("finishing thread lost its call")
     };
     let [call] = owner.as_ref();
-    objects::release_refs(call.references());
+    for reference in call.references() {
+        objects::release_handle(reference);
+    }
 }

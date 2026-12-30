@@ -1,0 +1,293 @@
+//! The reaper: the step of the kernel thread that cleans up after stopped
+//! threads and ended processes (O7, ADR 0059).
+//!
+//! A process ends in three stages, and each has one place in the code.
+//!
+//! 1. [`process::end`] stores the reason and marks the live threads. Each stops
+//!    before it would return to its program.
+//! 2. [`reap_thread`] takes a stopped thread off its process. With the last one
+//!    the process has ended for those who wait for it.
+//! 3. [`tear_down`] destroys a process without threads and handles, one
+//!    reference in each step. Then the process is gone.
+//!
+//! **The last handle.** Outside a hold of `OBJECTS`, the references to a process
+//! are its handles and its live threads. So a handle is the last one if only the
+//! references of live threads are left beside it ([`drop_handle`]). The last
+//! reference is not dropped. It moves to the reaper.
+//!
+//! **Links.** A process that a call or a teardown dropped is linked to the
+//! process that dropped it, and the other one is not gone before it. So a
+//! `close` that waits for one process waits for all that went with it. The links
+//! form a tree ([`link`]), and marked threads and the reaper wait for nobody, so
+//! the waits have no circle.
+//!
+//! Nothing here allocates or needs a free slot of any table.
+
+use object_arena::ObjectId;
+use spin::Mutex;
+
+use super::{
+    HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released,
+    drop_reference, release_in, release_object, with_objects,
+};
+use crate::ipc::{self, Endpoint};
+use crate::process::usermode;
+use crate::process::{self, UserReturn};
+use crate::scheduler::{self, StoppedThread, clock};
+
+/// What the reaper keeps in a process.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Teardown {
+    /// The process whose call or teardown dropped the last handle.
+    dropped_by: Option<ObjectId>,
+    /// Processes that this one dropped and that are not gone yet.
+    drops: u32,
+    /// The next process with a teardown to do.
+    next: Option<ObjectId>,
+}
+
+/// What is left to do. The lock is taken only in a hold of `OBJECTS`, and
+/// nothing is taken after it.
+struct Work {
+    /// The first and the last process with a teardown to do. Each has lost its
+    /// last handle and its threads, and its last reference is the reaper's.
+    first: Option<ObjectId>,
+    last: Option<ObjectId>,
+    /// The new channel ends of the process that ended last. Their rights are
+    /// withdrawn, and their references are still to be dropped.
+    channels: [Option<ObjectId>; PROCESS_HANDLES],
+}
+
+static WORK: Mutex<Work> = Mutex::new(Work {
+    first: None,
+    last: None,
+    channels: [None; PROCESS_HANDLES],
+});
+
+/// Whether the reaper has a step to do.
+pub(crate) fn has_work() -> bool {
+    let has_teardown = {
+        let work = WORK.lock();
+        work.first.is_some() || work.channels.iter().any(Option::is_some)
+    };
+    has_teardown || scheduler::has_stopped_thread()
+}
+
+/// Runs steps until none is left, or until the tick count has changed between
+/// two of them, so that a long teardown lets the user threads run. One step can
+/// take longer than a tick: the last release of a changed file writes it to the
+/// disk, and an address space frees its page tables and all its mappings. For the
+/// kernel thread, with no lock held.
+pub(crate) fn run() {
+    let start = clock::ticks();
+    while step() && clock::ticks() == start {}
+}
+
+/// Runs the reaper and the user threads until the process `id`, which has lost
+/// its last handle, is gone. The marked threads need their turn to stop.
+pub(crate) fn drive_until_gone(id: ObjectId) {
+    // A test hook closes handles of the kernel on the stack of a user thread.
+    // The kernel thread does the rest when its turn comes.
+    if !scheduler::is_kernel_thread() {
+        return;
+    }
+
+    while with_objects(|arena, _| arena.get(id).is_ok()) {
+        scheduler::kernel_yield();
+    }
+}
+
+/// One step: at most one reference to release after its hold. Returns whether
+/// there was something to do.
+fn step() -> bool {
+    if let Some(end) = with_objects(|arena, _| release_channel(arena)) {
+        end.finish();
+        return true;
+    }
+    if with_objects(|arena, _| reap_thread(arena)) {
+        return true;
+    }
+
+    let Some(part) = with_objects(|arena, _| tear_down(arena)) else {
+        return false;
+    };
+    // If this was the last handle to a process, that one is linked already.
+    part.finish();
+    true
+}
+
+/// Drops the reference to a new channel end that an ended process had, with the
+/// messages that nobody can receive any more.
+fn release_channel(arena: &mut ObjectArena) -> Option<Released> {
+    let end = WORK.lock().channels.iter_mut().find_map(Option::take)?;
+    let queue = ipc::take_unread(arena, end);
+    Some(release_object(arena, end, queue))
+}
+
+/// Takes one stopped thread off its process, and ends the process with its last
+/// thread. One hold, so that every other one finds only handles and live threads
+/// behind the references of a process.
+fn reap_thread(arena: &mut ObjectArena) -> bool {
+    let Some(StoppedThread {
+        slot,
+        thread,
+        process: id,
+        end,
+    }) = scheduler::take_stopped()
+    else {
+        return false;
+    };
+    usermode::free_kernel_stack(slot);
+    process::forget_thread(arena, id, (thread, end));
+
+    if process::live_threads(arena, id).is_empty() {
+        // It had not ended if this thread left alone.
+        process::end(arena, id, ProcessState::Finished(UserReturn::Exited(0)));
+        withdraw_channels(arena, id);
+        scheduler::wake(core::mem::take(&mut process(arena, id).waiters));
+    }
+    if arena.references(id) == Ok(1) {
+        // Only the reference of this thread is left, so there is no handle.
+        enqueue(arena, id);
+    } else {
+        drop_reference(arena, id);
+    }
+    true
+}
+
+/// Takes the new channel ends out of the table of the ended process `id`. Their
+/// peers see the loss at once (ADR 0046). The references go in the next steps,
+/// before another thread is taken, so there is always room for them.
+fn withdraw_channels(arena: &mut ObjectArena, id: ObjectId) {
+    let mut handles = core::mem::take(&mut process(arena, id).handles);
+    let mut ends = [None; PROCESS_HANDLES];
+    let mut free = ends.iter_mut();
+    handles.close_matching(
+        |_, id| ipc::endpoint(arena, id).is_some_and(Endpoint::is_native),
+        |access, id| {
+            if let Some(end) = free.next() {
+                *end = Some((id, access.rights));
+            }
+        },
+    );
+    process(arena, id).handles = handles;
+
+    for (end, rights) in ends.into_iter().flatten() {
+        ipc::withdraw_rights(arena, end, rights);
+    }
+    WORK.lock().channels = ends.map(|end| end.map(|(id, _)| id));
+}
+
+/// Releases one reference of the first process on the list. `None` if the list
+/// is empty.
+fn tear_down(arena: &mut ObjectArena) -> Option<Released> {
+    let id = WORK.lock().first?;
+
+    if let Some((access, object)) = process(arena, id).handles.close_first() {
+        let reference = HandleRef::new(object, access.rights);
+        return Some(release_in(arena, reference, Some(id)));
+    }
+    if let Some(space) = process(arena, id).address_space.take() {
+        return Some(release_object(arena, space, None));
+    }
+
+    dequeue(arena);
+    if process(arena, id).teardown.drops == 0 {
+        remove(arena, id);
+    }
+    Some(Released::NOTHING)
+}
+
+/// Frees the object of the process `id`, whose teardown is complete, and
+/// settles its link. Now the process is gone.
+fn remove(arena: &mut ObjectArena, id: ObjectId) {
+    let Ok(Some(Object::Process(gone))) = arena.release(id) else {
+        panic!("the reaper does not have the last reference to a process (O7)");
+    };
+    scheduler::wake(gone.waiters);
+
+    if let Some(dropper) = gone.teardown.dropped_by {
+        let waiting = process(arena, dropper);
+        waiting.teardown.drops -= 1;
+        // Its own teardown stopped for this process and has only `remove` left.
+        if waiting.teardown.drops == 0 && waiting.address_space.is_none() {
+            enqueue(arena, dropper);
+        }
+    }
+}
+
+/// Drops a reference of a handle to the process `id`, in the hold that closes
+/// the handle. If it was the last handle, the process is killed, and linked to
+/// `dropper`. Returns whether it was.
+pub(super) fn drop_handle(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    dropper: Option<ObjectId>,
+) -> bool {
+    let live = process::live_threads(arena, id).len();
+    if arena.references(id) != Ok(live + 1) {
+        drop_reference(arena, id);
+        return false;
+    }
+
+    process::end(arena, id, ProcessState::Killed);
+    if let Some(dropper) = dropper {
+        link(arena, id, dropper);
+    }
+    if live == 0 {
+        enqueue(arena, id);
+    } else {
+        drop_reference(arena, id);
+    }
+    true
+}
+
+/// Records that `dropper` is not gone before `id`.
+///
+/// If the walk along the links from `dropper` meets `id`, there is no link,
+/// because it would close a circle. Every process on that walk has lost its last
+/// handle, so none of its threads returns from the `close` that would wait.
+fn link(arena: &mut ObjectArena, id: ObjectId, dropper: ObjectId) {
+    let mut next = Some(dropper);
+    while let Some(at) = next {
+        if at == id {
+            return;
+        }
+        next = process(arena, at).teardown.dropped_by;
+    }
+
+    process(arena, id).teardown.dropped_by = Some(dropper);
+    process(arena, dropper).teardown.drops += 1;
+}
+
+/// Puts the process `id` at the end of the list, with its last reference.
+fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
+    let last = {
+        let mut work = WORK.lock();
+        if work.first.is_none() {
+            work.first = Some(id);
+        }
+        work.last.replace(id)
+    };
+    if let Some(last) = last {
+        process(arena, last).teardown.next = Some(id);
+    }
+}
+
+fn dequeue(arena: &mut ObjectArena) {
+    let mut work = WORK.lock();
+    if let Some(first) = work.first {
+        work.first = process(arena, first).teardown.next.take();
+    }
+    if work.first.is_none() {
+        work.last = None;
+    }
+}
+
+/// A process that a thread, a link, or the list still names.
+fn process(arena: &mut ObjectArena, id: ObjectId) -> &mut Process {
+    match arena.get_mut(id) {
+        Ok(Object::Process(process)) => process,
+        _ => panic!("a process that is still in use is gone (O7)"),
+    }
+}

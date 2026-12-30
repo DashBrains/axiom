@@ -667,15 +667,12 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
         .equals(status, UserReturn::Exited(0));
     drop(fillers);
 
-    let running = services::process(Service::Counting).expect("wcd process");
-    scheduler::remove(process::thread_slot(running).expect("service thread"));
     let bytes = count_header().request_bytes();
-    c2.p.start_service_call(x2, (&bytes, &[], FOREVER));
-    wait_blocked(c2.p.slot());
-    services::stop(Service::Counting).expect("stop");
-
     c.check("stopping the service leaves a queued request's outcome unknown")
-        .equals(c2.p.finish_service_call(), Err(AxiomError::OutcomeUnknown));
+        .equals(
+            super::service_ipc::stop::call(&mut c2.p, Service::Counting, (x2, &bytes)),
+            Err(AxiomError::OutcomeUnknown),
+        );
     c2.p.start_service_call(x2, (&bytes, &[], FOREVER));
     c.check("a request after service exit has no effect")
         .equals(c2.p.finish_service_call(), Err(AxiomError::PeerClosed));
