@@ -15,6 +15,7 @@ use core::ops::BitOr;
 pub mod arch;
 pub mod atomic;
 pub mod clock;
+pub mod conditions;
 pub mod device;
 pub mod memory;
 mod messages;
@@ -583,10 +584,7 @@ pub mod syscall {
     /// thread can use the old permissions, and code in the range can run.
     pub const ADDRESS_SPACE_PROTECT: u64 = PROVISIONAL + 8;
 
-    /// Provisional readiness wait on up to eight channels (ADR 0046).
-    /// Arguments are the address of a `channel::WaitEntry` array, its count,
-    /// and a deadline (see [`crate::clock`]). Returns the first ready index.
-    pub const CHANNEL_WAIT: u64 = PROVISIONAL + 9;
+    // `PROVISIONAL + 9` had `channel_wait`. No call gets this number again.
     /// `channel_create(max_bytes, max_handles, pair)`.
     pub const CHANNEL_CREATE: u64 = PROVISIONAL + 10;
     /// `channel_send(endpoint, bytes, length, transfers, count)`.
@@ -658,6 +656,13 @@ pub mod syscall {
     /// wait for the word, 1 or more, and returns their number. Without
     /// [`crate::atomic::PRIVATE`] the word needs write access.
     pub const ATOMIC_WAKE: u64 = PROVISIONAL + 36;
+    /// `object_wait(handle, conditions, deadline)`: blocks until one of the
+    /// [`crate::conditions::Conditions`] of the object holds, and returns all of
+    /// them that hold. Each one needs its own right. A condition that holds is
+    /// returned also after the deadline (see [`crate::clock`]). `WrongKind` for
+    /// an object without conditions, `Unsupported` for a condition that the
+    /// object does not have, and `InvalidArgument` for the calling thread itself.
+    pub const OBJECT_WAIT: u64 = PROVISIONAL + 37;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -684,73 +689,10 @@ pub mod channel {
         .union(Rights::DUPLICATE)
         .union(Rights::TRANSFER);
 
-    /// Most endpoints one `wait_any` or `channel_wait` watches.
+    /// Most endpoints one `wait_any` watches.
     pub const MAX_WAIT: usize = 8;
     /// A timeout of `wait_any`, or a deadline, that never passes.
     pub const FOREVER: u64 = u64::MAX;
-
-    /// Readiness conditions for `channel_wait`.
-    #[repr(u32)]
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum WaitCondition {
-        Receive = 1,
-        Send = 2,
-        /// Requires a channel with a dedicated reader.
-        PeerHasNoReader = 3,
-    }
-
-    /// One entry in a `channel_wait` array (ADR 0046).
-    #[repr(C)]
-    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-    pub struct WaitEntry {
-        pub endpoint: u64,
-        pub condition: u32,
-        pub reserved: u32,
-    }
-
-    impl WaitEntry {
-        pub const SIZE: usize = 16;
-
-        pub const fn new(endpoint: crate::Handle, condition: WaitCondition) -> Self {
-            Self {
-                endpoint: endpoint.to_raw() as u64,
-                condition: condition as u32,
-                reserved: 0,
-            }
-        }
-
-        pub fn encode(self) -> [u8; Self::SIZE] {
-            let mut bytes = [0; Self::SIZE];
-            let (endpoint, rest) = bytes.split_at_mut(8);
-            let (condition, reserved) = rest.split_at_mut(4);
-            endpoint.copy_from_slice(&self.endpoint.to_le_bytes());
-            condition.copy_from_slice(&self.condition.to_le_bytes());
-            reserved.copy_from_slice(&self.reserved.to_le_bytes());
-            bytes
-        }
-
-        pub const fn decode(bytes: &[u8; Self::SIZE]) -> Self {
-            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
-            Self {
-                endpoint: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-                condition: u32::from_le_bytes([i, j, k, l]),
-                reserved: u32::from_le_bytes([m, n, o, p]),
-            }
-        }
-
-        pub const fn readiness(self) -> Option<WaitCondition> {
-            if self.reserved != 0 {
-                return None;
-            }
-
-            match self.condition {
-                1 => Some(WaitCondition::Receive),
-                2 => Some(WaitCondition::Send),
-                3 => Some(WaitCondition::PeerHasNoReader),
-                _ => None,
-            }
-        }
-    }
 
     /// Splits a two-handle or two-count return value (low 32 bits first).
     pub const fn split(value: u64) -> (u32, u32) {
@@ -1319,14 +1261,13 @@ mod tests {
 
         assert_eq!(
             [
-                syscall::CHANNEL_WAIT,
                 syscall::CHANNEL_CREATE,
                 syscall::CHANNEL_SEND,
                 syscall::CHANNEL_RECEIVE,
                 syscall::HANDLE_INFO,
                 syscall::CHANNEL_CALL,
             ],
-            [73, 74, 75, 76, 77, 78]
+            [74, 75, 76, 77, 78]
         );
         assert_eq!(
             [
@@ -1349,38 +1290,79 @@ mod tests {
         );
         assert_eq!([syscall::CLOCK_READ, syscall::CLOCK_INFO], [97, 98]);
         assert_eq!([syscall::ATOMIC_WAIT, syscall::ATOMIC_WAKE], [99, 100]);
+        assert_eq!(syscall::OBJECT_WAIT, 101);
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
     }
 
+    /// Reads every constant from the source and fails if it cannot read a value,
+    /// so no number is missing here, however it is written.
     #[test]
-    fn channel_wait_entry_records_are_fixed() {
-        use channel::{WaitCondition, WaitEntry};
+    fn no_call_gets_the_number_of_another_or_of_a_retired_one() {
+        /// `channel_wait`, which `object_wait` has replaced.
+        const RETIRED: [u64; 1] = [73];
+        /// Constants beside the calls that are not the number of one.
+        const OTHERS: [&str; 7] = [
+            "PROVISIONAL",
+            "MAX_RANDOM",
+            "MAX_WRITE_LEN",
+            "STATUS_OK",
+            "COMPONENT_X87",
+            "COMPONENT_SSE",
+            "COMPONENTS",
+        ];
 
-        let entry = WaitEntry::new(Handle::from_raw(0x1234_5678), WaitCondition::Send);
-        let bytes = [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(size_of::<WaitEntry>(), 16);
-        assert_eq!(align_of::<WaitEntry>(), 8);
-        assert_eq!(entry.encode(), bytes);
-        assert_eq!(WaitEntry::decode(&bytes), entry);
-        assert_eq!(entry.readiness(), Some(WaitCondition::Send));
-        assert_eq!(
-            WaitEntry {
-                reserved: 1,
-                ..entry
-            }
-            .readiness(),
-            None
-        );
-        assert_eq!(
-            WaitEntry {
-                condition: 4,
-                ..entry
-            }
-            .readiness(),
-            None
-        );
+        // Every line of the module is a constant or a comment.
+        let (_, module) = include_str!("lib.rs")
+            .split_once("\npub mod syscall {\n")
+            .expect("the module");
+        let (module, _) = module.split_once("\n}\n").expect("its end");
+        // An architecture has its calls beside its records.
+        assert_eq!(include_str!("arch.rs").matches("mod ").count(), 1);
+        let architecture = include_str!("arch/x86_64.rs").lines().filter(|line| {
+            line.contains("const ") && !line.contains("const fn ") && !line.contains("<const ")
+        });
+
+        let mut numbers: Vec<u64> = module
+            .lines()
+            .chain(architecture)
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .filter_map(|line| {
+                let read = || {
+                    let (_, constant) = line.split_once("const ")?;
+                    let (name, constant) = constant.split_once(": ")?;
+                    let (kind, value) = constant.split_once(" = ")?;
+                    Some((name, kind, value.strip_suffix(';')?))
+                };
+                let (name, kind, value) = read().unwrap_or_else(|| panic!("no constant: {line}"));
+                // The number of a call has 64 bits.
+                if matches!(kind, "u8" | "u16" | "u32" | "usize" | "()") || OTHERS.contains(&name) {
+                    return None;
+                }
+
+                let value = value.trim_start_matches("syscall::");
+                let number = match value.strip_prefix("PROVISIONAL") {
+                    Some("") => Some(syscall::PROVISIONAL),
+                    Some(offset) => offset
+                        .strip_prefix(" + ")
+                        .and_then(|offset| offset.parse::<u64>().ok())
+                        .map(|offset| syscall::PROVISIONAL + offset),
+                    None => value.parse().ok(),
+                };
+                Some(number.unwrap_or_else(|| panic!("no number that this test can read: {line}")))
+            })
+            .collect();
+        numbers.sort_unstable();
+
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        for retired in RETIRED {
+            assert!(!numbers.contains(&retired), "{retired} is used again");
+        }
+        assert_eq!(numbers.len(), 57);
+        assert_eq!(numbers.first(), Some(&syscall::WRITE));
+        assert_eq!(numbers.last(), Some(&syscall::OBJECT_WAIT));
     }
 
     #[test]

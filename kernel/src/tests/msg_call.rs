@@ -131,7 +131,7 @@ fn park(p: &Proxy, blocked: Block) {
             Block::Page | Block::PageUntil(_) => is_waiting(p.slot()),
             Block::Input
             | Block::Until(_)
-            | Block::Process
+            | Block::Process { .. }
             | Block::Thread { .. }
             | Block::Device { .. }
             | Block::Word { .. } => state == ThreadState::Blocked(blocked),

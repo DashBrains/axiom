@@ -67,6 +67,7 @@ fn run(start: &Start) -> u64 {
         b"turns" => words::turns(),
         b"everyone" => words::everyone(),
         b"scopes" => words::scopes(),
+        b"conditions" => words::conditions(),
         b"uncontended" => locks::uncontended(),
         b"mutex" => locks::mutex(channel),
         b"condition" => locks::condition(),

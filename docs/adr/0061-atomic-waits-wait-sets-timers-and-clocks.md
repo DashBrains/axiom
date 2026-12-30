@@ -11,11 +11,12 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 
 | Part | State |
 | --- | --- |
-| Clocks 1 and 2, `clock_read`, `clock_info`, the offset with its range, and the deadlines of `channel_call`, `channel_wait`, `thread_wait`, and `device_wait` | Decided here and built, with the numbers 97 and 98 in ABI version 1.9. The runtime makes deadlines. |
+| Clocks 1 and 2, `clock_read`, `clock_info`, the offset with its range, and the deadlines of `channel_call`, `thread_wait`, and `device_wait` | Decided here and built, with the numbers 97 and 98 in ABI version 1.9. The runtime makes deadlines. |
 | [Waiting for a word](#waiting-for-a-word) | Decided here and built, with the numbers 99 and 100 in ABI version 1.10. The runtime has the two calls as functions. |
 | [Runtime locks and detached threads](#the-runtime) | Built. The heap and thread results use the mutex, and the shared address-space handle uses the one-time cell. |
+| `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
 | Everything else below, unless a row names other work | Decided here, not built |
-| The conditions of interrupts and devices | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built these objects |
+| The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
 | The conditions of jobs, domains, fault ports, and record queues | Later, with the work that builds each object |
 | The policy bit for the date, and the charge for entries | Later, with jobs and quotas in the Service boundary stage |
@@ -269,7 +270,15 @@ entry and looks at the domain again from time to time, until the work on revocat
 condition for it.
 
 `object_wait(handle, conditions, deadline)` waits for one object and returns the watched bits that
-hold. It replaces `channel_wait`.
+hold. It has replaced `channel_wait`, which watched up to eight channels. Until sets exist, no call
+waits for room on one channel and for something on another object at once. No program in the tree
+needs that.
+
+**Settled of a process has one definition in the kernel.** Today a process has settled once its last
+thread has stopped. The hold that says so also takes its rights from every end of a new channel in
+its handle table and wakes everyone. Ends in a queue that nobody can read any more go later. The ends
+of old channels, the other handles, and the memory go in the teardown, after the last handle to the
+process. When that work is [split](#when-a-process-ends), only this definition changes.
 
 The network device is polled. Until its driver leaves the kernel, it has the condition readable in a
 set. Each round looks at it once, and the thread parks until the next tick at most.
@@ -475,7 +484,7 @@ below the resolution makes the timer due at each tick.
 | --- | --- |
 | `wait_any` | Kept for 1.0 programs until the break, then removed. No program in the tree uses it after step 8. |
 | `wait` | Removed at the break, as ADR 0044 says. `object_wait` with settled, then `process_exit_info` |
-| `channel_wait` | Dropped with the step that builds `object_wait`. It is provisional, and its number is not used again. |
+| `channel_wait` | Gone. It was provisional. No call gets its number 73 again, and a call with it returns `InvalidArgument` like every unknown one. |
 | `channel_call`, `thread_wait`, `device_wait`, `interrupt_wait` | Stay, with a deadline. They return a reply, an exit, a state, and a count. |
 | `sleep`, `ticks`, `time` | Stay as ADR 0044 says |
 
@@ -569,7 +578,8 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
   `Revoked`, `WrongKind`, `AccessDenied`. `Revoked` comes with ADR 0049.
 - A `u32` argument does not fit 32 bits: `InvalidArgument`.
 - For `object_wait` and for the handle in a `SetEntry`, only a stale or dead handle comes first.
-  Then the rows below apply in their order, because the kind and the right depend on the conditions.
+  Then the rows below apply in their order, because the conditions decide which right is needed and
+  whether the kind supports them.
 - A record or an array is outside the range, not mapped, or without the access: `InvalidArgument`.
   One of its pages cannot be supplied: `PageUnavailable`.
 
@@ -588,8 +598,8 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
 | | Not private, and the word is not mapped, not writable, or in device memory | `InvalidArgument` |
 | | Nobody waits. | 0 |
 | `object_wait` | No condition, an unknown bit, or timer | `InvalidArgument` |
-| | The kind has none of these conditions, or it is an interrupt, a network device, or a wait set. | `WrongKind` |
-| | A condition that this kind does not have, or closed on an old channel | `Unsupported` |
+| | The kind has no conditions at all, or it is an interrupt, a network device, or a wait set. | `WrongKind` |
+| | The kind has conditions, but not all of those asked for, or closed on an old channel | `Unsupported` |
 | | The right for one of the conditions is missing. | `AccessDenied` |
 | | The caller's own thread | `InvalidArgument` |
 | | One holds. | The watched bits that hold, also if the deadline has passed |
@@ -668,7 +678,7 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 | Record | Change |
 | --- | --- |
 | [0044](0044-kernel-abi-version-and-entry-library.md) | Five calls join the closed list, and three open decisions are settled. The offset counts from clock 3, which equals the monotonic clock until system sleep exists. |
-| [0046](0046-handles-and-messages.md) | `channel_wait` and `WaitEntry` go. The timeout of `channel_call` is a deadline. One that has passed, 0 included, returns `TimedOut` without an effect. |
+| [0046](0046-handles-and-messages.md) | `channel_wait` and `WaitEntry` are gone. The timeout of `channel_call` is a deadline. One that has passed, 0 included, returns `TimedOut` without an effect. |
 | [0048](0048-jobs-and-quotas.md) | Policy bit 4. A device interrupt sets a bit outside its object. The limits in "Today" are the new ones. The limit of entries for one object has to be decided again. |
 | [0049](0049-revocation-domains.md) | The report of a dead entry is settled. `handle_replace` removes an entry silently. |
 | [0052](0052-service-lifecycle.md) | A service waits for the loss of a client with `object_wait` or a set, no longer with `channel_wait`. |
@@ -676,9 +686,6 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 | [0055](0055-x86-64-interrupts-and-acpi.md) | The periodic tick stays. TSC-deadline mode is not used. |
 | [0059](0059-threads-thread-local-storage-and-vector-state.md) | `thread_wait` takes a deadline. Threads can be detached. The peers see the end of a process in one hold as before, but they are woken in later ones, and `wait` returns after that. |
 | [0060](0060-device-access-from-user-space.md) | `device_wait` and `interrupt_wait` take deadlines. There is no acknowledge call. A device whose state changes also shows its interrupts as readable. |
-
-`docs/ARCHITECTURE.md`, `docs/DESIGN.md`, and the table of stack depths in `docs/DEVELOPMENT.md`
-name `channel_wait` and change with step 5.
 
 ## Alternatives
 
@@ -710,11 +717,11 @@ Every case passes after each step, and each step is right without the later ones
 | 2 | `atomic_wait`, `atomic_wake`, the case `futex` | 1 | new `objects/word.rs`, `objects/wait.rs`, `objects/mod.rs`, `address_space.rs`, `process/mod.rs`, `scheduler/`, `memory/mod.rs`, `arch/x86_64/paging.rs`, new `syscall/atomic.rs`, `syscall/mod.rs`, `memory.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/futex/`, `tools/test-serial.sh`, `tools/build-image.sh`, `tests/kernel/threadtest/` |
 | 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/`, `tests/futex/`, test-only hooks in `syscall/atomic.rs` and `scheduler/clock.rs` |
 | 4 | 256 handles, 1,024 objects, the limit under `/disk`. The heap in use with 1,024 objects is measured before step 6 relies on it. The end of a process in several holds is [step 2 of ADR 0063](0063-delegated-process-control.md#order-of-work), which says what this step keeps until then. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, tests that fill a table |
-| 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | `objects/wait.rs`, `objects/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `docs/` |
+| 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | new `syscall/object_wait.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `device.rs`, `messages.rs`, `process.rs`, `objects/wait.rs`, `objects/device.rs`, `ipc/mod.rs`, `process/mod.rs`, `scheduler/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `deadlines.rs`, `last_close.rs`, `msg_call.rs`, `futex/mappings.rs`, `devices/`, `tools/test-serial.sh`, `docs/` |
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists and the heap, new `objects/wait_set.rs`, `objects/wait.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `handles.rs`, `messages.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `tools/test-serial.sh`, a test program |
 | 7 | Timers in sets, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `scheduler/mod.rs`, `syscall/wait_set.rs`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
 | 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `tests/netd.rs`, `services.rs` |
-| 9 | Interrupts and devices in sets | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `devices/message_interrupts.rs`, `arch/x86_64/serial.rs`, `arch/x86_64/interrupts.rs`, `syscall/device.rs` |
+| 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `devices/message_interrupts.rs`, `arch/x86_64/serial.rs`, `arch/x86_64/interrupts.rs`, `syscall/device.rs` |
 
 Paths without a leading folder are in `kernel/src/`. The crate has no `unsafe` code and has host
 tests.
@@ -783,7 +790,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `stop`, with step 2 of ADR 0063 | A process with 256 channel ends is killed. The first hold walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |
 | `fat-write` | 100 files and 28 directories are open under `/disk`. An `open` that would create one more returns `OutOfMemory`, and there is no new file. A file elsewhere still opens. | A limit for files alone, or a check after the file was created |
 | `mem-negative` | Several address spaces fill the 1,024 objects, because one has only 256 ranges. | An object that one refusal leaves behind |
-| `msg`, `threads`, `stop` | `object_wait` with each condition of a channel, a process, and a thread, already true and becoming true, also after the peer has ended. The caller's own thread is refused. | One missing signal for each row of the table |
+| `msg`, `threads`, `stop`, `udev-reset` | `object_wait` with each condition of a channel, a process, a thread, and a device, already true and becoming true, also after the peer has ended. The caller's own thread is refused. `msg-negative` and `udev-negative` have the other rows of the failures. | One missing signal for each row of the table |
 | `waitset` | One set with 64 channels. Each gets a message in turn, and then all of them. Every key is reported. For one message the kernel counts the same number of checked entries with 8, 64, and 900 entries. | A limit below 64. A scan |
 | `waitset` | Three channels stay ready. With a count of 1, each is reported once in every three waits. With a count of 64, one wait returns exactly three events. | An entry that stays at the front, or one that is put back within the round |
 | `waitset` | A condition becomes true before the add, between the check and the park, and between the report and the re-arm. A thread is parked on an empty set, and an entry is added. | An add or a change that does not check |

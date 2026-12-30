@@ -208,7 +208,7 @@ impl Wait {
                 Block::Input
                 | Block::Until(_)
                 | Block::Message { .. }
-                | Block::Process
+                | Block::Process { .. }
                 | Block::Thread { .. }
                 | Block::Device { .. }
                 | Block::Word { .. },
@@ -269,7 +269,7 @@ pub(crate) fn until_gone(id: ObjectId) -> Result<(), CallError> {
         }
 
         wait.register(arena, (id, Event::Process));
-        Err(Pause::Park(Block::Process))
+        Err(Pause::Park(Block::Process { deadline: NEVER }))
     })
 }
 
