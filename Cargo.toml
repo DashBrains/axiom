@@ -114,6 +114,9 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 fallible_impl_from = "warn"
 large_stack_arrays = "warn"
+# `clippy.toml` lists the locks of `spin`. Only the kernel refuses them, at its
+# crate root, because its own lock has a rank.
+disallowed_types = "allow"
 
 # The crash tests of ext4 recover many thousand volumes. Level 1 makes them about
 # five times as fast, and level 3 takes 15 percent less time than that. Overflow

@@ -152,6 +152,15 @@ readonly x86_session_table=(
     'https-2|self|batch|peer|keep|qemu64|boot 2, without RDRAND: HTTPS refused, HTTP works'
     'route|self|batch|peer dns=192.0.2.80|fat|-|routing: netpeer is the router, with a host behind it'
     'ping|disk|ping|peer|fat-tls|-|ping, net, host, nc, and fetch through sh and the network service'
+    'smp-lock|self|lock|-|-|-|boot 1: locks in their order, what the CPU holds, and which code is a handler'
+    'smp-lock-2|self|lock|-|-|-|boot 2: a lock out of order panics with both names'
+    'smp-lock-3|self|lock|-|-|-|boot 3: so do two locks of one rank'
+    'smp-lock-4|self|lock|-|-|-|boot 4: a park with a lock panics'
+    'smp-lock-5|self|lock|-|-|-|boot 5: so does a switch'
+    'smp-lock-6|self|lock|-|-|-|boot 6: so does the return to a program'
+    'smp-lock-7|self|lock|-|-|-|boot 7: a lock in an interrupt handler panics'
+    'smp-lock-8|self|lock|-|-|-|boot 8: the same while the console is locked, with a whole report'
+    'smp-lock-9|self|lock|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -344,6 +353,7 @@ drive_guest() {
         shell) drive_shell ;;
         input) drive_input ;;
         apic) drive_apic ;;
+        lock) drive_lock ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
         persist) drive_session "${persist_steps[@]}" ;;
@@ -667,6 +677,16 @@ drive_input() {
 drive_apic() {
     wait_for_text "test apic: waiting for COM1" || return 0
     printf 'route\n' >&4
+}
+
+# The first boot of the case does step 1, and `CASE-N` does step N.
+drive_lock() {
+    local step=1
+    if [[ "$session" != "$case" ]]; then
+        step="${session##*-}"
+    fi
+    wait_for_text "test smp-lock: which step?" || return 0
+    printf '%s' "$step" >&4
 }
 
 # Waits until the transcript holds at least $2 copies of the fixed string
@@ -1001,6 +1021,26 @@ host_lists() {
     done
 }
 
+# Whether the images are release builds.
+is_release() {
+    [[ " ${build_args[*]+${build_args[*]}} " == *" --release "* ]]
+}
+
+# expect_lock_panic ERE: a debug kernel panics once with a message that matches,
+# and a release kernel, which has no checker, goes on.
+expect_lock_panic() {
+    if is_release; then
+        expect_status "$status_success"
+        expect_lines 'KERNEL PANIC' 0
+        expect_lines '^test smp-lock: went on$' 1
+    else
+        expect_status "$status_failure"
+        expect_lines 'KERNEL PANIC' 1
+        expect_lines "KERNEL PANIC at .+: $1\$" 1
+        expect_lines '^test smp-lock: went on$' 0
+    fi
+}
+
 check_case() {
     if [[ "$session" == framebuffer-boot ]]; then
         expect_status 0
@@ -1050,6 +1090,24 @@ check_case() {
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoAcpiRoot$' 1
             ;;
+        smp-lock)
+            expect_status "$status_success"
+            expect_lines '^test smp-lock: went on$' 1
+            # Only a debug kernel has the checker that the last two ask.
+            if is_release; then
+                expect_lines '^smp-lock: .* ok$' 2
+            else
+                expect_lines '^smp-lock: .* ok$' 4
+            fi
+            ;;
+        smp-lock-2) expect_lock_panic 'lock Memory asked for while this CPU holds Test \(A6\)' ;;
+        smp-lock-3) expect_lock_panic 'lock Scheduler asked for while this CPU holds Test \(A6\)' ;;
+        smp-lock-4) expect_lock_panic 'lock Test held at a park \(S2\)' ;;
+        smp-lock-5) expect_lock_panic 'lock Test held at a switch \(S2\)' ;;
+        smp-lock-6) expect_lock_panic 'lock Test held at the return to user mode \(S2\)' ;;
+        smp-lock-7) expect_lock_panic 'a handler asks for lock Test \(I3\)' ;;
+        smp-lock-8) expect_lock_panic 'a handler asks for lock Test while this CPU holds Console \(I3\)' ;;
+        smp-lock-9) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

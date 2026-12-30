@@ -39,7 +39,7 @@ linked_list_allocator = { version = "=0.10.6", default-features = false }
 shell-core = { path = "../system/shell/core" }
 vfs = { path = "../system/filesystem/vfs" }
 fat32 = { path = "../system/filesystem/fat32" }
-spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
+spin = { version = "=0.12.3", default-features = false, features = ["ticket_mutex", "use_ticket_mutex", "once"] }
 
 # Cargo #12108 blocks target-gating these dependencies in mixed builds.
 bootloader_api = "=0.11.17"
@@ -124,6 +124,7 @@ test-thread-program = ["user-page-hooks"]
 test-tls = ["user-page-hooks"]
 test-udev-reset = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-udev-negative = ["thread-hooks", "proxy-siblings", "device-hooks"]
+test-smp-lock = ["thread-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

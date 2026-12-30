@@ -155,7 +155,6 @@ pub(crate) mod stop {
     use abi::Rights;
     use abi::channel::FOREVER;
     use object_arena::ObjectId;
-    use spin::Mutex;
 
     use super::{AxiomError, Handle, Proxy, Vec};
     use crate::ipc::{self, calls};
@@ -164,13 +163,14 @@ pub(crate) mod stop {
         self, UserReturn,
         services::{self, Service},
     };
+    use crate::synchronization::{Lock, LockName};
 
     struct PendingEnd {
         caller: ObjectId,
         service: ObjectId,
     }
 
-    static PENDING: Mutex<Option<PendingEnd>> = Mutex::new(None);
+    static PENDING: Lock<Option<PendingEnd>> = Lock::new(LockName::Test, None);
 
     /// Ends the receiving service after this call queues its request.
     pub(in crate::tests) fn call(

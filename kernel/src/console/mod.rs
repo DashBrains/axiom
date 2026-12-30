@@ -13,11 +13,10 @@ pub(crate) mod shell;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use spin::Mutex;
-
 use crate::arch::serial::SerialPort;
+use crate::synchronization::{Lock, LockName};
 
-static CONSOLE: Mutex<Option<SerialPort>> = Mutex::new(None);
+static CONSOLE: Lock<Option<SerialPort>> = Lock::new(LockName::Console, None);
 
 /// Initializes the serial port. Later calls do nothing.
 pub(crate) fn init() {

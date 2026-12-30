@@ -23,12 +23,12 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
-use spin::Mutex;
 
 use crate::arch::SaveArea;
 use crate::arch::user::{self, UserEntry};
 use crate::objects::reaper;
 use crate::process::usermode;
+use crate::synchronization::{self, Lock, LockName};
 use crate::{arch, console};
 
 pub(crate) mod clock;
@@ -162,10 +162,13 @@ struct Scheduler {
     current: usize,
 }
 
-static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler {
-    slots: [FREE; THREADS],
-    current: KERNEL_THREAD,
-});
+static SCHEDULER: Lock<Scheduler> = Lock::new(
+    LockName::Scheduler,
+    Scheduler {
+        slots: [FREE; THREADS],
+        current: KERNEL_THREAD,
+    },
+);
 
 /// Saved kernel stack pointer of each thread that is not running.
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -453,6 +456,8 @@ pub(crate) fn is_marked() -> bool {
 /// unwound by then, so it holds nothing but its stack, which the reaper frees
 /// from the kernel thread (S4).
 pub(crate) fn stop_if_marked() {
+    synchronization::assert_no_lock("the return to user mode");
+
     let has_stopped = with_current(|slot| {
         let Some(end) = slot.mark else {
             return false;
@@ -487,6 +492,8 @@ pub(crate) fn yield_now() {
 /// masked, no input and no tick can come between this check and the switch.
 /// Interrupts are as they were on return (I8). The caller holds no lock (S2).
 pub(crate) fn park(block: Block) {
+    synchronization::assert_no_lock("a park");
+
     with_interrupts_masked(|| {
         let parks = with_current(|slot| {
             if slot.is_over(block) {
@@ -565,6 +572,8 @@ fn ready(slot: &mut Slot, index: usize) -> bool {
 /// choice takes the scheduler lock, and it is released before the switch
 /// (S2). The order of the steps is part of I7.
 fn switch_to_next() -> bool {
+    synchronization::assert_no_lock("a switch");
+
     let (from, to, has_stopped, process, root) = {
         let mut scheduler = SCHEDULER.lock();
         let from = scheduler.current;

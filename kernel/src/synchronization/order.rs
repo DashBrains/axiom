@@ -1,0 +1,58 @@
+//! The lock order (A6).
+
+/// Makes [`LockName`] with a rank for each name, so none can be without one.
+macro_rules! lock_order {
+    ($($(#[doc = $doc:literal])+ $(#[cfg($condition:meta)])? $name:ident: $rank:literal,)+) => {
+        /// Every lock of the kernel.
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) enum LockName {
+            $($(#[doc = $doc])+ $(#[cfg($condition)])? $name,)+
+        }
+
+        #[cfg(debug_assertions)]
+        impl LockName {
+            pub(super) const ALL: &[Self] = &[$($(#[cfg($condition)])? Self::$name,)+];
+
+            pub(super) const fn rank(self) -> u8 {
+                match self {
+                    $($(#[cfg($condition)])? Self::$name => $rank,)+
+                }
+            }
+        }
+    };
+}
+
+// The rank of each lock is ten times that of ADR 0062, where 41 and 42 are its
+// ranks 4a and 4b. A CPU takes a lock only if its rank is above those of all
+// locks that it holds, so it holds at most one of each rank.
+lock_order! {
+    /// `process::services::RUNNING`
+    Services: 10,
+    /// `objects::OBJECTS`, the kernel lock
+    Objects: 20,
+    /// `devices::registry::PCI`
+    Pci: 30,
+    /// `devices::net::NET`
+    Net: 40,
+    /// `filesystem::FS`
+    FileSystem: 41,
+    /// `devices::block::BLOCK`
+    Block: 42,
+    /// `memory::MEMORY`
+    Memory: 50,
+    /// `memory::heap::ALLOCATOR`
+    Heap: 60,
+    /// `scheduler::SCHEDULER`
+    Scheduler: 70,
+    /// `process::usermode::KERNEL_STACKS_USED`
+    KernelStacks: 70,
+    /// `objects::reaper::WORK`
+    Reaper: 70,
+    /// A lock that only test kernels have
+    #[cfg(feature = "qemu-test")]
+    Test: 70,
+    /// `console::CONSOLE`
+    Console: 80,
+    /// The boot text of `console::framebuffer::DISPLAY`
+    Screen: 80,
+}

@@ -1037,7 +1037,8 @@ pub(crate) fn delegate_into(
 /// The process created last and its entry registers. The thread that held them
 /// is gone when a case looks at them.
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-static LAST_CREATED: spin::Mutex<Option<(ObjectId, [u64; 6])>> = spin::Mutex::new(None);
+static LAST_CREATED: crate::synchronization::Lock<Option<(ObjectId, [u64; 6])>> =
+    crate::synchronization::Lock::new(crate::synchronization::LockName::Test, None);
 
 /// The kind and rights of each handle a child was started with, read from
 /// its entry registers, and how many handles its table holds (test
