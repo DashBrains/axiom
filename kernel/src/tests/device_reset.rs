@@ -17,6 +17,9 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+use core::sync::atomic::Ordering;
+
+use object_arena::ObjectId;
 use pci::{PageRefusal, PageRequest, Progress, ResetError};
 
 use super::checks::Checks;
@@ -25,8 +28,8 @@ use crate::arch;
 use crate::devices;
 use crate::devices::block::{self, SpareDisk, VIRTIO_BLK_MODERN, VIRTIO_VENDOR};
 use crate::devices::message_interrupts::{self as messages, Mode};
-use crate::devices::registry::{self, OwnerError, Refusal};
-use crate::devices::reset::{DeviceReset, StartError};
+use crate::devices::registry::{self, AssignError, OwnerError, Refusal};
+use crate::devices::reset::hooks::HIDE_CONFIRMATION;
 use crate::memory;
 use crate::scheduler::clock;
 
@@ -40,6 +43,56 @@ const LINE_AND_LATENCY: u8 = 0x0c;
 const BARS: [u8; 6] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24];
 const FIRST_CAPABILITY: u8 = 0x34;
 const CAP_EXPRESS: u8 = 0x10;
+
+/// Why a reset cannot start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartError {
+    /// The function does not exist, or it has an owner.
+    Owner(OwnerError),
+    /// The function has no reset that the kernel can confirm.
+    Unsupported,
+}
+
+/// The reset of an assigned function, driven by this case and not by the
+/// kernel thread. No device object belongs to it. The function is free again
+/// as soon as the reset has ended or is dropped.
+struct DeviceReset {
+    address: pci::Address,
+    end: Option<Progress>,
+}
+
+impl DeviceReset {
+    fn new(address: pci::Address) -> Result<Self, StartError> {
+        let nobody = ObjectId::from_raw(0);
+        registry::assign(address, || Ok(nobody)).map_err(|error| match error {
+            AssignError::Refused(Refusal::Owner(error)) => StartError::Owner(error),
+            AssignError::Refused(Refusal::Check(_)) => StartError::Unsupported,
+            AssignError::NoObject(error) => panic!("the case makes no object: {error:?}"),
+        })?;
+        Ok(Self { address, end: None })
+    }
+
+    fn step(&mut self) -> Result<Progress, OwnerError> {
+        if let Some(end) = self.end {
+            return Ok(end);
+        }
+
+        let progress = registry::step_reset(self.address).ok_or(OwnerError::NotClaimed)?;
+        if matches!(progress, Progress::Confirmed | Progress::Failed(_)) {
+            self.end = Some(progress);
+            registry::forget_assignment(self.address);
+        }
+        Ok(progress)
+    }
+}
+
+impl Drop for DeviceReset {
+    fn drop(&mut self) {
+        if self.end.is_none() {
+            registry::forget_assignment(self.address);
+        }
+    }
+}
 
 fn find(description: &str, matches: impl Fn(&pci::Function) -> bool) -> pci::Function {
     devices::functions().find(matches).expect(description)
@@ -302,11 +355,12 @@ fn failure(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
     };
     let page = registry::check_pages(address, request);
     let mut reset = DeviceReset::new(address).expect("a reset can start");
-    reset.hide_confirmation();
+    HIDE_CONFIRMATION.store(true, Ordering::Relaxed);
     let failed = Progress::Failed(ResetError::NotCleared);
 
     c.check("a reset without its confirmation has failed")
         .equals(finish(&mut reset).0, failed);
+    HIDE_CONFIRMATION.store(false, Ordering::Relaxed);
     c.check("more steps change nothing")
         .equals([reset.step(), reset.step()], [Ok(failed), Ok(failed)]);
     c.check("the device has lost its addresses").equals(

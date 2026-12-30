@@ -7,7 +7,7 @@ use pci::{
     Survey,
 };
 
-use super::registry::{self, Owner, OwnerError};
+use super::registry::{self, OwnerError};
 use crate::arch::{self, InterruptMessage, MessageInterrupt, MessageInterruptError};
 use crate::memory::MemoryError;
 use crate::memory::mmio::{self, MmioRange, MmioRegion};
@@ -125,10 +125,10 @@ impl DeviceInterrupt {
     /// A message already in flight may still arrive after masking returns.
     pub(crate) fn set_masked(&mut self, mask: Mask) -> Result<(), SetupError> {
         let result = match &mut self.source {
-            Source::Msi(msi) => registry::with_device(self.address, Owner::Kernel, |device| {
-                msi.set_masked(device.config, mask)
-            })
-            .map_err(SetupError::Owner)?,
+            Source::Msi(msi) => {
+                registry::with_device(self.address, |device| msi.set_masked(device.config, mask))
+                    .map_err(SetupError::Owner)?
+            }
             Source::Msix(MessageTable {
                 capability, table, ..
             }) => match mask {
@@ -153,13 +153,11 @@ impl DeviceInterrupt {
     }
 
     pub(crate) fn disable(mut self) -> Result<MessageInterrupt, SetupError> {
-        registry::with_device(self.address, Owner::Kernel, |device| {
-            match &mut self.source {
-                Source::Msi(msi) => msi.disable(device.config),
-                Source::Msix(MessageTable {
-                    capability, table, ..
-                }) => capability.disable(device.config, table),
-            }
+        registry::with_device(self.address, |device| match &mut self.source {
+            Source::Msi(msi) => msi.disable(device.config),
+            Source::Msix(MessageTable {
+                capability, table, ..
+            }) => capability.disable(device.config, table),
         })
         .map_err(SetupError::Owner)?;
 
@@ -172,7 +170,7 @@ impl DeviceInterrupt {
 /// and keeps them quiet until this returns successfully. On refusal, an
 /// endpoint's INTx and bus mastering stay off.
 pub(crate) fn enable(address: pci::Address, mode: Mode) -> Result<DeviceInterrupt, SetupError> {
-    registry::with_device(address, Owner::Kernel, |device| {
+    registry::with_device(address, |device| {
         let config = device.config;
         let capabilities =
             MessageCapabilities::quiet(config, device.survey.function).map_err(SetupError::Pci)?;
@@ -227,7 +225,7 @@ pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(address: pci::Address) {
 
     // EDU has no DMA request running. Write the opposite command bits so
     // the test can see whether a refusal changes each one.
-    let before = registry::with_device(address, Owner::Kernel, |device| {
+    let before = registry::with_device(address, |device| {
         let config = device.config;
         let bits = pci::command(config, address);
         pci::set_command(
@@ -243,7 +241,7 @@ pub(crate) fn verify_missing_msix_leaves_endpoint_quiet(address: pci::Address) {
         Err(SetupError::MissingCapability)
     ));
 
-    let after = registry::with_device(address, Owner::Kernel, |device| {
+    let after = registry::with_device(address, |device| {
         pci::command(device.config, address) & command_bits
     });
     assert_eq!(
@@ -261,7 +259,7 @@ pub(crate) fn map_test_registers(
 ) -> Result<MmioRegion, SetupError> {
     let address = function.address;
     registry::claim(address).map_err(SetupError::Owner)?;
-    registry::with_device(address, Owner::Kernel, |device| {
+    registry::with_device(address, |device| {
         let bar = device.survey.bars.get(0);
         let Ok(pci::Bar::Memory { base, size, .. }) = bar else {
             return Err(SetupError::Pci(MessageError::InvalidBarRegion));

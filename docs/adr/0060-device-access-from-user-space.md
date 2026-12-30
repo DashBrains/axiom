@@ -16,7 +16,8 @@ When the driver ends, the kernel stops and resets the device before the pinned m
 
 | Part | State |
 | --- | --- |
-| The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. No program can reach any of it yet. |
+| The registry with its owners, the checks of groups, pages, and ports, the ranges of the firmware tables, the steps of a confirmed reset | Decided here and built. The kernel's own drivers use the registry. |
+| The devices root and the device objects, `device_info`, `device_assign`, `device_wait`, the first reset, the stuck state and its second try, the last handle | Built. Only test images hand out the root, and no call uses a device yet. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | Translation, interrupt remapping, and the hardware fence | Later, with the IOMMU work |
 | Guards, and the charge for pinned memory | Later, with revocation domains and with jobs and quotas |
@@ -726,7 +727,7 @@ Every case passes after each step, and each step is right without the later ones
 | Step | Content | Needs | Files |
 | --- | --- | --- | --- |
 | 1 | The registry: owners, the cut scan, saved settings, BAR lengths, bridge BARs and ROMs, one mapping of each MSI-X table, memory ranges and port blocks of the firmware tables, the boot log lines. The pure parts, which are the steps of the reset and the checks of pages, ports, and groups, go into the `pci` crate, where they have host tests. The kernel only drives them. The kernel claims its disk and network card and does not reset them. The test machine gets disks behind root ports. No call. | | `system/device-manager/pci/`, `kernel/acpi-tables/`, new `kernel/src/devices/registry.rs` and `reset.rs`, `devices/mod.rs`, `block.rs`, `net.rs`, `virtio.rs`, `message_interrupts.rs`, `arch/mod.rs`, `arch/x86_64/interrupts.rs`, `interrupts/firmware.rs`, `arch/aarch64/mod.rs`, `tools/check-layout.sh`, `tools/test-serial.sh` |
-| 2a | Root and device objects, `device_info`, `device_assign`, `device_wait`, the first reset on the kernel thread, the stuck state and its second try, the last handle | 1 | `protocols/kernel-abi/`, `runtime/native/`, new `objects/device.rs`, `objects/mod.rs`, `reaper.rs`, `wait.rs`, new `syscall/device.rs`, `syscall/mod.rs`, `process/`, `scheduler/`, `boot/mod.rs`, `tests/` |
+| 2a | Root and device objects, `device_info`, `device_assign`, `device_wait`, the first reset on the kernel thread, the stuck state and its second try, the last handle | 1 | `protocols/kernel-abi/`, `runtime/native/`, new `objects/device.rs`, `objects/mod.rs`, `reaper.rs`, `wait.rs`, new `syscall/device.rs`, `syscall/mod.rs`, `process/`, `scheduler/`, `devices/`, `system/device-manager/pci/`, `tests/` |
 | 2b | `device_start`, `device_stop`, `device_config_read`, the teardown, bus mastering off at a restart. Decoding and bus mastering stay off. | 2a | `objects/device.rs`, `reaper.rs`, `process/mod.rs`, `syscall/device.rs`, `console/shell.rs`, `arch/x86_64/mod.rs` |
 | 3 | `device_memory`, uncached user mappings, their withdrawal. Decoding comes on. | 2b | `memory/`, `kernel/mapping-table/`, `objects/mod.rs`, `address_space.rs`, `arch/x86_64/paging.rs`, `syscall/memory.rs`, `user_memory.rs`, `device.rs` |
 | 4 | Interrupt objects, the mask, vectors in reuse. MSI-X and bus mastering come on. | 3 | `arch/x86_64/message_interrupts.rs`, `interrupts.rs`, `local_apic.rs`, `devices/message_interrupts.rs`, `objects/device.rs`, `wait.rs`, `scheduler/mod.rs`, `syscall/device.rs`, `system/device-manager/pci/` |
@@ -751,9 +752,10 @@ brings its tests.
 ## Tests and evidence
 
 Each case runs in debug and in release on QEMU's software emulation. The hooks exist only in test
-kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. For the ports, `udev-negative` has
-two of them, each behind its own root port and with `disable-legacy=off`, which gives an I/O BAR of
-128 ports.
+kernels. The disk is `virtio-blk-pci` behind `pcie-root-port`. `udev-reset` and
+`udev-negative` have two of them, each behind its own root port. The checks of ports need
+`disable-legacy=off` on both, which gives an I/O BAR of 128 ports. Until then only the second one has
+it.
 
 | Case | Check | Change that must fail it | What QEMU cannot show |
 | --- | --- | --- | --- |
@@ -770,7 +772,7 @@ two of them, each behind its own root port and with `disable-legacy=off`, which 
 | `udev-reset` | A hook hides the confirmation and clears the BARs. The device is stuck with its frames, `close` of the driver returns, and all handles go. After the hook ends, `device_assign` frees the frames and gives a working device. | A time limit taken for a confirmation, pins that only a handle can reach, or checks that read the device again | A device that fails |
 | `udev-reset` | A handle to the stuck object is kept. It reads stuck with its bytes, and ended with 0 from the second try on, also while a new driver runs. | The state or the bytes of the group on a device handle | |
 | `udev-reset` | The last handle goes while preparing, ready, stuck, and ended, and with a dropped message. `device_stop` while preparing. Each release returns before a reset ends, the trace shows one reset at a time, and the count of objects is as before. | A second reset, a teardown inside the release, or an object that stays | |
-| `udev-reset` | A hook keeps transactions pending for 1 s. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
+| `udev-reset` | A hook keeps transactions pending until the test ends it. Meanwhile 20 processes start and end. With no program running, the kernel counts a halt in each tick. | A kernel thread that waits inside a step, or a device that counts as work | |
 | `udev-reset` | The machine restarts while a driver runs. A hook reads the command register directly before, and bus mastering is off. | The step left out | A device that writes during the restart |
 | `udev-negative` | Each failure row, pairs where the first wins, and each limit. A hook makes the device refuse a value of `device_start` and of `interrupt_create`. | A row or a limit left out, or rows in another order | A BAR without an address, and a firmware table that cannot be read. The host tests cover them. |
 | `udev-negative` | The page of BAR 1 with the MSI-X table is refused, and so is the page after the last one of BAR 4. | No check in the call | The other pages. This table and its pending bits share one, and the firmware gives each BAR its own. The host tests cover them. |

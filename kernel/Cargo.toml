@@ -59,6 +59,8 @@ user-page-hooks = ["qemu-test"]
 thread-hooks = ["user-page-hooks"]
 # The syscall proxy can have several threads, each with calls of its own.
 proxy-siblings = ["user-page-hooks"]
+# Hooks in the reset of a device, and the kernel's driver on a spare disk.
+device-hooks = ["qemu-test"]
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
@@ -90,7 +92,7 @@ test-userland = ["qemu-test"]
 test-block = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-fat = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-disk = ["qemu-test"]
-test-device-reset = ["qemu-test"]
+test-device-reset = ["device-hooks"]
 test-fat-write = ["qemu-test", "virtio-blk/testing", "dep:mkdatadisk"]
 test-edit = ["qemu-test"]
 test-ipc = ["qemu-test", "dep:word-count"]
@@ -120,6 +122,8 @@ test-threads = ["thread-hooks", "proxy-siblings"]
 test-threads-negative = ["thread-hooks", "proxy-siblings"]
 test-thread-program = ["user-page-hooks"]
 test-tls = ["user-page-hooks"]
+test-udev-reset = ["thread-hooks", "proxy-siblings", "device-hooks"]
+test-udev-negative = ["thread-hooks", "proxy-siblings", "device-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

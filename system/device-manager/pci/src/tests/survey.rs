@@ -1,7 +1,7 @@
 //! The measurement of BARs and ROMs, and what a survey keeps.
 
 use super::*;
-use crate::survey::ResetMethod;
+use crate::survey::{HEADER_CARDBUS, ResetMethod};
 
 const BRIDGE: Address = Address {
     bus: 0,
@@ -495,6 +495,32 @@ fn cut_or_repeated_reset_capabilities_do_not_count() {
         }
         let function = probe(&mut config, addr(0, 3, 0)).unwrap();
         assert_eq!(Survey::take(&mut config, function).reset, None);
+    }
+}
+
+#[test]
+fn a_survey_has_the_revision_and_the_subsystem_of_an_endpoint() {
+    for (header_type, subsystem) in [
+        (0, (0x1af4, 0x1100)),
+        (1, (0, 0)),
+        (u32::from(HEADER_CARDBUS), (0, 0)),
+    ] {
+        let mut config = FakeConfig::default();
+        let endpoint = config.add(addr(0, 3, 0), ident(0x1af4, 0x1042, 0x01_00_00));
+        endpoint.regs[2] |= 0x5a;
+        endpoint.regs[3] = header_type << 16;
+        // For a bridge these are the upper bits of an address limit.
+        endpoint.regs[0x2c / 4] = 0x1100_1af4;
+
+        let function = probe(&mut config, addr(0, 3, 0)).unwrap();
+        let survey = Survey::take(&mut config, function);
+
+        assert_eq!(survey.function.revision, 0x5a);
+        assert_eq!(
+            (survey.subsystem.vendor, survey.subsystem.device),
+            subsystem,
+            "header type {header_type}"
+        );
     }
 }
 

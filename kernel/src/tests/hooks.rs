@@ -139,7 +139,8 @@ impl Space {
         feature = "test-user-copy",
         feature = "test-msg-negative",
         feature = "test-msg-call",
-        feature = "test-threads-negative"
+        feature = "test-threads-negative",
+        feature = "test-udev-negative"
     ))]
     pub(super) fn refuse(self) {
         with_objects(|arena, _| {
@@ -235,7 +236,12 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
 
 /// Lets everything run, the reaper too, until `done` holds. `false` if that takes
 /// too long.
-#[cfg(any(feature = "test-threads", feature = "test-threads-negative"))]
+#[cfg(any(
+    feature = "test-threads",
+    feature = "test-threads-negative",
+    feature = "test-udev-negative",
+    feature = "test-udev-reset"
+))]
 pub(super) fn settles(mut done: impl FnMut() -> bool) -> bool {
     let end = clock::ticks() + PATIENCE_TICKS;
     while !done() {
@@ -302,13 +308,15 @@ pub(super) fn registrations() -> u32 {
                     process.waiters.len()
                 }
                 Object::Thread(thread) => thread.waiters.len(),
+                Object::Device(device) => device.waiters.len(),
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
                 | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_)
-                | Object::NetDevice => 0,
+                | Object::NetDevice
+                | Object::DevicesRoot => 0,
             })
             .sum()
     })
@@ -347,13 +355,21 @@ pub(super) fn page_waits() -> usize {
 }
 
 /// Objects that take every free place in the arena and in the kernel's table.
-#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+#[cfg(any(
+    feature = "test-stop",
+    feature = "test-threads-negative",
+    feature = "test-udev-negative"
+))]
 pub(super) struct Fillers {
     handles: alloc::vec::Vec<abi::Handle>,
     ids: alloc::vec::Vec<ObjectId>,
 }
 
-#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+#[cfg(any(
+    feature = "test-stop",
+    feature = "test-threads-negative",
+    feature = "test-udev-negative"
+))]
 impl Fillers {
     pub(super) fn new() -> Self {
         let mut handles = alloc::vec::Vec::with_capacity(objects::CAPACITY);
@@ -373,7 +389,11 @@ impl Fillers {
     }
 }
 
-#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+#[cfg(any(
+    feature = "test-stop",
+    feature = "test-threads-negative",
+    feature = "test-udev-negative"
+))]
 impl Drop for Fillers {
     fn drop(&mut self) {
         for &handle in &self.handles {

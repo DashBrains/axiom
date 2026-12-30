@@ -36,6 +36,10 @@ pub(crate) use calibration::TICK_HZ;
 pub(crate) use interrupts::{firmware_ranges, start_interrupts};
 pub(crate) use vector::SaveArea;
 
+/// The accesses of devices see the caches of the CPU, so memory that a device
+/// reads or writes needs no maintenance.
+pub(crate) const HAS_COHERENT_DEVICES: bool = true;
+
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
 /// interrupts disabled, and enables x87 and SSE for programs. Call once, early
 /// in boot.

@@ -313,10 +313,10 @@ pub(crate) fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), B
 
 /// The kernel's driver on a disk beside the one that it uses (test kernels).
 /// Its memory stays allocated.
-#[cfg(feature = "test-device-reset")]
+#[cfg(feature = "device-hooks")]
 pub(crate) struct SpareDisk(Block);
 
-#[cfg(feature = "test-device-reset")]
+#[cfg(feature = "device-hooks")]
 impl SpareDisk {
     pub(crate) fn bind(address: pci::Address) -> Result<Self, BlockError> {
         bind(address).map(Self)

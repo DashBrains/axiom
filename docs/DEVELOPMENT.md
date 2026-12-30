@@ -144,6 +144,18 @@ machine, and the kernel still binds the first modern disk on bus 0. A hook hides
 the confirmation of one reset. `cargo test -p pci` runs the same steps against a
 made-up device and clock, and holds the tests of every check.
 
+### Device access cases
+
+Run `tools/test-serial.sh udev-reset udev-negative` to exercise the calls for devices
+through ring 3. Both cases have the two disks of `device-reset`.
+`udev-negative` also has a VirtIO entropy device that says it is one of several
+functions. It could be reset, so only its group keeps it from being assigned. The feature
+`device-hooks` adds three switches to the reset. One stops all steps, so a test can look
+at a device that is being prepared. One hides the confirmation. One keeps transactions
+pending and stops the clock of the reset, so the wait lasts as long as the test needs.
+No check depends on the speed of the host. The runner also counts the log lines about
+devices that are assigned or stuck.
+
 ### ARM64 boot cases
 
 ```sh

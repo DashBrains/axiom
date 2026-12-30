@@ -21,6 +21,10 @@
 //! form a tree ([`link`]), and marked threads and the reaper wait for nobody, so
 //! the waits have no circle.
 //!
+//! **Devices.** Each turn ends with one step for every device that is being
+//! reset ([`device::run`]). So a long teardown does not hold up a device, and a
+//! slow device does not hold up the end of a process.
+//!
 //! Nothing here allocates or needs a free slot of any table.
 
 use object_arena::ObjectId;
@@ -28,7 +32,7 @@ use spin::Mutex;
 
 use super::{
     HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released, arena_error,
-    drop_reference, release_in, release_object, with_objects,
+    device, drop_reference, release_in, release_object, with_objects,
 };
 use crate::ipc::{self, Endpoint};
 use crate::process::usermode;
@@ -64,23 +68,25 @@ static WORK: Mutex<Work> = Mutex::new(Work {
     channels: [None; PROCESS_HANDLES],
 });
 
-/// Whether the reaper has a step to do.
+/// Whether the reaper or a device has a step to do.
 pub(crate) fn has_work() -> bool {
     let has_teardown = {
         let work = WORK.lock();
         work.first.is_some() || work.channels.iter().any(Option::is_some)
     };
-    has_teardown || scheduler::has_stopped_thread()
+    has_teardown || scheduler::has_stopped_thread() || device::has_work()
 }
 
 /// Runs steps until none is left, or until the tick count has changed between
 /// two of them, so that a long teardown lets the user threads run. One step can
 /// take longer than a tick: the last release of a changed file writes it to the
-/// disk, and an address space frees its page tables and all its mappings. For the
-/// kernel thread, with no lock held.
+/// disk, and an address space frees its page tables and all its mappings. Then
+/// every device gets one step. For the kernel thread, with no lock held.
 pub(crate) fn run() {
     let start = clock::ticks();
     while step() && clock::ticks() == start {}
+
+    device::run();
 }
 
 /// Runs the reaper and the user threads until the process `id`, which has lost

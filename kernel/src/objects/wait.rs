@@ -76,6 +76,8 @@ pub(crate) enum Event {
     Process,
     /// A thread stopped.
     Thread,
+    /// The reset of a device ended.
+    Device,
 }
 
 /// The wait of the running thread: where it is registered.
@@ -157,7 +159,8 @@ impl Wait {
                 | Block::Until(_)
                 | Block::Message { .. }
                 | Block::Process
-                | Block::Thread { .. },
+                | Block::Thread { .. }
+                | Block::Device { .. },
             )
             | None => None,
         };
@@ -181,6 +184,7 @@ fn waiters(arena: &mut ObjectArena, object: ObjectId, event: Event) -> Option<&m
             Some(&mut process.waiters)
         }
         (Object::Thread(thread), Event::Thread) => Some(&mut thread.waiters),
+        (Object::Device(device), Event::Device) => Some(&mut device.waiters),
         _ => None,
     }
 }

@@ -745,7 +745,9 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
         | ObjectKind::MemoryRegion
         | ObjectKind::File
         | ObjectKind::Directory
-        | ObjectKind::NetDevice => Ok(()),
+        | ObjectKind::NetDevice
+        | ObjectKind::DevicesRoot
+        | ObjectKind::Device => Ok(()),
         ObjectKind::Task | ObjectKind::Process | ObjectKind::Thread | ObjectKind::AddressSpace => {
             Err(AxiomError::Unsupported)
         }
