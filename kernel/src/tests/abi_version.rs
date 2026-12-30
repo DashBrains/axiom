@@ -1,0 +1,223 @@
+//! `test-abi-version`: which programs `spawn` accepts by their ABI version
+//! note (ADR 0044), from ring 3 through the syscall proxy.
+//!
+//! Each program is the boot archive's `hello` with its note patched in a file.
+//!
+//! - **Served:** a program for this kernel's version, one for 1.0, and one
+//!   without a note, as released programs are.
+//! - **Refused:** any other version is `AbiMismatch`, and the console names
+//!   both versions. A damaged or duplicate note is `InvalidImage`. Neither
+//!   leaves anything behind.
+//! - **Calls:** the proxy is a 1.0 program, so a provisional call is
+//!   `InvalidArgument` for it.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "a QEMU test case fails by panicking"
+)]
+
+use abi::process::ExitStatus;
+use abi::version::{self, Version};
+use abi::{AxiomError, Handle, Rights, fs, syscall};
+use alloc::vec::Vec;
+
+use crate::objects;
+use crate::process::{self, ProgramImage, loader};
+use crate::tests::checks::Checks;
+use crate::tests::counts;
+use crate::tests::proxy::{DATA, Proxy};
+
+const PT_NULL: u32 = 0;
+const PT_NOTE: u32 = 4;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+/// Sizes and offsets in an ELF64 image.
+const PROGRAM_HEADERS: usize = 64;
+const PROGRAM_HEADER_SIZE: usize = 56;
+const SEGMENT_OFFSET: usize = 8;
+/// Offsets in the ABI note.
+const NOTE_VERSION: usize = 20;
+const NOTE_FLAGS: usize = 24;
+
+/// Where the patched programs are stored, beneath the root.
+const PROGRAM: &str = "patched";
+
+/// `hello`, with the places a test patches.
+struct Hello {
+    image: Vec<u8>,
+    /// Where the `PT_NOTE` program header starts.
+    note_header: usize,
+    /// Where the `PT_GNU_STACK` program header starts.
+    stack_header: usize,
+    /// Where the ABI note starts.
+    note: usize,
+}
+
+impl Hello {
+    fn new() -> Self {
+        let image = loader::boot_program("hello")
+            .expect("hello in the boot archive")
+            .to_vec();
+        let header = |kind: u32| {
+            (PROGRAM_HEADERS..)
+                .step_by(PROGRAM_HEADER_SIZE)
+                .take(16)
+                .find(|&at| image[at..at + 4] == kind.to_le_bytes())
+                .expect("the program header")
+        };
+        let (note_header, stack_header) = (header(PT_NOTE), header(PT_GNU_STACK));
+        let offset = note_header + SEGMENT_OFFSET;
+        let note = u32::from_le_bytes(image[offset..offset + 4].try_into().expect("four bytes"));
+        let note = usize::try_from(note).expect("a small file offset");
+
+        Self {
+            image,
+            note_header,
+            stack_header,
+            note,
+        }
+    }
+
+    fn patched(&self, at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut image = self.image.clone();
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+        image
+    }
+
+    fn for_version(&self, version: Version) -> Vec<u8> {
+        let [major, minor] = [version.major, version.minor].map(u16::to_le_bytes);
+        self.patched(
+            self.note + NOTE_VERSION,
+            &[major[0], major[1], minor[0], minor[1]],
+        )
+    }
+
+    fn without_note(&self) -> Vec<u8> {
+        self.patched(self.note_header, &PT_NULL.to_le_bytes())
+    }
+
+    fn with_flags(&self) -> Vec<u8> {
+        self.patched(self.note + NOTE_FLAGS, &[1])
+    }
+
+    /// The note, reached through two `PT_NOTE` headers.
+    fn with_duplicate(&self) -> Vec<u8> {
+        let header = &self.image[self.note_header..][..PROGRAM_HEADER_SIZE];
+        self.patched(self.stack_header, header)
+    }
+}
+
+/// The proxy, and the handles it starts programs with.
+struct Bench {
+    proxy: Proxy,
+    root: Handle,
+    console: Handle,
+}
+
+impl Bench {
+    /// Stores `image` in a file, starts it, and returns how it ended.
+    fn run(&mut self, image: &[u8]) -> Result<ExitStatus, AxiomError> {
+        let flags = u64::from((Rights::READ | Rights::WRITE).bits()) | fs::CREATE | fs::TRUNCATE;
+        let file = self.proxy.open(self.root, PROGRAM, flags).expect("create");
+        for chunk in image.chunks(crate::tests::to_usize(syscall::MAX_WRITE_LEN)) {
+            self.proxy.write_file(file, DATA, chunk).expect("write");
+        }
+
+        let child = self
+            .proxy
+            .spawn(file, &[(self.console, Rights::WRITE)], b"");
+        self.proxy.close(file).expect("close");
+        let child = child?;
+        let status = self.proxy.wait(child);
+        self.proxy.close(child).expect("close");
+        status
+    }
+}
+
+pub(super) fn run() {
+    let boot = objects::boot_handles().expect("boot handles");
+    let baseline = counts();
+    let mut c = Checks::new("abi-version");
+
+    let (proxy, handles) = Proxy::new(&[
+        (boot.root, Rights::READ | Rights::WRITE),
+        (boot.console, Rights::WRITE | Rights::DUPLICATE),
+    ]);
+    let mut b = Bench {
+        proxy,
+        root: handles[0],
+        console: handles[1],
+    };
+    let hello = Hello::new();
+    let exited = Ok(ExitStatus::Exited(42));
+
+    c.check("a program for this version runs")
+        .equals(b.run(&hello.image), exited);
+    c.check("its note names this version")
+        .equals(hello.for_version(version::CURRENT) == hello.image, true);
+    c.check("a program for 1.0 runs")
+        .equals(b.run(&hello.for_version(version::LEGACY)), exited);
+    c.check("a program without a note runs")
+        .equals(b.run(&hello.without_note()), exited);
+
+    let of = |image: &[u8]| {
+        let process = process::spawn(ProgramImage::Elf(image), &[]).expect("spawn");
+        let version = process::program_version(process);
+        process::close(process).expect("close");
+        version
+    };
+    c.check("a process keeps the version of its note")
+        .equals(of(&hello.image), Ok(version::CURRENT));
+    c.check("a 1.0 program stays one")
+        .equals(of(&hello.for_version(version::LEGACY)), Ok(version::LEGACY));
+    c.check("and so is a program without a note")
+        .equals(of(&hello.without_note()), Ok(version::LEGACY));
+
+    let running = counts();
+    let Version { major, minor } = version::CURRENT;
+    for (name, refused) in [
+        (
+            "a later provisional version is AbiMismatch",
+            Version::new(major, minor + 1),
+        ),
+        ("so is the next major version", Version::new(major + 1, 0)),
+        (
+            "with this minor version too",
+            Version::new(major + 1, minor),
+        ),
+        ("and major version 0", Version::new(0, minor)),
+    ] {
+        c.check(name).equals(
+            b.run(&hello.for_version(refused)),
+            Err(AxiomError::AbiMismatch),
+        );
+    }
+    c.check("a damaged note is InvalidImage")
+        .equals(b.run(&hello.with_flags()), Err(AxiomError::InvalidImage));
+    c.check("a duplicate note is InvalidImage").equals(
+        b.run(&hello.with_duplicate()),
+        Err(AxiomError::InvalidImage),
+    );
+    c.check("no refusal left anything behind")
+        .equals(counts(), running);
+
+    for (name, number) in [
+        (
+            "the first provisional call number is InvalidArgument",
+            syscall::PROVISIONAL,
+        ),
+        ("so is the one after it", syscall::PROVISIONAL + 1),
+        ("and the last", u64::MAX),
+    ] {
+        c.check(name).equals(
+            b.proxy.call(number, [0; 5]),
+            Err(AxiomError::InvalidArgument),
+        );
+    }
+
+    b.proxy.unlink(b.root, PROGRAM).expect("unlink");
+    drop(b);
+    c.check("every count is back at its baseline")
+        .equals(counts(), baseline);
+    c.finish();
+}

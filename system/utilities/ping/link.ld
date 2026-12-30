@@ -10,10 +10,12 @@ SECTIONS
   .text : ALIGN(4096) { *(.text .text.*) }
 
   . = ALIGN(4096);
-  .rodata : ALIGN(4096) { *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) }
+  .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+  /* The ABI version note (ADR 0044). Every other note is discarded. */
+  .note.axiom : ALIGN(4) { KEEP(*(.note.axiom)) }
 
   . = ALIGN(4096);
-  .data : ALIGN(4096) { *(.data .data.*) *(.got .got.*) }
+  .data : ALIGN(4096) { *(.data.rel.ro .data.rel.ro.*) *(.data .data.*) *(.got .got.*) }
   .bss : { *(.bss .bss.*) *(COMMON) }
 
   /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }

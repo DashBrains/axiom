@@ -6,23 +6,27 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use abi::memory::Permissions;
+#[cfg(feature = "qemu-test")]
+use abi::version::Version;
 use abi::{AxiomError, user};
 #[cfg(feature = "qemu-test")]
 use abi::{Handle, Rights};
 #[cfg(feature = "qemu-test")]
 use handle_table::Access;
+use object_arena::ObjectId;
 
+use crate::arch::paging::KERNEL_MANAGED_START;
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
-use crate::arch::paging::{KERNEL_MANAGED_START, UserPage};
 #[cfg(feature = "qemu-test")]
 use crate::arch::testing::programs::{self, Program};
 #[cfg(feature = "qemu-test")]
 use crate::console;
-use crate::memory::frame::FRAME_BYTES;
-use crate::memory::{self, UserMapping};
+use crate::memory::{self, Pages};
 #[cfg(feature = "qemu-test")]
 use crate::objects;
+use crate::objects::address_space;
 #[cfg(feature = "qemu-test")]
 use crate::process::UserReturn;
 #[cfg(feature = "qemu-test")]
@@ -108,53 +112,36 @@ pub(crate) fn kernel_stacks_in_use() -> u32 {
 }
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the
-/// address space `root`, leaving the page below it unmapped as a guard (U2),
+/// address space `space`, and reserves the page below it as a guard (U2),
 /// with `args` copied to its top. Returns the arguments' address, which is
 /// 16-byte aligned and is also the initial stack pointer.
-pub(crate) fn map_stack(root: u64, args: &[u8]) -> Result<u64, AxiomError> {
+pub(crate) fn map_stack(space: ObjectId, args: &[u8]) -> Result<u64, AxiomError> {
     if args.len() > abi::process::MAX_ARGS {
         return Err(AxiomError::InvalidArgument);
     }
 
-    let reserved = args.len().next_multiple_of(16);
-    let address = STACK_TOP - reserved as u64;
-    for page in 1..=STACK_PAGES {
-        let mapping = UserMapping {
-            root,
-            virt: STACK_TOP - page * user::PAGE_SIZE,
-            kind: UserPage::Data,
-        };
-        memory::map_user_page(mapping, |bytes| {
-            if page == 1 {
-                let offset = FRAME_BYTES - reserved;
-                if let Some(slot) = bytes.get_mut(offset..offset + args.len()) {
-                    slot.copy_from_slice(args);
-                }
-            }
-        })?;
-    }
+    let (guard, _) = STACK_REGION;
+    let bottom = guard + user::PAGE_SIZE;
+    let address = STACK_TOP - args.len().next_multiple_of(16) as u64;
+    let mut pages = Pages::new(STACK_PAGES)?;
+    pages
+        .write(address - bottom, args)
+        .ok_or(AxiomError::InvalidArgument)?;
 
+    address_space::reserve_page(space, guard)?;
+    address_space::map_new_object(space, bottom, Permissions::READ_WRITE, pages)?;
     Ok(address)
 }
 
 /// Maps the embedded test-program image at `CODE_BASE` (test kernels only)
 /// and returns the default entry point.
 #[cfg(feature = "qemu-test")]
-pub(crate) fn map_embedded(root: u64) -> Result<u64, AxiomError> {
-    let image = programs::image();
-    if image.len() as u64 > user::PAGE_SIZE {
-        return Err(AxiomError::InvalidArgument);
-    }
-    let mapping = UserMapping {
-        root,
-        virt: CODE_BASE,
-        kind: UserPage::Code,
-    };
-    memory::map_user_page(mapping, |bytes| {
-        if let Some(code) = bytes.get_mut(..image.len()) {
-            code.copy_from_slice(image);
-        }
-    })?;
+pub(crate) fn map_embedded(space: ObjectId) -> Result<u64, AxiomError> {
+    let mut pages = Pages::new(1)?;
+    pages
+        .write(0, programs::image())
+        .ok_or(AxiomError::InvalidArgument)?;
+    address_space::map_new_object(space, CODE_BASE, Permissions::READ_EXECUTE, pages)?;
     Ok(CODE_BASE + programs::offset(Program::Hello))
 }
 
@@ -180,6 +167,12 @@ impl UserContext {
         Ok(Self::from_process(process))
     }
 
+    /// Makes the process one whose program was built for `version`. Without
+    /// this it is a 1.0 program.
+    pub(crate) fn set_version(&mut self, version: Version) -> Result<(), AxiomError> {
+        process::set_version(self.process, version)
+    }
+
     /// Delegates the kernel console into the process with `rights`.
     pub(crate) fn delegate_console(&mut self, rights: Rights) -> Result<Handle, AxiomError> {
         let console = objects::boot_handles().ok_or(AxiomError::Busy)?.console;
@@ -190,7 +183,8 @@ impl UserContext {
     #[cfg(any(
         feature = "test-spawn",
         feature = "test-ipc",
-        feature = "test-services"
+        feature = "test-services",
+        feature = "user-page-hooks"
     ))]
     pub(crate) fn handle(&self) -> Handle {
         self.process
@@ -254,6 +248,18 @@ impl UserContext {
     pub(crate) fn user_access(&self, virt: u64) -> Option<UserAccess> {
         let root = process::address_space_root(self.process).ok()?;
         memory::user_access(root, virt)
+    }
+
+    /// The process's address space object.
+    #[cfg(feature = "user-page-hooks")]
+    pub(crate) fn space(&self) -> Result<ObjectId, AxiomError> {
+        process::address_space_object(self.process)
+    }
+
+    /// Maps `pages` at `start` as a new memory object, readable and writable.
+    pub(crate) fn map(&self, start: u64, pages: Pages) -> Result<(), AxiomError> {
+        let space = process::address_space_object(self.process)?;
+        address_space::map_new_object(space, start, Permissions::READ_WRITE, pages)
     }
 
     /// Root of this process's address space.

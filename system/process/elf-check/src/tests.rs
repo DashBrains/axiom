@@ -1,16 +1,22 @@
 use super::*;
 
+mod notes;
+
 const WINDOW_START: u64 = 0x0000_0080_0000_0000;
 const WINDOW_END: u64 = 0x0000_0080_4000_0000;
 const BASE: u64 = WINDOW_START + 0x1000_0000;
 /// A stack at 8 MiB into the window with one guard page below 4 pages.
 const RESERVED: [(u64, u64); 1] = [(WINDOW_START + 0x7F_B000, WINDOW_START + 0x80_0000)];
 const POLICY: Policy<'static> = Policy {
+    kernel_abi: KERNEL_ABI,
     window_start: WINDOW_START,
     window_end: WINDOW_END,
     reserved: &RESERVED,
     max_pages: 64,
 };
+
+/// The kernel version these tests load for.
+const KERNEL_ABI: Version = Version::new(1, 3);
 
 const PT_NULL: u32 = 0;
 const PF_R: u32 = 4;
@@ -163,7 +169,6 @@ fn valid_image_yields_a_load_plan() {
 fn non_load_headers_are_ignored() {
     let mut segments = valid_segments();
     segments.push(other(PT_NULL));
-    segments.push(other(4)); // PT_NOTE
     segments.push(other(0x6474_e551)); // PT_GNU_STACK
     segments.push(other(0x6474_e552)); // PT_GNU_RELRO
     assert_eq!(with_segments(segments).unwrap().segments().count(), 3);
@@ -348,7 +353,7 @@ fn a_segment_in_the_last_page_of_the_address_space_is_rejected() {
         window_start: 0,
         window_end: u64::MAX,
         reserved: &[],
-        max_pages: 64,
+        ..POLICY
     };
     let vaddr = u64::MAX - 0xfff;
     let text = load(RX, 0x1000, vaddr).sized(0x100, 0x800);

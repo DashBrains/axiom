@@ -298,6 +298,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `user` | A ring-3 program writes through `int 0x80` and exits 7; timer ticks are taken in ring 3; the kernel stays responsive | 33 |
 | `elf` | `hello` from the boot archive is validated, mapped W^X (checked page by page), run twice (exit 42), and the kernel stays responsive | 33 |
 | `elf-malformed` | Six corrupted copies of the real image (bad magic, truncated headers, W+X, outside the window, non-executable entry, `ET_DYN`) are rejected before anything is mapped; three malformed archives install nothing, and a malformed program inside a valid archive is skipped | 33 |
+| `abi-version` | 18 checks on `spawn` and the ABI version note, from ring 3, with patched copies of `hello`: this kernel's version, a 1.0 note, and no note run; a later provisional version, the next major version, and major version 0 are `AbiMismatch`, and the console names both versions; a note with flags and a second note are `InvalidImage`; the provisional call numbers are `InvalidArgument` for a program of version 1.0; a refused program creates nothing | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
 | `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; SSE → #UD and x87 → #NM contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
@@ -326,6 +327,9 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `services` | 48 checks: `wait_any` (readiness by message or peer death, nothing taken, polling and timeouts, refused sets, a blocked waiter off the CPU until another process sends); endpoints sent in messages, every transfer rule's refusal (including the cycle), queued endpoints destroyed once no handle reaches them, and a two-level release chain; the boot service with concurrent clients, version and direction refusals, a killed client, a client that stops reading, connects that send a file, an unreadable endpoint, or both ends of one channel, the connection limit, `wc` reaching it with no thread to start its own, its stop waking its clients, and `wc` starting a private service after it stops; counts at baseline | 33 |
 | `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
+| `user-copy` | 162 checks on what a call does when a page of its buffer is absent, leaves, or changes, from ring 3 and against `netpeer`: every kind of call with a buffer waits, shows no effect meanwhile, and then completes once; a page that cannot be supplied is `PageUnavailable`, and a passed deadline `TimedOut`; an unmap, a protect, or a closed handle during the wait ends the call with its error; an arrival between the check and the sleep is not lost; grant records are read once; a file call checks its handle and output again after the disk work; the kernel never uses a user address and marks the pages it writes; a waiter killed before or after its disk work leaves nothing; the first outcome of a wait stays, and no wake moves a deadline; a call goes on with interrupts enabled after a wait; counts at baseline | 33 |
+| `mem-objects` | 74 checks on memory objects and the mappings of a program, from ring 3: zeroed objects of a fixed size; mappings at chosen and fixed addresses, of parts, and twice of one page; a mapping outlives its handle, and the last one frees the frames; unmaps in the middle and over several ranges; reservations; the access that each permission gives to a page, which a call obeys too; a fault on an unmapped page that was just in use; calls that wait for a range in an unfinished change; more than 1,024 freed frames come back; a program killed while an object is cleared, or in the middle of a map or an unmap, leaves nothing | 33 |
+| `mem-negative` | 133 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a memory object stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
 
 The `fat-write`, `persist`, and `editor` cases boot more than once against
 one data disk, which is never rebuilt between their boots (logs
@@ -373,8 +377,9 @@ the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/c
 `tools/test-serial.sh`.
 
 Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
-25 s, `miri` about 6 min, `qemu` about 5 min (41 cases), and `tools/ci.sh
-all` about 11 min. From a cold cache in the Ubuntu 24.04 container on the
+25 s, `miri` about 6 min, `qemu` about 5 min, and `tools/ci.sh all` about
+11 min. These times are from 45 QEMU cases. `qemu` now runs 51 x86-64 cases
+and 3 ARM64 cases. From a cold cache in the Ubuntu 24.04 container on the
 same machine, `tools/ci.sh all` takes about 12 min.
 
 ## Continuous integration and releases
@@ -431,9 +436,9 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   boot-handoff/             loader-to-kernel record
   acpi-tables/              no_std ACPI table validation and decoding (host-tested)
   src/boot/                 boot data and initialization order
-  src/memory/               frames, kernel paging, heap
+  src/memory/               frames, pages of memory objects, kernel paging, heap
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
-  src/objects/              object arena, kernel handles, object lifetimes
+  src/objects/              object arena, kernel handles, object lifetimes, address spaces
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/ipc/                  channel endpoints: pairs, queued handles, waiter wakeups
   src/process/              processes, user layout, ring-0 stacks, program loading, boot services
@@ -443,6 +448,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/tests/                QEMU test cases (test images only)
   handle-table/             no_std bounded handle table with generation/kind/rights checks (host-tested)
   object-arena/             no_std reference-counted object arena (host-tested)
+  mapping-table/            no_std table of the ranges of an address space (host-tested)
   message-queue/            no_std bounded message queue for channel endpoints (host-tested)
   cmos-rtc/                 no_std CMOS clock reading and strict decoding (host-tested)
 protocols/kernel-abi/       no_std kernel ABI: handles, rights, kinds, errors, syscalls, records (host-tested)
@@ -461,7 +467,7 @@ system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and
 system/networking/http/     no_std HTTP/1.1 client: URLs, the request, an incremental bounded response parser (host-tested)
 system/networking/tls/      no_std TLS 1.3 client: embedded-tls, certificates checked by rustls-webpki, P-256, P-384, and RSA, trust anchors (host-tested)
 system/networking/netd/     the network service (package user-netd)
-system/process/elf-check/   no_std validation of static ELF64 x86_64 executables (host-tested)
+system/process/elf-check/   no_std validation of static ELF64 x86_64 executables and their ABI version note (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
 system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
 system/shell/sh/            the user shell (package user-sh)

@@ -1,6 +1,6 @@
 //! Ring-3 support: user entry frames, thread context switches, the
-//! `int 0x80` entry stub, user copies, and contained user faults (invariants
-//! U4, U8, S1–S6).
+//! `int 0x80` entry stub, and contained user faults (invariants U4, U8,
+//! S1–S6).
 //!
 //! Every thread has its own ring-0 stack. `switch_context` saves the current
 //! kernel context (callee-saved registers and `RFLAGS`) on the current stack,
@@ -14,7 +14,6 @@ use core::arch::naked_asm;
 use abi::AxiomError;
 use abi::user;
 use x86_64::VirtAddr;
-use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use super::gdt;
 use crate::arch::FaultClass;
@@ -249,70 +248,6 @@ pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) -> ! {
         address: site.address,
         error: site.error,
     }))
-}
-
-/// Runs `copy` with supervisor access to user memory allowed. With SMAP
-/// enabled, `stac`/`clac` open and close the window; without it, user memory
-/// is always accessible.
-fn with_user_access(copy: impl FnOnce()) {
-    if !smap_enabled() {
-        copy();
-        return;
-    }
-
-    // SAFETY: `stac` only sets RFLAGS.AC, and exists because SMAP is enabled.
-    unsafe { core::arch::asm!("stac", options(nomem, nostack)) };
-
-    // `copy` touches only validated user memory (callers' contract).
-    copy();
-
-    // SAFETY: `clac` only clears RFLAGS.AC, and exists because SMAP is
-    // enabled.
-    unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
-}
-
-fn smap_enabled() -> bool {
-    Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION)
-}
-
-/// Copies validated user memory into `destination`.
-///
-/// # Safety
-///
-/// `[source, source + destination.len())` must lie in the user window and be
-/// mapped user-readable in the active address space, and stay mapped for the
-/// duration (U6, U7).
-pub(crate) unsafe fn copy_from_user(source: u64, destination: &mut [u8]) {
-    // A validated user address is below the canonical hole, so truncation
-    // keeps it unchanged.
-    let source = VirtAddr::new_truncate(source).as_ptr::<u8>();
-
-    with_user_access(|| {
-        // SAFETY: the caller validated the source range; the destination is
-        // a disjoint kernel buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), destination.len());
-        }
-    });
-}
-
-/// Copies `source` into validated user memory.
-///
-/// # Safety
-///
-/// `[destination, destination + source.len())` must lie in the user window
-/// and be mapped user-writable in the active address space, and stay mapped
-/// for the duration (U6, U7).
-pub(crate) unsafe fn copy_to_user(destination: u64, source: &[u8]) {
-    // A validated user address is below the canonical hole, so truncation
-    // keeps it unchanged.
-    let destination = VirtAddr::new_truncate(destination).as_mut_ptr::<u8>();
-
-    with_user_access(|| {
-        // SAFETY: the caller validated the destination range; the source is
-        // a disjoint kernel buffer.
-        unsafe { core::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len()) };
-    });
 }
 
 /// Address of the `int 0x80` entry stub, for the IDT.

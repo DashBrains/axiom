@@ -1,6 +1,6 @@
 //! `test-memory`: heap allocation and reuse, heap pages spanning multiple
 //! frames, frames returned by refused mappings, aligned access to device
-//! memory, and frame-allocator exhaustion without handing out reserved,
+//! memory, regions that overlap, and frame-allocator exhaustion without handing out reserved,
 //! non-usable, or duplicate frames.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
@@ -11,14 +11,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use abi::user;
+use mapping_table::Span;
 
-use crate::arch::paging::{MapError, UserPage};
+use crate::arch::paging::{MapError, UserMapping, UserPage, UserRange};
 use crate::arch::{RegionMap, testing};
 use crate::boot::MemoryRegionKind;
 use crate::console::println;
-use crate::memory::frame::FRAME_SIZE;
+use crate::memory::frame::{self, FRAME_SIZE, TRACKED_END};
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
-use crate::memory::{self, FirmwareCopyError, MemoryError, UserMapping, mmio};
+use crate::memory::{self, FirmwareCopyError, MemoryError, Pages, mmio};
 
 use super::{low_byte, to_usize};
 
@@ -29,6 +30,7 @@ pub(super) fn run(acpi_root: Option<u64>) {
     refused_mappings();
     device_memory();
     firmware_memory(acpi_root);
+    frame::test_overlapping_regions();
     frames();
 }
 
@@ -130,41 +132,47 @@ fn refused_mappings() {
     );
 
     let root = memory::create_address_space().expect("address space");
-    let page = user::WINDOW_START;
-    let mapping = UserMapping {
+    let page = |start| UserRange {
         root,
-        virt: page,
-        kind: UserPage::Data,
+        span: Span::new(start, FRAME_SIZE).expect("one page"),
     };
-    memory::map_user_page(mapping, |_| {}).expect("first mapping");
+    let pages = Pages::new(1).expect("one page of memory");
+    let frame = pages.frames(0, FRAME_SIZE).expect("its frame");
+    let map = |range| {
+        memory::map_user_range(UserMapping {
+            range,
+            frames: frame,
+            kind: UserPage::Data,
+        })
+    };
+    let first = page(user::WINDOW_START);
+    memory::prepare_user_range(first).expect("page tables");
+    map(first).expect("first mapping");
 
     let mapped = frames_in_use();
-    assert_eq!(
-        memory::map_user_page(mapping, |_| {}),
-        Err(MemoryError::Map(MapError::AlreadyMapped))
-    );
+    assert_eq!(map(first), Err(MemoryError::Map(MapError::AlreadyMapped)));
     assert_eq!(
         frames_in_use(),
         mapped,
-        "a refused user mapping must free its frame"
+        "a refused user mapping must take no frame"
     );
-    assert_eq!(
-        memory::map_user_page(
-            UserMapping {
-                virt: user::WINDOW_START - FRAME_SIZE,
-                ..mapping
-            },
-            |_| {}
-        ),
-        Err(MemoryError::Map(MapError::InvalidAddress))
-    );
+    let outside = page(user::WINDOW_START - FRAME_SIZE);
+    for refused in [memory::prepare_user_range(outside), map(outside)] {
+        assert_eq!(refused, Err(MemoryError::Map(MapError::InvalidAddress)));
+    }
     assert_eq!(
         frames_in_use(),
         mapped,
-        "a user mapping outside the window must free its frame"
+        "a user mapping outside the window must take no frame"
     );
 
     memory::destroy_address_space(root).expect("destroy the address space");
+    assert_eq!(
+        frames_in_use(),
+        baseline + 1,
+        "teardown leaves the page to its owner"
+    );
+    drop(pages);
     assert_eq!(frames_in_use(), baseline, "teardown frees everything");
 
     println!("test memory: refused mappings ok, frames in use back at {baseline}");
@@ -263,13 +271,7 @@ fn frames() {
 
     // Frames already owned (the heap) and frames that are never allocatable
     // (kernel code, kernel data, the kernel stack, boot info).
-    let usable_end = regions
-        .iter()
-        .filter(|region| region.kind == MemoryRegionKind::Usable)
-        .map(|region| region.end)
-        .max()
-        .unwrap_or(0);
-    let mut seen = vec![0u64; to_usize(usable_end.div_ceil(FRAME_SIZE).div_ceil(64))];
+    let mut seen = vec![0u64; to_usize((TRACKED_END / FRAME_SIZE).div_ceil(64))];
     for page in 0..HEAP_SIZE as u64 / FRAME_SIZE {
         let phys = memory::translate(HEAP_START + page * FRAME_SIZE).expect("heap page mapped");
         assert!(
@@ -302,6 +304,10 @@ fn frames() {
                 assert!(
                     start != 0 && start % FRAME_SIZE == 0,
                     "bad frame {start:#x}"
+                );
+                assert!(
+                    start + FRAME_SIZE <= TRACKED_END,
+                    "frame {start:#x} is above what the allocator uses"
                 );
                 assert!(
                     in_usable_region(regions, start),
@@ -341,7 +347,7 @@ fn mark(seen: &mut [u64], frame: u64) -> bool {
     let index = to_usize(frame / FRAME_SIZE);
     let word = seen
         .get_mut(index / 64)
-        .expect("frame below the highest usable address");
+        .expect("frame below the end of what the allocator uses");
     let bit = 1 << (index % 64);
     let fresh = *word & bit == 0;
     *word |= bit;

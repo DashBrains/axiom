@@ -1,0 +1,13 @@
+[package]
+name = "mapping-table"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The ranges of an address space: free, reserved, or mapped"
+
+[dependencies]
+abi = { path = "../../protocols/kernel-abi" }
+
+[lints]
+workspace = true

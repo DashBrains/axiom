@@ -9,8 +9,11 @@
 //!   inside the file.
 //! - **Program headers:** `PT_LOAD` segments are loaded. `PT_INTERP`,
 //!   `PT_DYNAMIC`, `PT_TLS`, and `PT_SHLIB` are rejected, because dynamic
-//!   linking and TLS are unsupported. Other types (notes, `PT_GNU_STACK`,
+//!   linking and TLS are unsupported. Other types (`PT_GNU_STACK`,
 //!   `PT_GNU_RELRO`, `PT_PHDR`, and so on) are ignored.
+//! - **Notes:** every `PT_NOTE` segment is read before any segment is
+//!   checked. At most one note may record an ABI version, and the policy's
+//!   kernel version must serve it ([`notes`]).
 //! - **Each `PT_LOAD`:**
 //!   - non-empty, with `filesz <= memsz`;
 //!   - its file bytes lie inside the image;
@@ -29,6 +32,10 @@
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
 use core::fmt;
+
+use abi::version::{self, Version};
+
+mod notes;
 
 /// The page size segments are mapped in.
 pub const PAGE_SIZE: u64 = 4096;
@@ -49,6 +56,7 @@ const MACHINE_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
 const PT_SHLIB: u32 = 5;
 const PT_TLS: u32 = 7;
 
@@ -101,6 +109,20 @@ pub enum ElfError {
     NoLoadableSegments,
     /// The segments need more pages than the policy allows.
     TooLarge,
+    /// A note, or a segment that holds notes, does not lie inside what
+    /// contains it.
+    NoteOutOfBounds,
+    /// A `PT_NOTE` segment whose alignment is neither 4 nor 8.
+    BadNoteAlignment,
+    /// A note named like the ABI note that differs from its fixed form.
+    BadAbiNote,
+    /// More than one ABI note.
+    DuplicateAbiNote,
+    /// The program was built for an ABI version the kernel does not serve.
+    AbiMismatch {
+        program: Version,
+        kernel: Version,
+    },
 }
 
 impl fmt::Display for ElfError {
@@ -132,15 +154,27 @@ impl fmt::Display for ElfError {
             Self::EntryNotExecutable => f.write_str("entry point is not in executable code"),
             Self::NoLoadableSegments => f.write_str("no loadable segments"),
             Self::TooLarge => f.write_str("image needs more pages than allowed"),
+            Self::NoteOutOfBounds => f.write_str("note lies outside its segment or the image"),
+            Self::BadNoteAlignment => f.write_str("unsupported note segment alignment"),
+            Self::BadAbiNote => f.write_str("malformed ABI version note"),
+            Self::DuplicateAbiNote => f.write_str("more than one ABI version note"),
+            Self::AbiMismatch { program, kernel } => {
+                write!(
+                    f,
+                    "built for kernel ABI {program}, this kernel has {kernel}"
+                )
+            }
         }
     }
 }
 
 impl core::error::Error for ElfError {}
 
-/// Where a program may be loaded.
+/// Where a program may be loaded, and by which kernel.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy<'a> {
+    /// The ABI version of the kernel that runs the program.
+    pub kernel_abi: Version,
     /// Allowed virtual range `[start, end)`.
     pub window_start: u64,
     pub window_end: u64,
@@ -205,6 +239,9 @@ impl Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadPlan {
     pub entry: u64,
+    /// The ABI version the program's note records. `None` without a note,
+    /// which means [`version::LEGACY`].
+    pub abi_note: Option<Version>,
     segments: [Option<Segment>; MAX_SEGMENTS],
 }
 
@@ -316,19 +353,32 @@ fn read_header(image: &[u8]) -> Result<(u64, &[u8]), ElfError> {
 ///
 /// Returns the first [`ElfError`] found, in the order the module
 /// documentation lists the checks: a malformed header or program header
-/// table, an unsupported segment type, a loadable segment that violates the
-/// policy, segments that overlap or exceed the page budget, or an entry point
+/// table, a malformed note, an ABI version the kernel does not serve, an
+/// unsupported segment type, a loadable segment that violates the policy,
+/// segments that overlap or exceed the page budget, or an entry point
 /// outside executable code.
 pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError> {
     let (entry, table) = read_header(image)?;
+    let (headers, _) = table.as_chunks::<PROGRAM_HEADER_SIZE>();
+
+    // The version decides first, because a program for another version may
+    // use segments that this loader does not know.
+    let abi_note = notes::abi_version(image, headers)?;
+    let program = abi_note.unwrap_or(version::LEGACY);
+    if !policy.kernel_abi.serves(program) {
+        return Err(ElfError::AbiMismatch {
+            program,
+            kernel: policy.kernel_abi,
+        });
+    }
 
     let mut plan = LoadPlan {
         entry,
+        abi_note,
         segments: [None; MAX_SEGMENTS],
     };
     let mut total_pages: u64 = 0;
 
-    let (headers, _) = table.as_chunks::<PROGRAM_HEADER_SIZE>();
     for header in headers {
         let kind = read_u32(header, 0).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
         match kind {
@@ -336,7 +386,7 @@ pub fn validate(image: &[u8], policy: &Policy<'_>) -> Result<LoadPlan, ElfError>
             PT_DYNAMIC | PT_INTERP | PT_SHLIB | PT_TLS => {
                 return Err(ElfError::UnsupportedSegment(kind));
             }
-            // PT_NULL, notes, PT_GNU_STACK, PT_GNU_RELRO, PT_PHDR, ...
+            // PT_NULL, PT_NOTE, PT_GNU_STACK, PT_GNU_RELRO, PT_PHDR, ...
             _ => continue,
         }
 

@@ -141,9 +141,16 @@ impl<T, const N: usize> Arena<T, N> {
     /// Whether [`Arena::insert`] would find a slot: one that is neither live
     /// nor retired.
     pub fn has_free_slot(&self) -> bool {
-        self.slots
+        self.has_free_slots(1)
+    }
+
+    /// Whether [`Arena::insert`] would find a slot `count` times in a row.
+    pub fn has_free_slots(&self, count: usize) -> bool {
+        let free = self
+            .slots
             .iter()
-            .any(|slot| matches!(slot, Slot::Free { .. }))
+            .filter(|slot| matches!(slot, Slot::Free { .. }));
+        free.take(count).count() == count
     }
 
     /// Stores `value` with one reference, which the caller now owns.
@@ -386,6 +393,18 @@ mod tests {
         assert!(!arena.has_free_slot());
         arena.release(first).unwrap();
         assert!(arena.has_free_slot());
+    }
+
+    #[test]
+    fn has_free_slots_counts_no_live_slot() {
+        let mut arena = Arena::<u32, 3>::new();
+        assert!(arena.has_free_slots(3) && !arena.has_free_slots(4));
+        let first = arena.insert(1).unwrap();
+        arena.insert(2).unwrap();
+        assert!(arena.has_free_slots(1) && !arena.has_free_slots(2));
+        arena.release(first).unwrap();
+        assert!(arena.has_free_slots(2), "the free slots need no order");
+        assert!(arena.has_free_slots(0));
     }
 
     #[test]

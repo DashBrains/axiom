@@ -705,7 +705,7 @@ struct Inner<D> {
 }
 
 /// Most distinct open nodes.
-pub const MAX_PINNED: usize = 64;
+pub const MAX_PINNED: usize = 128;
 
 /// Whether the volume accepts writes, and if not, why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

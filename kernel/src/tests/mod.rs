@@ -2,11 +2,14 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(feature = "test-abi-version")]
+mod abi_version;
 #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
 mod apic;
 #[cfg(feature = "test-block")]
 mod block;
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-block",
     feature = "test-clock",
     feature = "test-dns",
@@ -18,12 +21,15 @@ mod block;
     feature = "test-http",
     feature = "test-https",
     feature = "test-ipc",
+    feature = "test-mem-negative",
+    feature = "test-mem-objects",
     feature = "test-net",
     feature = "test-netd",
     feature = "test-route",
     feature = "test-services",
     feature = "test-spawn",
     feature = "test-tcp",
+    feature = "test-user-copy",
     feature = "test-user-negative"
 ))]
 mod checks;
@@ -47,6 +53,8 @@ mod fs;
 mod fs_negative;
 #[cfg(feature = "test-handles")]
 mod handles;
+#[cfg(feature = "user-page-hooks")]
+pub(crate) mod hooks;
 #[cfg(any(feature = "test-http", feature = "test-https"))]
 mod http;
 #[cfg(feature = "test-https")]
@@ -55,6 +63,12 @@ mod https;
 mod input;
 #[cfg(feature = "test-ipc")]
 mod ipc;
+#[cfg(any(feature = "test-mem-objects", feature = "test-mem-negative"))]
+mod mem_client;
+#[cfg(feature = "test-mem-negative")]
+mod mem_negative;
+#[cfg(feature = "test-mem-objects")]
+mod mem_objects;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-net")]
@@ -74,6 +88,7 @@ mod netd;
 #[cfg(feature = "test-process")]
 mod process;
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
@@ -89,7 +104,8 @@ mod process;
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "user-page-hooks"
 ))]
 mod proxy;
 #[cfg(feature = "test-route")]
@@ -106,6 +122,8 @@ mod tcp;
 mod timer;
 #[cfg(feature = "test-user")]
 mod user;
+#[cfg(feature = "test-user-copy")]
+pub(crate) mod user_copy;
 #[cfg(feature = "test-user-negative")]
 mod user_negative;
 
@@ -115,6 +133,7 @@ use crate::console::println;
 
 /// Everything a process can hold, for leak checks.
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
@@ -132,11 +151,14 @@ use crate::console::println;
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "user-page-hooks"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Counts {
     frames_in_use: u64,
+    promised_frames: u64,
+    object_frames: u64,
     user_pages: u64,
     address_spaces: usize,
     live_objects: usize,
@@ -148,11 +170,13 @@ pub(crate) struct Counts {
     files: usize,
     directories: usize,
     channels: usize,
+    memory_objects: usize,
     fs: Option<vfs::Usage>,
     disk_pins: Option<usize>,
 }
 
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
@@ -170,7 +194,8 @@ pub(crate) struct Counts {
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "user-page-hooks"
 ))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 pub(crate) fn counts() -> Counts {
@@ -180,6 +205,8 @@ pub(crate) fn counts() -> Counts {
     let objects = crate::objects::stats();
     Counts {
         frames_in_use: memory.frames_in_use,
+        promised_frames: memory.promised_frames,
+        object_frames: memory.object_frames,
         user_pages: memory.user_pages,
         address_spaces: memory.address_spaces,
         live_objects: objects.live_objects,
@@ -191,6 +218,7 @@ pub(crate) fn counts() -> Counts {
         files: objects.live(ObjectKind::File),
         directories: objects.live(ObjectKind::Directory),
         channels: objects.live(ObjectKind::Channel),
+        memory_objects: objects.live(ObjectKind::MemoryRegion),
         fs: crate::filesystem::usage(),
         disk_pins: crate::filesystem::disk_usage().map(|usage| usage.pins),
     }
@@ -209,6 +237,7 @@ fn low_byte(value: usize) -> u8 {
 }
 
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
+    + cfg!(feature = "test-abi-version") as usize
     + cfg!(feature = "test-panic") as usize
     + cfg!(feature = "test-framebuffer-panic") as usize
     + cfg!(feature = "test-page-fault") as usize
@@ -248,7 +277,10 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-http") as usize
     + cfg!(feature = "test-clock") as usize
     + cfg!(feature = "test-https") as usize
-    + cfg!(feature = "test-route") as usize;
+    + cfg!(feature = "test-route") as usize
+    + cfg!(feature = "test-user-copy") as usize
+    + cfg!(feature = "test-mem-objects") as usize
+    + cfg!(feature = "test-mem-negative") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -305,6 +337,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     user::run();
     #[cfg(feature = "test-user-negative")]
     user_negative::run();
+    #[cfg(feature = "test-abi-version")]
+    abi_version::run();
     #[cfg(feature = "test-elf")]
     elf::run();
     #[cfg(feature = "test-elf-malformed")]
@@ -349,6 +383,12 @@ fn run_selected_case(acpi_root: Option<u64>) {
     https::run();
     #[cfg(feature = "test-route")]
     route::run();
+    #[cfg(feature = "test-user-copy")]
+    user_copy::run();
+    #[cfg(feature = "test-mem-objects")]
+    mem_objects::run();
+    #[cfg(feature = "test-mem-negative")]
+    mem_negative::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

@@ -3,9 +3,24 @@
 //! then lengths and flags, then user memory. Only then does it touch the
 //! file system.
 //!
+//! The file system can wait for the disk, so a call works on it with no
+//! `OBJECTS` lock held and on kernel memory only (ADR 0045). It has three
+//! parts.
+//!
+//! 1. Rounds check the call and copy its input ([`complete`]). The call keeps
+//!    a copy of the open-file description, and a reference to its object, so
+//!    a close cannot take the node away.
+//! 2. The file system runs. Nothing gives up the CPU meanwhile, so calls on
+//!    one description take turns.
+//! 3. The call gives its reference back, because this part can wait and an
+//!    ended thread gives back nothing (U9). One round checks the handle and
+//!    the output buffer again, and commits the output, the offset, or the new
+//!    handle. If the output page is absent now, the call waits and starts
+//!    again. A call that changed the volume looks up no handle again and
+//!    reports what it did.
+//!
 //! Paths and data pass through bounded kernel buffers on the thread's kernel
-//! stack. A syscall is never preempted (S1), so each one is atomic with
-//! respect to other threads.
+//! stack.
 
 use abi::fs::{self as abi_fs, DirEntry, MAX_NAME, MAX_PATH, Stat};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -13,64 +28,106 @@ use handle_table::Access;
 use object_arena::ObjectId;
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
-use super::user_memory::{MAX_COPY, Read, UserSlice, Write};
+use super::user_memory::{
+    MAX_COPY, NEVER, Read, Round, Stop, UserBuffer, Write, attempt, complete,
+};
 use super::{user_handle, with_own_handles};
-use crate::filesystem::{self, Namespace, close, with_fs};
-use crate::objects::{Object, arena_error, drop_reference};
+use crate::filesystem::{self, close, with_fs};
+use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
 
-/// A `File` handle in the caller's own table.
-struct OwnFile {
-    process: ObjectId,
-    handle: Handle,
+/// An open file or directory that a call uses while it holds no lock: the
+/// object, which it keeps alive with its own reference, and a copy of `T`,
+/// what the object held when the call checked it.
+pub(super) struct Held<T> {
+    object: ObjectId,
+    value: T,
 }
 
-impl OwnFile {
-    /// Runs `f` on the open-file description behind the handle, which must
-    /// hold `rights`, and on the file system.
-    fn with<R>(
-        &self,
-        rights: Rights,
-        f: impl FnOnce(&mut OpenFile, &mut Namespace) -> Result<R, AxiomError>,
-    ) -> Result<R, AxiomError> {
-        with_own_handles(self.process, |arena, handles| {
-            let id = handles.get(self.handle, Access::new(ObjectKind::File, rights))?;
-            let file = arena.get_mut(id).map_err(arena_error)?.as_file_mut()?;
-            with_fs(|fs| f(file, fs))
+/// What a call takes from a checked object: the object with a new reference,
+/// and the copy. It leaves the round and goes straight into [`Held::new`].
+pub(super) type Taken<T> = (ObjectId, T);
+
+impl<T> Held<T> {
+    /// Owns the reference that [`Held::take`] or [`take_node`] took.
+    pub(super) fn new((object, value): Taken<T>) -> Self {
+        Self { object, value }
+    }
+}
+
+impl<T> Drop for Held<T> {
+    /// Gives the reference back. It can be the last, which closes the file,
+    /// so no lock may be held here (O3).
+    fn drop(&mut self) {
+        objects::release(&[self.object]);
+    }
+}
+
+impl Held<OpenFile> {
+    /// Takes the open-file description `id` for work without the lock.
+    pub(super) fn take(arena: &mut ObjectArena, id: ObjectId) -> Result<Taken<OpenFile>, Stop> {
+        let file = *arena.get(id).map_err(arena_error)?.as_file()?;
+        arena.retain(id).map_err(arena_error)?;
+        Ok((id, file))
+    }
+
+    pub(super) const fn node(&self) -> NodeId {
+        self.value.node()
+    }
+
+    /// Stores the description back after a change that is already done. It
+    /// uses no handle, so it also works when the handle was closed meanwhile.
+    fn store(&self) -> Result<(), AxiomError> {
+        objects::with_objects(|arena, _| {
+            let file = arena.get_mut(self.object).map_err(arena_error)?;
+            *file.as_file_mut()? = self.value;
+            Ok(())
         })
     }
 }
 
-/// The node behind a `Directory` handle holding `rights`.
-fn directory(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId, AxiomError> {
-    with_own_handles(process, |arena, handles| {
-        let id = handles.get(handle, Access::new(ObjectKind::Directory, rights))?;
-        arena.get(id).map_err(arena_error)?.as_directory()
-    })
+/// Takes the node `id` pins, a file or directory, for work without the lock.
+fn take_node(arena: &mut ObjectArena, id: ObjectId) -> Result<Taken<NodeId>, Stop> {
+    let node = arena.get(id).map_err(arena_error)?.as_node()?;
+    arena.retain(id).map_err(arena_error)?;
+    Ok((id, node))
 }
 
-/// The node behind a `File` or `Directory` handle holding `rights`.
-fn any_node(process: ObjectId, handle: Handle, rights: Rights) -> Result<NodeId, AxiomError> {
-    with_own_handles(process, |arena, handles| {
-        let (kind, _, _) = handles.resolve(handle)?;
-        if kind != ObjectKind::File && kind != ObjectKind::Directory {
-            return Err(AxiomError::WrongKind);
-        }
+/// The object behind a `File` or `Directory` handle holding `rights`.
+fn file_or_directory(
+    handles: &ProcessHandles,
+    handle: Handle,
+    rights: Rights,
+) -> Result<ObjectId, AxiomError> {
+    let (kind, _, _) = handles.resolve(handle)?;
+    if kind != ObjectKind::File && kind != ObjectKind::Directory {
+        return Err(AxiomError::WrongKind);
+    }
 
-        let id = handles.get(handle, Access::new(kind, rights))?;
-        arena.get(id).map_err(arena_error)?.as_node()
-    })
+    handles.get(handle, Access::new(kind, rights))
 }
 
-/// Copies a user path into `buffer` after validating its length and range.
-/// An empty path (the base directory itself) reads no memory, so its
-/// pointer is ignored, as for any zero-length buffer.
-fn copy_path(pointer: u64, length: u64, buffer: &mut [u8; MAX_PATH]) -> Result<&[u8], AxiomError> {
+const fn file(rights: Rights) -> Access {
+    Access::new(ObjectKind::File, rights)
+}
+
+const fn directory(rights: Rights) -> Access {
+    Access::new(ObjectKind::Directory, rights)
+}
+
+/// Checks the caller's `handle` before the numbers among the arguments. Every
+/// round checks it again.
+fn check_handle(process: ObjectId, handle: Handle, access: Access) -> Result<(), AxiomError> {
+    with_own_handles(process, |_, handles| handles.get(handle, access)).map(|_| ())
+}
+
+/// A user path. An empty path (the base directory itself) reads no memory, so
+/// its pointer is ignored, as for any zero-length buffer.
+fn path_buffer(pointer: u64, length: u64) -> Result<UserBuffer<Read>, AxiomError> {
     if length > MAX_PATH as u64 {
         return Err(AxiomError::InvalidPath);
     }
-    let source = UserSlice::<Read>::new_unless_empty(pointer, length)?;
 
-    source.read_to(buffer)
+    UserBuffer::new_unless_empty(pointer, length)
 }
 
 /// `write` on a `File` handle: validated like the console path, then
@@ -85,18 +142,30 @@ pub(super) fn write(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let file = OwnFile { process, handle };
-    file.with(Rights::WRITE, |_, _| Ok(()))?;
-    let source = UserSlice::<Read>::new(pointer, length)?;
+    check_handle(process, handle, file(Rights::WRITE))?;
+    let source = UserBuffer::<Read>::new(pointer, length)?;
 
     let mut buffer = [0u8; MAX_COPY];
-    let data = source.read_to(&mut buffer)?;
+    let mut description = Held::new(complete(process, |round| {
+        let id = round.handles.get(handle, file(Rights::WRITE))?;
+        let source = round.memory.check(round.arena, &source)?;
+        let present = round.memory.ready()?;
 
-    file.with(Rights::WRITE, |file, fs| file.write(fs, data))
-        .map(|count| count as u64)
+        source.read_to(&present, &mut buffer)?;
+        Held::take(round.arena, id)
+    })?);
+
+    let data = buffer
+        .get(..source.len())
+        .ok_or(AxiomError::InvalidArgument)?;
+    let count = with_fs(|fs| description.value.write(fs, data))?;
+
+    description.store()?;
+    Ok(count as u64)
 }
 
-/// `read` on a `File` handle: never blocks; 0 at end of file.
+/// `read` on a `File` handle: 0 at end of file. It waits for no data, only
+/// for an absent page of its buffer.
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"
@@ -107,19 +176,40 @@ pub(super) fn read(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let file = OwnFile { process, handle };
-    file.with(Rights::READ, |_, _| Ok(()))?;
-    let destination = UserSlice::<Write>::new(pointer, length)?;
+    check_handle(process, handle, file(Rights::READ))?;
+    let destination = UserBuffer::<Write>::new(pointer, length)?;
 
     let mut buffer = [0u8; MAX_COPY];
     let space = buffer
         .get_mut(..destination.len())
         .ok_or(AxiomError::InvalidArgument)?;
-    let count = file.with(Rights::READ, |file, fs| file.read(fs, space))?;
+    loop {
+        let mut description = Held::new(complete(process, |round| {
+            let id = round.handles.get(handle, file(Rights::READ))?;
+            round.memory.check(round.arena, &destination)?;
+            round.memory.ready()?;
+            Held::take(round.arena, id)
+        })?);
 
-    let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    destination.write_from(bytes)?;
-    Ok(count as u64)
+        let count = with_fs(|fs| description.value.read(fs, space))?;
+        let updated = description.value;
+        drop(description);
+
+        let bytes = space.get(..count).ok_or(AxiomError::InvalidArgument)?;
+        let done = attempt(process, NEVER, |round| {
+            let id = round.handles.get(handle, file(Rights::READ))?;
+            let destination = round.memory.check(round.arena, &destination)?;
+            let present = round.memory.ready()?;
+
+            let file = round.arena.get_mut(id).map_err(arena_error)?;
+            *file.as_file_mut()? = updated;
+            destination.write_from(&present, bytes)?;
+            Ok(count as u64)
+        })?;
+        if let Some(count) = done {
+            return Ok(count);
+        }
+    }
 }
 
 /// Splits `open`'s flags into the rights of the new handle and the options
@@ -171,56 +261,63 @@ pub(super) fn open(
     } else {
         Rights::READ
     };
-    directory(process, base_handle, needed | rights)?;
+    check_handle(process, base_handle, directory(needed | rights))?;
+    let source = path_buffer(pointer, length)?;
+
+    // Creating or truncating changes the volume and cannot be undone, so the
+    // arena slot and the handle slot must exist before it happens (V4).
+    // Nothing gives up the CPU until the handle is stored, so the slots found
+    // free here are still free then.
+    let changes_volume = options.create || options.truncate;
     let mut buffer = [0u8; MAX_PATH];
-    let path = copy_path(pointer, length, &mut buffer)?;
+    let base = Held::new(complete(process, |round| {
+        let id = round.handles.get(base_handle, directory(needed | rights))?;
+        let source = round.memory.check(round.arena, &source)?;
+        if changes_volume && !(round.arena.has_free_slot() && round.handles.has_free_slot()) {
+            return Err(AxiomError::OutOfMemory.into());
+        }
+        let present = round.memory.ready()?;
 
-    with_own_handles(process, |arena, handles| {
-        let base_id = handles.get(base_handle, Access::new(ObjectKind::Directory, needed))?;
-        let base_node = arena.get(base_id).map_err(arena_error)?.as_directory()?;
+        source.read_to(&present, &mut buffer)?;
+        take_node(round.arena, id)
+    })?);
+    let path = buffer
+        .get(..source.len())
+        .ok_or(AxiomError::InvalidArgument)?;
 
-        // Creating or truncating changes the volume and cannot be undone, so
-        // the arena slot and the handle slot must exist before it happens
-        // (V4). The objects lock is held and a syscall is never preempted
-        // (S1), so the slots found free here are still free below.
-        let changes_volume = options.create || options.truncate;
-        if changes_volume && !(arena.has_free_slot() && handles.has_free_slot()) {
-            return Err(AxiomError::OutOfMemory);
+    let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base.value, path), options))?;
+
+    // The node is pinned; every failure below must unpin it.
+    let (object, kind) = match kind {
+        vfs::NodeKind::File => {
+            let mut file = OpenFile::new(node, options);
+            // The last close syncs a volume this description changed.
+            if changes_volume {
+                file.mark_written();
+            }
+            (Object::File(file), ObjectKind::File)
+        }
+        vfs::NodeKind::Directory => (Object::Directory(node), ObjectKind::Directory),
+    };
+    let opened = with_own_handles(process, |arena, handles| {
+        if !changes_volume {
+            handles.get(base_handle, directory(needed | rights))?;
         }
 
-        let (node, kind) = with_fs(|fs| vfs::open(fs, Location::new(base_node, path), options))?;
-
-        // The node is pinned; every failure below must unpin it.
-        let (object, kind) = match kind {
-            vfs::NodeKind::File => {
-                let mut file = OpenFile::new(node, options);
-                // The last close syncs a volume this description changed.
-                if changes_volume {
-                    file.mark_written();
-                }
-                (Object::File(file), ObjectKind::File)
-            }
-            vfs::NodeKind::Directory => (Object::Directory(node), ObjectKind::Directory),
-        };
-        let id = match arena.insert(object) {
-            Ok(id) => id,
-            Err(error) => {
-                close(node);
-                return Err(arena_error(error));
-            }
-        };
-
-        match handles.insert(Access::new(kind, rights), id) {
-            Ok(handle) => Ok(u64::from(handle.to_raw())),
-            Err(error) => {
-                // Only this function knows the id, so this is its last
-                // reference; dropping the object leaves the pin to undo.
-                drop_reference(arena, id);
-                close(node);
-                Err(error)
-            }
+        let id = arena.insert(object).map_err(arena_error)?;
+        handles
+            .insert(Access::new(kind, rights), id)
+            // Only this function knows the id, so this is its last reference;
+            // dropping the object leaves the pin to undo.
+            .inspect_err(|_| drop_reference(arena, id))
+    });
+    match opened {
+        Ok(handle) => Ok(u64::from(handle.to_raw())),
+        Err(error) => {
+            close(node);
+            Err(error)
         }
-    })
+    }
 }
 
 /// `seek(file, offset, whence)`: needs no right; the offset belongs to the
@@ -236,29 +333,52 @@ pub(super) fn seek(
     whence: u64,
 ) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
-    OwnFile { process, handle }.with(Rights::NONE, |file, fs| {
-        let seek = Seek {
-            whence: Whence::try_from(whence)?,
-            delta: offset.cast_signed(),
-        };
-        file.seek(fs, seek)
+    let mut description = Held::new(take_file(process, handle, Rights::NONE)?);
+    let seek = Seek {
+        whence: Whence::try_from(whence)?,
+        delta: offset.cast_signed(),
+    };
+
+    let offset = with_fs(|fs| description.value.seek(fs, seek))?;
+
+    with_own_handles(process, |arena, handles| {
+        let id = handles.get(handle, file(Rights::NONE))?;
+        *arena.get_mut(id).map_err(arena_error)?.as_file_mut()? = description.value;
+        Ok(offset)
     })
 }
 
 /// `truncate(file, length)`.
 pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(handle)?;
-    OwnFile { process, handle }
-        .with(Rights::WRITE, |file, fs| {
-            file.mark_written();
-            fs.truncate(file.node(), length)
-        })
-        .map(|()| 0)
+    let mut description = Held::new(take_file(process, handle, Rights::WRITE)?);
+
+    // The last close syncs the volume, also after a truncate that failed.
+    description.value.mark_written();
+    description.store()?;
+    with_fs(|fs| fs.truncate(description.node(), length))?;
+    Ok(0)
+}
+
+/// Takes the description behind the caller's `handle`, for a call without a
+/// buffer.
+fn take_file(
+    process: ObjectId,
+    handle: Handle,
+    rights: Rights,
+) -> Result<Taken<OpenFile>, AxiomError> {
+    complete(process, |round| {
+        let id = round.handles.get(handle, file(rights))?;
+        Held::take(round.arena, id)
+    })
 }
 
 /// `sync(handle)`: any file or directory handle with `WRITE`.
 pub(super) fn sync(process: ObjectId, handle: u64) -> Result<u64, AxiomError> {
-    any_node(process, user_handle(handle)?, Rights::WRITE)?;
+    let handle = user_handle(handle)?;
+    with_own_handles(process, |_, handles| {
+        file_or_directory(handles, handle, Rights::WRITE)
+    })?;
     filesystem::sync().map(|()| 0)
 }
 
@@ -270,12 +390,42 @@ fn synced(result: Result<(), AxiomError>) -> Result<u64, AxiomError> {
 
 /// `stat(handle, pointer)`.
 pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
-    let node = any_node(process, user_handle(handle)?, Rights::READ)?;
-    let destination = UserSlice::<Write>::new(pointer, Stat::SIZE as u64)?;
+    let handle = user_handle(handle)?;
+    let destination = UserBuffer::<Write>::new(pointer, Stat::SIZE as u64)?;
+    let find = |handles: &ProcessHandles| file_or_directory(handles, handle, Rights::READ);
 
-    let record = with_fs(|fs| fs.stat(node))?.encode();
-    destination.write_from(&record)?;
-    Ok(0)
+    loop {
+        let node = Held::new(complete(process, |round| {
+            let id = find(round.handles)?;
+            round.memory.check(round.arena, &destination)?;
+            round.memory.ready()?;
+            take_node(round.arena, id)
+        })?);
+
+        let record = with_fs(|fs| fs.stat(node.value))?.encode();
+        drop(node);
+
+        let done = attempt(process, NEVER, |round| {
+            find(round.handles)?;
+            deliver(round, &destination, &record)
+        })?;
+        if done.is_some() {
+            return Ok(0);
+        }
+    }
+}
+
+/// The last round of a call whose only effect is its output. Output that does
+/// not fit is refused whole, before any wait.
+fn deliver(round: &Round<'_>, destination: &UserBuffer<Write>, bytes: &[u8]) -> Result<(), Stop> {
+    let destination = round.memory.check(round.arena, destination)?;
+    if bytes.len() > destination.len() {
+        return Err(AxiomError::InvalidArgument.into());
+    }
+    let present = round.memory.ready()?;
+
+    destination.write_from(&present, bytes)?;
+    Ok(())
 }
 
 /// `readdir(directory, index, pointer, length)`.
@@ -290,27 +440,73 @@ pub(super) fn readdir(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let node = directory(process, user_handle(handle)?, Rights::READ)?;
-    let destination = UserSlice::<Write>::new(pointer, length)?;
+    let handle = user_handle(handle)?;
+    check_handle(process, handle, directory(Rights::READ))?;
+    let destination = UserBuffer::<Write>::new(pointer, length)?;
 
-    let mut name = [0u8; MAX_NAME];
-    let Some((kind, name_len)) = with_fs(|fs| fs.readdir(Position::new(node, index), &mut name))?
-    else {
-        return Ok(0);
-    };
-    let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
-    let name = name.get(..name_len).ok_or(AxiomError::InvalidArgument)?;
-    let total = DirEntry::encode(kind, name, &mut record).ok_or(AxiomError::InvalidArgument)?;
+    loop {
+        let node = Held::new(complete(process, |round| {
+            let id = round.handles.get(handle, directory(Rights::READ))?;
+            round.memory.check(round.arena, &destination)?;
+            round.memory.ready()?;
+            take_node(round.arena, id)
+        })?);
 
-    // An entry longer than the caller's buffer is refused whole.
-    let bytes = record.get(..total).ok_or(AxiomError::InvalidArgument)?;
-    destination.write_from(bytes)?;
-    Ok(total as u64)
+        let mut name = [0u8; MAX_NAME];
+        let entry = with_fs(|fs| fs.readdir(Position::new(node.value, index), &mut name))?;
+        drop(node);
+
+        // After the last entry the result is 0 bytes.
+        let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
+        let total = match entry {
+            Some((kind, name_len)) => {
+                let name = name.get(..name_len).ok_or(AxiomError::InvalidArgument)?;
+                DirEntry::encode(kind, name, &mut record).ok_or(AxiomError::InvalidArgument)?
+            }
+            None => 0,
+        };
+        let bytes = record.get(..total).ok_or(AxiomError::InvalidArgument)?;
+
+        let done = attempt(process, NEVER, |round| {
+            round.handles.get(handle, directory(Rights::READ))?;
+            deliver(round, &destination, bytes)
+        })?;
+        if done.is_some() {
+            return Ok(total as u64);
+        }
+    }
 }
 
-/// The base directory for a path operation that modifies the tree.
-fn writable_base(process: ObjectId, handle: u64) -> Result<NodeId, AxiomError> {
-    directory(process, user_handle(handle)?, Rights::READ | Rights::WRITE)
+/// The base directory of a path operation that modifies the tree, and the
+/// path, copied into `buffer`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments, the caller, and the buffer"
+)]
+fn base_and_path(
+    process: ObjectId,
+    handle: u64,
+    source: (u64, u64),
+    buffer: &mut [u8; MAX_PATH],
+) -> Result<(Held<NodeId>, &[u8]), AxiomError> {
+    let handle = user_handle(handle)?;
+    let access = directory(Rights::READ | Rights::WRITE);
+    check_handle(process, handle, access)?;
+    let (pointer, length) = source;
+    let source = path_buffer(pointer, length)?;
+
+    let base = Held::new(complete(process, |round| {
+        let id = round.handles.get(handle, access)?;
+        let source = round.memory.check(round.arena, &source)?;
+        let present = round.memory.ready()?;
+
+        source.read_to(&present, buffer)?;
+        take_node(round.arena, id)
+    })?);
+    let path = buffer
+        .get(..source.len())
+        .ok_or(AxiomError::InvalidArgument)?;
+    Ok((base, path))
 }
 
 /// `mkdir(directory, path, path_length)`.
@@ -324,10 +520,9 @@ pub(super) fn mkdir(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
-    let path = copy_path(pointer, length, &mut buffer)?;
-    synced(with_fs(|fs| vfs::mkdir(fs, base, path)))
+    let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
+    synced(with_fs(|fs| vfs::mkdir(fs, base.value, path)))
 }
 
 /// `unlink(directory, path, path_length)`.
@@ -341,10 +536,9 @@ pub(super) fn unlink(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
-    let path = copy_path(pointer, length, &mut buffer)?;
-    synced(with_fs(|fs| vfs::unlink(fs, base, path)))
+    let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
+    synced(with_fs(|fs| vfs::unlink(fs, base.value, path)))
 }
 
 /// `rmdir(directory, path, path_length)`.
@@ -358,10 +552,9 @@ pub(super) fn rmdir(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
-    let base = writable_base(process, handle)?;
     let mut buffer = [0u8; MAX_PATH];
-    let path = copy_path(pointer, length, &mut buffer)?;
-    synced(with_fs(|fs| vfs::rmdir(fs, base, path)))
+    let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
+    synced(with_fs(|fs| vfs::rmdir(fs, base.value, path)))
 }
 
 /// `rename(directory, from, from_length, to, to_length)`.
@@ -377,11 +570,31 @@ pub(super) fn rename(
     to: u64,
     to_length: u64,
 ) -> Result<u64, AxiomError> {
-    let base = writable_base(process, handle)?;
-    let mut from_buffer = [0u8; MAX_PATH];
-    let from = copy_path(from, from_length, &mut from_buffer)?;
+    let handle = user_handle(handle)?;
+    let access = directory(Rights::READ | Rights::WRITE);
+    check_handle(process, handle, access)?;
+    let from_source = path_buffer(from, from_length)?;
+    let to_source = path_buffer(to, to_length)?;
 
+    let mut from_buffer = [0u8; MAX_PATH];
     let mut to_buffer = [0u8; MAX_PATH];
-    let to = copy_path(to, to_length, &mut to_buffer)?;
+    let base = Held::new(complete(process, |round| {
+        let id = round.handles.get(handle, access)?;
+        let from = round.memory.check(round.arena, &from_source)?;
+        let to = round.memory.check(round.arena, &to_source)?;
+        let present = round.memory.ready()?;
+
+        from.read_to(&present, &mut from_buffer)?;
+        to.read_to(&present, &mut to_buffer)?;
+        take_node(round.arena, id)
+    })?);
+
+    let from = from_buffer
+        .get(..from_source.len())
+        .ok_or(AxiomError::InvalidArgument)?;
+    let to = to_buffer
+        .get(..to_source.len())
+        .ok_or(AxiomError::InvalidArgument)?;
+    let base = base.value;
     synced(with_fs(|fs| vfs::rename(fs, Rename { base, from, to })))
 }

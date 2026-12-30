@@ -212,7 +212,11 @@ These notes cover the implementation through 0.7.0. The
   `user-runtime`, and `user_runtime::main!`. Its `build.rs` passes
   `-T link.ld --no-pie -znorelro --strip-all` with `rustc-link-arg-bins`.
   This makes only the program `ET_EXEC` and keeps the kernel a static PIE.
-  RELRO can share a page with `.bss`, which the loader rejects. Unstripped
+  RELRO can share a page with `.bss`, which the loader rejects. The runtime
+  emits the ABI version note as `.note.axiom`. Each `link.ld` keeps that
+  section beside `.rodata` and discards other notes. It places `.data.rel.ro`
+  in `.data`, because that section makes its segment writable, and the
+  read-only note cannot share a page with it. Unstripped
   symbol names hash the checkout path. Bare-metal-only crates set
   `default-target` and `test = false` so mixed workspace commands can
   build host tools on ARM64 hosts. Use Cargo `--target` to override the
@@ -225,7 +229,10 @@ These notes cover the implementation through 0.7.0. The
 - Register new programs in the `programs` list in `tools/build-image.sh` and
   in the README program table. Archive names drop the `user-` prefix.
   Programs always build in release. Debug programs would consume most of
-  the RAM filesystem's data budget.
+  the RAM filesystem's data budget. `mkinitramfs` refuses a program without a
+  version note. `--archived NAME` accepts one by name, for a program binary
+  kept from ABI 1.0. A change to the version in `abi::version` needs a rebuild
+  of every program, because a 1.n note must match the kernel exactly.
 - Build reproducible archives through `tools/build-image.sh`. rustc can
   translate `/rustc/<commit>/...` panic locations into a machine-local
   toolchain path when `rust-src` is installed. The target rustflags keep
@@ -288,6 +295,16 @@ These notes cover the implementation through 0.7.0. The
   from the kernel thread after switching away. Keep syscall scratch buffers
   within the 16 KiB kernel stack budget. Current paths use at most two
   256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
+- A new system call with a buffer goes through `syscall::user_memory`. Name
+  each buffer once as a `UserBuffer`, then do the checks, the copy, and the
+  effect in one `complete` round. The closure can run several times, so it
+  must change nothing before `ready` succeeds, and it must take nothing from
+  a value it computed in an earlier round. Device work goes between rounds,
+  on kernel memory. A call keeps no reference, pin, or heap memory on its
+  stack while it can give up the CPU (U9).
+- `objects::address_space` makes every change to a user mapping. Prepare the
+  change under `OBJECTS`, then call `Change::complete`. Nothing else may write
+  user page-table entries, because the table of ranges must agree with them.
 - Process grants occupy `rdi`, `rsi`, `rdx`, and `rcx`. Argument bytes use
   `r8` and `r9`. The shells use slot 0 for console and slot 1 for the base
   directory. The two service endpoints fill the remaining slots.
@@ -414,6 +431,15 @@ These notes cover the implementation through 0.7.0. The
   or the kernel. Use `ipc::kernel_pair` for paired endpoints and
   `process::close_in` to end a proxy's child. A lost wake hangs `finish`
   until the harness's 60-second timeout.
+- The feature `user-page-hooks` adds the hooks in `kernel/src/tests/hooks.rs` to
+  the cases that need them. `memory::change_user_page` changes one user page. It
+  can leave, arrive, or lose write access. `after_round` runs a queued change
+  right after a round releases the lock, which is where a second CPU could act.
+  `user-copy` also takes the user half of the page table away during each round,
+  so a copy through a user address faults. With the hooks, the kernel also panics
+  if the pages of a memory object go while the object lock is held.
+- `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
+  `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live
   objects by kind, kernel handles, ring-0 stack slots, and filesystem
   nodes, data, and pins. Compare after each cycle. To test an exhausted

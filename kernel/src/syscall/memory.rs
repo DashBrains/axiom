@@ -1,0 +1,417 @@
+//! Memory objects, and the mappings of the caller's address space
+//! (ADR 0045). The calls are provisional, so only a program built for this
+//! ABI version reaches them.
+//!
+//! Each validates in the usual order (U6), and a refused call has no effect.
+//! A call that touches a range in an unfinished change waits, as for an absent
+//! page.
+
+use abi::memory::{
+    AddressSpaceInfo, CACHE_NORMAL, KIND_ANONYMOUS, MAP_IN_RESERVED, MapRequest, MemoryInfo,
+    OBJECT_RIGHTS, Permissions, RegionInfo, SPACE_RIGHTS, STATE_FREE, STATE_MAPPED, STATE_RESERVED,
+    UNMAP_TO_RESERVED,
+};
+use abi::{AxiomError, Handle, ObjectKind, Rights, user};
+use handle_table::Access;
+use mapping_table::{Afterward, Mapping, Placement, Region, Span, Usage};
+use object_arena::ObjectId;
+
+use super::user_memory::{
+    NEVER, Read, Record, Round, Stop, UserBuffer, UserMemory, Write, complete, copy_in,
+};
+use super::{user_handle, with_own_handles};
+use crate::memory::Pages;
+use crate::objects::address_space::{self, NewMapping, Refused, Target};
+use crate::objects::{self, arena_error, undo_insert};
+use crate::{process, scheduler};
+
+const fn space_with(rights: Rights) -> Access {
+    Access::new(ObjectKind::AddressSpace, rights)
+}
+
+const fn object_with(rights: Rights) -> Access {
+    Access::new(ObjectKind::MemoryRegion, rights)
+}
+
+/// Ends the round for a refused change or query.
+fn refused(refused: Refused, memory: &UserMemory) -> Stop {
+    match refused {
+        Refused::Changing => memory.wait(),
+        Refused::Failed(error) => error.into(),
+    }
+}
+
+/// `memory_create(size, rights, flags)`: a new object of cleared pages, all of
+/// them committed.
+///
+/// The pages are cleared in groups. Between two groups the thread gives up the
+/// CPU, and it can be ended there, so the pages then belong to its thread
+/// object.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn create(
+    caller: ObjectId,
+    size: u64,
+    rights: u64,
+    flags: u64,
+) -> Result<u64, AxiomError> {
+    if size == 0 || !size.is_multiple_of(user::PAGE_SIZE) {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let rights = u16::try_from(rights)
+        .ok()
+        .and_then(Rights::from_bits)
+        .filter(|rights| OBJECT_RIGHTS.contains(*rights))
+        .ok_or(AxiomError::InvalidArgument)?;
+    if flags != 0 {
+        return Err(AxiomError::InvalidArgument);
+    }
+    // Checked again below. Refusing now saves the work.
+    with_own_handles(caller, |arena, handles| {
+        if arena.has_free_slot() && handles.has_free_slot() {
+            Ok(())
+        } else {
+            Err(AxiomError::OutOfMemory)
+        }
+    })?;
+
+    let mut pages = Pages::promise(size / user::PAGE_SIZE)?;
+    while !pages.supply()? {
+        process::keep_pages(caller, pages)?;
+        scheduler::yield_now();
+        pages = process::take_pages(caller)?;
+    }
+
+    let mut pages = Some(pages);
+    let (object, handle) = with_own_handles(caller, |arena, handles| {
+        let object = objects::insert_memory(arena, &mut pages)?;
+        Ok((object, handles.insert(object_with(rights), object)))
+    })?;
+    if handle.is_err() {
+        objects::release(&[object]);
+    }
+    handle.map(|handle| u64::from(handle.to_raw()))
+}
+
+/// `memory_info(object, pointer)`.
+pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(object)?;
+    with_own_handles(caller, |_, handles| {
+        handles.get(handle, object_with(Rights::READ))
+    })?;
+    let destination = UserBuffer::<Write>::new(pointer, MemoryInfo::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, object_with(Rights::READ))?;
+        let destination = round.memory.check(round.arena, &destination)?;
+        let object = round.arena.get(id).map_err(arena_error)?;
+        let size = object.as_memory()?.size();
+        let present = round.memory.ready()?;
+
+        let info = MemoryInfo {
+            size,
+            committed: size,
+            kind: KIND_ANONYMOUS,
+            cache_mode: CACHE_NORMAL,
+            flags: 0,
+            reserved: 0,
+        };
+        destination.write_from(&present, &info.encode())?;
+        Ok(0)
+    })
+}
+
+/// `address_space_self()`: a handle to the caller's address space. It can be
+/// neither copied nor sent.
+pub(super) fn own_space(caller: ObjectId) -> Result<u64, AxiomError> {
+    with_own_handles(caller, |arena, handles| {
+        let space = process::address_space_id(arena, caller)?;
+        let handle = handles.insert(space_with(SPACE_RIGHTS), space)?;
+        if let Err(error) = arena.retain(space) {
+            undo_insert(handles, handle);
+            return Err(arena_error(error));
+        }
+        Ok(u64::from(handle.to_raw()))
+    })
+}
+
+/// `address_space_info(space, pointer)`.
+pub(super) fn space_info(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    limits(caller, handle, Rights::READ)?;
+    let destination = UserBuffer::<Write>::new(pointer, AddressSpaceInfo::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, space_with(Rights::READ))?;
+        let destination = round.memory.check(round.arena, &destination)?;
+        let space = round.arena.get(id).map_err(arena_error)?;
+        let mappings = space.as_address_space()?.mappings();
+        let info = AddressSpaceInfo {
+            lowest: mappings.limits().start(),
+            end: mappings.limits().end(),
+            mapped: mappings.mapped_bytes(),
+            page_size: PAGE_SIZE,
+            reserved: 0,
+        };
+        let present = round.memory.ready()?;
+
+        destination.write_from(&present, &info.encode())?;
+        Ok(0)
+    })
+}
+
+/// The page size as the record holds it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a page is 4 KiB, which fits 32 bits"
+)]
+const PAGE_SIZE: u32 = user::PAGE_SIZE as u32;
+
+/// Checks the caller's handle to an address space, before the numbers among
+/// the arguments. Returns the addresses the space can use.
+fn limits(caller: ObjectId, handle: Handle, rights: Rights) -> Result<Span, AxiomError> {
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(handle, space_with(rights))?;
+        let space = arena.get(id).map_err(arena_error)?.as_address_space()?;
+        Ok(space.mappings().limits())
+    })
+}
+
+/// Checks the numbers that name a range: `address`, 0 for the kernel to
+/// choose, and `length`.
+fn target(
+    (address, length): (u64, u64),
+    placement: Placement,
+    limits: Span,
+) -> Result<Target, AxiomError> {
+    if address == 0 {
+        // Any start will do to check the length.
+        Span::new(0, length).ok_or(AxiomError::InvalidArgument)?;
+        return Ok(Target::Anywhere);
+    }
+
+    Span::new(address, length)
+        .filter(|span| limits.contains(*span))
+        .map(|_| Target::At(address, placement))
+        .ok_or(AxiomError::InvalidArgument)
+}
+
+/// The values of a `MapRequest`, checked in the order of ADR 0045 up to the
+/// object handle.
+struct Request {
+    target: Target,
+    length: u64,
+    offset: u64,
+    permissions: Permissions,
+    maximum: Permissions,
+}
+
+impl Request {
+    fn new(request: &MapRequest, limits: Span) -> Result<Self, AxiomError> {
+        let MapRequest {
+            object: _,
+            offset,
+            length,
+            address,
+            permissions,
+            maximum,
+            flags,
+            reserved,
+        } = *request;
+        let placement = match flags {
+            0 => Placement::InFree,
+            MAP_IN_RESERVED if address != 0 => Placement::InReserved,
+            _ => return Err(AxiomError::InvalidArgument),
+        };
+        let target = target((address, length), placement, limits)?;
+        Span::new(offset, length).ok_or(AxiomError::InvalidArgument)?;
+        let (Some(permissions), Some(maximum), 0) = (
+            Permissions::from_bits(permissions),
+            Permissions::from_bits(maximum),
+            reserved,
+        ) else {
+            return Err(AxiomError::InvalidArgument);
+        };
+        if !permissions.is_mappable() || !maximum.is_maximum() {
+            return Err(AxiomError::InvalidArgument);
+        }
+        if !maximum.contains(permissions) {
+            return Err(AxiomError::AccessDenied);
+        }
+
+        Ok(Self {
+            target,
+            length,
+            offset,
+            permissions,
+            maximum,
+        })
+    }
+}
+
+/// `address_space_map(space, request)`. Returns the address.
+pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    let writer = space_with(Rights::WRITE);
+    let limits = limits(caller, handle, Rights::WRITE)?;
+    let source = UserBuffer::<Read>::new(pointer, MapRequest::SIZE as u64)?;
+
+    let mut bytes = [0u8; MapRequest::SIZE];
+    let record = Record {
+        source,
+        destination: &mut bytes,
+        deadline: NEVER,
+    };
+    copy_in(caller, record, |handles| {
+        handles.get(handle, writer).map(|_| ())
+    })?;
+    let record = MapRequest::decode(&bytes);
+    let request = Request::new(&record, limits)?;
+    let object = user_handle(record.object)?;
+
+    let change = complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            memory,
+        } = round;
+        let space = handles.get(handle, writer)?;
+        let new = NewMapping {
+            target: request.target,
+            length: request.length,
+            mapping: Mapping {
+                object: handles.get(object, object_with(request.maximum.rights()))?,
+                offset: request.offset,
+                permissions: request.permissions,
+                maximum: request.maximum,
+            },
+        };
+        address_space::begin_map(arena, space, new).map_err(|error| refused(error, memory))
+    })?;
+
+    let start = change.span().start();
+    change.complete(scheduler::yield_now)?;
+    Ok(start)
+}
+
+/// `address_space_reserve(space, address, length)`. Returns the address.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn reserve(
+    caller: ObjectId,
+    space: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    let limits = limits(caller, handle, Rights::WRITE)?;
+    let target = target((address, length), Placement::InFree, limits)?;
+
+    complete(caller, |round| {
+        let space = round.handles.get(handle, space_with(Rights::WRITE))?;
+        address_space::reserve(round.arena, space, (target, length))
+            .map(Span::start)
+            .map_err(|error| refused(error, &round.memory))
+    })
+}
+
+/// `address_space_unmap(space, address, length, flags)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn unmap(
+    caller: ObjectId,
+    space: u64,
+    address: u64,
+    length: u64,
+    flags: u64,
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    let limits = limits(caller, handle, Rights::WRITE)?;
+    let span = Span::new(address, length)
+        .filter(|span| limits.contains(*span))
+        .ok_or(AxiomError::InvalidArgument)?;
+    let afterward = if flags == 0 {
+        Afterward::Free
+    } else if flags == u64::from(UNMAP_TO_RESERVED) {
+        Afterward::Reserved
+    } else {
+        return Err(AxiomError::InvalidArgument);
+    };
+
+    let change = complete(caller, |round| {
+        let space = round.handles.get(handle, space_with(Rights::WRITE))?;
+        address_space::begin_unmap(round.arena, space, (span, afterward))
+            .map_err(|error| refused(error, &round.memory))
+    })?;
+
+    change.complete(scheduler::yield_now)?;
+    Ok(0)
+}
+
+/// `address_space_query(space, address, pointer)`: the whole range around any
+/// address.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn query(
+    caller: ObjectId,
+    space: u64,
+    address: u64,
+    pointer: u64,
+) -> Result<u64, AxiomError> {
+    let handle = user_handle(space)?;
+    let limits = limits(caller, handle, Rights::READ)?;
+    if address < limits.start() || address >= limits.end() {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let destination = UserBuffer::<Write>::new(pointer, RegionInfo::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, space_with(Rights::READ))?;
+        let destination = round.memory.check(round.arena, &destination)?;
+        let space = round.arena.get(id).map_err(arena_error)?;
+        let region = space
+            .as_address_space()?
+            .mappings()
+            .region(address)
+            .map_err(|error| refused(error.into(), &round.memory))?;
+        let present = round.memory.ready()?;
+
+        destination.write_from(&present, &region_info(region).encode())?;
+        Ok(0)
+    })
+}
+
+fn region_info(region: Region<ObjectId>) -> RegionInfo {
+    let range = RegionInfo {
+        start: region.span.start(),
+        length: region.span.length(),
+        ..RegionInfo::default()
+    };
+    match region.usage {
+        Usage::Free => RegionInfo {
+            state: STATE_FREE,
+            ..range
+        },
+        Usage::Reserved => RegionInfo {
+            state: STATE_RESERVED,
+            ..range
+        },
+        Usage::Mapped(mapping) => RegionInfo {
+            offset: mapping.offset,
+            state: STATE_MAPPED,
+            permissions: mapping.permissions.bits(),
+            maximum: mapping.maximum.bits(),
+            kind: KIND_ANONYMOUS,
+            cache_mode: CACHE_NORMAL,
+            ..range
+        },
+    }
+}

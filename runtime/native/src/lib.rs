@@ -12,7 +12,7 @@
 //!
 //! The returned value is the exit status. Programs are allocation-free:
 //! there is no user heap; a program that needs more than its 64 KiB stack
-//! claims a static [`Region`] once.
+//! claims a static [`Region`] once, or takes a [`memory::Buffer`].
 //!
 //! Writing to one's own console cannot report its own failure, so console
 //! output is best-effort: [`print!`], [`println!`], [`Out::print`], and
@@ -27,6 +27,8 @@
               cannot see"
 )]
 
+pub mod memory;
+
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -37,6 +39,12 @@ pub use abi;
 use abi::fs::{DirEntry, MAX_NAME, NodeKind, Stat};
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS};
 use abi::{AxiomError, Handle, Rights, syscall};
+
+/// The ABI version this program was built for. The program's linker script
+/// keeps the section, and the loader and the image packer read it.
+#[used]
+#[unsafe(link_section = ".note.axiom")]
+static ABI_NOTE: abi::version::Note = abi::version::NOTE;
 
 /// Exit status after a panic.
 pub const PANIC_STATUS: u64 = 101;

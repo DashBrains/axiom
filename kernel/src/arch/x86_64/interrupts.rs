@@ -360,7 +360,9 @@ pub(super) fn map_controller(physical: u64) -> Result<mmio::MmioRegion, Interrup
     }
     mmio::map(physical, FRAME_SIZE)
         .map_err(|error| match error {
-            MemoryError::OutOfFrames | MemoryError::WindowFull => InterruptError::OutOfMemory,
+            MemoryError::OutOfFrames | MemoryError::OutOfHeap | MemoryError::WindowFull => {
+                InterruptError::OutOfMemory
+            }
             MemoryError::AlreadyInitialized
             | MemoryError::NotInitialized
             | MemoryError::MissingPhysicalMemoryMapping

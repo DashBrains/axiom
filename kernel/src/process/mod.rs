@@ -13,17 +13,17 @@
 //! the scheduler (kill).
 
 use abi::process::{ExitStatus, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
+use abi::version::{self, Version};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
 use object_arena::{Arena, ObjectId};
 
 use crate::arch::user::{UserEntry, UserFault};
-use crate::memory;
-use crate::objects::{
-    self, AddressSpace, Delegation, Object, Process, ProcessState, Thread, arena_error,
-};
-use crate::scheduler::{self, NewThread};
+use crate::memory::Pages;
+use crate::objects::address_space::{self, AddressSpace};
+use crate::objects::{self, Delegation, Object, Process, ProcessState, Thread, arena_error};
+use crate::scheduler::{self, NewThread, ThreadState};
 use loader::LoadError;
 
 pub(crate) mod loader;
@@ -93,8 +93,7 @@ impl<'a> ValidatedImage<'a> {
     fn new(image: ProgramImage<'a>) -> Result<Self, LoadError> {
         match image {
             ProgramImage::Elf(bytes) => {
-                let plan =
-                    elf_check::validate(bytes, &loader::policy()).map_err(LoadError::Invalid)?;
+                let plan = loader::check(bytes)?;
                 Ok(Self::Elf { bytes, plan })
             }
             #[cfg(feature = "qemu-test")]
@@ -102,16 +101,26 @@ impl<'a> ValidatedImage<'a> {
         }
     }
 
-    /// Maps the program into the address space `root` and returns its entry
+    /// Maps the program into the address space `space` and returns its entry
     /// point.
-    fn map(&self, root: u64) -> Result<u64, LoadError> {
+    fn map(&self, space: ObjectId) -> Result<u64, LoadError> {
         match self {
             Self::Elf { bytes, plan } => {
-                loader::map_segments(root, bytes, plan)?;
+                loader::map_segments(space, bytes, plan)?;
                 Ok(plan.entry)
             }
             #[cfg(feature = "qemu-test")]
-            Self::Embedded => Ok(usermode::map_embedded(root)?),
+            Self::Embedded => Ok(usermode::map_embedded(space)?),
+        }
+    }
+
+    /// The ABI version the program was built for. A program without a note is
+    /// a 1.0 program, and so are the embedded test programs.
+    fn version(&self) -> Version {
+        match self {
+            Self::Elf { plan, .. } => plan.abi_note.unwrap_or(version::LEGACY),
+            #[cfg(feature = "qemu-test")]
+            Self::Embedded => version::LEGACY,
         }
     }
 }
@@ -134,21 +143,17 @@ pub(crate) struct NewProcess<'a> {
     pub grants: &'a [(Handle, Rights)],
 }
 
-/// Resources created before the process object owns them; freed on drop
-/// unless disarmed.
+/// What is created before the process object owns it; given back on drop
+/// unless disarmed. Dropped without the `OBJECTS` lock.
 struct Partial {
-    root: Option<u64>,
+    space: Option<ObjectId>,
     kernel_stack: Option<usize>,
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        if let Some(root) = self.root.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a drop cannot report a failed teardown"
-            )]
-            let _ = memory::destroy_address_space(root);
+        if let Some(space) = self.space.take() {
+            objects::release(&[space]);
         }
         if let Some(slot) = self.kernel_stack.take() {
             usermode::free_kernel_stack(slot);
@@ -209,14 +214,14 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
 
     let kernel_stack = usermode::allocate_kernel_stack()?;
     let mut partial = Partial {
-        root: None,
+        space: None,
         kernel_stack: Some(kernel_stack),
     };
-    let root = memory::create_address_space().map_err(AxiomError::from)?;
-    partial.root = Some(root);
+    let space = address_space::create()?;
+    partial.space = Some(space);
 
-    let entry = image.map(root)?;
-    let args_address = usermode::map_stack(root, args)?;
+    let entry = image.map(space)?;
+    let args_address = usermode::map_stack(space, args)?;
 
     let mut undo = Undo::new();
     let result = objects::with_objects(|arena, kernel| {
@@ -226,10 +231,6 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             source,
             undo: &mut undo,
         };
-
-        let space = registration.insert(Object::AddressSpace(AddressSpace { root }))?;
-        // The address space object now owns the page tables.
-        partial.root = None;
 
         let mut handles = ProcessHandles::new();
         let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
@@ -243,16 +244,20 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             stack_top: args_address,
             args: registers,
             kernel_stack,
+            building: None,
         }))?;
         partial.kernel_stack = None;
 
-        registration.insert(Object::Process(Process {
+        let process = registration.insert(Object::Process(Process {
             handles,
             address_space: space,
             thread,
             kernel_stack,
             state: ProcessState::Ready,
-        }))
+            version: image.version(),
+        }))?;
+        partial.space = None;
+        Ok(process)
     });
 
     result.map_err(|error| {
@@ -261,17 +266,17 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     })
 }
 
-/// Ids whose references must be released if `create` fails midway: the
-/// address space, each grant, the thread, and the process.
+/// Ids whose references must be released if `create` fails midway: each
+/// grant, the thread, and the process.
 struct Undo {
-    ids: [ObjectId; MAX_GRANTS + 3],
+    ids: [ObjectId; MAX_GRANTS + 2],
     count: usize,
 }
 
 impl Undo {
     fn new() -> Self {
         Self {
-            ids: [ObjectId::from_raw(0); MAX_GRANTS + 3],
+            ids: [ObjectId::from_raw(0); MAX_GRANTS + 2],
             count: 0,
         }
     }
@@ -323,6 +328,7 @@ impl Registration<'_> {
             }
             GrantSource::Process(parent) => {
                 with_handles_taken(self.arena, parent, |arena, table| {
+                    check_can_leave(table.attenuate(handle, rights)?.0.kind)?;
                     let delegation = Delegation {
                         table,
                         source: handle,
@@ -366,13 +372,74 @@ fn thread_ref(arena: &ObjectArena, id: ObjectId) -> Result<&Thread, AxiomError> 
     arena.get(id).map_err(arena_error)?.as_thread()
 }
 
-#[cfg(feature = "qemu-test")]
 fn thread_mut(arena: &mut ObjectArena, id: ObjectId) -> Result<&mut Thread, AxiomError> {
     arena.get_mut(id).map_err(arena_error)?.as_thread_mut()
 }
 
-fn space_root(arena: &ObjectArena, id: ObjectId) -> Result<u64, AxiomError> {
-    Ok(arena.get(id).map_err(arena_error)?.as_address_space()?.root)
+fn space_ref(arena: &ObjectArena, id: ObjectId) -> Result<&AddressSpace, AxiomError> {
+    arena.get(id).map_err(arena_error)?.as_address_space()
+}
+
+/// The address space of the process `id`.
+pub(crate) fn address_space(
+    arena: &ObjectArena,
+    id: ObjectId,
+) -> Result<&AddressSpace, AxiomError> {
+    space_ref(arena, address_space_id(arena, id)?)
+}
+
+/// The address space object of the process `id`, which holds the reference.
+pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
+    Ok(process_ref(arena, id)?.address_space)
+}
+
+/// The ABI version the program of the process `id` was built for.
+pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, AxiomError> {
+    Ok(process_ref(arena, id)?.version)
+}
+
+/// Checks that a handle to an object of `kind` can go to another process. No
+/// memory object can, for now (ADR 0045).
+///
+/// # Errors
+///
+/// `Unsupported` for a memory object.
+pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> {
+    match kind {
+        ObjectKind::MemoryRegion => Err(AxiomError::Unsupported),
+        ObjectKind::Task
+        | ObjectKind::Channel
+        | ObjectKind::Console
+        | ObjectKind::Process
+        | ObjectKind::Thread
+        | ObjectKind::AddressSpace
+        | ObjectKind::File
+        | ObjectKind::Directory
+        | ObjectKind::NetDevice => Ok(()),
+    }
+}
+
+/// Gives `pages` to the thread of the running process `id`, which is about to
+/// give up the CPU and can be ended there.
+pub(crate) fn keep_pages(id: ObjectId, pages: Pages) -> Result<(), AxiomError> {
+    // Outside the hold, so a failure frees them after it (O3).
+    let mut pages = Some(pages);
+    objects::with_objects(|arena, _| {
+        let thread = process_ref(arena, id)?.thread;
+        thread_mut(arena, thread)?.building = pages.take();
+        Ok(())
+    })
+}
+
+/// Takes back what [`keep_pages`] stored.
+pub(crate) fn take_pages(id: ObjectId) -> Result<Pages, AxiomError> {
+    objects::with_objects(|arena, _| {
+        let thread = process_ref(arena, id)?.thread;
+        thread_mut(arena, thread)?
+            .building
+            .take()
+            .ok_or(AxiomError::Busy)
+    })
 }
 
 /// Gives back a reference taken a moment ago, so it is not the last and
@@ -414,7 +481,7 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
         return Err(AxiomError::Busy);
     }
 
-    let root = space_root(arena, space)?;
+    let root = space_ref(arena, space)?.root();
     let thread = thread_ref(arena, thread)?;
     let entry = UserEntry {
         instruction_pointer: thread.entry,
@@ -436,6 +503,27 @@ pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), 
 pub(crate) enum Poll {
     Done(UserReturn),
     Pending(usize),
+}
+
+/// What [`poll`] would find, without reaping the thread. For a process that
+/// has been started, as every child of a user process is.
+///
+/// # Errors
+///
+/// `Busy` if the process has not been started.
+pub(crate) fn peek(arena: &ObjectArena, id: ObjectId) -> Result<Poll, AxiomError> {
+    let process = process_ref(arena, id)?;
+    match process.state {
+        ProcessState::Finished(result) => Ok(Poll::Done(result)),
+        ProcessState::Ready => Err(AxiomError::Busy),
+        ProcessState::Running => Ok(match scheduler::state(process.kernel_stack) {
+            ThreadState::Finished(result) => Poll::Done(result),
+            ThreadState::Free
+            | ThreadState::Runnable
+            | ThreadState::Running
+            | ThreadState::Blocked(_) => Poll::Pending(process.kernel_stack),
+        }),
+    }
 }
 
 /// Reaps the process's thread if it has finished (starting it first if it
@@ -594,13 +682,35 @@ pub(crate) fn child_grants(
     })
 }
 
+/// The process's address space object, which the process keeps alive.
+#[cfg(feature = "qemu-test")]
+pub(crate) fn address_space_object(process: Handle) -> Result<ObjectId, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| {
+        address_space_id(arena, id)
+    })
+}
+
 /// Physical root of the process's address space.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
-        let space = process_ref(arena, id)?.address_space;
-        space_root(arena, space)
+        Ok(address_space(arena, id)?.root())
     })
+}
+
+/// Makes a not-yet-run process one whose program was built for `version`.
+#[cfg(feature = "qemu-test")]
+pub(crate) fn set_version(process: Handle, version: Version) -> Result<(), AxiomError> {
+    with_process(process, Rights::ADMIN, |arena, _, id| {
+        process_mut(arena, id)?.version = version;
+        Ok(())
+    })
+}
+
+/// The ABI version of the process's program.
+#[cfg(feature = "qemu-test")]
+pub(crate) fn program_version(process: Handle) -> Result<Version, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| version(arena, id))
 }
 
 /// A new kernel handle to the process's thread (READ only; test kernels).

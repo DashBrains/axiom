@@ -4,7 +4,8 @@
 //! table (slot, generation, kind, rights), then counts and lengths, then
 //! user memory, and only then changes anything. A refused `send` queues
 //! nothing and takes no reference; a refused `receive` leaves the message
-//! queued and the caller's table as it was.
+//! queued and the caller's table as it was. Grant records and the handles of
+//! `wait_any` are copied once, and every later check uses that copy.
 
 use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
 use abi::process::Grant;
@@ -12,13 +13,17 @@ use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, UserSlice, Write};
-use super::{user_handle, with_own_handles};
+use super::user_memory::{
+    CheckedBuffer, NEVER, PagesPresent, Read, Record, Round, Stop, UserBuffer, Write, complete,
+    copy_in,
+};
+use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::devices;
 use crate::ipc::{self, Message, Transfer};
 use crate::objects::{
     Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
 };
+use crate::process::check_can_leave;
 use crate::scheduler::{self, Block, clock};
 
 /// Bytes a handle takes in user memory.
@@ -58,9 +63,8 @@ pub(super) fn send(
     grant_count: u64,
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
-    with_own_handles(caller, |_, handles| {
-        handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))
-    })?;
+    let sender = Access::new(ObjectKind::Channel, Rights::WRITE);
+    with_own_handles(caller, |_, handles| handles.get(endpoint, sender))?;
     let length = usize::try_from(length)
         .ok()
         .filter(|&length| length <= MAX_BYTES)
@@ -69,29 +73,44 @@ pub(super) fn send(
         .ok()
         .filter(|&count| count <= MAX_HANDLES)
         .ok_or(AxiomError::InvalidArgument)?;
-    let message = UserSlice::<Read>::new_unless_empty(pointer, length as u64)?;
+    let message = UserBuffer::<Read>::new_unless_empty(pointer, length as u64)?;
     let grant_records =
-        UserSlice::<Read>::new_unless_empty(grants_pointer, (count * Grant::SIZE) as u64)?;
+        UserBuffer::<Read>::new_unless_empty(grants_pointer, (count * Grant::SIZE) as u64)?;
 
-    let mut bytes_buffer = [0u8; MAX_BYTES];
-    let bytes = message.read_to(&mut bytes_buffer)?;
-    let mut records_buffer = [0u8; MAX_HANDLES * Grant::SIZE];
-    let records = grant_records.read_to(&mut records_buffer)?;
+    let mut records = [0u8; MAX_HANDLES * Grant::SIZE];
+    let copied = Record {
+        source: grant_records,
+        destination: &mut records,
+        deadline: NEVER,
+    };
+    copy_in(caller, copied, |handles| {
+        handles.get(endpoint, sender).map(|_| ())
+    })?;
     let mut grants = [None; MAX_HANDLES];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
-    for (record, grant) in records.iter().zip(grants.iter_mut()) {
+    for (record, grant) in records.iter().zip(grants.iter_mut()).take(count) {
         *grant = Some(Grant::decode(record).ok_or(AxiomError::InvalidArgument)?);
     }
+    check_granted_rights(caller, grants.iter().flatten().map(|grant| grant.rights))?;
 
-    with_own_handles(caller, |arena, handles| {
-        let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))?;
-        let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
-
+    let mut buffer = [0u8; MAX_BYTES];
+    complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            memory,
+        } = round;
+        let id = handles.get(endpoint, sender)?;
+        let message = memory.check(arena, &message)?;
         let transfers = resolve_transfers(handles, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
+        let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
         check_room(arena, peer, transfers)?;
+        let present = memory.ready()?;
+
+        let bytes = message.read_to(&present, &mut buffer)?;
         retain_all(arena, transfers)?;
-        enqueue(arena, peer, Outgoing { bytes, transfers })
+        Ok(enqueue(arena, peer, Outgoing { bytes, transfers })?)
     })
 }
 
@@ -107,6 +126,7 @@ fn resolve_transfers(
         if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
             return Err(AxiomError::AccessDenied);
         }
+        check_can_leave(kind)?;
         *transfer = Transfer {
             id: object,
             kind,
@@ -195,16 +215,10 @@ fn enqueue(
     Ok(0)
 }
 
-/// A `receive` in progress: the endpoint, the waiting thread's slot, and the
-/// user buffers it fills.
-struct Receive {
-    endpoint: Handle,
-    slot: usize,
-    bytes: UserSlice<Write>,
-    handles: UserSlice<Write>,
-}
-
-/// `receive(endpoint, pointer, length, handles, handle_count)`.
+/// `receive(endpoint, pointer, length, handles, handle_count)`: waits for a
+/// message, then takes the first one and moves its handles into the caller's
+/// table, all or nothing. Returns the byte count in the low half and the
+/// handle count in the high half.
 #[expect(
     clippy::too_many_arguments,
     reason = "the syscall's register arguments and the caller"
@@ -218,99 +232,105 @@ pub(super) fn receive(
     handle_count: u64,
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
-    with_own_handles(caller, |_, handles| {
-        handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::READ))
-    })?;
+    let receiver = Access::new(ObjectKind::Channel, Rights::READ);
+    with_own_handles(caller, |_, handles| handles.get(endpoint, receiver))?;
     let count = usize::try_from(handle_count)
         .ok()
         .filter(|&count| count <= MAX_HANDLES)
         .ok_or(AxiomError::InvalidArgument)?;
-    let receive = Receive {
-        endpoint,
-        slot: scheduler::current_slot(),
-        bytes: UserSlice::new_unless_empty(pointer, length)?,
-        handles: UserSlice::new_unless_empty(handles_pointer, (count * HANDLE_SIZE) as u64)?,
-    };
+    let byte_buffer = UserBuffer::<Write>::new_unless_empty(pointer, length)?;
+    let handle_buffer =
+        UserBuffer::<Write>::new_unless_empty(handles_pointer, (count * HANDLE_SIZE) as u64)?;
 
-    loop {
-        let taken = with_own_handles(caller, |arena, handles| receive.take(arena, handles))?;
-        match taken {
-            Some((message, received)) => return receive.deliver(&message, &received),
-            None => scheduler::block_current(Block::Message { deadline: u64::MAX }),
-        }
-    }
-}
-
-impl Receive {
-    /// Takes the first queued message and moves its handles into the
-    /// caller's table, all or nothing. With no message, registers the
-    /// caller as a waiter and returns `None`.
-    fn take(
-        &self,
-        arena: &mut ObjectArena,
-        handles: &mut ProcessHandles,
-    ) -> Result<Option<(Message, [Handle; MAX_HANDLES])>, AxiomError> {
-        let id = handles.get(
-            self.endpoint,
-            Access::new(ObjectKind::Channel, Rights::READ),
-        )?;
-        let endpoint = arena.get(id).map_err(arena_error)?.as_channel()?;
-        let peer = endpoint.peer();
-        let front = endpoint.queue().front().copied();
-
-        let Some(message) = front else {
-            if ipc::endpoint(arena, peer).is_none() {
-                return Err(AxiomError::PeerClosed);
-            }
-            scheduler::prepare_message_wait();
-            if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-                endpoint.add_waiter(self.slot);
-            }
-            return Ok(None);
+    complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            memory,
+        } = round;
+        let id = handles.get(endpoint, receiver)?;
+        let bytes_out = memory.check(arena, &byte_buffer)?;
+        let handles_out = memory.check(arena, &handle_buffer)?;
+        let Some(message) = front_or_register(arena, id)? else {
+            return Err(Stop::Event(Block::Message { deadline: u64::MAX }));
         };
-        let handle_capacity = self.handles.len() / HANDLE_SIZE;
-        if message.bytes().len() > self.bytes.len() || message.handles().len() > handle_capacity {
-            return Err(AxiomError::InvalidArgument);
+        if message.bytes().len() > bytes_out.len() || message.handles().len() > count {
+            return Err(AxiomError::InvalidArgument.into());
         }
+        if message.handles().len() > free_slots(handles) {
+            return Err(AxiomError::OutOfMemory.into());
+        }
+        let present = memory.ready()?;
 
         let received = insert_received(handles, &message)?;
-        let carried = carried_endpoints(message.handles())?;
-        if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-            endpoint.queue_mut().pop();
-            endpoint.remove_holds(carried);
-        }
-        for transfer in endpoints(message.handles()) {
-            if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
-                moved.leave_queue();
-            }
-        }
-        Ok(Some((message, received)))
+        take_front(arena, id, &message)?;
+        // The bytes come first, so the handles win where the buffers overlap.
+        bytes_out.write_from(&present, message.bytes())?;
+        let received = received.iter().take(message.handles().len());
+        write_handles(&handles_out, &present, received)?;
+        Ok(message.bytes().len() as u64 | ((message.handles().len() as u64) << 32))
+    })
+}
+
+/// The first message queued on the endpoint `id`. With none, registers the
+/// caller as a waiter and returns `None`.
+///
+/// # Errors
+///
+/// `PeerClosed` if no message is queued and none can come.
+fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomError> {
+    let endpoint = arena.get(id).map_err(arena_error)?.as_channel()?;
+    if let Some(message) = endpoint.queue().front() {
+        return Ok(Some(*message));
+    }
+    if ipc::endpoint(arena, endpoint.peer()).is_none() {
+        return Err(AxiomError::PeerClosed);
     }
 
-    /// Copies a received message and its new handles to the user buffers.
-    /// Returns the byte count in the low half and the handle count in the
-    /// high half.
-    fn deliver(
-        &self,
-        message: &Message,
-        received: &[Handle; MAX_HANDLES],
-    ) -> Result<u64, AxiomError> {
-        let bytes = message.bytes();
-        let count = message.handles().len();
-
-        let mut encoded = [0u8; MAX_HANDLES * HANDLE_SIZE];
-        let (slots, _) = encoded.as_chunks_mut::<HANDLE_SIZE>();
-        for (handle, slot) in received.iter().take(count).zip(slots.iter_mut()) {
-            *slot = handle.to_raw().to_le_bytes();
-        }
-        let encoded = encoded
-            .get(..count * HANDLE_SIZE)
-            .ok_or(AxiomError::InvalidArgument)?;
-
-        self.bytes.write_from(bytes)?;
-        self.handles.write_from(encoded)?;
-        Ok(bytes.len() as u64 | ((count as u64) << 32))
+    scheduler::prepare_message_wait();
+    if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+        endpoint.add_waiter(scheduler::current_slot());
     }
+    Ok(None)
+}
+
+/// Removes `message`, the first one queued on the endpoint `id`, and marks
+/// the endpoints among its handles as no longer queued.
+fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Result<(), AxiomError> {
+    let carried = carried_endpoints(message.handles())?;
+    if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
+        endpoint.queue_mut().pop();
+        endpoint.remove_holds(carried);
+    }
+    for transfer in endpoints(message.handles()) {
+        if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
+            moved.leave_queue();
+        }
+    }
+    Ok(())
+}
+
+/// How many more handles fit in `handles`.
+fn free_slots(handles: &ProcessHandles) -> usize {
+    let stats = handles.stats();
+    stats.capacity - stats.in_use - stats.retired
+}
+
+/// Writes the raw values of `handles` to the caller's handle buffer.
+fn write_handles<'a>(
+    destination: &CheckedBuffer<'_, Write>,
+    present: &PagesPresent<'_>,
+    handles: impl ExactSizeIterator<Item = &'a Handle>,
+) -> Result<(), AxiomError> {
+    let mut encoded = [0u8; MAX_HANDLES * HANDLE_SIZE];
+    let length = handles.len() * HANDLE_SIZE;
+    let (slots, _) = encoded.as_chunks_mut::<HANDLE_SIZE>();
+    for (handle, slot) in handles.zip(slots.iter_mut()) {
+        *slot = handle.to_raw().to_le_bytes();
+    }
+    let encoded = encoded.get(..length).ok_or(AxiomError::InvalidArgument)?;
+
+    destination.write_from(present, encoded)
 }
 
 /// Inserts the message's handles into the caller's table, moving the
@@ -391,6 +411,7 @@ impl WaitSet<'_> {
                 | Object::Process(_)
                 | Object::Thread(_)
                 | Object::AddressSpace(_)
+                | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_) => return Err(AxiomError::WrongKind),
             };
@@ -448,10 +469,20 @@ pub(super) fn wait_any(
         .ok()
         .filter(|count| (1..=MAX_WAIT).contains(count))
         .ok_or(AxiomError::InvalidArgument)?;
-    let source = UserSlice::<Read>::new(pointer, (count * HANDLE_SIZE) as u64)?;
+    let source = UserBuffer::<Read>::new(pointer, (count * HANDLE_SIZE) as u64)?;
+    let deadline = match timeout {
+        FOREVER => FOREVER,
+        ticks => clock::ticks().saturating_add(ticks),
+    };
 
-    let mut raw_buffer = [0u8; MAX_WAIT * HANDLE_SIZE];
-    let raw = source.read_to(&mut raw_buffer)?;
+    let mut raw = [0u8; MAX_WAIT * HANDLE_SIZE];
+    let copied = Record {
+        source,
+        destination: &mut raw,
+        deadline,
+    };
+    // No argument is a handle. The handles in the array are checked below.
+    copy_in(caller, copied, |_| Ok(()))?;
     let mut set = [Handle::from_raw(0); MAX_WAIT];
     let (words, _) = raw.as_chunks::<HANDLE_SIZE>();
     for (word, handle) in words.iter().zip(set.iter_mut()) {
@@ -462,10 +493,6 @@ pub(super) fn wait_any(
         slot: scheduler::current_slot(),
     };
 
-    let deadline = match timeout {
-        FOREVER => FOREVER,
-        ticks => clock::ticks().saturating_add(ticks),
-    };
     loop {
         let wait = with_own_handles(caller, |arena, handles| set.poll(arena, handles))?;
         let polls_device = match wait {

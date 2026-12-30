@@ -24,6 +24,7 @@ initramfs = { path = "../system/process/initramfs" }
 handle-table = { path = "handle-table" }
 object-arena = { path = "object-arena" }
 message-queue = { path = "message-queue" }
+mapping-table = { path = "mapping-table" }
 cmos-rtc = { path = "cmos-rtc" }
 pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
@@ -50,6 +51,9 @@ boot-handoff = { path = "boot-handoff" }
 [features]
 # Test images: exit QEMU through the architecture test hook instead of halting.
 qemu-test = []
+# Hooks that change a user page or a call between its rounds, for the cases
+# below that need them.
+user-page-hooks = ["qemu-test"]
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
@@ -92,6 +96,10 @@ test-http = ["qemu-test", "dep:net-protocol"]
 test-clock = ["qemu-test", "dep:net-protocol"]
 test-https = ["qemu-test", "dep:net-protocol"]
 test-route = ["qemu-test", "dep:net-protocol"]
+test-user-copy = ["user-page-hooks"]
+test-abi-version = ["qemu-test"]
+test-mem-objects = ["user-page-hooks"]
+test-mem-negative = ["user-page-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

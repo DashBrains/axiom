@@ -46,13 +46,14 @@ pub(crate) use self::machine::boot::RegionMap;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::init;
 
-/// Set local IRQ state. The calls take no lock, allocate nothing, and do not
-/// nest as a save-and-restore pair. The scheduler and the executor start
+/// Set and read local IRQ state. The calls take no lock, allocate nothing, and
+/// do not nest as a save-and-restore pair. A caller that restores the state
+/// reads it first. The scheduler and the executor start
 /// enable-and-wait with IRQs masked, their wake condition checked, and no
 /// lock held. A wake that is already pending still ends the wait.
 pub(crate) use self::machine::disable_interrupts;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait};
+pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait, interrupts_enabled};
 
 /// Boot takes over interrupt routing after `init` and scheduler setup.
 /// The first success starts the logical tick and enables IRQs. Later
@@ -71,13 +72,13 @@ pub(crate) use self::machine::message_interrupts::verify_remaining_vectors;
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no
-/// locks held. `user` also copies between kernel and user memory, for
-/// ranges that common code has validated in the running address space.
+/// locks held.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
 
 /// Memory serializes page-table updates and supplies owned frames. Only
-/// task or boot code updates mappings. The backend keeps 4 GiB from
+/// task or boot code updates mappings. `paging` also copies between kernel
+/// memory and present user pages, through its mapping of physical memory. The backend keeps 4 GiB from
 /// `paging::KERNEL_MANAGED_START` free for the heap, kernel stacks, device
 /// registers, and DMA memory. Pointer conversion needs a validated kernel
 /// mapping before dereference.

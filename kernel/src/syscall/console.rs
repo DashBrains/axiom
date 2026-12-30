@@ -1,32 +1,30 @@
 //! Console `read` and `write`, which also serve `File` handles.
 
-use abi::{AxiomError, ObjectKind, Rights};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, UserSlice, Write};
+use super::user_memory::{MAX_COPY, Read, Round, Stop, UserBuffer, Write, complete};
 use super::{fs, user_handle, with_own_handles};
 use crate::console;
 use crate::objects::arena_error;
-use crate::scheduler::{self, Block};
+use crate::scheduler::Block;
 
-/// Bytes copied from user memory per step of `write`.
-const COPY_CHUNK: usize = 256;
+/// Most bytes one `read` takes from the console input.
+const READ_LIMIT: usize = 256;
 
 /// The kind of the caller's handle (slot and generation checked), so `read`
 /// and `write` can serve both consoles and files.
-fn handle_kind(process: ObjectId, handle: u64) -> Result<ObjectKind, AxiomError> {
-    let handle = user_handle(handle)?;
+fn handle_kind(process: ObjectId, handle: Handle) -> Result<ObjectKind, AxiomError> {
     with_own_handles(process, |_, handles| Ok(handles.resolve(handle)?.0))
 }
 
 /// Checks that the caller's `handle` names the console with `right`.
-fn console_handle(process: ObjectId, handle: u64, right: Rights) -> Result<(), AxiomError> {
-    let handle = user_handle(handle)?;
-    with_own_handles(process, |arena, handles| {
-        let object = handles.get(handle, Access::new(ObjectKind::Console, right))?;
-        arena.get(object).map_err(arena_error)?.as_console()
-    })
+fn check_console(round: &Round<'_>, handle: Handle, right: Rights) -> Result<(), AxiomError> {
+    let object = round
+        .handles
+        .get(handle, Access::new(ObjectKind::Console, right))?;
+    round.arena.get(object).map_err(arena_error)?.as_console()
 }
 
 /// `write(handle, pointer, length)`: everything is validated before any byte
@@ -41,22 +39,24 @@ pub(super) fn write(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
+    let handle = user_handle(handle)?;
     if handle_kind(process, handle)? == ObjectKind::File {
-        return fs::write(process, user_handle(handle)?, pointer, length);
+        return fs::write(process, handle, pointer, length);
     }
-    console_handle(process, handle, Rights::WRITE)?;
-    let source = UserSlice::<Read>::new(pointer, length)?;
+    with_own_handles(process, |_, handles| {
+        handles.get(handle, Access::new(ObjectKind::Console, Rights::WRITE))
+    })?;
+    let source = UserBuffer::<Read>::new(pointer, length)?;
 
-    let mut buffer = [0u8; COPY_CHUNK];
-    let mut offset = 0;
-    while offset < source.len() {
-        let count = (source.len() - offset).min(COPY_CHUNK);
-        let chunk = buffer.get_mut(..count).ok_or(AxiomError::InvalidArgument)?;
-        source.read_at(offset, chunk)?;
-        console::write_bytes(chunk);
-        offset += count;
-    }
-    Ok(length)
+    complete(process, |round| {
+        check_console(round, handle, Rights::WRITE)?;
+        let source = round.memory.check(round.arena, &source)?;
+        let present = round.memory.ready()?;
+
+        let mut buffer = [0u8; MAX_COPY];
+        console::write_bytes(source.read_to(&present, &mut buffer)?);
+        Ok(length)
+    })
 }
 
 /// `read(handle, pointer, length)`: validated like `write` (the handle needs
@@ -72,34 +72,40 @@ pub(super) fn read(
     pointer: u64,
     length: u64,
 ) -> Result<u64, AxiomError> {
+    let handle = user_handle(handle)?;
     if handle_kind(process, handle)? == ObjectKind::File {
-        return fs::read(process, user_handle(handle)?, pointer, length);
+        return fs::read(process, handle, pointer, length);
     }
-    console_handle(process, handle, Rights::READ)?;
-    let destination = UserSlice::<Write>::new(pointer, length)?;
-    if destination.is_empty() {
-        return Ok(0);
-    }
-    // A byte that arrives between the check and the block is not lost: the
-    // scheduler wakes an input waiter whenever input is available (S6).
-    while !console::input_available() {
-        scheduler::block_current(Block::Input);
-    }
+    with_own_handles(process, |_, handles| {
+        handles.get(handle, Access::new(ObjectKind::Console, Rights::READ))
+    })?;
+    let destination = UserBuffer::<Write>::new(pointer, length)?;
 
-    let mut buffer = [0u8; COPY_CHUNK];
-    let mut count = 0;
-    let limit = destination.len().min(COPY_CHUNK);
-    while count < limit {
-        let Some(byte) = console::try_read_byte() else {
-            break;
-        };
-        if let Some(slot) = buffer.get_mut(count) {
-            *slot = byte;
+    complete(process, |round| {
+        check_console(round, handle, Rights::READ)?;
+        let output = round.memory.check(round.arena, &destination)?;
+        if destination.is_empty() {
+            return Ok(0);
         }
-        count += 1;
-    }
+        // A byte that arrives between the check and the block is not lost:
+        // the scheduler wakes an input waiter whenever input is available
+        // (S6).
+        if !console::input_available() {
+            return Err(Stop::Event(Block::Input));
+        }
+        let present = round.memory.ready()?;
 
-    let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
-    destination.write_from(bytes)?;
-    Ok(count as u64)
+        let mut buffer = [0u8; READ_LIMIT];
+        let mut count = 0;
+        for slot in buffer.iter_mut().take(output.len()) {
+            let Some(byte) = console::try_read_byte() else {
+                break;
+            };
+            *slot = byte;
+            count += 1;
+        }
+        let bytes = buffer.get(..count).ok_or(AxiomError::InvalidArgument)?;
+        output.write_from(&present, bytes)?;
+        Ok(count as u64)
+    })
 }

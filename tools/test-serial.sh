@@ -96,8 +96,12 @@ readonly x86_session_table=(
     'shell|self|shell|-|fixture|-|a scripted session of the kernel shell, ending with reboot'
     'user|self|batch|-|fat|-|a ring-3 program writes via int 0x80 and exits; the kernel stays responsive'
     'user-negative|self|batch|-|fat|-|bad syscall arguments and handles are rejected, ring-3 faults contained'
+    'user-copy|self|batch|peer|fat|-|calls whose pages are absent, leave, or change wait, retry, or fail without effect'
+    'mem-objects|self|batch|-|fat|-|ring-3 programs create, map, share, split, and unmap memory objects, and leave none behind'
+    'mem-negative|self|batch|-|fat|-|the memory calls refuse bad arguments, overlaps, and exhausted limits in order and without effect'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
+    'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
     'process|self|batch|-|fat|-|50 spawn/wait/destroy cycles leak nothing; address-space and handle checks'
     'handles|self|batch|-|fat|-|duplicate, close, and yield syscalls from ring 3'
     'sched|self|batch|-|fat|-|spinners never freeze the kernel, sleepers are not polled, kills leak nothing'
@@ -1052,7 +1056,7 @@ check_case() {
             expect_lines "^unknown command: frobnicate \\(try 'help'\\)$" 1
             expect_lines '^memory: [0-9]+ KiB usable in [0-9]+ regions, ' 1
             expect_lines '^uptime: [0-9]+ ticks \([0-9]+\.[0-9]{3} s\)$' 1
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 1
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 13 objects live$' 1
             expect_lines '^usage: usermode <program> \[arguments\]$' 1
             expect_lines '^usermode: no program named nosuch in /bin$' 1
             expect_lines '^pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2}\.[0-9a-f]{2}$' 7
@@ -1126,7 +1130,7 @@ check_case() {
             # leaked: the same objects line, and the same frames in use.
             expect_lines '^(axiom> )?Axiom user shell$' 2
             expect_lines '^usermode: exited with 0$' 2
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 2
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 13 objects live$' 2
             local frames
             frames="$(clean_log | grep -a -E '^memory: ' | grep -a -o -E '[0-9]+/[0-9]+ frames in use' | sort -u | wc -l | tr -d ' ' || true)"
             if ((frames != 1)); then
@@ -1273,6 +1277,36 @@ check_case() {
             expect_lines '^test ipc: 49 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
+        abi-version)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
+            expect_lines '^test abi-version: 18 checks passed$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.3, this kernel has 1\.2$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.2$' 4
+            expect_lines '^hello from user mode$' 3
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        user-copy)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 162
+            expect_lines '^test user-copy: 162 checks passed$' 1
+            expect_lines 'user-copy: this line appears once' 1
+            expect_lines 'KERNEL PANIC' 0
+            expect_peer_lines 'quit' 1
+            expect_clean_peer
+            ;;
+        mem-objects)
+            expect_status "$status_success"
+            expect_lines '^mem-objects: .* ok$' 74
+            expect_lines '^test mem-objects: 74 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        mem-negative)
+            expect_status "$status_success"
+            expect_lines '^mem-negative: .* ok$' 133
+            expect_lines '^test mem-negative: 133 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
         net)
             expect_status "$status_success"
             expect_lines '^Axiom: net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], mac 52:54:00:12:34:56, 0 sent, 0 received, 0 dropped, 0 malformed$' 1
@@ -1339,7 +1373,7 @@ check_case() {
             expect_next '^axiom\$ fetch http://far\.axiom\.test/small\.txt$' 'hello from netpeer'
             expect_lines '^tcp: 0 opened, 0 established, 0 refused, 0 reset, 0 timed out, 0 aborted, 0 retransmissions, 0 invalid$' 1
             # Nothing outlives the session but the two boot services.
-            expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 15 objects live$' 2
+            expect_lines '^objects: 9/64 handles in use \(console 1, task 1, memory 1, channel 2, process 2, thread 0, address space 0, file 0, directory 1, net device 1\); 23 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'arp request for 10.0.2.2 from 10.0.2.15: replied' 1
             expect_peer_lines 'arp request for 10.0.2.3 from 10.0.2.15: no answer' 3
@@ -1542,7 +1576,7 @@ check_case() {
             expect_next '^axiom\$ wc$' 'usage: wc <path>' 'sh: wc exited with 2'
             # Nothing outlives the session but the boot service (its
             # process and the kernel's connect endpoint).
-            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 9 objects live$' 2
+            expect_lines '^objects: 6/64 handles in use \(console 1, task 1, memory 1, channel 1, process 1, thread 0, address space 0, file 0, directory 1, net device 0\); 13 objects live$' 2
             expect_lines 'KERNEL PANIC' 0
             ;;
         editor)

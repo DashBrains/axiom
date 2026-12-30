@@ -6,8 +6,8 @@
 //!   `ObjectId`s. Every stored id owns one arena reference, as does a
 //!   process's reference to its address space and thread.
 //! - **Destruction:** releasing the last reference destroys the object. That
-//!   work (freeing an address space's frames, a thread's kernel stack, a
-//!   process's handles, a file or directory's node pin, a channel
+//!   work (freeing an address space's page tables, a memory object's frames,
+//!   a thread's kernel stack, a process's handles, a file or directory's node pin, a channel
 //!   endpoint's queued handles) runs after the `OBJECTS` lock is dropped
 //!   (O3).
 //! - **Context:** everything here runs in task or syscall context, never from
@@ -21,14 +21,21 @@ use spin::{Mutex, Once};
 
 use crate::filesystem;
 use crate::ipc::Endpoint;
+use crate::memory::Pages;
 use crate::process::UserReturn;
 use crate::process::usermode;
-use crate::{console, memory, scheduler};
+use crate::{console, scheduler};
+use abi::version::Version;
+use address_space::AddressSpace;
+
+pub(crate) mod address_space;
 
 /// Handle slots in the kernel's own table.
 pub(crate) const CAPACITY: usize = 64;
-/// Live objects at once.
-pub(crate) const OBJECT_CAPACITY: usize = 64;
+/// Live objects at once. Each program segment and stack is one, so a process
+/// needs up to 12: itself, its thread, its address space, 8 segments, and its
+/// stack.
+pub(crate) const OBJECT_CAPACITY: usize = 128;
 /// Handle slots in each process's table.
 pub(crate) const PROCESS_HANDLES: usize = 16;
 /// The arena that owns every kernel object.
@@ -53,6 +60,8 @@ pub(crate) enum Object {
     Process(Process),
     Thread(Thread),
     AddressSpace(AddressSpace),
+    /// A memory object: cleared pages, all committed (ADR 0045).
+    Memory(Pages),
     /// An open-file description; it pins its node.
     File(vfs::OpenFile),
     /// An open directory; it pins its node.
@@ -68,7 +77,7 @@ impl Object {
         match self {
             Self::Console => ObjectKind::Console,
             Self::KernelTask => ObjectKind::Task,
-            Self::Heap => ObjectKind::MemoryRegion,
+            Self::Heap | Self::Memory(_) => ObjectKind::MemoryRegion,
             Self::Process(_) => ObjectKind::Process,
             Self::Thread(_) => ObjectKind::Thread,
             Self::AddressSpace(_) => ObjectKind::AddressSpace,
@@ -136,7 +145,6 @@ impl Object {
     /// # Errors
     ///
     /// `WrongKind` for any other object.
-    #[cfg(feature = "qemu-test")]
     pub(crate) fn as_thread_mut(&mut self) -> Result<&mut Thread, AxiomError> {
         let Self::Thread(thread) = self else {
             return Err(AxiomError::WrongKind);
@@ -156,6 +164,32 @@ impl Object {
         };
 
         Ok(space)
+    }
+
+    /// The address space, to change it.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_address_space_mut(&mut self) -> Result<&mut AddressSpace, AxiomError> {
+        let Self::AddressSpace(space) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(space)
+    }
+
+    /// The pages of a memory object.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object, the kernel heap included.
+    pub(crate) fn as_memory(&self) -> Result<&Pages, AxiomError> {
+        let Self::Memory(pages) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(pages)
     }
 
     /// The open-file description.
@@ -184,19 +218,6 @@ impl Object {
         Ok(file)
     }
 
-    /// The node of an open directory.
-    ///
-    /// # Errors
-    ///
-    /// `WrongKind` for any other object.
-    pub(crate) fn as_directory(&self) -> Result<vfs::NodeId, AxiomError> {
-        let Self::Directory(node) = self else {
-            return Err(AxiomError::WrongKind);
-        };
-
-        Ok(*node)
-    }
-
     /// The node behind an open file or directory.
     ///
     /// # Errors
@@ -212,6 +233,7 @@ impl Object {
             | Self::Process(_)
             | Self::Thread(_)
             | Self::AddressSpace(_)
+            | Self::Memory(_)
             | Self::Channel(_)
             | Self::NetDevice => Err(AxiomError::WrongKind),
         }
@@ -253,6 +275,9 @@ pub(crate) struct Process {
     /// Its thread's kernel stack slot, which is also its scheduler slot.
     pub kernel_stack: usize,
     pub state: ProcessState,
+    /// The ABI version its program was built for, which decides the calls and
+    /// the rights it can name.
+    pub version: Version,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,11 +300,9 @@ pub(crate) struct Thread {
     pub args: [u64; 6],
     /// Slot in the kernel stack pool (`usermode::kernel_stack_top`).
     pub kernel_stack: usize,
-}
-
-/// A user address space: the root of its page tables.
-pub(crate) struct AddressSpace {
-    pub root: u64,
+    /// The pages of an object that this thread is creating, while it gives up
+    /// the CPU. They go with the thread if it is ended there.
+    pub building: Option<Pages>,
 }
 
 struct Objects {
@@ -338,6 +361,29 @@ pub(crate) fn arena_error(error: ArenaError) -> AxiomError {
         ArenaError::Stale => AxiomError::InvalidHandle,
         ArenaError::Full | ArenaError::TooManyReferences => AxiomError::OutOfMemory,
     }
+}
+
+/// Stores a memory object that holds `pages`, with one reference. Without a
+/// free slot the pages stay where they are, so the caller, who keeps them
+/// outside the hold, frees them after it (O3).
+///
+/// # Errors
+///
+/// `OutOfMemory` if every slot is in use.
+pub(crate) fn insert_memory(
+    arena: &mut ObjectArena,
+    pages: &mut Option<Pages>,
+) -> Result<ObjectId, AxiomError> {
+    let pages = pages
+        .take_if(|_| arena.has_free_slot())
+        .ok_or(AxiomError::OutOfMemory)?;
+    arena.insert(Object::Memory(pages)).map_err(arena_error)
+}
+
+/// Whether anything holds the object lock (the hooks).
+#[cfg(feature = "user-page-hooks")]
+pub(crate) fn is_locked() -> bool {
+    OBJECTS.is_locked()
 }
 
 /// Registers the boot objects (the console, the shell task, the heap, and
@@ -588,13 +634,9 @@ fn finalize(object: Object, children: &mut IdStack<{ PROCESS_HANDLES + 2 }>) {
             children.push(process.address_space);
             children.push(process.thread);
         }
-        Object::AddressSpace(space) => {
-            if let Err(error) = memory::destroy_address_space(space.root) {
-                console::write_fmt(format_args!(
-                    "objects: address space teardown failed: {error:?}\n"
-                ));
-            }
-        }
+        Object::AddressSpace(space) => space.destroy(),
+        // No mapping is left, because each owns a reference (F2).
+        Object::Memory(pages) => drop(pages),
         Object::Thread(thread) => usermode::free_kernel_stack(thread.kernel_stack),
         // The last handle to an open description or directory is gone:
         // unpin the node, which frees it if it has no name left. A

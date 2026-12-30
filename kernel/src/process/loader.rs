@@ -7,26 +7,27 @@
 //!   skipping (and reporting) any that do not.
 //! - **Loading:** programs are loaded from files. `read_program` copies a
 //!   file into a bounded heap buffer; `process::create` validates it with
-//!   `elf-check` before allocating anything, then maps each segment page by
-//!   page (R+X, R, or R+W+NX), copies the file bytes, and leaves the rest
-//!   zeroed (BSS).
+//!   `elf-check` before allocating anything, then makes each segment a memory
+//!   object of its own, copies the file bytes, leaves the rest zeroed (BSS),
+//!   and maps it (R+X, R, or R+W+NX).
 //! - **The kernel shell:** `start_program` spawns `/bin/<name>` with the
 //!   console and the root directory.
 
 use alloc::vec::Vec;
 
+use abi::memory::Permissions as MappingPermissions;
 use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, SERVICES_SLOT};
-use abi::{AxiomError, Handle, Rights, user};
+use abi::{AxiomError, Handle, Rights, user, version};
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use initramfs::{Archive, ArchiveError};
+use object_arena::ObjectId;
 use spin::Once;
 use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 
-use crate::arch::paging::UserPage;
-use crate::console::boot_log;
+use crate::console::{boot_log, println};
 use crate::filesystem::{self, Namespace};
-use crate::memory::{self, UserMapping, to_usize};
-use crate::objects;
+use crate::memory::{Pages, to_usize};
+use crate::objects::{self, address_space};
 #[cfg(feature = "qemu-test")]
 use crate::process::UserReturn;
 use crate::process::services::Service;
@@ -37,6 +38,18 @@ use crate::process::{self, ProgramImage};
 
 /// Largest number of pages a program's segments may use.
 pub(crate) const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
+
+/// Validates a program against [`policy`]. A program built for another ABI
+/// version is reported on the console with both versions, because the caller
+/// gets only an error code.
+pub(super) fn check(image: &[u8]) -> Result<LoadPlan, LoadError> {
+    elf_check::validate(image, &policy()).map_err(|error| {
+        if matches!(error, ElfError::AbiMismatch { .. }) {
+            println!("Axiom: program refused: {error}");
+        }
+        LoadError::Invalid(error)
+    })
+}
 
 /// Why a program could not be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +90,12 @@ pub(crate) fn boot_program(name: &str) -> Option<&'static [u8]> {
     Archive::parse(ramdisk()?).ok()?.get(name)
 }
 
-/// Where programs may be loaded: the user window, except the stack and its
-/// guard page. The host packer (`mkinitramfs`) applies the same policy.
+/// Where programs may be loaded (the user window, except the stack and its
+/// guard page), and the ABI version this kernel serves. The host packer (`mkinitramfs`) applies the same policy.
 pub(crate) fn policy() -> Policy<'static> {
     static RESERVED: [(u64, u64); 1] = [usermode::STACK_REGION];
     Policy {
+        kernel_abi: version::CURRENT,
         window_start: user::WINDOW_START,
         window_end: user::WINDOW_END,
         reserved: &RESERVED,
@@ -284,50 +298,37 @@ pub(crate) fn load(image: &[u8]) -> Result<(UserContext, u64), LoadError> {
     Ok((UserContext::from_process(process), plan.entry))
 }
 
-/// Maps every segment of a validated `plan` into the address space `root`.
-pub(crate) fn map_segments(root: u64, image: &[u8], plan: &LoadPlan) -> Result<(), LoadError> {
+/// Maps every segment of a validated `plan` into the address space `space`.
+/// Each becomes a memory object that only its mapping holds.
+pub(crate) fn map_segments(
+    space: ObjectId,
+    image: &[u8],
+    plan: &LoadPlan,
+) -> Result<(), LoadError> {
     for segment in plan.segments() {
-        map_segment(root, image, segment)?;
+        map_segment(space, image, segment)?;
     }
     Ok(())
 }
 
-fn map_segment(root: u64, image: &[u8], segment: &Segment) -> Result<(), LoadError> {
-    let kind = match segment.permissions {
-        Permissions::ReadExecute => UserPage::Code,
-        Permissions::Read => UserPage::ReadOnly,
-        Permissions::ReadWrite => UserPage::Data,
+fn map_segment(space: ObjectId, image: &[u8], segment: &Segment) -> Result<(), LoadError> {
+    let permissions = match segment.permissions {
+        Permissions::ReadExecute => MappingPermissions::READ_EXECUTE,
+        Permissions::Read => MappingPermissions::READ,
+        Permissions::ReadWrite => MappingPermissions::READ_WRITE,
     };
     let (first, end) = segment.pages();
-    let file_end = segment.vaddr + segment.filesz;
+    let file_end = segment.file_offset + segment.filesz;
+    // `elf-check` found the file bytes inside the image and inside the pages.
+    let bytes = image
+        .get(to_usize(segment.file_offset)..to_usize(file_end))
+        .ok_or(AxiomError::InvalidImage)?;
 
-    let mut page = first;
-    while page < end {
-        let page_end = page + user::PAGE_SIZE;
-        // The part of this page backed by file bytes; the rest stays zero.
-        let start = segment.vaddr.max(page);
-        let stop = file_end.min(page_end);
-
-        let mapping = UserMapping {
-            root,
-            virt: page,
-            kind,
-        };
-        memory::map_user_page(mapping, |bytes| {
-            if start >= stop {
-                return;
-            }
-            let source = segment.file_offset + (start - segment.vaddr);
-            let from = image.get(to_usize(source)..to_usize(source + (stop - start)));
-            let to = bytes.get_mut(to_usize(start - page)..to_usize(stop - page));
-            if let (Some(from), Some(to)) = (from, to) {
-                to.copy_from_slice(from);
-            }
-        })
-        .map_err(|error| LoadError::Map(error.into()))?;
-
-        page = page_end;
-    }
+    let mut pages = Pages::new((end - first) / user::PAGE_SIZE).map_err(AxiomError::from)?;
+    pages
+        .write(segment.vaddr - first, bytes)
+        .ok_or(AxiomError::InvalidImage)?;
+    address_space::map_new_object(space, first, permissions, pages)?;
     Ok(())
 }
 

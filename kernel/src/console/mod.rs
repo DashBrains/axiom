@@ -87,7 +87,12 @@ fn push_input(byte: u8) {
 /// Adds bytes to the input ring as if they had arrived on the serial port (test
 /// kernels with no serial input). Interrupts are disabled meanwhile, so the
 /// receive handler cannot produce at the same time.
-#[cfg(any(feature = "test-sched", feature = "test-spawn", feature = "test-edit"))]
+#[cfg(any(
+    feature = "test-sched",
+    feature = "test-spawn",
+    feature = "test-edit",
+    feature = "test-user-copy"
+))]
 pub(crate) fn inject_input(bytes: &[u8]) {
     crate::arch::disable_interrupts();
     for &byte in bytes {

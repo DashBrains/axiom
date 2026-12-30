@@ -2,26 +2,32 @@
 //!
 //! Both validate in the usual order (U6): the handle through the caller's
 //! own table (slot, generation, kind, rights), then counts and lengths,
-//! then user memory. `spawn` then reads the program file, validates it with
-//! `elf-check`, and builds the child with `process::create`, delegating only
-//! the listed grants from the caller's own table (H4). `wait` blocks, with
-//! no lock held (S2), until the child's thread has finished.
+//! then user memory. `spawn` then reads the program file with no lock held,
+//! validates it with `elf-check`, and builds the child with
+//! `process::create`, delegating only the listed grants from the caller's own
+//! table (H4). `wait` blocks, with no lock held (S2), until the child's
+//! thread has finished.
 
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
-use abi::{AxiomError, ObjectKind, Rights};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use elf_check::ElfError;
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::user_memory::{Read, UserSlice, Write};
-use super::{user_handle, with_own_handles};
-use crate::objects::{self, arena_error};
+use super::fs::Held;
+use super::user_memory::{NEVER, Read, Record, Stop, UserBuffer, Write, complete, copy_in};
+use super::{check_granted_rights, user_handle, with_own_handles};
+use crate::objects;
 use crate::process::loader::{self, LoadError};
-use crate::process::{GrantSource, NewProcess, Poll, ProgramImage, create, poll, start_locked};
-use crate::scheduler::{self, Block};
+use crate::process::{
+    GrantSource, NewProcess, Poll, ProgramImage, check_can_leave, create, peek, poll, start_locked,
+};
+use crate::scheduler::Block;
 
 /// The error a user sees for a failed load.
 fn load_error(error: LoadError) -> AxiomError {
     match error {
+        LoadError::Invalid(ElfError::AbiMismatch { .. }) => AxiomError::AbiMismatch,
         LoadError::Invalid(_) => AxiomError::InvalidImage,
         LoadError::NotFound => AxiomError::NotFound,
         LoadError::Map(error) => error,
@@ -42,10 +48,8 @@ pub(super) fn spawn(
     args_length: u64,
 ) -> Result<u64, AxiomError> {
     let file = user_handle(file)?;
-    let node = with_own_handles(caller, |arena, handles| {
-        let id = handles.get(file, Access::new(ObjectKind::File, Rights::READ))?;
-        Ok(arena.get(id).map_err(arena_error)?.as_file()?.node())
-    })?;
+    let program = Access::new(ObjectKind::File, Rights::READ);
+    with_own_handles(caller, |_, handles| handles.get(file, program))?;
     let count = usize::try_from(grant_count)
         .ok()
         .filter(|&count| count <= MAX_GRANTS)
@@ -55,23 +59,49 @@ pub(super) fn spawn(
         .filter(|&length| length <= MAX_ARGS)
         .ok_or(AxiomError::InvalidArgument)?;
     let records_length = count * Grant::SIZE;
-    let grant_records = UserSlice::<Read>::new_unless_empty(grants_pointer, records_length as u64)?;
-    let args_source = UserSlice::<Read>::new_unless_empty(args_pointer, args_length as u64)?;
+    let grant_records =
+        UserBuffer::<Read>::new_unless_empty(grants_pointer, records_length as u64)?;
+    let args_source = UserBuffer::<Read>::new_unless_empty(args_pointer, args_length as u64)?;
 
-    let mut records_buffer = [0u8; MAX_GRANTS * Grant::SIZE];
-    let records = grant_records.read_to(&mut records_buffer)?;
-    let mut args_buffer = [0u8; MAX_ARGS];
-    let args = args_source.read_to(&mut args_buffer)?;
-
-    let mut grants = [(abi::Handle::from_raw(0), Rights::NONE); MAX_GRANTS];
+    let mut records = [0u8; MAX_GRANTS * Grant::SIZE];
+    let copied = Record {
+        source: grant_records,
+        destination: &mut records,
+        deadline: NEVER,
+    };
+    copy_in(caller, copied, |handles| {
+        handles.get(file, program).map(|_| ())
+    })?;
+    let mut grants = [(Handle::from_raw(0), Rights::NONE); MAX_GRANTS];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
-    for (record, grant) in records.iter().zip(grants.iter_mut()) {
+    for (record, grant) in records.iter().zip(grants.iter_mut()).take(count) {
         let decoded = Grant::decode(record).ok_or(AxiomError::InvalidArgument)?;
         *grant = (decoded.handle, decoded.rights);
     }
     let grants = grants.get(..count).ok_or(AxiomError::InvalidArgument)?;
+    check_granted_rights(caller, grants.iter().map(|&(_, rights)| rights))?;
 
-    let image = loader::read_program(node)?;
+    let mut args = [0u8; MAX_ARGS];
+    let description = Held::new(complete(caller, |round| {
+        let id = round.handles.get(file, program)?;
+        let source = round.memory.check(round.arena, &args_source)?;
+        // `create` checks the grants when it takes them, after the image. A
+        // call that would wait checks them first, so that it never waits for
+        // a page with a grant that is closed or that it may not give.
+        if round.memory.must_wait() {
+            for &(handle, rights) in grants {
+                let (access, _) = round.handles.attenuate(handle, rights)?;
+                check_can_leave(access.kind)?;
+            }
+        }
+        let present = round.memory.ready()?;
+
+        source.read_to(&present, &mut args)?;
+        Held::take(round.arena, id)
+    })?);
+    let args = args.get(..args_length).ok_or(AxiomError::InvalidArgument)?;
+
+    let image = loader::read_program(description.node())?;
     let child = create(NewProcess {
         image: ProgramImage::Elf(&image),
         args,
@@ -81,6 +111,7 @@ pub(super) fn spawn(
     .map_err(load_error)?;
     drop(image);
     let handle = with_own_handles(caller, |arena, handles| {
+        handles.get(file, program)?;
         start_locked(arena, child)?;
         handles.insert(Access::new(ObjectKind::Process, PROCESS_RIGHTS), child)
     });
@@ -98,22 +129,22 @@ pub(super) fn spawn(
 /// `wait(process, pointer)`.
 pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, AxiomError> {
     let handle = user_handle(process)?;
-    with_own_handles(caller, |_, handles| {
-        handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))
-    })?;
-    let destination = UserSlice::<Write>::new(pointer, ExitStatus::SIZE as u64)?;
-    loop {
-        let outcome = with_own_handles(caller, |arena, handles| {
-            let id = handles.get(handle, Access::new(ObjectKind::Process, Rights::READ))?;
-            poll(arena, id)
-        })?;
-        match outcome {
-            Poll::Done(result) => {
-                destination.write_from(&result.status().encode())?;
-                return Ok(0);
-            }
-            // Holds no lock; woken once the child's thread has finished (S6).
-            Poll::Pending(slot) => scheduler::block_current(Block::Child(slot)),
-        }
-    }
+    let child = Access::new(ObjectKind::Process, Rights::READ);
+    with_own_handles(caller, |_, handles| handles.get(handle, child))?;
+    let destination = UserBuffer::<Write>::new(pointer, ExitStatus::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = round.handles.get(handle, child)?;
+        let destination = round.memory.check(round.arena, &destination)?;
+        let result = match peek(round.arena, id)? {
+            Poll::Done(result) => result,
+            // Woken once the child's thread has finished (S6).
+            Poll::Pending(slot) => return Err(Stop::Event(Block::Child(slot))),
+        };
+        let present = round.memory.ready()?;
+
+        poll(round.arena, id)?;
+        destination.write_from(&present, &result.status().encode())?;
+        Ok(0)
+    })
 }

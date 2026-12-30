@@ -1,39 +1,43 @@
 //! System calls: the dispatcher and the helpers every syscall
 //! shares (U6, U7).
 //!
-//! The scheduler records the running process and its address space here on
-//! every switch. Syscalls run on the thread's own kernel stack and are never
-//! preempted (S1); `read`, `sleep`, `wait`, and `receive` block, and
-//! `yield` gives up the CPU, holding no lock (S2).
+//! The scheduler records the running process here on every switch. Syscalls
+//! run on the thread's own kernel stack and are never preempted (S1);
+//! `read`, `sleep`, `wait`, `receive`, and `wait_any` block, `yield` gives up
+//! the CPU, and every call with a buffer waits for an absent page, each
+//! holding no lock (S2).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{AxiomError, Handle, syscall};
+use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
 
 use crate::devices::{self, entropy};
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error};
 use crate::process::UserReturn;
 use crate::scheduler::{self, Block, clock};
-use user_memory::{MAX_COPY, UserSlice, Write};
+use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
 mod console;
 mod fs;
 mod handles;
 mod ipc;
+mod memory;
 mod net;
 mod process;
 mod user_memory;
 
-/// The running process (raw `ObjectId`; 0 = none) and its address space.
-static CURRENT_PROCESS: AtomicU32 = AtomicU32::new(0);
-static CURRENT_ROOT: AtomicU64 = AtomicU64::new(0);
+/// Closes a handle as another thread of `process` would (the copy tests).
+#[cfg(feature = "test-user-copy")]
+pub(crate) use handles::close as close_handle;
 
-/// Records the running process (raw `ObjectId`; 0 = none) and its address
-/// space. Called by the scheduler on every switch, with interrupts disabled.
-pub(crate) fn set_running(process: u32, root: u64) {
+/// The running process (raw `ObjectId`; 0 = none).
+static CURRENT_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+/// Records the running process (raw `ObjectId`; 0 = none). Called by the
+/// scheduler on every switch, with interrupts disabled.
+pub(crate) fn set_running(process: u32) {
     CURRENT_PROCESS.store(process, Ordering::Release);
-    CURRENT_ROOT.store(root, Ordering::Release);
 }
 
 /// Dispatches a decoded user call on the running thread's kernel stack.
@@ -52,6 +56,10 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
         0 => return Err(AxiomError::Busy),
         raw => ObjectId::from_raw(raw),
     };
+    if number >= syscall::PROVISIONAL {
+        return provisional(process, number, args);
+    }
+
     match number {
         syscall::WRITE => console::write(process, arg0, arg1, arg2),
         syscall::EXIT => scheduler::finish_current(UserReturn::Exited(arg0)),
@@ -84,9 +92,55 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
         syscall::NET_INFO => net::info(process, arg0, arg1),
         syscall::TICKS => Ok(clock::ticks()),
         syscall::TIME => devices::wall_clock::now().ok_or(AxiomError::Unavailable),
-        syscall::RANDOM => random(arg0, arg1),
+        syscall::RANDOM => random(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument),
     }
+}
+
+/// The calls that only a program built for this ABI version reaches (ADR 0044).
+/// For every other program they do not exist.
+fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+    let version = objects::with_objects(|arena, _| crate::process::version(arena, process))?;
+    if !version.has_provisional_calls() {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    let [arg0, arg1, arg2, arg3, _] = args;
+    match number {
+        syscall::MEMORY_CREATE => memory::create(process, arg0, arg1, arg2),
+        syscall::MEMORY_INFO => memory::info(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_SELF => memory::own_space(process),
+        syscall::ADDRESS_SPACE_INFO => memory::space_info(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_MAP => memory::map(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_RESERVE => memory::reserve(process, arg0, arg1, arg2),
+        syscall::ADDRESS_SPACE_UNMAP => memory::unmap(process, arg0, arg1, arg2, arg3),
+        syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
+        _ => Err(AxiomError::InvalidArgument),
+    }
+}
+
+/// Checks that the program of `caller` can name `rights`: a 1.0 program knows
+/// only the rights of its version (ADR 0045).
+///
+/// # Errors
+///
+/// `InvalidArgument` for a right that is unknown to the program.
+fn check_rights(arena: &ObjectArena, caller: ObjectId, rights: Rights) -> Result<(), AxiomError> {
+    let version = crate::process::version(arena, caller)?;
+    if version.has_provisional_calls() || Rights::VERSION_1.contains(rights) {
+        Ok(())
+    } else {
+        Err(AxiomError::InvalidArgument)
+    }
+}
+
+/// [`check_rights`] for the rights in an array of grants.
+fn check_granted_rights(
+    caller: ObjectId,
+    rights: impl Iterator<Item = Rights>,
+) -> Result<(), AxiomError> {
+    let named = rights.fold(Rights::NONE, Rights::union);
+    objects::with_objects(|arena, _| check_rights(arena, caller, named))
 }
 
 /// A handle from a register value; one wider than 32 bits names no handle.
@@ -132,7 +186,7 @@ fn sleep(ticks: u64) -> Result<u64, AxiomError> {
 /// `random(pointer, length)`: checks the length, then that a source exists,
 /// then the user memory; fills a buffer on the kernel stack and copies it
 /// out only if it filled completely.
-fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
+fn random(process: ObjectId, pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length > syscall::MAX_RANDOM {
         return Err(AxiomError::InvalidArgument);
     }
@@ -142,16 +196,21 @@ fn random(pointer: u64, length: u64) -> Result<u64, AxiomError> {
     if length == 0 {
         return Ok(0);
     }
-    let destination = UserSlice::<Write>::new(pointer, length)?;
+    let destination = UserBuffer::<Write>::new(pointer, length)?;
 
-    let mut buffer = [0u8; MAX_COPY];
-    let bytes = buffer
-        .get_mut(..destination.len())
-        .ok_or(AxiomError::InvalidArgument)?;
-    entropy::fill(bytes).map_err(|error| match error {
-        entropy::EntropyError::Unavailable => AxiomError::Unavailable,
-        entropy::EntropyError::Failed => AxiomError::Busy,
-    })?;
-    destination.write_from(bytes)?;
-    Ok(length)
+    complete(process, |round| {
+        let destination = round.memory.check(round.arena, &destination)?;
+        let present = round.memory.ready()?;
+
+        let mut buffer = [0u8; MAX_COPY];
+        let bytes = buffer
+            .get_mut(..destination.len())
+            .ok_or(AxiomError::InvalidArgument)?;
+        entropy::fill(bytes).map_err(|error| match error {
+            entropy::EntropyError::Unavailable => AxiomError::Unavailable,
+            entropy::EntropyError::Failed => AxiomError::Busy,
+        })?;
+        destination.write_from(&present, bytes)?;
+        Ok(length)
+    })
 }

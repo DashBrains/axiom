@@ -100,6 +100,11 @@ pub(crate) fn disable_interrupts() {
     cpu_interrupts::disable();
 }
 
+/// Whether maskable interrupts are unmasked.
+pub(crate) fn interrupts_enabled() -> bool {
+    cpu_interrupts::are_enabled()
+}
+
 /// Unmasks maskable interrupts.
 pub(crate) fn enable_interrupts() {
     cpu_interrupts::enable();

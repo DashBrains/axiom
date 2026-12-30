@@ -3,14 +3,20 @@
 use abi::{AxiomError, Rights};
 use object_arena::ObjectId;
 
-use super::{user_handle, with_own_handles};
+use super::{check_rights, user_handle, with_own_handles};
 use crate::objects::{self, arena_error, undo_insert};
+use crate::{process, scheduler};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
-/// reference.
-pub(super) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
+/// reference. A call of the process that waits for a page checks its handles
+/// again.
+pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
-    let object = with_own_handles(process, |_, handles| handles.close(handle))?;
+    let object = with_own_handles(process, |arena, handles| {
+        let object = handles.close(handle)?;
+        scheduler::wake_page_waiters(process::address_space(arena, process)?.root());
+        Ok(object)
+    })?;
     objects::release(&[object]);
     Ok(())
 }
@@ -24,6 +30,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         .and_then(Rights::from_bits)
         .ok_or(AxiomError::InvalidArgument)?;
     with_own_handles(process, |arena, handles| {
+        check_rights(arena, process, rights)?;
         let copy = handles.duplicate(handle, rights)?;
         let (_, _, object) = handles.resolve(copy)?;
         if let Err(error) = arena.retain(object) {

@@ -1,0 +1,632 @@
+use super::*;
+
+const BASE: u64 = 0x10_0000;
+/// Pages in the address space of the tests.
+const PAGES: u64 = 64;
+
+fn span(first: u64, pages: u64) -> Span {
+    Span::new(BASE + first * PAGE_SIZE, pages * PAGE_SIZE).expect("a valid span")
+}
+
+fn table() -> MappingTable<u32> {
+    MappingTable::new(span(0, PAGES))
+}
+
+fn show(object: u32, offset_pages: u64) -> Mapping<u32> {
+    Mapping {
+        object,
+        offset: offset_pages * PAGE_SIZE,
+        permissions: Permissions::READ,
+        maximum: Permissions::READ_WRITE,
+    }
+}
+
+fn map(table: &mut MappingTable<u32>, at: Span, object: u32) -> Result<(), Refusal> {
+    let region = Region {
+        span: at,
+        usage: Usage::Mapped(show(object, 0)),
+    };
+    table.begin_map(region, Placement::InFree)?;
+    table.finish_map(at);
+    Ok(())
+}
+
+/// Unmaps `at` and returns the objects given back, in order.
+fn unmap(
+    table: &mut MappingTable<u32>,
+    at: Span,
+    afterward: Afterward,
+) -> Result<Vec<u32>, Refusal> {
+    table.begin_unmap(at)?;
+    let objects = core::iter::from_fn(|| table.take_object(at)).collect();
+    table.finish_unmap(at, afterward);
+    Ok(objects)
+}
+
+fn region(table: &MappingTable<u32>, page: u64) -> Region<u32> {
+    table
+        .region(BASE + page * PAGE_SIZE)
+        .expect("a settled region")
+}
+
+#[test]
+fn a_span_is_whole_pages_that_do_not_wrap() {
+    assert_eq!(Span::new(BASE, 0), None);
+    assert_eq!(Span::new(BASE + 1, PAGE_SIZE), None);
+    assert_eq!(Span::new(BASE, PAGE_SIZE + 1), None);
+    assert_eq!(Span::new(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE), None);
+    assert_eq!(Span::new(PAGE_SIZE, u64::MAX - PAGE_SIZE + 1), None);
+
+    let whole = span(2, 3);
+    assert_eq!(whole.length(), 3 * PAGE_SIZE);
+    assert!(whole.contains(span(4, 1)) && !whole.contains(span(4, 2)));
+    assert!(whole.overlaps(span(4, 2)) && !whole.overlaps(span(5, 1)));
+}
+
+#[test]
+fn an_empty_table_is_one_free_region() {
+    let table = table();
+
+    assert_eq!(
+        region(&table, 7),
+        Region {
+            span: span(0, PAGES),
+            usage: Usage::Free
+        }
+    );
+    assert_eq!(table.region(BASE - 1), Err(Refusal::OutsideLimits));
+    assert_eq!(
+        table.region(BASE + PAGES * PAGE_SIZE),
+        Err(Refusal::OutsideLimits)
+    );
+    assert_eq!((table.ranges(), table.mapped_bytes()), (0, 0));
+}
+
+#[test]
+fn a_region_is_the_whole_range_around_an_address() {
+    let mut table = table();
+    map(&mut table, span(4, 4), 1).expect("map");
+    table.reserve(span(10, 2)).expect("reserve");
+
+    assert_eq!(region(&table, 0).span, span(0, 4));
+    assert_eq!(region(&table, 9).span, span(8, 2));
+    assert_eq!(region(&table, 12).span, span(12, PAGES - 12));
+    assert_eq!(
+        region(&table, 11),
+        Region {
+            span: span(10, 2),
+            usage: Usage::Reserved
+        }
+    );
+    assert_eq!(
+        table.region(BASE + 8 * PAGE_SIZE - 1),
+        Ok(Region {
+            span: span(4, 4),
+            usage: Usage::Mapped(show(1, 0))
+        })
+    );
+}
+
+#[test]
+fn a_mapping_never_overlaps_anything() {
+    let mut table = table();
+    map(&mut table, span(4, 4), 1).expect("map");
+    table.reserve(span(12, 4)).expect("reserve");
+
+    for (first, pages) in [
+        (4, 4),
+        (3, 2),
+        (7, 2),
+        (5, 1),
+        (0, 32),
+        (11, 2),
+        (15, 1),
+        (13, 1),
+    ] {
+        let at = span(first, pages);
+        assert_eq!(map(&mut table, at, 2), Err(Refusal::AlreadyExists));
+        assert_eq!(table.reserve(at), Err(Refusal::AlreadyExists));
+    }
+    assert_eq!(table.ranges(), 2);
+
+    map(&mut table, span(8, 4), 2).expect("exactly between them");
+    assert_eq!(table.ranges(), 3, "neighbours are not merged");
+}
+
+#[test]
+fn a_mapping_in_reserved_ranges_needs_every_page_reserved() {
+    let mut table = table();
+    table.reserve(span(4, 4)).expect("reserve");
+    table.reserve(span(8, 4)).expect("reserve");
+    map(&mut table, span(12, 1), 1).expect("map");
+    let inside = |at, object| Region {
+        span: at,
+        usage: Usage::Mapped(show(object, 0)),
+    };
+
+    for (at, refusal) in [
+        (span(3, 2), Refusal::NotFound),
+        (span(0, 1), Refusal::NotFound),
+        (span(12, 1), Refusal::AlreadyExists),
+        (span(11, 2), Refusal::AlreadyExists),
+        // With a hole after the mapping, and one before the reservations.
+        (span(12, 2), Refusal::AlreadyExists),
+        (span(4, 20), Refusal::AlreadyExists),
+        (span(0, 13), Refusal::AlreadyExists),
+    ] {
+        assert_eq!(
+            table.begin_map(inside(at, 2), Placement::InReserved),
+            Err(refusal),
+            "{at:?}"
+        );
+    }
+
+    let across = span(6, 4);
+    table
+        .begin_map(inside(across, 2), Placement::InReserved)
+        .expect("across two reservations");
+    table.finish_map(across);
+    assert_eq!(region(&table, 5).span, span(4, 2));
+    assert_eq!(region(&table, 6).usage, Usage::Mapped(show(2, 0)));
+    assert_eq!(region(&table, 11).span, span(10, 2));
+    assert_eq!(region(&table, 11).usage, Usage::Reserved);
+
+    let middle = span(10, 1);
+    table
+        .begin_map(inside(middle, 3), Placement::InReserved)
+        .expect("at the front of a reservation");
+    table.finish_map(middle);
+    assert_eq!(region(&table, 11).span, span(11, 1));
+}
+
+#[test]
+fn the_kernel_chooses_the_lowest_free_range() {
+    let mut table = table();
+    assert_eq!(table.find_free(PAGE_SIZE), Some(span(0, 1)));
+
+    table.reserve(span(0, 2)).expect("reserve");
+    map(&mut table, span(3, 5), 1).expect("map");
+    assert_eq!(table.find_free(PAGE_SIZE), Some(span(2, 1)));
+    assert_eq!(table.find_free(2 * PAGE_SIZE), Some(span(8, 2)));
+    assert_eq!(
+        table.find_free((PAGES - 8) * PAGE_SIZE),
+        Some(span(8, PAGES - 8))
+    );
+    assert_eq!(table.find_free((PAGES - 7) * PAGE_SIZE), None);
+    assert_eq!(table.find_free(u64::MAX - PAGE_SIZE + 1), None);
+}
+
+#[test]
+fn an_unmap_splits_what_it_cuts() {
+    let mut table = table();
+    map(&mut table, span(4, 8), 1).expect("map");
+
+    assert_eq!(
+        table.check_unmap(span(6, 2)),
+        Ok([Some(1), Some(1)]),
+        "both ends need a reference"
+    );
+    assert_eq!(table.check_unmap(span(4, 8)), Ok([None, None]));
+    assert_eq!(unmap(&mut table, span(6, 2), Afterward::Free), Ok(vec![1]));
+
+    assert_eq!(region(&table, 5).span, span(4, 2));
+    assert_eq!(region(&table, 7).usage, Usage::Free);
+    let tail = region(&table, 8);
+    assert_eq!(tail.span, span(8, 4));
+    assert_eq!(tail.usage, Usage::Mapped(show(1, 4)), "the offset moves");
+}
+
+#[test]
+fn an_unmap_covers_any_mix_but_no_free_page() {
+    let mut table = table();
+    map(&mut table, span(0, 2), 1).expect("map");
+    table.reserve(span(2, 2)).expect("reserve");
+    map(&mut table, span(4, 2), 2).expect("map");
+    map(&mut table, span(7, 1), 3).expect("map");
+
+    for hole in [span(4, 4), span(6, 1), span(5, 2), span(7, 2)] {
+        assert_eq!(
+            unmap(&mut table, hole, Afterward::Free),
+            Err(Refusal::NotFound)
+        );
+    }
+    assert_eq!(table.ranges(), 4);
+
+    assert_eq!(
+        unmap(&mut table, span(1, 4), Afterward::Reserved),
+        Ok(vec![1, 2])
+    );
+    assert_eq!(
+        region(&table, 3),
+        Region {
+            span: span(1, 4),
+            usage: Usage::Reserved
+        }
+    );
+    assert_eq!(region(&table, 0).span, span(0, 1));
+    assert_eq!(region(&table, 5).usage, Usage::Mapped(show(2, 1)));
+}
+
+#[test]
+fn a_range_in_change_answers_changing() {
+    let mut table = table();
+    let at = span(4, 4);
+    let new = Region {
+        span: at,
+        usage: Usage::Mapped(show(1, 0)),
+    };
+    table.begin_map(new, Placement::InFree).expect("begin");
+    assert!(table.is_changing(at));
+
+    assert_eq!(table.region(BASE + 5 * PAGE_SIZE), Err(Refusal::Changing));
+    assert_eq!(map(&mut table, span(7, 2), 2), Err(Refusal::Changing));
+    assert_eq!(table.reserve(at), Err(Refusal::Changing));
+    assert_eq!(table.check_unmap(span(4, 1)), Err(Refusal::Changing));
+    assert_eq!(
+        table.find_free(8 * PAGE_SIZE),
+        Some(span(8, 8)),
+        "the range is not free"
+    );
+    map(&mut table, span(8, 1), 3).expect("beside it");
+
+    table.finish_map(at);
+    assert!(!table.is_changing(span(0, PAGES)));
+    table.begin_unmap(span(5, 1)).expect("begin");
+    assert!(table.is_changing(span(5, 1)));
+    assert!(!table.is_changing(span(4, 1)) && !table.is_changing(span(6, 2)));
+    assert_eq!(region(&table, 4).span, span(4, 1));
+    assert_eq!(table.region(BASE + 5 * PAGE_SIZE), Err(Refusal::Changing));
+    assert_eq!(table.take_object(span(5, 1)), Some(1));
+    assert_eq!(table.region(BASE + 5 * PAGE_SIZE), Err(Refusal::Changing));
+    assert_eq!(table.take_object(span(5, 1)), None);
+    table.finish_unmap(span(5, 1), Afterward::Free);
+    assert_eq!(region(&table, 5).usage, Usage::Free);
+}
+
+#[test]
+fn a_full_table_refuses_and_stays_as_it_was() {
+    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    // One range of 3 pages, then ranges of one page with gaps.
+    map(&mut table, span(0, 3), 0).expect("map");
+    for index in 1..most {
+        map(&mut table, span(2 + 2 * index, 1), 1).expect("map");
+    }
+    assert_eq!(table.ranges(), MAX_RANGES);
+
+    let free = span(3, 1);
+    assert_eq!(map(&mut table, free, 2), Err(Refusal::OutOfMemory));
+    assert_eq!(table.reserve(free), Err(Refusal::OutOfMemory));
+    assert_eq!(
+        unmap(&mut table, span(1, 1), Afterward::Free),
+        Err(Refusal::OutOfMemory)
+    );
+    assert_eq!(region(&table, 1).span, span(0, 3));
+    assert_eq!(table.ranges(), MAX_RANGES);
+
+    unmap(&mut table, span(4, 1), Afterward::Free).expect("a whole range");
+    map(&mut table, free, 2).expect("room for one again");
+}
+
+#[test]
+fn teardown_gives_back_every_reference() {
+    let mut table = table();
+    map(&mut table, span(0, 4), 1).expect("map");
+    table.reserve(span(5, 1)).expect("reserve");
+    map(&mut table, span(8, 1), 2).expect("map");
+    unmap(&mut table, span(1, 1), Afterward::Free).expect("unmap");
+
+    let objects: Vec<u32> = table.into_objects().collect();
+    assert_eq!(objects, [1, 1, 2]);
+}
+
+#[test]
+fn a_range_outside_the_limits_is_refused() {
+    let mut table = table();
+    let end = BASE + PAGES * PAGE_SIZE;
+    for (start, pages) in [
+        (0, 1),
+        (BASE - PAGE_SIZE, 1),
+        (BASE - PAGE_SIZE, 2),
+        (end - PAGE_SIZE, 2),
+        (end, 1),
+        (BASE - PAGE_SIZE, PAGES + 2),
+    ] {
+        let at = Span::new(start, pages * PAGE_SIZE).expect("a valid span");
+        assert_eq!(table.reserve(at), Err(Refusal::OutsideLimits), "{at:?}");
+        for placement in [Placement::InFree, Placement::InReserved] {
+            assert_eq!(table.check_map(at, placement), Err(Refusal::OutsideLimits));
+        }
+        assert_eq!(table.check_unmap(at), Err(Refusal::NotFound));
+    }
+    assert_eq!(table.ranges(), 0);
+
+    map(&mut table, span(0, 1), 1).expect("the first page");
+    map(&mut table, span(PAGES - 1, 1), 1).expect("the last page");
+    let between = PAGES - 2;
+    assert_eq!(
+        table.find_free(between * PAGE_SIZE),
+        Some(span(1, between)),
+        "a chosen range lies inside the limits"
+    );
+    assert_eq!(table.find_free((between + 1) * PAGE_SIZE), None);
+}
+
+#[test]
+fn mapped_bytes_counts_mappings_and_no_reservation() {
+    let mut table = table();
+    map(&mut table, span(0, 3), 1).expect("map");
+    table.reserve(span(3, 7)).expect("reserve");
+    map(&mut table, span(12, 5), 2).expect("map");
+    assert_eq!(table.mapped_bytes(), 8 * PAGE_SIZE);
+
+    unmap(&mut table, span(1, 1), Afterward::Reserved).expect("unmap");
+    assert_eq!(table.mapped_bytes(), 7 * PAGE_SIZE);
+}
+
+#[test]
+fn a_change_marks_exactly_its_range() {
+    let mut table = table();
+    // Three ranges of 2, 5, and 3 pages.
+    map(&mut table, span(4, 2), 1).expect("map");
+    table.reserve(span(6, 5)).expect("reserve");
+    map(&mut table, span(11, 3), 2).expect("map");
+
+    let at = span(5, 8);
+    table.begin_unmap(at).expect("begin");
+    for page in 0..PAGES {
+        assert_eq!(
+            table.is_changing(span(page, 1)),
+            (5..13).contains(&page),
+            "page {page}"
+        );
+    }
+    assert!(table.is_changing(span(0, 6)) && table.is_changing(span(12, 9)));
+    assert!(!table.is_changing(span(0, 5)) && !table.is_changing(span(13, 9)));
+}
+
+#[test]
+fn two_changes_leave_the_pages_between_them_alone() {
+    let mut table = table();
+    map(&mut table, span(4, 2), 1).expect("map");
+    map(&mut table, span(8, 2), 2).expect("map");
+    map(&mut table, span(12, 2), 3).expect("map");
+
+    table.begin_unmap(span(4, 2)).expect("the first change");
+    table.begin_unmap(span(12, 2)).expect("the second change");
+    assert!(table.is_changing(span(4, 2)) && table.is_changing(span(12, 2)));
+    assert!(!table.is_changing(span(6, 6)));
+    assert_eq!(region(&table, 8).usage, Usage::Mapped(show(2, 0)));
+
+    assert_eq!(table.take_object(span(4, 2)), Some(1));
+    table.finish_unmap(span(4, 2), Afterward::Free);
+    assert!(!table.is_changing(span(0, 12)));
+    assert!(table.is_changing(span(12, 2)), "the other change goes on");
+}
+
+#[test]
+fn an_object_is_taken_only_from_a_changing_range() {
+    let mut table = table();
+    map(&mut table, span(4, 2), 1).expect("map");
+    map(&mut table, span(6, 2), 2).expect("map");
+    table.begin_unmap(span(6, 2)).expect("begin");
+
+    assert_eq!(table.take_object(span(4, 2)), None);
+    assert_eq!(
+        table.take_object(span(4, 4)),
+        Some(2),
+        "the mapping beside it keeps its object"
+    );
+    assert_eq!(table.take_object(span(4, 4)), None);
+    assert_eq!(region(&table, 4).usage, Usage::Mapped(show(1, 0)));
+}
+
+#[test]
+fn a_split_inside_one_reservation_needs_room_for_two_ranges() {
+    let limits = Span::new(BASE, 1024 * PAGE_SIZE).expect("a valid span");
+    let mut table = MappingTable::new(limits);
+    let most = u64::try_from(MAX_RANGES).expect("a small number");
+    table.reserve(span(0, 3)).expect("reserve");
+    for index in 1..most - 1 {
+        table.reserve(span(2 + 2 * index, 1)).expect("reserve");
+    }
+    assert_eq!(table.ranges(), MAX_RANGES - 1);
+
+    assert_eq!(
+        table.check_map(span(1, 1), Placement::InReserved),
+        Err(Refusal::OutOfMemory),
+        "it would leave 257 ranges"
+    );
+    assert_eq!(table.check_unmap(span(1, 1)), Err(Refusal::OutOfMemory));
+    assert_eq!(table.ranges(), MAX_RANGES - 1);
+
+    let front = Region {
+        span: span(0, 1),
+        usage: Usage::Mapped(show(1, 0)),
+    };
+    table
+        .begin_map(front, Placement::InReserved)
+        .expect("one more range at its front");
+    assert_eq!(table.ranges(), MAX_RANGES);
+}
+
+#[test]
+fn a_change_that_adds_no_range_needs_no_memory() {
+    let mut table = table();
+    map(&mut table, span(0, 2), 1).expect("map");
+    table.reserve(span(2, 2)).expect("reserve");
+    table.reserve(span(4, 2)).expect("reserve");
+    table.reserve(span(6, 2)).expect("reserve");
+    table.entries.shrink_to_fit();
+    let full = table.entries.capacity();
+    assert_eq!(full, table.ranges(), "there is no room for another range");
+
+    unmap(&mut table, span(0, 2), Afterward::Reserved).expect("one whole range");
+    unmap(&mut table, span(0, 4), Afterward::Reserved).expect("two whole ranges");
+    let whole = Region {
+        span: span(4, 2),
+        usage: Usage::Mapped(show(2, 0)),
+    };
+    table
+        .begin_map(whole, Placement::InReserved)
+        .expect("a whole reservation");
+    table.finish_map(span(4, 2));
+    unmap(&mut table, span(0, 8), Afterward::Free).expect("everything");
+    assert_eq!(table.entries.capacity(), full);
+}
+
+/// Leaves room for exactly `spare` more ranges.
+fn leave_room(table: &mut MappingTable<u32>, spare: usize) {
+    table.entries.shrink_to_fit();
+    table.entries.reserve_exact(spare);
+}
+
+#[test]
+fn a_change_has_its_room_before_it_begins() {
+    let maps = [
+        (span(20, 1), Placement::InFree),
+        (span(5, 1), Placement::InReserved),
+        (span(4, 1), Placement::InReserved),
+        (span(6, 4), Placement::InReserved),
+    ];
+    for (at, placement) in maps {
+        for spare in 0..3 {
+            let mut table = table();
+            table.reserve(span(4, 4)).expect("reserve");
+            table.reserve(span(8, 4)).expect("reserve");
+            leave_room(&mut table, spare);
+            table.check_map(at, placement).expect("check");
+            let checked = table.entries.capacity();
+
+            let new = Region {
+                span: at,
+                usage: Usage::Mapped(show(1, 0)),
+            };
+            table.begin_map(new, placement).expect("begin");
+            table.finish_map(at);
+            assert_eq!(table.entries.capacity(), checked, "map {at:?}, {spare}");
+        }
+    }
+
+    for afterward in [Afterward::Free, Afterward::Reserved] {
+        for spare in 0..3 {
+            let mut table = table();
+            map(&mut table, span(4, 8), 1).expect("map");
+            leave_room(&mut table, spare);
+            table.check_unmap(span(6, 2)).expect("check");
+            let checked = table.entries.capacity();
+
+            unmap(&mut table, span(6, 2), afterward).expect("unmap");
+            assert_eq!(table.entries.capacity(), checked, "{afterward:?}, {spare}");
+        }
+    }
+}
+
+/// Compares the table with a model that stores each page by itself, over many
+/// random operations.
+#[test]
+fn random_operations_match_a_page_model() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Page {
+        Free,
+        Reserved,
+        /// The object and the page of it that is shown.
+        Shows(u32, u64),
+    }
+
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let index = |value: u64| usize::try_from(value).expect("a small number");
+
+    let mut table = table();
+    let mut model = [Page::Free; 64];
+    let mut references = 0i64;
+    for object in 0..20_000 {
+        let first = random(PAGES);
+        let pages = 1 + random((PAGES - first).min(12));
+        let at = span(first, pages);
+        let model_range = index(first)..index(first + pages);
+        let old = model[model_range.clone()].to_vec();
+        match random(4) {
+            0 => {
+                let is_free = old.iter().all(|page| *page == Page::Free);
+                let wanted = is_free.then_some(()).ok_or(Refusal::AlreadyExists);
+                assert_eq!(table.reserve(at), wanted);
+                if is_free {
+                    model[model_range].fill(Page::Reserved);
+                }
+            }
+            kind @ (1 | 2) => {
+                let (placement, wanted) = match kind {
+                    1 => (Placement::InFree, Page::Free),
+                    _ => (Placement::InReserved, Page::Reserved),
+                };
+                let fits = old.iter().all(|page| *page == wanted);
+                let offset = random(9);
+                let new = Region {
+                    span: at,
+                    usage: Usage::Mapped(show(object, offset)),
+                };
+                let is_mapped = old.iter().any(|page| matches!(page, Page::Shows(..)));
+                let refusal = if is_mapped || placement == Placement::InFree {
+                    Refusal::AlreadyExists
+                } else {
+                    Refusal::NotFound
+                };
+                assert_eq!(
+                    table.begin_map(new, placement),
+                    fits.then_some(()).ok_or(refusal)
+                );
+                if fits {
+                    table.finish_map(at);
+                    references += 1;
+                    for (page, slot) in (offset..).zip(&mut model[model_range]) {
+                        *slot = Page::Shows(object, page);
+                    }
+                }
+            }
+            _ => {
+                let (afterward, page) = match random(2) {
+                    0 => (Afterward::Free, Page::Free),
+                    _ => (Afterward::Reserved, Page::Reserved),
+                };
+                let is_used = old.iter().all(|page| *page != Page::Free);
+                let split = table.check_unmap(at);
+                assert_eq!(split.is_ok(), is_used);
+                if let Ok(split) = split {
+                    references += i64::try_from(split.iter().flatten().count()).expect("two");
+                    let given_back = unmap(&mut table, at, afterward).expect("checked");
+                    references -= i64::try_from(given_back.len()).expect("a small number");
+                    model[model_range].fill(page);
+                }
+            }
+        }
+
+        for (page, want) in (0..PAGES).zip(model) {
+            let region = region(&table, page);
+            let start = BASE + page * PAGE_SIZE;
+            assert!(region.span.start() <= start && start < region.span.end());
+            let got = match region.usage {
+                Usage::Free => Page::Free,
+                Usage::Reserved => Page::Reserved,
+                Usage::Mapped(mapping) => Page::Shows(
+                    mapping.object,
+                    (mapping.offset + start - region.span.start()) / PAGE_SIZE,
+                ),
+            };
+            assert_eq!(got, want, "page {page}");
+        }
+    }
+
+    assert_eq!(
+        i64::try_from(table.into_objects().count()).expect("a small number"),
+        references,
+        "one reference for each mapped range"
+    );
+}

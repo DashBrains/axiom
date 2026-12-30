@@ -1,5 +1,213 @@
 # Axiom status
 
+## M33 memory objects, step 2
+
+Complete. A ring-3 program can now create memory objects and map, reserve, unmap,
+and query ranges in its own address space, as
+[ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines.
+The kernel interface version is 1.2. The new calls have the provisional numbers
+64 to 71. A program of version 1.0 gets `InvalidArgument` for all of them, and
+for the new `EXECUTE` and `TRANSFER` rights.
+
+A memory object owns a fixed number of cleared frames. Handles and mappings keep
+it alive, and the last of them frees it. Program segments and stacks are now
+objects too. An address space keeps up to 256 ranges, each free, reserved, or
+mapped. A change checks everything and takes what it needs in one step, so a
+refused call has no effect. Large changes work in groups and give up the CPU
+between them. If the program is ended meanwhile, its teardown frees everything.
+`send` and `spawn` refuse a memory object with `Unsupported`.
+
+This step also corrects the waits of the step before it:
+
+- A file call gives back its reference before it can wait for its output page. A
+  program killed during that wait used to leak the open file.
+- Copying the grant records of `send` and `spawn` checks the endpoint or the file
+  again after each wait. A `spawn` that would wait checks its grants first.
+- The first outcome of a page wait stays, and no wake moves a deadline.
+- A system call goes on with interrupts enabled after a wait. They stayed masked
+  before.
+- `wait` reaps the child only in the round that delivers its status. `seek` works in
+  one hold of the lock. An empty buffer never waits.
+
+Corrections made before the merge:
+
+- `wait_any` returns `TimedOut` if its deadline has passed when it would check
+  again, also if another event woke it and its page is there by then.
+- A fixed address that touches a mapping is `AlreadyExists`, also with
+  `MAP_IN_RESERVED` and also if part of the range is free. It was `NotFound`.
+- A map or an unmap needs heap memory only for the ranges it adds, so the unmap of
+  whole ranges cannot fail for lack of it. The table itself refuses a range outside
+  its limits.
+- A new object that finds no free slot frees its pages after the object lock is
+  released.
+- The count of usable frames, the walk that hands them out, and the check of a
+  freed frame follow one rule, also where the ranges of the firmware overlap. With a
+  wrong count, a page table could have taken a promised frame.
+- Two changes in one address space no longer make calls wait for the pages between
+  them.
+- `AddressSpace::map` of the runtime maps only into free ranges. The unsafe
+  `map_in_reserved` maps into a reservation that the caller owns.
+
+Changed files:
+
+- `protocols/kernel-abi/` holds the records, permissions, rights, and call numbers.
+  `runtime/native/` wraps the calls and offers `Buffer`, a safe piece of memory
+  that is unmapped on drop.
+- `kernel/mapping-table/` is a new host-tested crate for the ranges of one address
+  space. `kernel/src/objects/address_space.rs` makes every change of a mapping.
+- `kernel/object-arena/` can say whether several slots are free.
+- `kernel/src/memory/` promises, clears, and frees the frames of objects.
+  `kernel/src/arch/x86_64/paging.rs` changes page-table entries and has one place
+  that makes CPUs forget translations.
+- `kernel/src/process/` maps segments and stacks as objects and keeps the version of
+  each program. `kernel/src/syscall/` and `kernel/src/scheduler/` hold the new calls
+  and the corrected waits.
+- `system/filesystem/fat32/` allows 128 open nodes, as many as there are objects.
+- `kernel/src/tests/` and `tools/test-serial.sh` gain the `mem-objects` and
+  `mem-negative` cases. `tools/check-layout.sh` allows the new crate. The ADRs,
+  invariants, architecture, design, development, and README documents describe the
+  new rules.
+
+Decisions:
+
+- The kernel refuses a mapping that is both writable and executable now, because
+  `map` already takes both permissions. Any program may ask for `EXECUTE` until jobs
+  bring a policy.
+- `spawn` keeps the order of its errors from version 1.0, which reports a bad image
+  before a bad grant. ADR 0045 records this exception.
+- The object arena holds 128 objects instead of 64. All memory objects together can
+  hold 512 MiB and leave 1,024 frames to the kernel. The allocator uses physical
+  memory below 8 GiB and remembers every freed frame there. The old list forgot
+  frames beyond 1,024.
+- An unmap leaves empty page tables in place until the address space goes.
+- No registry dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 495 host tests and third-party notices.
+  `tools/ci.sh miri` passed all 29 driver tests.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed all 45
+  x86-64 cases. In an earlier debug run `fat-write` and `persist` timed out, on a
+  host with little free disk space. The cause is not proven. Both then passed
+  three runs in a row and the complete run.
+- `tools/test-serial.sh --arch aarch64 boot breakpoint panic` passed all three
+  ARM64 cases. The runs used `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=0`
+  to limit disk use.
+- `tools/build-image.sh --release` produced the same 901,648-byte boot archive here
+  and from a fresh copy of the source at another path, with SHA-256
+  `b95da57cdb137544bdbc5091f495e11422afb26263ce55d8a5ad224977a8b3d9`.
+- 17 mutations each failed a test and were reverted. They cover the rounds and
+  waits of a call, the version check, the TLB flush, frames freed before their
+  last mapping goes, uncleared objects, overlapping mappings, and provisional
+  calls from an old program.
+- Hosted CI on `56ecb41` passed in all four jobs, on Ubuntu 24.04. That was before
+  the corrections above.
+- The interactive smoke test passed on the release image of the corrected code
+  merged with `main`.
+- The corrections passed the host tests of the changed crates, Clippy for the
+  workspace, for the features of the changed tests, and for ARM64,
+  `cargo fmt --all --check`, `tools/check-layout.sh`, and `shellcheck tools/*.sh`.
+  `tools/test-serial.sh` passed `user-copy`, `mem-objects`, `mem-negative`,
+  `memory`, `abi-version`, `boot`, `heap-oom`, `persist`, and `fat-write` in debug.
+  The pull request's CI runs every case on the corrected code in debug and release.
+- 21 more mutations each failed a test and were reverted. They cover each of the
+  corrections in the kernel, a promise that is not given back, and the published
+  values of the interface.
+- The expected live object counts of `shell`, `userland`, `service`, and `ping`
+  went up, because segments and stacks are now objects.
+
+Known limits: one process can use all 128 objects or all memory for objects until
+quotas exist. The last release of an object frees all its frames in one hold of the
+memory lock, and no other thread runs meanwhile. The largest object that the 256 MiB
+test guest can hold has about 60,000 frames (234 MiB). Its last release took 5.4 ms
+in a release build and 70 to 150 ms in a debug build, under QEMU's TCG emulation on a
+busy Apple M2 Pro. No object holds more than 131,072 frames (512 MiB), about twice as
+many. The kernel has one CPU and one thread per process, so the tests change
+mappings between rounds from the kernel. Memory from the physical address 8 GiB on is
+not used. No program uses the new calls yet. `protect`, cache modes, a user heap,
+and the move of programs to the new calls have not started.
+
+## M33 memory objects, step 1
+
+Complete. Every user program now records the kernel interface version it was
+built for, and every system call with a user buffer checks, copies, and takes
+effect in one hold of the kernel lock.
+This is the part of [ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md)
+and [ADR 0045](adr/0045-memory-objects-and-user-copy.md) that must exist
+before a mapping can change. There is no memory object, no map call, and no heap
+yet.
+
+The kernel interface version is 1.1. A program's version note is read by one
+parser in `elf-check`. The image packer refuses a program without a note, and
+`spawn` returns `AbiMismatch` (21) for a version the kernel does not serve. The
+kernel prints both versions. A program without a note is version 1.0 and still
+runs. Provisional calls will start at 64. None exists yet.
+
+A call now works in rounds. Each round checks the handles, buffers, objects, and
+resources, and either takes effect or has none. If a page is absent, the call
+releases the lock, waits, and starts again. A page that cannot be supplied is
+`PageUnavailable` (22). The kernel copies through its own mapping of physical
+memory. File calls, `spawn`, and `net_send` do their device work outside
+the lock. No production path makes a page absent yet, so only the tests
+exercise the wait.
+
+- `protocols/kernel-abi/` holds the version rules, the two error codes, and the
+  first provisional number. `runtime/native/` emits the note, and the linker
+  scripts of all 21 programs keep it.
+- `system/process/elf-check/` parses the note, `tools/mkinitramfs/` refuses
+  programs without one, and `kernel/src/process/` checks the version before it
+  maps anything. `system/shell/sh/`, `edit-core`, and `fat32` name the new
+  errors.
+- `kernel/src/syscall/` holds the copy rule in `user_memory.rs`, and every
+  call with a buffer uses it. `kernel/src/arch/x86_64/`,
+  `kernel/src/memory/`, and `kernel/src/scheduler/` provide absent pages, the
+  copy through the physical mapping, and the page wait. The old copy through user
+  addresses is gone.
+- `kernel/src/tests/` and `tools/test-serial.sh` gain the `abi-version` and
+  `user-copy` cases. The invariants, architecture, design, development, and
+  README documents describe the new rules.
+
+Decisions:
+
+- The runtime crate emits the version note, and the ABI crate defines it. A
+  static in that section of the ABI crate breaks host builds on macOS, and the
+  kernel would carry it.
+- `.data.rel.ro` moved from `.rodata` to `.data` in the linker scripts. It
+  made the read-only segment writable, and the note could not share a page with
+  it. The read-only data of those programs is now mapped read-only.
+- `mkinitramfs --archived NAME` accepts one named program without a note.
+- `rename` checks both path lengths before either buffer. A call with a
+  bad first pointer and a too-long second path now returns `InvalidPath`.
+- The `EXECUTE` and `TRANSFER` rights wait for the calls that use them.
+- `elf-check` now depends on the workspace crate `abi`. No registry dependency
+  was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 477 host tests and third-party notices.
+  `tools/ci.sh miri` passed all 29 driver tests.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed all 43
+  x86-64 cases. The 41 older cases passed with unchanged expectations.
+  `tools/test-serial.sh --arch aarch64 boot breakpoint panic` passed all three
+  ARM64 cases. The runs used `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_DEV_DEBUG=0` to limit disk use.
+- `tools/build-image.sh --release` produced the same 901,648-byte boot archive
+  here and from a fresh copy of the source at another path, with SHA-256
+  `19c6ea64bbb4c09882b6a30db2abea9003d466f81446c0e4a39b69d076cd5c03`. The archive
+  differs from the last entry because the programs now carry the note, and the
+  linker scripts and the runtime changed.
+- Before the change, `user-copy` failed at its first check with a kernel page
+  fault on a user address. Six mutations each failed a test and were reverted:
+  no check after the wait, a copy from the user address, any minor version
+  accepted, a missing note accepted, the wait registered after the lock was
+  released, and written pages not marked as modified.
+
+Known limits: the kernel has one CPU and one thread per process, so the tests
+change mappings between rounds from the kernel instead of from a second
+thread. A program that touches an absent page itself still faults. Two calls on
+one open file take turns only because device work never gives up the CPU. The
+Ubuntu 24.04 check and the interactive smoke test ran together with step 2.
+
 ## M38 x86-64 platform, part 3
 
 Complete. The x86-64 kernel binds one message vector for an MSI or MSI-X

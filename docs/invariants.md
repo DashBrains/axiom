@@ -16,15 +16,21 @@ cited below.
   returns only whole 4 KiB frames that lie inside a `Usable` region of the
   bootloader memory map. It never returns physical frame 0, and it skips any
   frame that overlaps a non-usable region, even if the firmware map has
-  overlapping entries. Enforced in `memory/frame.rs`; checked by the
-  `memory` test case, which exhausts the allocator.
+  overlapping entries. It uses no memory from 8 GiB on. One function,
+  `next_run`, finds these frames. The count of usable frames, the walk that
+  hands them out, and the check of a freed frame all use it, so a promise (G2)
+  never counts a frame that does not exist. Enforced in `memory/frame.rs`;
+  checked by the `memory` test case, which exhausts the allocator and also runs
+  one over a made-up map with overlaps.
 - **F2 — Each frame has at most one owner at a time.** A frame is handed
-  out either fresh (the cursor walks the map monotonically) or from the free
-  list. It returns to the free list only through `FrameAllocator::free`,
-  called by its owner once no mapping refers to it and no TLB entry can (ADR
-  0011). Checked by the `memory` case (no duplicates while exhausting the
-  allocator) and the `process` case (frames in use return to baseline after
-  every cycle).
+  out fresh (the cursor walks the map monotonically) or from the free map,
+  lowest address first. It returns to the free map only through
+  `FrameAllocator::free`, called by its owner once no mapping refers to it and
+  no TLB entry can. A memory object owns every frame that a program can use
+  (G1), and an address space owns only its page tables. Checked by the
+  `memory` case (no duplicates while exhausting the allocator), the `process`
+  case (frames in use return to baseline after every cycle), and the
+  `mem-objects` case (a frame is free only after its last mapping is gone).
 - **F3 — Reserved memory is never allocatable.** The kernel image, kernel
   stack, boot info, bootloader page tables, framebuffer, and all firmware
   regions are non-usable in the memory map, so F1 excludes them. The `memory`
@@ -32,26 +38,31 @@ cited below.
   boot info, and requires each frame to lie outside every usable region.
 - **F4 — Ownership is a token.** A `memory::Frame` is created only by the
   allocator, or rebuilt by `Frame::reclaim` (unsafe) in page-table teardown
-  for a frame just unmapped from its only mapping. It is neither `Copy` nor
-  `Clone`, and at most one token exists per frame. Mapping or storing a frame
-  consumes the token. `free` takes it back; dropping it leaks the frame, which
-  is safe.
+  for a page table that nothing refers to any more. It is neither `Copy` nor
+  `Clone`, and at most one token exists per frame. A memory object keeps the
+  tokens of its frames while they are mapped. `free` takes a token back.
+  Dropping it leaks the frame, which is safe.
 - **F5 — One allocator per memory map.** `FrameAllocator::new` is `unsafe`
   and is called only from `memory::init`, under the `MEMORY` lock, when no
   allocator exists.
 
 - **F6 — Frees are checked.** `free` refuses frame 0, a frame outside every
-  usable region or overlapping a reserved one, a frame already on the free
-  list (a double free), and any frame once the list's 1,024 entries are full.
-  A refused frame is leaked, never reused, and counted.
+  usable region or overlapping a reserved one, a frame that is already free,
+  and a frame freed before the free map exists. A refused frame is leaked,
+  never reused, and counted. The free map holds one bit for each frame below
+  the end of usable memory, so it has room for every free. It takes 256 KiB at
+  most. The map and the list of usable ranges that a free is checked against lie
+  in the kernel heap and are made once in `memory::init`.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
   in the x86-64 boot adapter asks the bootloader to map all physical memory at a dynamic
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
-  the paging backend uses it to reach page-table frames and initialize a
-  freshly allocated frame before it is mapped (U3). Initial setup may also
+  a normal build uses it (inside `arch::paging`) only to reach page-table
+  frames, to initialize a freshly allocated frame before it is mapped (U3),
+  and to copy between user pages and kernel buffers (U7). The kernel never
+  reads or writes user memory through a user address. Initial setup may also
   copy firmware tables through `memory::copy_firmware` once the heap is
   ready. A copy requires continuous coverage by firmware RAM and refuses
   overflow and overlap with other memory kinds or the framebuffer.
@@ -60,11 +71,16 @@ cited below.
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
   mappings stay exactly as the bootloader created them.
 - **P3 — Kernel mappings are add-only, and no mapping is ever replaced.**
-  `map_data_page` and `map_user_page` fail with `MapError::AlreadyMapped`
+  `map_data_page` and `map_user_range` fail with `MapError::AlreadyMapped`
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
-  User mappings live only in address spaces and are removed only when their
-  address space is destroyed (U9).
+  User mappings live only in address spaces. They are removed by an unmap (G4)
+  or with their address space (U9). The page tables of a marked range always
+  agree with its record. If they do not, the kernel panics. A user page can be
+  absent. Its entry keeps the frame and the permissions, a software bit marks
+  it, and the hardware sees no page. An unmap and the teardown handle absent
+  pages like present ones. No production path makes a page absent yet. The
+  `user-copy` and `mem-objects` tests do.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
@@ -137,18 +153,21 @@ cited below.
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
-  after `OBJECTS` and before the heap: file syscalls may take it while holding
-  `OBJECTS`. Code holding `FS` follows the lock order in V5, including the
-  archive diagnostic path in C6. Channel wakeups are
-  atomic flags set under `OBJECTS`, so the scheduler lock never needs
-  `OBJECTS` (X3). The
-  device locks come first in their own chain: `PCI` (configuration space),
-  then `MEMORY` (mapping BARs and DMA pages at probe time and mapping the MSI-X
-  table and pending bits during message setup). `BLOCK` (the driver) is taken
-  alone, after the probe releases `PCI`, and requests take
-  no other lock while it is held (D4); `NET` (the network driver, M19) is
-  taken alone or after `OBJECTS` (D6). The boot services' `RUNNING` lock
-  comes before `OBJECTS` (`services::reap` polls the service under it).
+  after `OBJECTS`. Code holding `FS` may take the heap lock, `BLOCK` to read,
+  write, and flush the disk, and the locks of the archive diagnostic path in
+  C6, and no other kernel lock (V5). File syscalls take `FS` without `OBJECTS`,
+  because the disk can be slow. A round of a system call (U7) holds `OBJECTS`
+  and takes `MEMORY`, the console lock, or `NET` for one step at a time. A
+  change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
+  page tables (G4). Channel wakeups and page wakeups are atomics set under
+  `OBJECTS`, so the scheduler lock never needs `OBJECTS` (X3, S6). The device
+  locks come first in their own chain: `PCI` (configuration space), then
+  `MEMORY` (mapping BARs and DMA pages at probe time, and the MSI-X table and
+  pending bits during message setup). `BLOCK` (the driver) is taken alone,
+  after the probe releases `PCI`, and requests take no other lock while it is
+  held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
+  (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
+  (`services::reap` polls the service under it).
 
 - **A7 — ARM64 canary entry.** The loader exits UEFI boot services and enters
   the ARM64 kernel at EL1 with all interrupts masked. The firmware's
@@ -225,7 +244,10 @@ cited below.
   the running thread's own guarded ring-0 stack, set on every switch.
   Syscalls run with interrupts enabled; they may take normal locks, because
   the timer never preempts ring 0 (S1) and no thread gives up the CPU while
-  holding one (S2).
+  holding one (S2). Interrupts are masked only around the switch itself. A
+  thread that is switched in again gets back the interrupt state it had, so
+  the rest of a call after a wait also runs with interrupts enabled. Checked
+  by the `user-copy` case.
 
 ## Console and shell
 
@@ -301,9 +323,14 @@ cited below.
   (`HandleTable::attenuate`, then `insert` into the destination), and every
   `spawn` grant all require `DUPLICATE` on the source and grant a subset
   of its rights. Anything else is `AccessDenied` and allocates nothing.
-  Unknown rights bits in a syscall are `InvalidArgument`. A delegated handle
+  Unknown rights bits in a syscall are `InvalidArgument`. So are `EXECUTE` and
+  `TRANSFER` from a program with ABI version 1.0. After these checks, `send` and
+  `spawn` refuse a memory object with `Unsupported`, because none leaves its
+  process yet. A handle to an address space has no `DUPLICATE`, so it cannot
+  leave either. A delegated handle
   is valid only in its destination table. Checked by the `handle-table` host
-  tests and the `user-negative`, `process`, and `handles` cases.
+  tests and the `user-negative`, `process`, `handles`, and `mem-negative`
+  cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
@@ -332,12 +359,16 @@ the `abi`/`handle-table` host tests check these rules.
 - **U2 — W^X for user pages.** User code pages are present, user, and
   executable, but not writable. Read-only pages (ELF rodata) are neither
   writable nor executable. User data and stack pages are writable and
-  no-execute. No user page is both writable and executable. An unmapped
-  guard page sits below every user stack.
-- **U3 — User frames are initialized before mapping.** A frame is zeroed, and
-  code is copied into it, through the physical alias while the kernel still
-  owns its `Frame` token exclusively. Only then is it mapped into the window.
-  User code never sees stale memory contents.
+  no-execute. No user page is both writable and executable. `address_space_map`
+  refuses write with execute, and no call changes the permissions of a mapping
+  yet. Two mappings of one object can differ, so a program with `EXECUTE` and
+  `WRITE` on an object can write a page through one and run it through the
+  other. The page below every user stack is reserved, so nothing is ever mapped
+  there unless the program asks for that page.
+- **U3 — User frames are initialized before mapping.** The kernel clears every
+  frame of a memory object, and copies the program into those of a segment,
+  through the physical alias before any page table can show them. User code
+  never sees what a frame held before. Checked by the `mem-objects` case.
 - **U4 — Entering ring 3 grants no privilege.** The first `iretq` of a
   thread (from `prepare_user_stack` and `user_start`) uses RPL-3 selectors
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
@@ -350,45 +381,91 @@ the `abi`/`handle-table` host tests check these rules.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
   ring 3 only by returning from an interrupt or syscall frame, or through
   its first `iretq`, and no kernel path suspends holding a lock (S2).
-- **U6 — Syscalls validate everything before acting.** For `write`, that
-  means the handle (through the caller's own table), the length bound, the
-  window range, and user-present mappings at all four levels. Only then is
-  anything copied. File syscalls follow the same order: the handle (slot,
-  generation, kind, rights), then flags and lengths, then user memory, and
-  only then the file system (ADR 0013). Unknown syscall numbers return `InvalidArgument`.
-- **U7 — Validated user pages cannot fault mid-copy.** Syscalls validate
-  against the running process's address space (the active CR3). User pages
-  are removed only when the address space is destroyed, which requires its
-  process to be destroyed, and a process is destroyed only by the kernel
-  thread after its thread has left the scheduler (S5). So a page validated
-  in a syscall stays mapped until the syscall returns, even if it blocks in
-  between (`read`). This is why copies need no exception fix-ups.
+- **U6 — Syscalls validate everything before acting.** The order is the
+  handles among the arguments (slot, generation, kind, rights, through the
+  caller's own table), then the numbers with every length bound, then the
+  records and arrays that an argument points to. Each record is copied once,
+  and every later check uses that copy. The call itself then checks the
+  handles, the window range, mapping, and access of every buffer, the handles
+  in the records, the objects, and the resources, in that order. Only then is
+  anything copied or changed (ADR 0045). Unknown syscall numbers return
+  `InvalidArgument`. So do numbers from 64 on, if the program's ABI version has
+  no provisional calls (ADR 0044). `spawn` has one exception to the order. It
+  reports a bad image, and a missing thread or frame, before a grant that the
+  caller may not give. If a page is absent, it checks the grants before it
+  waits.
+- **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
+  cannot fail.** A system call touches user memory only in rounds
+  (`syscall::user_memory`).
+  - A round takes `OBJECTS`, checks everything again, and never gives up the
+    CPU. If every page of its buffers is present, it copies and changes kernel
+    state before it releases the lock. Removing a page or a permission needs
+    the lock, so no page can leave in between.
+  - If a page is absent, or lies in a range that is changing (G4), the round has
+    no effect. It registers the wait in the same hold, releases the lock, and
+    sleeps (S6). The next round starts with
+    the first check. The thread pins no page, and nothing it found before the
+    wait counts afterward.
+  - A round that copies a record or an array first checks the handles among the
+    arguments again, as every other round does.
+  - An empty buffer names no page, so it never waits. Its address is still
+    checked, except where the call documents that it ignores it.
+  - `PageUnavailable` ends a call whose page cannot be supplied. `wait_any`
+    ends with `TimedOut` if its deadline has passed when a round would start
+    after a page wait, whichever event ended the wait and even if the page is
+    there by then. The first of these outcomes stays, whatever wake comes later,
+    and a wake never moves a deadline. In the first round, a deadline that has
+    already passed ends the call only if a page is absent, and without a wait.
+  - The copy goes through the physical mapping (P1), one page at a time, and
+    marks a written page as accessed and modified. A checked page that is gone
+    before its round ends is a broken kernel invariant and panics.
+  - File calls and `net_send` keep their device work outside the lock and on
+    kernel memory (V5). A call whose effect is output checks its handle and
+    buffer again in the round that delivers it. A call that has already
+    changed the volume reports what it did.
+  - Checked by the `user-copy` case, which makes pages absent, removes them,
+    and changes their access between the rounds of each kind of call.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
   saved frame ends the running thread through `scheduler::finish_current`
   with the fault as its result (no allocation; no lock is held, S2), and
   switches away. The same exceptions from CPL 0 stay fatal, and a double
   fault is always fatal.
-- **U9 — Teardown runs in task context.** When a process is destroyed (its
-  last reference released), its handle table is closed entry by entry
-  (releasing each reference), and its address space and thread lose their
-  references. The address space's pages and tables are freed after CR3 has
-  left it, and the thread's ring-0 stack slot returns to the pool. All of it
-  runs on the kernel thread, after the dying thread has switched away for
-  good (S4), never inside an exception handler.
+- **U9 — Teardown runs in task context.** When a process is destroyed (its last
+  reference released), its handle table is closed entry by entry (releasing
+  each reference), and its address space and thread lose their references. The
+  address space's tables are freed after CR3 has left it, then its mappings
+  give back their objects, and the thread's ring-0 stack slot returns to the
+  pool. All of it runs on the kernel thread, after the dying thread has
+  switched away for good (S4), never inside an exception handler. A thread that
+  is ended while it waits never returns to its kernel stack, so nothing there
+  is dropped. A system call therefore keeps no reference, pin, promise, or heap
+  memory on its stack while it gives up the CPU. File calls give back their
+  reference before the round that can wait for the output page. The pages of an
+  object that is still being cleared belong to the thread object meanwhile. A
+  prepared change belongs to the address space (G4). Checked by the `user-copy`
+  and `mem-objects` cases, which kill threads at these points.
 - **U10 — Program images are untrusted, and the ramdisk is read-only.** The
   boot ramdisk is bootloader-owned memory (non-usable frames, never handed
   out), mapped supervisor-only in the kernel's half. The kernel records it
   once in `loader::init` and only ever reads it. Every byte of an image, and
   of every program file in `/bin` (which is writable), is treated as hostile
   until `elf_check::validate` accepts it; each spawn validates again.
+  The ELF notes are part of that input: `elf-check` holds the one parser, and
+  a malformed or second Axiom note is an invalid image.
 - **U11 — Validation precedes mapping.** `process::create` allocates and maps
   nothing until the whole image passes validation: header, program header
   table, and every `PT_LOAD` segment against the window, the stack
   reservation, alignment, W^X, page-level overlap, the entry point, and the
-  page budget. A rejected image leaves every count unchanged, and a failure
-  after validation releases what was created. Checked by the `elf-check` host
-  tests and the `elf-malformed` and `process` cases.
+  page budget. The version in its Axiom note is decided first (ADR 0044). An
+  image without a note is version 1.0, and a version this kernel does not
+  serve is `AbiMismatch`, with both versions on the console. A rejected image
+  leaves every count unchanged, and a failure after validation releases what
+  was created. Checked by the `elf-check` host tests and the `abi-version`,
+  `elf-malformed`, and `process` cases.
 - **U12 — Loaded segments keep W^X and zero-fill.**
+  - Each segment and the stack is a memory object of its own, which only its
+    mapping keeps alive. The most that mapping can ever allow is what it allows
+    at the start.
   - Each page's kind comes from the validated segment permissions: R+X →
     code, R → read-only, R+W → data.
   - Only the segment's file-backed bytes are copied; the rest of each zeroed
@@ -404,8 +481,9 @@ Established in M9 (ADR 0011). The `object-arena` host tests and the `process`
 and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
-  process), and each process's reference to its address space and thread,
-  owns exactly one arena reference. Creating or duplicating a holder takes a
+  process), each process's reference to its address space and thread, and each
+  mapping of a memory object owns exactly one arena reference. An unmap that
+  splits a mapping takes one more. Creating or duplicating a holder takes a
   reference, and closing or destroying it drops the reference.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
@@ -414,9 +492,23 @@ and `handles` QEMU cases check these rules.
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
   - a process closes its handles and drops its address space and thread;
-  - an address space frees its frames;
+  - an address space frees its page tables, and then releases the object of
+    each mapping;
+  - a memory object frees its frames;
   - a thread returns its stack slot;
   - an open-file description or directory unpins its node (V3).
+
+  A file call holds its own reference to the object it works on and releases
+  it after the call, also outside the lock. If the handle was closed
+  meanwhile, that release destroys the object.
+
+  An insertion that finds no free slot destroys nothing under the lock either.
+  `objects::insert_memory` takes the pages only once it has found a slot, and
+  the caller keeps them outside the hold until then. A channel pair checks for
+  two slots before it makes its queues. A new pair that gets no handle is dropped
+  under the lock, which frees only the heap memory of its two empty queues (A6).
+  The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail if the
+  pages of an object ever go while the lock is held.
 
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
@@ -431,6 +523,48 @@ and `handles` QEMU cases check these rules.
   user `spawn` syscall too, including a failure to insert the parent's
   handle after the child was started (it is destroyed before it runs).
 
+## Memory objects and address spaces
+
+ADR 0045 defines these rules. The `mapping-table` host tests and the
+`mem-objects` and `mem-negative` QEMU cases check them.
+
+- **G1 — A memory object owns its frames until the last reference goes.** Its
+  size never changes, and it has all its frames from the start. Each handle and
+  each mapping holds one reference (O1), so a mapping outlives the handle that
+  made it, and a mapping of one page keeps the whole object.
+- **G2 — An object takes only frames that it was promised.** `memory_create`
+  promises all of them in one step or fails with `OutOfMemory`. The kernel then
+  takes and clears 64 at a time and gives up the CPU between two groups. No other
+  allocation can take a promised frame. Objects can never take the last 1,024
+  frames, so page tables and drivers still find some. One address space needs 515
+  page tables at most. All objects together hold at most 131,072 frames
+  (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap.
+- **G3 — Each address is free, reserved, or in one mapping.** `MappingTable`
+  holds the ranges of one address space, 256 at most, in order and without
+  overlap. Every range lies inside the limits of the address space, which the
+  operation that adds it checks. It never merges two ranges. The kernel chooses
+  the lowest free range that is long enough, and never one that is reserved or
+  changing. A change makes room for the ranges it adds before it begins, so a
+  change that adds none, such as the unmap of whole ranges, needs no heap memory.
+  A program
+  names its own address space only through the handle of `address_space_self`,
+  which has `READ` and `WRITE` alone.
+- **G4 — A mapping changes in steps, and a refused change has no effect.**
+  - In one hold of `OBJECTS` the kernel checks the whole range, takes the
+    records, references, and page tables it needs, and marks the range.
+  - It then changes at most 512 page-table entries in each hold. An unmap makes
+    every CPU forget the old translations in the hold that clears the entries.
+    `arch::x86_64::paging::forget_translations` is the one place that does this,
+    and the one to extend for several CPUs.
+  - An unmap gives back its objects only when all its entries are gone. The
+    last step removes the mark and wakes the calls that wait for the range.
+  - Until then, every other call that touches the range waits (U7).
+  - The table and the page tables hold everything that a half-finished change
+    owns. If its thread is ended, the address space goes with it, and its
+    teardown frees all of it (U9).
+- **G5 — Page tables stay until the address space goes.** An unmap leaves empty
+  page tables in place, at most 515 for each address space.
+
 ## Scheduling
 
 Established in M10 (ADR 0012). The `sched` and `input` QEMU cases check these
@@ -440,7 +574,9 @@ rules.
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
-  `yield`, `read` and `sleep` (while blocking), `exit`, a contained fault,
+  `yield`, `sleep`, a syscall that waits for an event or for an absent page,
+  a syscall between two groups of the pages it clears, maps, or unmaps (G2, G4),
+  `exit`, a contained fault,
   timer preemption of ring 3, and the kernel thread's idle step or kernel
   waits. None of these holds a spin lock; the scheduler's own lock is
   released before the stack switch, and switches run with interrupts
@@ -467,6 +603,13 @@ rules.
   A channel receiver (`Block::Message`, M17) waits for its slot's wake
   flag, which it clears before registering on its endpoint, so a wake
   between its check and its block is kept (X3).
+  A system call that finds a page absent (`Block::Page`) registers its address
+  space in the same hold of `OBJECTS`. An arriving page, a changed mapping, or
+  a closed handle in that address space ends the wait, so an event between
+  the check and the block is kept too (U7). The deadline of the call is part of
+  the registration. The scheduler ends the wait when it passes. A thread that
+  was woken in time, but runs again only after its deadline, has timed out too:
+  the wake does not say which page arrived.
   Checked by the `sched` case (a sleeper beside a spinner), the `input`
   case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
@@ -487,7 +630,8 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   rights, and never `ADMIN`. File reads and writes need `READ` and `WRITE`
   on the file handle.
 - **V3 — Pins keep nodes alive.** Each `File` or `Directory` object pins
-  its node. A node is freed only when it has neither a name nor a pin. So
+  its node, and a file call keeps the object alive while it works without
+  the lock (O3). A node is freed only when it has neither a name nor a pin. So
   an unlinked or replaced file stays readable through open handles, and no
   object ever refers to a freed node. Closing the last handle to a
   description destroys it and releases its pin. On `/disk`, where a file
@@ -496,14 +640,18 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   data, file-size, and per-directory limits, and every allocation is
   fallible and made before any change. Writes are all or nothing. A failed
   create, write, truncate, rename, or open leaves the tree and its usage
-  exactly as they were, including pins. `RamFs::check` verifies the whole
-  structure.
+  exactly as they were, including pins. An `open` that creates or truncates
+  finds a free object slot and a free handle slot before it changes the
+  volume. Nothing gives up the CPU between that check and the insertion, so
+  the slots are still free. `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, the kernel shell, and boot, never from
-  interrupt, exception, or panic paths. While it is held, the heap lock may
-  be taken. Disk reads, writes, and flushes can take `BLOCK`. The block layer
-  never takes `FS`. Archive installation can also report rejections through
-  the boot diagnostic path (C6).
+  interrupt, exception, or panic paths. Code that holds it may take three
+  kinds of lock and no other (A6): the heap lock, `BLOCK` for disk reads,
+  writes, and flushes, and the locks of the boot diagnostic path (C6), through
+  which archive installation reports rejections. The block layer never takes
+  `FS`. File syscalls hold no other lock while they
+  use it and pass it only kernel memory (U7).
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -571,7 +719,7 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   - Every FAT copy is updated, and FSInfo's counts are marked unknown.
 - **V13 — Open nodes on the disk are not removed or moved.** `unlink`,
   `rmdir`, and `rename` (as source or target) of a pinned node on `/disk`
-  are `Busy`. At most 64 distinct nodes can be open on the volume; opening
+  are `Busy`. At most 128 distinct nodes can be open on the volume; opening
   another is `Busy` too. Directories stay a tree (V6): a directory is never moved
   beneath itself, and `..` follows a move.
 - **V14 — Failures are refusals, never guesses.**
@@ -649,9 +797,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - `send` checks the endpoint, lengths, user memory, and every granted
     handle (`DUPLICATE` plus the rights passed on; rights never grow)
     before it takes a reference or queues anything.
-  - `send` never blocks: a full queue is `Busy`.
+  - `send` never waits for room. A full queue is `Busy` at once. `send` can wait
+    for an absent page of its message or its grants (U7), and it checks the queue
+    again afterward.
   - A message that does not fit the receiver's buffers or table stays
-    queued.
+    queued. So does a message while a page of the receiver's buffers is
+    absent (U7).
   - Queues are allocated when the pair is created; `send`, `receive`, and
     `wait_any` never allocate.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
@@ -665,7 +816,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   thread blocks. The thread registers on every endpoint, wakes on any
   one's flag or its deadline (at most one tick away when the device is in
   the set, which has no wake flag and is polled), and is removed from
-  every endpoint when it returns. It takes nothing from any queue.
+  every endpoint when it returns. It takes nothing from any queue. The
+  deadline also bounds a wait for an absent page of its own buffers (U7).
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
@@ -696,11 +848,14 @@ cases check these rules.
   installer parses the whole archive before creating anything, so a
   malformed archive leaves the file system as it was. Inside a valid
   archive, a program that fails `elf-check` is reported and skipped. The host
-  packer refuses both, so neither reaches a built image.
+  packer refuses both, so neither reaches a built image. The packer also
+  refuses a program without a version note, unless `--archived` names it, so a
+  note that a linker script drops stops the build.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
-  `DUPLICATE` and every granted right (H4). The child's table holds exactly
+  `DUPLICATE` and every granted right (H4). U6 gives the order of the errors.
+  The child's table holds exactly
   the grants, in argument-register order, and nothing else; it has no
   ambient root (V1).
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
@@ -801,8 +956,10 @@ cases check these rules.
     service (`READ` and `WRITE`, without `DUPLICATE`, so it goes no
     further; M20); never through `usermode` or `sh`.
   - `net_send` needs `WRITE` and a 14–1,514-byte frame; `net_receive` and
-    `net_info` need `READ`; neither blocks. A frame that does not fit the
-    reader's buffer stays.
+    `net_info` need `READ`. None of them waits for the device. They can wait
+    only for an absent page of the caller's buffer (U7). A frame that does not
+    fit the reader's buffer stays, and so does every frame while that page is
+    absent.
   - A receive buffer holding an unread frame is never re-posted, so no
     frame is overwritten; while all 16 hold frames the device keeps or
     drops new ones. A send with all 16 transmit buffers in flight is

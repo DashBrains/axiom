@@ -206,6 +206,8 @@ core::arch::global_asm!(
     // proxy(mailbox): runs syscalls on request (test kernels drive it).
     // Mailbox words: 0 request sequence (written by the kernel), 1 done
     // sequence, 2 number, 3-7 rdi, rsi, rdx, r10, r8, 8 rax, 9 rdx.
+    // Words 10 and 11 can each hold an address to read, right before and
+    // right after the syscall. Word 12 gets what the second read found.
     // With nothing requested, it yields.
     ".global axiom_user_proxy",
     "axiom_user_proxy:",
@@ -218,6 +220,11 @@ core::arch::global_asm!(
     "int 0x80",
     "jmp 12b",
     "13:",
+    "mov rcx, [rbx + 80]",
+    "test rcx, rcx",
+    "jz 14f",
+    "mov rcx, [rcx]",
+    "14:",
     "mov rax, [rbx + 16]",
     "mov rdi, [rbx + 24]",
     "mov rsi, [rbx + 32]",
@@ -227,6 +234,12 @@ core::arch::global_asm!(
     "int 0x80",
     "mov [rbx + 64], rax",
     "mov [rbx + 72], rdx",
+    "mov rcx, [rbx + 88]",
+    "test rcx, rcx",
+    "jz 15f",
+    "mov rcx, [rcx]",
+    "mov [rbx + 96], rcx",
+    "15:",
     "mov rax, [rbx]",
     "mov [rbx + 8], rax",
     "jmp 12b",

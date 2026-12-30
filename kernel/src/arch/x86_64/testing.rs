@@ -13,6 +13,7 @@ pub(crate) fn verify_interrupt_timer() {
     feature = "test-elf-malformed",
     feature = "test-fs-negative",
     feature = "test-ipc",
+    feature = "test-mem-negative",
     feature = "test-sched",
     feature = "test-spawn"
 ))]

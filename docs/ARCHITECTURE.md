@@ -49,16 +49,40 @@ classes. The x86-64 adapter supplies the vector carried by the current wait reco
 [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
 The kernel owns physical frames and page tables. Each process has a separate
-user address space and shares the supervisor-only kernel half. The loader
-validates static ELF segment ranges and permissions and maps a guarded user
-stack. It rejects writable executable segments. The scheduler runs one thread
+user address space and shares the supervisor-only kernel half. Everything a
+program can use is a memory object: a fixed number of cleared pages with a
+reference count. An address space records which object each of its ranges shows,
+and each mapping keeps its object alive. The loader validates static ELF segment
+ranges and permissions, maps each segment and the stack as objects of their own,
+and reserves a guard page below the stack. It rejects writable executable
+segments. A note in the program file
+names the kernel interface version the program was built for. The image packer
+and the loader read it with the same parser and refuse a version they do not
+serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
+
+The scheduler runs one thread
 per process and a kernel thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
-User programs enter the kernel through `int 0x80`. The kernel validates
-pointers against the calling address space before copying data. It resolves
+User programs enter the kernel through `int 0x80`. A system call checks its
+handles, buffers, and objects and takes effect in one hold of the object lock.
+It copies through the kernel's own mapping of physical memory and never uses a
+user address. If a page of a buffer is absent, the call releases the lock, waits,
+and checks everything again. File calls and frame sends do their device work
+outside the lock, on kernel buffers.
+[Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
+
+A program built for ABI version 1.2 can create memory objects and map, reserve,
+unmap, and query ranges of its own address space. These calls are provisional, and
+a program of version 1.0 gets `InvalidArgument` for them. A large creation, map, or
+unmap works in groups and gives up the CPU between them. The range stays marked
+until the change is complete, and any other call that touches it waits. A memory
+object cannot leave its process yet, and no call changes the permissions of a
+mapping.
+
+The kernel resolves
 opaque handles in the caller's table and checks slot, generation, object
 kind, and rights. Handles are identifiers and never encode kernel pointers.
 Duplication, transfer, and process creation can reduce rights. The object arena
@@ -68,8 +92,8 @@ leaves other valid references intact.
 A child receives only its listed grants. Its read-only process handle lets
 the parent wait for it. Closing the last reference to that handle or destroying
 the parent ends the child and releases its resources. Programs have one
-argument byte string, up to four positional grants, and no heap. The ABI fixes
-the stack size and program page budget.
+argument byte string and up to four positional grants. The runtime has no heap
+yet. The ABI fixes the stack size and program page budget.
 
 ## Files and channels
 
@@ -138,7 +162,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
@@ -155,15 +179,15 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | --- | --- |
 | `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. The `aarch64/` adapter implements entry, emergency serial, exceptions, halt, and QEMU test exit. |
 | `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
-| `memory/` | Frames, paging policy, and heap. |
+| `memory/` | Frames, the pages of memory objects, paging policy, and heap. |
 | `scheduler/` | Thread scheduling, timer ticks, and cooperative tasks. |
-| `objects/` | Object arena, handles, and object lifetime. |
+| `objects/` | Object arena, handles, object lifetime, and address spaces with their mappings. |
 | `capabilities/` | Rights and delegation policy beyond handle tables. |
 | `ipc/` | Channels, events, and shared-memory grants. |
 | `interrupts/` | Architecture-neutral interrupt routing. |
 | `synchronization/` | Kernel locks and wait primitives. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
-| `process/` | Processes, address spaces, program loading, and boot services. |
+| `process/` | Processes, program loading, and boot services. |
 | `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
 | `devices/` | PCI, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |

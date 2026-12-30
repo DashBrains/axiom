@@ -12,6 +12,9 @@
 use core::fmt;
 use core::ops::BitOr;
 
+pub mod memory;
+pub mod version;
+
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
 /// generation. Generation 0 is never issued, so the raw value 0 is never a
 /// valid handle. A handle is a token, never a pointer; holding one grants
@@ -58,13 +61,23 @@ impl Rights {
     pub const ADMIN: Self = Self(1 << 2);
     /// Permits duplicating the handle (with equal or fewer rights).
     pub const DUPLICATE: Self = Self(1 << 3);
-    pub const ALL: Self = Self(0b1111);
+    /// Permits an executable mapping of a memory object. Provisional.
+    pub const EXECUTE: Self = Self(1 << 4);
+    /// Permits sending the handle to another process. Nothing checks it yet,
+    /// because no object that carries it can leave its process. Provisional.
+    pub const TRANSFER: Self = Self(1 << 5);
+    pub const ALL: Self = Self(0b11_1111);
+    /// The rights of ABI version 1.0. A program built for it can name no
+    /// other.
+    pub const VERSION_1: Self = Self(0b1111);
 
-    const NAMES: [(Self, &'static str); 4] = [
+    const NAMES: [(Self, &'static str); 6] = [
         (Self::READ, "READ"),
         (Self::WRITE, "WRITE"),
         (Self::ADMIN, "ADMIN"),
         (Self::DUPLICATE, "DUPLICATE"),
+        (Self::EXECUTE, "EXECUTE"),
+        (Self::TRANSFER, "TRANSFER"),
     ];
 
     /// Rights from raw bits, or `None` if any unknown bit is set.
@@ -132,6 +145,7 @@ impl fmt::Debug for Rights {
 pub enum ObjectKind {
     Task = 1,
     Channel = 2,
+    /// A memory object ([`crate::memory`]), or the kernel's own heap.
     MemoryRegion = 3,
     Console = 4,
     /// A user process: address space, thread, and its own handle table.
@@ -233,6 +247,12 @@ pub enum AxiomError {
     /// This machine has no such facility: no valid wall-clock reading, or
     /// no entropy source.
     Unavailable = 20,
+    /// The program was built for a version of this ABI that the kernel does
+    /// not serve (see [`version`]).
+    AbiMismatch = 21,
+    /// A page of the caller's memory that the call needs could not be
+    /// supplied. The call had no effect.
+    PageUnavailable = 22,
 }
 
 impl AxiomError {
@@ -262,6 +282,8 @@ impl AxiomError {
             18 => Some(Self::PeerClosed),
             19 => Some(Self::TimedOut),
             20 => Some(Self::Unavailable),
+            21 => Some(Self::AbiMismatch),
+            22 => Some(Self::PageUnavailable),
             _ => None,
         }
     }
@@ -290,6 +312,8 @@ impl fmt::Display for AxiomError {
             Self::PeerClosed => "peer closed",
             Self::TimedOut => "timed out",
             Self::Unavailable => "unavailable",
+            Self::AbiMismatch => "built for another kernel interface version",
+            Self::PageUnavailable => "memory page unavailable",
         };
 
         f.write_str(description)
@@ -304,6 +328,10 @@ impl core::error::Error for AxiomError {}
 /// - Arguments go in `rdi`, `rsi`, `rdx`, then `r10`, `r8`, `r9`.
 /// - On return, `rax` holds the status ([`syscall::STATUS_OK`], or an
 ///   [`AxiomError`] code) and `rdx` holds the value.
+///
+/// A call with a buffer whose page is not in memory waits for the page.
+/// It returns `PageUnavailable`, with no effect, if the page cannot be
+/// supplied.
 pub mod syscall {
     /// Software-interrupt vector of the syscall gate.
     pub const VECTOR: u8 = 0x80;
@@ -374,7 +402,8 @@ pub mod syscall {
     /// and every requested right) into the child. `args` is at most
     /// [`crate::process::MAX_ARGS`] bytes, copied to the child. Returns a
     /// `Process` handle with `READ` in `rdx`; closing its last handle kills
-    /// the child.
+    /// the child. `AbiMismatch` if the program was built for a version of
+    /// this ABI that the kernel does not serve (see [`crate::version`]).
     pub const SPAWN: u64 = 17;
     /// `wait(process, pointer)`: blocks until the process has exited or
     /// faulted (the handle needs `READ`), then writes a
@@ -451,6 +480,46 @@ pub mod syscall {
     /// source failed every bounded retry (try again later). There is no
     /// fallback.
     pub const RANDOM: u64 = 29;
+    /// Provisional calls have numbers from here up. Only a program built for
+    /// a provisional version of the ABI (1.n with n above 0) reaches them;
+    /// any other gets `InvalidArgument`, as for every unknown number.
+    pub const PROVISIONAL: u64 = 64;
+    /// `memory_create(size, rights, flags)`: creates a memory object of
+    /// `size` bytes that read as zero, and returns a handle to it with
+    /// `rights`, any subset of [`crate::memory::OBJECT_RIGHTS`]. `flags` is
+    /// 0. The object lives while a handle or a mapping refers to it. Every
+    /// page is committed, or the call is `OutOfMemory`.
+    pub const MEMORY_CREATE: u64 = PROVISIONAL;
+    /// `memory_info(object, pointer)`: writes a
+    /// [`crate::memory::MemoryInfo`] record (the handle needs `READ`).
+    pub const MEMORY_INFO: u64 = PROVISIONAL + 1;
+    /// `address_space_self()`: returns a handle to the caller's own address
+    /// space with [`crate::memory::SPACE_RIGHTS`].
+    pub const ADDRESS_SPACE_SELF: u64 = PROVISIONAL + 2;
+    /// `address_space_info(space, pointer)`: writes a
+    /// [`crate::memory::AddressSpaceInfo`] record (the handle needs `READ`).
+    pub const ADDRESS_SPACE_INFO: u64 = PROVISIONAL + 3;
+    /// `address_space_map(space, pointer)`: maps part of a memory object as
+    /// the [`crate::memory::MapRequest`] at `pointer` says, and returns the
+    /// address. `space` needs `WRITE`, and the object's handle the right for
+    /// each permission in the maximum. `AlreadyExists` if a fixed address
+    /// touches a mapping or a reservation, `NotFound` if a range that should
+    /// be reserved is not.
+    pub const ADDRESS_SPACE_MAP: u64 = PROVISIONAL + 4;
+    /// `address_space_reserve(space, address, length)`: reserves a range
+    /// without memory, at `address` or, for 0, where the kernel chooses, and
+    /// returns its address (the handle needs `WRITE`).
+    pub const ADDRESS_SPACE_RESERVE: u64 = PROVISIONAL + 5;
+    /// `address_space_unmap(space, address, length, flags)`: takes the pages
+    /// of any mix of mapped and reserved ranges away (the handle needs
+    /// `WRITE`). The range is free afterward, or, with
+    /// [`crate::memory::UNMAP_TO_RESERVED`], one reservation. `NotFound` if a
+    /// page of it is free.
+    pub const ADDRESS_SPACE_UNMAP: u64 = PROVISIONAL + 6;
+    /// `address_space_query(space, address, pointer)`: writes a
+    /// [`crate::memory::RegionInfo`] record for the whole range around any
+    /// address (the handle needs `READ`).
+    pub const ADDRESS_SPACE_QUERY: u64 = PROVISIONAL + 7;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1024,6 +1093,20 @@ mod tests {
         );
         assert_eq!(syscall::TICKS, 27);
         assert_eq!([syscall::TIME, syscall::RANDOM], [28, 29]);
+        assert_eq!(syscall::PROVISIONAL, 64);
+        assert_eq!(
+            [
+                syscall::MEMORY_CREATE,
+                syscall::MEMORY_INFO,
+                syscall::ADDRESS_SPACE_SELF,
+                syscall::ADDRESS_SPACE_INFO,
+                syscall::ADDRESS_SPACE_MAP,
+                syscall::ADDRESS_SPACE_RESERVE,
+                syscall::ADDRESS_SPACE_UNMAP,
+                syscall::ADDRESS_SPACE_QUERY,
+            ],
+            [64, 65, 66, 67, 68, 69, 70, 71]
+        );
 
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1043,9 +1126,10 @@ mod tests {
 
     #[test]
     fn rights_reject_unknown_bits() {
-        assert_eq!(Rights::from_bits(0b1111), Some(Rights::ALL));
+        assert_eq!(Rights::from_bits(0b1111), Some(Rights::VERSION_1));
+        assert_eq!(Rights::from_bits(0b11_1111), Some(Rights::ALL));
         assert_eq!(Rights::from_bits(0), Some(Rights::NONE));
-        assert_eq!(Rights::from_bits(1 << 4), None);
+        assert_eq!(Rights::from_bits(1 << 6), None);
         assert_eq!(Rights::from_bits(u16::MAX), None);
     }
 
@@ -1078,7 +1162,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=20 {
+        for code in 1..=22 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
@@ -1086,10 +1170,12 @@ mod tests {
         }
 
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(21), None);
+        assert_eq!(AxiomError::from_code(23), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
         assert_eq!(AxiomError::Unavailable.code(), 20);
+        assert_eq!(AxiomError::AbiMismatch.code(), 21);
+        assert_eq!(AxiomError::PageUnavailable.code(), 22);
     }
 
     #[test]
@@ -1097,7 +1183,7 @@ mod tests {
         fn is_error<E: core::error::Error>(_: &E) {}
 
         let mut seen = Vec::new();
-        for code in 1..=20 {
+        for code in 1..=22 {
             let error = AxiomError::from_code(code).unwrap();
             is_error(&error);
 
@@ -1239,7 +1325,7 @@ mod tests {
         assert_eq!(process::Grant::decode(&bytes), Some(grant));
 
         let mut unknown = bytes;
-        unknown[4] = 0x10;
+        unknown[4] = 0x40;
         assert_eq!(process::Grant::decode(&unknown), None);
 
         let mut high = bytes;
