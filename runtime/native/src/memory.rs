@@ -2,21 +2,16 @@
 //! are provisional: a program that uses them runs only on a kernel of the
 //! ABI version it was built for.
 //!
-//! [`Buffer`] is memory a program can use at once. The other items follow the
-//! calls one by one, and deal in addresses.
-
-use core::fmt;
-use core::marker::PhantomData;
-use core::ops::{Deref, DerefMut};
-use core::ptr::NonNull;
+//! The items follow the calls one by one, and deal in addresses. For ordinary
+//! data, a program uses the [heap](crate::heap).
 
 use abi::memory::{
     AddressSpaceInfo, MAP_IN_RESERVED, MapRequest, MemoryInfo, Permissions, RegionInfo,
     UNMAP_TO_RESERVED,
 };
-use abi::{AxiomError, Handle, Rights, user};
+use abi::{AxiomError, Handle, Rights};
 
-use crate::{address, address_mut, best_effort, close_quietly, handle_from, raw, syscall, word};
+use crate::{address, address_mut, close_quietly, handle_from, raw, syscall};
 
 /// Creates a memory object of `size` cleared bytes, which are whole pages.
 ///
@@ -172,6 +167,36 @@ impl AddressSpace {
         .map(|_| ())
     }
 
+    /// Gives every page in `length` bytes at `start` these permissions. The
+    /// range can be part of a mapping or cover several. When this returns, no
+    /// thread can use the old permissions, and code in the range can run.
+    ///
+    /// # Safety
+    ///
+    /// Nothing uses that memory from now on in a way that the permissions do
+    /// not allow. A page without write has no `&mut` to it, and a page without
+    /// read no reference at all. If the pages become executable, their bytes
+    /// are code that may run.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument`, `NotFound` if a page of the range is not mapped,
+    /// `AccessDenied` for permissions above the maximum of a mapping, or
+    /// `OutOfMemory`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the syscall's arguments")]
+    pub unsafe fn protect(
+        &self,
+        start: u64,
+        length: u64,
+        permissions: Permissions,
+    ) -> Result<(), AxiomError> {
+        syscall(
+            syscall::ADDRESS_SPACE_PROTECT,
+            [raw(self.0), start, length, u64::from(permissions.bits()), 0],
+        )
+        .map(|_| ())
+    }
+
     /// The whole range around `at`, which can be any address.
     ///
     /// # Errors
@@ -190,85 +215,5 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         close_quietly(self.0);
-    }
-}
-
-/// Cleared memory of its own, readable and writable, given back on drop.
-pub struct Buffer<'space> {
-    space: &'space AddressSpace,
-    start: NonNull<u8>,
-    length: usize,
-    owned: PhantomData<[u8]>,
-}
-
-impl<'space> Buffer<'space> {
-    /// At least `length` bytes: a whole number of pages.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidArgument` for a length of 0, and `OutOfMemory`.
-    pub fn new(space: &'space AddressSpace, length: usize) -> Result<Self, AxiomError> {
-        let size = word(length)
-            .checked_next_multiple_of(user::PAGE_SIZE)
-            .ok_or(AxiomError::OutOfMemory)?;
-        let object = create(size, Rights::READ.union(Rights::WRITE))?;
-        let mapped = space.map(&MapRequest {
-            object: raw(object),
-            length: size,
-            permissions: Permissions::READ_WRITE.bits(),
-            maximum: Permissions::READ_WRITE.bits(),
-            ..MapRequest::default()
-        });
-        // The mapping keeps the object alive.
-        close_quietly(object);
-
-        let start = usize::try_from(mapped?).map_err(|_| AxiomError::OutOfMemory)?;
-        let start = NonNull::new(core::ptr::with_exposed_provenance_mut(start))
-            .ok_or(AxiomError::OutOfMemory)?;
-        Ok(Self {
-            space,
-            start,
-            length: usize::try_from(size).map_err(|_| AxiomError::OutOfMemory)?,
-            owned: PhantomData,
-        })
-    }
-}
-
-impl fmt::Debug for Buffer<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Buffer")
-            .field("start", &self.start)
-            .field("length", &self.length)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Deref for Buffer<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        // SAFETY: the kernel mapped `length` cleared bytes at `start`, readable
-        // and writable, for this buffer alone, and they stay until it is
-        // dropped.
-        unsafe { core::slice::from_raw_parts(self.start.as_ptr(), self.length) }
-    }
-}
-
-impl DerefMut for Buffer<'_> {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as in `deref`, and `&mut self` is the only way to the bytes.
-        unsafe { core::slice::from_raw_parts_mut(self.start.as_ptr(), self.length) }
-    }
-}
-
-impl Drop for Buffer<'_> {
-    fn drop(&mut self) {
-        let start = word(self.start.as_ptr().expose_provenance());
-
-        // SAFETY: the range is this buffer's own, and no borrow of its bytes
-        // outlives it.
-        let unmapped = unsafe { self.space.unmap(start, word(self.length), Afterward::Free) };
-        // A refused unmap leaks the memory until the program ends.
-        best_effort(unmapped);
     }
 }

@@ -25,8 +25,9 @@
 //! - **TCP:** up to [`MAX_CONNECTIONS`] connections, each on its own
 //!   channel (see [`connections`]).
 //! - **Memory:** the service's state is a [`Static`], built constant and
-//!   filled in place: built by value it would take half the 64 KiB stack,
-//!   twice over while copied (there is no heap).
+//!   filled in place. Built by value, also for a `Box`, it would take half
+//!   the 64 KiB stack, twice over while copied. The service never allocates,
+//!   so it cannot run out of memory.
 //! - **End:** once the connect endpoint's peer is gone and no client is
 //!   connected, it exits with status 0. Started at boot, the kernel keeps
 //!   that peer, so it runs until it is stopped.
@@ -139,7 +140,7 @@ struct Ping {
 #[derive(Clone, Copy)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "clients live in a fixed array in a static; there is no heap to box a ping in"
+    reason = "clients live in a fixed array in a static, and the service never allocates"
 )]
 enum Activity {
     Idle,

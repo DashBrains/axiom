@@ -9,7 +9,7 @@
 #           tests, release image build, third-party notices (cargo-about)
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
 #           ext4 volumes with their hashes
-#   miri    the VirtIO drivers' host tests under Miri
+#   miri    the host tests of the VirtIO drivers and the program heap under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 #   qemu-release  the same cases against release builds; not part of `all`
 set -euo pipefail
@@ -115,7 +115,8 @@ run_ext4() {
 # The VirtIO drivers share DMA memory with the device through raw pointers,
 # so all their tests also run under Miri. Under `cfg(miri)` the ring-wrap
 # tests make a few hundred requests instead of 65,835, and virtio-blk's
-# simulated disk is smaller; `cargo test` runs the full sizes.
+# simulated disk is smaller; `cargo test` runs the full sizes. The heap of the
+# programs hands out raw memory and gives it back, so its tests run there too.
 run_miri() {
     require "rustup component add miri" cargo miri
 
@@ -127,6 +128,9 @@ run_miri() {
 
     step "cargo miri test -p virtio-net"
     cargo miri test -p virtio-net
+
+    step "cargo miri test -p program-heap"
+    cargo miri test -p program-heap
 }
 
 run_qemu() {

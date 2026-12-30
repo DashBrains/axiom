@@ -328,8 +328,9 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `service` | Interactive: `wc` through `sh`, connected to the boot service, on a file, a large file, a directory, a missing file, and no argument; the kernel shell's object counts are the same before and after | 0 (reset) |
 | `user-negative` | 24 checks: bad buffers, lengths, handles (stale, wrong kind, read-only, undelegated kernel values), unknown syscall, and contained #UD, #GP, #DE, #SS, and #PF (unmapped, kernel page, W^X, NX, guard) | 33 |
 | `user-copy` | 162 checks on what a call does when a page of its buffer is absent, leaves, or changes, from ring 3 and against `netpeer`: every kind of call with a buffer waits, shows no effect meanwhile, and then completes once; a page that cannot be supplied is `PageUnavailable`, and a passed deadline `TimedOut`; an unmap, a protect, or a closed handle during the wait ends the call with its error; an arrival between the check and the sleep is not lost; grant records are read once; a file call checks its handle and output again after the disk work; the kernel never uses a user address and marks the pages it writes; a waiter killed before or after its disk work leaves nothing; the first outcome of a wait stays, and no wake moves a deadline; a call goes on with interrupts enabled after a wait; counts at baseline | 33 |
-| `mem-objects` | 74 checks on memory objects and the mappings of a program, from ring 3: zeroed objects of a fixed size; mappings at chosen and fixed addresses, of parts, and twice of one page; a mapping outlives its handle, and the last one frees the frames; unmaps in the middle and over several ranges; reservations; the access that each permission gives to a page, which a call obeys too; a fault on an unmapped page that was just in use; calls that wait for a range in an unfinished change; more than 1,024 freed frames come back; a program killed while an object is cleared, or in the middle of a map or an unmap, leaves nothing | 33 |
-| `mem-negative` | 133 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a memory object stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
+| `mem-objects` | 118 checks on memory objects and the mappings of a program, from ring 3: zeroed objects of a fixed size; mappings at chosen and fixed addresses, of parts, and twice of one page; a mapping outlives its handle, and the last one frees the frames; unmaps in the middle and over several ranges; reservations; the access that each permission gives to a page, which a call obeys too; a protect of a part, of several mappings, and of 1,100 pages, which keeps the bytes; a call whose buffer loses its write permission during its wait; a protect that finishes though another call took the last range; a fault on an unmapped page that was just in use; calls that wait for a range in an unfinished change; more than 1,024 freed frames come back; a program killed while an object is cleared, or in the middle of a map, a protect, or an unmap, leaves nothing | 33 |
+| `mem-negative` | 165 checks on refusals of the memory calls: sizes, ranges, permissions, rights, flags, and pointers; which error comes first; overlaps with a mapping, a reservation, the stack, and the program; the limits of 256 ranges, 128 objects, and the frames that objects cannot take; a protect above the maximum, over a hole, or of program code; the reserved cache modes; a memory object stays in its process; a program of version 1.0 reaches none of the calls or new rights; no refusal has an effect | 33 |
+| `mem-program` | 20 checks with `memtest`, an ordinary program that only this image contains: `map`, `map_in_reserved`, and `protect` of the runtime; code that the program writes, changes, and runs; `Box`, `Vec`, and `String`; heap cycles of 1,500 pages with the same counts afterward; a heap without memory or without a free object, which refuses and then works again; a failed first allocation that keeps no handle; a write, a read, and a jump that a protect has just forbidden fault at the right address; an allocation that cannot fail ends the program, and so does a panic in the message of a panic | 33 |
 
 The `fat-write`, `persist`, and `editor` cases boot more than once against
 one data disk, which is never rebuilt between their boots (logs
@@ -355,7 +356,7 @@ failed case and includes the decoded grid for framebuffer cases.
 tools/ci.sh           # checks, ext4, miri, and qemu, exactly as CI runs them
 tools/ci.sh checks    # format, lint, host tests, release image, notices
 tools/ci.sh ext4      # compare the generated ext4 images with e2fsprogs
-tools/ci.sh miri      # the VirtIO drivers' tests under Miri
+tools/ci.sh miri      # the tests of the VirtIO drivers and the program heap under Miri
 tools/ci.sh qemu      # QEMU cases only
 tools/ci.sh qemu-release  # the QEMU cases against release builds
 ```
@@ -370,15 +371,15 @@ every `qemu-test`/`test-*` kernel feature (read from
 kernel`, `tools/build-image.sh --release`, and `tools/notices.sh` (needs
 cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
 and 4 KiB block sizes and the hashes of the committed ext4 volumes.
-`tools/ci.sh miri` runs all the VirtIO drivers' host tests under Miri, with
-smaller sizes under `cfg(miri)`:
+`tools/ci.sh miri` runs the host tests of the VirtIO drivers and of the heap of
+the programs under Miri, with smaller sizes under `cfg(miri)`:
 the ring-wrap tests go around the ring a few hundred times instead of past
 the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
 `tools/test-serial.sh`.
 
 Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
 25 s, `miri` about 6 min, `qemu` about 5 min, and `tools/ci.sh all` about
-11 min. These times are from 45 QEMU cases. `qemu` now runs 51 x86-64 cases
+11 min. These times are from 45 QEMU cases. `qemu` now runs 52 x86-64 cases
 and 3 ARM64 cases. From a cold cache in the Ubuntu 24.04 container on the
 same machine, `tools/ci.sh all` takes about 12 min.
 
@@ -473,7 +474,9 @@ system/shell/core/          no_std line editor, command dispatch, shell session 
 system/shell/sh/            the user shell (package user-sh)
 system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, wc, wcd, ping, net, host, nc, fetch, date, hello, crash (packages user-<name>)
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
-runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
+runtime/native/             no_std user runtime: entry, syscall wrappers, heap, panic handler
+runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
+tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive

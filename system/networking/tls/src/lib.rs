@@ -23,8 +23,8 @@
 //!   the program and parsed without allocating: the public store and the
 //!   test PKI's roots, or the test roots alone.
 //! - **Memory:** nothing here allocates. The record buffers and the
-//!   [`Provider`] (which holds a copy of the server's certificate) belong in
-//!   the caller's statics.
+//!   [`Provider`] (which holds a copy of the server's certificate) belong to
+//!   the caller.
 //!
 //! No `unsafe`.
 

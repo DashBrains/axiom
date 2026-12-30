@@ -1,5 +1,117 @@
 # Axiom status
 
+## M33 memory objects, step 3
+
+Complete. This finishes the milestone. A ring-3 program can now change the
+permissions of its mappings, run code that it wrote, and use a heap that grows and
+shrinks, as [ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines. The kernel
+interface version is 1.3. The new call `address_space_protect` has the provisional
+number 72. Programs of version 1.0 behave as before.
+
+`address_space_protect` works on a part of a mapping and on several mappings. It
+checks the whole range and splits the mappings at its ends before it changes
+anything, so a refused call has no effect, and no other call can take the room it
+needs. For each group of pages it takes the lost access away, makes the CPU forget
+the old translations, and then gives the new access. The bytes stay.
+
+A program that says `extern crate alloc` gets `Box`, `Vec`, and `String`. The heap
+takes memory objects from the kernel, of at least 64 KiB while there is enough memory
+and only as large as needed when there is not. It gives an object back when
+nothing in it is in use, except one small spare. An allocation that the kernel cannot
+serve makes `try_reserve` return an error. Other allocations then end the program with
+status 101.
+
+Corrections made before the merge:
+
+- When memory is short, the heap asks for exactly the pages that a request needs. It
+  asked for one more page than necessary for requests of whole pages.
+- A first allocation that fails gives its handle slot back.
+- A panic in the message of a panic ends the program at once with status 101. It could
+  run in circles until the stack was full.
+- The heap never asks for more than `isize::MAX` bytes.
+- `fetch` checks the size of the trust anchors file before it stores another part.
+- The heap crate states what it needs from its memory, that 64 segments are a limit of
+  its own, and what a search costs.
+- ADR 0045 says why a protect may work group by group on one CPU, and what several
+  CPUs need. The memory and user mode invariants now agree with it.
+
+Changed files:
+
+- `protocols/kernel-abi/` holds the version, the call number, and the two reserved
+  cache modes.
+- `kernel/mapping-table/`, `kernel/src/objects/`, `kernel/src/syscall/`,
+  `kernel/src/memory/`, and `kernel/src/arch/` make the change. The architecture
+  interface gains `synchronize_code`.
+- `runtime/native/heap/` is a new host-tested crate for the heap.
+  `runtime/native/src/heap.rs` connects it to the kernel calls and makes it the
+  allocator of a program.
+- `system/utilities/edit/` and `system/utilities/fetch/` use the heap instead of
+  static buffers. In `system/networking/netd/` only comments changed.
+- `tests/kernel/memtest/` is a new program that only the image of the new
+  `mem-program` case contains. `kernel/src/tests/` and `tools/` gain that case, and
+  `mem-objects` and `mem-negative` cover `protect`.
+- The architecture, development, invariant, and README documents describe the new
+  rules.
+
+Decisions:
+
+- The heap uses `linked_list_allocator` 0.10.6 inside each object. The kernel already
+  uses this crate for its own heap. The new crate only adds and removes objects.
+- The heap grows by a quarter of what is in use, so a large heap needs few objects.
+  It has at most 64 of them. All programs together share 128 objects. When none is
+  left, the heap cannot grow, and its present objects still work.
+- `runtime/native` loses `Region`, the static buffer that could be claimed once, and
+  `Buffer`, which no program used. The heap replaces both. `Static` stays for `netd`,
+  which must not run out of memory while it serves clients.
+- `memory_create` refuses every flag, as before. This covers the reserved cache modes.
+  The mode is now a property of the object.
+- `synchronize_code` is empty on x86-64, because the instruction caches follow every
+  write and the return to the program serializes the CPU.
+- No registry crate is new to the workspace. `linked_list_allocator` and `spin` 0.12.3
+  are now also part of programs that use the heap. `spin` guards the heap of a program.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test --workspace --exclude kernel` passed 671 tests before the corrections.
+  Afterward the tests of `program-heap` (16), `mapping-table` (25), and `abi` (36)
+  passed. `tools/ci.sh miri` now covers `program-heap` too, and its command
+  for that crate passed.
+- Clippy passed with `-D warnings` for the workspace, with `kernel/lint-all-cases` and
+  every test feature, for the features of the three `mem-*` cases, and for the loader
+  and the kernel on ARM64. `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `cargo deny check`, and `shellcheck tools/*.sh` passed.
+- `tools/test-serial.sh` passed 26 cases in debug: `mem-program` (20 checks),
+  `mem-objects` (121), `mem-negative` (165), `user-copy`, `abi-version`, `boot`,
+  `userland`, `spawn`, `services`, `service`, `edit`, `editor`, `heap-oom`, `process`,
+  `elf`, `memory`, `http`, `https`, `netd`, `dns`, `tcp`, `net`, `ping`, `route`,
+  `clock`, and `shell`.
+- `tools/test-serial.sh --release` passed `mem-program`, `mem-objects`, `mem-negative`,
+  `abi-version`, `https`, `editor`, and `userland`.
+- After the corrections, `mem-program`, `mem-objects`, `mem-negative`, `edit`, `editor`,
+  `http`, `https`, `ping`, and `userland` passed again in debug, and the three `mem-*`
+  cases in release.
+- Seven mutations each failed a test and were reverted: no TLB flush after a protect,
+  the maximum not checked, the permission sets not checked, only write with execute
+  allowed, the wrong half of a split changed, a heap that never gives memory back, and
+  an allocation that ignores its alignment.
+- Eight more mutations each failed a test and were reverted. They cover the exact size
+  of a segment in three ways, the largest length, empty segments that count in the
+  growth, the handle slot, the second panic, and a map that does not wait for a protect.
+- Two last mutations failed `mem-objects`: a flush of only the first page of a small
+  range, and a protect that does not look at its handle again after a wait.
+- The interactive smoke test passed on the release image after the corrections. It used
+  the network, `fetch` over HTTPS, and the files, and all kernel objects came back.
+- Not run here: the other QEMU cases, ARM64 in QEMU, and the Ubuntu container. CI on
+  Ubuntu 24.04 runs every case in debug and release.
+
+Known limits: one process can still use all 128 objects or all memory for objects
+until quotas exist. A segment goes back only when nothing in it is in use, so one
+small allocation can keep a large one. QEMU's emulation does not show a missing
+flush for access that a page gains, so no test covers that flush. On one CPU a program
+cannot see either whether the lost access goes before the new access comes. No device memory
+exists, so every object has the normal cache mode. A memory object still cannot leave
+its process. The next milestone, shared memory, has not started.
+
 ## M33 memory objects, step 2
 
 Complete. A ring-3 program can now create memory objects and map, reserve, unmap,

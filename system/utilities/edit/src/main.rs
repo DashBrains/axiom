@@ -2,7 +2,7 @@
 //! `edit-core`; this program connects it to the console and the file
 //! system:
 //!
-//! - the buffer is a static [`MAX_BYTES`] region (programs have no heap);
+//! - the buffer has [`MAX_BYTES`] from the start;
 //! - the file is read whole at start and closed again, so a save can
 //!   rename over it;
 //! - console bytes are decoded as they arrive, and the screen is drawn once
@@ -18,6 +18,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec;
 use core::fmt;
 
 use edit_core::MAX_BYTES;
@@ -27,7 +30,7 @@ use edit_core::keys::{Decoder, Key};
 use edit_core::screen;
 use user_runtime::abi::fs::{CREATE, EXCLUSIVE, NodeKind};
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, Region, Start, println};
+use user_runtime::{Out, Start, println};
 
 user_runtime::main!(run);
 
@@ -37,8 +40,6 @@ const EXIT_QUIT: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 /// Exit status for bad arguments, or a program that cannot start.
 const EXIT_USAGE: u64 = 2;
-
-static BUFFER: Region<MAX_BYTES> = Region::new();
 
 /// The file system beneath the base directory.
 struct Files {
@@ -243,12 +244,10 @@ fn run(start: &Start) -> u64 {
         println!(out, "usage: edit [path]");
         return EXIT_USAGE;
     };
-    let Some(buffer) = BUFFER.take() else {
-        return EXIT_USAGE;
-    };
 
+    let mut buffer = vec![0; MAX_BYTES];
     let mut files = Files { base };
-    let loaded = match load(&mut files, path, buffer) {
+    let loaded = match load(&mut files, path, &mut buffer) {
         Ok(loaded) => loaded,
         Err(error) => {
             report_load_error(&mut out, path, error);
@@ -257,7 +256,7 @@ fn run(start: &Start) -> u64 {
     };
 
     let session = Session {
-        editor: Editor::new(buffer, loaded, path),
+        editor: Editor::new(&mut buffer, loaded, path),
         files,
         screen: Screen::new(console),
         progress: Progress::Stale,

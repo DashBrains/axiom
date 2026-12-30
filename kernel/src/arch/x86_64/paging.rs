@@ -475,12 +475,7 @@ impl KernelPageTable {
             kind,
         } = mapping;
         self.check_user_range(range)?;
-        let base = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        let flags = match kind {
-            UserPage::Code => base,
-            UserPage::Data => base | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-            UserPage::ReadOnly => base | PageTableFlags::NO_EXECUTE,
-        };
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | access_flags(kind);
 
         let mut frames = frames.iter();
         for name in entries_in(range, PAGE_SHIFT) {
@@ -517,6 +512,73 @@ impl KernelPageTable {
 
         forget_translations(range);
         Ok(unmapped)
+    }
+
+    /// Takes the access away that pages of `kind` do not have, and makes every
+    /// CPU forget it. Every page in `range` is mapped, present or absent, and
+    /// stays as it is otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`MapError::InUse`] and [`MapError::InvalidAddress`], as for
+    /// [`Self::prepare_user_range`]; [`MapError::NotMapped`]. Pages before it
+    /// have changed.
+    pub(crate) fn take_user_access(
+        &mut self,
+        range: UserRange,
+        kind: UserPage,
+    ) -> Result<(), MapError> {
+        let allowed = access_flags(kind);
+        self.change_user_flags(range, |mut flags| {
+            if !allowed.contains(PageTableFlags::WRITABLE) {
+                flags.remove(PageTableFlags::WRITABLE);
+            }
+            flags | (allowed & PageTableFlags::NO_EXECUTE)
+        })
+    }
+
+    /// Gives every page in `range` exactly the access of `kind`, after
+    /// [`Self::take_user_access`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::take_user_access`].
+    pub(crate) fn give_user_access(
+        &mut self,
+        range: UserRange,
+        kind: UserPage,
+    ) -> Result<(), MapError> {
+        self.change_user_flags(range, |flags| (flags - ACCESS) | access_flags(kind))
+    }
+
+    /// Applies `change` to the flags of every page in `range`. If an entry
+    /// changed, every CPU forgets the range. This also holds for access that a
+    /// page gains: a CPU could keep the old entry and fault once more.
+    fn change_user_flags(
+        &mut self,
+        range: UserRange,
+        change: impl Fn(PageTableFlags) -> PageTableFlags,
+    ) -> Result<(), MapError> {
+        self.check_user_range(range)?;
+
+        let mut has_changed = false;
+        for name in entries_in(range, PAGE_SHIFT) {
+            let entry = self
+                .user_entry(name)
+                .filter(|entry| !entry.is_unused())
+                .ok_or(MapError::NotMapped)?;
+            let old = entry.flags();
+            let new = change(old);
+            if new != old {
+                entry.set_flags(new);
+                has_changed = true;
+            }
+        }
+
+        if has_changed {
+            forget_translations(range);
+        }
+        Ok(())
     }
 
     /// Refuses the kernel's own table and a range outside the user window.
@@ -840,6 +902,24 @@ fn entries_in(range: UserRange, shift: u32) -> impl Iterator<Item = EntryName> +
 fn table_index(virt: u64, shift: u32) -> usize {
     to_usize(virt >> shift) % ENTRIES
 }
+
+/// The flags that say what a program can do with a page.
+const ACCESS: PageTableFlags = PageTableFlags::WRITABLE.union(PageTableFlags::NO_EXECUTE);
+
+/// The part of [`ACCESS`] that a page of `kind` has (U2).
+const fn access_flags(kind: UserPage) -> PageTableFlags {
+    match kind {
+        UserPage::Code => PageTableFlags::empty(),
+        UserPage::Data => ACCESS,
+        UserPage::ReadOnly => PageTableFlags::NO_EXECUTE,
+    }
+}
+
+/// See [`crate::arch::synchronize_code`]. Nothing to do on x86-64: the
+/// instruction caches follow writes to physical memory by themselves. A CPU can
+/// only have fetched ahead through an old address, and it drops that work at
+/// the `iretq` that returns to the program.
+pub(crate) const fn synchronize_code(_frames: &[Frame]) {}
 
 /// Makes every CPU forget its translations of `range`, whose entries have
 /// changed. Only then can a frame that lost its last mapping be used again.

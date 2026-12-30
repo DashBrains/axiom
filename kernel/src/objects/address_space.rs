@@ -2,12 +2,12 @@
 //! its ranges shows (ADR 0045).
 //!
 //! A mapping owns one reference to its memory object, so the object outlives
-//! its handles. Map and unmap follow the same steps.
+//! its handles. Map, protect, and unmap follow the same steps.
 //!
 //! 1. **Prepare**, in one hold of `OBJECTS`: check the whole range, take what
 //!    the change needs, and mark the range. A refusal has no effect.
 //! 2. **Change the page tables**, at most [`CHANGE_GROUP`] entries in a hold.
-//!    An unmap also makes every CPU forget the old translations.
+//!    Protect and unmap also make every CPU forget the old translations.
 //! 3. **Finish**: give back the objects of an unmapped range, remove the mark,
 //!    and wake the calls that wait for the range.
 //!
@@ -28,7 +28,7 @@ use crate::arch::paging::{UserMapping, UserPage, UserRange};
 use crate::memory::{self, MemoryError, Pages};
 use crate::{console, scheduler};
 
-/// Page-table entries that a map or an unmap changes in one hold of the lock.
+/// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
 
 /// The addresses a process can use.
@@ -102,6 +102,7 @@ impl From<Refusal> for Refused {
             Refusal::OutsideLimits => AxiomError::InvalidArgument,
             Refusal::AlreadyExists => AxiomError::AlreadyExists,
             Refusal::NotFound => AxiomError::NotFound,
+            Refusal::AboveMaximum => AxiomError::AccessDenied,
             Refusal::OutOfMemory => AxiomError::OutOfMemory,
         })
     }
@@ -250,13 +251,8 @@ pub(crate) fn begin_unmap(
     space: ObjectId,
     (span, afterward): (Span, Afterward),
 ) -> Result<Change, Refused> {
-    // Each end that splits a mapping makes one more mapping of its object.
-    let [first, second] = space_mut(arena, space)?.mappings.check_unmap(span)?;
-    for object in [first, second].into_iter().flatten() {
-        // The mapping holds a reference, and a count of 32 bits has room for
-        // every mapping there can be, so this cannot fail.
-        arena.retain(object).map_err(arena_error)?;
-    }
+    let split = space_mut(arena, space)?.mappings.check_unmap(span)?;
+    retain_split(arena, split)?;
 
     space_mut(arena, space)?.mappings.begin_unmap(span)?;
     Ok(Change {
@@ -265,6 +261,50 @@ pub(crate) fn begin_unmap(
         done: 0,
         kind: ChangeKind::Unmap(afterward),
     })
+}
+
+/// Prepares new `permissions`, which are mappable, for `span` in the address
+/// space `space`, and marks it.
+///
+/// # Errors
+///
+/// `NotFound` if a page of the range is not mapped, `AccessDenied` for
+/// permissions above the maximum of a mapping, and `OutOfMemory` for a missing
+/// frame or range.
+pub(crate) fn begin_protect(
+    arena: &mut ObjectArena,
+    space: ObjectId,
+    (span, permissions): (Span, Permissions),
+) -> Result<Change, Refused> {
+    let place_in = space_mut(arena, space)?;
+    let split = place_in.mappings.check_protect(span, permissions)?;
+    let page = user_page(permissions);
+    if page.is_some() {
+        // A mapping that had no permissions may have no page tables yet.
+        let root = place_in.root;
+        memory::prepare_user_range(UserRange { root, span }).map_err(AxiomError::from)?;
+    }
+    retain_split(arena, split)?;
+
+    space_mut(arena, space)?
+        .mappings
+        .begin_protect(span, permissions)?;
+    Ok(Change {
+        space,
+        span,
+        done: 0,
+        kind: ChangeKind::Protect { permissions, page },
+    })
+}
+
+/// Takes a reference for each new part of a mapping that a change splits.
+fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) -> Result<(), AxiomError> {
+    for object in split.into_iter().flatten() {
+        // The mapping holds a reference, and a count of 32 bits has room for
+        // every mapping there can be, so this cannot fail.
+        arena.retain(object).map_err(arena_error)?;
+    }
+    Ok(())
 }
 
 /// How pages with `permissions`, which are mappable, are mapped. `None` if the
@@ -285,6 +325,10 @@ fn user_page(permissions: Permissions) -> Option<UserPage> {
 enum ChangeKind {
     Map {
         mapping: Mapping<ObjectId>,
+        page: Option<UserPage>,
+    },
+    Protect {
+        permissions: Permissions,
         page: Option<UserPage>,
     },
     Unmap(Afterward),
@@ -330,6 +374,9 @@ impl Change {
             let space = space_mut(arena, self.space)?;
             match self.kind {
                 ChangeKind::Map { .. } => space.mappings.finish_map(self.span),
+                ChangeKind::Protect { permissions, .. } => {
+                    space.mappings.finish_protect(self.span, permissions);
+                }
                 ChangeKind::Unmap(afterward) => space.mappings.finish_unmap(self.span, afterward),
             }
             scheduler::wake_page_waiters(space.root);
@@ -373,6 +420,17 @@ impl Change {
                     }))
                 }
                 ChangeKind::Map { page: None, .. } => Ok(Ok(())),
+                ChangeKind::Protect { page, .. } => {
+                    let space = arena.get(self.space).map_err(arena_error)?;
+                    let mappings = space.as_address_space()?.mappings();
+                    for (span, mapping) in mappings.changing_mappings(part) {
+                        let range = UserRange { span, ..range };
+                        if let Err(error) = protect_part(arena, (range, page), &mapping)? {
+                            return Ok(Err(error));
+                        }
+                    }
+                    Ok(Ok(()))
+                }
                 ChangeKind::Unmap(_) => Ok(memory::unmap_user_range(range)),
             }
         })?;
@@ -391,6 +449,35 @@ impl Change {
                 .take_object(self.span))
         })
     }
+}
+
+/// Changes the page-table entries of `range`, which shows `mapping` with its
+/// old permissions, so that they allow what `page` does.
+fn protect_part(
+    arena: &ObjectArena,
+    (range, page): (UserRange, Option<UserPage>),
+    mapping: &Mapping<ObjectId>,
+) -> Result<Result<(), MemoryError>, AxiomError> {
+    let object = arena.get(mapping.object).map_err(arena_error)?;
+    let frames = object
+        .as_memory()?
+        .frames(mapping.offset, range.span.length())
+        .unwrap_or_default();
+
+    Ok(match (user_page(mapping.permissions), page) {
+        (None, None) => Ok(()),
+        (Some(_), None) => memory::unmap_user_range(range),
+        (None, Some(kind)) => memory::map_user_range(UserMapping {
+            range,
+            frames,
+            kind,
+        }),
+        (Some(_), Some(kind)) => memory::protect_user_range(UserMapping {
+            range,
+            frames,
+            kind,
+        }),
+    })
 }
 
 /// The page tables do not agree with the table of ranges. The change is half

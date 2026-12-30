@@ -99,6 +99,7 @@ readonly x86_session_table=(
     'user-copy|self|batch|peer|fat|-|calls whose pages are absent, leave, or change wait, retry, or fail without effect'
     'mem-objects|self|batch|-|fat|-|ring-3 programs create, map, share, split, and unmap memory objects, and leave none behind'
     'mem-negative|self|batch|-|fat|-|the memory calls refuse bad arguments, overlaps, and exhausted limits in order and without effect'
+    'mem-program|self|batch|-|fat|-|an ordinary program maps, protects, runs its own code, and grows, empties, and exhausts its heap'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1281,8 +1282,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
             expect_lines '^test abi-version: 18 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.3, this kernel has 1\.2$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.2$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.4, this kernel has 1\.3$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.3$' 4
             expect_lines '^hello from user mode$' 3
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1297,14 +1298,21 @@ check_case() {
             ;;
         mem-objects)
             expect_status "$status_success"
-            expect_lines '^mem-objects: .* ok$' 74
-            expect_lines '^test mem-objects: 74 checks passed$' 1
+            expect_lines '^mem-objects: .* ok$' 121
+            expect_lines '^test mem-objects: 121 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 133
-            expect_lines '^test mem-negative: 133 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 165
+            expect_lines '^test mem-negative: 165 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        mem-program)
+            expect_status "$status_success"
+            expect_lines '^mem-program: .* ok$' 20
+            expect_lines '^test mem-program: 20 checks passed$' 1
+            expect_lines 'memory allocation of 1099511627776 bytes failed' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         net)

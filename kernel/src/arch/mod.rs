@@ -85,6 +85,15 @@ pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, use
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{paging, pointer_at};
 
+/// The one place for the cache maintenance that code needs. Memory calls it
+/// for the frames of every page that is about to become executable, once no
+/// CPU can write them through the mapping that changes, and before the
+/// page-table entries allow execution. Afterward each CPU that fetches
+/// from the frames sees their present bytes. It takes no lock and does not
+/// give up the CPU.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::paging::synchronize_code;
+
 /// Boot initializes the serial port. The console serializes ordinary writes.
 /// Receive and emergency access use no heap or blocking lock.
 #[cfg(target_arch = "x86_64")]
