@@ -207,16 +207,24 @@ Only the kernel writes an MSI capability or an MSI-X table.
 | `kernel/src/devices/` | Holds the PCI lock around it, maps the MSI-X table, in thread or boot context |
 
 The address is `0xFEE0_0000` with the boot CPU's ID in bits 12 to 19. The data is the vector. That means
-physical, fixed, edge. [SDM 13.11] The handler adds one to the vector's counter, wakes the executor, and
-writes the EOI. It touches no device and takes no lock.
+physical, fixed, edge. [SDM 13.11] The handler adds one to the vector's counter with release
+ordering, wakes the executor, and writes the EOI. A reader uses acquire ordering to sample the
+count. The handler touches no device and takes no lock.
 
 A vector belongs to one source until the next boot. A device can still have a message on its way after the
-kernel masked it, and no register shows that. So nothing gives a vector back. After a failed setup the
-source is masked or disabled, and its vector keeps counting. User-space device access decides on reuse.
+kernel masked it, and no register shows that. So nothing gives a vector back. An error after binding
+leaves the source masked or disabled, and its vector keeps counting. User-space device access decides on reuse.
+
+The caller quiesces the device's own interrupt sources and DMA before setup. The kernel refuses
+other header types without writes. For a PCI endpoint, it sets INTx Disable and clears Bus Master
+Enable before reading the capability list. With a valid list, it turns off both message modes
+before selecting the requested capability and binding a vector. An invalid list leaves INTx
+disabled and bus mastering off, with no writes to capability registers. A missing capability or
+a failed bind leaves INTx, bus mastering, and both message modes off.
 
 | Order | MSI | MSI-X |
 | ---: | --- | --- |
-| 1 | Bind a vector. Quiet device, legacy interrupt off, MSI and MSI-X off. | The same |
+| 1 | Quiesce the device, disable legacy interrupts and bus mastering, and validate the capability list. Turn off MSI and MSI-X, select MSI, and bind a vector. | The same, with MSI-X selected. |
 | 2 | Mask the vector, if the capability has mask bits. | Memory decoding on. Set the function mask, MSI-X still off. |
 | 3 | Set the number of messages to one. | Mask every entry. |
 | 4 | Write the address, the upper address if it has one, and 16 bits of data. | Write address, upper address, and data of entry 0 with 32-bit writes. Read them back. |
@@ -224,8 +232,13 @@ source is masked or disabled, and its vector keeps counting. User-space device a
 | 6 | Unmask the vector, if it has mask bits. | Unmask entry 0, then clear the function mask. |
 
 - Only MSI-X and an MSI capability with mask bits offer masking. Others can only be turned off.
-- Each capability occurs once, the list has no loop, and each fits below offset 256. Neighboring fields keep
-  their bits.
+  Masking an MSI-X entry in use and disabling an MSI-X source both read Vector Control back to
+  flush the mask write. During setup, the message readback covers the initial table mask writes.
+- Each message capability occurs once, the list has no loop, and each capability fits below
+  offset 256. Ignore the low two bits of capability pointers. A masked pointer of zero ends the
+  list, and a nonzero pointer below offset 64 is invalid. Neighboring fields keep their bits.
+- MSI refuses an invalid message capacity and overwrites the previous message count with one.
+  It clears extended message data enable when the capability advertises it.
 - The table has 1 to 2,048 entries of 16 bytes. The table and the pending bits, 8 bytes for each 64 entries,
   lie inside memory BARs and do not overlap in physical memory. Accesses are aligned and 32 bits wide.
 
@@ -326,7 +339,7 @@ is dead.
 | `apic`: rate | The divisor register, the mode, and the count have the expected values. Both sources agree within 0.5%. In one of three windows, 100 ticks take 1 s within 5% of the power-management timer. |
 | `apic`: COM1 | A line from the harness arrives. With interrupts off, a byte sent in the UART's loopback mode to the masked pin is in the input ring after the production routing function, whose first read finds the pin unmasked. |
 | `apic`: spurious | `int 0xFF` inside the timer handler, before its EOI, leaves the timer's in-service bit set |
-| `apic`: `edu`, MSI | Exactly one interrupt on the bound vector for each raise, with the device's status acknowledged between them |
+| `apic`: `edu`, MSI | A refused MSI-X setup disables INTx and bus mastering without taking a vector. MSI then gets the first vector and delivers one interrupt for each raise, with the device status acknowledged between raises. |
 | `apic`: `e1000e`, MSI-X | Entry 0, cause "other" through registers IVAR, IMS, and ICS. While masked, the pending bit is set and the count stays for 10 ticks. After the unmask it rises. The exact number is not checked. |
 | `apic-pit`, `apic-no-reference`, `apic-no-acpi` | A test image that ignores the first source boots and passes the rate test. Ignoring both, or passing no root, stops with the named error and status 35. |
 | Every test image | The timer handler checks that its in-service bit is clear before it lets the scheduler switch |
@@ -345,6 +358,7 @@ them.
 | Drop the timer's EOI, or move it behind the switch | The check in every image |
 | Send an EOI for a spurious interrupt | Spurious |
 | Leave out the emptying of the receiver, or do it before the unmask | COM1 |
+| Skip the PCI command write before reading message capabilities | `edu`, on refused MSI-X setup |
 | Write a wrong message vector, leave the MSI-X entry masked | `edu`, `e1000e` |
 
 Evidence on 2026-12-29 comes from a throwaway prototype in a debug image, on arm64 macOS with QEMU 11.1.2

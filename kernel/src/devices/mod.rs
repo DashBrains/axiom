@@ -12,6 +12,11 @@ use crate::console::boot_log;
 
 pub(crate) mod block;
 pub(crate) mod entropy;
+#[cfg_attr(
+    not(feature = "test-apic"),
+    expect(dead_code, reason = "only the APIC case configures message interrupts")
+)]
+pub(crate) mod message_interrupts;
 pub(crate) mod net;
 pub(crate) mod virtio;
 pub(crate) mod wall_clock;

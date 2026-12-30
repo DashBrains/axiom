@@ -44,10 +44,20 @@ impl ConfigSpace for PciConfig {
         select(register);
 
         // SAFETY: port 0xCFC is the PCI CONFIG_DATA register, written right
-        // after selecting the register. Writes go only to registers the PCI
-        // layer documents (command, BARs during sizing), which cannot reach
-        // memory the kernel uses: bus mastering is enabled only for the
-        // bound driver, whose DMA targets driver-owned pages.
+        // after selecting the register under the PCI lock. BAR probes run
+        // with decoding off and restore the BAR. Drivers keep DMA within
+        // their own pages and quiesce DMA before enabling bus mastering
+        // during message setup. The architecture binding supplies the
+        // message address for the local interrupt controller.
         unsafe { Port::<u32>::new(DATA_PORT).write(value) };
+    }
+
+    fn write16(&mut self, register: Register, value: u16) {
+        select(register);
+        let port = DATA_PORT + u16::from(register.offset & 2);
+
+        // SAFETY: the selected config dword belongs to this function and the
+        // word port addresses only the requested half. PCI holds its lock.
+        unsafe { Port::<u16>::new(port).write(value) };
     }
 }

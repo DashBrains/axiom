@@ -143,8 +143,9 @@ cited below.
   atomic flags set under `OBJECTS`, so the scheduler lock never needs
   `OBJECTS` (X3). The
   device locks come first in their own chain: `PCI` (configuration space),
-  then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
-  driver) is taken alone, after the probe releases `PCI`, and requests take
+  then `MEMORY` (mapping BARs and DMA pages at probe time and mapping the MSI-X
+  table and pending bits during message setup). `BLOCK` (the driver) is taken
+  alone, after the probe releases `PCI`, and requests take
   no other lock while it is held (D4); `NET` (the network driver, M19) is
   taken alone or after `OBJECTS` (D6). The boot services' `RUNNING` lock
   comes before `OBJECTS` (`services::reap` polls the service under it).
@@ -168,6 +169,9 @@ cited below.
     before the scheduler can switch.
   - The COM1 handler (vector 48) moves at most 32 received bytes into the
     lock-free input ring, sets the wake flag, and sends EOI (C1).
+  - A bound message vector counts the delivery, wakes the executor, and
+    sends EOI. The handler touches no PCI configuration space or device
+    registers.
   - The local APIC error handler (vector 241) records the error bits and
     sends EOI. Spurious vector 255 returns without EOI.
   - These handlers allocate nothing and run no task code. The timer takes
@@ -181,7 +185,8 @@ cited below.
     through gates that count and acknowledge them. Both sets must be empty
     before it loads the final IDT.
   - It measures the timer rate, routes COM1, starts the periodic timer, then
-    enables interrupts. A successful start makes later calls do nothing.
+    enables interrupts. A successful start makes later calls do nothing
+    and allows message vector bindings.
 - **I3 — No lock is shared with an interrupt handler that can interrupt its
   holder.** Because of I1, interrupts may arrive while kernel code holds any
   lock without risking a deadlock. The scheduler lock is taken by the timer
@@ -201,9 +206,11 @@ cited below.
 - **I6. Unexpected vectors fail loudly.**
   - Both IDTs provide the exception gates. The NMI gate panics by name
     throughout boot and runtime.
-  - The final IDT has the COM1, timer, APIC error, and spurious handlers.
-    Other external vectors panic by vector number. All other I/O APIC
-    pins and both PICs are masked.
+  - The final IDT handles COM1, timer, APIC error, spurious, and bound
+    message vectors. An unbound external vector panics by number. All other
+    I/O APIC pins and both PICs are masked. A message vector stays reserved
+    until reboot so a delivery already in flight can still be counted after
+    the source is disabled.
   - Only the final syscall gate at vector 0x80 has DPL 3. An attempt to use
     another gate from ring 3 with `int n` raises a contained #GP (U8).
 - **I7 — Nothing keeps FPU/SSE state.** The kernel target
@@ -739,6 +746,8 @@ cases check these rules.
   - Interrupt setup maps the local APIC page from the CPU's APIC base
     register and I/O APIC pages named by the MADT. VirtIO maps only the BARs
     named by its capabilities, and each device region must lie inside its BAR.
+    MSI-X maps the table and pending bits only after verifying each physical
+    range against its memory BAR and checking that the ranges do not overlap.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
@@ -749,7 +758,9 @@ cases check these rules.
     heap.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
-    validated (`pci`).
+    validated (`pci`). Message setup rejects a loop, a duplicate capability,
+    or a message capability that crosses a config-space boundary or overlaps
+    another listed header.
   - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
     queues large enough for their chains, and stable configuration reads
     (the network driver also a MAC).
@@ -767,8 +778,9 @@ cases check these rules.
 - **D4 — Device waits are bounded and never in interrupt context.**
   - Every request is polled for at most `TIMEOUT_TICKS` ticks (plus a
     poll-count backstop), and a timeout resets the device.
-  - No interrupt handler touches PCI, MMIO, DMA, or the `BLOCK` or `NET`
-    lock. The network device is polled when it is used, and a thread
+  - No interrupt handler touches PCI configuration space, device BARs,
+    DMA, or the `BLOCK` or `NET` lock. The network device is polled when it is used,
+    and a thread
     waiting on it re-polls every tick (`wait_any`).
   - Device configuration needs the `PCI` lock, which serializes the
     address/data port pair.

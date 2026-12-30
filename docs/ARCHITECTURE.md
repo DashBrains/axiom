@@ -166,7 +166,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `process/` | Processes, address spaces, program loading, and boot services. |
 | `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
-| `devices/` | PCI, MMIO, DMA, driver binding, wall clock, and entropy. |
+| `devices/` | PCI, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
 
 - Use `kernel/src/<subsystem>/mod.rs` for kernel subsystems. Only `main.rs`
@@ -181,9 +181,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   library inspects and mounts ext4 volumes through a read-only device trait.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
-  `system/device-manager/pci` owns PCI enumeration. `drivers/` owns the VirtIO
-  libraries and `drivers/display/boot-text` owns the host-tested renderer. The
-  x86-64 adapter owns the framebuffer mapping and volatile writes.
+  `system/device-manager/pci` owns PCI enumeration and the validation and
+  programming of message capabilities. The x86-64 adapter binds and counts
+  message vectors. `drivers/` owns the VirtIO libraries and
+  `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter
+  owns the framebuffer mapping and volatile writes.
   `tools/debugger` owns the host decoder and uses the renderer's font. Kernel
   glue sits in
   `kernel/src/`.
