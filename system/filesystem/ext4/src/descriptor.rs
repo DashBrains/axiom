@@ -8,6 +8,11 @@ use crate::superblock::MetadataChecksums;
 use crate::{Corruption, Error};
 
 pub(crate) struct Descriptor {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the private recovery planner")
+    )]
+    pub(crate) block_bitmap: u64,
     pub(crate) inode_bitmap: u64,
     pub(crate) inode_table: u64,
     pub(crate) unused: u32,
@@ -76,6 +81,7 @@ impl Descriptor {
         let inode_uninitialized = fields.u16(0x12).ok_or(invalid)? & 1 != 0;
 
         Ok(Self {
+            block_bitmap,
             inode_bitmap,
             inode_table,
             unused,

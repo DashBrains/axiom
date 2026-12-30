@@ -156,6 +156,24 @@ dirty() {
     dumpe2fs -h dirty-4k.img | awk '/Filesystem features:/ && /needs_recovery/ { found=1 } END { exit !found }'
 }
 
+foreign_journal() {
+    local name=journal-v3-1k size=1024 target header commit
+    format_volume "$name" 8 "$size" -I 256
+    printf '%s\n' 'write message /dirty' >foreign-file.commands
+    write_commands "$name.img" foreign-file.commands
+    normalize "$name.img"
+    target="$(debugfs_read 'bmap /dirty 0' "$name.img")"
+    printf 'updated by debugfs journal\n' >foreign-data
+    dd if=foreign-data of=journal-data bs="$size" count=1 conv=sync status=none
+    printf '%s\n' 'journal_open -c -v 3' "journal_write -b $target journal-data" 'journal_close' >foreign-journal.commands
+    write_commands "$name.img" foreign-journal.commands
+    normalize "$name.img"
+    header="$(debugfs_read 'bmap <8> 0' "$name.img")"
+    commit="$(debugfs_read 'bmap <8> 3' "$name.img")"
+    perl /recipe/journal-time.pl "$name.img" "$size" "$header" "$commit" "$E2FSPROGS_FAKE_TIME"
+    verify_foreign_journal "$name.img" foreign-data
+}
+
 # debugfs stamps the commit block with the real clock. Set it to the time of the
 # other fields. This journal has no checksums. Its fields are big-endian: the
 # magic, block type 2, and at 0x30 the seconds (64 bits) and nanoseconds.
@@ -216,23 +234,24 @@ for name in old-4k inode128-csum-4k uninit-1k; do
 done
 odd
 dirty
+foreign_journal
 superblocks
 
 : >/output/size.index
 for raw in *.img; do
     name="${raw%.img}"
-    if [[ "$name" != dirty-4k && "$name" != sb-journal_dev ]]; then
+    if [[ "$name" != dirty-4k && "$name" != journal-v3-1k && "$name" != sb-journal_dev ]]; then
         normalize "$raw"
     fi
     case "$name" in
         sb-*) dd if="$raw" of=prefix bs=4096 count=1 status=none; input=prefix ;;
-        dirty-4k) input="$raw" ;;
+        dirty-4k|journal-v3-1k) input="$raw" ;;
         *) e2fsck -fn "$raw"; input="$raw" ;;
     esac
     perl /recipe/sparse.pl "$input" "/output/$name.sparse" >>/output/size.index
     case "$name" in
         sb-*) printf '%s\n' 'mount unsupported' >/output/"$name.list" ;;
-        dirty-4k) printf '%s\n' 'mount needs-recovery' >/output/"$name.list" ;;
+        dirty-4k|journal-v3-1k) printf '%s\n' 'mount needs-recovery' >/output/"$name.list" ;;
         *) list_fixture "$raw" >/output/"$name.list" ;;
     esac
     check_space

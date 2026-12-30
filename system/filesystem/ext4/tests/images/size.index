@@ -3,6 +3,7 @@ frag-2k.sparse 8388608 45 7279
 index-1k.sparse 16777216 380 185907
 index-nocsum-1k.sparse 8388608 218 176741
 inode128-csum-4k.sparse 8388608 32 9019
+journal-v3-1k.sparse 8388608 51 3055
 noble-4k.sparse 16777216 70 12357
 odd-4k.sparse 8388608 40 9422
 old-4k.sparse 8388608 23 8807
