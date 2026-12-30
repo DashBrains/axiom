@@ -2,6 +2,8 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+mod apic;
 #[cfg(feature = "test-block")]
 mod block;
 #[cfg(any(
@@ -215,6 +217,10 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-memory") as usize
     + cfg!(feature = "test-heap-oom") as usize
     + cfg!(feature = "test-timer") as usize
+    + cfg!(feature = "test-apic") as usize
+    + cfg!(feature = "test-apic-pit") as usize
+    + cfg!(feature = "test-apic-no-reference") as usize
+    + cfg!(feature = "test-apic-no-acpi") as usize
     + cfg!(feature = "test-shell") as usize
     + cfg!(feature = "test-user") as usize
     + cfg!(feature = "test-user-negative") as usize
@@ -251,8 +257,8 @@ const _: () = match SELECTED_CASES {
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
-pub(crate) fn run() -> ! {
-    run_selected_case();
+pub(crate) fn run(acpi_root: Option<u64>) -> ! {
+    run_selected_case(acpi_root);
 
     arch::testing::exit(arch::testing::ExitCode::Success)
 }
@@ -266,7 +272,14 @@ pub(crate) fn run() -> ! {
         reason = "every case in one sequence: the fatal ones diverge"
     )
 )]
-fn run_selected_case() {
+#[cfg_attr(
+    any(not(feature = "test-memory"), feature = "lint-all-cases"),
+    expect(
+        unused_variables,
+        reason = "only the memory case reads the ACPI root, and it is unreachable with every case"
+    )
+)]
+fn run_selected_case(acpi_root: Option<u64>) {
     #[cfg(feature = "test-breakpoint")]
     {
         arch::testing::breakpoint();
@@ -283,9 +296,11 @@ fn run_selected_case() {
     #[cfg(feature = "test-bad-root")]
     arch::testing::activate_bad_root();
     #[cfg(feature = "test-memory")]
-    memory::run();
+    memory::run(acpi_root);
     #[cfg(feature = "test-timer")]
     timer::run();
+    #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+    apic::run();
     #[cfg(feature = "test-user")]
     user::run();
     #[cfg(feature = "test-user-negative")]

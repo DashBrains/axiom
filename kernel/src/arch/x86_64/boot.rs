@@ -31,12 +31,21 @@ entry_point!(start, config = &BOOTLOADER_CONFIG);
 /// to make, the extent of the archive, and the framebuffer's base address and
 /// mapped length.
 fn start(info: &'static mut BootInfo) -> ! {
+    let framebuffer_mapping = info.framebuffer.as_ref().map(|buffer| {
+        let start = buffer.buffer().as_ptr().addr() as u64;
+        let Some(end) = start.checked_add(buffer.info().byte_len as u64) else {
+            panic!("framebuffer mapping address overflows");
+        };
+        start..end
+    });
     let framebuffer = info.framebuffer.take().and_then(Framebuffer::from_loader);
     let info: &'static BootInfo = info;
     let data = BootData {
         regions: RegionMap(&info.memory_regions),
         physical_memory_offset: info.physical_memory_offset.into_option(),
         archive: boot_archive(info),
+        acpi_root: info.rsdp_addr.into_option(),
+        framebuffer_mapping,
         framebuffer,
     };
     boot::kernel_main(data)
@@ -51,7 +60,7 @@ impl RegionMap {
         self.0.get(index).map(region)
     }
 
-    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = MemoryRegion> {
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = MemoryRegion> + Clone {
         self.0.iter().map(region)
     }
 
@@ -68,12 +77,13 @@ impl RegionMap {
 /// Memory the bootloader itself uses becomes `KernelReserved`, because the
 /// kernel keeps running on it (P2).
 fn region(region: &LoaderRegion) -> MemoryRegion {
-    let kind = if region.kind == LoaderKind::Usable {
-        MemoryRegionKind::Usable
-    } else if region.kind == LoaderKind::Bootloader {
-        MemoryRegionKind::KernelReserved
-    } else {
-        MemoryRegionKind::OtherReserved
+    let kind = match region.kind {
+        LoaderKind::Usable => MemoryRegionKind::Usable,
+        LoaderKind::Bootloader => MemoryRegionKind::KernelReserved,
+        LoaderKind::UnknownUefi(5 | 6 | 9 | 10) => MemoryRegionKind::FirmwareRam,
+        LoaderKind::UnknownUefi(11 | 12) => MemoryRegionKind::DeviceMemory,
+        LoaderKind::UnknownUefi(_) | LoaderKind::UnknownBios(_) => MemoryRegionKind::OtherReserved,
+        _ => MemoryRegionKind::OtherReserved,
     };
 
     MemoryRegion {

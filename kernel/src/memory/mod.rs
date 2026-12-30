@@ -4,9 +4,12 @@
 //! this module maintains are documented in `docs/invariants.md`.
 
 pub(crate) mod dma;
+mod firmware;
 pub(crate) mod frame;
 pub(crate) mod heap;
 pub(crate) mod mmio;
+
+use core::ops::Range;
 
 use spin::Mutex;
 
@@ -15,6 +18,9 @@ use crate::arch::paging::{
     KernelPage, KernelPageTable, MapError, Reclaimed, UserAccess, UserFrameMapping, UserPage,
 };
 use crate::boot::{BootData, MemoryRegionKind};
+#[cfg(feature = "test-memory")]
+pub(crate) use firmware::test_firmware_coverage;
+pub(crate) use firmware::{FirmwareCopyError, copy_firmware};
 use frame::{FRAME_BYTES, FRAME_SIZE};
 pub(crate) use frame::{Frame, FrameAllocator};
 
@@ -43,6 +49,8 @@ pub(crate) enum MemoryError {
     Map(MapError),
     /// A device-memory range is misaligned, overflows, or overlaps RAM.
     NotDeviceMemory,
+    /// The loader's framebuffer does not translate to its promised range.
+    InvalidFramebufferMapping,
     /// The MMIO or DMA window is full.
     WindowFull,
 }
@@ -54,7 +62,9 @@ impl From<MemoryError> for abi::AxiomError {
             MemoryError::AlreadyInitialized | MemoryError::NotInitialized => Self::Busy,
             MemoryError::MissingPhysicalMemoryMapping => Self::InvalidArgument,
             MemoryError::OutOfFrames | MemoryError::WindowFull => Self::OutOfMemory,
-            MemoryError::NotDeviceMemory => Self::InvalidArgument,
+            MemoryError::NotDeviceMemory | MemoryError::InvalidFramebufferMapping => {
+                Self::InvalidArgument
+            }
             MemoryError::Map(error) => error.into(),
         }
     }
@@ -144,6 +154,8 @@ pub(crate) const MAX_ADDRESS_SPACES: usize = 16;
 
 struct Memory {
     regions: RegionMap,
+    physical_memory_offset: u64,
+    framebuffer: Option<Range<u64>>,
     frames: FrameAllocator,
     page_table: KernelPageTable,
     /// Roots of live address spaces; only these (and the kernel's own
@@ -186,10 +198,17 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
     // SAFETY: `BootData` guarantees that all physical memory is mapped at
     // `offset`; MEMORY is empty, so no other KernelPageTable exists.
     let mut page_table = unsafe { KernelPageTable::active(offset) }?;
+    let framebuffer = data
+        .framebuffer_mapping
+        .as_ref()
+        .map(|mapping| framebuffer_range(&page_table, mapping))
+        .transpose()?;
     heap::init(&mut page_table, &mut frames)?;
 
     *memory = Some(Memory {
         regions,
+        physical_memory_offset: offset,
+        framebuffer,
         frames,
         page_table,
         spaces: [0; MAX_ADDRESS_SPACES],
@@ -199,6 +218,30 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
         dma_pages: 0,
     });
     Ok(())
+}
+
+fn framebuffer_range(
+    page_table: &KernelPageTable,
+    mapping: &Range<u64>,
+) -> Result<Range<u64>, MemoryError> {
+    let invalid = MemoryError::InvalidFramebufferMapping;
+    let length = mapping.end.checked_sub(mapping.start).ok_or(invalid)?;
+    if length == 0 {
+        return Err(invalid);
+    }
+
+    // The framebuffer handoff trusts the loader's contiguous mapping, so only its ends need translation.
+    let start = page_table.translate(mapping.start).ok_or(invalid)?;
+    let end = start.checked_add(length).ok_or(invalid)?;
+    if page_table.translate(mapping.end - 1) != Some(end - 1) {
+        return Err(invalid);
+    }
+    Ok(start..end)
+}
+
+#[cfg(feature = "test-memory")]
+pub(crate) fn framebuffer_start() -> Option<u64> {
+    Some(MEMORY.lock().as_ref()?.framebuffer.as_ref()?.start)
 }
 
 /// Current memory statistics.

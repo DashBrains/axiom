@@ -89,6 +89,10 @@ readonly x86_session_table=(
     'memory|self|batch|-|fat|-|heap, refused mappings, device memory, and frame allocator'
     'heap-oom|self|batch|-|fat|-|an oversized allocation takes the fatal path; failure'
     'timer|self|batch|-|fat|-|ticks advance and two tasks share the executor'
+    'apic|self|apic|-|fat|-|interrupt takeover, calibrated ticks, spurious interrupt, and COM1'
+    'apic-pit|self|batch|-|fat|-|the local timer falls back to the PIT channel 2 reference'
+    'apic-no-reference|self|batch|-|fat|-|boot stops when neither reference clock is usable'
+    'apic-no-acpi|self|batch|-|fat|-|boot stops without an ACPI root'
     'shell|self|shell|-|fixture|-|a scripted session of the kernel shell, ending with reboot'
     'user|self|batch|-|fat|-|a ring-3 program writes via int 0x80 and exits; the kernel stays responsive'
     'user-negative|self|batch|-|fat|-|bad syscall arguments and handles are rejected, ring-3 faults contained'
@@ -317,6 +321,7 @@ drive_guest() {
     case "$session_drive" in
         shell) drive_shell ;;
         input) drive_input ;;
+        apic) drive_apic ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
         persist) drive_session "${persist_steps[@]}" ;;
@@ -445,6 +450,10 @@ run_qemu() {
     # Every session sees the same date, and its RTC follows QEMU's virtual
     # clock like the kernel's ticks, not the host's.
     local cpu_args=("${qemu_cpu_args[@]}")
+    local device_args=()
+    if [[ "$session" == apic ]]; then
+        device_args=(-nic none -device edu -device e1000e)
+    fi
     if [[ "$session_cpu" != - ]]; then
         cpu_args=(-cpu "$session_cpu")
     fi
@@ -456,6 +465,7 @@ run_qemu() {
         "${boot_drive_args[@]}" \
         ${data_disk_args[@]+"${data_disk_args[@]}"} \
         ${net_args[@]+"${net_args[@]}"} \
+        ${device_args[@]+"${device_args[@]}"} \
         -display none \
         "${monitor_args[@]}" \
         "${serial_args[@]}" \
@@ -598,6 +608,11 @@ drive_input() {
     printf 'echo shell\r' >&4
     wait_for_prompts 2 "echo shell" || return 0
     printf 'reboot\r' >&4
+}
+
+drive_apic() {
+    wait_for_text "test apic: waiting for COM1" || return 0
+    printf 'route\n' >&4
 }
 
 # Waits until the transcript holds at least $2 copies of the fixed string
@@ -955,6 +970,25 @@ check_case() {
     case "$session" in
         boot)
             expect_status "$status_success"
+            ;;
+        apic)
+            expect_status "$status_success"
+            expect_lines '^test apic: takeover drained one in-service and four pending vectors$' 1
+            expect_lines '^test apic: reference rates [0-9]+ and [0-9]+ Hz$' 1
+            expect_lines '^test apic: timer rate verified$' 1
+            expect_lines '^test apic: COM1 line received$' 1
+            ;;
+        apic-pit)
+            expect_status "$status_success"
+            expect_lines '^test apic: timer rate verified$' 1
+            ;;
+        apic-no-reference)
+            expect_status "$status_failure"
+            expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoClockReference$' 1
+            ;;
+        apic-no-acpi)
+            expect_status "$status_failure"
+            expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoAcpiRoot$' 1
             ;;
         breakpoint)
             expect_status "$status_success"

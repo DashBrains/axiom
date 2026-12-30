@@ -44,7 +44,7 @@ pub(crate) struct SerialPort {
 impl SerialPort {
     /// Initializes COM1 for 38400 baud, 8N1, FIFOs on (1-byte receive
     /// trigger), and the receive-data interrupt enabled. The interrupt reaches
-    /// the CPU only once the PIC unmasks IRQ 4.
+    /// the CPU only once interrupt setup unmasks the COM1 route.
     ///
     /// # Safety
     ///
@@ -155,6 +155,29 @@ impl SerialPort {
         // memory.
         unsafe { Port::<u8>::new(self.base + register).read() }
     }
+}
+
+/// Queues a byte through the UART's receiver while its controller pin is masked.
+#[cfg(feature = "test-apic")]
+pub(super) fn queue_loopback_byte(byte: u8) {
+    const LOOPBACK: u8 = 1 << 4;
+    const TRANSMITTER_EMPTY: u8 = 1 << 6;
+
+    // SAFETY: the test runs on the boot CPU with interrupts disabled. No
+    // other code writes to COM1 while the test temporarily enables loopback.
+    let serial = unsafe { SerialPort::unlocked() };
+    assert!((0..100_000).any(|_| {
+        let status = serial.read_reg(REG_LINE_STATUS);
+        status != UART_ABSENT && status & TRANSMITTER_EMPTY != 0
+    }));
+
+    let modem = serial.read_reg(REG_MODEM_CONTROL);
+    serial.write_reg(REG_MODEM_CONTROL, modem | LOOPBACK);
+    serial.write_reg(REG_DATA, byte);
+    let received =
+        (0..100_000).any(|_| serial.read_reg(REG_LINE_STATUS) & LINE_STATUS_DATA_READY != 0);
+    serial.write_reg(REG_MODEM_CONTROL, modem);
+    assert!(received, "UART loopback did not queue a byte");
 }
 
 impl fmt::Write for SerialPort {
