@@ -1,5 +1,74 @@
 # Axiom status
 
+## M37 waits and clocks, step 3
+
+Complete. The runtime now has `Mutex`, `Condvar`, and `Once` on private atomic words.
+An uncontended mutex makes no syscall. The heap and thread results use the mutex,
+and the runtime's shared address-space handle uses the one-time cell.
+
+Dropping a join handle detaches the thread. Spawn, join, and handle drop poll the
+detached list and collect stopped threads. The runtime unmaps a thread's range only
+if its closure returned. It closes handles and drops unused results outside the lock.
+
+### Changed files
+
+- `runtime/native/src/sync.rs` implements the locks. `heap.rs`, `memory.rs`, `thread.rs`,
+  and `lib.rs` use and expose them. `threads.rs` drops the yield-based wait.
+- `runtime/native/src/thread.rs` allocates a list entry at spawn, polls detached threads,
+  and reclaims stopped entries. `runtime/native/Cargo.toml` and `Cargo.lock` remove the
+  runtime's `spin` dependency.
+- `runtime/native/tests/sync.rs` exercises the locks on the host. `tools/ci.sh` runs the
+  host fixture with syscall stubs.
+- `tests/kernel/threadtest/` has the locks and detached-thread jobs. `kernel/src/tests/futex/`,
+  `job_program.rs`, and `thread_program.rs` drive them. Two test-only hooks count word calls
+  and parks. `tools/test-serial.sh` checks the new total.
+- ADR 0059, ADR 0061, G7, G8, the architecture, the design, the development guide, and the
+  README describe the runtime behavior.
+
+### Decisions
+
+- A finite condition wait reports a timeout after reacquiring its mutex. Other wait errors,
+  including a page the kernel cannot supply, end the program. A private wake passes only an
+  address. A waiter checks the state again before entering.
+- Calling `Once::call_once` from the same cell's initializer blocks. Calling `get` while
+  initialization runs returns no value.
+- Detaching needs no allocation. The list lock covers one pass over the entries and a
+  zero-deadline poll of each. The heap and list locks are never held together.
+- The `futex` case now expects 270 checks. The `thread-program` case keeps 21. Its
+  detached threads use handle slots while live, and a subsequent operation reclaims those
+  that return. Its exhaustion job now reaches the handle limit with live detached threads.
+
+### Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- The six host lock tests passed through `rustc --test` and `cargo miri test`. The compiler
+  rejected a test that required the guard to implement `Send`. `cargo test -p program-heap
+  -p thread-block` passed 24 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. The same command passed
+  with `kernel/lint-all-cases` and every kernel test feature. The program Clippy command
+  from `tools/ci.sh checks` passed for `x86_64-axiom-user`.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, `cargo deny check`,
+  `tools/notices.sh`, and `git diff --check` passed.
+- `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel,
+  and `tools/check-programs.sh` on the release programs passed.
+- Debug `tools/test-serial.sh` passed `futex`, `thread-program`, `tls`, `mem-program`,
+  `threads`, `shell`, and `http` with `AXIOM_NET_PORT=48801`. Release passed
+  `futex`, `thread-program`, and `mem-program` on the same port.
+- Fourteen isolated changes to runtime behavior failed their QEMU cases, including the
+  lost wake, invalid acquisition, extra initialization, and early reclamation checks.
+  Six other isolated changes failed their host tests. The restored QEMU case passed.
+
+### Limits
+
+- Without a later spawn, join, or handle drop, a stopped detached thread's resources
+  stay until process exit. A thread that leaves with `thread_exit` keeps its range
+  until process exit even if the runtime has collected its handle.
+- The condition sequence can wrap between snapshot and wait. A gap of exactly 2^32
+  notifications can hide the change from the waiter.
+- The runtime races ran in single-CPU QEMU. The full suites remain for hosted CI.
+
+The next step, raising the object and handle limits, has not started.
+
 ## M37 waits and clocks, step 2
 
 Complete. A thread can sleep until another thread changes a word in memory and wakes it. The two

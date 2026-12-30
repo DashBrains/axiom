@@ -24,6 +24,7 @@
 
 mod mappings;
 mod refusals;
+mod runtime;
 
 use abi::atomic::{ALL as EVERYONE, PRIVATE as PRIVATE_FLAG};
 use abi::channel::FOREVER;
@@ -31,6 +32,7 @@ use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::Access;
 use object_arena::ObjectId;
 
@@ -48,6 +50,19 @@ use crate::tests::hooks::{
 use crate::tests::job_program::JobProgram;
 use crate::tests::mem_client::{ALL, Client, FREE, PAGE, raw};
 use crate::tests::proxy::Sibling;
+
+static ATOMIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ATOMIC_PARKS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn record_atomic_call() {
+    // Counts calls only. Test ordering comes from the job channel.
+    ATOMIC_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_atomic_park() {
+    // Counts parks only. Test ordering comes from the scheduler and channel.
+    ATOMIC_PARKS.fetch_add(1, Ordering::Relaxed);
+}
 
 const WAIT: u64 = syscall::ATOMIC_WAIT;
 const WAKE: u64 = syscall::ATOMIC_WAKE;
@@ -103,6 +118,11 @@ pub(super) fn run() {
         ("nor do refused wakes", refusals::wakes),
         ("nor do pairs of failures", refusals::pairs),
         ("nor does a program with the runtime", program),
+        ("runtime locks leave nothing", runtime::locks),
+        (
+            "detached threads leave nothing after exit",
+            runtime::detached,
+        ),
     ] {
         group(&mut c);
         c.check(name)
@@ -347,11 +367,11 @@ static WOKEN_BY_HOOK: HookResult = HookResult(core::sync::atomic::AtomicU64::new
 impl HookResult {
     fn store(&self, woken: Result<u64, CallError>) {
         let woken = woken.expect("the wake is accepted");
-        self.0.store(woken, core::sync::atomic::Ordering::Relaxed);
+        self.0.store(woken, Ordering::Relaxed);
     }
 
     fn take(&self) -> Option<u64> {
-        let woken = self.0.swap(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        let woken = self.0.swap(u64::MAX, Ordering::Relaxed);
         (woken != u64::MAX).then_some(woken)
     }
 }

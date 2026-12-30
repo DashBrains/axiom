@@ -102,6 +102,11 @@ run_checks() {
     step "cargo test --workspace --exclude kernel"
     cargo test --workspace --exclude kernel
 
+    step "runtime locks host tests"
+    rustc --edition 2024 --test -D warnings --check-cfg 'cfg(test)' --check-cfg 'cfg(feature, values("test-hooks"))' \
+        runtime/native/tests/sync.rs -o target/runtime-lock-tests
+    target/runtime-lock-tests
+
     step "UART transmit policy host tests"
     rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/serial/transmit.rs -o target/uart-transmit-tests
     target/uart-transmit-tests

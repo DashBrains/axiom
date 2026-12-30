@@ -66,11 +66,30 @@ impl JobProgram {
     /// Waits for the reply to the job that the program has, as [`ask`](Self::ask)
     /// does.
     pub(super) fn reply(&mut self) -> Result<String, AxiomError> {
+        self.reply_with(scheduler::kernel_yield)
+    }
+
+    /// Gives a job that can finish without external interrupts. A lost wake
+    /// fails as soon as the scheduler cannot run anything to make progress.
+    #[cfg(feature = "test-futex")]
+    pub(super) fn ask_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
+        self.give(job);
+        self.reply_with(|| {
+            crate::arch::disable_interrupts();
+            let progressed = scheduler::run_user_threads();
+            if !progressed {
+                crate::arch::enable_interrupts();
+                panic!("job {job:?} parked all its threads without a reply");
+            }
+        })
+    }
+
+    fn reply_with(&mut self, mut turn: impl FnMut()) -> Result<String, AxiomError> {
         let args = Proxy::receive_args(self.channel, REPLY, 0);
         self.proxy.post(syscall::RECEIVE, args);
         while !self.proxy.is_done() {
             self.look_for_end();
-            scheduler::kernel_yield();
+            turn();
         }
         let received = self.proxy.finish()?;
         let (bytes, _) = self.proxy.received(received);

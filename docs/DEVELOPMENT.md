@@ -72,8 +72,8 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations, and every program for
   `x86_64-axiom-user`. It then runs `cargo test --workspace --exclude kernel` and
-  the host tests of UART polling, APIC register validation, timer calibration, and
-  the CPU features for vector state. It builds the release image, prints the SHA-256
+  the host tests of runtime locks, UART polling, APIC register validation, timer calibration,
+  and the CPU features for vector state. It builds the release image, prints the SHA-256
   of its boot archive for a comparison with other machines, checks that its kernel uses
   no vector register, runs `tools/check-programs.sh` on its programs, and
   generates third-party notices against `about.toml`.
@@ -655,6 +655,11 @@ These notes cover the implementation through 0.7.0. The
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
   clock past its deadline, and returns the result. So a lost wake is `TimedOut` and no hang.
   `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
+  The runtime jobs use test-only counts of atomic calls and actual word parks. The kernel
+  releases the mutex and Once test gates after it counts the expected parks. The condition
+  variable has a hook after unlock to force a notification before the syscall. The detached
+  thread jobs use observation handles to wait for exact thread exits and compare resource
+  counts while the program is still live.
 - `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and

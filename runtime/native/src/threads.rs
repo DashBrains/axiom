@@ -10,22 +10,8 @@ use abi::arch::x86_64::{THREAD_SET_POINTER, ThreadStart};
 use abi::thread::ThreadExit;
 use abi::{AxiomError, syscall as numbers};
 use core::arch::asm;
-use spin::RelaxStrategy;
 
-use crate::{
-    Deadline, OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall, yield_now,
-};
-
-/// How a thread waits for a lock of the runtime: it gives up its turn. The thread
-/// with the lock can be in a system call that takes many turns, and there is one
-/// CPU.
-pub(crate) struct Yield;
-
-impl RelaxStrategy for Yield {
-    fn relax() {
-        yield_now();
-    }
-}
+use crate::{Deadline, OwnedHandle, address, address_mut, best_effort, handle_from, raw, syscall};
 
 /// A handle to the calling thread. It can be neither sent nor granted.
 ///

@@ -12,7 +12,9 @@
 
 extern crate alloc;
 
+mod detached;
 mod jobs;
+mod locks;
 mod words;
 
 use alloc::boxed::Box;
@@ -37,8 +39,6 @@ user_runtime::main!(run);
 const PAGE: u64 = user::PAGE_SIZE;
 /// More handles than a program can have.
 const HANDLES: usize = 32;
-/// Threads that a program can have beside the first one.
-const MOST_THREADS: usize = 15;
 /// Bytes that a thread of this program has mapped: its stack, and one page for
 /// the 64 bytes at its thread pointer.
 const THREAD_BYTES: u64 = STACK_BYTES + PAGE;
@@ -56,13 +56,25 @@ fn run(start: &Start) -> u64 {
         b"addresses" => addresses(),
         b"ranges" => ranges(),
         b"threads" => threads(),
-        b"dropped" => dropped(),
+        b"dropped" => detached::dropped(),
         b"left" => left(),
         b"itself" => itself(),
         b"running" => running(),
         b"turns" => words::turns(),
         b"everyone" => words::everyone(),
         b"scopes" => words::scopes(),
+        b"uncontended" => locks::uncontended(),
+        b"mutex" => locks::mutex(channel),
+        b"condition" => locks::condition(),
+        b"notification gap" => locks::notification_gap(),
+        b"once" => locks::once(channel),
+        b"detached warm" => detached::in_turn(1),
+        b"detached many" => detached::in_turn(200),
+        b"detach itself" => detached::itself(),
+        b"detach nested" => detached::nested(),
+        b"detach no heap" => detached::no_heap(),
+        b"detach at limit" => detached::spawn_at_limit(),
+        b"detach early" => detached::early(),
         _ => last_job(job, channel),
     })
 }
@@ -365,17 +377,20 @@ fn ranges() -> Outcome {
     expect("what is held", held()?, before)
 }
 
-/// All the threads that a program can have, and one more. Not all of the handles
-/// fit into the table, so the first five are dropped, and their memory stays.
+/// The runtime reaches the handle limit while some live threads are detached.
 fn threads() -> Outcome {
     static IS_OPEN: AtomicBool = AtomicBool::new(false);
     static ENDED: AtomicU64 = AtomicU64::new(0);
 
+    // One slot must stay free while spawn maps the new stack.
+    let most = free_slots().saturating_sub(1);
     let mut kept = Vec::new();
-    for number in 0..MOST_THREADS {
+    for number in 0..most {
         let thread = thread::spawn(move || {
-            wait_until(|| IS_OPEN.load(Ordering::SeqCst));
-            ENDED.fetch_add(1, Ordering::SeqCst);
+            // This gate keeps every worker live until spawn is refused.
+            wait_until(|| IS_OPEN.load(Ordering::Relaxed));
+            // Only counts how many workers reached the end.
+            ENDED.fetch_add(1, Ordering::Relaxed);
             number
         });
         let thread = step("spawn", thread)?;
@@ -384,54 +399,14 @@ fn threads() -> Outcome {
         }
     }
     let outcome = fails();
-    IS_OPEN.store(true, Ordering::SeqCst);
+    // Let the workers go on after the refusal.
+    IS_OPEN.store(true, Ordering::Relaxed);
     for (thread, number) in kept {
         expect("a number", step("join", thread.join())?, number)?;
     }
-    wait_until(|| ENDED.load(Ordering::SeqCst) == MOST_THREADS as u64);
+    // No data is published through this count.
+    wait_until(|| ENDED.load(Ordering::Relaxed) == most as u64);
     outcome
-}
-
-/// A handle that is dropped while the thread runs, and one after its end. Only
-/// the memory of the threads stays, and their values are dropped.
-fn dropped() -> Outcome {
-    static DROPS: AtomicU64 = AtomicU64::new(0);
-    static IS_OPEN: AtomicBool = AtomicBool::new(false);
-    static HAS_RUN: AtomicBool = AtomicBool::new(false);
-
-    IS_OPEN.store(false, Ordering::SeqCst);
-    HAS_RUN.store(false, Ordering::SeqCst);
-    let (mapped, slots) = held()?;
-    let value = Witness::new(&DROPS, 10);
-    let thread = thread::spawn(move || {
-        wait_until(|| IS_OPEN.load(Ordering::SeqCst));
-        value
-    });
-    drop(step("spawn", thread)?);
-    let while_it_runs = held()?;
-    let drops = DROPS.load(Ordering::SeqCst);
-    IS_OPEN.store(true, Ordering::SeqCst);
-    wait_until(|| DROPS.load(Ordering::SeqCst) == 1);
-    expect("drops while it runs", drops, 0)?;
-    let one_more = (mapped + THREAD_BYTES, slots);
-    expect("what is held while it runs", while_it_runs, one_more)?;
-    expect("what is held after it", held()?, one_more)?;
-
-    let value = Witness::new(&DROPS, 10);
-    let thread = thread::spawn(move || {
-        HAS_RUN.store(true, Ordering::SeqCst);
-        value
-    });
-    let thread = step("spawn", thread)?;
-    wait_until(|| HAS_RUN.load(Ordering::SeqCst));
-    // Long enough for the thread to end too. The result is the same if not.
-    for _ in 0..100 {
-        yield_now();
-    }
-    drop(thread);
-    wait_until(|| DROPS.load(Ordering::SeqCst) == 1);
-    let two_more = (mapped + 2 * THREAD_BYTES, slots);
-    expect("what is held after both", held()?, two_more)
 }
 
 /// A thread that leaves with `thread_exit` has no value, and its memory stays.
@@ -443,30 +418,39 @@ fn left() -> Outcome {
     expect("what is held", held()?, (mapped + THREAD_BYTES, slots))
 }
 
-/// A thread that joins itself is refused and goes on.
+/// A thread that joins itself is refused and goes on, detached.
 fn itself() -> Outcome {
     type Own = JoinHandle<u64>;
     static OWN: AtomicPtr<Own> = AtomicPtr::new(ptr::null_mut());
     static RESULT: AtomicU64 = AtomicU64::new(0);
 
-    let (mapped, slots) = held()?;
-    let thread = thread::spawn(|| {
-        wait_until(|| !OWN.load(Ordering::SeqCst).is_null());
-        let own = OWN.swap(ptr::null_mut(), Ordering::SeqCst);
+    let before = held()?;
+    let (thread, observer) = detached::observed(|| {
+        // Acquire sees the Box written by the publisher.
+        wait_until(|| !OWN.load(Ordering::Acquire).is_null());
+        // The only receiver takes the pointer after acquiring it.
+        let own = OWN.swap(ptr::null_mut(), Ordering::Relaxed);
         // SAFETY: the pointer comes from `into_raw` below, and the swap takes it
         // out for good.
         let own = unsafe { Box::from_raw(own) };
         let result = own.join().err().map_or(1, |error| u64::from(error.code()));
-        RESULT.store(result + 1000, Ordering::SeqCst);
+        // Counts the result only. The test waits for the thread separately.
+        RESULT.store(result + 1000, Ordering::Relaxed);
         0
-    });
-    let own = Box::into_raw(Box::new(step("spawn", thread)?));
-    OWN.store(own, Ordering::SeqCst);
-    wait_until(|| RESULT.load(Ordering::SeqCst) != 0);
+    })?;
+    let own = Box::into_raw(Box::new(thread));
+    // Release publishes the initialized Box to the joining thread.
+    OWN.store(own, Ordering::Release);
+    detached::stopped(observer)?;
+    step(
+        "join a collector",
+        step("spawn a collector", thread::spawn(|| ()))?.join(),
+    )?;
 
     let refused = u64::from(AxiomError::InvalidArgument.code()) + 1000;
-    expect("the join", RESULT.load(Ordering::SeqCst), refused)?;
-    expect("what is held", held()?, (mapped + THREAD_BYTES, slots))
+    // The observer has already waited for the thread to stop.
+    expect("the join", RESULT.load(Ordering::Relaxed), refused)?;
+    expect("what is held", held()?, before)
 }
 
 /// Leaves a thread that never ends.
