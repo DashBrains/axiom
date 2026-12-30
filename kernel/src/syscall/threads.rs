@@ -4,6 +4,7 @@
 //! A program can name only its own threads: no message and no grant carries a
 //! handle to one. The first thread of a process has no special role.
 
+use abi::clock::tick_of_deadline;
 use abi::thread::{RIGHTS, ThreadExit};
 use abi::{AxiomError, ObjectKind, Rights};
 use handle_table::Access;
@@ -69,7 +70,7 @@ pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, 
     Ok(0)
 }
 
-/// `thread_wait(thread, timeout, pointer)`. Several threads can wait for one, and
+/// `thread_wait(thread, deadline, pointer)`. Several threads can wait for one, and
 /// each gets the record. A thread that has stopped is reported even if the
 /// deadline has passed.
 #[expect(
@@ -79,15 +80,14 @@ pub(super) fn start(caller: ObjectId, thread: u64, pointer: u64) -> Result<u64, 
 pub(super) fn wait(
     caller: ObjectId,
     thread: u64,
-    timeout: u64,
+    deadline: u64,
     pointer: u64,
 ) -> Result<u64, CallError> {
     let handle = user_handle(thread)?;
     let target = thread_with(Rights::READ);
     with_own_handles(caller, |_, handles| handles.get(handle, target))?;
     let destination = UserBuffer::<Write>::new(pointer, ThreadExit::SIZE as u64)?;
-    // `FOREVER` stays the highest tick count, which never passes.
-    let deadline = clock::ticks().saturating_add(timeout);
+    let deadline = tick_of_deadline(deadline);
 
     complete_before(caller, deadline, |round| {
         let id = round.handles.get(handle, target)?;

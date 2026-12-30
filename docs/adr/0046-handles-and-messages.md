@@ -166,8 +166,8 @@ on an open stream waits instead.
 | `channel_create` | `max_bytes` `u32`, `max_handles` `u32`, pointer to `ChannelPair` | None | 0 |
 | `channel_send` | endpoint, bytes, length `u32`, `HandleTransfer` array, count `u32` | `WRITE` | 0 |
 | `channel_receive` | endpoint, bytes, capacity `u32`, `ReceivedHandle` array, capacity `u32`, pointer to `MessageInfo` | `READ` | 0 |
-| `channel_call` | endpoint, pointer to `CallRequest`, timeout `u64` | `READ` and `WRITE` | 0 |
-| `channel_wait` | `WaitEntry` array, count `u32`, timeout `u64` | See [readiness](#readiness-and-closure) | Index of the first ready entry |
+| `channel_call` | endpoint, pointer to `CallRequest`, deadline `u64` | `READ` and `WRITE` | 0 |
+| `channel_wait` | `WaitEntry` array, count `u32`, deadline `u64` | See [readiness](#readiness-and-closure) | Index of the first ready entry |
 | `handle_info` | handle, pointer to `HandleInfo` | None | 0 |
 
 New endpoints have `READ`, `WRITE`, `DUPLICATE`, and `TRANSFER`. Here
@@ -289,8 +289,8 @@ arrives gets the guards of the handle that received it.
 
 `channel_wait` works on old and new channels. It comes with the shared memory work,
 because a sender of bulk data has to wait for room, and `wait_any` has no place for
-a condition. The timeout is relative and in the same unit as that of
-`channel_call`. 0 only looks, and all ones means none. A program that wants to cancel
+a condition. The deadline has the same form as that of `channel_call`.
+With 0 the call only looks, and all ones never passes. A program that wants to cancel
 a wait from outside lists a second endpoint, and a message there ends the wait.
 
 Each event in the tables wakes the waits it can end. Readiness is a hint. Another
@@ -376,11 +376,12 @@ with `handle_info`.
 | 56 | Flags, 0 | `u32` |
 | 60 | Reserved, 0 | `u32` |
 
-The timeout is relative, at least 1, or all ones for none. The kernel turns it
-into one deadline at entry, which covers the whole call. A sum that does not fit
-counts as the largest value, so no deadline passes earlier than asked. The
-timeout is an argument and not a field, because reading the record can itself
-wait for a page. Its unit is the tick until the timer record decides.
+The deadline is a time of the monotonic clock in nanoseconds, or all ones for
+none ([ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#calls-and-units)). It
+covers the whole call. The kernel rounds it up to a tick once, at entry, so it never
+passes earlier than asked. If it has passed already, 0 included, the call returns
+`TimedOut` without an effect, unless another failure comes first. The deadline is an
+argument and not a field, because reading the record can itself wait for a page.
 
 ### Matching a reply
 
@@ -476,12 +477,12 @@ Once the request is queued, every failure is `OutcomeUnknown`.
 | --- | --- | --- |
 | The reply is delivered | 0. Reply bytes, handles, and sender label are written. | The reply says |
 | A handle without `READ` or `WRITE` | `AccessDenied` | None |
-| A request shorter than two bytes, a timeout of 0, a bad reply buffer, overlapping outputs, or a nonzero flag or reserved field | `InvalidArgument` | None |
+| A request shorter than two bytes, a bad reply buffer, overlapping outputs, or a nonzero flag or reserved field | `InvalidArgument` | None |
 | The other end has no reader or no writer | `PeerClosed` | None |
 | Any other failure from the `channel_send` table | That error | None |
 | 16 calls outstanding or abandoned | `TooManyCalls`, error code 25 | None |
 | No room in a job, no memory, or no slots for the reply handles | `QuotaExceeded`, `OutOfMemory` | None |
-| The deadline passes before the request is queued | `TimedOut` | None |
+| The deadline has passed before the request is queued | `TimedOut` | None |
 | Before the reply arrives: the deadline passes, the other end loses its reader or its last writer, or the caller's handle is closed, moved, or revoked. A `handle_replace` that keeps `READ` does not end the call. | `OutcomeUnknown`, error code 128 | Unknown |
 | The reply is larger than the caller allowed, a reply buffer is no longer writable or cannot be supplied, or the deadline passes while delivery waits for a page | `OutcomeUnknown`. The reply is dropped and its handles closed. | Unknown |
 | The calling thread ends | The call never returns | Unknown |
@@ -595,7 +596,6 @@ single-use reply capabilities, see the
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| The unit of the timeouts of `channel_call` and `channel_wait` | Wait set and timer record | Before the candidate |
 | How process and address space handles travel | Delegated process control record | With that work |
 
 ## Invariants, tests, and evidence

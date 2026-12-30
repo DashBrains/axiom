@@ -12,19 +12,24 @@
 #![no_std]
 #![no_main]
 
+use core::time::Duration;
+
 use net_protocol::{
     MAX_MESSAGE, OpenReply, Reply, ReplyError, Request, ResolveReply, Status, VERSION, stream,
 };
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Rights};
-use user_runtime::{MessageTransfer, Out, OwnedHandle, ServiceRequestError, Start, println};
+use user_runtime::{
+    Deadline, MessageTransfer, Out, OwnedHandle, ServiceRequestError, Start, duration_of_ticks,
+    println,
+};
 
 user_runtime::main!(run);
 
 /// Ticks to wait for the connection (and for a lookup).
 const TIMEOUT: u16 = 500;
 /// How much longer than a timeout to wait for the service's answer.
-const SLACK: u64 = 100;
+const SLACK: Duration = Duration::from_secs(1);
 /// Ticks to keep retrying data the service has no room for yet.
 const SEND_PATIENCE: u64 = 1000;
 
@@ -63,7 +68,7 @@ fn run(start: &Start) -> u64 {
         println!(out, "nc: no network service");
         return 1;
     };
-    let control = match user_runtime::connect_service(network, VERSION, SLACK) {
+    let control = match user_runtime::connect_service(network, VERSION, Deadline::after(SLACK)) {
         Ok(control) => control,
         Err(error) => {
             println!(out, "nc: the network service: {}", error);
@@ -205,7 +210,7 @@ fn receive_until_close(out: &mut Out, connection: &OwnedHandle) -> Result<Status
     let mut message = [0u8; MAX_MESSAGE];
 
     loop {
-        user_runtime::wait_service(connection, user_runtime::abi::channel::FOREVER)?;
+        user_runtime::wait_service(connection, Deadline::NEVER)?;
         let (length, count) = match user_runtime::receive_service(connection, &mut message) {
             Ok(received) => received,
             Err(AxiomError::PeerClosed) => return Ok(Status::OutcomeUnknown),
@@ -251,7 +256,7 @@ fn ask<T: Reply>(
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
             transfers,
-            timeout: u64::from(TIMEOUT) + SLACK,
+            deadline: Deadline::after(duration_of_ticks(TIMEOUT.into()) + SLACK),
         },
         &mut reply,
     )

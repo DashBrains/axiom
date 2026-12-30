@@ -17,7 +17,7 @@ It supports UEFI machines with an XSDT, a local APIC in xAPIC mode, and a usable
 | --- | --- |
 | Early SMP | Processor entries of the MADT, interrupts between CPUs |
 | User-space device access | Interrupt objects, message interrupts for drivers, reuse of vectors |
-| Wait set and timer record | Clock resolution, the unit of timeouts, see [ADR 0044](0044-kernel-abi-version-and-entry-library.md) and [ADR 0046](0046-handles-and-messages.md) |
+| Waits and clocks | Clock resolution, the unit of timeouts, see [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) |
 | IOMMU record | DMAR table, interrupt remapping, x2APIC |
 | ACPI power work | Power off, sleep, and the firmware's bytecode (AML) |
 
@@ -157,7 +157,7 @@ measured rate divided by 100, rounded to nearest.
 | PIT channel 2, 1,193,182 Hz | Fallback. It counts down. |
 | HPET | Rejected. One more table and driver, and no gain. |
 | CPUID leaf 15H | Rejected. Not every CPU reports it, and QEMU's `qemu64` does not. |
-| TSC-deadline mode | Left to the wait set and timer record. QEMU 8.2 and 11.1 do not emulate it without KVM. |
+| TSC-deadline mode | [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) decides against it. QEMU 8.2 and 11.1 do not emulate it without KVM. |
 
 **Power-management timer.** Hardware-reduced ACPI has none. The extended address is usable if it is nonzero,
 in I/O space, 32 bits wide at bit offset 0, with access size 0 or 3. If it is absent or not usable, the

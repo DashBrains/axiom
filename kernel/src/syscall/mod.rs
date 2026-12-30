@@ -16,9 +16,10 @@ use crate::arch::user::THREAD_SET_POINTER;
 use crate::devices::{self, entropy};
 use crate::objects::wait::{self, CallError, Pause};
 use crate::objects::{self, ObjectArena, ProcessHandles};
-use crate::scheduler::{self, Block, clock};
+use crate::scheduler::{self, Block, clock::ticks};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
+mod clock;
 mod console;
 mod device;
 mod fs;
@@ -119,8 +120,11 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
         syscall::NET_SEND => net::send(process, arg0, arg1, arg2),
         syscall::NET_RECEIVE => net::receive(process, arg0, arg1, arg2),
         syscall::NET_INFO => net::info(process, arg0, arg1),
-        syscall::TICKS => Ok(clock::ticks()),
-        syscall::TIME => Ok(devices::wall_clock::now().ok_or(AxiomError::Unavailable)?),
+        syscall::TICKS => Ok(ticks()),
+        syscall::TIME => {
+            let now = objects::with_objects(|_, _| devices::wall_clock::now());
+            Ok(now.ok_or(AxiomError::Unavailable)?)
+        }
         syscall::RANDOM => random(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
@@ -166,6 +170,8 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::DEVICE_INFO => device::info(process, arg0, arg1, arg2),
         syscall::DEVICE_ASSIGN => Ok(device::assign(process, arg0, arg1)?),
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
+        syscall::CLOCK_READ => Ok(clock::read(arg0)?),
+        syscall::CLOCK_INFO => clock::info(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }
@@ -209,17 +215,17 @@ fn with_own_handles<R>(
     objects::with_objects(|arena, _| crate::process::with_handles_taken(arena, process, f))
 }
 
-/// `sleep(ticks)`: blocks for at least `ticks` timer ticks; 0 yields. A wake
+/// `sleep(duration)`: blocks for at least that many timer ticks; 0 yields. A wake
 /// that is not its deadline does not end it.
-fn sleep(ticks: u64) -> Result<u64, CallError> {
-    if ticks == 0 {
+fn sleep(duration: u64) -> Result<u64, CallError> {
+    if duration == 0 {
         scheduler::yield_now();
         return Ok(0);
     }
 
-    let deadline = clock::ticks().saturating_add(ticks);
+    let deadline = ticks().saturating_add(duration);
     wait::until(|_, _| {
-        if clock::ticks() < deadline {
+        if ticks() < deadline {
             return Err(Pause::Park(Block::Until(deadline)));
         }
         Ok(0)

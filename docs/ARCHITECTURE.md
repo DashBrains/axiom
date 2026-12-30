@@ -105,7 +105,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.8 can create memory objects and map, reserve,
+A program built for ABI version 1.9 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -227,10 +227,19 @@ another `device_assign` succeeds. The registry in `devices/` has the only copy o
 state. A program cannot start or use a device yet, and only test images make a handle to
 the root. [Device access from user space](adr/0060-device-access-from-user-space.md)
 
+ABI 1.9 adds `clock_read` and `clock_info`, which need no handle. The monotonic clock is the
+tick count in nanoseconds. The wall clock is the monotonic clock plus one offset, which
+`devices/` computes from the hardware clock at boot. `ticks` and `time` read the same two
+clocks. The deadline of `channel_call`, `channel_wait`, `thread_wait`, and `device_wait` is a
+time of the monotonic clock. A program that has to call again after a wake uses the same
+deadline again. The kernel counts deadlines in ticks and rounds each one up once.
+[Clocks and deadlines](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#clocks)
+
 `wait_any` watches up to eight read handles on channels or the network device.
 `channel_wait` watches up to eight channels for messages, room to send, or
-loss of a new channel's reader. Both use relative timeouts. A program can
-include a receive entry on a separate channel to cancel its wait.
+loss of a new channel's reader. The first takes ticks from now and the second a
+deadline. A program can include a receive entry on a separate channel to cancel
+its wait.
 [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for

@@ -14,10 +14,14 @@
 #![no_std]
 #![no_main]
 
+use core::time::Duration;
+
 use net_protocol::{Ipv4, MAX_MESSAGE, PingReply, Reply, ReplyError, Request, Status, VERSION};
 use user_runtime::abi::AxiomError;
 use user_runtime::abi::process;
-use user_runtime::{Out, OwnedHandle, ServiceRequestError, Start, println};
+use user_runtime::{
+    Deadline, Out, OwnedHandle, ServiceRequestError, Start, duration_of_ticks, println,
+};
 
 user_runtime::main!(run);
 
@@ -29,7 +33,7 @@ const TIMEOUT: u16 = 300;
 /// Ticks between requests.
 const INTERVAL: u64 = 100;
 /// How much longer than the timeout to wait for the service's answer.
-const SLACK: u64 = 100;
+const SLACK: Duration = Duration::from_secs(1);
 /// Milliseconds per tick.
 const TICK_MS: u32 = 10;
 
@@ -75,7 +79,7 @@ fn run(start: &Start) -> u64 {
         println!(out, "ping: no network service");
         return 1;
     };
-    let client = match user_runtime::connect_service(network, VERSION, SLACK) {
+    let client = match user_runtime::connect_service(network, VERSION, Deadline::after(SLACK)) {
         Ok(client) => client,
         Err(error) => {
             println!(out, "ping: the network service: {}", error);
@@ -225,7 +229,7 @@ impl Pinger {
             user_runtime::ServiceCall {
                 request: message.get(..length).unwrap_or(&[]),
                 transfers: &mut [],
-                timeout: u64::from(TIMEOUT) + SLACK,
+                deadline: Deadline::after(duration_of_ticks(TIMEOUT.into()) + SLACK),
             },
             &mut reply,
         )

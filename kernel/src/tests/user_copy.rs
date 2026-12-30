@@ -33,6 +33,7 @@
 )]
 
 use abi::channel::{FOREVER, WaitCondition, WaitEntry};
+use abi::clock::{self as clock_abi, ClockInfo};
 use abi::fs::{CREATE, SEEK_CURRENT, SEEK_SET, Stat};
 use abi::memory::Permissions;
 use abi::process::{ExitStatus, Grant};
@@ -48,6 +49,7 @@ use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::deadlines::{FAR, deadline_in};
 use crate::tests::hooks::{Space, arm, is_waiting, page_waits};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern};
 use crate::{arch, console};
@@ -58,8 +60,6 @@ const WRITE: u64 = Rights::WRITE.bits() as u64;
 const DATA_2: u64 = DATA + user::PAGE_SIZE;
 /// The page of both path slots.
 const PATHS: u64 = PATH_A;
-/// A deadline that a test does not wait for.
-const FAR: u64 = 1 << 20;
 /// Ticks to give a call before a check fails.
 const PATIENCE: u64 = 2_000;
 /// Printed by a console `write` that first fails and then waits. The harness
@@ -114,7 +114,11 @@ fn yield_until(mut done: impl FnMut() -> bool) -> bool {
 /// returns the deadline of its wait. No preparation reaches it, however slow the
 /// host is. The test moves the clock on to it.
 fn post_timed(proxy: &mut Proxy, number: u64) -> Option<u64> {
-    proxy.post(number, [DATA, 1, FAR, 0, 0]);
+    let time = match number {
+        syscall::WAIT_ANY => FAR,
+        _ => deadline_in(FAR),
+    };
+    proxy.post(number, [DATA, 1, time, 0, 0]);
     let mut found = None;
     yield_until(|| {
         found = timed_wait(proxy);
@@ -302,6 +306,7 @@ pub(super) fn run() {
     argument_closed(&mut bench, handles.root);
     deadlines(&mut bench);
     channel_wait_deadline(&mut bench);
+    clock_info(&mut bench);
     late_events(&mut bench);
     checks_first(&mut bench, handles.root);
     refused_beside_a_change(&mut bench);
@@ -734,13 +739,42 @@ fn channel_wait_deadline(b: &mut Bench) {
     while !p.is_done() {
         assert!(
             !is_waiting(p.slot()) && clock::ticks() < limit,
-            "a zero timeout parked on an absent page"
+            "a passed deadline parked on an absent page"
         );
         scheduler::kernel_yield();
     }
     b.is(
         "channel_wait polls an absent entry page without waiting",
         (p.finish(), Err(AxiomError::TimedOut)),
+    );
+}
+
+/// The record of `clock_info` on a page that is absent.
+fn clock_info(b: &mut Bench) {
+    let (mut p, _) = Proxy::for_version(version::CURRENT, &[]);
+    let space = p.space();
+    let args = [u64::from(clock_abi::MONOTONIC), DATA, 0, 0, 0];
+
+    space.change(DATA, PageChange::Leave);
+    p.post(syscall::CLOCK_INFO, args);
+    assert!(yield_until(|| is_waiting(p.slot())), "it waits");
+    space.refuse();
+    b.is(
+        "clock_info on a page that cannot be supplied",
+        (p.finish(), Err(AxiomError::PageUnavailable)),
+    );
+    p.post(syscall::CLOCK_INFO, args);
+    assert!(yield_until(|| is_waiting(p.slot())), "it waits again");
+    space.change(DATA, PageChange::Arrive);
+    let result = p.finish();
+    let mut record = [0; ClockInfo::SIZE];
+    p.read(DATA, &mut record);
+    b.is(
+        "and on one that arrives",
+        (
+            (result, ClockInfo::decode(&record).resolution),
+            (Ok(0), clock_abi::TICK_NANOS),
+        ),
     );
 }
 

@@ -19,6 +19,7 @@ use crate::process;
 use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
 
 use super::checks::Checks;
+use super::deadlines::{FAR, TimedCall, deadline_in};
 use super::hooks::is_waiting;
 use super::msg::{
     ALL, COPY, INFO, READ, WRITE, connect, copying, current, handle, moving, pair, query, receive,
@@ -34,9 +35,6 @@ const INVALID: AxiomError = AxiomError::InvalidArgument;
 const TIMED_OUT: AxiomError = AxiomError::TimedOut;
 const BUSY: AxiomError = AxiomError::Busy;
 const REPLY: u32 = 32;
-/// A deadline that no preparation reaches, however slow the host is. The test
-/// moves the clock on to it.
-const FAR: u64 = 1 << 20;
 /// Ticks until a check gives up.
 const PATIENCE: u64 = 2_000;
 
@@ -73,6 +71,8 @@ pub(super) fn run() {
     c.check("ID reuse tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     reply_before_park(&mut c);
+    passed_deadline(&mut c);
+    every_deadline(&mut c);
     deadlines(&mut c);
     delivery_after_deadline(&mut c);
     c.check("deadline tests return resources")
@@ -111,14 +111,14 @@ fn shape() -> CallRequest {
     }
 }
 
-fn args(p: &mut Proxy, end: Handle, (request, timeout): (CallRequest, u64)) -> [u64; 5] {
+fn args(p: &mut Proxy, end: Handle, (request, deadline): (CallRequest, u64)) -> [u64; 5] {
     p.write(RECORD, &request.encode());
-    [raw(end), RECORD, timeout, 0, 0]
+    [raw(end), RECORD, deadline, 0, 0]
 }
 
-fn post(p: &mut Proxy, end: Handle, timeout: u64) {
+fn post(p: &mut Proxy, end: Handle, deadline: u64) {
     p.write(DATA, b"xy");
-    let input = args(p, end, (shape(), timeout));
+    let input = args(p, end, (shape(), deadline));
     p.post(syscall::CHANNEL_CALL, input);
 }
 
@@ -236,14 +236,13 @@ fn validations(c: &mut Checks) {
         .equals(complete(&mut a), Err(AxiomError::InvalidHandle));
     space.change(record_page, PageChange::Arrive);
 
-    for (name, shape, timeout) in [
+    for (name, shape) in [
         (
             "rejects a request shorter than its ID",
             CallRequest {
                 request_length: 1,
                 ..shape()
             },
-            FOREVER,
         ),
         (
             "refuses a nonzero call flag",
@@ -251,7 +250,6 @@ fn validations(c: &mut Checks) {
                 flags: 1,
                 ..shape()
             },
-            FOREVER,
         ),
         (
             "refuses a nonzero reserved call field",
@@ -259,7 +257,6 @@ fn validations(c: &mut Checks) {
                 reserved: 1,
                 ..shape()
             },
-            FOREVER,
         ),
         (
             "rejects a bad output page",
@@ -267,7 +264,6 @@ fn validations(c: &mut Checks) {
                 reply_bytes: u64::MAX,
                 ..shape()
             },
-            FOREVER,
         ),
         (
             "rejects overlapping outputs",
@@ -275,13 +271,11 @@ fn validations(c: &mut Checks) {
                 reply_bytes: INFO,
                 ..shape()
             },
-            FOREVER,
         ),
-        ("rejects a zero timeout", shape(), 0),
     ] {
         a.write(RECORD, &shape.encode());
         c.check(name).equals(
-            a.call(syscall::CHANNEL_CALL, [raw(left), RECORD, timeout, 0, 0]),
+            a.call(syscall::CHANNEL_CALL, [raw(left), RECORD, FOREVER, 0, 0]),
             Err(INVALID),
         );
     }
@@ -368,16 +362,17 @@ fn request_precedence(c: &mut Checks) {
     receive(&mut b, inbox, 0, 1).expect("take destination out of the queue");
 
     while a.duplicate(left, WRITE).is_ok() {}
-    c.check("full call table takes precedence over no reply slots")
+    let passed = args(&mut a, left, (record, 0));
+    c.check("full call table takes precedence over no reply slots and a passed deadline")
         .equals(
-            a.call(syscall::CHANNEL_CALL, input),
-            Err(AxiomError::TooManyCalls),
+            [input, passed].map(|input| a.call(syscall::CHANNEL_CALL, input)),
+            [Err(AxiomError::TooManyCalls); 2],
         );
     send(&mut b, right, &oldest, &[]).expect("retire one abandoned ID");
-    c.check("a moved source slot cannot be used for a reply reservation")
+    c.check("a moved source slot cannot be used for a reply, also after the deadline")
         .equals(
-            a.call(syscall::CHANNEL_CALL, input),
-            Err(AxiomError::OutOfMemory),
+            [input, passed].map(|input| a.call(syscall::CHANNEL_CALL, input)),
+            [Err(AxiomError::OutOfMemory); 2],
         );
     c.check("a refusal retains the moved source and queues no request")
         .equals(
@@ -393,7 +388,7 @@ fn late_request_page(c: &mut Checks) {
     let call = |a: &mut Proxy| {
         a.write(DATA, b"xy");
         space.change(DATA, PageChange::Leave);
-        let input = args(a, left, (shape(), FAR));
+        let input = args(a, left, (shape(), deadline_in(FAR)));
         a.post(syscall::CHANNEL_CALL, input);
         park(a, Block::Page);
         let ThreadState::Blocked(Block::PageUntil(deadline)) = scheduler::state(a.slot()) else {
@@ -868,12 +863,93 @@ fn reply_before_park(c: &mut Checks) {
     }
 }
 
+/// A deadline that has passed ends the call without an effect, and after every
+/// other refusal.
+fn passed_deadline(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let (moved, _peer) = pair(&mut a, 1, 0);
+    a.write(DATA, b"xy");
+    a.write(TRANSFERS, &moving(moved, ALL).encode());
+    let record = CallRequest {
+        request_count: 1,
+        reply_count: 1,
+        ..shape()
+    };
+    let before = (free_slots(&a), ipc::payload_bytes());
+    let input = args(&mut a, left, (record, 0));
+    c.check("a deadline of 0 ends a call that could be queued")
+        .equals(a.call(syscall::CHANNEL_CALL, input), Err(TIMED_OUT));
+    c.check("which queues nothing, moves nothing, and keeps no entry, slot, or charge")
+        .equals(
+            (
+                receive(&mut b, right, 32, 1).map(|_| ()),
+                query(&mut a, moved).is_ok(),
+                entry_count(&a, left),
+                (free_slots(&a), ipc::payload_bytes()),
+            ),
+            (Err(BUSY), true, 0, before),
+        );
+
+    let live = objects::stats().live_objects;
+    let (copied, reader) = pair(&mut a, 1, 0);
+    a.write(TRANSFERS, &copying(copied, WRITE).encode());
+    let result = a.call(syscall::CHANNEL_CALL, input);
+    for end in [copied, reader] {
+        a.close(end).expect("close the pair");
+    }
+    c.check("nor does a handle to copy keep a reference")
+        .equals(
+            (result, objects::stats().live_objects),
+            (Err(TIMED_OUT), live),
+        );
+    a.write(TRANSFERS, &moving(moved, ALL).encode());
+
+    let flagged = CallRequest { flags: 1, ..record };
+    let input = args(&mut a, left, (flagged, 0));
+    let refused = a.call(syscall::CHANNEL_CALL, input);
+    for _ in 0..QUEUE_MESSAGES {
+        send(&mut a, left, b"x", &[]).expect("fill the queue");
+    }
+    let input = args(&mut a, left, (record, 0));
+    let full = a.call(syscall::CHANNEL_CALL, input);
+    b.close(right).expect("close the peer");
+    let closed = a.call(syscall::CHANNEL_CALL, input);
+    c.check("a bad request, a full queue, and a closed peer come before the deadline")
+        .equals(
+            [refused, full, closed],
+            [Err(INVALID), Err(BUSY), Err(AxiomError::PeerClosed)],
+        );
+}
+
+/// Every kind of deadline of a call that nobody answers.
+fn every_deadline(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    a.write(DATA, b"xy");
+    let input = args(&mut a, left, (shape(), 0));
+
+    TimedCall {
+        caller: &mut a,
+        number: syscall::CHANNEL_CALL,
+        args: input,
+        deadline: 2,
+        late: UNKNOWN,
+        undo: &mut || {
+            request(&mut b, right);
+        },
+    }
+    .check(c);
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[]).expect("reply");
+    c.check("a reply still ends the call")
+        .equals(complete(&mut a), Ok(0));
+}
+
 fn deadlines(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
     let page = (RECORD / user::PAGE_SIZE) * user::PAGE_SIZE;
     a.write(DATA, b"xy");
-    let args = args(&mut a, left, (shape(), 12));
+    let args = args(&mut a, left, (shape(), deadline_in(12)));
     space.change(page, PageChange::Leave);
     c.check("deadline can end a call before the request record arrives")
         .equals(a.call(syscall::CHANNEL_CALL, args), Err(TIMED_OUT));
@@ -885,7 +961,7 @@ fn deadlines(c: &mut Checks) {
         ("a reply at its deadline is late", 0, Err(UNKNOWN)),
         ("a reply after its deadline is late", 1, Err(UNKNOWN)),
     ] {
-        post(&mut a, left, FAR);
+        post(&mut a, left, deadline_in(FAR));
         park(&a, Block::Message { deadline: FOREVER });
         let wire = request(&mut b, right);
         edit_call(&a, |call| {
@@ -918,7 +994,7 @@ fn delivery_after_deadline(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
     space.change(OUTPUT, PageChange::Leave);
-    post(&mut a, left, FAR);
+    post(&mut a, left, deadline_in(FAR));
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[]).expect("reply before the deadline");
@@ -1162,14 +1238,14 @@ fn delivery(c: &mut Checks) {
         let (mut a, left, mut b, right) = fixture();
         let space = a.space();
         space.change(OUTPUT, PageChange::Leave);
-        let timeout = if mode == 3 { FAR } else { FOREVER };
+        let deadline = if mode == 3 { deadline_in(FAR) } else { FOREVER };
         let slots = free_slots(&a);
         a.write(DATA, b"xy");
         let record = CallRequest {
             reply_count: 1,
             ..shape()
         };
-        let input = args(&mut a, left, (record, timeout));
+        let input = args(&mut a, left, (record, deadline));
         a.post(syscall::CHANNEL_CALL, input);
         park(&a, Block::Message { deadline: FOREVER });
         let wire = request(&mut b, right);
@@ -1457,7 +1533,7 @@ fn reservations(c: &mut Checks) {
     c.check("budget refusal queues nothing")
         .equals(receive(&mut b, right, 32, 0), Err(BUSY));
     a.write(DATA, b"xy");
-    let input = args(&mut a, left, (shape(), 20));
+    let input = args(&mut a, left, (shape(), deadline_in(20)));
     super::hooks::arm(1, || clock::advance_to(clock::ticks() + 20));
     c.check("allocation failure with present pages takes precedence over timeout")
         .equals(

@@ -15,7 +15,7 @@ target of their own.
 | Part | Built by |
 | --- | --- |
 | Everything below, unless a row names other work | Threads, Mechanisms stage |
-| Locks for programs, detached threads, and the unit of timeouts | Atomic waits, Mechanisms stage |
+| Locks for programs and detached threads | Atomic waits, Mechanisms stage |
 | Threads in other processes, and a call that ends one thread | Delegated process control, Mechanisms stage |
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
@@ -538,12 +538,14 @@ after those of the new message calls.
 | `thread_create` | process, flags `u32`. Both are 0. | None | Handle to a created thread of the caller's process |
 | `thread_start` | thread, pointer to `ThreadStart` | `ADMIN` | 0 |
 | `thread_exit` | code `u64` | None | Does not return |
-| `thread_wait` | thread, timeout, pointer to `ThreadExit` | `READ` | 0 |
+| `thread_wait` | thread, deadline, pointer to `ThreadExit` | `READ` | 0 |
 | `thread_set_pointer`, in `abi::arch::x86_64` | value `u64` | None | 0 |
 
 `thread_self`, `thread_create`, `thread_exit`, and `thread_set_pointer` join the closed list of
-calls without a handle in ADR 0044. They act on the caller or its own process. A timeout counts
-ticks as in `wait_any`: 0 asks once, and `u64::MAX` never passes.
+calls without a handle in ADR 0044. They act on the caller or its own process. A deadline is a
+time of the monotonic clock in nanoseconds ([ADR
+0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#calls-and-units)): with 0 the call asks once,
+and `u64::MAX` never passes.
 
 `ThreadStart`, 48 bytes, is in `abi::arch::x86_64`, because ADR 0044 keeps thread-local setup out of
 generic records. Each architecture defines its own.
@@ -638,7 +640,6 @@ Every case passes after each step, and each step is right without the next one.
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | Which right ends a process, and whether a call ends one thread | Delegated process control | Before the freeze |
-| The unit of timeouts, and whether `thread_wait` stays | Atomic waits | Before the freeze |
 | `gs`, faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
 
 These points are right on one CPU, because kernel code is not preempted. Several CPUs change them:

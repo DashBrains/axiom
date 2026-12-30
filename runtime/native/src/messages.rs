@@ -7,7 +7,8 @@ use abi::channel::{
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall as numbers};
 
 use crate::{
-    address, address_mut, close, close_quietly, duplicate, handle_from, raw, syscall, syscall_six,
+    Deadline, address, address_mut, close, close_quietly, duplicate, handle_from, raw, syscall,
+    syscall_six,
 };
 
 /// Owns a handle in this process. A successful move empties it. Closing
@@ -271,7 +272,7 @@ pub struct ChannelCall<'a, 'transfer> {
     pub transfers: &'a mut [MessageTransfer<'transfer>],
     pub reply: &'a mut [u8],
     pub received: &'a mut [Option<Received>],
-    pub timeout: u64,
+    pub deadline: Deadline,
 }
 
 /// Sends a request and waits for its reply. The first two request bytes
@@ -280,7 +281,8 @@ pub struct ChannelCall<'a, 'transfer> {
 /// # Errors
 ///
 /// Returns a syscall error. `OutcomeUnknown` means the request was queued
-/// and the service may have acted. Other errors leave the source handles.
+/// and the service may have acted. Other errors leave the source handles,
+/// and so does `TimedOut` if the deadline passed before that.
 pub fn channel_call(
     endpoint: &OwnedHandle,
     call: ChannelCall<'_, '_>,
@@ -310,7 +312,7 @@ pub fn channel_call(
         [
             raw(endpoint),
             address(core::slice::from_ref(&request)),
-            call.timeout,
+            call.deadline.to_raw(),
             0,
             0,
         ],

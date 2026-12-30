@@ -36,7 +36,6 @@ use core::arch::naked_asm;
 use core::fmt;
 
 use abi::arch::x86_64::ThreadStart;
-use abi::channel::FOREVER;
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Rights, process, user};
 use spin::Mutex;
@@ -44,8 +43,8 @@ use thread_block::x86_64;
 
 use crate::memory::{self, Afterward};
 use crate::{
-    OwnedHandle, best_effort, raw, thread_create, thread_exit, thread_local, thread_start,
-    thread_wait, word,
+    Deadline, OwnedHandle, best_effort, raw, thread_create, thread_exit, thread_local,
+    thread_start, thread_wait, word,
 };
 
 /// Bytes of the stack of each thread. The first thread has as many.
@@ -124,7 +123,7 @@ impl<T> JoinHandle<T> {
             range,
             value,
         } = self;
-        thread_wait(&thread, FOREVER)?;
+        thread_wait(&thread, Deadline::NEVER)?;
         drop(thread);
 
         // A closure that did not return can have left values on the stack that
