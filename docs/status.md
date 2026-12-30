@@ -121,7 +121,7 @@ Changed files:
 - `runtime/native/src/devices.rs` is new and has thin wrappers for the calls.
 - `kernel/src/tests/devices/`, `kernel/Cargo.toml`, and `tools/test-serial.sh` add the cases
   `udev-reset` and `udev-negative`, with the two disks of `device-reset`. The second one also
-  has an entropy device that says it is one of several functions.
+  has two entropy devices. One says that it is one of several functions, and one has no reset.
 - ADR 0060, ADR 0047, the invariants, the architecture, the development guide, and the
   README describe the change.
 
@@ -142,8 +142,11 @@ Decisions:
 Changed expectations: the tests of `abi` expect version 1.8 and the two new kinds.
 `abi-version` expects 1.8 as the version of the kernel in its log lines, and 1.9 as the
 later one that is refused.
-`device-reset` keeps its 39 checks and their values, and reaches the reset through the new
-interface. No other expected value changed.
+`device-reset` reaches the reset through the new interface and has 37 checks instead of 39.
+The two that are gone showed how the old interface frees a function, and `udev-reset` checks
+the new way. The case now expects that the AHCI controller is refused for its group.
+`udev-negative` has the refusal of a function without a reset. No other expected value
+changed.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -156,7 +159,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
   `git diff --check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
   release kernel, and `tools/check-programs.sh` passed.
-- `udev-reset` (61 checks), `udev-negative` (43 checks), `device-reset`, `abi-version`,
+- `udev-reset` (61 checks), `udev-negative` (46 checks), `device-reset`, `abi-version`,
   `handles`, `threads-negative`, `msg-negative`, `boot`, `shell`, and `userland` passed in
   debug. `udev-reset`, `udev-negative`, and `boot` passed in release.
 - The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.

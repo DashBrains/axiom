@@ -173,7 +173,8 @@ cited below.
   configuration space) comes after `OBJECTS` and before `MEMORY` (mapping BARs at
   probe time, the MSI-X table and pending bits during message setup, and the
   memory map for the check of a page range). Nothing under `PCI` takes `OBJECTS`.
-  An assignment and the end of a reset hold both (D9). `BLOCK` (the driver) is taken alone,
+  Every call on a device, the close of its last handle, and the end of a reset hold
+  both (D9). A step of a reset holds only `PCI`. `BLOCK` (the driver) is taken alone,
   after the probe releases `PCI`, and requests take no other lock while it is
   held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
   (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
@@ -604,7 +605,9 @@ and `handles` QEMU cases check these rules.
   duplicating a holder takes a reference, and closing or destroying it drops the
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
-  always opens.
+  always opens. The registry entry of a device names its object without a
+  reference. Only if the last handle closes during a reset, the reference of that
+  handle moves to the entry until the reset has ended (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
@@ -1433,7 +1436,7 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     the device does not become ready before that. A second reset does not start
     inside the first.
   - A program reads of a device only what the boot has saved, and its state. Decoding
-    and bus mastering are off. No call turns them on yet.
+    and bus mastering are off in a device that is ready. No call turns them on yet.
   - No handle to the devices root exists in a normal boot. Only test images make one.
   - Checked by the `udev-reset` and `udev-negative` cases.
 

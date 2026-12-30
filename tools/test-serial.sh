@@ -500,10 +500,12 @@ run_qemu() {
         attach_port_disks
     fi
     if [[ "$session" == udev-negative ]]; then
-        # It has a reset and MSI-X, and says that it is one of several functions.
+        # The first one has a reset and MSI-X, and says that it is one of several
+        # functions. The second one sits on the root bus and has no reset.
         device_args+=(
             -device "pcie-root-port,id=port3,chassis=3,slot=3"
             -device "virtio-rng-pci,bus=port3,multifunction=on"
+            -device "virtio-rng-pci,disable-legacy=on"
         )
     fi
     if [[ "$session_cpu" != - ]]; then
@@ -1728,8 +1730,8 @@ check_case() {
             ;;
         device-reset)
             expect_status "$status_success"
-            expect_lines '^device-reset: .* ok$' 39
-            expect_lines '^test device-reset: 39 checks passed$' 1
+            expect_lines '^device-reset: .* ok$' 37
+            expect_lines '^test device-reset: 37 checks passed$' 1
             ;;
         udev-reset)
             expect_status "$status_success"
@@ -1740,10 +1742,10 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 43
-            expect_lines '^test udev-negative: 43 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 46
+            expect_lines '^test udev-negative: 46 checks passed$' 1
             # A refused call does not log an assignment.
-            expect_lines '^devices: PCI .* is assigned and trusted$' 5
+            expect_lines '^devices: PCI .* is assigned and trusted$' 6
             ;;
         spawn)
             expect_status "$status_success"

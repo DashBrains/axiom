@@ -570,7 +570,7 @@ have is 0.
 | 28 | flags | `u32` | 1 isolated by an IOMMU, 2 coherent |
 | 32 | pinned | `u64` | Bytes pinned, for the group or for this object in the same way |
 | 40 | reserved | `u64` | 0 |
-| 48 + 16 *i* | BAR *i* length, for *i* from 0 to 5 | `u64` | 0 if there is none |
+| 48 + 16 *i* | BAR *i* length, for *i* from 0 to 5 | `u64` | 0 if there is none, or if the boot could not measure it |
 | 56 + 16 *i* | BAR *i* flags | `u32` | 1 memory, 2 I/O, 4 prefetchable |
 | 60 + 16 *i* | reserved | `u32` | 0 |
 

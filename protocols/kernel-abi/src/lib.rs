@@ -626,8 +626,8 @@ pub mod syscall {
     /// root the index counts all functions of the machine, on a device those
     /// of the device. `NotFound` for an index past the last one.
     pub const DEVICE_INFO: u64 = PROVISIONAL + 21;
-    /// `device_assign(root, number)`: takes the device with this number out
-    /// of the list and returns a handle to it with
+    /// `device_assign(root, number)`: gives the device with this number to
+    /// the caller and returns a handle to it with
     /// [`crate::device::RIGHTS`] (the root needs `ADMIN`). The kernel resets
     /// the device meanwhile, see `device_wait`. `NotFound` if there is no such
     /// function, `Busy` if it has an owner, and `Unsupported` if the kernel

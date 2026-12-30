@@ -308,22 +308,6 @@ impl Entry {
             .map_or(DeviceState::Ended, |stage| stage.state())
     }
 
-    /// Whether a program can get the function. One that is stuck has an owner
-    /// and can still be assigned again.
-    fn check_group(&self, scan: pci::Scan) -> Result<(), Refusal<GroupRefusal>> {
-        match self.owner.state() {
-            DeviceState::Free | DeviceState::Stuck => {
-                pci::check_group(&self.survey, scan).map_err(Refusal::Check)
-            }
-            DeviceState::Kernel
-            | DeviceState::Preparing
-            | DeviceState::Ready
-            | DeviceState::Running
-            | DeviceState::Stopping
-            | DeviceState::Ended => Err(Refusal::Owner(OwnerError::Busy)),
-        }
-    }
-
     fn is_due(&self) -> bool {
         matches!(
             &self.owner,
@@ -337,6 +321,49 @@ impl Entry {
     fn shares_group(&self, other: &Self) -> bool {
         let (one, two) = (self.survey.function.address, other.survey.function.address);
         (one.bus, one.device) == (two.bus, two.device)
+    }
+}
+
+impl Registry {
+    /// The functions with the device number of `entry`, and their state: that of
+    /// the first one with an owner.
+    fn group_of(&self, entry: &Entry) -> information::Group {
+        let mut group = information::Group {
+            functions: 0,
+            state: DeviceState::Free,
+        };
+        for member in self
+            .entries
+            .iter()
+            .filter(|other| other.shares_group(entry))
+        {
+            group.functions += 1;
+            if group.state == DeviceState::Free {
+                group.state = member.owner.state();
+            }
+        }
+        group
+    }
+
+    /// Whether a program can get the function. A group that is stuck has an
+    /// owner and can still be assigned again.
+    fn check_group(&self, address: pci::Address) -> Result<(), Refusal<GroupRefusal>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.survey.function.address == address)
+            .ok_or(Refusal::Owner(OwnerError::Unknown))?;
+        match self.group_of(entry).state {
+            DeviceState::Free | DeviceState::Stuck => {
+                pci::check_group(&entry.survey, self.scan).map_err(Refusal::Check)
+            }
+            DeviceState::Kernel
+            | DeviceState::Preparing
+            | DeviceState::Ready
+            | DeviceState::Running
+            | DeviceState::Stopping
+            | DeviceState::Ended => Err(Refusal::Owner(OwnerError::Busy)),
+        }
     }
 }
 
@@ -360,10 +387,10 @@ pub(crate) fn assign(
     let unknown = AssignError::Refused(Refusal::Owner(OwnerError::Unknown));
     let mut registry = PCI.lock();
     let registry = registry.as_mut().ok_or(unknown)?;
-    let entry = find(&mut registry.entries, address).map_err(|_| unknown)?;
-    entry
-        .check_group(registry.scan)
+    registry
+        .check_group(address)
         .map_err(AssignError::Refused)?;
+    let entry = find(&mut registry.entries, address).map_err(|_| unknown)?;
     let reset = DeviceReset::new(&entry.survey)
         .ok_or(AssignError::Refused(Refusal::Check(GroupRefusal::NoReset)))?;
 
@@ -491,20 +518,10 @@ pub(crate) fn state(address: pci::Address, object: ObjectId) -> DeviceState {
 /// group.
 pub(crate) fn describe(index: u32) -> Option<DeviceInfo> {
     let registry = PCI.lock();
-    let entries = &registry.as_ref()?.entries;
-    let entry = entries.get(usize::try_from(index).ok()?)?;
+    let registry = registry.as_ref()?;
+    let entry = registry.entries.get(usize::try_from(index).ok()?)?;
 
-    let mut group = information::Group {
-        functions: 0,
-        state: DeviceState::Free,
-    };
-    for member in entries.iter().filter(|other| other.shares_group(entry)) {
-        group.functions += 1;
-        if group.state == DeviceState::Free {
-            group.state = member.owner.state();
-        }
-    }
-    Some(information::record(&entry.survey, group))
+    Some(information::record(&entry.survey, registry.group_of(entry)))
 }
 
 /// The record of the function that the device `object` has or had, with the
@@ -566,12 +583,10 @@ fn check<R, E>(
 /// Whether the function can be assigned now (test kernels).
 #[cfg(feature = "test-device-reset")]
 pub(crate) fn check_group(address: pci::Address) -> Result<(), Refusal<GroupRefusal>> {
-    let mut registry = PCI.lock();
-    let registry = registry
-        .as_mut()
-        .ok_or(Refusal::Owner(OwnerError::Unknown))?;
-    let entry = find(&mut registry.entries, address).map_err(Refusal::Owner)?;
-    entry.check_group(registry.scan)
+    PCI.lock()
+        .as_ref()
+        .ok_or(Refusal::Owner(OwnerError::Unknown))?
+        .check_group(address)
 }
 
 /// The physical range of whole pages of a BAR, if a program can have them.
