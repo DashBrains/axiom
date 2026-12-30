@@ -82,11 +82,11 @@ indexed() {
     {
         echo 'mkdir /index'
         echo 'write message /shared'
-        for index in {000..699}; do
-            if ((10#$index != 0 && 10#$index % 4 == 0)); then
+        for ((index = 0; index < 700; index++)); do
+            if ((index != 0 && index % 4 == 0)); then
                 echo 'expand_dir /index'
             fi
-            echo "ln /shared /index/name-$index-$filler"
+            printf 'ln /shared /index/name-%03d-%s\n' "$index" "$filler"
         done
         echo "sif /shared links_count $links"
         if [[ "$name" == index-1k ]]; then

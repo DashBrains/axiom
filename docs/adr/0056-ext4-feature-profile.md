@@ -524,7 +524,7 @@ a test pass.
 | Item | Value |
 | --- | --- |
 | Seed | `0x4158494F4D455854`. A variable sets another seed and count for local runs. |
-| Cases | 20,000, a constant. A debug build must need at most 30 seconds on the CI runner, else the number is lowered. It took 8 seconds on an Apple M2 Pro. The CI runner is not measured yet. |
+| Cases | 20,000, a constant. A debug build must need at most 30 seconds on the CI runner, else the number is lowered. It took 8 seconds on an Apple M2 Pro and 10 seconds on the CI runner. |
 | Limits per case | 64 inodes, 256 calls, 1 MiB of data, 4,096 block visits |
 | Watchdog | Ends the process with a failure after 120 seconds and names the case |
 | Changes | A known field set to 0, 1, its limit, one more, or all bits. Random bits. One block copied over another. A shorter device. Three of four cases get correct checksums again if the damaged structure has one, which is a little over half of all cases. |

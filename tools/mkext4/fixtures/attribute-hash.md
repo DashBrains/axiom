@@ -15,18 +15,22 @@ that `debugfs stat` names. A row holds the stored entry hash and the hash of the
 
 | Rows | Observation | Conclusion |
 | --- | --- | --- |
-| `a`, `b` | One name byte and no value give the byte itself | The hash starts at 0 and the prefix does not count |
+| `a`, `b` | One name byte and no value give the byte itself | The hash starts at 0 |
 | `ab`, `ba` | `0x61`, `0x62` give `0xC42`. An OR would give `0xC62`. | Shift left by 5, then XOR the byte |
-| `wrap` | 11 bytes still use all 32 bits | The shift is a rotation |
+| `wrap` | 11 bytes give `0x8BCD8912`. A shift that drops the high bits would give `0x8A45A92B`. | The shift is a rotation |
 | `byte0` to `byte3` | The value byte moves up 8 bits for each position. `0x61` moves up 16 bits. | A value counts as little-endian words. Rotate left by 16, then XOR the word. |
 | `word2`, `value-words` | A second word rotates once more, and missing bytes count as 0 | One rotation for each word |
 | `order` | The same name has the same hash beside another one | Entries do not affect each other |
+
+These rows all use the prefix 1 and ASCII names. Two more steps of the rule rest on rows of the next
+section. `holdout-mixed` and `holdout-system` show that the prefix does not count. `holdout-high-byte`
+shows that a name byte counts without a sign.
 
 Every block hash is 0, also with several entries, so `mkext4` writes 0.
 
 ## Check with other values
 
-The `holdout-` rows played no part in finding the rule. They cover other names, namespaces, a name
-of 34 bytes, values of 1 to 62 bytes, an access list with an empty name, and a name byte above 127.
-The test in `encode.rs` compares all rows with the function in `mkext4`. `tools/ext4-images.sh check`
-lets `e2fsck` judge the hashes in the generated images.
+The other steps do not use the `holdout-` rows, so these rows check them. They cover other names,
+namespaces, a name of 34 bytes, values of 1 to 62 bytes, an access list with an empty name, and a name
+byte above 127. The test in `encode.rs` compares all rows with the function in `mkext4`.
+`tools/ext4-images.sh check` lets `e2fsck` judge the hashes in the generated images.

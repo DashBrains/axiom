@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -63,8 +64,9 @@ fn emits_sparse_image_and_manifest_and_refuses_to_overwrite() {
 fn removes_its_image_when_the_manifest_cannot_be_written() {
     let scratch = Scratch::new();
     let file = scratch.0.join("volume.img");
-    let (output_side, reader) = UnixStream::pair().unwrap();
-    drop(reader);
+    // Dropping the peer is not enough. A child of a parallel test can inherit it.
+    let (output_side, _reader) = UnixStream::pair().unwrap();
+    output_side.shutdown(Shutdown::Write).unwrap();
     let output_fd = OwnedFd::from(output_side);
     let output = Command::new(env!("CARGO_BIN_EXE_mkext4"))
         .args(["empty", "1024"])

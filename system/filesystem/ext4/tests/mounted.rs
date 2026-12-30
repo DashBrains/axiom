@@ -1421,9 +1421,11 @@ fn link_size_boundaries_and_unsupported_block_maps() {
                 bytes[0x28..0x64].fill(b'x');
             }
         });
+        let reads = disk.reads.clone();
         let mut volume = mounted(disk);
         let link = volume.inode(InodeNumber(number)).unwrap();
-        let mut buffer = vec![0; 4097];
+        let before = reads.borrow().offsets.len();
+        let mut buffer = vec![0; 4096];
         let result = volume.read_link(&link, &mut buffer);
         assert_eq!(
             result,
@@ -1433,6 +1435,9 @@ fn link_size_boundaries_and_unsupported_block_maps() {
                 Err(Corruption::Inode(number).into())
             }
         );
+        if !valid {
+            assert_eq!(reads.borrow().offsets.len(), before);
+        }
     }
 
     let mut disk = Disk::new(Set::Tree, BlockSize::KiB4);
@@ -2876,6 +2881,53 @@ fn the_index_root_is_checked_before_another_block_uses_it() {
             Err(Corruption::Directory(block).into())
         );
     }
+}
+
+#[test]
+fn a_shared_extent_block_is_checked_for_each_inode() {
+    let mut disk = extent_fixture();
+    let fields = disk.raw_inode(12)[0x28..0x64].to_vec();
+    disk.edit_inode(13, |inode| {
+        word(inode, 4, 8 * 4096);
+        word(inode, 0x20, 0x80000);
+        inode[0x28..0x64].copy_from_slice(&fields);
+    });
+    let mut volume = mounted(disk);
+    let mut bytes = [0; 1];
+    let offset = 2 * 4096;
+
+    let owner = volume.inode(InodeNumber(12)).unwrap();
+    let at = ReadAt {
+        file: &owner,
+        offset,
+    };
+    assert_eq!(volume.read(at, &mut bytes), Ok(1));
+    let other = volume.inode(InodeNumber(13)).unwrap();
+    let at = ReadAt {
+        file: &other,
+        offset,
+    };
+    assert_eq!(
+        volume.read(at, &mut bytes),
+        Err(Corruption::Extent(2000).into())
+    );
+}
+
+#[test]
+fn a_shared_inode_bitmap_is_checked_for_each_group() {
+    let mut disk = Disk::new(Set::Groups, BlockSize::KiB4);
+    let shared = le32(&disk.descriptor(0), 4);
+    disk.edit_descriptor(1, |desc| {
+        word(desc, 4, shared);
+        desc[0x1a] ^= 1;
+    });
+    let mut volume = mounted(disk);
+
+    assert!(volume.inode(InodeNumber(11)).is_ok());
+    assert_eq!(
+        volume.inode(InodeNumber(129)),
+        Err(Corruption::InodeBitmap(u64::from(shared)).into())
+    );
 }
 
 #[test]

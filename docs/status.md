@@ -18,9 +18,9 @@ record's plan. No service uses the library yet.
 - `tools/ext4-images.sh make` builds these files. Two builds gave the same
   bytes. The recipe is in `tools/mkext4/fixtures/`, and `tools/ci.sh checks`
   now runs ShellCheck on it.
-- `tests/fuzz.rs` with `tests/support/` runs 20,000 damaged volumes with a
-  fixed seed. 13,693 of them mounted, 11,949 got past a directory block, and
-  10,597 read file data. There was no panic, no read outside the device, and
+- `tests/fuzz.rs` with `tests/support/` runs 20,000 volumes with a fixed
+  seed, all but the first damaged. Of the damaged ones, 13,692 mounted, 11,948
+  got past a directory block, and 10,596 read file data. There was no panic, no read outside the device, and
   no call above its budget.
 - `tests/mounted.rs` breaks single rules, repeats every device read with a
   failure, and covers extents of several blocks.
@@ -42,9 +42,9 @@ Verification on an Apple M2 Pro:
 
 - `tools/ci.sh ext4` exited 0. It checked 18 generated images with e2fsprogs
   1.47.0 and the hashes of the committed volumes.
-- All tests of `ext4` and `mkext4` passed on the final code, with 20,000 fuzz
-  cases. The seeds 1, 2 and 3 passed before the last change to
-  `tests/support/fuzz_disk.rs`, which changes one case.
+- All tests of `ext4` and `mkext4` passed, with 20,000 fuzz cases for the
+  fixed seed and for each of the seeds 1, 2 and 3.
+- `tools/ext4-images.sh make` built all 42 committed files again byte for byte.
 - Of 249 deliberate changes to the reader's rules, 239 made a test fail. The
   other ten do not change behavior, judged by reading the code.
 - `cargo clippy --locked -p ext4 -p mkext4 --all-targets -- -D warnings`,

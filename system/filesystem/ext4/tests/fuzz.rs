@@ -450,6 +450,14 @@ fn seeded_ext4_mutations_stay_bounded() {
             );
             resume_unwind(panic)
         });
+        // Case 0 is undamaged, so it shows nothing about the others.
+        if case == 0 {
+            assert!(result.mounted && result.directory && result.extent);
+            continue;
+        }
+        if matches!(case, 1 | 2) {
+            assert!(result.repaired, "case {case} found nothing to damage");
+        }
         counts.0 += usize::from(result.mounted);
         counts.1 += usize::from(result.directory);
         counts.2 += usize::from(result.extent);
@@ -459,7 +467,8 @@ fn seeded_ext4_mutations_stay_bounded() {
     done.send(()).unwrap();
     watchdog.join().unwrap();
     println!(
-        "ext4 fuzz seed {seed:#018x}, {limit} cases, {} mounted, {} passed a directory, {} passed a file extent, {} repaired, {:.3}s",
+        "ext4 fuzz seed {seed:#018x}, {} damaged cases, {} mounted, {} passed a directory, {} passed a file extent, {} repaired, {:.3}s",
+        limit - 1,
         counts.0,
         counts.1,
         counts.2,
@@ -467,7 +476,7 @@ fn seeded_ext4_mutations_stay_bounded() {
         start.elapsed().as_secs_f64()
     );
     assert!(
-        counts.0 > 0 && counts.1 > 0 && counts.2 > 0,
+        limit < 100 || (counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0),
         "seed {seed:#x}, corpus did not reach the reader"
     );
 }

@@ -401,6 +401,9 @@ impl<'a> Overlay<'a> {
     fn repair(&mut self, region: Region, block: &mut [u8]) -> bool {
         match region.structure {
             Structure::Super => {
+                if self.base.checksums.seed().is_none() {
+                    return false;
+                }
                 let Some(bytes) = block[region.offset..].first_chunk_mut::<1024>() else {
                     return false;
                 };

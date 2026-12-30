@@ -44,9 +44,9 @@ fn hex(text: &str) -> Vec<u8> {
     if text == "-" {
         return Vec::new();
     }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
+    let (digits, odd) = text.as_bytes().as_chunks::<2>();
+    assert!(odd.is_empty(), "odd hex length {text}");
+    digits
         .iter()
         .map(|digits| {
             let raw = str::from_utf8(digits).unwrap_or_else(|_| panic!("invalid hex {text}"));
@@ -123,10 +123,9 @@ struct Expected {
 impl Expected {
     fn parse(list: &str) -> Self {
         let mut expected = Self::default();
-        for row in list.lines() {
+        for row in list.lines().skip(1) {
             let fields: Vec<_> = row.split_whitespace().collect();
             match fields.as_slice() {
-                ["mount", "clean"] => {}
                 [
                     "inode",
                     number,
@@ -203,19 +202,18 @@ impl Expected {
                     );
                 }
                 ["unsupported", ino, "verity"] => {
-                    expected
-                        .unsupported
-                        .insert(num(ino), Unsupported::InodeFlags(0x10_0000));
+                    let error = Unsupported::InodeFlags(0x10_0000);
+                    assert!(expected.unsupported.insert(num(ino), error).is_none());
                 }
                 ["unsupported", ino, "block-map"] => {
-                    expected
-                        .unsupported
-                        .insert(num(ino), Unsupported::BlockMapped);
+                    let error = Unsupported::BlockMapped;
+                    assert!(expected.unsupported.insert(num(ino), error).is_none());
                 }
                 _ => panic!("invalid fixture manifest row {row}"),
             }
         }
 
+        expected.check_references();
         for (&ino, (meta, _)) in &mut expected.metadata {
             if expected.unsupported.get(&ino) == Some(&Unsupported::InodeFlags(0x10_0000)) {
                 meta.access_list = AccessList::Unknown;
@@ -231,6 +229,36 @@ impl Expected {
         }
 
         expected
+    }
+
+    /// Refuses rows that no `inode` row covers, which `verify` would skip.
+    fn check_references(&self) {
+        let is = |number: &u32, wanted: Kind| {
+            let (meta, _) = self
+                .metadata
+                .get(number)
+                .unwrap_or_else(|| panic!("no inode row for {number}"));
+            assert_eq!(meta.kind, wanted, "inode {number}");
+        };
+
+        for (parent, entries) in &self.directories {
+            is(parent, Kind::Directory);
+            for (child, kind, _) in entries {
+                is(&child.0, *kind);
+            }
+        }
+        for number in self.contents.keys().chain(self.unsupported.keys()) {
+            is(number, Kind::File);
+        }
+        for number in self.links.keys() {
+            is(number, Kind::Symlink);
+        }
+        for number in self.attributes.keys() {
+            assert!(
+                self.metadata.contains_key(number),
+                "no inode row for {number}"
+            );
+        }
     }
 
     fn verify(&self, volume: &mut Volume<&Sparse>) {
@@ -440,7 +468,11 @@ fn e2fsprogs_fixtures_match_their_independent_manifests() {
     for &(name, _) in FIXTURES {
         let disk = fixture(name);
         let list = fs::read_to_string(images_dir().join(format!("{name}.list"))).unwrap();
-        match list.lines().next() {
+        let mount = list.lines().next();
+        if mount != Some("mount clean") {
+            assert_eq!(list.lines().count(), 1, "{name}");
+        }
+        match mount {
             Some("mount clean") => {
                 println!("checking {name}");
                 let mut volume =

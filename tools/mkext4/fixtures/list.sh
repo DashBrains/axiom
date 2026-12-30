@@ -49,7 +49,7 @@ list_inode() {
         }
     ' <<<"$stat")" || fail "unreadable stat for $image inode $number"$'\n'"$stat"
     printf 'inode %s %s\n' "$number" "$fields"
-    local kind flags
+    local kind flags target
     read -r kind _ _ _ _ _ _ flags _ <<<"$fields"
 
     if [[ "$kind" == regular ]] && ((flags & 0x100000)); then
@@ -60,11 +60,13 @@ list_inode() {
     elif [[ "$kind" == regular || "$kind" == symlink ]]; then
         if [[ "$kind" == symlink ]] && ((! (flags & 0x80000))); then
             output="$(awk -F '"' '/^Fast link dest:/ { print $2; found = 1 } END { exit !found }' <<<"$stat")"
-            printf 'link %s %s\n' "$number" "$(printf '%s' "$output" | hex_bytes)"
+            target="$(printf '%s' "$output" | hex_bytes)"
+            printf 'link %s %s\n' "$number" "$target"
         else
             debugfs_read "dump <$number> content.dump" "$image"
             if [[ "$kind" == symlink ]]; then
-                printf 'link %s %s\n' "$number" "$(hex_bytes <content.dump)"
+                target="$(hex_bytes <content.dump)"
+                printf 'link %s %s\n' "$number" "$target"
             else
                 od -Ad -v -tx1 content.dump | awk -v n="$number" '
                     NF > 1 {
