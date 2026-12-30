@@ -1295,27 +1295,63 @@ mod tests {
         assert_eq!(syscall::STATUS_OK, 0);
     }
 
-    /// Reads the numbers from the source, so that a new constant cannot be
-    /// missing here.
+    /// Reads every constant from the source and fails if it cannot read a value,
+    /// so no number is missing here, however it is written.
     #[test]
     fn no_call_gets_the_number_of_another_or_of_a_retired_one() {
         /// `channel_wait`, which `object_wait` has replaced.
         const RETIRED: [u64; 1] = [73];
-        let sources = [include_str!("lib.rs"), include_str!("arch/x86_64.rs")];
-        let mut numbers: Vec<u64> = sources
-            .iter()
-            .flat_map(|source| source.split(&[';', '{', '}']))
-            .filter_map(|item| {
-                let (declaration, value) = item.rsplit_once('=')?;
-                let offset = value.trim().trim_start_matches("syscall::");
-                let offset = offset.strip_prefix("PROVISIONAL")?;
-                assert!(declaration.trim_end().ends_with(": u64"), "{item}");
-                match offset.trim().strip_prefix('+') {
-                    Some(offset) => offset.trim().parse().ok(),
-                    None => Some(0),
+        /// Constants beside the calls that are not the number of one.
+        const OTHERS: [&str; 7] = [
+            "PROVISIONAL",
+            "MAX_RANDOM",
+            "MAX_WRITE_LEN",
+            "STATUS_OK",
+            "COMPONENT_X87",
+            "COMPONENT_SSE",
+            "COMPONENTS",
+        ];
+
+        // Every line of the module is a constant or a comment.
+        let (_, module) = include_str!("lib.rs")
+            .split_once("\npub mod syscall {\n")
+            .expect("the module");
+        let (module, _) = module.split_once("\n}\n").expect("its end");
+        // An architecture has its calls beside its records.
+        assert_eq!(include_str!("arch.rs").matches("mod ").count(), 1);
+        let architecture = include_str!("arch/x86_64.rs").lines().filter(|line| {
+            line.contains("const ") && !line.contains("const fn ") && !line.contains("<const ")
+        });
+
+        let mut numbers: Vec<u64> = module
+            .lines()
+            .chain(architecture)
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .filter_map(|line| {
+                let read = || {
+                    let (_, constant) = line.split_once("const ")?;
+                    let (name, constant) = constant.split_once(": ")?;
+                    let (kind, value) = constant.split_once(" = ")?;
+                    Some((name, kind, value.strip_suffix(';')?))
+                };
+                let (name, kind, value) = read().unwrap_or_else(|| panic!("no constant: {line}"));
+                // The number of a call has 64 bits.
+                if matches!(kind, "u8" | "u16" | "u32" | "usize" | "()") || OTHERS.contains(&name) {
+                    return None;
                 }
+
+                let value = value.trim_start_matches("syscall::");
+                let number = match value.strip_prefix("PROVISIONAL") {
+                    Some("") => Some(syscall::PROVISIONAL),
+                    Some(offset) => offset
+                        .strip_prefix(" + ")
+                        .and_then(|offset| offset.parse::<u64>().ok())
+                        .map(|offset| syscall::PROVISIONAL + offset),
+                    None => value.parse().ok(),
+                };
+                Some(number.unwrap_or_else(|| panic!("no number that this test can read: {line}")))
             })
-            .map(|offset| syscall::PROVISIONAL + offset)
             .collect();
         numbers.sort_unstable();
 
@@ -1323,9 +1359,8 @@ mod tests {
         for retired in RETIRED {
             assert!(!numbers.contains(&retired), "{retired} is used again");
         }
-        // The search has found every constant.
-        assert_eq!(numbers.len(), 28);
-        assert_eq!(numbers.first(), Some(&syscall::PROVISIONAL));
+        assert_eq!(numbers.len(), 57);
+        assert_eq!(numbers.first(), Some(&syscall::WRITE));
         assert_eq!(numbers.last(), Some(&syscall::OBJECT_WAIT));
     }
 

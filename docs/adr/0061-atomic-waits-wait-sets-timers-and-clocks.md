@@ -11,7 +11,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 
 | Part | State |
 | --- | --- |
-| Clocks 1 and 2, `clock_read`, `clock_info`, the offset with its range, and the deadlines of `channel_call`, `channel_wait`, `thread_wait`, and `device_wait` | Decided here and built, with the numbers 97 and 98 in ABI version 1.9. The runtime makes deadlines. |
+| Clocks 1 and 2, `clock_read`, `clock_info`, the offset with its range, and the deadlines of `channel_call`, `thread_wait`, and `device_wait` | Decided here and built, with the numbers 97 and 98 in ABI version 1.9. The runtime makes deadlines. |
 | [Waiting for a word](#waiting-for-a-word) | Decided here and built, with the numbers 99 and 100 in ABI version 1.10. The runtime has the two calls as functions. |
 | [Runtime locks and detached threads](#the-runtime) | Built. The heap and thread results use the mutex, and the shared address-space handle uses the one-time cell. |
 | `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
@@ -275,8 +275,10 @@ waits for room on one channel and for something on another object at once. No pr
 needs that.
 
 **Settled of a process has one definition in the kernel.** Today a process has settled once its last
-thread has stopped, and the hold that says so also takes its rights from its channel ends and wakes
-everyone. When that work is [split](#when-a-process-ends), only this definition changes.
+thread has stopped. The hold that says so also takes its rights from every end of a new channel in
+its handle table and wakes everyone. Ends in a queue that nobody can read any more go later. The ends
+of old channels, the other handles, and the memory go in the teardown, after the last handle to the
+process. When that work is [split](#when-a-process-ends), only this definition changes.
 
 The network device is polled. Until its driver leaves the kernel, it has the condition readable in a
 set. Each round looks at it once, and the thread parks until the next tick at most.
@@ -576,7 +578,8 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
   `Revoked`, `WrongKind`, `AccessDenied`. `Revoked` comes with ADR 0049.
 - A `u32` argument does not fit 32 bits: `InvalidArgument`.
 - For `object_wait` and for the handle in a `SetEntry`, only a stale or dead handle comes first.
-  Then the rows below apply in their order, because the kind and the right depend on the conditions.
+  Then the rows below apply in their order, because the conditions decide which right is needed and
+  whether the kind supports them.
 - A record or an array is outside the range, not mapped, or without the access: `InvalidArgument`.
   One of its pages cannot be supplied: `PageUnavailable`.
 

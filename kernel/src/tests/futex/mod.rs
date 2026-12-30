@@ -632,6 +632,7 @@ fn program(c: &mut Checks) {
         ("two threads of a program take turns at a word", "turns"),
         ("a wake reaches all of them", "everyone"),
         ("a word at two addresses, and its deadline", "scopes"),
+        ("the conditions of a channel", "conditions"),
     ] {
         c.check(name)
             .equals(program.ask(job), Ok(String::from("ok")));

@@ -597,7 +597,14 @@ fn object_waits(
     p.close(device).expect("close");
 
     let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    let held = Hooked::on(&HOLD);
     let device = assign(p, list, number).expect("device_assign");
+    sibling.post(syscall::OBJECT_WAIT, settled_args(device, FOREVER));
+    assert!(waits_in(sibling.slot, is_device_wait), "object_wait waits");
+    drop(held);
+    assert!(settles(|| sibling.is_done()), "it wakes");
+    c.check("a device that gets stuck ends object_wait")
+        .equals(sibling.finish(), settled);
     let stuck = wait(p, device, FOREVER);
     c.check("a device that is stuck has settled too").equals(
         (stuck, p.call(syscall::OBJECT_WAIT, settled_args(device, 0))),

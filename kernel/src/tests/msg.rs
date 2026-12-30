@@ -527,7 +527,25 @@ mod positive {
             .equals(poll(&mut b, right, EVERY), holds(EVERY));
         b.close(right).expect("close");
 
-        for asked in [WRITABLE, CLOSED] {
+        let (left, right) = connect(&mut a, &mut b);
+        let writer = a.duplicate(left, WRITE).expect("keep writer");
+        let (transit, inbox) = pair(&mut a, 1, 1);
+        send(&mut a, transit, b"", &[moving(left, READ)]).expect("queue the reader");
+        let ended = woken_by(&mut b, (right, CLOSED), || {
+            a.close(inbox).expect("discard the queue");
+        });
+        c.check("a queue that is discarded with the reader in it ends a wait")
+            .equals(ended, holds(CLOSED));
+        for end in [writer, transit] {
+            a.close(end).expect("close");
+        }
+        b.close(right).expect("close");
+
+        for (asked, found) in [
+            (WRITABLE, WRITABLE),
+            (CLOSED, CLOSED),
+            (READABLE | CLOSED, CLOSED),
+        ] {
             let (left, right) = connect(&mut a, &mut b);
             let writer = a.duplicate(left, WRITE).expect("keep writer");
             for _ in 0..QUEUE_MESSAGES {
@@ -536,8 +554,8 @@ mod positive {
             let ended = woken_by(&mut b, (right, asked), || {
                 a.close(left).expect("close the reader");
             });
-            c.check("the loss of the reader alone ends a wait for one condition")
-                .equals(ended, holds(asked));
+            c.check("the loss of the reader alone ends a wait for one of its conditions")
+                .equals(ended, holds(found));
             a.close(writer).expect("close the writer");
             b.close(right).expect("close");
         }
@@ -638,6 +656,16 @@ mod positive {
         clock::advance_to(clock::ticks() + FAR);
         c.check("and is over then")
             .equals(finish_woken(&mut b), Err(AxiomError::TimedOut));
+
+        let args = wait_args(right, Conditions::READABLE, deadline_in(FAR));
+        b.post(syscall::OBJECT_WAIT, args);
+        park(&b);
+        // The deadline passes after the message has come and before the thread
+        // looks again.
+        crate::tests::hooks::arm(1, || clock::advance_to(clock::ticks() + FAR));
+        send(&mut a, left, b"x", &[]).expect("a message");
+        c.check("a message that comes with the deadline wins over it")
+            .equals(finish_woken(&mut b), holds(Conditions::READABLE));
     }
 
     fn fault_wakes_send(c: &mut Checks) {
