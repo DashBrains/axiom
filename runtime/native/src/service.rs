@@ -69,7 +69,7 @@ pub struct ServiceCall<'a, 'transfer> {
     pub timeout: u64,
 }
 
-/// Creates a pair for service messages, including stream messages.
+/// Creates a pair for the requests and replies of a service.
 ///
 /// # Errors
 ///
@@ -78,6 +78,16 @@ pub fn service_channel() -> Result<(OwnedHandle, OwnedHandle), AxiomError> {
     let bytes = u32::try_from(MAX_BYTES).map_err(|_| AxiomError::InvalidArgument)?;
     let handles = u32::try_from(MAX_HANDLES).map_err(|_| AxiomError::InvalidArgument)?;
     channel_create(bytes, handles)
+}
+
+/// Creates a pair for stream messages, which carry no handles.
+///
+/// # Errors
+///
+/// Returns the channel allocation error.
+pub fn stream_channel() -> Result<(OwnedHandle, OwnedHandle), AxiomError> {
+    let bytes = u32::try_from(MAX_BYTES).map_err(|_| AxiomError::InvalidArgument)?;
+    channel_create(bytes, 0)
 }
 
 /// Allocates a client channel with the service protocol's envelope and

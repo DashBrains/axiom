@@ -25,8 +25,9 @@
 //! - **Message memory:** while no memory is left for messages, a transfer
 //!   waits, and then arrives whole.
 //! - **Bad channels:** an `OPEN` carrying a directory, a channel without
-//!   READ, one too small for a stream message, or one whose other end has
-//!   no reader is refused, and the service keeps running.
+//!   READ, one too small for a stream message, one that can carry a handle,
+//!   or one whose other end has no reader is refused, and the service keeps
+//!   running.
 //! - **Leaks:** every count returns to its baseline once the service
 //!   stops.
 
@@ -50,7 +51,7 @@ use crate::tests::counts;
 use crate::tests::msg::{copying, create_pair, moving};
 use crate::tests::netclient::{
     Destination, PATIENCE, PEER, RW, connected, connections, encode, idle, open, read_close,
-    read_data, reply, send_data, status, wait_configured,
+    read_data, reply, send_data, status, stream_channel, wait_configured,
 };
 use crate::tests::proxy::Proxy;
 use crate::tests::service_ipc::{await_handle_count, handle_count};
@@ -296,7 +297,7 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
     c.check("an OPEN with a directory is refused")
         .equals(reply(p, ch).map(status), refused);
 
-    let (mine, theirs) = p.service_channel().expect("channel");
+    let (mine, theirs) = stream_channel(p);
     p.send_native(ch, &request, &[moving(theirs, Rights::WRITE)])
         .expect("send a channel without READ");
     c.check("an OPEN with a channel without READ is refused, and closed")
@@ -306,7 +307,7 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
         );
 
     let largest = u32::try_from(net_protocol::MAX_MESSAGE).expect("a message size");
-    let (mine, theirs) = create_pair(p, largest - 1, 4).expect("small channel");
+    let (mine, theirs) = create_pair(p, largest - 1, 0).expect("small channel");
     p.send_native(ch, &request, &[moving(theirs, RW)])
         .expect("send a small channel");
     c.check("an OPEN with a channel one byte too small for a stream is refused, and closed")
@@ -315,7 +316,18 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
             (refused, true),
         );
 
-    let (mine, theirs) = p.service_channel().expect("channel");
+    // In the queue of such a stream a client could leave its own control end,
+    // which would then never close.
+    let (mine, theirs) = create_pair(p, largest, 1).expect("channel for a handle");
+    p.send_native(ch, &request, &[moving(theirs, RW)])
+        .expect("send a channel for handles");
+    c.check("an OPEN with a channel that can carry a handle is refused, and closed")
+        .equals(
+            (reply(p, ch).map(status), reply_closed(p, mine)),
+            (refused, true),
+        );
+
+    let (mine, theirs) = stream_channel(p);
     let writer = p.duplicate(mine, Rights::WRITE).expect("keep a writer");
     p.close(mine).expect("close the only reader");
     let opened = connections(p, ch).counters.opened;
@@ -391,7 +403,7 @@ fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
         port: ECHO,
         timeout: TIMEOUT,
     });
-    let (mine, theirs) = p.service_channel().expect("channel");
+    let (mine, theirs) = stream_channel(p);
     p.send_native(control, &request, &[moving(theirs, Rights::READ)])
         .expect("open");
     let open = reply(p, control).expect("open reply");
@@ -479,7 +491,7 @@ fn both_ends(c: &mut Checks, p: &mut Proxy, session: Session) {
         control,
         ..
     } = Visitor::new();
-    let (one, other) = gone.service_channel().expect("channel");
+    let (one, other) = stream_channel(&mut gone);
     let opened = [one, other].map(|end| {
         send_open(&mut gone, control, (end, ECHO));
         open_status(&mut gone, control)
@@ -511,7 +523,7 @@ fn two_services(c: &mut Checks, p: &mut Proxy, session: Session) {
         control,
         entries,
     } = Visitor::new();
-    let (one, other) = gone.service_channel().expect("channel");
+    let (one, other) = stream_channel(&mut gone);
     send_open(&mut gone, control, (one, ZERO_WINDOW));
     let opened = open_status(&mut gone, control);
     let hello = Hello::new(net_protocol::Version {

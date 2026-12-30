@@ -1289,9 +1289,11 @@ host tests check N7.
     dropped, the channel can close without one.
   - A connection belongs to the client whose `OPEN` made it. When that
     client's control channel ends for any reason, its streams are aborted
-    before its place can be given out again. A stream is never the far end
-    of a control channel. So a program that is gone keeps no connection,
-    whoever holds the ends of its channels.
+    before its place can be given out again. If a request is in progress,
+    this happens once it is answered. A stream is a channel for zero
+    handles, so no control end can wait in its queue or be a stream itself
+    while its client owns one. So a program that is gone keeps no connection
+    unless another program holds its control end.
   - Lack of memory for a message is not a lost client. The data and the
     `CLOSE` stay with the service, which tries again on the next tick.
   - The client sends shutdown at most once and sends no data afterward.

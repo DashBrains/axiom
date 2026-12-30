@@ -270,7 +270,7 @@ fn resolve(control: &OwnedHandle, name: &str) -> Result<ResolveReply, Failure> {
 
 /// Opens a connection and owns its handle until the service accepts it.
 fn open(control: &OwnedHandle, address: [u8; 4], port: u16) -> Result<OwnedHandle, Failure> {
-    let (mine, mut theirs) = user_runtime::service_channel().map_err(Failure::Service)?;
+    let (mine, mut theirs) = user_runtime::stream_channel().map_err(Failure::Service)?;
     let request = Request::Open {
         to: address,
         port,

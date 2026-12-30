@@ -32,7 +32,6 @@ use net_protocol::{
 };
 use net_stack::{SendError, Sent, tcp};
 use user_runtime::abi::AxiomError;
-use user_runtime::abi::channel::MAX_HANDLES;
 use user_runtime::{OwnedHandle, channel_receive, channel_send};
 
 use super::{Activity, Service, ignore_failure};
@@ -491,12 +490,11 @@ impl Service {
     /// Reads one message the client sent on the connection's channel.
     pub(super) fn read_connection(&mut self, id: SlotId, now: u64) {
         let mut message = [0u8; MAX_MESSAGE];
-        let mut handles = [const { None }; MAX_HANDLES];
         let connection = &mut self.connections[id];
         let Some(channel) = connection.channel.as_ref() else {
             return;
         };
-        let received = match channel_receive(channel, &mut message, &mut handles) {
+        let received = match channel_receive(channel, &mut message, &mut []) {
             Ok(received) => received,
             Err(AxiomError::Busy) => return,
             Err(_) => {
@@ -504,7 +502,6 @@ impl Service {
                 return;
             }
         };
-        drop(handles);
 
         let bytes = message.get(..received.bytes).unwrap_or(&[]);
         match stream::Message::from_client(bytes, received.handles, connection.input) {

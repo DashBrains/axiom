@@ -784,9 +784,21 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
 /// carries that reply: a status with a full ARP table.
 fn largest_reply(c: &mut Checks, p: &mut Proxy, session: Session) {
     let Session { entry, ch, .. } = session;
+    let limit = u32::try_from(StatusReply::MAX_SIZE).expect("a message size");
+    let (near, far) = create_pair(p, limit, 1).expect("exact channel");
+    let hello = Hello::new(VERSION);
+    p.send_native(entry, &hello.encode(), &[moving(far, RW)])
+        .expect("HELLO");
+    let accepted = crate::tests::netclient::receive_hello(p, near, hello);
+
+    // Old entries leave the table with time, so the loop looks at the length
+    // of the reply itself.
     let mut host = 20;
-    while status(p, ch).arp.iter().any(Option::is_none) {
-        assert!(host < 60, "the ARP table never filled");
+    let largest = loop {
+        let length = ask(p, near, &encode(&Request::Status)).map(|bytes| bytes.len());
+        if host == 60 || length.is_err() || length == Ok(StatusReply::MAX_SIZE) {
+            break length;
+        }
         let request = Request::Ping {
             to: [10, 0, 2, host],
             seq: 24,
@@ -795,15 +807,7 @@ fn largest_reply(c: &mut Checks, p: &mut Proxy, session: Session) {
         };
         ask(p, ch, &encode(&request)).expect("a ping that times out");
         host += 1;
-    }
-
-    let limit = u32::try_from(StatusReply::MAX_SIZE).expect("a message size");
-    let (near, far) = create_pair(p, limit, 1).expect("exact channel");
-    let hello = Hello::new(VERSION);
-    p.send_native(entry, &hello.encode(), &[moving(far, RW)])
-        .expect("HELLO");
-    let accepted = crate::tests::netclient::receive_hello(p, near, hello);
-    let largest = ask(p, near, &encode(&Request::Status)).map(|bytes| bytes.len());
+    };
     c.check("a channel of exactly the largest reply is accepted, and carries it")
         .equals(
             (accepted.map(|reply| reply.accepted()), largest),

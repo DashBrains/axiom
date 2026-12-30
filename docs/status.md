@@ -20,7 +20,7 @@ with exit status 1 when it has no connect grant.
   peer loss, and continued service for other clients. The typed `wc`
   test verifies a kernel-assigned request ID and an unknown outcome
   without a repeat. The `services` case checks 70 conditions, `netd`
-  checks 55, and `tcp` checks 36. The 49 `ipc` and 34 `shm` checks still
+  checks 55, and `tcp` checks 37. The 49 `ipc` and 34 `shm` checks still
   pass.
 - The README, security policy, design, development notes, architecture,
   invariants, and ADRs 0043 and 0046 describe the current behavior.
@@ -70,11 +70,11 @@ hook at request commit. The TCP fixture grants `TRANSFER` for its invalid
 
 A program that has ended keeps no TCP connection. A stream belongs to the
 client whose `OPEN` made it, and `netd` aborts it when that client's control
-channel ends. `netd` also refuses a stream that is the far end of a control
-channel, because two clients could otherwise keep each other. `fetch` now
-keeps its control channel as long as the stream. The protocol version stays
-2.0. A client built for the old channels cannot reach the service, because
-the kernel refuses its `send` on the new connect channel.
+channel ends. A stream must be a channel for zero handles. Otherwise a program
+could leave its control end in the queue of a stream, or two clients could keep
+each other. `fetch` now keeps its control channel as long as the stream. The
+protocol version stays 2.0. A client built for the old channels cannot reach
+the service, because the kernel refuses its `send` on the new connect channel.
 
 - `netd`, `fetch`, and `nc` keep their data and try again when no memory is
   left for a message. Before, `netd` aborted the connection.
@@ -83,7 +83,8 @@ the kernel refuses its `send` on the new connect channel.
   `protocols/word-count/src/tally.rs` holds the loop, with host tests for an
   offset that moves back and a file that grows.
 - `services` and `netd` test HELLO with a channel one byte below the largest
-  reply and exactly at it. `tcp` tests an `OPEN` with a 255-byte channel.
+  reply and exactly at it. `tcp` tests an `OPEN` with a 255-byte channel and
+  with one for a handle.
 - The `netd` check of a client that does not read waits until the service
   has closed its end, where it waited 20 ticks before. The two checks of a
   kept writer put a request in the queue first. The refusals of small
@@ -105,6 +106,9 @@ Checks for these changes, on the same host:
 - `tools/build-image.sh --release` and
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
   passed.
+- After the rule on zero handles, `tools/test-serial.sh` passed `tcp netd
+  services route http https` in debug and `--release tcp netd services`.
+  Without that rule the new `tcp` check fails.
 - Ten mutations failed the intended checks and were reverted. Nine change the
   services or clients and fail a guest case. One removes the byte bound in
   `tally.rs` and fails two host tests.

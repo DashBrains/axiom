@@ -144,10 +144,14 @@ client can take the place of that one. This is so for a client that closes the
 channel, one that ends, and one the service disconnects because it broke
 the protocol or did not read its replies. A connection whose stream has
 already ended is finished by TCP alone. The service refuses an `OPEN` with
-`BadRequest` if the stream has room for less than 256 bytes, if its other
-end has no reader, or if it is the client's end of a control channel. The
-kernel's `call` is unavailable on streams because stream messages carry no
-request id.
+`BadRequest` if the stream has room for less than 256 bytes, if it can carry
+handles, or if its other end has no reader. A client creates it with
+`channel_create(256, 0)`. The kernel's `call` is unavailable on streams because
+stream messages carry no request id.
+
+The service notices the end of a control channel when it next reads it. While an
+`OPEN` or another request is in progress, that is when the request is answered,
+within its timeout.
 
 ### Outcomes and refusal
 

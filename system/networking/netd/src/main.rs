@@ -49,8 +49,7 @@ use net_stack::{
 use user_runtime::abi::channel::{FOREVER, MAX_HANDLES, MAX_WAIT};
 use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights};
 use user_runtime::{
-    MessageTransfer, OwnedHandle, Received, Start, Static, accept_service, channel_receive,
-    channel_send,
+    OwnedHandle, Received, Start, Static, accept_service, channel_receive, channel_send,
 };
 
 use connections::{Connections, SlotId, Xorshift};
@@ -827,7 +826,7 @@ impl Service {
                 let [slot] = message.handles else {
                     return;
                 };
-                let Some(received) = slot.take().filter(|received| self.is_stream(received)) else {
+                let Some(received) = slot.take().filter(Self::is_stream) else {
                     self.reply(index, &OpenReply::failed(Status::BadRequest));
                     return;
                 };
@@ -847,9 +846,8 @@ impl Service {
     }
 
     /// Whether an `OPEN` can use `received` as its stream: a channel both
-    /// sides can use, with room for every stream message, that is not the
-    /// far end of a client's control channel.
-    fn is_stream(&self, received: &Received) -> bool {
+    /// sides can use, with room for every stream message and for no handles.
+    fn is_stream(received: &Received) -> bool {
         let needed = Rights::READ | Rights::WRITE;
         if received.kind() != Some(ObjectKind::Channel)
             || !received
@@ -861,25 +859,10 @@ impl Service {
         let Ok(info) = received.handle.info() else {
             return false;
         };
-        if (info.max_bytes as usize) < MAX_MESSAGE || info.peer_has_no_reader {
-            return false;
-        }
 
-        // An end that carries no handles cannot have sent an OPEN.
-        info.max_handles == 0 || !self.is_control_end(&received.handle)
-    }
-
-    /// Whether `end` is the far end of a client's control channel. As a
-    /// stream it would keep that client here, and two clients whose ends
-    /// are each other's streams would never end.
-    fn is_control_end(&self, end: &OwnedHandle) -> bool {
-        self.clients.iter().flatten().any(|client| {
-            // The kernel refuses a message that carries its own destination
-            // before it looks at the rights. It always refuses the copy of
-            // a reader, so this never sends anything.
-            let probe = MessageTransfer::Copy(&client.endpoint, Rights::READ);
-            channel_send(end, &[], &mut [probe]) == Err(AxiomError::InvalidArgument)
-        })
+        // A client could leave its own control end in the queue of a stream,
+        // or make that of another client a stream. Neither would ever end.
+        info.max_handles == 0 && info.max_bytes as usize >= MAX_MESSAGE && !info.peer_has_no_reader
     }
 
     /// Starts a lookup; the reply now if it is answered or refused at once.

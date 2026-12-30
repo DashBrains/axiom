@@ -70,9 +70,9 @@ tagged! {
         name: 1, MAX_NAME
     };
     /// Opens one TCP connection. Carries the service's end of a channel
-    /// with READ and WRITE and room for [`MAX_MESSAGE`] bytes, whose other
-    /// end has a reader and is not a control channel's. The connection ends
-    /// with the control channel. A repeat can open a second connection.
+    /// with READ and WRITE, and room for [`MAX_MESSAGE`] bytes and no
+    /// handles, whose other end has a reader. The connection ends with the
+    /// control channel. A repeat can open a second connection.
     OPEN = 6, 1 => Open {
         to: [u8; 4], port: u16 => |port| port != 0, timeout: u16 => valid_timeout
     };

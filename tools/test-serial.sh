@@ -1567,8 +1567,8 @@ check_case() {
             ;;
         tcp)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*tcp: .* ok$' 36
-            expect_lines '^test tcp: 36 checks passed$' 1
+            expect_lines '^(axiom[$>] )*tcp: .* ok$' 37
+            expect_lines '^test tcp: 37 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             # The peer's side of every connection.
             expect_peer_lines 'tcp syn to 7 from [0-9]+ -> syn-ack \(guest mss 1460\)' 9

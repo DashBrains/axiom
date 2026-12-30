@@ -15,6 +15,8 @@ use net_protocol::{
 };
 
 use crate::scheduler::{self, clock};
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+use crate::tests::msg::create_pair;
 use crate::tests::msg::moving;
 use crate::tests::proxy::Proxy;
 
@@ -167,6 +169,13 @@ impl Destination {
     }
 }
 
+/// A pair for a stream: room for its messages, and for no handles.
+#[cfg(any(feature = "test-tcp", feature = "test-route"))]
+pub(super) fn stream_channel(p: &mut Proxy) -> (Handle, Handle) {
+    let bytes = u32::try_from(MAX_MESSAGE).expect("a message size");
+    create_pair(p, bytes, 0).expect("stream channel")
+}
+
 /// Opens a connection to `destination` through `channel`: the status, and
 /// the client's end of the connection's channel (closed unless `Ok`).
 #[cfg(any(feature = "test-tcp", feature = "test-route"))]
@@ -180,7 +189,7 @@ pub(super) fn open(
         port: destination.port,
         timeout: destination.timeout,
     };
-    let (mine, theirs) = p.service_channel().expect("channel");
+    let (mine, theirs) = stream_channel(p);
     p.send_native(channel, &encode(&request), &[moving(theirs, RW)])
         .expect("open");
     let bytes = reply(p, channel).expect("open reply");
