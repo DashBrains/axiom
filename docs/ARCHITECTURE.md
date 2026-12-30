@@ -281,8 +281,8 @@ number, and the conditions that hold now. An entry is reported by every wait whi
 or once until the program arms it again. Channels, processes, threads, and the network device can be
 in a set. A set stays in its process.
 
-A change of an object walks through the entries that watch it, at most 128, and puts them on the ready
-lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
+A change of an object walks through the entries that watch it, 4 at most for each process, and puts them
+on the ready lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
 entry goes in the hold that takes its handle out of the table. The `close` of a set takes its entries
 out in groups of 64, and the reaper finishes that if the thread has to stop. The crate `wait-set` has
 the lists, `objects/wait_set.rs` the object, its limits, and its end, and `syscall/wait_set.rs` the

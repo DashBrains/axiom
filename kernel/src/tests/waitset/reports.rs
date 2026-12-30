@@ -1,6 +1,7 @@
 //! What a wait returns: which events, in which order, and when it waits instead.
 
 use abi::channel::{FOREVER, QUEUE_MESSAGES};
+use abi::memory::Permissions;
 use abi::wait_set::SetEvent;
 use abi::{AxiomError, Rights, syscall};
 use alloc::vec::Vec;
@@ -446,6 +447,18 @@ pub(super) fn pages(c: &mut Checks) {
         .equals(
             (waits, still_waits, result, written(&p)),
             (true, true, Some(Ok(1)), 2),
+        );
+
+    hear(&mut p, &links[0]);
+    let change = space.begin_protect((ARRAYS + PAGE, PAGE), Permissions::READ);
+    p.post(syscall::WAIT_SET_WAIT, array);
+    let waits = turns_until(|| is_waiting(slot));
+    change.complete(|| ()).expect("protect the array");
+    let result = turns_until(|| p.is_done()).then(|| p.finish());
+    c.check("a change of the array that is not finished comes first, also without an event")
+        .equals(
+            (waits, result),
+            (true, Some(Err(AxiomError::InvalidArgument))),
         );
 }
 

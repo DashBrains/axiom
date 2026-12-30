@@ -37,8 +37,8 @@ Decisions:
   goes on before it takes the thread. So a thread that ends has nothing to hand over.
 - A device in an entry returns `Unsupported`, and `object_wait` stays the wait for it. The condition
   timer, a deadline, and a period return `InvalidArgument`.
-- The runtime keeps the handle of an entry in its `WaitEntry`, so a program cannot change an entry with
-  another handle by mistake.
+- The runtime keeps the set and the handle of an entry in its `WaitEntry`. So a program cannot change an
+  entry with another handle by mistake, or use it with another set.
 - `wait_any` is unchanged, and the services still use it.
 - The set of waiting threads in an object has 32 bits instead of 64, one for each thread that can exist.
   That made room for the list of entries, and an object still has at most 96 bytes.

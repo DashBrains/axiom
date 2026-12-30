@@ -328,7 +328,21 @@ fn refusals() -> Outcome {
         set.add(near.1, settled),
         Err(AxiomError::Unsupported),
     )?;
-    step("add", set.add(near.1, messages(0)))?;
+    let entry = step("add", set.add(near.1, messages(0)))?;
+    let other = step("another set", WaitSet::new(1))?;
+    let twin = step("add to it", other.add(near.1, messages(0)))?;
+    expect("the same number", twin.number(), entry.number())?;
+    expect(
+        "a remove from another set",
+        other.remove(entry),
+        Err(AxiomError::InvalidArgument),
+    )?;
+    expect(
+        "a change in another set",
+        other.change(entry, PAUSED),
+        Err(AxiomError::InvalidArgument),
+    )?;
+    step("the own entry is still there", other.remove(twin))?;
     expect(
         "a second entry in a set for one",
         set.add(near.1, messages(0)),

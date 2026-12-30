@@ -14,16 +14,18 @@ pub struct WaitSet {
     handle: OwnedHandle,
 }
 
-/// An entry of a set: its number, and the handle that it was added with.
+/// An entry of a set: the set, its number there, and the handle that it was added
+/// with. It is of no use for another set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaitEntry {
+    set: Handle,
     number: u64,
     object: Handle,
 }
 
 impl WaitEntry {
     /// A set never gives out the same number twice, so an old event never looks like
-    /// one of a new entry.
+    /// one of a new entry. Two sets can have the same numbers.
     pub const fn number(&self) -> u64 {
         self.number
     }
@@ -95,11 +97,17 @@ impl WaitSet {
     /// condition that the object does not have, and `InvalidArgument` for the calling
     /// thread itself.
     pub fn add(&self, object: Handle, interest: Interest) -> Result<WaitEntry, AxiomError> {
+        let set = self.handle.as_handle()?;
+
         syscall(
             numbers::WAIT_SET_ADD,
-            [self.raw()?, address(&[record(object, interest)]), 0, 0, 0],
+            [raw(set), address(&[record(object, interest)]), 0, 0, 0],
         )
-        .map(|number| WaitEntry { number, object })
+        .map(|number| WaitEntry {
+            set,
+            number,
+            object,
+        })
     }
 
     /// Changes what the entry watches and reports, and arms it again. If a condition
@@ -107,13 +115,13 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// The errors of [`add`](Self::add) except `OutOfMemory`, and `NotFound` if the
-    /// entry is gone.
+    /// The errors of [`add`](Self::add) except `OutOfMemory`, `InvalidArgument` for an
+    /// entry of another set, and `NotFound` if the entry is gone.
     pub fn change(&self, entry: WaitEntry, interest: Interest) -> Result<(), AxiomError> {
         let record = [record(entry.object, interest)];
         syscall(
             numbers::WAIT_SET_CHANGE,
-            [self.raw()?, entry.number, address(&record), 0, 0],
+            [self.raw_of(entry)?, entry.number, address(&record), 0, 0],
         )
         .map(|_| ())
     }
@@ -122,11 +130,12 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// `NotFound` if the entry is gone.
+    /// `InvalidArgument` for an entry of another set, and `NotFound` if the entry is
+    /// gone.
     pub fn remove(&self, entry: WaitEntry) -> Result<(), AxiomError> {
         syscall(
             numbers::WAIT_SET_REMOVE,
-            [self.raw()?, entry.number, 0, 0, 0],
+            [self.raw_of(entry)?, entry.number, 0, 0, 0],
         )
         .map(|_| ())
     }
@@ -163,6 +172,16 @@ impl WaitSet {
 
     fn raw(&self) -> Result<u64, AxiomError> {
         self.handle.as_handle().map(raw)
+    }
+
+    /// The set, for a call about its `entry`.
+    fn raw_of(&self, entry: WaitEntry) -> Result<u64, AxiomError> {
+        let set = self.handle.as_handle()?;
+        if entry.set != set {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        Ok(raw(set))
     }
 }
 

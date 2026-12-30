@@ -338,7 +338,8 @@ programs together can use up this allowance for all programs.
   ones instead.
 - **Duplicates are allowed**, up to 4 entries of one process for one object, in all its sets
   together. Every change of the object walks through its entries. With 32 processes, the most that
-  exist today, these are at most 128, and no program can take the place of another. The work on jobs
+  exist today, these are at most 128, and no program can take the place of another. A process that has
+  ended and still has sets to take apart can add 4 for a short time. The work on jobs
   removes the limit of processes and has to decide this again.
 - **An interrupt has one entry.** While it exists, `interrupt_wait` with deadline 0 acknowledges as
   usual. Any other deadline returns `Busy` with no effect.
@@ -412,7 +413,7 @@ An object has a list of the entries that watch it. An entry needs no reference t
 because its handle holds one. In the hold of a change it walks that list, puts each entry that
 watches this condition on the ready list of its set, and wakes the threads of that set. A thread
 registers once in a round, so it is woken once. The walk skips entries that are on the list already and those of a set that is being closed. A send
-to a channel with one watcher touches one entry, however many the set has. At worst it touches 128.
+to a channel with one watcher touches one entry, however many the set has. At worst it touches all entries of the object.
 
 ### Closing a set
 
@@ -594,9 +595,10 @@ applies wins, and no failure has an effect. These rows are the same everywhere a
 - A handle among the arguments is stale, dead, of another kind, or lacks the right: `InvalidHandle`,
   `Revoked`, `WrongKind`, `AccessDenied`. `Revoked` comes with ADR 0049.
 - A `u32` argument does not fit 32 bits: `InvalidArgument`.
-- For `object_wait` and for the handle in a `SetEntry`, only a stale or dead handle comes first.
-  Then the rows below apply in their order, because the conditions decide which right is needed and
-  whether the kind supports them.
+- For `object_wait` only a stale or dead handle comes first. Then the rows below apply in their order,
+  because the conditions decide which right is needed and whether the kind supports them. The same
+  holds for the handle in a `SetEntry`, after the values of the record. A paused entry has no
+  condition, so it needs no right, but its handle must be of a kind with conditions.
 - A record or an array is outside the range, not mapped, or without the access: `InvalidArgument`.
   One of its pages cannot be supplied: `PageUnavailable`.
 
@@ -690,6 +692,7 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 | --- | --- |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
+| A send or a call that moves 8 channel ends | For each end, a walk of its 128 entries and of the 128 of its peer. With the peer of the channel itself 2,176 entries |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |
 | One step in closing a set | 64 entries |
 | The hold that ends a process, or takes off its last thread | 15 threads that never started |
