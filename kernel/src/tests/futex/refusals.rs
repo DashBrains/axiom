@@ -1,6 +1,7 @@
 //! What the two calls refuse, and in which order. A thread that waits meanwhile
 //! shows that no refusal has an effect.
 
+use abi::channel::FOREVER;
 use abi::memory::Permissions;
 use abi::{AxiomError, syscall, user};
 use alloc::format;
@@ -12,7 +13,7 @@ use super::{
 };
 use crate::arch::paging::PageChange;
 use crate::process::usermode::CODE_BASE;
-use crate::tests::hooks::registrations;
+use crate::tests::hooks::{is_waiting, registrations, turns_until};
 use crate::tests::mem_client::PAGE;
 use crate::tests::proxy::{DATA, Proxy};
 
@@ -231,6 +232,17 @@ pub(super) fn pairs(c: &mut Checks) {
                 CHANGED,
             );
         set(&mut client, FREE, OLD);
+
+        let mut unmapped = program_with_words();
+        let space = unmapped.hooks();
+        let mut waiter = Waiter::new(&mut unmapped);
+        space.change(FREE, PageChange::Leave);
+        waiter.post([FREE, OLD.into(), flags, FOREVER, 0]);
+        let waits = turns_until(|| is_waiting(waiter.thread.slot));
+        space.refuse();
+        space.unmap(FREE);
+        c.check("a page that is unmapped counts before one that nobody can supply")
+            .equals((waits, waiter.finish()), (true, INVALID));
     }
 }
 

@@ -99,8 +99,6 @@ pub(crate) struct Wait {
     outcome: Option<AxiomError>,
     /// How the last wait for a word ended, if something ended it.
     word_end: Option<WordEnd>,
-    /// The place of the call among the waits for a word, from its first one on.
-    word_order: Option<u64>,
 }
 
 impl Wait {
@@ -111,7 +109,6 @@ impl Wait {
             parked: None,
             outcome: None,
             word_end: None,
-            word_order: None,
         }
     }
 
@@ -122,13 +119,13 @@ impl Wait {
     }
 
     /// How the last wait for a word ended. `None` if the call has not waited for
-    /// one, or only looks again.
+    /// one, or if its deadline ended the wait.
     pub(crate) const fn word_end(&self) -> Option<WordEnd> {
         self.word_end
     }
 
     /// Registers the thread for a wake under `key`, for the word at `address` in
-    /// the address space `space`. A call that looks again keeps its place.
+    /// the address space `space`.
     pub(crate) fn register_word(
         &mut self,
         arena: &mut ObjectArena,
@@ -138,7 +135,7 @@ impl Wait {
             key,
             space,
             address,
-            order: *self.word_order.get_or_insert_with(word::next_order),
+            order: word::next_order(),
             end: None,
         };
 

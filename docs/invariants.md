@@ -903,8 +903,8 @@ rules.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
-  `u64`, holds each set of slots. So a wake for a word and the end of a mapping look at
-  32 records of waits at most.
+  `u64`, holds each set of slots. So the end of a mapping looks
+  at 32 records of waits at most, and a wake for a word at 32 for each thread that it wakes.
 - **W1. A wait for a word compares and registers in one hold of `OBJECTS`, and a wake
   chooses in one hold.** (`objects::word`, `syscall::atomic`)
   - The hold that finds the expected value in the word registers the thread. So a
@@ -916,7 +916,8 @@ rules.
     access. Neither needs the page.
   - The thread object has the record of the wait. The address space has a set of all
     threads that wait for a word in it, and a memory object one of those that wait
-    through it. A thread is in both sets or in none.
+    through it. A private wait is only in the first one. Any other is in both or in none,
+    except that an unmap gives the object back before its last step ends the wait.
   - The hold that ends a wait takes the thread out of the sets and notes the reason in the
     record. The next round returns that reason before it looks at anything else. So a
     thread takes one wake at most, and the number that `atomic_wake` returns is exact.
@@ -924,7 +925,8 @@ rules.
     passes the wake on to the next one in the same hold.
   - The hold that finishes an unmap, or a protect that takes `READ` away, ends the waits
     in the range. So no wake for a later use of the address reaches an old wait.
-  - No other event wakes these threads: not a page that arrives, a change of another
+  - The deadline ends the wait too, if no wake has chosen the thread before. No other event
+    wakes these threads: not a page that arrives, a change of another
     range, or a handle that goes (S6).
   - Checked by the `futex` case.
 - **S8. A call belongs to its thread, and not to its process.** Several threads

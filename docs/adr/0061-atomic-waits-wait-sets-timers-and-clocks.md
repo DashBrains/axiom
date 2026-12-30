@@ -202,10 +202,6 @@ see that.
 therefore wakes all, waits with a deadline, or also watches a channel to it. A reader of the page
 can take a wake too.
 
-**A thread that looks again keeps its place.** A page that has left, or a change of the mapping
-that is not finished, can make a waiting thread start a new round. Its place in the order counts from
-the first round of the call that registered it.
-
 **A result of 1 is still a hint**, as in Linux and Zircon. A new use of the same memory can receive
 a late wake meant for the old one. The program looks at the word again.
 
