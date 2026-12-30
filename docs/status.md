@@ -86,6 +86,94 @@ default access list. No disk went through a Linux mount, and no real drive lost
 power. The next step, longer random runs, fuzzing of writes, and measurements, is
 not started.
 
+## M40 device access, step 2a
+
+Complete. A program with a handle to the devices root can list the PCI functions and get
+one of them as a device object. The kernel resets the device before it is ready. A device
+that does not confirm the reset is stuck and stays out of use until a later try succeeds.
+A program cannot start or use its device yet. No program of an ordinary boot has a handle
+to the root. ABI version 1.8 has the three new calls, and they are provisional.
+
+The kernel thread does the reset in short steps and never waits in one. After the ends of
+processes, each device that is due gets one step. A device that waits for a tick is no
+work, so an idle CPU sleeps. The registry has the only copy of the state of a device, and
+the function stays with its object until the end of the reset. So a device that failed is
+never free for a moment, and the kernel cannot claim it meanwhile.
+
+`close` of the last handle does not wait for a device. A device that is ready is free at
+once. A reset under way goes on, and its end removes the object. The device does not become
+ready in between.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the kinds 30 and 31, the calls 85, 86, and 89, the record
+  `DeviceInfo` with a layout test, and version 1.8. `record.rs` is new and has the code that
+  writes and reads records, which was in `memory.rs`.
+- `system/device-manager/pci/` also saves the revision and the subsystem of a function.
+- `kernel/src/devices/registry.rs` has the device objects as owners, with the state of
+  each. `reset.rs` drives the steps for them. `information.rs` is new and makes the record.
+- `kernel/src/objects/device.rs` is new and has the object and each change of its state.
+  `mod.rs`, `reaper.rs`, and `wait.rs` use it.
+- `kernel/src/syscall/device.rs` is new and has the three calls. `kernel/src/process/` lets
+  both kinds travel, and `kernel/src/scheduler/` has a wait with a deadline for them.
+- `kernel/src/arch/` says whether devices see the caches of the CPU.
+- `runtime/native/src/devices.rs` is new and has thin wrappers for the calls.
+- `kernel/src/tests/devices/`, `kernel/Cargo.toml`, and `tools/test-serial.sh` add the cases
+  `udev-reset` and `udev-negative`, with the two disks of `device-reset`. The second one also
+  has two entropy devices. One says that it is one of several functions, and one has no reset.
+- ADR 0060, ADR 0047, the invariants, the architecture, the development guide, and the
+  README describe the change.
+
+Decisions:
+
+- Several devices can be in their reset beside each other. Each gets one step in a turn, and
+  no device has two resets.
+- A device number above bit 15 is `NotFound`, because the kernel reads only segment 0.
+- A BAR that could not be measured has the length 0 in `DeviceInfo`. A bridge has the
+  subsystem 0.
+- The numbers 87, 88, and 90 to 96 belong to later calls and answer like unknown ones.
+- A stuck device keeps only its entry in the registry, because no memory or interrupt vector
+  belongs to a device yet. The bytes in `DeviceInfo` are 0.
+- The `objects` command of the kernel shell does not count the new kinds. The kernel's own
+  table never has a handle to one.
+- No dependency was added.
+
+Changed expectations: the tests of `abi` expect version 1.8 and the two new kinds.
+`abi-version` expects 1.8 as the version of the kernel in its log lines, and 1.9 as the
+later one that is refused.
+`device-reset` reaches the reset through the new interface and has 37 checks instead of 39.
+The two that are gone showed how the old interface frees a function, and `udev-reset` checks
+the new way. The case now expects that the AHCI controller is refused for its group.
+`udev-negative` has the refusal of a function without a reset. No other expected value
+changed.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 65 tests, and `cargo test -p pci` 75. The tests of
+  `user-runtime`, `elf-check`, and `mkinitramfs` passed too.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and with
+  `test-udev-reset`, `test-udev-negative`, and `test-device-reset` alone. Clippy passed for
+  the programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
+  release kernel, and `tools/check-programs.sh` passed.
+- `udev-reset` (61 checks), `udev-negative` (46 checks), `device-reset`, `abi-version`,
+  `handles`, `threads-negative`, `msg-negative`, `boot`, `shell`, and `userland` passed in
+  debug. `udev-reset`, `udev-negative`, and `boot` passed in release.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- Only function-level resets exist. A program cannot start a device, read its configuration
+  space, or map its registers.
+- Nothing was run on hardware. QEMU's disk always confirms its reset, so a hook stands in
+  for a device that fails, and another one for transactions that stay pending.
+- The calls are x86-64 only, because ARM64 has no user mode yet.
+- A device that never confirms stays out of use until a later try or the next boot.
+
+The next step, starting and stopping a device, has not started.
+
 ## M61 ext4 writes and journal, step 4
 
 Complete. The private writer in the `ext4` crate writes files, makes them

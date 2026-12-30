@@ -48,6 +48,8 @@ mod checks;
 mod clock;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
+#[cfg(any(feature = "test-udev-reset", feature = "test-udev-negative"))]
+mod devices;
 #[cfg(feature = "test-dns")]
 mod dns;
 #[cfg(feature = "test-edit")]
@@ -355,6 +357,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-fat") as usize
     + cfg!(feature = "test-disk") as usize
     + cfg!(feature = "test-device-reset") as usize
+    + cfg!(feature = "test-udev-reset") as usize
+    + cfg!(feature = "test-udev-negative") as usize
     + cfg!(feature = "test-fat-write") as usize
     + cfg!(feature = "test-edit") as usize
     + cfg!(feature = "test-ipc") as usize
@@ -463,6 +467,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     block::run();
     #[cfg(feature = "test-device-reset")]
     device_reset::run();
+    #[cfg(feature = "test-udev-reset")]
+    devices::reset::run();
+    #[cfg(feature = "test-udev-negative")]
+    devices::negative::run();
     #[cfg(feature = "test-fat")]
     fat::run();
     #[cfg(feature = "test-fat-write")]

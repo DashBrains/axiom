@@ -169,11 +169,12 @@ cited below.
   and takes `MEMORY`, the console lock, or `NET` for one step at a time. A
   change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
   page tables (G4). Wakes and marks are set under `OBJECTS`, and the scheduler
-  never takes `OBJECTS` itself (X3, S6). The device
-  locks come first in their own chain: `PCI` (the device registry and
-  configuration space), then `MEMORY` (mapping BARs at probe time, the MSI-X
-  table and pending bits during message setup, and the memory map for the
-  check of a page range). `BLOCK` (the driver) is taken alone,
+  never takes `OBJECTS` itself (X3, S6). `PCI` (the device registry and
+  configuration space) comes after `OBJECTS` and before `MEMORY` (mapping BARs at
+  probe time, the MSI-X table and pending bits during message setup, and the
+  memory map for the check of a page range). Nothing under `PCI` takes `OBJECTS`.
+  Every call on a device, the close of its last handle, and the end of a reset hold
+  both (D9). A step of a reset holds only `PCI`. `BLOCK` (the driver) is taken alone,
   after the probe releases `PCI`, and requests take no other lock while it is
   held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
   (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
@@ -229,6 +230,9 @@ cited below.
     interrupt that is already pending still ends the halt.
   - The `timer` test checks both halves: tasks keep making progress (the CPU
     wakes), and there are at most `2 × ticks + 2` rounds (the CPU sleeps).
+  - A device whose reset waits for a tick is no work, so an idle CPU halts until
+    that tick. The `udev-reset` case counts the turns of an idle kernel beside
+    such a device.
 - **I5 — Terminal paths run with interrupts disabled.** The panic handler
   and `arch::reboot` disable interrupts first, and `halt_forever` is
   `cli; hlt`, so timer interrupts cannot wake or disturb a stopping kernel.
@@ -399,6 +403,7 @@ cited below.
   boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
   preserves `TRANSFER` only if the source holds it. Objects such as address
   spaces which can hold references to other objects cannot travel in grants.
+  The devices root and a device can, with `DUPLICATE` and `TRANSFER` like a file.
   Moving requires `TRANSFER` and preserves the owning reference. Only a
   move can transfer a reader of a new channel. The source handle becomes
   stale at send commit. A delegated handle is valid only in its destination
@@ -476,7 +481,8 @@ the `abi`/`handle-table` host tests check these rules.
   reports a bad image, and a missing thread or frame, before a grant that the
   caller may not give. If a page is absent, it checks the grants before it
   waits. The tables of the calls for threads are in ADR 0059, and the
-  `threads-negative` case checks each row and which of two rows wins.
+  `threads-negative` case checks each row and which of two rows wins. Those of the calls
+  for devices are in ADR 0060, and `udev-negative` checks them.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -597,7 +603,9 @@ and `handles` QEMU cases check these rules.
   duplicating a holder takes a reference, and closing or destroying it drops the
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
-  always opens.
+  always opens. The registry entry of a device names its object without a
+  reference. Only if the last handle closes during a reset, the reference of that
+  handle moves to the entry until the reset has ended (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
@@ -619,6 +627,10 @@ and `handles` QEMU cases check these rules.
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
   meanwhile, that release destroys the object.
+
+  A device object holds nothing, so its end has no work outside the lock. If its last
+  handle goes during the reset, the reference of that handle moves to the registry
+  entry, and the end of the reset drops it (D11).
 
   An insertion that finds no free slot destroys nothing under the lock either.
   `objects::insert_memory` takes the pages only once it has found a slot, and
@@ -668,7 +680,10 @@ and `handles` QEMU cases check these rules.
   - A process that another one dropped has a link to it. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
     during its wait leaves the link, and the reaper goes on.
-  - Checked by the `last-close` case.
+  - After these steps, each turn gives every device that is due one short step of its
+    reset (D10). So a slow device does not hold up the end of a process, and `close`
+    does not wait for a device.
+  - Checked by the `last-close` case, and beside a device by `udev-reset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
@@ -835,7 +850,8 @@ rules.
   - Checked by the `sched` case (a sleeper beside a spinner), the `input`
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
-    The `msg-call` case checks the delivery after the deadline.
+    The `msg-call` case checks the delivery after the deadline, and `udev-reset` the
+    wait for a device with two threads, a close, and a kill.
 - **S7 — Bounded structures.** 32 user threads (one per ring-0 stack, each with
   a save area of 528 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates. `ThreadSet`, one
@@ -1126,7 +1142,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
     a second one. A process is never on this list, because only handle tables name
-    it, and its teardown releases one handle in each step (O7).
+    it, and its teardown releases one handle in each step (O7). The release of a device
+    adds nothing to the list and starts no step of the device (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
     reply gives back its eight handles. Each of these references is a release of
@@ -1381,7 +1398,15 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
   - The registry (`devices/registry.rs`) has one entry for each function of the
     boot scan. A driver of the kernel claims its function before it touches it,
     and a second claim is `Busy`. The kernel keeps a function whose setup
-    failed. A reset owns its function until it ends or is dropped.
+    failed.
+  - `device_assign` gives a free function to a new device object, in the hold that
+    has checked it. The entry then has the only copy of the state of the device.
+    A function with an owner is `Busy`, before any check whether it can be given out.
+  - The function stays with the device object until the end of the reset. If the reset
+    is confirmed, the same hold makes the device ready, or free if its last handle has
+    gone. If not, the device is stuck. It keeps its entry, with or without a handle,
+    and only another `device_assign` can take it over. So a device that failed is
+    never free for a moment.
   - The function whose BAR holds the boot screen belongs to the kernel from the
     start. If no measured BAR holds the screen, every display function does.
   - The registry has room for 128 functions. If the scan finds more, the boot
@@ -1401,10 +1426,22 @@ Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
     if afterward the BAR of the MSI-X table has no address, MSI-X is off, and
     the command register has no decoding and no bus mastering. The command
     register alone and a time limit prove nothing.
-  - One step of a reset holds `PCI` and never waits. The kernel does not reset a
-    function that it owns.
+  - The kernel thread runs the reset of an assigned device. One step holds `PCI` and
+    never waits. The kernel does not reset a function that it owns.
   - Checked by the `pci` host tests against a made-up device and by the
-    `device-reset` case.
+    `device-reset` and `udev-reset` cases.
+- **D11. A device object is for one use (ADR 0060).**
+  - It goes from preparing to ready or stuck, and never back. Once its function has
+    gone to another object, it reads as ended. So an old handle never shows or
+    changes the device of a later one.
+  - The release of the last handle does no step of a reset. A ready, stuck, or ended
+    object goes at once. An object in its reset goes when the reset has ended, and
+    the device does not become ready before that. A second reset does not start
+    inside the first.
+  - A program reads of a device only what the boot has saved, and its state. Decoding
+    and bus mastering are off in a device that is ready. No call turns them on yet.
+  - No handle to the devices root exists in a normal boot. Only test images make one.
+  - Checked by the `udev-reset` and `udev-negative` cases.
 
 ## The network service
 

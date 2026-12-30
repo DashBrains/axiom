@@ -9,7 +9,9 @@
 //!   work (freeing an address space's page tables, a memory object's frames, a
 //!   file or directory's node pin, a channel endpoint's queued handles) runs
 //!   after the `OBJECTS` lock is dropped (O3). A process has two owners, its
-//!   handles and its live threads, and [`reaper`] destroys it.
+//!   handles and its live threads, and [`reaper`] destroys it. The last handle
+//!   to a device that is being reset leaves its reference to the reset
+//!   ([`device`]).
 //! - **Context:** everything here runs in task or syscall context, never from
 //!   interrupt or panic paths (H6). A fault ends its process here, because its
 //!   thread was in user mode and so held no lock.
@@ -30,8 +32,10 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{ThreadEnd, ThreadSet};
 use abi::version::Version;
 use address_space::AddressSpace;
+use device::Device;
 
 pub(crate) mod address_space;
+pub(crate) mod device;
 pub(crate) mod reaper;
 pub(crate) mod wait;
 
@@ -102,6 +106,14 @@ pub(crate) enum Object {
     Channel(Endpoint),
     /// The network device; the driver itself is `devices::net`'s.
     NetDevice,
+    /// The list of all devices. It names no state of its own.
+    #[cfg_attr(
+        not(any(feature = "test-udev-reset", feature = "test-udev-negative")),
+        expect(dead_code, reason = "only test images hand it out")
+    )]
+    DevicesRoot,
+    /// One assigned device; its state is the registry's.
+    Device(Device),
 }
 
 impl Object {
@@ -117,6 +129,8 @@ impl Object {
             Self::Directory(_) => ObjectKind::Directory,
             Self::Channel(_) => ObjectKind::Channel,
             Self::NetDevice => ObjectKind::NetDevice,
+            Self::DevicesRoot => ObjectKind::DevicesRoot,
+            Self::Device(_) => ObjectKind::Device,
         }
     }
 
@@ -269,8 +283,36 @@ impl Object {
             | Self::AddressSpace(_)
             | Self::Memory(_)
             | Self::Channel(_)
-            | Self::NetDevice => Err(AxiomError::WrongKind),
+            | Self::NetDevice
+            | Self::DevicesRoot
+            | Self::Device(_) => Err(AxiomError::WrongKind),
         }
+    }
+
+    /// The device.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_device(&self) -> Result<&Device, AxiomError> {
+        let Self::Device(device) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(device)
+    }
+
+    /// The device, to change it.
+    ///
+    /// # Errors
+    ///
+    /// `WrongKind` for any other object.
+    pub(crate) fn as_device_mut(&mut self) -> Result<&mut Device, AxiomError> {
+        let Self::Device(device) = self else {
+            return Err(AxiomError::WrongKind);
+        };
+
+        Ok(device)
     }
 
     /// The channel endpoint.
@@ -443,7 +485,7 @@ pub(crate) fn insert_memory(
 }
 
 /// Whether anything holds the object lock (the hooks).
-#[cfg(feature = "user-page-hooks")]
+#[cfg(any(feature = "user-page-hooks", feature = "device-hooks"))]
 pub(crate) fn is_locked() -> bool {
     OBJECTS.is_locked()
 }
@@ -708,6 +750,10 @@ pub(crate) fn release_in(
         };
     }
 
+    if device::drop_last_handle(arena, id) {
+        return Released::NOTHING;
+    }
+
     process::stop_if_last_handle(arena, id);
     let queue = ipc::remove_rights(arena, id, rights);
     release_object(arena, id, queue)
@@ -836,11 +882,14 @@ fn finalize(object: Object, release: impl FnMut(HandleRef)) {
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.
         Object::Channel(endpoint) => ipc::finalize(endpoint, release),
-        // A thread without references has stopped, so its slot is free.
+        // A thread without references has stopped, so its slot is free. A device
+        // without references has left the registry, or is stuck there.
         Object::Thread(_)
         | Object::Console
         | Object::KernelTask
         | Object::Heap
-        | Object::NetDevice => {}
+        | Object::NetDevice
+        | Object::DevicesRoot
+        | Object::Device(_) => {}
     }
 }

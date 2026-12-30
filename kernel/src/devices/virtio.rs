@@ -5,7 +5,7 @@
 use pci::{ConfigSpace, Survey};
 use virtio_core::{CAP_COMMON, CAP_DEVICE, CAP_NOTIFY, Capability, DmaPage, Regions, Registers};
 
-use super::registry::{self, Device, Owner, OwnerError};
+use super::registry::{self, Device, OwnerError};
 use crate::arch::{self, ConfigAccess};
 use crate::memory::mmio::{self, MmioRange, MmioRegion};
 use crate::memory::{MemoryError, dma};
@@ -63,10 +63,8 @@ pub(crate) fn claim(
     device_config: usize,
 ) -> Result<Regions<Region>, SetupError> {
     registry::claim(address).map_err(SetupError::Owner)?;
-    registry::with_device(address, Owner::Kernel, |device| {
-        regions(device, device_config)
-    })
-    .map_err(SetupError::Owner)?
+    registry::with_device(address, |device| regions(device, device_config))
+        .map_err(SetupError::Owner)?
 }
 
 fn regions(device: Device<'_>, device_config: usize) -> Result<Regions<Region>, SetupError> {
@@ -96,9 +94,9 @@ fn regions(device: Device<'_>, device_config: usize) -> Result<Regions<Region>, 
 }
 
 /// Enables a function that the kernel has claimed (test kernels).
-#[cfg(feature = "test-device-reset")]
+#[cfg(feature = "device-hooks")]
 pub(super) fn enable(address: pci::Address) -> Result<(), SetupError> {
-    registry::with_device(address, Owner::Kernel, |device| {
+    registry::with_device(address, |device| {
         enable_function(device.config, address);
     })
     .map_err(SetupError::Owner)

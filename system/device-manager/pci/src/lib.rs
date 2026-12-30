@@ -39,7 +39,7 @@ pub use message::{
 };
 pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
 pub use screen::Screen;
-pub use survey::{Bars, Settings, Survey};
+pub use survey::{Bars, Settings, Subsystem, Survey};
 
 /// Location of one PCI function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +102,8 @@ const COMMAND: u8 = 0x04;
 const CLASS: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0c;
 const BAR0: u8 = 0x10;
+/// The subsystem's vendor and number, in the header of an endpoint.
+const SUBSYSTEM: u8 = 0x2c;
 const CAPABILITIES_POINTER: u8 = 0x34;
 /// The status register's capabilities-list bit, as seen in the dword that
 /// holds the command register (status is the upper half).
@@ -128,6 +130,7 @@ pub struct Function {
     pub class: u8,
     pub subclass: u8,
     pub prog_if: u8,
+    pub revision: u8,
     /// The header layout (0 = endpoint, 1 = PCI-to-PCI bridge), without the
     /// multi-function bit.
     pub header_type: u8,
@@ -177,6 +180,7 @@ fn probe(config: &mut impl ConfigSpace, address: Address) -> Option<Function> {
         class: low_byte(class >> 24),
         subclass: low_byte(class >> 16),
         prog_if: low_byte(class >> 8),
+        revision: low_byte(class),
         header_type: low_byte(header >> 16) & 0x7f,
         multi_function: header & (0x80 << 16) != 0,
     })

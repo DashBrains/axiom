@@ -422,7 +422,9 @@ fn is_ready(arena: &ObjectArena, object: &Object) -> Result<bool, AxiomError> {
         | Object::AddressSpace(_)
         | Object::Memory(_)
         | Object::File(_)
-        | Object::Directory(_) => Err(AxiomError::WrongKind),
+        | Object::Directory(_)
+        | Object::DevicesRoot
+        | Object::Device(_) => Err(AxiomError::WrongKind),
     }
 }
 
