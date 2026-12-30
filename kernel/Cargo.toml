@@ -17,6 +17,7 @@ bench = false
 
 [dependencies]
 boot-text = { path = "../drivers/display/boot-text" }
+acpi-tables = { path = "acpi-tables" }
 abi = { path = "../protocols/kernel-abi" }
 elf-check = { path = "../system/process/elf-check" }
 initramfs = { path = "../system/process/initramfs" }
@@ -59,6 +60,10 @@ test-bad-root = ["qemu-test"]
 test-memory = ["qemu-test"]
 test-heap-oom = ["qemu-test"]
 test-timer = ["qemu-test"]
+test-apic = ["qemu-test"]
+test-apic-pit = ["qemu-test"]
+test-apic-no-reference = ["qemu-test"]
+test-apic-no-acpi = ["qemu-test"]
 test-shell = ["qemu-test"]
 test-user = ["qemu-test"]
 test-user-negative = ["qemu-test"]

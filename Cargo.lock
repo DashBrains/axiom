@@ -596,6 +596,7 @@ name = "kernel"
 version = "0.7.0"
 dependencies = [
  "abi",
+ "acpi-tables",
  "boot-handoff",
  "boot-text",
  "bootloader_api",

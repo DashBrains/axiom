@@ -143,6 +143,52 @@ Hosted CI has not run. QEMU suites were skipped because the kernel did
 not change. Mounting, file access, full-image fixtures, and fuzzing have
 not started.
 
+## M38 x86-64 platform, part 2
+
+Complete. The x86-64 kernel copies ACPI tables from firmware RAM, permanently masks
+the legacy PIC, and routes COM1 through the I/O APIC. It calibrates the local
+APIC timer against the ACPI power-management timer or PIT channel 2 and
+keeps the nominal 100 Hz tick. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
+
+- `kernel/src/boot/`, `kernel/src/arch/x86_64/boot.rs`, and
+  `kernel/src/memory/` own the ACPI root handoff, firmware memory
+  classification, checked table copies, and protection of firmware RAM
+  and the framebuffer from new MMIO mappings.
+- `kernel/src/arch/x86_64/` owns both IDTs, controller setup, the bounded
+  drain of inherited vectors, serial routing, and timer calibration.
+  `kernel/Cargo.toml` and `Cargo.lock` link the existing local ACPI parser.
+  The change adds no registry dependencies.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise the memory and
+  interrupt paths. `tools/check-layout.sh` admits the exact APIC test
+  module declaration and call. `tools/ci.sh` runs the host tests for
+  calibration and local APIC register validation.
+
+The COM1 FIFO holds 16 bytes, and the boot drain and receive handler each
+read at most 32 bytes.
+
+Targeted QEMU 11.1.2 checks on Apple silicon macOS passed the memory,
+boot, memory-fault, and framebuffer cases before the cutover. After the
+cutover, `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`,
+`sched`, and `input` passed. The takeover drained one in-service and
+four pending vectors with one `nop` after `sti`. Ten temporary
+regressions each caused the guest to fail and were reverted.
+
+Hosted CI passed checks, Miri, and all 47 x86-64 and three ARM64 debug cases
+on Ubuntu 24.04 with QEMU 8.2.2.
+[GitHub Actions run](https://github.com/DashBrains/axiom/actions/runs/52661864467)
+The release cases run in the pull request's own CI. The interactive smoke test
+passed locally on the release image: files, name lookup, ping, HTTP and HTTPS
+downloads, refused connections, and exit.
+
+The calibration code has 17 host tests, local APIC register validation has
+four, and the UART transmit policy has two. Eighteen deliberate faults in the
+calibration code each make a host test fail.
+
+Known limitations: no physical hardware has verified that firmware memory
+types make the controller pages uncacheable through the loader's physical
+alias. Message interrupts (MSI and MSI-X) are the next step and have not
+started.
+
 ## Release cases in CI
 
 Complete. `tools/ci.sh qemu-release` runs the x86-64 cases and the three ARM64
@@ -153,7 +199,6 @@ the release workflow and local runs covered the release builds.
 `.github/workflows/`, `tools/ci.sh`, and the documents that list the targets
 changed. ShellCheck and an unknown-target call of the script passed locally. The
 pull request's own CI run is the first run of the new job.
-
 
 ## 0.7.0 release
 

@@ -321,13 +321,12 @@ pub(super) fn syscall_entry_address() -> u64 {
 }
 
 extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
-    let (status, value) = if frame.is_from_user() {
-        let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8];
-        crate::syscall::handle(frame.rax, args)
-    } else {
-        (u64::from(AxiomError::InvalidArgument.code()), 0)
-    };
+    if !frame.is_from_user() {
+        panic!("unexpected interrupt vector {}", abi::syscall::VECTOR);
+    }
 
+    let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8];
+    let (status, value) = crate::syscall::handle(frame.rax, args);
     frame.rax = status;
     frame.rdx = value;
 }

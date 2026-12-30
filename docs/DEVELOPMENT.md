@@ -71,9 +71,9 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   x86-64 kernel test feature, and all x86-64 cases together with
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations. It then
-  runs `cargo test --workspace --exclude kernel` and the UART polling host
-  tests, builds the release image, and generates third-party notices against
-  `about.toml`.
+  runs `cargo test --workspace --exclude kernel` and the host tests of UART
+  polling, APIC register validation, and timer calibration. It builds the
+  release image and generates third-party notices against `about.toml`.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
@@ -435,8 +435,8 @@ These notes cover the implementation through 0.7.0. The
   program. Full-screen programs repeat status text. Use `expect_seen`
   and account for preceding escape sequences when matching a line.
 - Tests pin the RTC to `2024-02-29T12:00:00,clock=vm`. `date` prints a
-  leap-day timestamp, and RTC and PIT follow guest time even on a busy
-  host. Interactive boots use the host clock. Keep test certificates
+  leap-day timestamp, and the RTC and interrupt timer follow guest time even
+  on a busy host. Interactive boots use the host clock. Keep test certificates
   valid at the pinned date and for interactive tests. `clock-2` boots the
   same image without RDRAND and checks the unavailable path. For later
   boots that must not keep a writable disk, select the disk kind before

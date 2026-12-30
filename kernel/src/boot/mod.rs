@@ -3,6 +3,8 @@
 //! `kernel_main` brings up each subsystem once, in dependency order, then
 //! hands the boot context to the test runner or the kernel shell.
 
+use core::ops::Range;
+
 use crate::console::boot_log;
 use crate::process::{loader, usermode};
 use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
@@ -23,7 +25,11 @@ pub(crate) enum MemoryRegionKind {
     /// image, page tables, stacks, and the archive. Neither the frame
     /// allocator nor a device mapping may take it.
     KernelReserved,
-    /// Anything else, such as firmware memory and device registers.
+    /// RAM retained by firmware. Only the checked firmware copy may read it.
+    FirmwareRam,
+    /// Device memory reported by the firmware.
+    DeviceMemory,
+    /// Reserved memory whose use is unspecified.
     OtherReserved,
 }
 
@@ -40,6 +46,10 @@ pub(crate) struct BootData {
     pub physical_memory_offset: Option<u64>,
     /// The boot archive, mapped for the life of the kernel and never written.
     pub archive: Option<&'static [u8]>,
+    /// Physical address of the firmware's ACPI root pointer.
+    pub acpi_root: Option<u64>,
+    /// Full virtual range of the loader's framebuffer mapping.
+    pub framebuffer_mapping: Option<Range<u64>>,
     /// Validated display mapping, when supplied by the loader.
     pub framebuffer: Option<arch::Framebuffer>,
 }
@@ -58,9 +68,9 @@ pub(crate) fn kernel_main(mut data: BootData) -> ! {
     init_scheduler();
     install_boot_programs(data.archive);
     announce_boot();
-    start_timer_and_devices();
+    start_interrupts_and_devices(data.acpi_root);
     mount_disk();
-    run()
+    run(data.acpi_root)
 }
 
 fn init_memory(data: &BootData) {
@@ -108,10 +118,11 @@ fn announce_boot() {
     }
 }
 
-/// Starts the timer, then the devices: their requests are bounded by timer
-/// ticks.
-fn start_timer_and_devices() {
-    arch::start_timer();
+/// Starts interrupts and the timer before devices that use tick deadlines.
+fn start_interrupts_and_devices(acpi_root: Option<u64>) {
+    if let Err(error) = arch::start_interrupts(acpi_root) {
+        panic!("interrupt setup failed: {error:?}");
+    }
     devices::init();
 
     if devices::net::present()
@@ -134,9 +145,13 @@ fn mount_disk() {
 }
 
 /// Hands the boot context to the test runner or the kernel shell.
-fn run() -> ! {
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(unused_variables, reason = "only the test runner takes the ACPI root")
+)]
+fn run(acpi_root: Option<u64>) -> ! {
     #[cfg(feature = "qemu-test")]
-    crate::tests::run();
+    crate::tests::run(acpi_root);
     #[cfg(not(feature = "qemu-test"))]
     console::shell::run();
 }

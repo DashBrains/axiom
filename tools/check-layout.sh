@@ -176,6 +176,9 @@ if ((${#kernel_sources[@]})); then
             # The bootloader macro, not a value of that name.
             if (symbol == "entry_point") return token[i+1] != "!"
 
+            if (symbol == "apic" && path == "kernel/src/tests/mod.rs")
+                return matches(i-1, "mod apic ;") || matches(i, "apic :: run ( ) ;")
+
             if (path == "kernel/src/main.rs") {
                 # Only x86-64 needs the interrupt ABI feature.
                 if (symbol == "abi_x86_interrupt")
