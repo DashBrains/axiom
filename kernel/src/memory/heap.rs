@@ -12,7 +12,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
-use linked_list_allocator::Heap;
+use linked_list_allocator::{Heap, hole::HoleList};
 use spin::Mutex;
 
 use super::frame::{FRAME_SIZE, FrameAllocator};
@@ -82,4 +82,10 @@ pub(super) fn init(
 pub(super) fn usage() -> (usize, usize) {
     let heap = ALLOCATOR.0.lock();
     (heap.size(), heap.used())
+}
+
+/// The bytes charged by the heap for a nonempty byte allocation.
+pub(crate) fn byte_allocation_size(length: usize) -> Option<usize> {
+    let layout = Layout::array::<u8>(length).ok()?;
+    Some(HoleList::align_layout(layout).ok()?.size())
 }

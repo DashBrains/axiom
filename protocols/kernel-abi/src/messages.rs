@@ -203,7 +203,78 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    use core::mem::offset_of;
+
     use super::*;
+
+    #[test]
+    fn record_field_offsets_are_fixed() {
+        assert_eq!(
+            [
+                offset_of!(ChannelPair, first),
+                offset_of!(ChannelPair, second),
+            ],
+            [0, 8],
+        );
+        assert_eq!(
+            [
+                offset_of!(HandleTransfer, handle),
+                offset_of!(HandleTransfer, operation),
+                offset_of!(HandleTransfer, rights),
+            ],
+            [0, 8, 12],
+        );
+        assert_eq!(
+            [
+                offset_of!(ReceivedHandle, handle),
+                offset_of!(ReceivedHandle, kind),
+                offset_of!(ReceivedHandle, rights),
+            ],
+            [0, 8, 12],
+        );
+        assert_eq!(
+            [
+                offset_of!(MessageInfo, byte_count),
+                offset_of!(MessageInfo, handle_count),
+                offset_of!(MessageInfo, sender_label),
+                offset_of!(MessageInfo, reserved),
+            ],
+            [0, 4, 8, 16],
+        );
+        assert_eq!(
+            [
+                offset_of!(HandleInfo, kind),
+                offset_of!(HandleInfo, rights),
+                offset_of!(HandleInfo, label),
+                offset_of!(HandleInfo, max_bytes),
+                offset_of!(HandleInfo, max_handles),
+                offset_of!(HandleInfo, flags),
+                offset_of!(HandleInfo, reserved),
+            ],
+            [0, 4, 8, 16, 20, 24, 28],
+        );
+    }
+
+    #[test]
+    fn pair_and_received_handle_encode_in_wire_order() {
+        let pair = ChannelPair {
+            first: 0x0807_0605_0403_0201,
+            second: 0x100f_0e0d_0c0b_0a09,
+        };
+        assert_eq!(
+            pair.encode(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        let received = ReceivedHandle {
+            handle: 0x0807_0605_0403_0201,
+            kind: 4,
+            rights: 0x21,
+        };
+        assert_eq!(
+            received.encode(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 4, 0, 0, 0, 33, 0, 0, 0]
+        );
+    }
 
     #[test]
     fn transfer_record_keeps_a_wide_handle_and_raw_fields() {

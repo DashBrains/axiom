@@ -25,6 +25,7 @@
 use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::{collections::VecDeque, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
 use object_arena::{Arena, ObjectId};
@@ -66,8 +67,75 @@ pub(crate) struct Limits {
     pub handles: u32,
 }
 
+pub(crate) const PAYLOAD_LIMIT: usize = 1024 * 1024;
+const _: () = assert!(PAYLOAD_LIMIT == crate::memory::heap::HEAP_SIZE / 4);
+static PAYLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Owns the allocation and its charge, including when a queue is detached.
+/// The send reserves the charge under OBJECTS before the allocator runs.
+pub(crate) struct Payload {
+    bytes: Vec<u8>,
+    charge: usize,
+}
+
+impl Payload {
+    pub(crate) fn allocate(length: usize) -> Result<Self, AxiomError> {
+        let mut payload = Self {
+            bytes: Vec::new(),
+            charge: 0,
+        };
+        if length == 0 {
+            return Ok(payload);
+        }
+
+        let charge =
+            crate::memory::heap::byte_allocation_size(length).ok_or(AxiomError::OutOfMemory)?;
+        PAYLOAD_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(charge)
+                    .filter(|&next| next <= PAYLOAD_LIMIT)
+            })
+            .map_err(|_| AxiomError::OutOfMemory)?;
+        payload.charge = charge;
+
+        payload
+            .bytes
+            .try_reserve_exact(charge)
+            .map_err(|_| AxiomError::OutOfMemory)?;
+        assert_eq!(
+            payload.bytes.capacity(),
+            charge,
+            "payload allocation exceeds its charge"
+        );
+        payload.bytes.resize(length, 0);
+        Ok(payload)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        drop(core::mem::take(&mut self.bytes));
+        if self.charge != 0 {
+            PAYLOAD_BYTES.fetch_sub(self.charge, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+pub(crate) fn payload_bytes() -> usize {
+    PAYLOAD_BYTES.load(Ordering::Relaxed)
+}
+
 pub(crate) struct NativeMessage {
-    pub bytes: Vec<u8>,
+    pub payload: Payload,
     pub transfers: [Transfer; MESSAGE_HANDLES],
     pub count: usize,
     pub sender_label: u64,

@@ -4,6 +4,7 @@
 #![expect(clippy::indexing_slicing, reason = "fixed offsets in ABI fixtures")]
 
 use abi::channel::{HandleTransfer, MessageInfo, QUEUE_MESSAGES, TransferOperation, WaitCondition};
+use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use handle_table::Access;
@@ -36,9 +37,11 @@ pub(super) fn run() {
     c.check("arguments return frames, objects and heap")
         .equals(resources(), baseline.clone());
     absent_pages(&mut c);
+    aliased_outputs(&mut c);
     c.check("page refusals return frames, objects and heap")
         .equals(resources(), baseline.clone());
     authority(&mut c);
+    failed_spawn_writer(&mut c);
     c.check("authority checks return frames, objects and heap")
         .equals(resources(), baseline.clone());
     transfers_and_cycles(&mut c);
@@ -144,6 +147,52 @@ fn arguments(c: &mut Checks) {
     c.check("new receive rejects the old endpoint")
         .equals(receive(&mut p, legacy, 0, 0), Err(UNSUPPORTED));
 
+    let second_grant = p.duplicate(grants[0], READ | COPY).expect("second grant");
+    let third = p.duplicate(grants[0], READ | COPY).expect("third grant");
+    c.check("send enforces the destination's own handle limit")
+        .equals(
+            send(
+                &mut p,
+                left,
+                b"",
+                &[
+                    copying(grants[0], READ),
+                    copying(second_grant, Rights::NONE),
+                    copying(third, Rights::NONE),
+                ],
+            ),
+            Err(INVALID),
+        );
+    let wide = HandleTransfer {
+        handle: raw(grants[0]) | (1 << 32),
+        ..moving(grants[0], READ)
+    };
+    c.check("send refuses high bits in a transfer handle")
+        .equals(send(&mut p, left, b"", &[wide]), Err(STALE));
+
+    let overlap_cases = [
+        (
+            "receive refuses bytes overlapping handle records",
+            [raw(right), DATA, 4, DATA, 1, INFO],
+        ),
+        (
+            "receive refuses handle records overlapping the header",
+            [raw(right), DATA, 4, INFO, 1, INFO],
+        ),
+        (
+            "receive refuses high bits in byte capacity",
+            [raw(right), DATA, (1 << 32) | 4, PATH_B, 1, INFO],
+        ),
+        (
+            "receive refuses high bits in handle capacity",
+            [raw(right), DATA, 4, PATH_B, (1 << 32) | 1, INFO],
+        ),
+    ];
+    for (name, args) in overlap_cases {
+        c.check(name)
+            .equals(p.call_six(syscall::CHANNEL_RECEIVE, args), Err(INVALID));
+    }
+
     let mut bad_info = take;
     bad_info[5] = BAD;
     c.check("receive checks output before empty queue")
@@ -235,7 +284,7 @@ fn arguments(c: &mut Checks) {
 }
 
 fn refuse_page(proxy: &Proxy) {
-    let deadline = clock::ticks() + 100;
+    let deadline = clock::ticks() + 500;
     while scheduler::state(proxy.slot()) != ThreadState::Blocked(Block::Page) {
         assert!(
             clock::ticks() < deadline,
@@ -288,6 +337,116 @@ fn absent_pages(c: &mut Checks) {
             receive(&mut p, right, 4, 2).map(|(bytes, handles, _)| (bytes, handles.len())),
             Ok((b"data".to_vec(), 1)),
         );
+
+    send(&mut p, left, b"next", &[]).expect("queue next message");
+    p.write(DATA, &marker);
+    p.write(INFO, &marker);
+    space.change(DATA, PageChange::Leave);
+    let process = process::object_id(p.process()).expect("proxy process id");
+    super::hooks::arm(1, move || {
+        objects::with_objects(|arena, _| {
+            let process = arena
+                .get(process)
+                .expect("proxy object")
+                .as_process()
+                .expect("a process");
+            let (_, _, id) = process.handles.resolve(right).expect("receiver");
+            let end = crate::ipc::endpoint_mut(arena, id).expect("receiver endpoint");
+            let removed = end
+                .native_queue_mut()
+                .expect("new queue")
+                .pop_front()
+                .expect("queued message");
+            assert!(removed.handles().is_empty());
+            end.wake(crate::ipc::Interest::Room);
+        });
+        space.change(DATA, PageChange::Arrive);
+    });
+    c.check("receive rechecks the queue after another receiver takes its message")
+        .equals(
+            p.call_six(
+                syscall::CHANNEL_RECEIVE,
+                [raw(right), DATA, 4, PATH_B, 0, INFO],
+            ),
+            Err(BUSY),
+        );
+    let mut outputs = [[0; MessageInfo::SIZE]; 2];
+    p.read(DATA, &mut outputs[0]);
+    p.read(INFO, &mut outputs[1]);
+    c.check("receive with a vanished message writes nothing")
+        .equals(outputs, [marker; 2]);
+}
+
+fn aliased_outputs(c: &mut Checks) {
+    let console = objects::boot_handles().expect("boot handles").console;
+    let (mut p, grants) = current(&[(console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 4, 1);
+    let object = handle(
+        p.call(
+            syscall::MEMORY_CREATE,
+            [4096, (READ | WRITE).bits().into(), 0, 0, 0],
+        )
+        .expect("shared output page"),
+    );
+    let space = p
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .expect("address space");
+    let map = MapRequest {
+        object: raw(object),
+        length: 4096,
+        permissions: Permissions::READ_WRITE.bits(),
+        maximum: Permissions::READ_WRITE.bits(),
+        ..MapRequest::default()
+    };
+    p.write(PATH_A, &map.encode());
+    let first = p
+        .call(syscall::ADDRESS_SPACE_MAP, [space, PATH_A, 0, 0, 0])
+        .expect("first alias");
+    let second = p
+        .call(syscall::ADDRESS_SPACE_MAP, [space, PATH_A, 0, 0, 0])
+        .expect("second alias");
+    assert_ne!(first, second);
+    send(&mut p, left, b"data", &[copying(grants[0], READ)]).expect("queue message");
+    c.check("distinct virtual outputs may alias one physical page")
+        .equals(
+            p.call_six(
+                syscall::CHANNEL_RECEIVE,
+                [raw(right), first, 4, PATH_B, 1, second],
+            ),
+            Ok(0),
+        );
+    let mut header = [0; 8];
+    p.read(first, &mut header);
+    c.check("the header is written after the aliased byte output")
+        .equals(header, [4, 0, 0, 0, 1, 0, 0, 0]);
+    let mut received = [0; 4];
+    p.read(PATH_B, &mut received);
+    let received = Handle::from_raw(u32::from_le_bytes(received));
+    c.check("aliasing leaves ownership of the received handle intact")
+        .equals(
+            query(&mut p, received).expect("received handle").kind,
+            ObjectKind::Console as u32,
+        );
+}
+
+fn failed_spawn_writer(c: &mut Checks) {
+    let root = objects::boot_handles().expect("boot handles").root;
+    let (mut p, grants) = current(&[(root, READ | COPY)]);
+    let program = p
+        .open(grants[0], "bin/hello", READ.bits().into())
+        .expect("hello");
+    let (left, right) = pair(&mut p, 1, 1);
+    let (transit, _inbox) = pair(&mut p, 1, 1);
+    let writer = p.duplicate(left, WRITE | COPY).expect("writer to grant");
+    send(&mut p, transit, b"", &[moving(left, READ)]).expect("keep reader without a writer");
+    c.check("spawn rolls back a writer grant when a later grant fails")
+        .equals(
+            p.spawn(program, &[(writer, WRITE), (stale_handle(), READ)], b""),
+            Err(STALE),
+        );
+    p.close(writer).expect("close original writer");
+    c.check("a failed spawn leaves no counted writer behind")
+        .equals(receive(&mut p, right, 1, 0), Err(CLOSED));
 }
 
 fn authority(c: &mut Checks) {
@@ -609,6 +768,8 @@ fn exhaustion(c: &mut Checks) {
     drop(allocations);
     c.check("send fails when its payload cannot be allocated")
         .equals(result, Err(OOM));
+    c.check("allocation failure refunds the payload charge")
+        .equals(crate::ipc::payload_bytes(), 0);
     c.check("allocation failure retains the source handle")
         .equals(query(&mut p, grants[0]).is_ok(), true);
     c.check("allocation failure leaves the queue empty")

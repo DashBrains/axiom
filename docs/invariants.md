@@ -663,6 +663,8 @@ rules.
   waits. None of these holds a spin lock; the scheduler's own lock is
   released before the switch saves or loads anything (I7), and switches run
   with interrupts disabled. On one CPU, every lock is therefore deadlock-free.
+  A resumed syscall performs only its own work. Fault cleanup releases
+  channels from the kernel thread or at the start of a fresh syscall.
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle reaches it: it waits at most one
   tick per ready user thread. It runs user
@@ -871,6 +873,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     allows 32 starting references, an increase of 17 for each of eight
     process tables, and an increase of 31 for each of two nested queues.
     The one-level nesting rule bounds queue release chains (X5).
+  - Queued payloads on new channels share a 1 MiB allowance. Send reserves
+    the allocator's rounded size before allocating. Empty messages have
+    no charge. Receipt and queue discard return the charge exactly once.
 - **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
   scheduler.**
   - Enqueue and loss of the peer's last writer wake receivers. Dequeue

@@ -119,8 +119,20 @@ impl MessageTransfer<'_> {
 #[derive(Debug)]
 pub struct Received {
     pub handle: OwnedHandle,
-    pub kind: ObjectKind,
-    pub rights: Rights,
+    pub raw_kind: u32,
+    pub raw_rights: u32,
+}
+
+impl Received {
+    /// The kind, if this runtime knows it.
+    pub fn kind(&self) -> Option<ObjectKind> {
+        kind_from(self.raw_kind)
+    }
+
+    /// The rights, if this runtime knows all of their bits.
+    pub fn rights(&self) -> Option<Rights> {
+        rights_from(self.raw_rights)
+    }
 }
 
 /// Metadata for a message taken from the queue.
@@ -134,12 +146,24 @@ pub struct Message {
 /// Metadata for a live handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HandleInfo {
-    pub kind: ObjectKind,
-    pub rights: Rights,
+    pub raw_kind: u32,
+    pub raw_rights: u32,
     pub label: u64,
     pub max_bytes: u32,
     pub max_handles: u32,
     pub peer_has_no_reader: bool,
+}
+
+impl HandleInfo {
+    /// The kind, if this runtime knows it.
+    pub fn kind(&self) -> Option<ObjectKind> {
+        kind_from(self.raw_kind)
+    }
+
+    /// The rights, if this runtime knows all of their bits.
+    pub fn rights(&self) -> Option<Rights> {
+        rights_from(self.raw_rights)
+    }
 }
 
 /// Creates two connected endpoints, each with its only reader.
@@ -163,10 +187,9 @@ pub fn channel_create(
             0,
         ],
     )?;
-    Ok((
-        OwnedHandle::adopt(handle_from(pair.first)?),
-        OwnedHandle::adopt(handle_from(pair.second)?),
-    ))
+    let first = handle_from(pair.first).map(OwnedHandle::adopt);
+    let second = handle_from(pair.second).map(OwnedHandle::adopt);
+    Ok((first?, second?))
 }
 
 /// Queues one message. On success each moved owner becomes empty.
@@ -232,16 +255,30 @@ pub fn channel_receive(
             address_mut(core::slice::from_mut(&mut info)),
         ],
     )?;
-    for (record, out) in records
-        .into_iter()
-        .zip(handles)
-        .take(info.handle_count as usize)
+    // All installed handles get owners even if another record is invalid.
+    let owned = records.map(|record| {
+        (record.handle != 0).then(|| handle_from(record.handle).map(OwnedHandle::adopt))
+    });
+    let received_count = info.handle_count as usize;
+    if received_count > count {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    let mut staged = [const { None }; MESSAGE_HANDLES];
+    for ((slot, record), owner) in staged
+        .iter_mut()
+        .zip(records)
+        .zip(owned)
+        .take(received_count)
     {
-        *out = Some(Received {
-            handle: OwnedHandle::adopt(handle_from(record.handle)?),
-            kind: kind_from(record.kind)?,
-            rights: rights_from(record.rights)?,
+        *slot = Some(Received {
+            handle: owner.ok_or(AxiomError::InvalidHandle)??,
+            raw_kind: record.kind,
+            raw_rights: record.rights,
         });
+    }
+    for (out, received) in handles.iter_mut().zip(staged).take(received_count) {
+        *out = received;
     }
     Ok(Message {
         bytes: info.byte_count as usize,
@@ -268,8 +305,8 @@ pub fn handle_info(handle: Handle) -> Result<HandleInfo, AxiomError> {
         ],
     )?;
     Ok(HandleInfo {
-        kind: kind_from(info.kind)?,
-        rights: rights_from(info.rights)?,
+        raw_kind: info.kind,
+        raw_rights: info.rights,
         label: info.label,
         max_bytes: info.max_bytes,
         max_handles: info.max_handles,
@@ -277,16 +314,10 @@ pub fn handle_info(handle: Handle) -> Result<HandleInfo, AxiomError> {
     })
 }
 
-fn kind_from(raw: u32) -> Result<ObjectKind, AxiomError> {
-    u8::try_from(raw)
-        .ok()
-        .and_then(ObjectKind::from_u8)
-        .ok_or(AxiomError::InvalidArgument)
+fn kind_from(raw: u32) -> Option<ObjectKind> {
+    u8::try_from(raw).ok().and_then(ObjectKind::from_u8)
 }
 
-fn rights_from(raw: u32) -> Result<Rights, AxiomError> {
-    u16::try_from(raw)
-        .ok()
-        .and_then(Rights::from_bits)
-        .ok_or(AxiomError::InvalidArgument)
+fn rights_from(raw: u32) -> Option<Rights> {
+    u16::try_from(raw).ok().and_then(Rights::from_bits)
 }

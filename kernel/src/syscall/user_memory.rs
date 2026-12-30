@@ -303,6 +303,13 @@ impl CheckedBuffer<'_, Read> {
 }
 
 impl CheckedBuffer<'_, Write> {
+    /// Writes an output whose size was checked before the call committed.
+    pub(super) fn write_validated(&self, present: &PagesPresent<'_>, source: &[u8]) {
+        if self.write_from(present, source).is_err() {
+            panic!("validated syscall output no longer fits");
+        }
+    }
+
     /// Copies `source` to the start of the buffer.
     ///
     /// # Errors

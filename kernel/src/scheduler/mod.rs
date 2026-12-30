@@ -452,7 +452,6 @@ fn with_interrupts_masked(switch: impl FnOnce()) {
 
     if were_enabled {
         arch::enable_interrupts();
-        clean_faulted_channels();
     }
 }
 
@@ -468,14 +467,20 @@ pub(crate) fn finish_current(result: UserReturn) -> ! {
     panic!("a finished thread was resumed");
 }
 
-/// For the kernel thread, with interrupts disabled: runs the next runnable
-/// user thread, if there is one, and returns `true` once the kernel thread is
-/// scheduled again. Returns `false` if no user thread can run.
+/// Runs user threads from the kernel thread with interrupts disabled.
+/// On return from a switch, enables interrupts and releases faulted
+/// channels on the kernel thread's stack.
 pub(crate) fn run_user_threads() -> bool {
     if CURRENT.load(Ordering::Acquire) != KERNEL_THREAD {
         return false;
     }
-    switch_to_next()
+    if !switch_to_next() {
+        return false;
+    }
+
+    arch::enable_interrupts();
+    clean_faulted_channels();
+    true
 }
 
 /// For the kernel thread: lets user threads run, or halts until the next
@@ -483,10 +488,7 @@ pub(crate) fn run_user_threads() -> bool {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_yield() {
     arch::disable_interrupts();
-    if run_user_threads() {
-        arch::enable_interrupts();
-        clean_faulted_channels();
-    } else {
+    if !run_user_threads() {
         arch::enable_interrupts_and_wait();
     }
 }

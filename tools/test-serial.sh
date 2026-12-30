@@ -1339,9 +1339,9 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=47
+            local message_checks=72
             if [[ "$session" == msg-negative ]]; then
-                message_checks=93
+                message_checks=107
             fi
             expect_status "$status_success"
             expect_lines "^$session: .* ok$" "$message_checks"

@@ -50,7 +50,49 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - All 13 mutations failed the intended guest checks and were reverted.
   Hosted CI has not run for these local changes.
 
-Limits. The guarded-handle, fault-port, and job-quota rows depend on
+### Follow-up after review
+
+- Fault cleanup runs at syscall entry or on the kernel thread through
+  the same function used by the executor and test waits. A resumed
+  syscall does no release work for another process.
+- `channel_send` separates transfer-record decoding, the send round,
+  and queue release. Debug stack watermarks moved from 12,464 to 7,808
+  bytes for send and from 6,296 to 6,200 for receive. Create used 6,344
+  bytes before and after. The stack stays at 16 KiB.
+- `ipc` charges queued payloads at the heap's rounded allocation size.
+  The charge follows the payload through receipt or queue discard.
+  `channel_create` and `channel_receive` finish output validation before
+  committing. The runtime adopts all returned handles before reporting
+  an error and preserves raw kind and rights values for newer kernels.
+- The message cases now have 72 positive and 107 negative checks.
+  They cover the shared payload limit, writer ownership at process and
+  queue teardown, absent pages and aliased outputs, and the runtime
+  calls in a ring-3 program. No dependency was added.
+
+### Follow-up checks
+
+- `cargo test -p abi -p user-runtime -p user-memtest` passed 57 ABI
+  tests. The runtime and executable have no host unit tests.
+- Workspace and all-case Clippy passed with warnings denied. ARM64
+  loader and kernel Clippy passed, including the kernel's `qemu-test`,
+  `test-breakpoint`, and `test-panic` feature configurations.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+  `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh msg msg-negative`,
+  `tools/test-serial.sh ipc shm spawn`, and `tools/test-serial.sh
+  fpu-preempt sched` passed in debug. `tools/test-serial.sh --release
+  msg msg-negative` passed both release cases.
+- All 28 follow-up mutations failed their intended checks and were
+  reverted. The clean message cases passed again. Hosted CI has not
+  run for the follow-up changes.
+
+Limits. The 1 MiB payload allowance is shared. One program can exhaust
+it for everyone, with its queued payloads using at most a quarter of
+the kernel heap. Job quotas will replace the shared allowance.
+The guarded-handle, fault-port, and job-quota rows depend on
 those mechanisms. Lent memory follows the move or copy rules and
 rejects non-memory objects and execute rights. `channel_call` and the
 service migration have not started.

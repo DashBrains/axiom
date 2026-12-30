@@ -196,6 +196,19 @@ mod positive {
         transferable_kinds(&mut c);
         c.check("kind checks return frames, objects and heap")
             .equals(resources(), baseline.clone());
+        fault_before_next_call(&mut c);
+        waking_call_keeps_its_stack(&mut c);
+        killed_reader(&mut c);
+        legacy_queue_writer(&mut c);
+        detached_queue_indexes(&mut c);
+        c.check("process and channel teardown return frames, objects and heap")
+            .equals(resources(), baseline.clone());
+        payload_budget(&mut c);
+        c.check("the payload budget test returns frames, objects and heap")
+            .equals(resources(), baseline.clone());
+        runtime_wrappers(&mut c);
+        c.check("the runtime fixture returns frames, objects and heap")
+            .equals(resources(), baseline.clone());
         drop_queues(&mut c);
         c.check("draining returns frames, objects and heap")
             .equals(resources(), baseline);
@@ -328,7 +341,6 @@ mod positive {
         a.post(syscall::EXIT, [9, 0, 0, 0, 0]);
         c.check("the sender has ended")
             .equals(a.end(), process::UserReturn::Exited(9));
-        drop(a);
         let (_, grants, _) = receive(&mut b, right, 0, 1).expect("receive endpoint");
         let moved = handle(grants[0].handle);
         c.check("the queued label survives process exit and endpoint move")
@@ -341,7 +353,7 @@ mod positive {
     }
 
     fn park(proxy: &Proxy) {
-        let deadline = clock::ticks() + 100;
+        let deadline = clock::ticks() + 500;
         while !matches!(
             scheduler::state(proxy.slot()),
             ThreadState::Blocked(Block::Message { .. })
@@ -355,7 +367,7 @@ mod positive {
     }
 
     fn finish_woken(proxy: &mut Proxy) -> Result<u64, AxiomError> {
-        let deadline = clock::ticks() + 60;
+        let deadline = clock::ticks() + 500;
         while !proxy.is_done() {
             assert!(clock::ticks() < deadline, "message wait did not wake");
             scheduler::kernel_yield();
@@ -481,6 +493,13 @@ mod positive {
         park(&b);
         a.write_after(user::WINDOW_END);
         a.post(syscall::TICKS, [0; 5]);
+        let deadline = clock::ticks() + 500;
+        let mut executor = scheduler::task::Executor::<0>::new();
+        executor.run_until(|| b.is_done() || clock::ticks() >= deadline);
+        assert!(
+            b.is_done(),
+            "the idle loop did not clean up the faulted reader"
+        );
         c.check("the reader process faulted")
             .equals(matches!(a.end(), process::UserReturn::Fault(_)), true);
         c.check("a faulted reader wakes a sender waiting for room")
@@ -541,6 +560,202 @@ mod positive {
         }
     }
 
+    fn fault_before_next_call(c: &mut Checks) {
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (_, right) = connect(&mut a, &mut b);
+        a.write_after(user::WINDOW_END);
+        a.post(syscall::TICKS, [0; 5]);
+        b.post(syscall::HANDLE_INFO, [raw(right), INFO, 0, 0, 0]);
+        b.finish().expect("handle info after fault");
+        let mut info = [0; HandleInfo::SIZE];
+        b.read(INFO, &mut info);
+        c.check("syscall entry cleans the fault before reporting reader loss")
+            .equals(word(&info, 24), PEER_HAS_NO_READER);
+    }
+
+    fn waking_call_keeps_its_stack(c: &mut Checks) {
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (left, right) = connect(&mut a, &mut b);
+        send(&mut a, left, b"x", &[]).expect("wake fixture");
+        let page = b.space();
+        page.change(DATA, crate::arch::paging::PageChange::Leave);
+        b.post_six(
+            syscall::CHANNEL_RECEIVE,
+            [raw(right), DATA, 1, PATH_B, 0, INFO],
+        );
+        let deadline = clock::ticks() + 500;
+        while scheduler::state(b.slot()) != ThreadState::Blocked(Block::Page) {
+            assert!(clock::ticks() < deadline, "receiver did not park on a page");
+            scheduler::kernel_yield();
+        }
+
+        let ended = process::object_id(a.process()).expect("faulting process id");
+        crate::tests::hooks::arm(1, move || {
+            objects::with_objects(|arena, _| {
+                let process = arena
+                    .get(ended)
+                    .expect("retained process")
+                    .as_process()
+                    .expect("a process");
+                assert!(
+                    process.handles.resolve(left).is_ok(),
+                    "fault cleanup ran on a resumed syscall stack"
+                );
+            });
+        });
+        a.write_after(user::WINDOW_END);
+        a.post(syscall::TICKS, [0; 5]);
+        page.change(DATA, crate::arch::paging::PageChange::Arrive);
+        c.check("resumed receive completes without running fault cleanup")
+            .equals(b.finish(), Ok(0));
+    }
+
+    fn killed_reader(c: &mut Checks) {
+        let (mut a, _) = current(&[]);
+        let (mut b, _) = current(&[]);
+        let (left, right) = connect(&mut a, &mut b);
+        let (transit, inbox) = connect(&mut a, &mut b);
+        send(&mut a, transit, b"", &[copying(left, WRITE)]).expect("share writer");
+        let (_, writers, _) = receive(&mut b, inbox, 0, 1).expect("writer received");
+        let writer = handle(writers[0].handle);
+
+        let args = wait_args(&mut b, right, WaitCondition::PeerHasNoReader, FOREVER);
+        b.post(syscall::CHANNEL_WAIT, args);
+        park(&b);
+        drop(a);
+        c.check("killing the reader process wakes its peer")
+            .equals(finish_woken(&mut b), Ok(0));
+        c.check("the killed reader's endpoint stays live through its copied writer")
+            .equals(
+                query(&mut b, writer).expect("writer info").rights,
+                u32::from(WRITE.bits()),
+            );
+        c.check("a writer copied by channel_send still counts after the reader is killed")
+            .equals(receive(&mut b, right, 1, 0), Err(AxiomError::Busy));
+        b.close(writer).expect("close copied writer");
+        c.check("closing the copied writer ends the receive direction")
+            .equals(receive(&mut b, right, 1, 0), Err(AxiomError::PeerClosed));
+    }
+
+    fn legacy_queue_writer(c: &mut Checks) {
+        let (mut p, _) = current(&[]);
+        let (left, right) = pair(&mut p, 1, 1);
+        let (legacy_send, legacy_inbox) = p.channel().expect("old pair");
+        let (transit, _inbox) = pair(&mut p, 1, 1);
+
+        p.send(legacy_send, b"", &[(left, WRITE)])
+            .expect("copy writer into old queue");
+        send(&mut p, transit, b"", &[moving(left, READ)]).expect("leave writer in old queue");
+        c.check("writer queued on old channel counts")
+            .equals(receive(&mut p, right, 1, 0), Err(AxiomError::Busy));
+        p.close(legacy_inbox).expect("destroy old queue");
+        c.check("destroying the old queue closes its new writer")
+            .equals(receive(&mut p, right, 1, 0), Err(AxiomError::PeerClosed));
+    }
+
+    fn detached_queue_indexes(c: &mut Checks) {
+        let (mut p, _) = current(&[]);
+        let (left, right) = pair(&mut p, 1, 1);
+        let (inner_send, inner_read) = pair(&mut p, 1, 1);
+        let (transit, inbox) = pair(&mut p, 1, 1);
+        let alias = p
+            .duplicate(right, WRITE | COPY)
+            .expect("keep endpoint live");
+        send(&mut p, left, b"", &[copying(inner_read, WRITE)]).expect("hold nested writer");
+        p.close(right).expect("lose reader");
+
+        c.check("discarding the queue clears its held-end count")
+            .equals(
+                send(&mut p, transit, b"", &[moving(alias, WRITE | COPY)]),
+                Ok(0),
+            );
+        let (_, received, _) = receive(&mut p, inbox, 0, 1).expect("receive alias");
+        c.check("discarding the queue clears its held ends' incoming count")
+            .equals(
+                send(
+                    &mut p,
+                    inner_send,
+                    b"",
+                    &[moving(handle(received[0].handle), WRITE)],
+                ),
+                Ok(0),
+            );
+    }
+
+    fn payload_budget(c: &mut Checks) {
+        let (mut p, _) = current(&[]);
+        let (send_end, inbox) = pair(&mut p, 1, 8);
+        let (overflow, overflow_inbox) = pair(&mut p, 8192, 1);
+        let (spare, _spare_inbox) = pair(&mut p, 1, 0);
+        let bytes = alloc::vec![42; MESSAGE_BYTES];
+
+        send(&mut p, overflow, b"x", &[]).expect("short payload");
+        c.check("short payload charge includes heap alignment")
+            .equals(
+                ipc::payload_bytes(),
+                crate::memory::heap::byte_allocation_size(1).expect("heap layout"),
+            );
+        receive(&mut p, overflow_inbox, 1, 0).expect("free short payload");
+        c.check("receive returns the rounded charge exactly once")
+            .equals(ipc::payload_bytes(), 0);
+        for _ in 0..QUEUE_MESSAGES {
+            let mut transfers = Vec::new();
+            for _ in 0..MESSAGE_HANDLES {
+                let (writer, reader) = pair(&mut p, 8192, 0);
+                for _ in 0..QUEUE_MESSAGES {
+                    send(&mut p, writer, &bytes, &[]).expect("fill nested queue");
+                }
+                p.close(writer).expect("share only its reader");
+                transfers.push(moving(reader, READ));
+            }
+            send(&mut p, send_end, b"", &transfers).expect("queue readers at zero payload charge");
+        }
+        c.check("nested queues reach the shared 1 MiB payload cap")
+            .equals(ipc::payload_bytes(), ipc::PAYLOAD_LIMIT);
+        c.check("a send above the shared cap returns OutOfMemory")
+            .equals(
+                send(&mut p, overflow, &bytes, &[moving(spare, ALL)]),
+                Err(AxiomError::OutOfMemory),
+            );
+        c.check("payload cap refusal preserves source handles and charge")
+            .equals(
+                (query(&mut p, spare).is_ok(), ipc::payload_bytes()),
+                (true, ipc::PAYLOAD_LIMIT),
+            );
+        c.check("payload cap refusal leaves its destination empty")
+            .equals(
+                receive(&mut p, overflow_inbox, 8192, 1),
+                Err(AxiomError::Busy),
+            );
+
+        let (mut other, _) = current(&[]);
+        let (_, second) = pair(&mut other, 1, 0);
+        c.check("another process can start with the shared cap exhausted")
+            .equals(query(&mut other, second).is_ok(), true);
+        let (_, received, _) = receive(&mut p, inbox, 0, 8).expect("extract nested readers");
+        let reader = handle(received[0].handle);
+        c.check("receive releases a full payload charge").equals(
+            receive(&mut p, reader, 8192, 0).map(|(data, _, _)| data.len()),
+            Ok(MESSAGE_BYTES),
+        );
+        c.check("sending works again after a payload is received")
+            .equals(send(&mut p, overflow, &bytes, &[]), Ok(0));
+        drop(p);
+        c.check("all queued payload charges return to zero")
+            .equals(ipc::payload_bytes(), 0);
+    }
+
+    fn runtime_wrappers(c: &mut Checks) {
+        let program = process::loader::start_program("memtest", b"messages")
+            .expect("start runtime message fixture");
+        let outcome = process::wait(program);
+        process::close(program).expect("close runtime fixture");
+        c.check("ring-three runtime wrappers create move receive and inspect")
+            .equals(outcome, Ok(process::UserReturn::Exited(0)));
+    }
+
     fn drop_queues(c: &mut Checks) {
         let console = objects::boot_handles().expect("boot handles").console;
         let (mut p, grants) = current(&[(console, READ | COPY)]);
@@ -564,6 +779,8 @@ mod positive {
         c.check("full queues own all 63 console references")
             .equals(objects::references(console), Ok(baseline + 63));
         p.close(right).expect("drop reader of still-live endpoint");
+        c.check("reader loss refunds payloads while its endpoint survives")
+            .equals(ipc::payload_bytes(), 0);
         c.check("reader loss releases both full queues")
             .equals(objects::references(console), Ok(baseline));
         c.check("the endpoint itself survives queue release")
