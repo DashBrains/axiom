@@ -1,16 +1,18 @@
 //! Threads that wait for a word in memory, with the two calls of the runtime
 //! (ADR 0061). The kernel test looks at each step of these calls. The jobs here
-//! show that an ordinary program can use them.
+//! show that an ordinary program can use them. One job does the same for the
+//! wait for conditions of an object.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use user_runtime::WordScope::{self, Private, Shared};
+use user_runtime::abi::conditions::Conditions;
 use user_runtime::abi::memory::{MapRequest, Permissions};
 use user_runtime::abi::{AxiomError, Rights, user};
 use user_runtime::memory::{self, Afterward};
-use user_runtime::{Deadline, WordWait, atomic_wait, atomic_wake, thread};
+use user_runtime::{Deadline, WordWait, atomic_wait, atomic_wake, object_wait, thread};
 
 use crate::jobs::{Outcome, expect, step, wait_until};
 use crate::own_space;
@@ -149,4 +151,17 @@ fn at_two_addresses(one: &'static AtomicU32, two: &'static AtomicU32) -> Outcome
         expect("a count of 0", nobody, Err(AxiomError::InvalidArgument))?;
     }
     Ok(())
+}
+
+/// One end of a channel has a message and room, and the other one only room.
+pub(crate) fn conditions() -> Outcome {
+    let both = Conditions::READABLE | Conditions::WRITABLE;
+    let (left, right) = step("channel", user_runtime::channel())?;
+    step("send", user_runtime::send(left, b"x", &[]))?;
+
+    let found = [right, left].map(|end| object_wait(end, both, Deadline::NEVER));
+    for end in [left, right] {
+        user_runtime::close_quietly(end);
+    }
+    expect("what holds", found, [Ok(both), Ok(Conditions::WRITABLE)])
 }

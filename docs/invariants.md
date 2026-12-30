@@ -517,8 +517,9 @@ the `abi`/`handle-table` host tests check these rules.
   `threads-negative` case checks each row and which of two rows wins. Those of the calls
   for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
   a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
-  The kind and the right that it needs depend on the conditions, so those are checked
-  between the handle and the kind. Its table is in ADR 0061, and `msg-negative` checks it.
+  The conditions decide which right it needs and whether the object supports them, so
+  they are checked between the handle and the kind. Its table is in ADR 0061, and
+  `msg-negative`, `shm-negative`, `threads`, and `udev-negative` check it.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -1324,7 +1325,9 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - `process::is_settled`, the state of the thread object, and
     `objects::device::is_settled` say when an object has settled. A process has
     settled once its last thread has stopped. The hold that says so has also taken
-    its rights from every channel end that it held.
+    its rights from every end of a new channel in its handle table. Ends in a queue
+    that nobody can read any more go later. The ends of old channels, the other
+    handles, and the memory go in the teardown, after the last handle to the process.
   - The scheduler keeps a wake that arrives between unlocking and parking.
   - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
     `udev-reset`, and `udev-negative` cases.

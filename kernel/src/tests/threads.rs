@@ -726,6 +726,23 @@ fn settled_processes(c: &mut Checks) {
             (msg::holds(SETTLED), Ok(abi::process::ExitStatus::Exited(7))),
         );
 
+    let mut target = current();
+    let process = watch(&p, &target);
+    p.post(
+        syscall::OBJECT_WAIT,
+        msg::wait_args(process, SETTLED, FOREVER),
+    );
+    assert!(waits_in(p.slot(), waits_for_process), "object_wait waits");
+    target.read_around(0, user::WINDOW_START);
+    target.post(syscall::TICKS, [0; 5]);
+    let is_fault = matches!(target.end(), UserReturn::Fault(_));
+    assert!(settles(|| p.is_done()), "it wakes");
+    c.check("a process that faults settles too, during the wait and before it")
+        .equals(
+            (is_fault, [p.finish(), settled(&mut p, process)]),
+            (true, [msg::holds(SETTLED); 2]),
+        );
+
     // The first thread of the other process ends it, and the second one is in
     // a change that it has to finish.
     let size = 3 * CHANGE_GROUP * PAGE;

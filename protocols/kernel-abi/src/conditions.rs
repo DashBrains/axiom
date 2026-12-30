@@ -8,7 +8,7 @@ use core::ops::BitOr;
 
 /// A set of conditions.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Conditions(u32);
 
 impl Conditions {
@@ -24,7 +24,13 @@ impl Conditions {
     /// A process has ended and its exit can be read, a thread has stopped, or a
     /// device is neither preparing nor stopping. Needs `READ`.
     pub const SETTLED: Self = Self(8);
-    const ALL: Self = Self(1 | 2 | 4 | 8);
+    /// Every condition alone. Code that handles each of them uses the length of
+    /// this array, so a new condition does not build before that code knows it.
+    pub const EACH: [Self; 4] = [Self::READABLE, Self::WRITABLE, Self::CLOSED, Self::SETTLED];
+    const ALL: Self = {
+        let [first, second, third, fourth] = Self::EACH;
+        first.union(second).union(third).union(fourth)
+    };
 
     /// Conditions from raw bits, or `None` if no bit or an unknown one is set.
     pub const fn from_bits(bits: u32) -> Option<Self> {
@@ -50,7 +56,7 @@ impl Conditions {
 
     /// Each condition of the set alone.
     pub fn iter(self) -> impl Iterator<Item = Self> {
-        [Self::READABLE, Self::WRITABLE, Self::CLOSED, Self::SETTLED]
+        Self::EACH
             .into_iter()
             .filter(move |&condition| self.contains(condition))
     }
@@ -80,6 +86,7 @@ mod tests {
             .map(Conditions::bits),
             [1, 2, 4, 8]
         );
+        assert_eq!(Conditions::EACH.map(Conditions::bits), [1, 2, 4, 8]);
     }
 
     #[test]

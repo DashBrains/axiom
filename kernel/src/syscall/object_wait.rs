@@ -17,9 +17,6 @@ use crate::objects::{Object, ObjectArena, ThreadLife, arena_error, device};
 use crate::process;
 use crate::scheduler::{self, Block, clock};
 
-/// How many conditions an object can have.
-const CONDITIONS: usize = 4;
-
 /// One condition of an object, as it is in this hold.
 #[derive(Clone, Copy)]
 struct Watch {
@@ -103,12 +100,17 @@ fn block(object: &Object, deadline: u64) -> Result<Block, AxiomError> {
 
 /// The rights that a wait for `conditions` needs.
 fn needed(conditions: Conditions) -> Rights {
-    conditions
-        .iter()
-        .map(|condition| match condition {
-            Conditions::WRITABLE | Conditions::CLOSED => Rights::WRITE,
-            _ => Rights::READ,
-        })
+    const RIGHTS: [(Conditions, Rights); Conditions::EACH.len()] = [
+        (Conditions::READABLE, Rights::READ),
+        (Conditions::WRITABLE, Rights::WRITE),
+        (Conditions::CLOSED, Rights::WRITE),
+        (Conditions::SETTLED, Rights::READ),
+    ];
+
+    RIGHTS
+        .into_iter()
+        .filter(|&(condition, _)| conditions.contains(condition))
+        .map(|(_, right)| right)
         .fold(Rights::NONE, Rights::union)
 }
 
@@ -121,8 +123,8 @@ fn watches(
     arena: &ObjectArena,
     id: ObjectId,
     conditions: Conditions,
-) -> Result<[Option<Watch>; CONDITIONS], AxiomError> {
-    let mut watches = [None; CONDITIONS];
+) -> Result<[Option<Watch>; Conditions::EACH.len()], AxiomError> {
+    let mut watches = [None; Conditions::EACH.len()];
     for (condition, watch) in conditions.iter().zip(watches.iter_mut()) {
         *watch = Some(look(arena, id, condition)?);
     }

@@ -1451,9 +1451,9 @@ check_case() {
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)
-            local message_checks=98
+            local message_checks=101
             if [[ "$session" == msg-negative ]]; then
-                message_checks=130
+                message_checks=134
             fi
             expect_status "$status_success"
             expect_lines "^$session: .* ok$" "$message_checks"
@@ -1467,11 +1467,11 @@ check_case() {
                 last-close) stop_checks=22 ;;
                 limits) stop_checks=33 ;;
                 fault-wait) stop_checks=31 ;;
-                threads) stop_checks=158 ;;
+                threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
-                futex) stop_checks=282 ;;
+                futex) stop_checks=283 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"
@@ -1797,8 +1797,8 @@ check_case() {
             ;;
         udev-reset)
             expect_status "$status_success"
-            expect_lines '^udev-reset: .* ok$' 77
-            expect_lines '^test udev-reset: 77 checks passed$' 1
+            expect_lines '^udev-reset: .* ok$' 78
+            expect_lines '^test udev-reset: 78 checks passed$' 1
             expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 23
             expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 5
             ;;

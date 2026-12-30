@@ -245,16 +245,24 @@ fn waits(c: &mut Checks) {
     const TIMER: u64 = 16;
     const KIND: AxiomError = AxiomError::WrongKind;
 
-    let console = objects::boot_handles().expect("boot handles").console;
+    let boot = objects::boot_handles().expect("boot handles");
     let net = objects::with_objects(|arena, handles| {
         let id = arena.insert(Object::NetDevice).expect("an object");
         handles
             .insert(Access::new(ObjectKind::NetDevice, READ | COPY), id)
             .expect("a handle")
     });
-    let (mut p, grants) = current(&[(console, READ | COPY), (net, READ | COPY)]);
+    let (mut p, grants) =
+        current(&[boot.console, net, boot.root].map(|handle| (handle, READ | COPY)));
     process::close(net).expect("close the kernel's handle");
-    let (console, net) = (grants[0], grants[1]);
+    let (console, net, directory) = (grants[0], grants[1], grants[2]);
+    let file = p
+        .open(directory, "bin/hello", READ.bits().into())
+        .expect("a file");
+    let space = p
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .map(handle)
+        .expect("an address space");
     let (left, right) = pair(&mut p, 4, 2);
     let (legacy, _) = p.channel().expect("old pair");
     let (other, _) = current(&[]);
@@ -308,6 +316,9 @@ fn waits(c: &mut Checks) {
         ),
         ("a console", (raw(console), bits(READABLE)), KIND),
         ("a network device", (raw(net), bits(READABLE)), KIND),
+        ("a file", (raw(file), bits(READABLE)), KIND),
+        ("a directory", (raw(directory), bits(READABLE)), KIND),
+        ("an address space", (raw(space), bits(SETTLED)), KIND),
         (
             "the kind comes before the right",
             (raw(blind_console), bits(SETTLED)),
@@ -384,6 +395,9 @@ fn waits(c: &mut Checks) {
             .equals(ask(&mut p, [object, conditions, 0]), Err(expected));
         assert_eq!(ask(&mut p, [object, conditions, FOREVER]), Err(expected));
     }
+    for done in [file, directory, space] {
+        p.close(done).expect("make room in the table");
+    }
     c.check("a condition that holds comes before a passed deadline")
         .equals(poll(&mut p, right, READABLE | GONE), holds(READABLE));
     c.check("a deadline that has passed is the last failure")
@@ -405,6 +419,14 @@ fn waits(c: &mut Checks) {
             Err(DENIED)
         );
     }
+    c.check("the right that a condition needs is enough")
+        .equals(
+            [
+                poll(&mut p, writer, WRITABLE | GONE),
+                poll(&mut p, handle(reader), READABLE),
+            ],
+            [holds(WRITABLE), holds(READABLE)],
+        );
 
     // What `channel_wait` had: one record for an end that has room.
     let mut record = [0; 16];
