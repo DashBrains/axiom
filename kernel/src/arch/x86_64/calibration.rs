@@ -4,10 +4,10 @@ mod measure;
 
 use x86_64::instructions::port::Port;
 
+pub(crate) use self::measure::TICK_HZ;
+pub(super) use self::measure::periodic_count;
 use self::measure::{Counters, Reference};
 use super::local_apic::LocalApic;
-
-pub(crate) const TICK_HZ: u32 = 100;
 
 const PIT_COMMAND: u16 = 0x43;
 const PIT_CHANNEL_2: u16 = 0x42;
@@ -37,10 +37,6 @@ impl Device {
         };
         measure::calibrate(&mut counters, self.reference())
     }
-}
-
-pub(super) fn periodic_count(rate: u32) -> u32 {
-    rate / TICK_HZ + u32::from(rate % TICK_HZ >= TICK_HZ / 2)
 }
 
 struct HardwareCounters<'a> {
@@ -110,24 +106,31 @@ fn pit_write(port: u16, value: u8) {
 #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
 pub(super) fn check_tick_rate(port: u16) {
     use crate::scheduler::clock;
-    use x86_64::instructions::hlt;
 
     let reference = Reference::PowerManagement;
     let expected = reference.frequency();
     for _ in 0..3 {
-        let next_tick = clock::ticks() + 1;
-        while clock::ticks() < next_tick {
-            hlt();
-        }
+        wait_for_tick(clock::ticks() + 1);
         let start_tick = clock::ticks();
         let start = read_pm(port);
-        while clock::ticks() < start_tick + u64::from(TICK_HZ) {
-            hlt();
-        }
+        wait_for_tick(start_tick + u64::from(TICK_HZ));
         let actual = reference.elapsed(start, read_pm(port));
         if actual.abs_diff(expected) <= expected / 20 {
             return;
         }
     }
     panic!("100 local timer ticks did not agree with the firmware clock");
+}
+
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+fn wait_for_tick(target: u64) {
+    use crate::scheduler::clock;
+    loop {
+        super::disable_interrupts();
+        if clock::ticks() >= target {
+            super::enable_interrupts();
+            return;
+        }
+        super::enable_interrupts_and_wait();
+    }
 }

@@ -35,6 +35,7 @@ pub(crate) fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
     let overlaps_ram = memory.regions.iter().any(|region| {
         use crate::boot::MemoryRegionKind::{FirmwareRam, KernelReserved, Usable};
         matches!(region.kind, Usable | KernelReserved | FirmwareRam)
+            && region.start < region.end
             && region.start < end
             && phys < region.end
     });

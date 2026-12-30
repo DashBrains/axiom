@@ -81,20 +81,32 @@ impl Controller {
         }
 
         self.write(register, entry.low);
-        self.drain_serial(pin);
+        #[cfg(feature = "test-apic")]
+        assert!(
+            !self.pin_masked(pin),
+            "serial pin must be unmasked before draining"
+        );
+        crate::console::receive_interrupt();
 
         #[cfg(feature = "test-apic")]
         assert_eq!(crate::console::try_read_byte(), Some(b'L'));
     }
 
-    fn drain_serial(&self, _pin: u8) {
-        #[cfg(feature = "test-apic")]
-        assert!(
-            !self.pin_masked(_pin),
-            "serial pin must be unmasked before draining"
-        );
+    #[cfg(feature = "test-apic")]
+    pub(super) fn seed_unused_pin(&self, serial_pin: Option<u8>) -> Option<u8> {
+        const EXTINT: u32 = 7 << 8;
+        let pin = (0..=self.last_pin)
+            .rev()
+            .find(|pin| Some(*pin) != serial_pin)?;
+        let register = low_register(pin);
+        self.write(register, EXTINT);
+        assert_eq!(self.read(register) & (MASKED | (7 << 8)), EXTINT);
+        Some(pin)
+    }
 
-        crate::console::receive_interrupt();
+    #[cfg(feature = "test-apic")]
+    pub(super) fn check_takeover_pin(&self, pin: u8) {
+        assert_eq!(self.read(low_register(pin)), MASKED_ENTRY);
     }
 
     #[cfg(feature = "test-apic")]

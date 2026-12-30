@@ -145,9 +145,13 @@ fn mount_disk() {
 }
 
 /// Hands the boot context to the test runner or the kernel shell.
-fn run(_acpi_root: Option<u64>) -> ! {
+#[cfg_attr(
+    not(feature = "qemu-test"),
+    expect(unused_variables, reason = "only the test runner takes the ACPI root")
+)]
+fn run(acpi_root: Option<u64>) -> ! {
     #[cfg(feature = "qemu-test")]
-    crate::tests::run(_acpi_root);
+    crate::tests::run(acpi_root);
     #[cfg(not(feature = "qemu-test"))]
     console::shell::run();
 }

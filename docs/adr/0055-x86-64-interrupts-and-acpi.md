@@ -119,7 +119,7 @@ program runs before the final table is loaded.
 | 5 | Task priority 0, spurious register `0x1FF`. Write the error register twice, then set the error entry to 241. | |
 | 6 | Acknowledge until the in-service registers are 0, at most 256 times. | Not empty |
 | 7 | Check the pending registers for vectors 16 to 31, which would look like exceptions. | One is set |
-| 8 | While a vector is pending, run `sti; nop; cli`, at most 256 times. The `nop` is needed, because `sti` holds interrupts back for one instruction. | |
+| 8 | Run `sti; nop; cli` once even if the pending registers are empty. A forwarded PIC interrupt can bypass them. While a vector is pending, repeat at most 256 more times. Check for vectors 16 to 31 before each round. The `nop` ends the one-instruction delay after `sti`. | A vector from 16 to 31 is pending |
 | 9 | With interrupts off, read both register sets again. | Not empty |
 | 10 | Load the final table. | |
 | 11 | Measure the timer's rate. | No usable reference |
@@ -250,7 +250,8 @@ through the console and the screen that names one of these errors:
 | `NoLocalApic`, `LocalApicDisabled`, `X2ApicMode`, `BadApicId` | See "Controllers" |
 | `BadControllerPage`, `BadIoApic` | A page or a version register against the rules, or overlapping ranges |
 | `NoIoApicForCom1`, `ReservedCom1Flags`, `LevelCom1` | No I/O APIC covers it, a reserved polarity or trigger value, level-triggered |
-| `DeliveryPending`, `TakeoverFailed` | Steps 3, 6, 7, and 9 |
+| `DeliveryPending` | Step 3 |
+| `TakeoverFailed` | Steps 2, 6, 7, 8, and 9 |
 | `NoClockReference` | Both sources failed |
 
 No stop: a reserved flag value in another line's override, a missing or bad FADT (PIT), a missing or bad

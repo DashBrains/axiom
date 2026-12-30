@@ -230,7 +230,7 @@ fn framebuffer_range(
         return Err(invalid);
     }
 
-    // The loader maps the framebuffer as one contiguous physical span.
+    // The framebuffer handoff trusts the loader's contiguous mapping, so only its ends need translation.
     let start = page_table.translate(mapping.start).ok_or(invalid)?;
     let end = start.checked_add(length).ok_or(invalid)?;
     if page_table.translate(mapping.end - 1) != Some(end - 1) {

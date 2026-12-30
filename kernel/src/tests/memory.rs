@@ -212,11 +212,13 @@ fn firmware_memory(acpi_root: Option<u64>) {
     for kind in [
         MemoryRegionKind::DeviceMemory,
         MemoryRegionKind::OtherReserved,
+        MemoryRegionKind::Usable,
+        MemoryRegionKind::KernelReserved,
     ] {
         let region = regions
             .iter()
             .find(|region| region.kind == kind && region.start != 0 && region.end > region.start)
-            .expect("QEMU reports device and reserved memory");
+            .expect("QEMU reports this memory kind");
         assert_eq!(
             memory::copy_firmware(region.start, 1),
             Err(FirmwareCopyError::InvalidRange)
@@ -237,10 +239,19 @@ fn firmware_memory(acpi_root: Option<u64>) {
     memory::test_firmware_coverage();
 
     let framebuffer = memory::framebuffer_start().expect("QEMU supplies a framebuffer");
+    assert_eq!(
+        memory::copy_firmware(framebuffer, 1),
+        Err(FirmwareCopyError::InvalidRange)
+    );
     for address in [root, framebuffer] {
         let page = address & !(FRAME_SIZE - 1);
         assert!(matches!(
             mmio::map(page, FRAME_SIZE),
+            Err(MemoryError::NotDeviceMemory)
+        ));
+        let previous_page = page.checked_sub(FRAME_SIZE).expect("preceding page");
+        assert!(matches!(
+            mmio::map(previous_page, FRAME_SIZE + 1),
             Err(MemoryError::NotDeviceMemory)
         ));
     }

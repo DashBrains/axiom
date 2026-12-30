@@ -257,8 +257,8 @@ const _: () = match SELECTED_CASES {
 
 /// Runs the selected case, then exits QEMU with success. Fatal cases end in
 /// the panic path, which exits with failure.
-pub(crate) fn run(_acpi_root: Option<u64>) -> ! {
-    run_selected_case(_acpi_root);
+pub(crate) fn run(acpi_root: Option<u64>) -> ! {
+    run_selected_case(acpi_root);
 
     arch::testing::exit(arch::testing::ExitCode::Success)
 }
@@ -272,7 +272,11 @@ pub(crate) fn run(_acpi_root: Option<u64>) -> ! {
         reason = "every case in one sequence: the fatal ones diverge"
     )
 )]
-fn run_selected_case(_acpi_root: Option<u64>) {
+#[cfg_attr(
+    not(feature = "test-memory"),
+    expect(unused_variables, reason = "only the memory case checks the ACPI root")
+)]
+fn run_selected_case(acpi_root: Option<u64>) {
     #[cfg(feature = "test-breakpoint")]
     {
         arch::testing::breakpoint();
@@ -289,7 +293,7 @@ fn run_selected_case(_acpi_root: Option<u64>) {
     #[cfg(feature = "test-bad-root")]
     arch::testing::activate_bad_root();
     #[cfg(feature = "test-memory")]
-    memory::run(_acpi_root);
+    memory::run(acpi_root);
     #[cfg(feature = "test-timer")]
     timer::run();
     #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]

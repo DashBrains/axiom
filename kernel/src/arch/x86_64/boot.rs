@@ -33,7 +33,10 @@ entry_point!(start, config = &BOOTLOADER_CONFIG);
 fn start(info: &'static mut BootInfo) -> ! {
     let framebuffer_mapping = info.framebuffer.as_ref().map(|buffer| {
         let start = buffer.buffer().as_ptr().addr() as u64;
-        start..start + buffer.info().byte_len as u64
+        let Some(end) = start.checked_add(buffer.info().byte_len as u64) else {
+            panic!("framebuffer mapping address overflows");
+        };
+        start..end
     });
     let framebuffer = info.framebuffer.take().and_then(Framebuffer::from_loader);
     let info: &'static BootInfo = info;

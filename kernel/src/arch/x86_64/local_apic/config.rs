@@ -47,6 +47,10 @@ pub(crate) fn lvt_count(register: u32, maximum: usize) -> Option<usize> {
     (version != u8::MAX && (6..=maximum).contains(&count)).then_some(count)
 }
 
+pub(crate) const fn exception_pending(first_irr_bank: u32) -> bool {
+    first_irr_bank & 0xffff_0000 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +94,17 @@ mod tests {
         assert_eq!(lvt_count(0x0006_0014, 7), Some(7));
         assert_eq!(lvt_count(0x0007_0014, 7), None);
         assert_eq!(lvt_count(0x0005_00ff, 7), None);
+    }
+
+    #[test]
+    fn rejects_pending_vectors_16_through_31_only() {
+        assert!(!exception_pending(0));
+        for vector in 0..32 {
+            assert_eq!(
+                exception_pending(1 << vector),
+                vector >= 16,
+                "vector {vector}"
+            );
+        }
     }
 }

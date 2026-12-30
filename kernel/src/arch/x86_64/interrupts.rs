@@ -336,6 +336,8 @@ extern "x86-interrupt" fn error_handler(_frame: InterruptStackFrame) {
     let local = local();
     ERROR_BITS.fetch_or(local.collect_error(), Ordering::Relaxed);
     local.acknowledge();
+    #[cfg(feature = "test-apic")]
+    ERROR_ENTRIES.fetch_add(1, Ordering::Relaxed);
 }
 
 fn local() -> &'static LocalApic {
@@ -458,12 +460,28 @@ fn takeover(local: &LocalApic, wiring: &Wiring) -> Result<(), InterruptError> {
     if !unsafe { pic::disable() } {
         return Err(InterruptError::TakeoverFailed);
     }
+    #[cfg(feature = "test-apic")]
+    let (seeded_controller, seeded_pin) = {
+        let seeded = wiring.controllers.iter().flatten().find_map(|controller| {
+            let serial = wiring.serial;
+            let serial_pin = (controller.descriptor == serial.controller).then_some(serial.pin);
+            controller
+                .seed_unused_pin(serial_pin)
+                .map(|pin| (controller, pin))
+        });
+        let Some(seeded) = seeded else {
+            panic!("test requires an unused I/O APIC pin");
+        };
+        seeded
+    };
     for controller in wiring.controllers.iter().flatten() {
         controller.mask_pins();
     }
     for controller in wiring.controllers.iter().flatten() {
         controller.wait_for_delivery_idle()?;
     }
+    #[cfg(feature = "test-apic")]
+    seeded_controller.check_takeover_pin(seeded_pin);
 
     #[cfg(feature = "test-apic")]
     local.seed_extint();
@@ -481,7 +499,12 @@ fn takeover(local: &LocalApic, wiring: &Wiring) -> Result<(), InterruptError> {
         return Err(InterruptError::TakeoverFailed);
     }
 
+    // A forwarded PIC interrupt can be waiting without setting an IRR bit.
+    deliver_pending();
     for _ in 0..256 {
+        if local.exception_pending() {
+            return Err(InterruptError::TakeoverFailed);
+        }
         if !local.has_pending() {
             break;
         }
@@ -505,20 +528,26 @@ fn deliver_pending() {
 }
 
 fn calibrate(local: &LocalApic, pm_port: Option<u16>) -> Result<u32, InterruptError> {
-    if cfg!(feature = "test-apic-no-reference") {
-        return Err(InterruptError::NoClockReference);
-    }
-    if !cfg!(feature = "test-apic-pit")
-        && let Some(rate) = pm_port.and_then(|port| Device::PowerManagement(port).calibrate(local))
-    {
+    let pm_rate = if cfg!(any(
+        feature = "test-apic-pit",
+        feature = "test-apic-no-reference"
+    )) {
+        None
+    } else {
+        pm_port.and_then(|port| Device::PowerManagement(port).calibrate(local))
+    };
+    if let Some(rate) = pm_rate {
         #[cfg(feature = "test-apic")]
         check_reference_agreement(local, rate);
         return Ok(rate);
     }
 
-    Device::Pit
-        .calibrate(local)
-        .ok_or(InterruptError::NoClockReference)
+    let pit_rate = if cfg!(feature = "test-apic-no-reference") {
+        None
+    } else {
+        Device::Pit.calibrate(local)
+    };
+    pit_rate.ok_or(InterruptError::NoClockReference)
 }
 
 #[cfg(feature = "test-apic")]
@@ -529,6 +558,8 @@ const PENDING_VECTORS: [u8; 4] = [32, 81, 144, TIMER_VECTOR];
 static HOLD_INTERRUPT: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "test-apic")]
 static SPURIOUS_TESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-apic")]
+static ERROR_ENTRIES: AtomicU32 = AtomicU32::new(0);
 #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
 static TEST_PM_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -558,6 +589,10 @@ fn check_takeover(local: &LocalApic) {
             .map(|count| count.load(Ordering::Relaxed));
         assert_eq!(count, Some(1), "test vector {vector} was not drained once");
     }
+    let errors = TAKEOVER_COUNTS
+        .get(usize::from(ERROR_VECTOR))
+        .map(|count| count.load(Ordering::Relaxed));
+    assert_eq!(errors, Some(0), "APIC error during takeover");
     assert_eq!(pic::masks(), (0xff, 0xff));
     local.check_lint0();
     super::io_apic::check_redirection_builder();
@@ -604,6 +639,27 @@ pub(super) fn verify_timer() {
     #[cfg(feature = "test-apic")]
     {
         assert!(SPURIOUS_TESTED.load(Ordering::Relaxed));
+        check_error_delivery();
         assert_eq!(ERROR_BITS.load(Ordering::Relaxed), 0);
     }
+}
+
+#[cfg(feature = "test-apic")]
+fn check_error_delivery() {
+    let local = local();
+    cpu_interrupts::disable();
+    let before = ERROR_ENTRIES.load(Ordering::Relaxed);
+    assert_eq!(before, 0, "APIC error before the test");
+    local.send_to_self(ERROR_VECTOR);
+    assert!(local.pending(ERROR_VECTOR));
+    cpu_interrupts::enable();
+    core::hint::spin_loop();
+    cpu_interrupts::disable();
+
+    assert_eq!(ERROR_ENTRIES.load(Ordering::Relaxed), before + 1);
+    assert!(
+        !local.in_service(ERROR_VECTOR),
+        "APIC error handler missed EOI"
+    );
+    cpu_interrupts::enable();
 }

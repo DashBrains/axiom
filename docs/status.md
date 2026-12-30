@@ -2,12 +2,11 @@
 
 ## M38 x86-64 platform, part 2
 
-Verification blocked by the disk floor. The x86-64 kernel copies ACPI tables
-from firmware RAM, permanently masks
+The x86-64 kernel copies ACPI tables from firmware RAM, permanently masks
 the legacy PIC, and routes COM1 through the I/O APIC. It calibrates the local
 APIC timer against the ACPI power-management timer or PIT channel 2 and
-keeps the nominal 100 Hz tick. The [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
-defines the takeover and its failure paths.
+keeps the nominal 100 Hz tick. Guest verification of the latest changes
+is blocked by the disk limit. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 - `kernel/src/boot/`, `kernel/src/arch/x86_64/boot.rs`, and
   `kernel/src/memory/` own the ACPI root handoff, firmware memory
@@ -22,6 +21,9 @@ defines the takeover and its failure paths.
   module declaration and call. `tools/ci.sh` runs the host tests for
   calibration and local APIC register validation.
 
+The COM1 FIFO holds 16 bytes, and the boot drain and receive handler each
+read at most 32 bytes.
+
 Targeted QEMU 11.1.2 checks on Apple silicon macOS passed the memory,
 boot, memory-fault, and framebuffer cases before the cutover. After the
 cutover, `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`,
@@ -29,17 +31,18 @@ cutover, `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`,
 four pending vectors with one `nop` after `sti`. Ten temporary
 regressions each caused the guest to fail and were reverted.
 
-`tools/ci.sh checks` passed, including 492 workspace host tests, seven timer
-calibration tests, and three local APIC register tests. `tools/test-serial.sh`
-passed all 47 x86-64 debug cases. `tools/test-serial.sh --release` passed
-its first nine cases before free disk space dropped below the required
-2.5 GB floor during the `apic` image build. The remaining release cases and
-`tools/test-serial.sh --arch aarch64 boot breakpoint panic` are pending.
+Before the latest changes, local `tools/ci.sh checks` and all 47 x86-64
+debug cases passed. The local release suite passed its first nine cases
+before the disk limit stopped it during the `apic` image build.
+Hosted CI for `3a001ec` passed checks, Miri, and all 47 x86-64 and three
+ARM64 debug cases on Ubuntu 24.04 with QEMU 8.2.2. [GitHub Actions run](https://github.com/DashBrains/axiom/actions/runs/52658666928)
 
-Ubuntu with QEMU 8.2 and physical hardware have yet to verify the cutover.
-The kernel assumes that firmware memory types make the controller pages
-uncacheable through the loader's physical alias. Message interrupts have
-not started.
+The latest changes passed formatting, layout and shell lint, plus 15
+calibration, four local APIC, and two UART host tests. The remaining release
+cases and guest verification of the latest changes are pending.
+Physical hardware has yet to verify that firmware memory
+types make the controller pages uncacheable through the loader's physical
+alias. Message interrupts have not started.
 
 ## 0.7.0 release
 

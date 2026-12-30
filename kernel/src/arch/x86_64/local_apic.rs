@@ -119,7 +119,7 @@ impl LocalApic {
     }
 
     pub(super) fn exception_pending(&self) -> bool {
-        self.registers.read32(IRR) & 0xffff_0000 != 0
+        config::exception_pending(self.registers.read32(IRR))
     }
 
     fn any_vector_set(&self, start: usize) -> bool {
@@ -138,6 +138,7 @@ impl LocalApic {
     }
 
     pub(super) fn start_periodic(&self, count: u32) {
+        self.registers.write32(INITIAL_COUNT, 0);
         self.registers.write32(DIVIDE_CONFIG, DIVIDE_BY_16);
         self.registers
             .write32(LVT_TIMER, PERIODIC | u32::from(TIMER_VECTOR));
