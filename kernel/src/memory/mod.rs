@@ -7,21 +7,22 @@ pub(crate) mod dma;
 pub(crate) mod frame;
 pub(crate) mod heap;
 pub(crate) mod mmio;
+mod pages;
 
 use spin::Mutex;
 
 use crate::arch::RegionMap;
-#[cfg(feature = "test-user-copy")]
+#[cfg(feature = "user-page-hooks")]
 use crate::arch::paging::PageChange;
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
-    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserFrameMapping, UserLeaf,
-    UserPage,
+    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserLeaf, UserMapping, UserRange,
 };
 use crate::boot::{BootData, MemoryRegionKind};
 use frame::{FRAME_BYTES, FRAME_SIZE};
 pub(crate) use frame::{Frame, FrameAllocator};
+pub(crate) use pages::Pages;
 
 /// A `u64` address or size as a `usize` on the kernel's 64-bit targets.
 #[expect(
@@ -44,6 +45,8 @@ pub(crate) enum MemoryError {
     MissingPhysicalMemoryMapping,
     /// Every usable frame has been handed out.
     OutOfFrames,
+    /// The heap has no room for a list of frames.
+    OutOfHeap,
     /// A page-table update was refused.
     Map(MapError),
     /// A device-memory range is misaligned, overflows, or overlaps RAM.
@@ -58,7 +61,9 @@ impl From<MemoryError> for abi::AxiomError {
         match error {
             MemoryError::AlreadyInitialized | MemoryError::NotInitialized => Self::Busy,
             MemoryError::MissingPhysicalMemoryMapping => Self::InvalidArgument,
-            MemoryError::OutOfFrames | MemoryError::WindowFull => Self::OutOfMemory,
+            MemoryError::OutOfFrames | MemoryError::OutOfHeap | MemoryError::WindowFull => {
+                Self::OutOfMemory
+            }
             MemoryError::NotDeviceMemory => Self::InvalidArgument,
             MemoryError::Map(error) => error.into(),
         }
@@ -110,7 +115,7 @@ pub(crate) struct MemoryStats {
     /// Frames handed out and not yet freed.
     pub frames_in_use: u64,
     /// Freed frames waiting for reuse.
-    pub free_listed: usize,
+    pub free_listed: u64,
     /// User pages mapped across all address spaces.
     pub user_pages: u64,
     /// Live address spaces.
@@ -192,6 +197,9 @@ pub(crate) fn init(data: &BootData) -> Result<(), MemoryError> {
     // `offset`; MEMORY is empty, so no other KernelPageTable exists.
     let mut page_table = unsafe { KernelPageTable::active(offset) }?;
     heap::init(&mut page_table, &mut frames)?;
+    frames
+        .track_free_frames()
+        .map_err(|_| MemoryError::OutOfHeap)?;
 
     *memory = Some(Memory {
         regions,
@@ -240,6 +248,31 @@ pub(crate) fn allocate_frame() -> Result<Frame, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     memory.frames.allocate().ok_or(MemoryError::OutOfFrames)
+}
+
+/// Takes every frame that is not promised, as page tables and drivers could
+/// (the mapping tests).
+#[cfg(feature = "test-mem-negative")]
+pub(crate) fn take_every_frame() -> alloc::vec::Vec<Frame> {
+    let mut taken = alloc::vec::Vec::new();
+    while let Some(frame) = MEMORY
+        .lock()
+        .as_mut()
+        .and_then(|memory| memory.frames.allocate())
+    {
+        taken.push(frame);
+    }
+    taken
+}
+
+/// Gives back what [`take_every_frame`] took.
+#[cfg(feature = "test-mem-negative")]
+pub(crate) fn give_back(taken: alloc::vec::Vec<Frame>) {
+    for frame in taken {
+        let mut memory = MEMORY.lock();
+        let freed = memory.as_mut().map(|memory| memory.frames.free(frame));
+        assert_eq!(freed, Some(Ok(())), "a taken frame is accepted back");
+    }
 }
 
 /// Translates a kernel virtual address to its physical address.
@@ -299,7 +332,8 @@ pub(crate) fn create_address_space() -> Result<u64, MemoryError> {
     Ok(root)
 }
 
-/// Destroys an inactive address space, returning every frame it used.
+/// Destroys an inactive address space and frees its page tables. The owners of
+/// its pages can free them afterward (F2).
 pub(crate) fn destroy_address_space(root: u64) -> Result<Reclaimed, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
@@ -361,45 +395,47 @@ pub(crate) fn kernel_mappings_match(root: u64) -> bool {
     })
 }
 
-/// Where a user page goes and how it is mapped.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct UserMapping {
-    /// The address space's root.
-    pub root: u64,
-    pub virt: u64,
-    pub kind: UserPage,
-}
-
-/// Allocates a frame, zeroes it, initializes it with `fill` through the
-/// physical alias, and maps it as `mapping` says (U3).
-pub(crate) fn map_user_page(
-    mapping: UserMapping,
-    fill: impl FnOnce(&mut [u8; FRAME_BYTES]),
-) -> Result<(), MemoryError> {
-    let UserMapping { root, virt, kind } = mapping;
+/// Runs `f` on the page tables and the frame allocator, for the live address
+/// space `root`.
+fn with_space<R>(
+    root: u64,
+    f: impl FnOnce(&mut Memory) -> Result<R, MapError>,
+) -> Result<R, MemoryError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     if !memory.is_space(root) {
         return Err(MemoryError::Map(MapError::InvalidAddress));
     }
+    Ok(f(memory)?)
+}
 
-    let frame = memory.frames.allocate().ok_or(MemoryError::OutOfFrames)?;
-    memory.page_table.fill_frame(&frame, |bytes| {
-        bytes.fill(0);
-        fill(bytes);
-    });
-    let mapping = UserFrameMapping {
-        root,
-        virt,
-        frame,
-        kind,
-    };
-    memory
-        .page_table
-        .map_user_page(mapping, &mut memory.frames)?;
+/// Adds the page tables that mappings in `range` need, all or none, so that
+/// [`map_user_range`] cannot run out of frames.
+pub(crate) fn prepare_user_range(range: UserRange) -> Result<(), MemoryError> {
+    with_space(range.root, |memory| {
+        memory
+            .page_table
+            .prepare_user_range(range, &mut memory.frames)
+    })
+}
 
-    memory.user_pages += 1;
-    Ok(())
+/// Maps pages that [`prepare_user_range`] prepared. A memory object owns the
+/// frames, and it outlives the mapping (F2).
+pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
+    with_space(mapping.range.root, |memory| {
+        memory.page_table.map_user_range(mapping)?;
+        memory.user_pages += mapping.range.span.length() / FRAME_SIZE;
+        Ok(())
+    })
+}
+
+/// Unmaps every page in `range`. When this returns, no CPU can use one.
+pub(crate) fn unmap_user_range(range: UserRange) -> Result<(), MemoryError> {
+    with_space(range.root, |memory| {
+        let unmapped = memory.page_table.unmap_user_range(range)?;
+        memory.user_pages = memory.user_pages.saturating_sub(unmapped);
+        Ok(())
+    })
 }
 
 /// The page mapped at `address`, present or absent. The root is a live address
@@ -462,18 +498,14 @@ const fn left_in_page(virt: u64) -> usize {
 }
 
 /// Applies `change` to the user page at `address`, in a live address space
-/// (the copy tests).
-#[cfg(feature = "test-user-copy")]
+/// (the copy and mapping tests).
+#[cfg(feature = "user-page-hooks")]
 pub(crate) fn change_user_page(address: UserAddress, change: PageChange) -> Option<()> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut()?;
     memory.is_space(address.root).then_some(())?;
 
-    if let Some(frame) = memory.page_table.change_user_page(address, change)? {
-        memory.frames.free(frame).ok()?;
-        memory.user_pages -= 1;
-    }
-    Some(())
+    memory.page_table.change_user_page(address, change)
 }
 
 /// Whether the user page at `address`, in a live address space, is marked as

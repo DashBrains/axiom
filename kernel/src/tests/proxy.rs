@@ -12,11 +12,13 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
+use abi::version::{LEGACY, Version};
 use abi::{AxiomError, Handle, Rights, syscall, user};
 
-use crate::arch::paging::UserPage;
 use crate::arch::testing::programs::Program;
-use crate::memory::{self, UserMapping};
+use crate::memory::{self, Pages};
+#[cfg(feature = "user-page-hooks")]
+use crate::process::UserReturn;
 use crate::process::usermode::UserContext;
 use crate::scheduler;
 
@@ -38,6 +40,12 @@ const NUMBER: u64 = 2;
 const ARGS: u64 = 3;
 const RAX: u64 = 8;
 const RDX: u64 = 9;
+#[cfg(feature = "user-page-hooks")]
+const READ_BEFORE: u64 = 10;
+#[cfg(feature = "user-page-hooks")]
+const READ_AFTER: u64 = 11;
+#[cfg(feature = "user-page-hooks")]
+const FOUND: u64 = 12;
 
 pub(super) struct Proxy {
     context: UserContext,
@@ -47,8 +55,16 @@ pub(super) struct Proxy {
 
 impl Proxy {
     /// Starts a proxy holding `grants` (kernel handles delegated with the
-    /// given rights); returns the handles in its table.
+    /// given rights); returns the handles in its table. It is a 1.0 program.
     pub(super) fn new(grants: &[(Handle, Rights)]) -> (Self, alloc::vec::Vec<Handle>) {
+        Self::for_version(LEGACY, grants)
+    }
+
+    /// [`new`](Self::new), as a program built for `version`.
+    pub(super) fn for_version(
+        version: Version,
+        grants: &[(Handle, Rights)],
+    ) -> (Self, alloc::vec::Vec<Handle>) {
         let mut context = UserContext::new().expect("proxy process");
         let handles = grants
             .iter()
@@ -56,15 +72,10 @@ impl Proxy {
             .collect();
         let root = context.root().expect("proxy address space");
 
-        for page in 0..=DATA_PAGES + 1 {
-            let mapping = UserMapping {
-                root,
-                virt: MAILBOX + page * user::PAGE_SIZE,
-                kind: UserPage::Data,
-            };
-            memory::map_user_page(mapping, |_| {}).expect("map proxy page");
-        }
+        let pages = Pages::new(DATA_PAGES + 2).expect("proxy pages");
+        context.map(MAILBOX, pages).expect("map proxy pages");
 
+        context.set_version(version).expect("set the version");
         context
             .start(Program::Proxy, [MAILBOX, 0, 0, 0])
             .expect("start proxy");
@@ -115,16 +126,45 @@ impl Proxy {
     #[cfg(any(
         feature = "test-ipc",
         feature = "test-services",
-        feature = "test-user-copy"
+        feature = "user-page-hooks"
     ))]
     pub(super) fn process(&self) -> Handle {
         self.context.handle()
     }
 
-    /// Root of the proxy's address space.
-    #[cfg(feature = "test-user-copy")]
-    pub(super) fn address_space(&self) -> u64 {
-        self.root
+    /// The proxy's address space.
+    #[cfg(feature = "user-page-hooks")]
+    pub(super) fn space(&self) -> super::hooks::Space {
+        super::hooks::Space {
+            id: self.context.space().expect("proxy address space"),
+            root: self.root,
+        }
+    }
+
+    /// Makes every later call read 8 bytes at `before` right before it and at
+    /// `after` right after it, from ring 3. 0 reads nothing.
+    #[cfg(feature = "user-page-hooks")]
+    pub(super) fn read_around(&mut self, before: u64, after: u64) {
+        self.set_word(READ_BEFORE, before);
+        self.set_word(READ_AFTER, after);
+    }
+
+    /// What the read after the last call found.
+    #[cfg(feature = "user-page-hooks")]
+    pub(super) fn found(&self) -> u64 {
+        self.word(FOUND)
+    }
+
+    /// How the proxy ended, once it has.
+    #[cfg(feature = "user-page-hooks")]
+    pub(super) fn end(&self) -> UserReturn {
+        self.context.wait().expect("the proxy ends")
+    }
+
+    /// Whether the posted syscall has returned.
+    #[cfg(feature = "user-page-hooks")]
+    pub(super) fn is_done(&self) -> bool {
+        self.word(DONE) == self.sequence
     }
 
     /// Waits for the posted syscall's result.

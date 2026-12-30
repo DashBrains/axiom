@@ -14,14 +14,16 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::user_memory::{
-    CheckedBuffer, NEVER, PagesPresent, Read, Round, Stop, UserBuffer, Write, complete, copy_in,
+    CheckedBuffer, NEVER, PagesPresent, Read, Record, Round, Stop, UserBuffer, Write, complete,
+    copy_in,
 };
-use super::{user_handle, with_own_handles};
+use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::devices;
 use crate::ipc::{self, Message, Transfer};
 use crate::objects::{
     Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
 };
+use crate::process::check_can_leave;
 use crate::scheduler::{self, Block, clock};
 
 /// Bytes a handle takes in user memory.
@@ -61,9 +63,8 @@ pub(super) fn send(
     grant_count: u64,
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
-    with_own_handles(caller, |_, handles| {
-        handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))
-    })?;
+    let sender = Access::new(ObjectKind::Channel, Rights::WRITE);
+    with_own_handles(caller, |_, handles| handles.get(endpoint, sender))?;
     let length = usize::try_from(length)
         .ok()
         .filter(|&length| length <= MAX_BYTES)
@@ -77,12 +78,20 @@ pub(super) fn send(
         UserBuffer::<Read>::new_unless_empty(grants_pointer, (count * Grant::SIZE) as u64)?;
 
     let mut records = [0u8; MAX_HANDLES * Grant::SIZE];
-    copy_in(caller, NEVER, &grant_records, &mut records)?;
+    let copied = Record {
+        source: grant_records,
+        destination: &mut records,
+        deadline: NEVER,
+    };
+    copy_in(caller, copied, |handles| {
+        handles.get(endpoint, sender).map(|_| ())
+    })?;
     let mut grants = [None; MAX_HANDLES];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
     for (record, grant) in records.iter().zip(grants.iter_mut()).take(count) {
         *grant = Some(Grant::decode(record).ok_or(AxiomError::InvalidArgument)?);
     }
+    check_granted_rights(caller, grants.iter().flatten().map(|grant| grant.rights))?;
 
     let mut buffer = [0u8; MAX_BYTES];
     complete(caller, |round| {
@@ -91,7 +100,7 @@ pub(super) fn send(
             handles,
             memory,
         } = round;
-        let id = handles.get(endpoint, Access::new(ObjectKind::Channel, Rights::WRITE))?;
+        let id = handles.get(endpoint, sender)?;
         let message = memory.check(&message)?;
         let transfers = resolve_transfers(handles, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
@@ -117,6 +126,7 @@ fn resolve_transfers(
         if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
             return Err(AxiomError::AccessDenied);
         }
+        check_can_leave(kind)?;
         *transfer = Transfer {
             id: object,
             kind,
@@ -401,6 +411,7 @@ impl WaitSet<'_> {
                 | Object::Process(_)
                 | Object::Thread(_)
                 | Object::AddressSpace(_)
+                | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_) => return Err(AxiomError::WrongKind),
             };
@@ -465,7 +476,13 @@ pub(super) fn wait_any(
     };
 
     let mut raw = [0u8; MAX_WAIT * HANDLE_SIZE];
-    copy_in(caller, deadline, &source, &mut raw)?;
+    let copied = Record {
+        source,
+        destination: &mut raw,
+        deadline,
+    };
+    // No argument is a handle. The handles in the array are checked below.
+    copy_in(caller, copied, |_| Ok(()))?;
     let mut set = [Handle::from_raw(0); MAX_WAIT];
     let (words, _) = raw.as_chunks::<HANDLE_SIZE>();
     for (word, handle) in words.iter().zip(set.iter_mut()) {

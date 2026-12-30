@@ -320,6 +320,12 @@ This gives one order of errors: stage 1, stage 2, stage 3, and then step 1. The
 failure tables of this record and of ADR 0046 follow it. If several rows apply, the
 first one wins.
 
+The old `spawn` keeps one exception until the break. It reports `InvalidImage`,
+`AbiMismatch`, and a missing thread or frame before a grant that the caller may not
+give, as version 1.0 does. If a page of its arguments is absent, it checks the grants
+before it waits. A grant that is closed during that wait therefore ends the call with
+the error of the grant. The grants are checked once more when the child gets them.
+
 Nothing is visible to any program before step 3 of stage 4. A call completes
 once or returns an error. A partial copy never reports success. Every round checks
 whether the thread is being ended.
@@ -555,8 +561,8 @@ references. A6, for the lock order. S1, S2, and S6, for waits inside a call.
 
 The first kernel to use these rules has one thread per process and one CPU,
 so the ordering tests need the hook. Later tests repeat them with real
-threads. Record sizes and offsets passed a compile check. Nothing else here has
-been built or run.
+threads. Record sizes and offsets passed a compile check. The
+[status log](../status.md) says what has been built and run since.
 
 This record extends ADR 0034 and depends on ADR 0044.
 It revisits [0004](../archive/adr/0004-memory-foundation.md) and

@@ -12,10 +12,12 @@
 //!    a close cannot take the node away.
 //! 2. The file system runs. Nothing gives up the CPU meanwhile, so calls on
 //!    one description take turns.
-//! 3. One round checks the handle and the output buffer again, and commits
-//!    the output, the offset, or the new handle. If the output page is absent
-//!    now, the call waits and starts again. A call that changed the volume
-//!    looks up no handle again and reports what it did.
+//! 3. The call gives its reference back, because this part can wait and an
+//!    ended thread gives back nothing (U9). One round checks the handle and
+//!    the output buffer again, and commits the output, the offset, or the new
+//!    handle. If the output page is absent now, the call waits and starts
+//!    again. A call that changed the volume looks up no handle again and
+//!    reports what it did.
 //!
 //! Paths and data pass through bounded kernel buffers on the thread's kernel
 //! stack.
@@ -190,6 +192,8 @@ pub(super) fn read(
         })?);
 
         let count = with_fs(|fs| description.value.read(fs, space))?;
+        let updated = description.value;
+        drop(description);
 
         let bytes = space.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let done = attempt(process, NEVER, |round| {
@@ -198,7 +202,7 @@ pub(super) fn read(
             let present = round.memory.ready()?;
 
             let file = round.arena.get_mut(id).map_err(arena_error)?;
-            *file.as_file_mut()? = description.value;
+            *file.as_file_mut()? = updated;
             destination.write_from(&present, bytes)?;
             Ok(count as u64)
         })?;
@@ -337,9 +341,11 @@ pub(super) fn seek(
 
     let offset = with_fs(|fs| description.value.seek(fs, seek))?;
 
-    check_handle(process, handle, file(Rights::NONE))?;
-    description.store()?;
-    Ok(offset)
+    with_own_handles(process, |arena, handles| {
+        let id = handles.get(handle, file(Rights::NONE))?;
+        *arena.get_mut(id).map_err(arena_error)?.as_file_mut()? = description.value;
+        Ok(offset)
+    })
 }
 
 /// `truncate(file, length)`.
@@ -397,6 +403,7 @@ pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, 
         })?);
 
         let record = with_fs(|fs| fs.stat(node.value))?.encode();
+        drop(node);
 
         let done = attempt(process, NEVER, |round| {
             find(round.handles)?;
@@ -408,9 +415,13 @@ pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, 
     }
 }
 
-/// The last round of a call whose only effect is its output.
+/// The last round of a call whose only effect is its output. Output that does
+/// not fit is refused whole, before any wait.
 fn deliver(round: &Round<'_>, destination: &UserBuffer<Write>, bytes: &[u8]) -> Result<(), Stop> {
     let destination = round.memory.check(destination)?;
+    if bytes.len() > destination.len() {
+        return Err(AxiomError::InvalidArgument.into());
+    }
     let present = round.memory.ready()?;
 
     destination.write_from(&present, bytes)?;
@@ -443,15 +454,19 @@ pub(super) fn readdir(
 
         let mut name = [0u8; MAX_NAME];
         let entry = with_fs(|fs| fs.readdir(Position::new(node.value, index), &mut name))?;
-        let Some((kind, name_len)) = entry else {
-            return Ok(0);
-        };
+        drop(node);
+
+        // After the last entry the result is 0 bytes.
         let mut record = [0u8; DirEntry::HEADER_SIZE + MAX_NAME];
-        let name = name.get(..name_len).ok_or(AxiomError::InvalidArgument)?;
-        let total = DirEntry::encode(kind, name, &mut record).ok_or(AxiomError::InvalidArgument)?;
+        let total = match entry {
+            Some((kind, name_len)) => {
+                let name = name.get(..name_len).ok_or(AxiomError::InvalidArgument)?;
+                DirEntry::encode(kind, name, &mut record).ok_or(AxiomError::InvalidArgument)?
+            }
+            None => 0,
+        };
         let bytes = record.get(..total).ok_or(AxiomError::InvalidArgument)?;
 
-        // An entry longer than the caller's buffer is refused whole.
         let done = attempt(process, NEVER, |round| {
             round.handles.get(handle, directory(Rights::READ))?;
             deliver(round, &destination, bytes)

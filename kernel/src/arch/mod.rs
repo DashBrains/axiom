@@ -43,13 +43,14 @@ pub(crate) use self::machine::boot::RegionMap;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::init;
 
-/// Set local IRQ state. The calls take no lock, allocate nothing, and do not
-/// nest as a save-and-restore pair. The scheduler and the executor start
+/// Set and read local IRQ state. The calls take no lock, allocate nothing, and
+/// do not nest as a save-and-restore pair. A caller that restores the state
+/// reads it first. The scheduler and the executor start
 /// enable-and-wait with IRQs masked, their wake condition checked, and no
 /// lock held. A wake that is already pending still ends the wait.
 pub(crate) use self::machine::disable_interrupts;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait};
+pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait, interrupts_enabled};
 
 /// Boot starts the logical tick after `init` and scheduler setup. The first
 /// call enables IRQs, and later calls do nothing. The IRQ acknowledges

@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{AxiomError, Handle, syscall};
+use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
 
 use crate::devices::{self, entropy};
@@ -22,6 +22,7 @@ mod console;
 mod fs;
 mod handles;
 mod ipc;
+mod memory;
 mod net;
 mod process;
 mod user_memory;
@@ -55,6 +56,10 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
         0 => return Err(AxiomError::Busy),
         raw => ObjectId::from_raw(raw),
     };
+    if number >= syscall::PROVISIONAL {
+        return provisional(process, number, args);
+    }
+
     match number {
         syscall::WRITE => console::write(process, arg0, arg1, arg2),
         syscall::EXIT => scheduler::finish_current(UserReturn::Exited(arg0)),
@@ -90,6 +95,52 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
         syscall::RANDOM => random(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument),
     }
+}
+
+/// The calls that only a program built for this ABI version reaches (ADR 0044).
+/// For every other program they do not exist.
+fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+    let version = objects::with_objects(|arena, _| crate::process::version(arena, process))?;
+    if !version.has_provisional_calls() {
+        return Err(AxiomError::InvalidArgument);
+    }
+
+    let [arg0, arg1, arg2, arg3, _] = args;
+    match number {
+        syscall::MEMORY_CREATE => memory::create(process, arg0, arg1, arg2),
+        syscall::MEMORY_INFO => memory::info(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_SELF => memory::own_space(process),
+        syscall::ADDRESS_SPACE_INFO => memory::space_info(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_MAP => memory::map(process, arg0, arg1),
+        syscall::ADDRESS_SPACE_RESERVE => memory::reserve(process, arg0, arg1, arg2),
+        syscall::ADDRESS_SPACE_UNMAP => memory::unmap(process, arg0, arg1, arg2, arg3),
+        syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
+        _ => Err(AxiomError::InvalidArgument),
+    }
+}
+
+/// Checks that the program of `caller` can name `rights`: a 1.0 program knows
+/// only the rights of its version (ADR 0045).
+///
+/// # Errors
+///
+/// `InvalidArgument` for a right that is unknown to the program.
+fn check_rights(arena: &ObjectArena, caller: ObjectId, rights: Rights) -> Result<(), AxiomError> {
+    let version = crate::process::version(arena, caller)?;
+    if version.has_provisional_calls() || Rights::VERSION_1.contains(rights) {
+        Ok(())
+    } else {
+        Err(AxiomError::InvalidArgument)
+    }
+}
+
+/// [`check_rights`] for the rights in an array of grants.
+fn check_granted_rights(
+    caller: ObjectId,
+    rights: impl Iterator<Item = Rights>,
+) -> Result<(), AxiomError> {
+    let named = rights.fold(Rights::NONE, Rights::union);
+    objects::with_objects(|arena, _| check_rights(arena, caller, named))
 }
 
 /// A handle from a register value; one wider than 32 bits names no handle.

@@ -23,7 +23,7 @@ use abi::{AxiomError, Handle, Rights, fs, syscall};
 use alloc::vec::Vec;
 
 use crate::objects;
-use crate::process::loader;
+use crate::process::{self, ProgramImage, loader};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::proxy::{DATA, Proxy};
@@ -159,6 +159,19 @@ pub(super) fn run() {
         .equals(b.run(&hello.for_version(version::LEGACY)), exited);
     c.check("a program without a note runs")
         .equals(b.run(&hello.without_note()), exited);
+
+    let of = |image: &[u8]| {
+        let process = process::spawn(ProgramImage::Elf(image), &[]).expect("spawn");
+        let version = process::program_version(process);
+        process::close(process).expect("close");
+        version
+    };
+    c.check("a process keeps the version of its note")
+        .equals(of(&hello.image), Ok(version::CURRENT));
+    c.check("a 1.0 program stays one")
+        .equals(of(&hello.for_version(version::LEGACY)), Ok(version::LEGACY));
+    c.check("and so is a program without a note")
+        .equals(of(&hello.without_note()), Ok(version::LEGACY));
 
     let running = counts();
     let Version { major, minor } = version::CURRENT;

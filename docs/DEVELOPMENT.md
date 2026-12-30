@@ -262,7 +262,11 @@ These notes cover the implementation through 0.6.0. The
   effect in one `complete` round. The closure can run several times, so it
   must change nothing before `ready` succeeds, and it must take nothing from
   a value it computed in an earlier round. Device work goes between rounds,
-  on kernel memory.
+  on kernel memory. A call keeps no reference, pin, or heap memory on its
+  stack while it can give up the CPU (U9).
+- `objects::address_space` makes every change to a user mapping. Prepare the
+  change under `OBJECTS`, then call `Change::complete`. Nothing else may write
+  user page-table entries, because the table of ranges must agree with them.
 - Process grants occupy `rdi`, `rsi`, `rdx`, and `rcx`. Argument bytes use
   `r8` and `r9`. The shells use slot 0 for console and slot 1 for the base
   directory. The two service endpoints fill the remaining slots.
@@ -369,11 +373,14 @@ These notes cover the implementation through 0.6.0. The
   or the kernel. Use `ipc::kernel_pair` for paired endpoints and
   `process::close_in` to end a proxy's child. A lost wake hangs `finish`
   until the harness's 60-second timeout.
-- `memory::change_user_page` changes one user page in the `user-copy` image:
-  it can leave, arrive, lose write access, or go away. `after_round` in that
-  case runs a queued change right after a round releases the lock, which is
-  where a second CPU could act. The case also takes the user half of the
-  page table away during each round, so a copy through a user address faults.
+- The feature `user-page-hooks` adds the hooks in `kernel/src/tests/hooks.rs` to
+  the cases that need them. `memory::change_user_page` changes one user page. It
+  can leave, arrive, or lose write access. `after_round` runs a queued change
+  right after a round releases the lock, which is where a second CPU could act.
+  `user-copy` also takes the user half of the page table away during each round,
+  so a copy through a user address faults.
+- `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
+  `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live
   objects by kind, kernel handles, ring-0 stack slots, and filesystem
   nodes, data, and pins. Compare after each cycle. To test an exhausted

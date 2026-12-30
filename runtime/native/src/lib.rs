@@ -12,7 +12,7 @@
 //!
 //! The returned value is the exit status. Programs are allocation-free:
 //! there is no user heap; a program that needs more than its 64 KiB stack
-//! claims a static [`Region`] once.
+//! claims a static [`Region`] once, or takes a [`memory::Buffer`].
 //!
 //! Writing to one's own console cannot report its own failure, so console
 //! output is best-effort: [`print!`], [`println!`], [`Out::print`], and
@@ -26,6 +26,8 @@
               single-claim statics are inline assembly or rely on an invariant the compiler \
               cannot see"
 )]
+
+pub mod memory;
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;

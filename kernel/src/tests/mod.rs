@@ -19,6 +19,8 @@ mod block;
     feature = "test-http",
     feature = "test-https",
     feature = "test-ipc",
+    feature = "test-mem-negative",
+    feature = "test-mem-objects",
     feature = "test-net",
     feature = "test-netd",
     feature = "test-route",
@@ -49,6 +51,8 @@ mod fs;
 mod fs_negative;
 #[cfg(feature = "test-handles")]
 mod handles;
+#[cfg(feature = "user-page-hooks")]
+pub(crate) mod hooks;
 #[cfg(any(feature = "test-http", feature = "test-https"))]
 mod http;
 #[cfg(feature = "test-https")]
@@ -57,6 +61,12 @@ mod https;
 mod input;
 #[cfg(feature = "test-ipc")]
 mod ipc;
+#[cfg(any(feature = "test-mem-objects", feature = "test-mem-negative"))]
+mod mem_client;
+#[cfg(feature = "test-mem-negative")]
+mod mem_negative;
+#[cfg(feature = "test-mem-objects")]
+mod mem_objects;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-net")]
@@ -93,7 +103,7 @@ mod process;
     feature = "test-clock",
     feature = "test-https",
     feature = "test-route",
-    feature = "test-user-copy"
+    feature = "user-page-hooks"
 ))]
 mod proxy;
 #[cfg(feature = "test-route")]
@@ -140,7 +150,7 @@ use crate::console::println;
     feature = "test-clock",
     feature = "test-https",
     feature = "test-route",
-    feature = "test-user-copy"
+    feature = "user-page-hooks"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -156,6 +166,7 @@ pub(crate) struct Counts {
     files: usize,
     directories: usize,
     channels: usize,
+    memory_objects: usize,
     fs: Option<vfs::Usage>,
     disk_pins: Option<usize>,
 }
@@ -180,7 +191,7 @@ pub(crate) struct Counts {
     feature = "test-clock",
     feature = "test-https",
     feature = "test-route",
-    feature = "test-user-copy"
+    feature = "user-page-hooks"
 ))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 pub(crate) fn counts() -> Counts {
@@ -201,6 +212,7 @@ pub(crate) fn counts() -> Counts {
         files: objects.live(ObjectKind::File),
         directories: objects.live(ObjectKind::Directory),
         channels: objects.live(ObjectKind::Channel),
+        memory_objects: objects.live(ObjectKind::MemoryRegion),
         fs: crate::filesystem::usage(),
         disk_pins: crate::filesystem::disk_usage().map(|usage| usage.pins),
     }
@@ -255,7 +267,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-clock") as usize
     + cfg!(feature = "test-https") as usize
     + cfg!(feature = "test-route") as usize
-    + cfg!(feature = "test-user-copy") as usize;
+    + cfg!(feature = "test-user-copy") as usize
+    + cfg!(feature = "test-mem-objects") as usize
+    + cfg!(feature = "test-mem-negative") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -349,6 +363,10 @@ fn run_selected_case() {
     route::run();
     #[cfg(feature = "test-user-copy")]
     user_copy::run();
+    #[cfg(feature = "test-mem-objects")]
+    mem_objects::run();
+    #[cfg(feature = "test-mem-negative")]
+    mem_negative::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

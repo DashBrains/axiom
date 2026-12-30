@@ -13,8 +13,11 @@
 //!   wait, and the call waits again.
 //! - **Refusals:** a page that cannot be supplied, a deadline, an unmap, a
 //!   protect, or a closed handle ends the call with its error and no effect.
+//! - **Deadlines:** the first event that ends a wait decides. A late page does
+//!   not undo a timeout, and a wake for something else does not extend it.
 //! - **Records:** a grant record is read once, so a later change to it has no
-//!   effect.
+//!   effect. A call never waits for a record, or for its data, with a handle
+//!   that is closed.
 //! - **Device calls:** a file call checks its handle and its output again
 //!   after the device work. A write that is done reports its count.
 //! - **Copies:** each round runs with the user half of the address space
@@ -33,17 +36,17 @@ use abi::channel::FOREVER;
 use abi::fs::{CREATE, SEEK_CURRENT, SEEK_SET, Stat};
 use abi::process::{ExitStatus, Grant};
 use abi::{AxiomError, Handle, Rights, syscall, user};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use spin::Mutex;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::arch::paging::{PageChange, UserAddress, UserPage};
-use crate::memory::{self, UserMapping};
+use crate::arch::paging::PageChange;
+use crate::memory;
 use crate::objects;
 use crate::process;
-use crate::scheduler::{self, Block, ThreadState};
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::hooks::{Space, arm, is_waiting};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern};
 use crate::{arch, console};
 
@@ -59,39 +62,11 @@ const PATIENCE: usize = 200;
 /// expects it once.
 const LINE: &[u8] = b"user-copy: this line appears once\n";
 
+/// What a [`Hook`] saw. Each check stores its own value first.
+static SEEN: AtomicUsize = AtomicUsize::new(0);
+
 /// A system call: its number and its arguments.
 type Call = (u64, [u64; 5]);
-
-/// An action for [`after_round`] to run.
-struct Hook {
-    /// Rounds still to come, with the one that triggers the action.
-    rounds: usize,
-    action: Box<dyn FnOnce() + Send>,
-}
-
-static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
-
-/// Runs `action` after the next `rounds` rounds of system calls.
-fn arm(rounds: usize, action: impl FnOnce() + Send + 'static) {
-    *HOOK.lock() = Some(Hook {
-        rounds,
-        action: Box::new(action),
-    });
-}
-
-/// Called by the copy loop after each round, with no lock held.
-pub(crate) fn after_round() {
-    let due = {
-        let mut hook = HOOK.lock();
-        if let Some(hook) = hook.as_mut() {
-            hook.rounds -= 1;
-        }
-        hook.take_if(|hook| hook.rounds == 0)
-    };
-    if let Some(hook) = due {
-        (hook.action)();
-    }
-}
 
 /// Hides the user half of the running address space until it is dropped, by
 /// activating the kernel's own table.
@@ -122,7 +97,7 @@ impl Drop for HiddenUserHalf {
 struct Bench {
     checks: Checks,
     proxy: Proxy,
-    space: u64,
+    space: Space,
 }
 
 impl Bench {
@@ -155,31 +130,26 @@ impl Bench {
     /// Changes the proxy's page at `page`, and starts the next round of a
     /// call that waits, unless the change is one a waiting call can ignore.
     fn change(&self, page: u64, change: PageChange) {
-        change_page(self.space, page, change);
+        self.space.change(page, change);
     }
 
     /// Says that the page a call waits for cannot be supplied.
     fn refuse(&self) {
-        scheduler::refuse_page_waiters(self.space);
+        scheduler::refuse_page_waiters(self.space.root);
     }
 
     /// Maps a new data page that starts with `bytes`.
     fn map(&self, page: u64, bytes: &[u8]) {
-        let mapping = UserMapping {
-            root: self.space,
-            virt: page,
-            kind: UserPage::Data,
-        };
-        memory::map_user_page(mapping, |target| {
-            target[..bytes.len()].copy_from_slice(bytes);
-        })
-        .expect("map a page");
-        scheduler::wake_page_waiters(self.space);
+        self.space.map(page, bytes);
+    }
+
+    fn unmap(&self, page: u64) {
+        self.space.unmap(page);
     }
 
     /// Replaces the page at `page` with a new, empty one.
     fn replace(&self, page: u64) {
-        self.change(page, PageChange::Unmap);
+        self.unmap(page);
         self.map(page, b"");
     }
 
@@ -239,27 +209,6 @@ impl Bench {
     }
 }
 
-fn address(root: u64, virt: u64) -> UserAddress {
-    UserAddress { root, virt }
-}
-
-fn change_page(space: u64, page: u64, change: PageChange) {
-    memory::change_user_page(address(space, page), change).expect("a mapped page");
-    match change {
-        PageChange::Arrive | PageChange::Protect | PageChange::Unmap => {
-            scheduler::wake_page_waiters(space);
-        }
-        PageChange::Leave | PageChange::Clean => {}
-    }
-}
-
-fn is_waiting(slot: usize) -> bool {
-    matches!(
-        scheduler::state(slot),
-        ThreadState::Blocked(Block::Page { .. })
-    )
-}
-
 fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
 }
@@ -301,7 +250,7 @@ pub(super) fn run() {
         console: handles[1],
         device: handles[2],
     };
-    let space = proxy.address_space();
+    let space = proxy.space();
     let mut bench = Bench {
         checks: Checks::new("user-copy"),
         proxy,
@@ -312,7 +261,10 @@ pub(super) fn run() {
     outputs(&mut bench);
     records(&mut bench, handles.root);
     handles_closed(&mut bench);
+    argument_closed(&mut bench, handles.root);
     deadlines(&mut bench);
+    late_events(&mut bench);
+    empty_buffers(&mut bench, handles);
     console_calls(&mut bench, handles.console);
     random(&mut bench);
     files(&mut bench, handles.root);
@@ -320,6 +272,7 @@ pub(super) fn run() {
     programs(&mut bench, handles);
     network(&mut bench, handles.device);
     killed(&mut bench);
+    killed_after_device_work(&mut bench);
 
     let Bench {
         mut checks, proxy, ..
@@ -350,7 +303,7 @@ fn inputs(b: &mut Bench) {
         "nothing is visible during the wait",
         (queued(), queued_before),
     );
-    let again = b.waits_again_after(|b| scheduler::wake_page_waiters(b.space));
+    let again = b.waits_again_after(|b| scheduler::wake_page_waiters(b.space.root));
     b.is("a wake without the page starts another wait", (again, true));
     b.proxy.write(DATA, b"later");
     b.change(DATA, PageChange::Arrive);
@@ -405,7 +358,7 @@ fn inputs(b: &mut Bench) {
         "a call waits before a page is replaced",
         (syscall::SEND, [raw(from), DATA, 5, 0, 0]),
     );
-    b.change(DATA, PageChange::Unmap);
+    b.unmap(DATA);
     b.map(DATA, b"fresh");
     b.finish("a new mapping at the address is used", Ok(0));
     let received = b.proxy.receive(to, 64, 0).map(|(bytes, _)| bytes);
@@ -416,7 +369,7 @@ fn inputs(b: &mut Bench) {
         "a call waits before a page is unmapped",
         (syscall::SEND, [raw(from), across, 9, 0, 0]),
     );
-    b.change(DATA_2, PageChange::Unmap);
+    b.unmap(DATA_2);
     b.finish(
         "an unmap of the other page is InvalidArgument",
         Err(AxiomError::InvalidArgument),
@@ -426,7 +379,7 @@ fn inputs(b: &mut Bench) {
 
     // The page arrives after the round, before the thread sleeps.
     let space = b.space;
-    arm(1, move || change_page(space, DATA, PageChange::Arrive));
+    arm(1, move || space.change(DATA, PageChange::Arrive));
     let sent = b.proxy.call(syscall::SEND, [raw(from), DATA, 5, 0, 0]);
     b.is("an arrival before the sleep is not lost", (sent, Ok(0)));
     b.proxy.receive(to, 64, 0).expect("drain");
@@ -468,7 +421,7 @@ fn outputs(b: &mut Bench) {
         "a receive waits before an unmap",
         (syscall::RECEIVE, two_buffers),
     );
-    b.change(DATA_2, PageChange::Unmap);
+    b.unmap(DATA_2);
     b.finish(
         "an unmap of the buffer it does not wait for counts too",
         Err(AxiomError::InvalidArgument),
@@ -522,7 +475,7 @@ fn outputs(b: &mut Bench) {
         "holds the handle over the bytes",
         (b.data(DATA + 4, 4), b"EFGH".to_vec()),
     );
-    let modified = memory::user_page_modified(address(b.space, DATA));
+    let modified = memory::user_page_modified(b.space.address(DATA));
     b.is(
         "a page the kernel wrote is modified",
         (modified, Some(true)),
@@ -533,7 +486,7 @@ fn outputs(b: &mut Bench) {
     b.proxy
         .call(syscall::SEND, [raw(from), DATA, 8, 0, 0])
         .expect("send");
-    let modified = memory::user_page_modified(address(b.space, DATA));
+    let modified = memory::user_page_modified(b.space.address(DATA));
     b.is("a page the kernel read is not", (modified, Some(false)));
 
     for handle in [from, to, granted, other, Handle::from_raw(moved)] {
@@ -638,6 +591,38 @@ fn handles_closed(b: &mut Bench) {
     b.proxy.close(last).expect("close");
 }
 
+/// A handle among the arguments is checked again while a call waits for its
+/// grant record.
+fn argument_closed(b: &mut Bench, root: Handle) {
+    let (from, to) = b.proxy.channel().expect("channel");
+    b.write_grants(PATH_B, &[(to, Rights::READ)]);
+    b.change(PATHS, PageChange::Leave);
+    b.post(
+        "a send waits for its grant record",
+        (syscall::SEND, [raw(from), DATA, 1, PATH_B, 1]),
+    );
+    b.closer(from)();
+    b.finish(
+        "a closed endpoint ends it without the record",
+        Err(AxiomError::InvalidHandle),
+    );
+    b.change(PATHS, PageChange::Arrive);
+    b.proxy.close(to).expect("close");
+
+    let hello = b.proxy.open(root, "bin/hello", READ).expect("open");
+    b.change(PATHS, PageChange::Leave);
+    b.post(
+        "a spawn waits for its grant record",
+        (syscall::SPAWN, [raw(hello), PATH_B, 1, DATA, 1]),
+    );
+    b.closer(hello)();
+    b.finish(
+        "a closed program file ends it without the record",
+        Err(AxiomError::InvalidHandle),
+    );
+    b.change(PATHS, PageChange::Arrive);
+}
+
 /// The one call with a timeout, `wait_any`.
 fn deadlines(b: &mut Bench) {
     let (from, to) = b.proxy.channel().expect("channel");
@@ -658,8 +643,132 @@ fn deadlines(b: &mut Bench) {
     b.change(DATA, PageChange::Arrive);
     b.finish("and finds the endpoint ready", Ok(0));
 
+    let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 0, 0, 0]);
+    b.is("a zero timeout succeeds on a present page", (result, Ok(0)));
+    b.change(DATA, PageChange::Leave);
+    SEEN.store(usize::MAX, Ordering::Relaxed);
+    arm(1, || SEEN.store(scheduler::page_waits(), Ordering::Relaxed));
+    let result = b.proxy.call(syscall::WAIT_ANY, [DATA, 1, 0, 0, 0]);
+    b.is(
+        "a zero timeout on an absent page is TimedOut",
+        (result, Err(AxiomError::TimedOut)),
+    );
+    b.is(
+        "and never registers a wait",
+        (SEEN.load(Ordering::Relaxed), 0),
+    );
+    b.change(DATA, PageChange::Arrive);
+
     b.proxy.close(from).expect("close");
     b.proxy.close(to).expect("close");
+}
+
+/// Events around the deadline of a wait. The kernel thread is not preempted,
+/// so the waiting thread runs only when the test lets it.
+fn late_events(b: &mut Bench) {
+    const TIMEOUT: u64 = 3;
+    let (from, to) = b.proxy.channel().expect("channel");
+    b.proxy.send(from, b"m", &[]).expect("send");
+    b.proxy.write(DATA, &to.to_raw().to_le_bytes());
+    let wait = (syscall::WAIT_ANY, [DATA, 1, TIMEOUT, 0, 0]);
+    let pass_deadline = || {
+        let deadline = clock::ticks() + TIMEOUT;
+        while clock::ticks() <= deadline {
+            core::hint::spin_loop();
+        }
+    };
+
+    b.change(DATA, PageChange::Leave);
+    b.post("a call with a deadline waits", wait);
+    pass_deadline();
+    b.change(DATA, PageChange::Arrive);
+    b.finish(
+        "a page that arrives after the deadline is too late",
+        Err(AxiomError::TimedOut),
+    );
+
+    b.change(DATA, PageChange::Leave);
+    b.post("it waits again", wait);
+    b.refuse();
+    pass_deadline();
+    b.finish(
+        "a refusal before the deadline stays",
+        Err(AxiomError::PageUnavailable),
+    );
+
+    b.post("and once more", wait);
+    let started = clock::ticks();
+    while !b.proxy.is_done() && clock::ticks() < started + 50 * TIMEOUT {
+        scheduler::wake_page_waiters(b.space.root);
+        scheduler::kernel_yield();
+    }
+    b.is(
+        "wakes for other pages do not extend the deadline",
+        (b.proxy.is_done(), true),
+    );
+    b.finish("which ends the call", Err(AxiomError::TimedOut));
+    b.is("no registration is left", (scheduler::page_waits(), 0));
+    b.change(DATA, PageChange::Arrive);
+
+    b.proxy.close(from).expect("close");
+    b.proxy.close(to).expect("close");
+}
+
+/// An empty buffer names no page, wherever it points in the window.
+fn empty_buffers(b: &mut Bench, handles: Handles) {
+    let directory = b.proxy.open(handles.root, "", READ).expect("open");
+    b.change(DATA, PageChange::Leave);
+    for (name, (number, args), want) in [
+        (
+            "an empty console write needs no page",
+            (syscall::WRITE, [raw(handles.console), DATA + 5, 0, 0, 0]),
+            Ok(0),
+        ),
+        (
+            "an empty console read needs none",
+            (syscall::READ, [raw(handles.console), DATA + 5, 0, 0, 0]),
+            Ok(0),
+        ),
+        (
+            "an empty buffer outside the window is InvalidArgument",
+            (
+                syscall::WRITE,
+                [raw(handles.console), user::WINDOW_END + 1, 0, 0, 0],
+            ),
+            Err(AxiomError::InvalidArgument),
+        ),
+        (
+            "an entry that cannot fit is refused without a wait",
+            (syscall::READDIR, [raw(directory), 0, DATA + 5, 0, 0]),
+            Err(AxiomError::InvalidArgument),
+        ),
+    ] {
+        let result = b.proxy.call(number, args);
+        b.is(name, (result, want));
+    }
+    b.change(DATA, PageChange::Arrive);
+
+    let space = b.space;
+    arm(1, move || space.change(DATA, PageChange::Leave));
+    let result = b
+        .proxy
+        .call(syscall::READDIR, [raw(directory), 0, DATA, 1, 0]);
+    b.is(
+        "also when its page left during the device work",
+        (result, Err(AxiomError::InvalidArgument)),
+    );
+    b.change(DATA, PageChange::Arrive);
+
+    // Past the last entry there is nothing to copy, but still a last round.
+    let end = [raw(directory), 1000, DATA, 256, 0];
+    let result = b.proxy.call(syscall::READDIR, end);
+    b.is("the end of a directory is 0", (result, Ok(0)));
+    arm(1, b.closer(directory));
+    let result = b.proxy.call(syscall::READDIR, end);
+    b.is(
+        "but not through a handle closed during the device work",
+        (result, Err(AxiomError::InvalidHandle)),
+    );
 }
 
 fn console_calls(b: &mut Bench, console: Handle) {
@@ -723,10 +832,24 @@ fn files(b: &mut Bench, root: Handle) {
     b.proxy.seek(file, 0, SEEK_SET).expect("seek");
 
     let read = (syscall::READ, [raw(file), DATA, 40, 0, 0]);
+    b.change(DATA, PageChange::Leave);
+    b.post("a file read waits for its output", read);
+    SEEN.store(usize::MAX, Ordering::Relaxed);
+    arm(1, || {
+        SEEN.store(usize::from(arch::interrupts_enabled()), Ordering::Relaxed);
+    });
+    b.change(DATA, PageChange::Arrive);
+    b.finish("and then reads", Ok(40));
+    b.is(
+        "with interrupts on after the wait",
+        (SEEN.load(Ordering::Relaxed), 1),
+    );
+    b.proxy.seek(file, 0, SEEK_SET).expect("seek");
+
     b.refused("a file read can be refused", (DATA, read));
     b.offset_is("and keeps the offset", (file, 0));
     b.replace(DATA);
-    arm(1, move || change_page(space, DATA, PageChange::Leave));
+    arm(1, move || space.change(DATA, PageChange::Leave));
     b.post(
         "a page that leaves during the device work is waited for",
         read,
@@ -739,7 +862,7 @@ fn files(b: &mut Bench, root: Handle) {
     );
     b.offset_is("and one move of the offset", (file, 40));
 
-    arm(1, move || change_page(space, DATA, PageChange::Unmap));
+    arm(1, move || space.unmap(DATA));
     let result = b.proxy.call(read.0, read.1);
     b.map(DATA, b"");
     b.is(
@@ -776,7 +899,7 @@ fn files(b: &mut Bench, root: Handle) {
     b.is("both writes are in the file", (bytes, Ok(changed)));
 
     let stat = (syscall::STAT, [raw(file), DATA, 0, 0, 0]);
-    arm(1, move || change_page(space, DATA, PageChange::Leave));
+    arm(1, move || space.change(DATA, PageChange::Leave));
     b.post("stat waits for a page that left", stat);
     b.change(DATA, PageChange::Arrive);
     b.finish("and then answers", Ok(0));
@@ -790,7 +913,7 @@ fn files(b: &mut Bench, root: Handle) {
     b.post("readdir waits", readdir);
     b.change(DATA, PageChange::Arrive);
     b.finish("and then returns the entry", whole);
-    arm(1, move || change_page(space, DATA, PageChange::Unmap));
+    arm(1, move || space.unmap(DATA));
     let result = b.proxy.call(readdir.0, readdir.1);
     b.map(DATA, b"");
     b.is(
@@ -866,6 +989,24 @@ fn programs(b: &mut Bench, handles: Handles) {
     b.refused("spawn can be refused", (DATA, spawn));
     b.is("and starts nothing", (counts(), running.clone()));
 
+    // A grant the caller cannot give ends the call before it waits.
+    b.change(DATA, PageChange::Leave);
+    b.write_grants(PATH_B, &[(hello, Rights::READ)]);
+    let result = b.proxy.call(spawn.0, spawn.1);
+    b.is(
+        "spawn does not wait with a grant that lacks DUPLICATE",
+        (result, Err(AxiomError::AccessDenied)),
+    );
+    let copy = Rights::WRITE | Rights::DUPLICATE;
+    let copy = b.proxy.duplicate(handles.console, copy).expect("duplicate");
+    b.write_grants(PATH_B, &[(copy, Rights::WRITE)]);
+    b.post("spawn waits with a good grant", spawn);
+    b.closer(copy)();
+    b.finish("until the grant is closed", Err(AxiomError::InvalidHandle));
+    b.change(DATA, PageChange::Arrive);
+    b.write_grants(PATH_B, &[(handles.console, Rights::WRITE)]);
+    b.is("and still starts nothing", (counts(), running.clone()));
+
     b.change(DATA, PageChange::Leave);
     b.post("spawn waits for its arguments", spawn);
     b.proxy.write(PATH_B, &[0xff; Grant::SIZE]);
@@ -881,7 +1022,15 @@ fn programs(b: &mut Bench, handles: Handles) {
     let child = child.expect("a child");
 
     let wait = (syscall::WAIT, [raw(child), DATA, 0, 0, 0]);
+    for _ in 0..PATIENCE {
+        scheduler::kernel_yield();
+    }
+    let ended = ended_threads();
     b.refused("wait can be refused", (DATA, wait));
+    b.is(
+        "and does not reap the child",
+        ((ended, ended_threads()), (1, 1)),
+    );
     b.change(DATA, PageChange::Leave);
     b.post("wait waits for its output", wait);
     b.change(DATA, PageChange::Arrive);
@@ -950,11 +1099,60 @@ fn network(b: &mut Bench, device: Handle) {
         .expect("quit");
 }
 
+/// User threads that have ended and are not reaped.
+fn ended_threads() -> usize {
+    (0..process::usermode::KERNEL_STACK_SLOTS)
+        .filter(|&slot| matches!(scheduler::state(slot), ThreadState::Finished(_)))
+        .count()
+}
+
+/// A process destroyed while a file call waits for its output, after the
+/// device work. Its open files and directories are its own.
+fn killed_after_device_work(b: &mut Bench) {
+    let root = objects::boot_handles().expect("boot handles").root;
+    let file = |doomed: &mut Proxy, root| doomed.open(root, "bin/hello", READ);
+    let directory = |doomed: &mut Proxy, root| doomed.open(root, "", READ);
+    let cases: [(&str, OpenOwn, Call); 3] = [
+        ("read", file, (syscall::READ, [0, DATA, 40, 0, 0])),
+        ("stat", file, (syscall::STAT, [0, DATA, 0, 0, 0])),
+        (
+            "readdir",
+            directory,
+            (syscall::READDIR, [0, 0, DATA, 256, 0]),
+        ),
+    ];
+
+    for (name, open, (number, mut args)) in cases {
+        let before = counts();
+        let (mut doomed, handles) = Proxy::new(&[(root, Rights::READ)]);
+        args[0] = raw(open(&mut doomed, handles[0]).expect("open"));
+        let space = doomed.space();
+        arm(1, move || space.change(DATA, PageChange::Leave));
+        doomed.post(number, args);
+        for _ in 0..PATIENCE {
+            if is_waiting(doomed.slot()) {
+                break;
+            }
+            scheduler::kernel_yield();
+        }
+
+        let waits = scheduler::page_waits();
+        drop(doomed);
+        b.is(
+            &alloc::format!("a killed {name} that waits keeps no reference"),
+            ((waits, counts()), (1, before)),
+        );
+    }
+}
+
+/// Opens something that only the process holds.
+type OpenOwn = fn(&mut Proxy, Handle) -> Result<Handle, AxiomError>;
+
 /// A process destroyed while its thread waits for a page.
 fn killed(b: &mut Bench) {
     let before = counts();
     let (mut doomed, _) = Proxy::new(&[]);
-    change_page(doomed.address_space(), DATA, PageChange::Leave);
+    doomed.space().change(DATA, PageChange::Leave);
     doomed.post(syscall::WAIT_ANY, [DATA, 1, FOREVER, 0, 0]);
     for _ in 0..PATIENCE {
         if is_waiting(doomed.slot()) {

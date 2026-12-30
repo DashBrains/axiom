@@ -121,7 +121,7 @@ fn abi_note() -> RawNote {
 }
 
 #[test]
-fn the_note_the_abi_crate_emits_is_the_note_this_parser_reads() {
+fn the_note_the_abi_crate_defines_is_the_note_this_parser_reads() {
     let note = version::NOTE;
     let expected = RawNote::abi(version::CURRENT);
 

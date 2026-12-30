@@ -1,5 +1,95 @@
 # Axiom status
 
+## M33 memory objects, step 2
+
+Complete on macOS, with two checks open (see below). A ring-3 program can now
+create memory objects and map, reserve, unmap, and query ranges in its own
+address space, as [ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines.
+The kernel interface version is 1.2. The new calls have the provisional numbers
+64 to 71. A program of version 1.0 gets `InvalidArgument` for all of them, and
+for the new `EXECUTE` and `TRANSFER` rights.
+
+A memory object owns a fixed number of cleared frames. Handles and mappings keep
+it alive, and the last of them frees it. Program segments and stacks are now
+objects too. An address space keeps up to 256 ranges, each free, reserved, or
+mapped. A change checks everything and takes what it needs in one step, so a
+refused call has no effect. Large changes work in groups and give up the CPU
+between them. If the program is ended meanwhile, its teardown frees everything.
+`send` and `spawn` refuse a memory object with `Unsupported`.
+
+This step also corrects the waits of the step before it:
+
+- A file call gives back its reference before it can wait for its output page. A
+  program killed during that wait used to leak the open file.
+- Copying the grant records of `send` and `spawn` checks the endpoint or the file
+  again after each wait. A `spawn` that would wait checks its grants first.
+- The first outcome of a page wait stays, and no wake moves a deadline.
+- A system call goes on with interrupts enabled after a wait. They stayed masked
+  before.
+- `wait` reaps the child only in the round that delivers its status. `seek` works in
+  one hold of the lock. An empty buffer never waits.
+
+Changed files:
+
+- `protocols/kernel-abi/` holds the records, permissions, rights, and call numbers.
+  `runtime/native/` wraps the calls and offers `Buffer`, a safe piece of memory
+  that is unmapped on drop.
+- `kernel/mapping-table/` is a new host-tested crate for the ranges of one address
+  space. `kernel/src/objects/address_space.rs` makes every change of a mapping.
+- `kernel/src/memory/` promises, clears, and frees the frames of objects.
+  `kernel/src/arch/x86_64/paging.rs` changes page-table entries and has one place
+  that makes CPUs forget translations.
+- `kernel/src/process/` maps segments and stacks as objects and keeps the version of
+  each program. `kernel/src/syscall/` and `kernel/src/scheduler/` hold the new calls
+  and the corrected waits.
+- `system/filesystem/fat32/` allows 128 open nodes, as many as there are objects.
+- `kernel/src/tests/` and `tools/test-serial.sh` gain the `mem-objects` and
+  `mem-negative` cases. `tools/check-layout.sh` allows the new crate. The ADRs,
+  invariants, architecture, design, development, and README documents describe the
+  new rules.
+
+Decisions:
+
+- The kernel refuses a mapping that is both writable and executable now, because
+  `map` already takes both permissions. Any program may ask for `EXECUTE` until jobs
+  bring a policy.
+- `spawn` keeps the order of its errors from version 1.0, which reports a bad image
+  before a bad grant. ADR 0045 records this exception.
+- The object arena holds 128 objects instead of 64. All memory objects together can
+  hold 512 MiB and leave 1,024 frames to the kernel. The allocator uses physical
+  memory below 8 GiB and remembers every freed frame there. The old list forgot
+  frames beyond 1,024.
+- An unmap leaves empty page tables in place until the address space goes.
+- No registry dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 495 host tests and third-party notices.
+  `tools/ci.sh miri` passed all 29 driver tests.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed all 45
+  x86-64 cases. In an earlier debug run `fat-write` and `persist` timed out, on a
+  host with little free disk space. The cause is not proven. Both then passed
+  three runs in a row and the complete run.
+- `tools/test-serial.sh --arch aarch64 boot breakpoint panic` passed all three
+  ARM64 cases. The runs used `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=0`
+  to limit disk use.
+- `tools/build-image.sh --release` produced the same 901,648-byte boot archive here
+  and from a fresh copy of the source at another path, with SHA-256
+  `b95da57cdb137544bdbc5091f495e11422afb26263ce55d8a5ad224977a8b3d9`.
+- 17 mutations each failed a test and were reverted. They cover the rounds and
+  waits of a call, the version check, the TLB flush, frames freed before their
+  last mapping goes, uncleared objects, overlapping mappings, and provisional
+  calls from an old program.
+- The expected live object counts of `shell`, `userland`, `service`, and `ping`
+  went up, because segments and stacks are now objects.
+
+Known limits: one process can use all 128 objects or all memory for objects until
+quotas exist. The kernel has one CPU and one thread per process, so the tests change
+mappings between rounds from the kernel. Memory from the physical address 8 GiB on is
+not used. No program uses the new calls yet. `protect`, cache modes, a user heap,
+and the move of programs to the new calls have not started. The Ubuntu 24.04
+container check and the interactive smoke test have not run.
+
 ## M33 memory objects, step 1
 
 Complete on macOS, with two checks open (see below). Every user program now
@@ -42,6 +132,9 @@ exercise the wait.
 
 Decisions:
 
+- The runtime crate emits the version note, and the ABI crate defines it. A
+  static in that section of the ABI crate breaks host builds on macOS, and the
+  kernel would carry it.
 - `.data.rel.ro` moved from `.rodata` to `.data` in the linker scripts. It
   made the read-only segment writable, and the note could not share a page with
   it. The read-only data of those programs is now mapped read-only.

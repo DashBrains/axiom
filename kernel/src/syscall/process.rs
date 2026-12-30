@@ -15,11 +15,13 @@ use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::fs::Held;
-use super::user_memory::{NEVER, Read, Stop, UserBuffer, Write, complete, copy_in};
-use super::{user_handle, with_own_handles};
+use super::user_memory::{NEVER, Read, Record, Stop, UserBuffer, Write, complete, copy_in};
+use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::objects;
 use crate::process::loader::{self, LoadError};
-use crate::process::{GrantSource, NewProcess, Poll, ProgramImage, create, poll, start_locked};
+use crate::process::{
+    GrantSource, NewProcess, Poll, ProgramImage, check_can_leave, create, peek, poll, start_locked,
+};
 use crate::scheduler::Block;
 
 /// The error a user sees for a failed load.
@@ -62,7 +64,14 @@ pub(super) fn spawn(
     let args_source = UserBuffer::<Read>::new_unless_empty(args_pointer, args_length as u64)?;
 
     let mut records = [0u8; MAX_GRANTS * Grant::SIZE];
-    copy_in(caller, NEVER, &grant_records, &mut records)?;
+    let copied = Record {
+        source: grant_records,
+        destination: &mut records,
+        deadline: NEVER,
+    };
+    copy_in(caller, copied, |handles| {
+        handles.get(file, program).map(|_| ())
+    })?;
     let mut grants = [(Handle::from_raw(0), Rights::NONE); MAX_GRANTS];
     let (records, _) = records.as_chunks::<{ Grant::SIZE }>();
     for (record, grant) in records.iter().zip(grants.iter_mut()).take(count) {
@@ -70,11 +79,21 @@ pub(super) fn spawn(
         *grant = (decoded.handle, decoded.rights);
     }
     let grants = grants.get(..count).ok_or(AxiomError::InvalidArgument)?;
+    check_granted_rights(caller, grants.iter().map(|&(_, rights)| rights))?;
 
     let mut args = [0u8; MAX_ARGS];
     let description = Held::new(complete(caller, |round| {
         let id = round.handles.get(file, program)?;
         let source = round.memory.check(&args_source)?;
+        // `create` checks the grants when it takes them, after the image. A
+        // call that would wait checks them first, so that it never waits for
+        // a page with a grant that is closed or that it may not give.
+        if round.memory.must_wait() {
+            for &(handle, rights) in grants {
+                let (access, _) = round.handles.attenuate(handle, rights)?;
+                check_can_leave(access.kind)?;
+            }
+        }
         let present = round.memory.ready()?;
 
         source.read_to(&present, &mut args)?;
@@ -117,13 +136,14 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
     complete(caller, |round| {
         let id = round.handles.get(handle, child)?;
         let destination = round.memory.check(&destination)?;
-        let result = match poll(round.arena, id)? {
+        let result = match peek(round.arena, id)? {
             Poll::Done(result) => result,
             // Woken once the child's thread has finished (S6).
             Poll::Pending(slot) => return Err(Stop::Event(Block::Child(slot))),
         };
         let present = round.memory.ready()?;
 
+        poll(round.arena, id)?;
         destination.write_from(&present, &result.status().encode())?;
         Ok(0)
     })

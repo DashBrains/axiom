@@ -11,14 +11,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use abi::user;
+use mapping_table::Span;
 
-use crate::arch::paging::{MapError, UserPage};
+use crate::arch::paging::{MapError, UserMapping, UserPage, UserRange};
 use crate::arch::{RegionMap, testing};
 use crate::boot::MemoryRegionKind;
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
-use crate::memory::{self, MemoryError, UserMapping, mmio};
+use crate::memory::{self, MemoryError, Pages, mmio};
 
 use super::{low_byte, to_usize};
 
@@ -129,41 +130,47 @@ fn refused_mappings() {
     );
 
     let root = memory::create_address_space().expect("address space");
-    let page = user::WINDOW_START;
-    let mapping = UserMapping {
+    let page = |start| UserRange {
         root,
-        virt: page,
-        kind: UserPage::Data,
+        span: Span::new(start, FRAME_SIZE).expect("one page"),
     };
-    memory::map_user_page(mapping, |_| {}).expect("first mapping");
+    let pages = Pages::new(1).expect("one page of memory");
+    let frame = pages.frames(0, FRAME_SIZE).expect("its frame");
+    let map = |range| {
+        memory::map_user_range(UserMapping {
+            range,
+            frames: frame,
+            kind: UserPage::Data,
+        })
+    };
+    let first = page(user::WINDOW_START);
+    memory::prepare_user_range(first).expect("page tables");
+    map(first).expect("first mapping");
 
     let mapped = frames_in_use();
-    assert_eq!(
-        memory::map_user_page(mapping, |_| {}),
-        Err(MemoryError::Map(MapError::AlreadyMapped))
-    );
+    assert_eq!(map(first), Err(MemoryError::Map(MapError::AlreadyMapped)));
     assert_eq!(
         frames_in_use(),
         mapped,
-        "a refused user mapping must free its frame"
+        "a refused user mapping must take no frame"
     );
-    assert_eq!(
-        memory::map_user_page(
-            UserMapping {
-                virt: user::WINDOW_START - FRAME_SIZE,
-                ..mapping
-            },
-            |_| {}
-        ),
-        Err(MemoryError::Map(MapError::InvalidAddress))
-    );
+    let outside = page(user::WINDOW_START - FRAME_SIZE);
+    for refused in [memory::prepare_user_range(outside), map(outside)] {
+        assert_eq!(refused, Err(MemoryError::Map(MapError::InvalidAddress)));
+    }
     assert_eq!(
         frames_in_use(),
         mapped,
-        "a user mapping outside the window must free its frame"
+        "a user mapping outside the window must take no frame"
     );
 
     memory::destroy_address_space(root).expect("destroy the address space");
+    assert_eq!(
+        frames_in_use(),
+        baseline + 1,
+        "teardown leaves the page to its owner"
+    );
+    drop(pages);
     assert_eq!(frames_in_use(), baseline, "teardown frees everything");
 
     println!("test memory: refused mappings ok, frames in use back at {baseline}");

@@ -12,7 +12,7 @@ pub struct Version {
 
 /// The version of this crate: what a kernel built with it serves, and what a
 /// program built with it records.
-pub const CURRENT: Version = Version::new(1, 1);
+pub const CURRENT: Version = Version::new(1, 2);
 
 /// The version of a program without a note, and of every program built
 /// before notes existed: the calls below [`crate::syscall::PROVISIONAL`].
@@ -23,21 +23,28 @@ impl Version {
         Self { major, minor }
     }
 
+    /// Whether a program of this version, which the kernel runs, reaches the
+    /// provisional calls and can name rights newer than version 1.0.
+    pub const fn has_provisional_calls(self) -> bool {
+        self.major == 1 && self.minor != LEGACY.minor
+    }
+
     /// Whether a kernel of this version runs a program built for `program`.
     ///
     /// - 1.0 programs run on every kernel of major version 1.
     /// - Provisional versions, 1.n with n above 0, must match exactly.
-    /// - From major version 2, the kernel's minor must be the program's or
+    /// - For major version 2, the kernel's minor must be the program's or
     ///   higher.
+    /// - No rule exists for another major version, so it is refused.
     pub const fn serves(self, program: Self) -> bool {
         if self.major != program.major {
             return false;
         }
 
         match program.major {
-            0 => false,
             1 => program.minor == LEGACY.minor || program.minor == self.minor,
-            _ => program.minor <= self.minor,
+            2 => program.minor <= self.minor,
+            _ => false,
         }
     }
 }
@@ -109,7 +116,7 @@ mod tests {
         );
         assert_eq!((NOTE.name_size, NOTE.descriptor_size, NOTE.kind), (6, 8, 1));
         assert_eq!(NOTE.name, *b"Axiom\0\0\0");
-        assert_eq!((NOTE.major, NOTE.minor, NOTE.flags), (1, 1, 0));
+        assert_eq!((NOTE.major, NOTE.minor, NOTE.flags), (1, 2, 0));
     }
 
     #[test]
@@ -152,9 +159,17 @@ mod tests {
     }
 
     #[test]
+    fn a_major_version_without_a_rule_serves_nothing() {
+        for major in [0, 3, u16::MAX] {
+            let version = Version::new(major, 1);
+            assert!(!version.serves(version), "{version}");
+        }
+    }
+
+    #[test]
     fn this_crate_serves_itself_and_archived_programs() {
         assert!(CURRENT.serves(CURRENT));
         assert!(CURRENT.serves(LEGACY));
-        assert_eq!(CURRENT.to_string(), "1.1");
+        assert_eq!(CURRENT.to_string(), "1.2");
     }
 }

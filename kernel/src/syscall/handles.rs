@@ -3,7 +3,7 @@
 use abi::{AxiomError, Rights};
 use object_arena::ObjectId;
 
-use super::{user_handle, with_own_handles};
+use super::{check_rights, user_handle, with_own_handles};
 use crate::objects::{self, arena_error, undo_insert};
 use crate::{process, scheduler};
 
@@ -14,7 +14,7 @@ pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
     let object = with_own_handles(process, |arena, handles| {
         let object = handles.close(handle)?;
-        scheduler::wake_page_waiters(process::address_space(arena, process)?);
+        scheduler::wake_page_waiters(process::address_space(arena, process)?.root());
         Ok(object)
     })?;
     objects::release(&[object]);
@@ -30,6 +30,7 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         .and_then(Rights::from_bits)
         .ok_or(AxiomError::InvalidArgument)?;
     with_own_handles(process, |arena, handles| {
+        check_rights(arena, process, rights)?;
         let copy = handles.duplicate(handle, rights)?;
         let (_, _, object) = handles.resolve(copy)?;
         if let Err(error) = arena.retain(object) {

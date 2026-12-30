@@ -1,0 +1,519 @@
+//! The ranges of one address space: which are free, reserved, or mapped, and
+//! what a mapping shows (ADR 0045).
+//!
+//! The table holds no page-table entry and no frame. The kernel changes both
+//! beside it, and the table says what it may change.
+//!
+//! - **Ranges** are sorted, never overlap, and are never merged. There are at
+//!   most [`MAX_RANGES`].
+//! - **All or nothing:** a refused change leaves the table as it was.
+//! - **Changes** have a beginning and an end. In between, the range is marked,
+//!   and every other operation on it answers [`Refusal::Changing`]: the caller
+//!   waits and asks again. [`MappingTable::find_free`] never picks a marked
+//!   range.
+//! - **Objects** (`T`) are the caller's references. Each mapped range owns
+//!   one. Splitting a mapping needs another, which
+//!   [`MappingTable::check_unmap`] names, and [`MappingTable::take_object`]
+//!   and [`MappingTable::into_objects`] give them back.
+//!
+//! No `unsafe`. Growing the table can fail and is then refused.
+
+#![cfg_attr(not(test), no_std)]
+#![warn(clippy::indexing_slicing, clippy::string_slice)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use abi::memory::Permissions;
+use abi::user::PAGE_SIZE;
+
+/// The most ranges in one table, reserved and mapped together.
+pub const MAX_RANGES: usize = 256;
+
+/// The entries one change can add at most: the new range, and the ends that
+/// remain of the range it lies in.
+const MOST_ADDED: usize = 3;
+
+/// A non-empty range of whole pages. It does not wrap around.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Span {
+    start: u64,
+    end: u64,
+}
+
+impl Span {
+    /// The range `[start, start + length)`. `None` if it is empty, wraps
+    /// around, or does not consist of whole pages.
+    pub const fn new(start: u64, length: u64) -> Option<Self> {
+        let Some(end) = start.checked_add(length) else {
+            return None;
+        };
+        if length == 0 || !start.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+
+        Some(Self { start, end })
+    }
+
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    /// The first address after the range.
+    pub const fn end(self) -> u64 {
+        self.end
+    }
+
+    pub const fn length(self) -> u64 {
+        self.end - self.start
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// What a mapped range shows, and how.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapping<T> {
+    pub object: T,
+    /// Where the range starts in the object.
+    pub offset: u64,
+    pub permissions: Permissions,
+    /// The highest permissions this mapping can ever have.
+    pub maximum: Permissions,
+}
+
+/// What the addresses of a range are used for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Usage<T> {
+    Free,
+    Reserved,
+    Mapped(Mapping<T>),
+}
+
+/// The whole range around an address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region<T> {
+    pub span: Span,
+    pub usage: Usage<T>,
+}
+
+/// Where a mapping may go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Placement {
+    /// Every page of the range must be free.
+    InFree,
+    /// Every page of the range must be reserved.
+    InReserved,
+}
+
+/// What an unmapped range becomes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Afterward {
+    Free,
+    /// One reservation, whatever the range was before.
+    Reserved,
+}
+
+/// Why the table refused an operation. The table is unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The range touches a mapping or a reservation.
+    AlreadyExists,
+    /// A page of the range is not used as the operation needs.
+    NotFound,
+    /// The table holds [`MAX_RANGES`], or the heap is exhausted.
+    OutOfMemory,
+    /// Part of the range is in an unfinished change.
+    Changing,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::AlreadyExists => "the range touches a mapping or a reservation",
+            Self::NotFound => "a page of the range is not used as the operation needs",
+            Self::OutOfMemory => "no room for another range",
+            Self::Changing => "part of the range is in an unfinished change",
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for Refusal {}
+
+/// A range in use.
+#[derive(Clone, Copy, Debug)]
+struct Entry<T> {
+    span: Span,
+    /// `None` for a reservation.
+    mapping: Option<Mapping<T>>,
+    is_changing: bool,
+}
+
+impl<T: Copy> Entry<T> {
+    const fn reserved(span: Span) -> Self {
+        Self {
+            span,
+            mapping: None,
+            is_changing: false,
+        }
+    }
+
+    /// The parts before and after `address`, which lies inside the range.
+    fn split(self, address: u64) -> (Self, Self) {
+        let front = Self {
+            span: Span {
+                start: self.span.start,
+                end: address,
+            },
+            ..self
+        };
+        let back = Self {
+            span: Span {
+                start: address,
+                end: self.span.end,
+            },
+            mapping: self.mapping.map(|mapping| Mapping {
+                offset: mapping.offset + (address - self.span.start),
+                ..mapping
+            }),
+            ..self
+        };
+        (front, back)
+    }
+}
+
+/// The ranges of one address space.
+#[derive(Debug)]
+pub struct MappingTable<T> {
+    limits: Span,
+    /// The ranges in use, by address.
+    entries: Vec<Entry<T>>,
+}
+
+impl<T: Copy> MappingTable<T> {
+    /// A table without ranges, for the addresses in `limits`.
+    pub const fn new(limits: Span) -> Self {
+        Self {
+            limits,
+            entries: Vec::new(),
+        }
+    }
+
+    pub const fn limits(&self) -> Span {
+        self.limits
+    }
+
+    /// How many ranges are in use.
+    pub fn ranges(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Bytes in mapped ranges.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|entry| entry.mapping.is_some())
+            .map(|entry| entry.span.length())
+            .sum()
+    }
+
+    /// The smallest span around every range that is in an unfinished change.
+    pub fn changing(&self) -> Option<Span> {
+        let mut changing = self.entries.iter().filter(|entry| entry.is_changing);
+        let first = changing.next()?;
+        let last = changing.next_back().unwrap_or(first);
+
+        Some(Span {
+            start: first.span.start,
+            end: last.span.end,
+        })
+    }
+
+    /// The lowest free range of `length` bytes.
+    pub fn find_free(&self, length: u64) -> Option<Span> {
+        let mut start = self.limits.start;
+        for entry in &self.entries {
+            let gap = Span::new(start, length)?;
+            if gap.end <= entry.span.start {
+                return Some(gap);
+            }
+            start = entry.span.end;
+        }
+
+        Span::new(start, length).filter(|gap| self.limits.contains(*gap))
+    }
+
+    /// The whole range around `address`, which the caller checked against
+    /// [`limits`](Self::limits).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Changing`], and [`Refusal::NotFound`] outside the limits.
+    pub fn region(&self, address: u64) -> Result<Region<T>, Refusal> {
+        if address < self.limits.start || address >= self.limits.end {
+            return Err(Refusal::NotFound);
+        }
+
+        let next = self
+            .entries
+            .partition_point(|entry| entry.span.end <= address);
+        let entry = self.entries.get(next);
+        if let Some(entry) = entry
+            && entry.span.start <= address
+        {
+            if entry.is_changing {
+                return Err(Refusal::Changing);
+            }
+            return Ok(Region {
+                span: entry.span,
+                usage: entry.mapping.map_or(Usage::Reserved, Usage::Mapped),
+            });
+        }
+
+        let before = next.checked_sub(1).and_then(|last| self.entries.get(last));
+        Ok(Region {
+            span: Span {
+                start: before.map_or(self.limits.start, |entry| entry.span.end),
+                end: entry.map_or(self.limits.end, |entry| entry.span.start),
+            },
+            usage: Usage::Free,
+        })
+    }
+
+    /// Reserves `span`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Changing`], [`Refusal::AlreadyExists`], or
+    /// [`Refusal::OutOfMemory`].
+    pub fn reserve(&mut self, span: Span) -> Result<(), Refusal> {
+        self.check_map(span, Placement::InFree)?;
+
+        self.replace(span, Some(Entry::reserved(span)));
+        Ok(())
+    }
+
+    /// Checks that a mapping can begin at `span`, and makes room for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Changing`]; [`Refusal::AlreadyExists`] or
+    /// [`Refusal::NotFound`] as `placement` says; [`Refusal::OutOfMemory`].
+    pub fn check_map(&mut self, span: Span, placement: Placement) -> Result<(), Refusal> {
+        let touched = self.touched(span);
+        if touched.iter().any(|entry| entry.is_changing) {
+            return Err(Refusal::Changing);
+        }
+        match placement {
+            Placement::InFree if !touched.is_empty() => return Err(Refusal::AlreadyExists),
+            Placement::InReserved
+                if !covers(touched, span)
+                    || touched.iter().any(|entry| entry.mapping.is_some()) =>
+            {
+                return Err(Refusal::NotFound);
+            }
+            Placement::InFree | Placement::InReserved => {}
+        }
+
+        let replaced = touched
+            .iter()
+            .filter(|entry| span.contains(entry.span))
+            .count();
+        let is_inside_one = touched
+            .iter()
+            .any(|entry| entry.span.start < span.start && span.end < entry.span.end);
+        self.make_room(self.entries.len() + 1 + usize::from(is_inside_one) - replaced)
+    }
+
+    /// Maps `span` and marks it as changing until
+    /// [`finish_map`](Self::finish_map). The table now owns the caller's
+    /// reference to the object.
+    ///
+    /// # Errors
+    ///
+    /// As for [`check_map`](Self::check_map). The reference stays with the
+    /// caller.
+    pub fn begin_map(&mut self, region: Region<T>, placement: Placement) -> Result<(), Refusal> {
+        let Region { span, usage } = region;
+        let Usage::Mapped(mapping) = usage else {
+            return Err(Refusal::NotFound);
+        };
+        self.check_map(span, placement)?;
+
+        self.replace(
+            span,
+            Some(Entry {
+                span,
+                mapping: Some(mapping),
+                is_changing: true,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Ends the change that [`begin_map`](Self::begin_map) began for `span`.
+    pub fn finish_map(&mut self, span: Span) {
+        for entry in self.touched_mut(span) {
+            entry.is_changing = false;
+        }
+    }
+
+    /// Checks that `span` can be unmapped, and makes room for the ends that
+    /// remain. Returns the object of each mapping that will be split, once
+    /// for each new part. The caller takes a reference for each before
+    /// [`begin_unmap`](Self::begin_unmap).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Changing`]; [`Refusal::NotFound`] if a page of `span` is
+    /// free; [`Refusal::OutOfMemory`].
+    pub fn check_unmap(&mut self, span: Span) -> Result<[Option<T>; 2], Refusal> {
+        let touched = self.touched(span);
+        if touched.iter().any(|entry| entry.is_changing) {
+            return Err(Refusal::Changing);
+        }
+        if !covers(touched, span) {
+            return Err(Refusal::NotFound);
+        }
+
+        let split_at = |address: u64| {
+            touched
+                .iter()
+                .find(|entry| entry.span.start < address && address < entry.span.end)
+        };
+        let ends = [split_at(span.start), split_at(span.end)];
+        let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
+        let added = ends.iter().flatten().count();
+        self.make_room(self.entries.len() + added)?;
+        Ok(objects)
+    }
+
+    /// Splits the ranges at both ends of `span` and marks all of it as
+    /// changing until [`finish_unmap`](Self::finish_unmap).
+    ///
+    /// # Errors
+    ///
+    /// As for [`check_unmap`](Self::check_unmap).
+    pub fn begin_unmap(&mut self, span: Span) -> Result<(), Refusal> {
+        self.check_unmap(span)?;
+
+        self.split_at(span.start);
+        self.split_at(span.end);
+        for entry in self.touched_mut(span) {
+            entry.is_changing = true;
+        }
+        Ok(())
+    }
+
+    /// Takes the object of one mapping in `span`, which is being unmapped and
+    /// whose translations are gone. The caller owns the reference. `None` once
+    /// no mapping is left in `span`.
+    pub fn take_object(&mut self, span: Span) -> Option<T> {
+        self.touched_mut(span)
+            .iter_mut()
+            .filter(|entry| entry.is_changing)
+            .find_map(|entry| entry.mapping.take())
+            .map(|mapping| mapping.object)
+    }
+
+    /// Ends the change that [`begin_unmap`](Self::begin_unmap) began for
+    /// `span`, once [`take_object`](Self::take_object) has returned `None`.
+    pub fn finish_unmap(&mut self, span: Span, afterward: Afterward) {
+        let entry = match afterward {
+            Afterward::Free => None,
+            Afterward::Reserved => Some(Entry::reserved(span)),
+        };
+        self.replace(span, entry);
+    }
+
+    /// The object of every mapping, for an address space that is gone. The
+    /// caller owns the references.
+    pub fn into_objects(self) -> impl Iterator<Item = T> {
+        self.entries
+            .into_iter()
+            .filter_map(|entry| entry.mapping)
+            .map(|mapping| mapping.object)
+    }
+
+    /// The entries that share a page with `span`.
+    fn touched(&self, span: Span) -> &[Entry<T>] {
+        let (first, end) = self.touched_indexes(span);
+        self.entries.get(first..end).unwrap_or_default()
+    }
+
+    fn touched_mut(&mut self, span: Span) -> &mut [Entry<T>] {
+        let (first, end) = self.touched_indexes(span);
+        self.entries.get_mut(first..end).unwrap_or_default()
+    }
+
+    fn touched_indexes(&self, span: Span) -> (usize, usize) {
+        let first = self
+            .entries
+            .partition_point(|entry| entry.span.end <= span.start);
+        let end = self
+            .entries
+            .partition_point(|entry| entry.span.start < span.end);
+        (first, end)
+    }
+
+    /// Makes room for one change, after which the table holds `count` ranges.
+    fn make_room(&mut self, count: usize) -> Result<(), Refusal> {
+        if count > MAX_RANGES {
+            return Err(Refusal::OutOfMemory);
+        }
+
+        self.entries
+            .try_reserve(MOST_ADDED)
+            .map_err(|_| Refusal::OutOfMemory)
+    }
+
+    /// Splits the range that `address` lies inside, if there is one.
+    fn split_at(&mut self, address: u64) {
+        let index = self
+            .entries
+            .partition_point(|entry| entry.span.end <= address);
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if entry.span.start >= address {
+            return;
+        }
+
+        let (front, back) = entry.split(address);
+        *entry = front;
+        self.entries.insert(index + 1, back);
+    }
+
+    /// Puts `entry` in the place of everything in `span`.
+    fn replace(&mut self, span: Span, entry: Option<Entry<T>>) {
+        self.split_at(span.start);
+        self.split_at(span.end);
+        let (first, end) = self.touched_indexes(span);
+        self.entries.splice(first..end, entry);
+    }
+}
+
+/// Whether `entries`, which are sorted, leave no page of `span` free.
+fn covers<T>(entries: &[Entry<T>], span: Span) -> bool {
+    let mut covered = span.start;
+    for entry in entries {
+        if entry.span.start > covered {
+            return false;
+        }
+        covered = entry.span.end;
+    }
+    covered >= span.end
+}
+
+#[cfg(test)]
+mod tests;

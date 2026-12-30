@@ -12,6 +12,7 @@
 use core::fmt;
 use core::ops::BitOr;
 
+pub mod memory;
 pub mod version;
 
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
@@ -60,13 +61,23 @@ impl Rights {
     pub const ADMIN: Self = Self(1 << 2);
     /// Permits duplicating the handle (with equal or fewer rights).
     pub const DUPLICATE: Self = Self(1 << 3);
-    pub const ALL: Self = Self(0b1111);
+    /// Permits an executable mapping of a memory object. Provisional.
+    pub const EXECUTE: Self = Self(1 << 4);
+    /// Permits sending the handle to another process. Nothing checks it yet,
+    /// because no object that carries it can leave its process. Provisional.
+    pub const TRANSFER: Self = Self(1 << 5);
+    pub const ALL: Self = Self(0b11_1111);
+    /// The rights of ABI version 1.0. A program built for it can name no
+    /// other.
+    pub const VERSION_1: Self = Self(0b1111);
 
-    const NAMES: [(Self, &'static str); 4] = [
+    const NAMES: [(Self, &'static str); 6] = [
         (Self::READ, "READ"),
         (Self::WRITE, "WRITE"),
         (Self::ADMIN, "ADMIN"),
         (Self::DUPLICATE, "DUPLICATE"),
+        (Self::EXECUTE, "EXECUTE"),
+        (Self::TRANSFER, "TRANSFER"),
     ];
 
     /// Rights from raw bits, or `None` if any unknown bit is set.
@@ -134,6 +145,7 @@ impl fmt::Debug for Rights {
 pub enum ObjectKind {
     Task = 1,
     Channel = 2,
+    /// A memory object ([`crate::memory`]), or the kernel's own heap.
     MemoryRegion = 3,
     Console = 4,
     /// A user process: address space, thread, and its own handle table.
@@ -470,9 +482,44 @@ pub mod syscall {
     pub const RANDOM: u64 = 29;
     /// Provisional calls have numbers from here up. Only a program built for
     /// a provisional version of the ABI (1.n with n above 0) reaches them;
-    /// any other gets `InvalidArgument`, as for every unknown number. No
-    /// such call exists yet.
+    /// any other gets `InvalidArgument`, as for every unknown number.
     pub const PROVISIONAL: u64 = 64;
+    /// `memory_create(size, rights, flags)`: creates a memory object of
+    /// `size` bytes that read as zero, and returns a handle to it with
+    /// `rights`, any subset of [`crate::memory::OBJECT_RIGHTS`]. `flags` is
+    /// 0. The object lives while a handle or a mapping refers to it. Every
+    /// page is committed, or the call is `OutOfMemory`.
+    pub const MEMORY_CREATE: u64 = PROVISIONAL;
+    /// `memory_info(object, pointer)`: writes a
+    /// [`crate::memory::MemoryInfo`] record (the handle needs `READ`).
+    pub const MEMORY_INFO: u64 = PROVISIONAL + 1;
+    /// `address_space_self()`: returns a handle to the caller's own address
+    /// space with [`crate::memory::SPACE_RIGHTS`].
+    pub const ADDRESS_SPACE_SELF: u64 = PROVISIONAL + 2;
+    /// `address_space_info(space, pointer)`: writes a
+    /// [`crate::memory::AddressSpaceInfo`] record (the handle needs `READ`).
+    pub const ADDRESS_SPACE_INFO: u64 = PROVISIONAL + 3;
+    /// `address_space_map(space, pointer)`: maps part of a memory object as
+    /// the [`crate::memory::MapRequest`] at `pointer` says, and returns the
+    /// address. `space` needs `WRITE`, and the object's handle the right for
+    /// each permission in the maximum. `AlreadyExists` if a fixed address
+    /// touches a mapping or a reservation, `NotFound` if a range that should
+    /// be reserved is not.
+    pub const ADDRESS_SPACE_MAP: u64 = PROVISIONAL + 4;
+    /// `address_space_reserve(space, address, length)`: reserves a range
+    /// without memory, at `address` or, for 0, where the kernel chooses, and
+    /// returns its address (the handle needs `WRITE`).
+    pub const ADDRESS_SPACE_RESERVE: u64 = PROVISIONAL + 5;
+    /// `address_space_unmap(space, address, length, flags)`: takes the pages
+    /// of any mix of mapped and reserved ranges away (the handle needs
+    /// `WRITE`). The range is free afterward, or, with
+    /// [`crate::memory::UNMAP_TO_RESERVED`], one reservation. `NotFound` if a
+    /// page of it is free.
+    pub const ADDRESS_SPACE_UNMAP: u64 = PROVISIONAL + 6;
+    /// `address_space_query(space, address, pointer)`: writes a
+    /// [`crate::memory::RegionInfo`] record for the whole range around any
+    /// address (the handle needs `READ`).
+    pub const ADDRESS_SPACE_QUERY: u64 = PROVISIONAL + 7;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1047,6 +1094,19 @@ mod tests {
         assert_eq!(syscall::TICKS, 27);
         assert_eq!([syscall::TIME, syscall::RANDOM], [28, 29]);
         assert_eq!(syscall::PROVISIONAL, 64);
+        assert_eq!(
+            [
+                syscall::MEMORY_CREATE,
+                syscall::MEMORY_INFO,
+                syscall::ADDRESS_SPACE_SELF,
+                syscall::ADDRESS_SPACE_INFO,
+                syscall::ADDRESS_SPACE_MAP,
+                syscall::ADDRESS_SPACE_RESERVE,
+                syscall::ADDRESS_SPACE_UNMAP,
+                syscall::ADDRESS_SPACE_QUERY,
+            ],
+            [64, 65, 66, 67, 68, 69, 70, 71]
+        );
 
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1066,9 +1126,10 @@ mod tests {
 
     #[test]
     fn rights_reject_unknown_bits() {
-        assert_eq!(Rights::from_bits(0b1111), Some(Rights::ALL));
+        assert_eq!(Rights::from_bits(0b1111), Some(Rights::VERSION_1));
+        assert_eq!(Rights::from_bits(0b11_1111), Some(Rights::ALL));
         assert_eq!(Rights::from_bits(0), Some(Rights::NONE));
-        assert_eq!(Rights::from_bits(1 << 4), None);
+        assert_eq!(Rights::from_bits(1 << 6), None);
         assert_eq!(Rights::from_bits(u16::MAX), None);
     }
 
@@ -1264,7 +1325,7 @@ mod tests {
         assert_eq!(process::Grant::decode(&bytes), Some(grant));
 
         let mut unknown = bytes;
-        unknown[4] = 0x10;
+        unknown[4] = 0x40;
         assert_eq!(process::Grant::decode(&unknown), None);
 
         let mut high = bytes;

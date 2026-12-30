@@ -11,7 +11,8 @@ added beside the present 29 calls until one release removes the old ones
 and freezes the rest as version 2.0. From the candidate onward, programs
 reach the new calls only through a library that the kernel supplies.
 
-All of this is planned. The table names the work that builds each part.
+The table names the work that builds each part. The [status log](../status.md)
+says what exists.
 
 | Part | Built by |
 | --- | --- |
@@ -57,9 +58,10 @@ The program file carries one ELF note in a `PT_NOTE` segment.
 | 22 | Minor | `u16` | Minor version |
 | 24 | Flags | `u32` | 0 |
 
-The ABI crate emits the note, so a program records the version of the crate
-it was built with. A file can hold other notes beside it. The parser follows
-these rules:
+The ABI crate defines the note, and the runtime crate emits it, so a program
+records the version of the ABI crate it was built with. A static in that section
+of the ABI crate would break host builds on macOS, and the kernel would carry it.
+A file can hold other notes beside it. The parser follows these rules:
 
 - It reads every `PT_NOTE` segment with the alignment that the segment declares,
   4 or 8. The values 0 and 1 count as 4. Any other value is an error.

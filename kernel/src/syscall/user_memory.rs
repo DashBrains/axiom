@@ -21,6 +21,7 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 
 use abi::{AxiomError, syscall, user};
+use mapping_table::Span;
 use object_arena::ObjectId;
 
 use super::with_own_handles;
@@ -28,7 +29,7 @@ use crate::arch::paging::{UserAccess, UserAddress};
 use crate::memory;
 use crate::objects::{ObjectArena, ProcessHandles};
 use crate::process;
-use crate::scheduler::{self, Block};
+use crate::scheduler::{self, Block, clock};
 
 /// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
@@ -160,6 +161,11 @@ pub(super) struct Round<'a> {
 /// The caller's address space during one round.
 pub(super) struct UserMemory {
     root: u64,
+    /// The pages in an unfinished change. A call that needs one waits, as for
+    /// an absent page.
+    changing: Option<Span>,
+    /// The tick count at which the call stops waiting for a page.
+    deadline: u64,
     /// A checked buffer has an absent page.
     page_absent: Cell<bool>,
 }
@@ -168,7 +174,8 @@ impl UserMemory {
     /// Checks that `buffer` lies in the user window and that each of its
     /// pages is mapped with the access its direction needs. An absent page
     /// is no error here: [`ready`](Self::ready) reports it, after every other
-    /// check of the round.
+    /// check of the round. An empty buffer names no page, so only its range is
+    /// checked.
     ///
     /// # Errors
     ///
@@ -181,7 +188,13 @@ impl UserMemory {
         let end = user::range(buffer.pointer, buffer.length)?;
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
-        while virt < end {
+        while virt < end && !buffer.is_empty() {
+            if self.is_changing(virt) {
+                self.page_absent.set(true);
+                virt += user::PAGE_SIZE;
+                continue;
+            }
+
             let leaf = memory::user_leaf(self.address(virt))
                 .filter(|leaf| D::permits(leaf.access))
                 .ok_or(AxiomError::InvalidArgument)?;
@@ -201,14 +214,37 @@ impl UserMemory {
 
     /// Permission to copy, if every page of the buffers checked so far is
     /// present. Otherwise registers the running thread as waiting for a page,
-    /// in the same hold as the check, so no event is lost (S6).
+    /// in the same hold as the check, so no event is lost (S6). If the deadline
+    /// has passed, the call fails with `TimedOut` instead and never sleeps. A
+    /// call whose pages are present takes effect at any time.
     pub(super) fn ready(&self) -> Result<PagesPresent<'_>, Stop> {
-        if self.page_absent.get() {
-            scheduler::register_page_wait(self.root);
-            return Err(Stop::AbsentPage);
+        if self.must_wait() {
+            return Err(self.wait());
         }
 
         Ok(PagesPresent { _round: self })
+    }
+
+    /// Ends the round, because a page is absent or a range is in an unfinished
+    /// change. Registers the wait for it.
+    pub(super) fn wait(&self) -> Stop {
+        if clock::ticks() >= self.deadline {
+            return AxiomError::TimedOut.into();
+        }
+
+        scheduler::register_page_wait(self.root, self.deadline);
+        Stop::AbsentPage
+    }
+
+    fn is_changing(&self, page: u64) -> bool {
+        self.changing
+            .zip(Span::new(page, user::PAGE_SIZE))
+            .is_some_and(|(changing, page)| changing.contains(page))
+    }
+
+    /// Whether [`ready`](Self::ready) would end this round.
+    pub(super) const fn must_wait(&self) -> bool {
+        self.page_absent.get()
     }
 
     const fn address(&self, virt: u64) -> UserAddress {
@@ -293,6 +329,11 @@ fn page_left() -> ! {
 /// Runs `round` until it takes effect or the call fails, waiting between
 /// rounds as the last one asked.
 ///
+/// The thread can be ended in any wait, and its kernel stack is then dropped
+/// without running destructors. So nothing that owns a reference, a pin, or
+/// heap memory may live on the stack across this call, except in the round
+/// that succeeds (U9).
+///
 /// # Errors
 ///
 /// The error of the round, or `PageUnavailable` if an absent page cannot be
@@ -334,7 +375,8 @@ pub(super) fn attempt<R>(
     mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
 ) -> Result<Option<R>, AxiomError> {
     let outcome = with_own_handles(caller, |arena, handles| {
-        let root = process::address_space(arena, caller)?;
+        let space = process::address_space(arena, caller)?;
+        let (root, changing) = (space.root(), space.mappings().changing());
         #[cfg(feature = "test-user-copy")]
         let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
 
@@ -343,45 +385,58 @@ pub(super) fn attempt<R>(
             handles,
             memory: UserMemory {
                 root,
+                changing,
+                deadline,
                 page_absent: Cell::new(false),
             },
         }))
     })?;
-    #[cfg(feature = "test-user-copy")]
-    crate::tests::user_copy::after_round();
+    #[cfg(feature = "user-page-hooks")]
+    crate::tests::hooks::after_round();
 
     // The lock is free here, so the thread can sleep (S2).
     match outcome {
         Ok(result) => return Ok(Some(result)),
         Err(Stop::Failed(error)) => return Err(error),
-        Err(Stop::AbsentPage) => scheduler::wait_for_page(deadline)?,
+        Err(Stop::AbsentPage) => scheduler::wait_for_page()?,
         Err(Stop::Event(block)) => scheduler::block_current(block),
     }
     Ok(None)
 }
 
-/// Copies the whole of `buffer` to the front of `destination`, for a record or
-/// an array that a call checks before it goes on.
+/// A record or an array that a call copies whole and checks before it goes on.
+pub(super) struct Record<'a> {
+    pub(super) source: UserBuffer<Read>,
+    /// At least as long as the source.
+    pub(super) destination: &'a mut [u8],
+    /// When the call stops waiting for a page, or [`NEVER`].
+    pub(super) deadline: u64,
+}
+
+/// Copies `record` to the front of its destination. Every round first runs
+/// `check`, which looks up the handles among the call's arguments again, so a
+/// call never waits for a record that it can no longer use.
 ///
 /// # Errors
 ///
-/// As for [`complete_before`] and [`UserMemory::check`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the caller, its deadline, and both ends of the copy"
-)]
+/// As for `check`, [`complete_before`], and [`UserMemory::check`].
 pub(super) fn copy_in(
     caller: ObjectId,
-    deadline: u64,
-    buffer: &UserBuffer<Read>,
-    destination: &mut [u8],
+    record: Record<'_>,
+    check: impl Fn(&ProcessHandles) -> Result<(), AxiomError>,
 ) -> Result<(), AxiomError> {
-    if buffer.is_empty() {
+    let Record {
+        source,
+        destination,
+        deadline,
+    } = record;
+    if source.is_empty() {
         return Ok(());
     }
 
     complete_before(caller, deadline, |round| {
-        let source = round.memory.check(buffer)?;
+        check(round.handles)?;
+        let source = round.memory.check(&source)?;
         let present = round.memory.ready()?;
         source.read_to(&present, destination)?;
         Ok(())
