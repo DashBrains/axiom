@@ -684,8 +684,11 @@ These notes cover the implementation through 0.7.0. The
   the reaper skip one ended process. An end of a channel wakes its watchers also when
   the object goes, so a check of the signal keeps a reference to the end. Take handles
   to threads with `process::handle_behind` before a process ends, because its own
-  table is empty when `wait` returns. The case runs `family-1.0`, a program from
-  `tests/kernel/archived` that starts itself as its child.
+  table is empty when `wait` returns. Read the memory of a program, its slot, and its
+  root before that too. A wait for one program gives the reaper turns, and those can
+  also take what another ended program had. `fpu-preempt` waits with `yield_now`
+  until its programs have stopped, and reads all their pages first. `delegate-end` runs
+  `family-1.0`, a program from `tests/kernel/archived` that starts itself as its child.
 - `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
   from the kernel thread, so no program runs between two steps of a check. Use it where a check says
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the

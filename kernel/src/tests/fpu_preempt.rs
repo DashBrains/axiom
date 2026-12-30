@@ -25,7 +25,7 @@ use crate::arch::{FaultClass, testing};
 use crate::memory::{self, Pages};
 use crate::process::UserReturn;
 use crate::process::usermode::{self, UserContext};
-use crate::scheduler;
+use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 
@@ -139,7 +139,9 @@ impl Running {
         self.slot
     }
 
+    /// The page goes with the program, so one that has ended is a failure.
     fn rounds(&self) -> u64 {
+        assert!(self.is_live(), "ended early: {:?}", self.context.wait());
         self.word(ROUNDS)
     }
 
@@ -151,6 +153,12 @@ impl Running {
         };
         memory::read_user(from, &mut word).expect("the page is mapped");
         u64::from_le_bytes(word)
+    }
+
+    /// Whether its thread has stopped. Without a turn of the reaper it keeps its
+    /// slot and its memory from then on.
+    fn has_stopped(&self) -> bool {
+        matches!(scheduler::state(self.slot), ThreadState::Stopped(_))
     }
 
     fn is_live(&self) -> bool {
@@ -223,7 +231,6 @@ fn registers_across_calls() {
         // that the caller leaves, before the caller comes back.
         let before = (caller.rounds(), scheduler::switch_ins(other.slot()));
         while caller.rounds() < before.0 + SWITCHES {
-            assert!(caller.is_live(), "ended early: {:?}", caller.context.wait());
             scheduler::kernel_yield();
         }
         let calls = caller.rounds() - before.0;
@@ -282,28 +289,45 @@ fn start_with_selectors() -> Running {
     Running::start_with(Program::Selectors, SWITCHES, page)
 }
 
-/// Checks that the program has ended, and that in every round it loaded its
-/// selectors and found them cleared after the switch.
-fn check_cleared(program: &Running) {
-    assert_eq!(program.context.wait(), Ok(exited(0)));
-    assert_eq!(program.word(ROUNDS), SWITCHES, "saw its selectors loaded");
-    assert_eq!(program.word(CLEARED), SWITCHES, "saw them cleared");
+/// Lets the programs run until all have stopped. The reaper gets no turn, so what
+/// they wrote is still there. Returns how often the kernel thread has yielded.
+fn run_until_stopped(programs: &[Running]) -> u64 {
+    let mut yields = 0;
+    while !programs.iter().all(Running::has_stopped) {
+        scheduler::yield_now();
+        yields += 1;
+    }
+    yields
+}
+
+/// Checks that the programs, which have stopped, have ended well, and that in every
+/// round each loaded its selectors and found them cleared after the switch.
+fn check_cleared(programs: &[Running]) {
+    // The first wait gives the reaper a turn, which takes the memory of them all.
+    let words: Vec<_> = programs
+        .iter()
+        .map(|program| [ROUNDS, CLEARED].map(|virt| program.word(virt)))
+        .collect();
+
+    for (program, words) in programs.iter().zip(words) {
+        assert_eq!(program.context.wait(), Ok(exited(0)));
+        assert_eq!(
+            words, [SWITCHES; 2],
+            "saw its selectors loaded, and saw them cleared"
+        );
+    }
 }
 
 fn selectors_beside_the_kernel_thread() {
-    check_cleared(&start_with_selectors());
+    let programs = [start_with_selectors()];
+    run_until_stopped(&programs);
+    check_cleared(&programs);
 }
 
 /// Each program leaves its selectors loaded, and the other one comes next.
 fn selectors_beside_a_program() {
     let programs = [start_with_selectors(), start_with_selectors()];
-    let mut from_kernel = 0;
-    while programs.iter().any(Running::is_live) {
-        scheduler::kernel_yield();
-        from_kernel += 1;
-    }
-
-    programs.iter().for_each(check_cleared);
+    let from_kernel = run_until_stopped(&programs);
     // The kernel thread starts at most one switch to a program each time it
     // yields. All others are from one program directly to the other.
     let to_programs: u64 = programs
@@ -314,6 +338,7 @@ fn selectors_beside_a_program() {
         to_programs >= from_kernel + SWITCHES / 2,
         "{to_programs} switches to programs, {from_kernel} from the kernel thread"
     );
+    check_cleared(&programs);
 }
 
 const fn exited(code: u64) -> UserReturn {

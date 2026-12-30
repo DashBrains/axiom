@@ -638,7 +638,8 @@ and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), a process's reference to its address space and to each created or
-  live thread, a live thread's reference to its process, and each
+  live thread, a live thread's reference to its process, the reaper's reference to
+  an ended process (O7), and each
   mapping of a memory object owns exactly one arena reference. A queued
   handle also owns one reference. A committed call owns a reference to its
   caller's endpoint and to each handle in an arrived reply. A move changes the holder of that same
@@ -668,8 +669,9 @@ and `handles` QEMU cases check these rules.
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
   each step ends with at most one release outside the lock (O7). Its record of 264
-  bytes and its handle table of 3 KiB lie on the kernel heap, and the last step frees
-  them under the lock (A6). The record of a thread is there too. It goes with the
+  bytes and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  reference frees them under the lock (A6). That is the reaper after its last step, or
+  the last handle if it closes later. The record of a thread is there too. It goes with the
   thread object.
 
   A file call holds its own reference to the object it works on and releases
@@ -695,8 +697,10 @@ and `handles` QEMU cases check these rules.
   `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
   running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
   Outside a hold of `OBJECTS`, the references to a process are its handles, its
-  live threads, and one of the reaper. The reaper has it from the stop of the last
-  thread until the process is settled and all that it dropped is gone. So the release
+  live threads, and one of the reaper. The reaper takes it in the hold in
+  which the process has ended and has no live thread. That is the stop of the last
+  thread, or the end itself for a process that never ran. It keeps the reference until
+  the process is settled and all that it dropped is gone. So the release
   of a handle finds in the same hold whether it was the last one. If it was, the
   process ends, unless it has ended already.
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
@@ -719,8 +723,9 @@ and `handles` QEMU cases check these rules.
   (`objects::reaper`). A process without a live thread starts there at once. Handles
   to the process change nothing about this.
   - The steps have one order. One hold withdraws the rights of all new channel ends
-    and wakes nobody. Then each step tells those who watch one end, closes its
-    handle, and empties its queue. Then the other handles close, one in each step,
+    and wakes nobody. Then each step tells those who watch one end and closes its
+    handle. If the handle had `READ`, the same step empties the queue, and no other
+    handle to that end can take it before (X2). Then the other handles close, one in each step,
     and the claim to the console goes with the last one that can read it. Then the
     address space goes, and with it the mappings and page tables. Then the process is
     settled, and those who wait for it wake.
@@ -1256,6 +1261,12 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
+  - The queue of a new end belongs to its one handle with `READ` (ADR 0046). Only the
+    release of that handle detaches it, in `ipc::finish_loss`. That the end has no
+    reader is not enough: between the two steps of a teardown (O7), other handles to
+    it can close or move. The processes in the queue would then have no link to the
+    process that ends, and its `close` would return too early. Checked by
+    `delegate-end`.
   - The list of a release holds 63 references. It starts with one. An endpoint
     adds the handles of its queue, 32 at most. An endpoint in that queue can have
     handles in its own, but no endpoint among them (X5). A reference leaves the

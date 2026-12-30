@@ -6,10 +6,10 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::channel::{FOREVER, HandleTransfer, TransferOperation};
+use abi::channel::{CallRequest, FOREVER, HandleTransfer, QUEUE_MESSAGES, TransferOperation};
 use abi::conditions::Conditions;
 use abi::process::ExitStatus;
-use abi::{Handle, Rights, syscall};
+use abi::{AxiomError, Handle, Rights, syscall};
 use alloc::vec::Vec;
 use object_arena::ObjectId;
 
@@ -18,8 +18,8 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{self, ThreadState};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{has_stopped, registrations, turn, turns_until};
-use crate::tests::processes::{Link, hold, link};
-use crate::tests::proxy::{DATA, PATH_A, Proxy, Sibling, raw};
+use crate::tests::processes::{Link, copy_writer, hold, link};
+use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
 use crate::tests::stop::{channel, current};
 
 /// A code that no other end has.
@@ -51,13 +51,84 @@ fn keep(link: &Link) -> ObjectId {
 
 /// A thread of `p` that waits until the process at the other end is gone.
 fn watcher(p: &mut Proxy, (end, condition): (Handle, Conditions)) -> Sibling {
+    waits_in_call(
+        p,
+        (syscall::OBJECT_WAIT, wait_args(end, (condition, FOREVER))),
+    )
+}
+
+/// A thread of `p` that waits in this call.
+fn waits_in_call(p: &mut Proxy, (number, args): (u64, [u64; 5])) -> Sibling {
     let mut sibling = p.sibling();
     p.close(sibling.thread).expect("a live thread needs none");
-    sibling.post(syscall::OBJECT_WAIT, wait_args(end, (condition, FOREVER)));
+    sibling.post(number, args);
     let slot = sibling.slot;
     let waits = || matches!(scheduler::state(slot), ThreadState::Blocked(_));
-    assert!(turns_until(waits), "object_wait waits");
+    assert!(turns_until(waits), "the call waits");
     sibling
+}
+
+/// What a thread waits for at the other end of an end of the process.
+#[derive(Clone, Copy)]
+enum Watch {
+    Closed,
+    Readable,
+    /// Room in a full queue.
+    Writable,
+    /// The reply to a `channel_call`.
+    Reply,
+}
+
+impl Watch {
+    /// Each kind at one of the places in [`WATCHED`], and both signals of the loss of
+    /// the reader and of the last writer at the others.
+    fn at(place: usize) -> Self {
+        match place {
+            2 => Self::Writable,
+            3 => Self::Reply,
+            _ if place.is_multiple_of(2) => Self::Closed,
+            _ => Self::Readable,
+        }
+    }
+
+    /// Starts to wait at `end`.
+    fn start(self, p: &mut Proxy, end: Handle) -> Sibling {
+        match self {
+            Self::Closed => watcher(p, (end, Conditions::CLOSED)),
+            Self::Readable => watcher(p, (end, Conditions::READABLE)),
+            Self::Writable => {
+                for _ in 0..QUEUE_MESSAGES {
+                    p.call(syscall::CHANNEL_SEND, [raw(end), DATA, 1, 0, 0])
+                        .expect("send");
+                }
+                watcher(p, (end, Conditions::WRITABLE))
+            }
+            Self::Reply => {
+                let request = CallRequest {
+                    request_bytes: DATA,
+                    request_length: 2,
+                    info: PATH_B,
+                    ..CallRequest::default()
+                };
+                p.write(PATH_A, &request.encode());
+                waits_in_call(
+                    p,
+                    (syscall::CHANNEL_CALL, [raw(end), PATH_A, FOREVER, 0, 0]),
+                )
+            }
+        }
+    }
+
+    /// What the call returns when the process is gone.
+    fn result(self) -> Result<u64, AxiomError> {
+        let condition = match self {
+            Self::Closed => Conditions::CLOSED,
+            Self::Readable => Conditions::READABLE,
+            Self::Writable => Conditions::WRITABLE,
+            Self::Reply => return Err(AxiomError::OutcomeUnknown),
+        };
+        Ok(condition.bits().into())
+    }
 }
 
 /// Ends the program and lets its thread stop. The reaper gets no turn.
@@ -100,9 +171,7 @@ pub(super) fn full_of_ends(c: &mut Checks) {
             let other = others.at(place);
             let link = link(victim.process(), other.process());
             if WATCHED.contains(&place) {
-                // Both signals: the reader and the last writer are gone.
-                let condition = watched_condition(place);
-                waiting.push((place, watcher(other, (link.far, condition))));
+                waiting.push((place, Watch::at(place).start(other, link.far)));
             }
             link
         })
@@ -168,7 +237,7 @@ pub(super) fn full_of_ends(c: &mut Checks) {
     }
     let results = waiting
         .iter_mut()
-        .all(|(at, sibling)| sibling.finish() == Ok(watched_condition(*at).bits().into()));
+        .all(|(at, sibling)| sibling.is_done() && sibling.finish() == Watch::at(*at).result());
     c.check("each later step tells those who wait at one end")
         .equals((is_each_told_alone, results), (true, true));
 
@@ -180,15 +249,6 @@ pub(super) fn full_of_ends(c: &mut Checks) {
         (Ok(0), Some(ExitStatus::Exited(9))),
     );
     objects::release(&kept);
-}
-
-/// The condition for which a thread waits at the end at `place`.
-fn watched_condition(place: usize) -> Conditions {
-    if place.is_multiple_of(2) {
-        Conditions::CLOSED
-    } else {
-        Conditions::READABLE
-    }
 }
 
 /// Two processes end together. The reaper tells about an end of each in turn.
@@ -238,45 +298,51 @@ pub(super) fn two_in_turn(c: &mut Checks) {
 }
 
 /// An end lies in the queue of a process that ends, and a parent keeps the process.
+/// Then another writer also keeps the end with that queue.
 pub(super) fn queued_end(c: &mut Checks) {
-    let (mut victim, _) = current(&[]);
-    let (mut other, _) = current(&[]);
-    let carrier = link(victim.process(), other.process());
-    let (stays, travels) = channel(&mut other);
-    let record = HandleTransfer::new(
-        travels,
-        TransferOperation::Move,
-        Rights::READ | Rights::WRITE,
-    );
-    other.write(PATH_A, &record.encode());
-    let message = [raw(carrier.far), DATA, 1, PATH_A, 1];
-    other.call(syscall::CHANNEL_SEND, message).expect("send");
-    let mut sibling = watcher(&mut other, (stays, Conditions::CLOSED));
-    let mut reader = watcher(&mut other, (stays, Conditions::READABLE));
+    for is_kept in [false, true] {
+        let (mut victim, _) = current(&[]);
+        let (mut other, _) = current(&[]);
+        let carrier = link(victim.process(), other.process());
+        if is_kept {
+            copy_writer(&carrier, other.process());
+        }
+        let (stays, travels) = channel(&mut other);
+        let record = HandleTransfer::new(
+            travels,
+            TransferOperation::Move,
+            Rights::READ | Rights::WRITE,
+        );
+        other.write(PATH_A, &record.encode());
+        let message = [raw(carrier.far), DATA, 1, PATH_A, 1];
+        other.call(syscall::CHANNEL_SEND, message).expect("send");
+        let mut sibling = watcher(&mut other, (stays, Conditions::CLOSED));
+        let mut reader = watcher(&mut other, (stays, Conditions::READABLE));
 
-    let is_open = !is_true(&mut other, (stays, Conditions::CLOSED));
-    victim.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
-    let end = victim.end();
-    c.check("an end in the queue of an ended process closes, although a handle keeps it")
-        .equals(
+        let is_open = !is_true(&mut other, (stays, Conditions::CLOSED));
+        victim.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+        let end = victim.end();
+        c.check("an end in the queue of an ended process closes, although a handle keeps it")
+            .equals(
+                (
+                    is_open,
+                    end,
+                    turns_until(|| sibling.is_done() && reader.is_done()),
+                    process::try_wait(victim.process()),
+                ),
+                (
+                    true,
+                    UserReturn::Exited(ENDED),
+                    true,
+                    Ok(Some(UserReturn::Exited(ENDED))),
+                ),
+            );
+        c.check("and both who watched its other end know").equals(
+            (sibling.finish(), reader.finish()),
             (
-                is_open,
-                end,
-                turns_until(|| sibling.is_done() && reader.is_done()),
-                process::try_wait(victim.process()),
-            ),
-            (
-                true,
-                UserReturn::Exited(ENDED),
-                true,
-                Ok(Some(UserReturn::Exited(ENDED))),
+                Ok(Conditions::CLOSED.bits().into()),
+                Ok(Conditions::READABLE.bits().into()),
             ),
         );
-    c.check("and both who watched its other end know").equals(
-        (sibling.finish(), reader.finish()),
-        (
-            Ok(Conditions::CLOSED.bits().into()),
-            Ok(Conditions::READABLE.bits().into()),
-        ),
-    );
+    }
 }

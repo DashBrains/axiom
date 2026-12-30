@@ -4,6 +4,8 @@
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 #[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+use abi::Rights;
+#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
 use abi::channel::{MESSAGE_BYTES, MESSAGE_HANDLES};
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 use abi::memory::MapRequest;
@@ -93,5 +95,21 @@ pub(super) fn link(first: Handle, second: Handle) -> Link {
         let (near, end) = give(first, ends.0);
         let (far, _) = give(second, ends.1);
         Link { near, far, end }
+    })
+}
+
+/// Gives a process a second handle to the end behind `near`, which can write and
+/// travel. The kernel keeps no handle to it.
+#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+pub(super) fn copy_writer(link: &Link, holder: Handle) -> Handle {
+    let access = Access::new(ObjectKind::Channel, Rights::WRITE | Rights::TRANSFER);
+    with_objects(|arena, kernel| {
+        let (_, _, process) = kernel.resolve(holder).expect("a process");
+        arena.retain(link.end).expect("a reference");
+        ipc::add_copy(arena, link.end, access.rights);
+        process::with_handles_taken(arena, process, |_, handles| {
+            handles.insert(access, link.end)
+        })
+        .expect("a free slot")
     })
 }

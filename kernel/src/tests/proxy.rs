@@ -127,9 +127,13 @@ impl Caller {
 
     /// Runs the user threads until the posted call has returned.
     fn finish(&self, process: Handle) -> Result<u64, AxiomError> {
-        while !self.is_done() {
+        loop {
+            // The mailbox goes with the process, so this look comes first.
             if let Ok(Some(result)) = process::try_wait(process) {
                 panic!("the syscall proxy stopped: {result:?}");
+            }
+            if self.is_done() {
+                break;
             }
             scheduler::kernel_yield();
         }

@@ -7,8 +7,9 @@
 //! The child is the foreground job: from the moment it starts until it is
 //! reaped, console input is its own, and the kernel shell reads none (C1).
 //! So `usermode sh` hands the console to the user shell, and its `exit` (or
-//! crash) hands it back. Input also goes to any other user thread that has
-//! blocked in `read`, until it is reaped or killed.
+//! crash) hands it back. Input also goes to any other process with a thread that
+//! has blocked in `read`, until it loses its last console handle with `READ`. At
+//! the latest that is in the teardown after its end, also if nobody waits for it.
 
 use shell_core::{Command, Console, Host, Invocation, Shell};
 
@@ -279,8 +280,9 @@ impl Task for ShellTask {
     fn poll(&mut self, _cx: &mut TaskContext) -> bool {
         reap_child(&mut self.kernel);
         process::services::reap();
-        // The foreground child, and any user thread that reads the console,
-        // owns its input until it is reaped or killed (C1).
+        // The foreground child owns the input until it is reaped. Any other
+        // process that has read the console owns it until it has lost its last
+        // console handle with `READ` (C1).
         let budget = if self.kernel.child.is_some() || process::console_input_claimed() {
             0
         } else {

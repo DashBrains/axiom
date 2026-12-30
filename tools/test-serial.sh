@@ -1464,9 +1464,9 @@ check_case() {
         stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=135 ;;
+                stop) stop_checks=137 ;;
                 last-close) stop_checks=22 ;;
-                delegate-end) stop_checks=52 ;;
+                delegate-end) stop_checks=63 ;;
                 limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

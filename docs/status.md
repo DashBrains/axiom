@@ -13,16 +13,24 @@ nobody. Then each step tells those who watch one end and closes its handle. Then
 close one after another, and then the address space goes. The ended processes get one step each in
 turn. The claim to the console goes with the last console handle that can read.
 
+Between two steps other processes run, and one of them can close a copy of an end that has just lost
+its reader. The queue of an end goes only with the one handle that has `READ`, so such a close leaves
+the queue to the step of its owner. `close` of the last handle to a process waits also for processes
+in that queue.
+
 Changed files:
 
 - `kernel/src/objects/reaper.rs` keeps for each process how far its end is, and gives the processes
   their steps. `kernel/src/objects/mod.rs`, `kernel/src/ipc/mod.rs`, and `kernel/src/process/mod.rs`
-  have the parts that a step needs, and one definition of settled.
+  have the parts that a step needs, and one definition of settled. `ipc::finish_loss` tells the
+  watchers of an end and takes its queue. The teardown and every other close of an end use it.
 - `kernel/src/syscall/process.rs` waits for that. `kernel/handle-table/` loses a function that nothing
   uses any more.
 - `kernel/src/tests/delegate_end.rs` and `stop_ends.rs` are new. `processes.rs` there has the helpers
   that they share with `last_close.rs`. `stop.rs`, `limits.rs`, `threads.rs`, `sched.rs`,
-  `user_copy.rs`, `job_program.rs`, `hooks.rs`, and `proxy.rs` follow the new order.
+  `user_copy.rs`, `job_program.rs`, `hooks.rs`, `proxy.rs`, `fpu_preempt.rs`, and `process.rs` follow
+  the new order.
+- `kernel/src/console/shell.rs` has two comments that follow it.
 - `tests/kernel/archived/family-1.0` is a program of ABI version 1.0, with its source beside it.
   `tools/build-image.sh` packs it for `delegate-end`, and `tools/test-serial.sh` has the case.
 - `protocols/kernel-abi/` and `runtime/native/` say in their documentation when a process has settled.
@@ -52,7 +60,7 @@ Measurements:
 
 Changed expectations:
 
-- `stop` has 135 checks (121 before). The new case `delegate-end` has 52.
+- `stop` has 137 checks (121 before). The new case `delegate-end` has 63.
 - `limits` closes the 200 channel ends of an ended program one after another. After the first two steps
   of the reaper all of them are closed for their peers, and nobody has been woken yet.
 - `threads` takes a kernel handle to each thread before the end of the process, because the handle
@@ -61,10 +69,18 @@ Changed expectations:
   and is gone with the end. Before, it went with `wait`.
 - `user-copy`, `shm-negative`, and the programs of `mem-program`, `thread-program`, `tls`, and `futex`
   looked at the table of an ended process, or closed its handle to end a channel. They no longer do.
+- `fpu-preempt` read what its programs had counted after their end, when their memory was gone. It now
+  waits until they have stopped, without a turn of the reaper, and reads all counts first. It still
+  checks that each program found its selectors loaded and then cleared in all 50 rounds, and that the
+  programs were switched in directly after each other.
+- `process` took a handle to the thread of its second program after the wait for the first one. The
+  second one could have ended by then. It now takes the handle before.
+- A proxy that ends during a call reports how it ended. The test looks for that before it reads the
+  memory of the proxy.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p handle-table -p abi` passed 106 tests.
+- `cargo test -p handle-table -p object-arena -p abi` passed 134 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
   and all kernel test features together. Clippy passed for the kernel with each of 11 test features
   alone, for the programs on their own target, and for the ARM64 kernel.
@@ -75,9 +91,15 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `threads-negative`, `limits`, `fault-wait`, `msg`, `msg-call`, `shm`, `shm-negative`, `services`,
   `netd`, `shell`, `fat-write`, `udev-reset`, `abi-version`, `sched`, `user-copy`, `mem-program`,
   `thread-program`, `tls`, and `futex`. `delegate-end`, `stop`, and `last-close` passed in release.
-- 27 mistakes, each made alone in a copy, all failed a case. Among them are a process that settles
+- After the correction of the queues and of the late reads, these passed again in debug:
+  `delegate-end`, `stop`, `last-close`, `limits`, `threads`, `threads-negative`, `msg`, `msg-call`,
+  `process`, and `spawn`, and `fpu-preempt` for the first time. `delegate-end`, `stop`, `process`, and
+  `fpu-preempt` passed in release. The size of the kernel and the stack of the reaper were measured
+  before that.
+- 38 mistakes, each made alone in a copy, all failed a case. Among them are a process that settles
   before its memory is gone, a list that is worked off in order, a cursor that two processes share, a
-  first hold that wakes, and a record that is freed while another process waits for it.
+  first hold that wakes, a record that is freed while another process waits for it, and a queue that
+  goes with a handle that cannot read.
 - The full suites are left to the hosted CI.
 
 Limits:

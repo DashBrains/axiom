@@ -106,7 +106,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Release of an address space, under `MEMORY` | Up to 515 tables with 262,144 entries |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads |
-| The end of a process | First 256 handles and 15 threads that never started, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. With ADR 0063 also for a process that never had a live thread. |
+| The end of a process | First 15 threads that never started. Then 256 handles, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. The same for a process that never had a live thread. |
 
 The last three rows are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
