@@ -102,6 +102,20 @@ fn one_segment_is_accepted_and_maps_nothing() {
 }
 
 #[test]
+fn a_segment_before_the_loadable_ones_is_accepted() {
+    let mut bytes = image_for(KERNEL_ABI, &valid_segments(), &[valid()]);
+    let (first, thread_local) = (HEADER_SIZE, HEADER_SIZE + 3 * PROGRAM_HEADER_SIZE);
+    for offset in 0..PROGRAM_HEADER_SIZE {
+        bytes.swap(first + offset, thread_local + offset);
+    }
+    assert_eq!(
+        validate(&bytes, &POLICY).unwrap().segments().count(),
+        3,
+        "the template is looked for in every segment"
+    );
+}
+
+#[test]
 fn a_second_segment_is_refused() {
     let empty = valid().sized(0, 0);
     for second in [valid(), empty] {

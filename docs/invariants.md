@@ -755,7 +755,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   its thread-local variables. Only two places unmap it. `spawn` does so if the thread
   did not start, and `join` after `thread_wait` has returned and the closure has
   returned a value. So no thread runs on the range, and no value on its stack is
-  still in use. In every other case the range stays until the process ends. Checked
+  still in use. In every other case the range stays until the process ends. One rule
+  is left to the program, because the pinned compiler does not check it: no `async`
+  block holds a reference to a thread-local variable across an `await`. Checked
   by the `thread-program` case. The layout of the block is checked by the
   `thread-block` host tests and the `tls` case.
 

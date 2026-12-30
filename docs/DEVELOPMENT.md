@@ -396,12 +396,15 @@ These notes cover the implementation through 0.7.0. The
 - `user_runtime::thread::spawn` runs a closure as a thread. Join each one. A dropped
   `JoinHandle` leaves at least 68 KiB of memory mapped until the program ends. A
   `JoinHandle` takes one of the 16 handles, and a start needs one more for a moment. The
+  first start takes another one for the address space, if the heap has not. The
   program ends when `run` returns, also if threads still run. A new thread starts with
   the default rounding modes, whatever the thread that started it uses.
 - `#[thread_local]` works with the pinned toolchain on `x86_64-unknown-none`, and needs
   `#![feature(thread_local)]`. Such a static needs no `Sync`, so use `Cell` or
-  `RefCell`. The block of the first thread counts toward the 120 pages. No
-  destructor runs at the end of a thread.
+  `RefCell`. Never hold a reference to one across an `await`: the pinned compiler
+  accepts that, and the future could use the variable after its thread is gone. The
+  block of the first thread counts toward the 120 pages. No destructor runs at the end
+  of a thread.
 - Large state of a service that must not run out of memory belongs in a constant static initialized in place.
   `Option::insert(value)` and `*self = Self::new()` first build the value
   on the stack. `netd` uses `Static::new(Service::EMPTY)` and resets a

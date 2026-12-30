@@ -139,6 +139,16 @@ fn an_area_has_room_for_the_block_and_the_control_bytes() {
 }
 
 #[test]
+fn an_arm_block_with_a_small_address_starts_above_the_control_bytes() {
+    for (address, offset) in [(0, 4096), (8, 4104), (15, 4111), (16, 16)] {
+        assert_eq!(
+            aarch64::block_offset(&segment(address, 1, 4096)),
+            Some(offset)
+        );
+    }
+}
+
+#[test]
 fn what_does_not_fit_is_refused() {
     let largest = |address, align| Segment {
         address,

@@ -11,9 +11,6 @@
 //!   `PT_DYNAMIC`, and `PT_SHLIB` are rejected, because dynamic linking is
 //!   unsupported. Other types (`PT_GNU_STACK`, `PT_GNU_RELRO`, `PT_PHDR`, and
 //!   so on) are ignored.
-//! - **Thread-local storage:** one `PT_TLS` is checked and mapped nowhere,
-//!   because the program's own runtime makes the blocks from the template in a
-//!   `PT_LOAD` ([`thread_local`]). A program of version 1.0 cannot have one.
 //! - **Notes:** every `PT_NOTE` segment is read before any segment is
 //!   checked. At most one note may record an ABI version, and the policy's
 //!   kernel version must serve it ([`notes`]).
@@ -27,7 +24,10 @@
 //!   - it is not both writable and executable.
 //! - **Across segments:** no two `PT_LOAD` segments share a page. The entry
 //!   point lies inside an executable segment. The total page count stays
-//!   within the policy's budget. The thread-local template lies in one of them.
+//!   within the policy's budget.
+//! - **Thread-local storage:** one `PT_TLS` is checked and mapped nowhere,
+//!   because the program's own runtime makes the blocks from the template in a
+//!   `PT_LOAD` ([`thread_local`]). A program of version 1.0 cannot have one.
 //!
 //! No `unsafe`, no allocation.
 

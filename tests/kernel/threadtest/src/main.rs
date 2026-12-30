@@ -244,7 +244,8 @@ fn stack() -> Outcome {
 }
 
 /// Starts a thread, which has to fail, and checks that nothing is left of it. The
-/// closure owns a heap segment, which goes too.
+/// closure owns heap memory, but too little for a new segment, because some callers
+/// leave no room for one.
 fn fails() -> Outcome {
     static DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -391,8 +392,10 @@ fn threads() -> Outcome {
 fn dropped() -> Outcome {
     static DROPS: AtomicU64 = AtomicU64::new(0);
     static IS_OPEN: AtomicBool = AtomicBool::new(false);
+    static HAS_RUN: AtomicBool = AtomicBool::new(false);
 
     IS_OPEN.store(false, Ordering::SeqCst);
+    HAS_RUN.store(false, Ordering::SeqCst);
     let (mapped, slots) = held()?;
     let value = Witness::new(&DROPS, 10);
     let thread = thread::spawn(move || {
@@ -410,8 +413,13 @@ fn dropped() -> Outcome {
     expect("what is held after it", held()?, one_more)?;
 
     let value = Witness::new(&DROPS, 10);
-    let thread = step("spawn", thread::spawn(move || value))?;
-    // Long enough for the thread to end first. The result is the same if not.
+    let thread = thread::spawn(move || {
+        HAS_RUN.store(true, Ordering::SeqCst);
+        value
+    });
+    let thread = step("spawn", thread)?;
+    wait_until(|| HAS_RUN.load(Ordering::SeqCst));
+    // Long enough for the thread to end too. The result is the same if not.
     for _ in 0..100 {
         yield_now();
     }

@@ -47,7 +47,7 @@ thread pointer of the runtime where it wrote 0 before.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p elf-check -p thread-block -p program-heap` passed 81 tests.
+- `cargo test -p elf-check -p thread-block -p program-heap` passed 83 tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
   `kernel/lint-all-cases` and all kernel test features together, and with `test-tls`,
   `test-thread-program`, and `test-mem-program` alone. ARM64 Clippy passed for the loader
@@ -65,9 +65,13 @@ Not run: the full `tools/ci.sh` targets, the other cases, Ubuntu, and physical h
 
 Known limitations: there is no detach, so the memory of a thread that nobody joins stays
 until the program ends. Thread-local variables have no destructors. `spawn` panics if the
-heap has no memory for the closure. The programs are still built without vector registers,
-so the test of the rounding modes computes in assembly. The next step gives all programs a
-user target with SSE, and has not started.
+heap has no memory for the closure or its value. The pinned compiler lets an `async` block
+hold a reference to a thread-local variable across an `await`, which can outlive the
+thread, so the runtime's documentation forbids it. Each start and join uses up a little of
+the kernel's handle and object generations, so a program can do that about 500,000
+times. The programs are still built without vector registers, so the test of the rounding
+modes computes in assembly. The next step gives all programs a user target with SSE, and
+has not started.
 
 ## M36 threads and vector state, step 3
 

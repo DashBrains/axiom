@@ -1,6 +1,7 @@
 //! `tls-mixed`: thread-local variables with data and with zeros, of sizes that
-//! are no multiple of their alignments, which go up to 64. It also computes with
-//! the rounding mode of each thread.
+//! are no multiple of their alignments. Those with zeros have the largest one, and
+//! the data ends at no multiple of it. The program also computes with the rounding
+//! mode of each thread.
 
 #![no_std]
 #![no_main]
@@ -28,13 +29,15 @@ use jobs::Outcome;
 
 user_runtime::main!(run);
 
+#[repr(align(16))]
+struct Quad<const N: usize>([Cell<u8>; N]);
 #[repr(align(64))]
 struct Line<const N: usize>([Cell<u8>; N]);
 
 #[thread_local]
 static DATA: [Cell<u8>; 21] = [const { Cell::new(0xA5) }; 21];
 #[thread_local]
-static DATA_LINE: Line<70> = Line([const { Cell::new(0x5A) }; 70]);
+static DATA_QUAD: Quad<70> = Quad([const { Cell::new(0x5A) }; 70]);
 #[thread_local]
 static ZEROS: [Cell<u8>; 33] = [const { Cell::new(0) }; 33];
 #[thread_local]
@@ -62,7 +65,7 @@ fn run(start: &Start) -> u64 {
 
 fn are_fresh() -> Outcome {
     is_fresh("data", &DATA, (1, 0xA5))?;
-    is_fresh("aligned data", &DATA_LINE.0, (64, 0x5A))?;
+    is_fresh("aligned data", &DATA_QUAD.0, (16, 0x5A))?;
     is_fresh("zeros", &ZEROS, (1, 0))?;
     is_fresh("aligned zeros", &ZEROS_LINE.0, (64, 0))?;
     jobs::expect("a word", core::hint::black_box(&WORD).get(), FIRST_WORD)
@@ -70,7 +73,7 @@ fn are_fresh() -> Outcome {
 
 fn fill_all(number: u64) {
     fill(&DATA, number);
-    fill(&DATA_LINE.0, number + 1);
+    fill(&DATA_QUAD.0, number + 1);
     fill(&ZEROS, number + 2);
     fill(&ZEROS_LINE.0, number + 3);
     core::hint::black_box(&WORD).set(number);
@@ -78,7 +81,7 @@ fn fill_all(number: u64) {
 
 fn are_filled(number: u64) -> Outcome {
     is_filled("data", &DATA, number)?;
-    is_filled("aligned data", &DATA_LINE.0, number + 1)?;
+    is_filled("aligned data", &DATA_QUAD.0, number + 1)?;
     is_filled("zeros", &ZEROS, number + 2)?;
     is_filled("aligned zeros", &ZEROS_LINE.0, number + 3)?;
     jobs::expect("a word", core::hint::black_box(&WORD).get(), number)

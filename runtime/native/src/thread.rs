@@ -24,6 +24,11 @@
 //!   address space, which the heap uses too.
 //!
 //! There are no destructors for thread-local variables.
+//!
+//! **Never hold a reference to a `#[thread_local]` variable across an `await`.**
+//! The pinned compiler accepts it, but the future can then leave the thread and
+//! use the variable after [`JoinHandle::join`] has freed it. Read or copy the
+//! value instead.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -127,8 +132,10 @@ impl<T> JoinHandle<T> {
         let value = value.lock().take().ok_or(AxiomError::NotFound)?;
         // SAFETY: `thread_wait` has returned, so the thread has stopped and never
         // runs again. Its closure had returned before, so everything on the stack
-        // was dropped. The value is `'static`, so it borrows nothing from there,
-        // and no reference to a thread-local variable outlives its thread.
+        // was dropped. The value is `'static`, so it borrows nothing from there.
+        // The compiler also refuses a reference to a thread-local variable in it,
+        // except for one that an `async` block holds across an `await`. The module
+        // documentation forbids that one.
         unsafe { range.unmap() };
         Ok(value)
     }
@@ -198,13 +205,13 @@ impl Range {
     fn map() -> Result<Self, AxiomError> {
         let segment = thread_local::segment();
         let area = x86_64::area_size(&segment).ok_or(AxiomError::OutOfMemory)?;
-        let mapped = area
+        let length = area
             .checked_add(STACK_BYTES)
             .and_then(|bytes| bytes.checked_next_multiple_of(user::PAGE_SIZE))
+            .and_then(|mapped| mapped.checked_add(GUARD_BYTES))
             .ok_or(AxiomError::OutOfMemory)?;
-        let length = mapped + GUARD_BYTES;
 
-        let start = map_above_guard(mapped)?;
+        let start = map_above_guard(length)?;
         // The end is that of a page, and so a multiple of the pointer's
         // alignment. Below the area, the stack has at least its size.
         let end = start + length;
@@ -244,13 +251,14 @@ impl Range {
     }
 }
 
-/// Maps `mapped` new bytes, with a page below them that nothing can use.
-/// Returns the start of that page.
-fn map_above_guard(mapped: u64) -> Result<u64, AxiomError> {
+/// Takes a range of `length` bytes and maps new memory to all of it but the first
+/// page, which nothing can use. Returns the start of that page.
+fn map_above_guard(length: u64) -> Result<u64, AxiomError> {
+    let mapped = length - GUARD_BYTES;
     memory::with_own_space(|space| {
         let object = memory::create(mapped, Rights::READ.union(Rights::WRITE))?;
         let object = OwnedHandle::adopt(object);
-        let start = space.reserve(0, GUARD_BYTES + mapped)?;
+        let start = space.reserve(0, length)?;
 
         let request = MapRequest {
             object: raw(object.as_handle()?),
@@ -264,7 +272,7 @@ fn map_above_guard(mapped: u64) -> Result<u64, AxiomError> {
         // page is the guard, which the request leaves out.
         if let Err(error) = unsafe { space.map_in_reserved(&request) } {
             // SAFETY: nothing uses the reservation.
-            let unmapped = unsafe { space.unmap(start, GUARD_BYTES + mapped, Afterward::Free) };
+            let unmapped = unsafe { space.unmap(start, length, Afterward::Free) };
             best_effort(unmapped);
             return Err(error);
         }

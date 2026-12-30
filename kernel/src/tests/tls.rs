@@ -2,9 +2,10 @@
 //! and in later ones (ADR 0059).
 //!
 //! Three programs of `tests/kernel/threadtest` look at Rust variables of their
-//! own. `tls-mixed` has initial values that are not 0 and an alignment of 64,
-//! `tls-zeros` has only zeros, and `tls-pages` has an alignment of a page. In
-//! `tls-mixed`, four threads also divide with rounding modes of their own.
+//! own. `tls-mixed` has initial values that are not 0, and zeros with a larger
+//! alignment, `tls-zeros` has only zeros, with an alignment of 64, and `tls-pages`
+//! has data with an alignment of a page. In `tls-mixed`, four threads also divide
+//! with rounding modes of their own.
 
 use alloc::format;
 use alloc::string::String;
