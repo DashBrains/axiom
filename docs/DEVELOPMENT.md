@@ -322,26 +322,26 @@ These notes cover the implementation through 0.7.0. The
 
   | Path | Bytes |
   | --- | --- |
-  | `rename` on the FAT32 volume, into a directory that has to grow | 13,960 |
-  | `open` that creates a file there | 13,048 |
   | `spawn` | 11,864 |
-  | `mkdir` there | 9,848 |
   | `read` | 9,792 |
   | `write` | 9,632 |
+  | `open` that creates a file on the FAT32 volume | 9,384 |
   | `channel_send` that discards a reply with the last handle to a changed file on the FAT32 volume | 9,368 |
   | `close` that writes a changed file to the FAT32 volume | 9,144 |
   | `channel_wait` | 8,992 |
   | `channel_call` that moves a reader, with such a file in its queue, or gives back a reply with one | 8,952 |
   | `map` | 8,192 |
+  | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
   | `close` of the last handle to a process | 7,880 |
   | `channel_send`, with 8,192 bytes, eight grants, and a queue to release | 7,640 |
   | `channel_receive` | 6,728 |
+  | `mkdir` on the FAT32 volume | 6,696 |
   | `sync` of the FAT32 volume | 3,024 |
   | A page fault that waits | 1,864 |
   | The reaper on the kernel thread, whose stack has 80 KiB | 22,056 |
 
-  With a timer interrupt, that `rename` leaves 1,952 bytes of the 16 KiB in debug.
-  In release it needs 5,664. So measure again after a change on this path.
+  With a timer interrupt, the deepest of these leaves 4,048 bytes of the 16 KiB in
+  debug. Measure again after a change on one of these paths.
 - The end of a process does not remove its thread. It sets a mark, and the
   thread unwinds and stops at the return to user mode (S4, U9). A call that
   waits uses `objects::wait::until`, or `complete` if it has buffers. The round
