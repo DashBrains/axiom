@@ -71,6 +71,63 @@ the closure returned and the worker released its reference to the result.
 
 The next step, raising the object and handle limits, has not started.
 
+## M41 delegated process control, design
+
+Complete. ADR 0063 decides how one program builds, starts, watches, and ends another one. Only
+documents changed. None of the calls exists yet, and the interface version stays 1.10.
+
+A program will create a stopped process, map memory into it, install handles, create its first
+thread, and start it. The kernel reads no file for it. The end of a process will become visible when
+its handles and its memory are gone.
+
+Changed files:
+
+- `docs/adr/0063-delegated-process-control.md` is new and accepted. It has the calls, the rights, the
+  start record, the order at the end of a process, the limits, the tests, and the order of work.
+- ADRs 0034, 0035, 0044 to 0046, 0048 to 0053, and 0059 to 0062 name what it changes or settles. Each
+  place that describes present behavior says that the change is not built yet.
+- The index of the records, the architecture, the design, and the roadmap name the record.
+- The invariants did not change, because they describe the code. The record lists those that each part
+  will change.
+
+Decisions:
+
+- A process and its address space are two objects. A process ends with its last handle, as a child of
+  `spawn` does. A flag at its creation lets it outlive its handles. Until jobs exist, nothing can end
+  such a process without a handle, so no service of the system uses the flag before.
+- An ended process gives back its handles and memory while somebody still has a handle to it. After
+  that it counts as settled, and `wait` returns. ADR 0061 had settled first.
+- `close` of the last handle still returns only when the process is gone, with every process that it
+  dropped. This includes processes whose last handle was in a queue that its teardown discards.
+- A change of a mapping is given up when the process of its address space has ended.
+- Handles are installed and threads are created from outside only before the start.
+- One start record replaces the provisional `StartData` for all programs after version 1.0.
+- Step 4 of ADR 0061 brings only the larger tables and the limit under `/disk`. The end of a process
+  in several holds is built once, with this work.
+- No dependency was added.
+
+Changed expectations for programs of version 1.0, once this is built:
+
+- If a child has ended, its own children end too. Today they run until the parent closes the handle to
+  the child.
+- The peer of an old channel sees `PeerClosed` when the program at the other end has ended. Today it
+  sees it when the parent of that program closes its handle.
+
+Checks:
+
+- Every link and anchor in the changed documents leads to its target, and every row of a table has as
+  many cells as its head. `git diff --check` passed.
+- Nothing was built or run, because no code changed.
+
+Limits:
+
+- Three points come from reading the code and the records, and no test shows them yet: that a change
+  can be given up without a loss, that a process can settle after its teardown, and that the bound of
+  63 references holds with process handles in queues.
+- Until jobs exist, one program can take all 32 places for processes.
+
+The first step, the writer and the parser of the start record, has not started.
+
 ## M37 waits and clocks, step 2
 
 Complete. A thread can sleep until another thread changes a word in memory and wakes it. The two

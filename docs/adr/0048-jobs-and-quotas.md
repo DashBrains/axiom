@@ -42,8 +42,10 @@ only handle to the supervisor. Until a supervisor exists, the kernel puts every 
 it starts into the root job, so present programs meet no new limit.
 
 A process belongs to one job from its creation to its end. `spawn` puts the child into
-the job of its caller. Process control names the job by a handle. The first version has
-no call that moves a job to another parent.
+the job of its caller. `process_create` of [ADR 0063](0063-delegated-process-control.md)
+names the job by a handle, and 0 means the caller's own. The end of the job also ends a
+process that was created to outlive its handles. The first version has no call that
+moves a job to another parent.
 
 | Right on a job | Allows |
 | --- | --- |
@@ -293,10 +295,10 @@ follow ADR 0045, so the disk can still change after the mark.
 
 A prepared change to a mapping belongs to the address space, not to the caller. If only
 the caller's job is killed, the change finishes. If the job of the address space is
-killed before the change is complete, the kernel takes back what it wrote, by steps 2
-and 3 of ADR 0045, and a caller in another job gets `NotFound`. Threads of the killed
-job may have used such a page before they stopped, which is an exception to the
-no-effect rule of ADR 0044.
+killed before the change is complete, the change is given up, and a caller in another
+job gets `NotFound`. The teardown of the process frees what the change wrote, see ADR
+0063. Threads of the killed job may have used such a page before they stopped, which is
+an exception to the no-effect rule of ADR 0044.
 
 | Race | Result |
 | --- | --- |
@@ -348,7 +350,7 @@ manage, the environment's manager uses `job_kill`. Programs outside are never a 
 
 | Today | With jobs |
 | --- | --- |
-| 128 objects, 64 kernel handles, 32 address spaces, 256 ranges in an address space | No number. Memory is the limit. |
+| 128 objects, 64 kernel handles, 32 address spaces, 256 ranges in an address space, and later the 32 processes of ADR 0063 | No number. Memory is the limit. |
 | 16 handles for each process | The table grows up to 65,536 slots, which is what a handle value can name before the break. It can rise afterward. It does not shrink before the process ends, so no old value becomes valid again. |
 | 32 user threads, 16 in a process | Each thread brings its own kernel stack. |
 | 4 MiB kernel heap, list of 1,024 free frames | The heap grows and shrinks in pages. The list is sized at boot. |

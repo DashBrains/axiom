@@ -72,6 +72,8 @@ guard.
 | Duplicate, copy, move, `spawn` grant | Those of the source |
 | Any handle **sent** through an endpoint handle | Those of the source and those of the endpoint handle |
 | Any handle **received** through a reader, by a receive or in a reply | In addition, those of the reader, unless the sender [lent](#lent-memory) it |
+| A handle that `process_install` of [ADR 0063](0063-delegated-process-control.md) puts into a new process | Those of the source and those of the process handle |
+| The thread handle from `thread_create` for another process | Those of the process handle |
 | `handle_replace` with a domain | Those of the source, and that domain. Guards on the domain handle itself do not count. |
 | A child domain, a child job, or a copy-on-write child | Those of the handle to its parent |
 | Another handle to an object that existed before | Those of the handle it was made through |
@@ -251,7 +253,9 @@ says for a range that is changing. The hardware does not know the mark. A thread
 CPU can still use pages that are mapped, until the worker has removed the entries and
 every CPU has confirmed. A thread that faults in the range gets a memory access fault. A
 map links its guards in the prepare step of ADR 0045, before the first page-table entry.
-An unfinished map is therefore found and undone, and quiesced waits for it.
+An unfinished map is therefore found and undone, and quiesced waits for it. If the
+process of the address space has ended, the worker leaves the mapping and the change to
+the teardown, and quiesced waits for that (ADR 0063).
 
 ### What is withdrawn
 
@@ -420,7 +424,8 @@ handles. The mappings carry no guard that ends with the loader.
 | Decision | Owner | Deadline |
 | --- | --- | --- |
 | Time limit and reset of a device, and a device that stays out of use | Device access record | Before that work |
-| How process handles travel | Delegated process control record | With that work |
+
+[ADR 0063](0063-delegated-process-control.md) has settled how process handles travel.
 
 ## Invariants, tests, and evidence
 

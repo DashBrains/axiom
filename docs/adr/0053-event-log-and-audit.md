@@ -174,7 +174,7 @@ This list and the next are closed.
 | 5 | The clock is set | Values: the old and the new offset | Refused |
 | 16 | The first `domain_revoke` of a domain | None | Never refused |
 | 17 | The first `job_kill` of a job | Value 1: the count below | Never refused |
-| 18 | A process is ended through a process handle by another process | None | Never refused |
+| 18 | A process is ended by another process with `process_end` of [ADR 0063](0063-delegated-process-control.md). An end with the last handle is not recorded. | None | Never refused |
 
 A refused operation returns `AuditUnavailable`, as the last check. Operations 2 to 4 and
 16 to 18 are recorded, and 2 to 4 can be refused, **only if the job that pays for the

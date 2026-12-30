@@ -806,6 +806,15 @@ The application-facing `ProcessBuilder` is a library abstraction. The process
 loader performs the orchestration, while the kernel handles protected objects
 and execution primitives. The memory limit becomes a quota on the job.
 
+The kernel will have a few calls for this. One creates a stopped process and its
+address space as two objects. The creator maps memory there, installs handles,
+creates a thread, and starts it. The kernel reads no file for it. The program
+finds its handles and arguments in a start record. A process ends with its last
+handle, unless its creator asked that it outlive them. Its end becomes visible
+when its handles and its memory are gone. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design. None of it is
+built yet, and `spawn` still loads programs inside the kernel.
+
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler can repair the cause and resume the thread. If nobody handles it,
 the process ends. Native programs have no Unix signals.
