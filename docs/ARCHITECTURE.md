@@ -11,7 +11,8 @@ the 0.5 prototype.
 Axiom boots on x86-64 under QEMU q35. One privileged Rust kernel runs
 separately mapped ring-3 programs. The kernel still runs the VFS, the RAM and
 FAT32 filesystems, the PCI and VirtIO drivers, the ELF loader, and the serial
-recovery shell.
+recovery shell. A supported UEFI framebuffer shows x86-64 boot logs and
+the panic message. [Framebuffer emergency output](adr/0057-framebuffer-emergency-output.md)
 
 On ARM64 QEMU `virt-8.2`, Axiom's UEFI loader boots an EL1 kernel with an
 interim handoff. That kernel initializes its stack and vectors, prints over
@@ -106,8 +107,9 @@ kernel internals.
 
 1. UEFI starts the bootloader, which maps the kernel, boot information, and
    ramdisk. The x86-64 adapter passes the common boot sequence a read-only
-   memory map view, the physical-memory offset, and the archive. The common
-   sequence initializes COM1, x86-64 interrupt state, memory, the RAM
+   memory map view, the physical-memory offset, the archive, and an optional
+   validated framebuffer. The common sequence initializes the display for
+   boot and panic output, then COM1, x86-64 interrupt state, memory, the RAM
    filesystem, the object arena, the kernel stack pool, and the scheduler.
 2. The kernel installs validated archive programs into `/bin`, enables the
    timer, scans PCI, and binds available VirtIO devices. It reads CMOS for
@@ -132,7 +134,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
@@ -158,7 +160,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `synchronization/` | Kernel locks and wait primitives. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
 | `process/` | Processes, address spaces, program loading, and boot services. |
-| `console/` | Serial console and recovery shell. |
+| `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
 | `devices/` | PCI, MMIO, DMA, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
@@ -174,9 +176,16 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
   library inspects and mounts ext4 volumes through a read-only device trait.
   `tools/mkext4/` generates ext4 test images on the host.
-  `system/process/` owns `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
-  enumeration. `drivers/` owns the VirtIO libraries. Kernel glue sits in
+  `system/process/` owns `elf-check` and `initramfs`.
+  `system/device-manager/pci` owns PCI enumeration. `drivers/` owns the VirtIO
+  libraries and `drivers/display/boot-text` owns the host-tested renderer. The
+  x86-64 adapter owns the framebuffer mapping and volatile writes.
+  `tools/debugger` owns the host decoder and uses the renderer's font. Kernel
+  glue sits in
   `kernel/src/`.
+- `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
+  selection and ISA overrides. Its host tests use captured firmware bytes.
+  The x86-64 boot path has yet to call the parser.
 - Keep package names stable when moving directories. User program directories
   carry the program name and their packages keep the `user-<name>` prefix.
   A program can contain its own host-tested library, as in

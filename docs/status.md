@@ -143,6 +143,149 @@ Hosted CI has not run. QEMU suites were skipped because the kernel did
 not change. Mounting, file access, full-image fixtures, and fuzzing have
 not started.
 
+## Release cases in CI
+
+Complete. `tools/ci.sh qemu-release` runs the x86-64 cases and the three ARM64
+cases against release builds. CI runs it as a fourth job next to `checks`,
+`miri`, and `qemu`, and the release workflow calls the same target. Before, only
+the release workflow and local runs covered the release builds.
+
+`.github/workflows/`, `tools/ci.sh`, and the documents that list the targets
+changed. ShellCheck and an unknown-target call of the script passed locally. The
+pull request's own CI run is the first run of the new job.
+
+
+## 0.7.0 release
+
+Prepared, not published. The workspace version is 0.7.0. The release contains
+the ARM64 boot canary, the boot log and panic on the framebuffer, and the
+records for the system manifest, service lifecycle, audit, the boot path,
+x86-64 interrupts, and framebuffer output. The ACPI table parser is
+in the tree, and no boot code calls it. The [release notes](releases/v0.7.0.md)
+describe the release. The entries below name the dependencies that the ARM64
+loader adds. The x86-64 system adds none.
+
+Checks on arm64 macOS with QEMU 11.1.2:
+
+- `tools/test-serial.sh --release` passed all 43 x86-64 cases.
+- The interactive smoke test in the release image passed: files, name lookup,
+  ping, HTTP and HTTPS downloads, refused and timed-out connections, exit, and
+  reboot. `tools/run-qemu.sh --arch aarch64 --release` printed the ARM64 banner
+  once and ended with Ctrl-A then X.
+- The release boot archive has 903,792 bytes and the SHA-256
+  `ef7b7a8cc58e8e46a07d40b9c13816db1cc59c577fcd6198fb310ebbbf34064e`.
+- Every change in the release passed CI, which runs the full check set, Miri,
+  and the debug QEMU cases on Ubuntu 24.04.
+
+The release workflow repeats the full check set and the release cases when the
+tag is pushed. Opening the image with `-serial stdio` and a QEMU window, as the
+notes describe, was not tried. The next work is the memory object interface and
+the x86-64 interrupt cutover.
+
+## M32 Boot log and panic on the framebuffer
+
+Complete. On x86-64, the kernel shows boot diagnostics on the UEFI
+framebuffer through shell startup. It keeps the last four complete text
+rows for a panic. Boot text stops when its rows fill. Panic output uses
+its own cursor and can interrupt a boot writer without taking its lock.
+The recovery shell uses the serial console. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
+records the display ownership rule, the mapping's inherited cache
+attributes, and the supported formats.
+
+- `kernel/src/arch/` validates the bootloader's optional framebuffer and
+  owns volatile access. `kernel/src/boot/` hands it to the console, which
+  owns the boot cursor and panic output. Boot, device, loader, and
+  shell-service diagnostics share the boot writer. Emergency serial output
+  has a fixed byte and poll budget and remembers a stalled transmitter.
+  Ordinary serial output waits for a present transmitter. The panic
+  handler attempts serial output before drawing its message.
+- `drivers/display/boot-text/` owns the bounded renderer and Axiom's ASCII
+  font. The display clears the visible area before publishing the writer.
+  `tools/debugger/` checks all three color channels when it decodes QEMU
+  screen dumps. `tools/test-serial.sh` checks the text in two additional cases.
+  There are no new third-party dependencies.
+
+Local checks with the pinned toolchain, QEMU 11.1.2, and macOS bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 463 workspace host tests, two UART
+  polling tests, the release image, and third-party notices. The host tests
+  inject a slow transmitter, a stalled transmitter, and recovery. The
+  capture failure probe reports one failure when the monitor produces no dump.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` passed all 43
+  cases each. `tools/test-serial.sh --arch aarch64 boot breakpoint panic`
+  passed all three ARM64 debug cases. The monitor decoded the boot log and
+  panic together and confirmed shell-service startup with `-serial none`.
+- Each of five temporary regressions failed its check. The regressions
+  skipped panic drawing, moved glyphs down one row, ignored the stride,
+  forgot an emergency transmit stall, and limited ordinary UART polling.
+  All five were reverted before the final checks.
+- Earlier runs passed 29 driver tests with `tools/ci.sh miri` and all three
+  ARM64 cases with `tools/test-serial.sh --arch aarch64 --release boot breakpoint panic`.
+  A separate `tools/test-serial.sh boot` run with `-vga none` passed over
+  serial. Two fresh earlier `tools/build-image.sh --release` builds produced
+  identical 903,792-byte archives with SHA-256
+  `ec4a96d34c822993ab25fc342d1bb19e9c0f3c6a7c9e9b49155861338a83b9ab`.
+- After merging the ACPI table parser, layout, formatting, workspace Clippy,
+  and the host tests of the display, decoder, and ACPI crates passed. So did
+  `tools/test-serial.sh boot panic framebuffer-panic framebuffer-boot`.
+- The interactive smoke test passed on the release image with
+  `tools/run-qemu.sh --release --internet`. It covered the shell, the disk,
+  DNS, HTTP, HTTPS, a refused and a timed-out connection, and `reboot`.
+
+Display ownership transfer is future work. The renderer accepts direct
+RGB, BGR, and 8-bit grayscale layouts from 240 × 80 through 4096 × 2160
+pixels. The pinned UEFI loader rejects bitmask and blit-only GOP modes
+before handing control to the kernel. Real hardware and the release QEMU
+cases on Ubuntu 24.04 remain unverified. CI runs the checks, Miri, and the
+debug QEMU cases on Ubuntu 24.04. The next milestone, ABI version notes and
+user-copy rules, has not started on this branch.
+
+## M38 x86-64 platform, part 1
+
+Complete. The host-tested `acpi-tables` library validates byte slices for
+RSDP, XSDT, MADT, FADT, and MCFG. It selects the first readable header for
+each signature, routes ISA sources to a controller and pin, and reports a
+usable power-management timer port when the FADT describes one. The
+[x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md) defines these rules. The library uses no allocation, unsafe code, or
+dependencies.
+
+- `kernel/acpi-tables/` owns the parser and its tests. `Cargo.toml` and
+  `Cargo.lock` register the library. `tools/check-layout.sh` admits the
+  crate and checks that APIC symbols stay out of common kernel code.
+- `README.md` and `docs/ARCHITECTURE.md` describe the crate's location.
+  `docs/DESIGN.md` describes the planned boot integration. The accepted
+  interrupt design and its entry in `docs/adr/README.md` record the choice.
+- The parser validates the 20-byte legacy RSDP before the caller copies
+  the extended length. Each later copy must preserve the validated prefix,
+  and the full copy must match its declared length.
+- Routing checks the inclusive pin limit, 32-bit range ends, and overlapping
+  controller ranges. Bus-conforming override flags resolve to active high
+  and edge while retaining the override's global interrupt number.
+- A timer port outside the allowed range is unusable. An unusable extended
+  port permits fallback to a usable legacy port.
+
+Local checks on Apple silicon macOS with bash 3.2.57 and the pinned toolchain:
+
+- `tools/check-layout.sh`, `cargo fmt --all --check`, and
+  `cargo clippy -p acpi-tables --all-targets -- -D warnings` passed.
+- `cargo metadata` and `cargo deny check` passed.
+- `cargo test -p acpi-tables` passed 29 host tests. The tests use the
+  byte-identical captures from QEMU 8.2.2 and 11.1.2 and reject each
+  proper prefix of each capture. Tests also cover cuts with repaired lengths
+  and checksums, and the exact 220-byte FADT extended timer boundary.
+- Seventeen mutations each failed a focused `cargo test -p acpi-tables` run.
+  The tests caught omissions of both RSDP checksums and each of the four
+  table checksums, a zero-length MADT entry, a discarded override or one of
+  its fields, and selection of a legacy port over a usable extended port.
+  They also caught 2-byte controller alignment, a 220-byte FADT rejected by
+  the extended timer check, selection of the first controller regardless of
+  the interrupt, overlapping routes, and exclusion of the last pin. The
+  parser was restored and the host tests passed again.
+
+CI runs the full gate, including QEMU. No boot code calls the library yet.
+Firmware copying and boot integration have not started. The host tests exercise COM1 controller and pin
+selection. The interrupt cutover adds and tests the register entry builder.
+
 ## M31 ARM64 boot canary
 
 Complete. Axiom's UEFI loader boots the
@@ -504,15 +647,18 @@ gone. The guest does not use `rustls`, and the 0.5.3 image is unaffected.
 `cargo deny check` and the 46 `netpeer` tests passed, and CI passed on the
 change.
 
-## 0.6.0 today
+## 0.7.0 today
 
-This section describes Axiom 0.6.0. The [release notes](releases/v0.6.0.md)
-list what changed since [0.5.3](https://github.com/DashBrains/axiom/releases/tag/v0.5.3),
-whose tag marks commit `855c986`. The release workflow publishes the x86-64
+This section describes Axiom 0.7.0. The [release notes](releases/v0.7.0.md)
+list what changed since [0.6.0](https://github.com/DashBrains/axiom/releases/tag/v0.6.0),
+whose tag marks commit `68273fe`. The release workflow publishes the x86-64
 UEFI image, `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html`, and
 `SHA256SUMS` when the tag is pushed.
 
-Axiom boots in QEMU with a serial recovery shell. The kernel runs validated
+On x86-64, Axiom boots in QEMU with a serial recovery shell and shows its boot
+messages and panics on the screen. On ARM64, a minimal kernel boots, prints to
+the serial port, and handles a breakpoint. The rest of this section describes
+x86-64. The kernel runs validated
 static ELF programs in ring 3, preempts them, and contains their faults.
 Programs can delegate rights through typed handles and exchange messages
 over channels. The user shell and utilities use a writable RAM filesystem
@@ -529,7 +675,9 @@ which is not built.
 
 - **Platform and authority.** The reference machine is single-CPU x86-64
   QEMU q35 with UEFI, a legacy PIC and 100 Hz PIT, and a COM1 console. The
-  kernel does not use the mapped framebuffer. Physical hardware is
+  screen shows only boot messages and panics, and the shell stays on the serial
+  port. The ARM64 kernel has no memory management, devices, or programs, and
+  the release ships no ARM64 image. Physical hardware is
   unverified. PCI and polled VirtIO drivers, the VFS, filesystems, and the
   loader run in kernel space. Axiom has no IOMMU isolation, device IRQ
   delivery, hotplug, generic capability revocation, or service supervisor.

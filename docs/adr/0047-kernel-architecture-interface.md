@@ -62,9 +62,9 @@ staged mapping changes, instruction-cache maintenance, and copies through
 the kernel's own mapping.
 [ADR 0045](0045-memory-objects-and-user-copy.md) defines those rules.
 
-The x86-64 emergency transmitter can wait without limit if the UART stops.
-The interface preserves this behavior. The x86-64 platform work owns the
-transmit bound.
+The original x86-64 emergency transmitter could wait without limit if the
+UART stopped. [ADR 0057](0057-framebuffer-emergency-output.md) bounds the
+emergency transmitter.
 
 ## Boot handoff
 

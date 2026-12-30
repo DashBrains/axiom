@@ -6,12 +6,13 @@ One person maintains Axiom, and the project is still an early prototype. Open a 
 
 Install the host prerequisites listed in [README.md](README.md#host-prerequisites). Running `tools/ci.sh checks` also requires `cargo-deny` 0.20.2, `cargo-about` 0.9.3 and ShellCheck.
 
-Run the check script locally before you open a pull request. The script takes one of five targets:
+Run the check script locally before you open a pull request. The script takes one of six targets:
 
 - `tools/ci.sh checks` checks source layout, formatting, shell scripts with ShellCheck, workspace metadata, dependency policy with `cargo-deny`, Clippy across the workspace and every kernel test feature, host unit tests, the release image build, and the third-party notices with `cargo-about`.
 - `tools/ci.sh ext4` compares generated ext4 test volumes with e2fsprogs 1.47.0 or later. On macOS it uses Docker.
 - `tools/ci.sh miri` runs the VirtIO driver host tests (`virtio-core`, `virtio-blk`, `virtio-net`) under Miri.
 - `tools/ci.sh qemu` runs every automated QEMU test case through `tools/test-serial.sh`.
+- `tools/ci.sh qemu-release` runs the same QEMU cases against release builds.
 - `tools/ci.sh all` runs `checks`, `ext4`, `miri`, and `qemu` in order.
 
 ## Code standards and layout

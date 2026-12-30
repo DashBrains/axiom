@@ -92,8 +92,9 @@ cited below.
 ## Allocator initialization and failure
 
 - **A1 — Boot order.** The x86-64 boot adapter supplies the immutable memory
-  map view, physical-memory offset, and archive bytes before heap setup.
-  `boot::kernel_main` then runs `console::init` followed by `arch::init`
+  map view, physical-memory offset, archive bytes, and optional validated
+  framebuffer before heap setup. `boot::kernel_main` initializes the display
+  before `console::init` and `arch::init`
   (interrupts off, then GDT, TSS, and IDT), then `memory::init`, `filesystem::init`
   (the empty RAM file system), `objects::init` (which pins the root for its
   boot handle), `usermode::init` (the ring-0 stack pool), and
@@ -122,6 +123,7 @@ cited below.
   `memory` (`try_reserve`) and `heap-oom` test cases.
 - **A5 — No allocation in interrupt, exception, or panic paths.** Exception
   and panic paths format straight to serial (`console::force_write_fmt`).
+  The x86-64 panic handler also draws to the reserved screen rows (C6).
   None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
   deadlock on memory state held by the code they interrupted. IRQ handlers are
   stricter still (I1).
@@ -131,8 +133,8 @@ cited below.
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
   after `OBJECTS` and before the heap: file syscalls may take it while holding
-  `OBJECTS`, and code holding `FS` takes no other kernel lock except
-  `BLOCK`, to read, write, and flush the disk (V5). Channel wakeups are
+  `OBJECTS`. Code holding `FS` follows the lock order in V5, including the
+  archive diagnostic path in C6. Channel wakeups are
   atomic flags set under `OBJECTS`, so the scheduler lock never needs
   `OBJECTS` (X3). The
   device locks come first in their own chain: `PCI` (configuration space),
@@ -229,8 +231,8 @@ cited below.
   deterministically by the `sched` case (the claim outlives the `read`) and
   the `spawn` case (typed-ahead lines reach `sh`).
 - **C2 — Input handling is bounded.** Each receive interrupt moves at most 32
-  bytes (a missing UART, which reads as always "ready", cannot trap the
-  handler), the input ring holds 255 bytes and drops the rest, and each shell
+  bytes. An absent UART reports an all-ones line status and ends the read.
+  The input ring holds 255 bytes and drops the rest, and each shell
   poll takes at most 64 bytes, so a flood of input cannot monopolize the
   executor. The line editor stores at most 128
   characters, drops excess input without touching its buffer, and never
@@ -250,6 +252,21 @@ cited below.
   or `Location` that is not printable ASCII, the two server strings
   `fetch` prints. Data paths stay raw on purpose, as on Unix: `cat` prints
   a file, `nc` a peer's bytes, and `fetch` a body, exactly as received.
+
+- **C6. The boot display and the panic writer have separate cursors and
+  disjoint rows.** The console owns the optional x86-64 framebuffer. It
+  draws bounded boot diagnostics until a future ring-3 owner takes it.
+  From that point the kernel draws only a panic. The x86-64 adapter trusts
+  the loader for the framebuffer's base address and mapped length. It checks
+  that the range lies in the loader's dynamic window and that the format and
+  layout fit the mapping. It writes validated byte offsets through volatile
+  access to the existing supervisor mapping (P2). The panic handler attempts
+  serial output first and takes no console or display lock. It clears and writes the reserved rows
+  with IRQs masked, even if boot text was being drawn. The emergency UART
+  writer bounds its output and polls. The boot writer takes the cursor and
+  serial locks separately. Archive rejection diagnostics can call it with
+  `FS` held. Neither output sink acquires `FS`.
+  [ADR 0057](adr/0057-framebuffer-emergency-output.md)
 
 ## Handles and objects
 
@@ -471,9 +488,10 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, the kernel shell, and boot, never from
-  interrupt, exception, or panic paths. While it is held, only the heap
-  lock and (for disk reads, writes, and flushes; M14, M15) the `BLOCK`
-  lock may be taken; the block layer never takes `FS`.
+  interrupt, exception, or panic paths. While it is held, the heap lock may
+  be taken. Disk reads, writes, and flushes can take `BLOCK`. The block layer
+  never takes `FS`. Archive installation can also report rejections through
+  the boot diagnostic path (C6).
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.

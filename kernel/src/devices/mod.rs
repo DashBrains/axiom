@@ -8,7 +8,7 @@
 use spin::Mutex;
 
 use crate::arch::{self, PciConfig};
-use crate::console::println;
+use crate::console::boot_log;
 
 pub(crate) mod block;
 pub(crate) mod entropy;
@@ -71,38 +71,38 @@ fn scan_pci() {
         *slot = Some(*function);
     }
 
-    println!("Axiom: PCI: {count} functions");
+    boot_log!("Axiom: PCI: {count} functions");
     *PCI.lock() = Some((config, discovered));
 }
 
 fn bind_block() {
     match block::probe() {
-        Ok(info) => println!("Axiom: block: {info}"),
-        Err(error) => println!("Axiom: block: none ({error:?})"),
+        Ok(info) => boot_log!("Axiom: block: {info}"),
+        Err(error) => boot_log!("Axiom: block: none ({error:?})"),
     }
 }
 
 fn bind_net() {
     // Only images run with a network device mention one.
     match net::probe() {
-        Ok(info) => println!("Axiom: net: {info}"),
+        Ok(info) => boot_log!("Axiom: net: {info}"),
         Err(net::NetError::NoDevice) => {}
-        Err(error) => println!("Axiom: net: not bound ({error:?})"),
+        Err(error) => boot_log!("Axiom: net: not bound ({error:?})"),
     }
 }
 
 fn read_wall_clock() {
     match wall_clock::init() {
-        Ok(civil) => println!("Axiom: clock: {civil} UTC ({})", wall_clock::SOURCE_NAME),
-        Err(error) => println!("Axiom: clock: unavailable ({error:?})"),
+        Ok(civil) => boot_log!("Axiom: clock: {civil} UTC ({})", wall_clock::SOURCE_NAME),
+        Err(error) => boot_log!("Axiom: clock: unavailable ({error:?})"),
     }
 }
 
 fn find_entropy_source() {
     if entropy::init() {
-        println!("Axiom: entropy: {}", arch::entropy::SOURCE_NAME);
+        boot_log!("Axiom: entropy: {}", arch::entropy::SOURCE_NAME);
     } else {
-        println!(
+        boot_log!(
             "Axiom: entropy: none ({})",
             arch::entropy::MISSING_SOURCE_NAME
         );

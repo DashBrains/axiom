@@ -61,8 +61,8 @@ milestone completes a release horizon.
 
 ## Regression checks
 
-Run `tools/ci.sh all` for each milestone. CI runs the same checks in three
-Ubuntu 24.04 jobs:
+Run `tools/ci.sh all` for each milestone. CI runs the same checks in
+Ubuntu 24.04 jobs, and a fourth job for the release cases:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck` on `tools/*.sh` and the ext4 fixture scripts,
@@ -71,8 +71,9 @@ Ubuntu 24.04 jobs:
   x86-64 kernel test feature, and all x86-64 cases together with
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations. It then
-  runs `cargo test --workspace --exclude kernel`, builds the release image,
-  and generates third-party notices against `about.toml`.
+  runs `cargo test --workspace --exclude kernel` and the UART polling host
+  tests, builds the release image, and generates third-party notices against
+  `about.toml`.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
@@ -86,10 +87,12 @@ Ubuntu 24.04 jobs:
   simulated block disk is smaller.
 - `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
   Cases have guest success and failure criteria and a host timeout.
+- `tools/ci.sh qemu-release` runs the same cases against release builds.
+  `tools/ci.sh all` leaves it out.
 
-Also run `tools/test-serial.sh --release` and repeat `tools/ci.sh all` in an
+Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
-`qemu-system-arm`, and `qemu-efi-aarch64`. Also run the ARM64 release cases.
+`qemu-system-arm`, and `qemu-efi-aarch64`.
 On a Mac, exercise changed scripts through their normal entry points under
 bash 3.2 because CI covers Linux. Boot the normal image with
 `tools/run-qemu.sh`, drive the shell through stdin, and end with `reboot`.
@@ -133,6 +136,24 @@ Set `QEMU_AARCH64`, `AAVMF_CODE`, or `AAVMF_VARS` to override the ARM64
 emulator, firmware code, or variable-store template. The x86-64 runner reads
 `QEMU`, `OVMF_CODE`, and `OVMF_VARS` for those overrides.
 
+### Framebuffer cases
+
+```sh
+tools/test-serial.sh framebuffer-boot framebuffer-panic
+```
+
+The runner uses QEMU's monitor over a pipe to capture PPM dumps with
+`screendump`. The host tool `framebuffer-dump` recognizes glyphs using
+the renderer's font and prints a text grid. Assertions match decoded lines.
+The runner waits for the monitor prompt and polls once a second.
+`framebuffer-boot` runs the normal image with `-serial none` and captures
+until the screen reports the shell's boot service starting. `framebuffer-panic`
+panics while the boot writer holds its cursor lock. The runner waits for the
+serial panic report, then captures until the message appears in the first
+panic row. The panic guest halts because this case omits the debug-exit
+device. The monitor's `quit` ends each run with status 0. The runner keeps
+the monitor log, last PPM and decoded grid under `target/`.
+
 ### Adding a QEMU case
 
 1. Add `test-<name> = ["qemu-test"]` in `kernel/Cargo.toml`. Include it in the
@@ -162,14 +183,14 @@ emulator, firmware code, or variable-store template. The x86-64 runner reads
    `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and push it with
    `git push origin vX.Y.Z`.
 3. The tag triggers `.github/workflows/release.yml`. It checks the tag, version,
-   and notes, runs `tools/ci.sh all` and `tools/test-serial.sh --release`, and
+   and notes, runs `tools/ci.sh all` and `tools/ci.sh qemu-release`, and
    publishes the UEFI image, `SHA256SUMS`, `THIRD-PARTY-NOTICES.txt`, and
    `RUST-LIBRARY-NOTICES.html`. Check that the workflow completed and published
    all four assets. The shell banner prints the workspace version.
 
 ## Engineering notes
 
-These notes cover the implementation through 0.6.0. The
+These notes cover the implementation through 0.7.0. The
 [0.1 build specification](archive/BUILD_SPEC-0.1.0.md) records earlier lessons.
 
 ### Build and tools
@@ -279,6 +300,10 @@ These notes cover the implementation through 0.6.0. The
   greatest allowed path depth. The original HTTPS case hit the user
   guard page at 16 KiB, failed at 20 KiB, and passed at 24 KiB in that
   measurement. The later, deeper case failed at 44 KiB and passed at 48 KiB.
+- The x86-64 framebuffer inherits the bootloader's mapping and cache
+  attributes. The adapter bounds its layout before the console takes it.
+  Preserve the boot and panic row split when changing renderer dimensions
+  or output. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
 - The foreground child or thread that blocked on console input keeps its
   claim until reaped or killed. The kernel shell reads nothing while it
   owns input. Shells handle one line per poll. COM1 initialization clears

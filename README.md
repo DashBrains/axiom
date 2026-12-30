@@ -3,7 +3,8 @@
 [![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
 
 A small Rust operating-system prototype for x86-64 UEFI under QEMU with a
-serial console. The ARM64 canary boots Axiom's own UEFI loader on QEMU
+serial console. The x86-64 kernel mirrors boot diagnostics and panics to
+a supported UEFI framebuffer. The ARM64 canary boots Axiom's own UEFI loader on QEMU
 `virt` and exercises kernel entry, serial output, exceptions, and panic.
 The [architecture](docs/ARCHITECTURE.md) describes
 what runs today, and [status](docs/status.md) tracks releases and limitations.
@@ -50,7 +51,7 @@ looks for RDRAND, which the emulated CPU has (`-cpu qemu64,+rdrand`;
 recovery console:
 
 ```text
-Axiom 0.6.0
+Axiom 0.7.0
 axiom> help
 help  echo  clear  mem  uptime  objects  usermode  devices  sector  reboot
 axiom> echo hello
@@ -70,6 +71,11 @@ axiom>
 | `devices` | PCI functions (address, vendor:device, class), the block and network devices' state, and MMIO/DMA page counts |
 | `sector <n>` | Read one sector of the data disk and show its first 16 bytes (read-only) |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
+
+On a connected x86-64 display, boot diagnostics fill the upper rows and stop
+when those rows are full. A panic writes in the bottom four rows. The screen
+can show boot and panic messages without a serial device. Shell input and
+output use the serial console.
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
 ignored. Quit QEMU with `reboot`, or with `Ctrl-A` then `X`.
@@ -265,16 +271,19 @@ semihosting for the test exit, and writes logs to
 to watch a normal image print its banner and halt. Press Ctrl-A then X to
 quit QEMU.
 
-On x86-64, each case builds its own test-mode image (`target/axiom-uefi-debug-test*.img`),
-boots it with QEMU's `isa-debug-exit` device, and checks the serial log
-(`target/test-serial-CASE.log`) and QEMU's exit status. Every case runs
-with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`):
+The x86-64 serial cases build test-mode images
+(`target/axiom-uefi-debug-test*.img`) and check the serial log
+(`target/test-serial-CASE.log`) and QEMU's exit status. The framebuffer cases
+capture screen dumps through the monitor and check the decoded text.
+Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 
-| Case | Expected serial output | QEMU status |
+| Case | Expected output | QEMU status |
 |---|---|---|
 | `boot` | Exactly one `Axiom: booted` on both architectures | 33 (success) |
 | `breakpoint` | `EXCEPTION: BREAKPOINT at 0x…`, then `test breakpoint: returned`, on both architectures | 33 |
 | `panic` | `KERNEL PANIC at …: intentional test panic` on both architectures | 35 (failure exit) |
+| `framebuffer-panic` | A panic interrupts a boot write. The decoded VGA grid shows the partial boot line and the panic in the reserved area. | 0 (monitor quit) |
+| `framebuffer-boot` | With `-serial none`, the production image shows the boot banner, memory summary, and shell-service startup in the decoded VGA grid. | 0 (monitor quit) |
 | `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
 | `bad-root` | `KERNEL PANIC at …: switch_root: 0x1001 is not a page-table frame (P7)` | 35 |
@@ -327,18 +336,20 @@ The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
 appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All three check
 the full transcript.
 
-Every case also requires exactly one boot banner. A case fails on timeout
-(`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
-missing output; the script prints the serial log of each failed case.
+Every case also requires exactly one boot banner on its checked output.
+A case fails on timeout (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an
+unexpected status, or missing output. The script prints the serial log of each
+failed case and includes the decoded grid for framebuffer cases.
 
 ## Checks
 
 ```sh
-tools/ci.sh           # everything below, exactly as CI runs it
+tools/ci.sh           # checks, ext4, miri, and qemu, exactly as CI runs them
 tools/ci.sh checks    # format, lint, host tests, release image, notices
 tools/ci.sh ext4      # compare the generated ext4 images with e2fsprogs
 tools/ci.sh miri      # the VirtIO drivers' tests under Miri
 tools/ci.sh qemu      # QEMU cases only
+tools/ci.sh qemu-release  # the QEMU cases against release builds
 ```
 
 `tools/ci.sh checks` runs `tools/check-layout.sh`, `cargo fmt --all --check`,
@@ -365,11 +376,12 @@ same machine, `tools/ci.sh all` takes about 12 min.
 ## Continuous integration and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
-  requests, and manual dispatch. Its three jobs run on Ubuntu 24.04:
-  `tools/ci.sh checks` and `tools/ci.sh ext4` in the first job, `tools/ci.sh miri`
-  in the second, and `tools/ci.sh qemu` in the third. The QEMU job installs the
-  distribution's `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
-  log is uploaded as the `serial-logs` artifact.
+  requests, and manual dispatch. Its four jobs run on Ubuntu 24.04:
+  `tools/ci.sh checks` and `tools/ci.sh ext4` in the first job, then
+  `tools/ci.sh miri`, `tools/ci.sh qemu`, and `tools/ci.sh qemu-release`. The
+  QEMU jobs use the distribution's QEMU and UEFI firmware packages. When a QEMU
+  case fails, its serial log is uploaded as the `serial-logs` or
+  `serial-logs-release` artifact.
 - **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
   pushed. The workflow checks that the tag matches the workspace version and
   that `docs/releases/vX.Y.Z.md` exists, runs `tools/ci.sh all` and the
@@ -391,6 +403,7 @@ Releases, each with its notes in `docs/releases/`:
 | v0.5.2 | — | A patch: a `wcd` denial-of-service fix, a recorded TLS advisory |
 | v0.5.3 | — | A patch: the same fix in `netd`, licenses, third-party notices |
 | v0.6.0 | M28, M29a, M30 | One message format for services, the design of the new kernel interface, one interface for machine-specific code |
+| v0.7.0 | M29b, M31, M32 | A first ARM64 boot in QEMU, boot messages and panics on the screen, the design of the system manifest, service lifecycle, and audit |
 
 v0.2.0 to v0.4.0 were released after the fact (on 2026-10-17), each from a
 `release/0.N` branch with one release commit on the milestone commit that
@@ -412,6 +425,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/arch/aarch64/         EL1 entry, PL011, vector table, and QEMU test exit
   loader/                   ARM64 UEFI application with a host-tested loader core
   boot-handoff/             loader-to-kernel record
+  acpi-tables/              no_std ACPI table validation and decoding (host-tested)
   src/boot/                 boot data and initialization order
   src/memory/               frames, kernel paging, heap
   src/scheduler/            preemptive scheduler, timer ticks, cooperative executor
@@ -419,7 +433,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/ipc/                  channel endpoints: pairs, queued handles, waiter wakeups
   src/process/              processes, user layout, ring-0 stacks, program loading, boot services
-  src/console/              serial console, input ring, recovery shell
+  src/console/              serial console, input ring, boot and panic display, recovery shell
   src/filesystem/           the RAM root with the FAT32 volume mounted at /disk, and its sync points
   src/devices/              PCI scan, block and network device binding (MMIO, DMA, polling), the wall clock, RDRAND
   src/tests/                QEMU test cases (test images only)
@@ -436,6 +450,7 @@ drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split vi
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
 system/filesystem/ext4/     no_std read-only ext4 reader (host-tested)
+drivers/display/boot-text/  no_std bounded ASCII text renderer for framebuffer diagnostics
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and DHCP and DNS clients for the network service (host-tested)
@@ -450,6 +465,7 @@ system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, 
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
+tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkext4/              host tool: builds deterministic ext4 test volumes
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
