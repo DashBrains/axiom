@@ -16,11 +16,14 @@ the caller's ID on delivery. Failures after queueing return
 - `kernel/src/ipc/`, `kernel/src/syscall/`, `kernel/handle-table/`,
   `kernel/src/process/`, and `kernel/src/objects/` track call IDs, wait
   events, reply reservations, and teardown. Reserved reply memory shares
-  the 1 MiB payload allowance. A process can release up to 27 references.
-  The per-object and depth-first release lists hold 32 and 302.
-- `kernel/src/tests/` and `tools/test-serial.sh` add the 103-check
-  `msg-call` case. The final debug stack probe measured 7,656 bytes
-  for 8,192-byte request and reply payloads and an eight-handle reply.
+  the 1 MiB payload allowance. A process releases at most 19 references.
+  A simple count gives the conservative bounds of 27 for one process
+  and 302 for the depth-first release list. A queue can release 32.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the 130-check
+  `msg-call` case. The baseline call with 8,192-byte payloads and eight
+  reply handles measured 7,656 bytes on the debug stack. The deeper
+  path moves a reader and drops a queue containing a written FAT32 file.
+  It measured 8,376 bytes initially and 8,552 bytes in the repeated probe.
   The payloads and pending reply ownership use the heap.
 - The README, architecture, development, design, invariants, and
   ADRs 0043 and 0046 describe the call. No dependency was added.
@@ -46,6 +49,21 @@ Checks on arm64 macOS with Bash 3.2.57 and QEMU 11.1.2:
   `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
   passed. All 28 mutation runs failed their guest checks as expected,
   and all mutations were reverted. Hosted CI is pending.
+
+The call now checks the reply pages again after a delivery timeout.
+An unfinished output mapping change delays request commit, and a waiting
+call needs only the caller's receiving right. The two single-element
+allocations use stable Rust.
+
+The follow-up passed the host, Clippy, formatting, layout, ShellCheck,
+and release vector checks above. The debug guest batches
+`tools/test-serial.sh msg-call msg msg-negative`,
+`tools/test-serial.sh ipc shm user-copy`, and
+`tools/test-serial.sh spawn abi-version` passed, as did
+`tools/test-serial.sh --release msg-call msg msg-negative`.
+The call case ran 130 checks in both profiles. Twenty-eight guest
+mutations and the compile-time record-size mutation failed as expected.
+All mutations were reverted.
 
 Revocation, job limits, live pager cases, and same-process sibling calls
 await those mechanisms. The case tests page refusal and unmap through

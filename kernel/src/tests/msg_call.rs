@@ -37,12 +37,16 @@ pub(super) fn run() {
     let mut c = Checks::new("msg-call");
     let baseline = (resources(), ipc::payload_bytes());
     validations(&mut c);
+    request_precedence(&mut c);
+    changing_output(&mut c);
     c.check("validation returns resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     large_and_full(&mut c);
+    ordinary_with_calls(&mut c);
     c.check("full queue round trip returns resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     crossing(&mut c);
+    copied_request_endpoint(&mut c);
     c.check("crossed calls return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     discard_replies(&mut c);
@@ -61,14 +65,18 @@ pub(super) fn run() {
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     reply_before_park(&mut c);
     deadlines(&mut c);
+    delivery_after_deadline(&mut c);
     c.check("deadline tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     lost_peer(&mut c);
     lost_caller_handle(&mut c);
+    arrival_after_loss(&mut c);
+    caller_still_reads(&mut c);
     c.check("loss tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline.clone());
     delivery(&mut c);
     caller_end(&mut c);
+    delivery_endpoint_counts(&mut c);
     c.check("delivery and teardown tests return resources")
         .equals((resources(), ipc::payload_bytes()), baseline);
     c.finish();
@@ -165,6 +173,13 @@ fn edit_call(p: &Proxy, edit: impl FnOnce(&mut calls::Call)) {
 }
 
 fn validations(c: &mut Checks) {
+    let (mut legacy, _) = Proxy::new(&[]);
+    let (old, _) = legacy.channel().expect("legacy pair");
+    let input = args(&mut legacy, old, (shape(), FOREVER));
+    c.check("ABI 1.0 cannot invoke channel_call")
+        .equals(legacy.call(syscall::CHANNEL_CALL, input), Err(INVALID));
+    drop(legacy);
+
     let (mut a, left, mut b, right) = fixture();
     a.write(DATA, b"xy");
     let (old, _) = a.channel().expect("old pair");
@@ -278,6 +293,83 @@ fn validations(c: &mut Checks) {
     );
 }
 
+fn request_precedence(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let (transit, _inbox) = pair(&mut b, 1, 1);
+    for _ in 0..QUEUE_MESSAGES {
+        send(&mut a, left, b"queued", &[]).expect("fill peer");
+    }
+    send(&mut b, transit, b"", &[moving(right, READ)]).expect("lose the last peer writer");
+    post(&mut a, left, FOREVER);
+    c.check("peer with no writer takes precedence over a full queue")
+        .equals(complete(&mut a), Err(AxiomError::PeerClosed));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    let oldest = abandoned((&mut a, left), (&mut b, right));
+    for _ in 1..16 {
+        abandoned((&mut a, left), (&mut b, right));
+    }
+    let (_, source) = pair(&mut a, 1, 1);
+    for _ in 0..QUEUE_MESSAGES {
+        send(&mut a, left, b"queued", &[]).expect("fill peer");
+    }
+    let record = CallRequest {
+        request_count: 1,
+        reply_count: 1,
+        ..shape()
+    };
+    a.write(DATA, b"xy");
+    a.write(TRANSFERS, &moving(source, ALL).encode());
+    let input = args(&mut a, left, (record, FOREVER));
+    c.check("full queue takes precedence over a full call table")
+        .equals(a.call(syscall::CHANNEL_CALL, input), Err(BUSY));
+    for _ in 0..QUEUE_MESSAGES {
+        request(&mut b, right);
+    }
+
+    let (transit, inbox) = pair(&mut b, 1, 1);
+    send(&mut b, transit, b"", &[copying(right, WRITE)]).expect("queue the destination");
+    c.check("request cycle refusal takes precedence over a full call table")
+        .equals(
+            a.call(syscall::CHANNEL_CALL, input),
+            Err(AxiomError::TransferBlocked),
+        );
+    receive(&mut b, inbox, 0, 1).expect("take destination out of the queue");
+
+    while a.duplicate(left, WRITE).is_ok() {}
+    c.check("full call table takes precedence over no reply slots")
+        .equals(
+            a.call(syscall::CHANNEL_CALL, input),
+            Err(AxiomError::TooManyCalls),
+        );
+    send(&mut b, right, &oldest, &[]).expect("retire one abandoned ID");
+    c.check("a moved source slot cannot be used for a reply reservation")
+        .equals(
+            a.call(syscall::CHANNEL_CALL, input),
+            Err(AxiomError::OutOfMemory),
+        );
+    c.check("a refusal retains the moved source and queues no request")
+        .equals(
+            (query(&mut a, source).is_ok(), receive(&mut b, right, 32, 1)),
+            (true, Err(BUSY)),
+        );
+}
+
+fn changing_output(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let change = a
+        .space()
+        .begin_protect((OUTPUT, user::PAGE_SIZE), abi::memory::Permissions::READ);
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Page);
+    c.check("an unfinished reply mapping change delays request commit")
+        .equals(receive(&mut b, right, 32, 0), Err(BUSY));
+    change.complete(|| ()).expect("protect reply output");
+    c.check("request checks completed reply mapping permissions")
+        .equals(complete(&mut a), Err(INVALID));
+}
+
 fn large_and_full(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let console = objects::boot_handles().expect("boot").console;
@@ -343,6 +435,8 @@ fn large_and_full(c: &mut Checks) {
         let mut entry = [0; 16];
         a.read(PATH_B + index * 16, &mut entry);
         let raw = u64::from_le_bytes(entry[..8].try_into().expect("received handle"));
+        let rights = u32::from_le_bytes(entry[12..16].try_into().expect("received rights"));
+        assert_eq!(rights, u32::from(READ.bits()), "wire reply rights");
         let info = query(&mut a, handle(raw)).expect("installed reserved handle");
         assert_eq!(info.rights, u32::from(READ.bits()));
         assert_eq!(info.kind, abi::ObjectKind::Console as u32);
@@ -363,6 +457,64 @@ fn large_and_full(c: &mut Checks) {
         );
     }
     c.pass("reply leaves the full ordinary queue unchanged");
+}
+
+fn ordinary_with_calls(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let space = b.space();
+    for _ in 0..QUEUE_MESSAGES {
+        send(&mut b, right, b"queued", &[]).expect("fill caller queue");
+    }
+    b.write(DATA, b"more");
+    space.change(DATA, PageChange::Leave);
+    b.post(syscall::CHANNEL_SEND, [raw(right), DATA, 4, 0, 0]);
+    c.check("full queue without call history does not need the prefix")
+        .equals(complete(&mut b), Err(BUSY));
+    space.change(DATA, PageChange::Arrive);
+
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    b.write(DATA, &wire);
+    space.change(DATA, PageChange::Leave);
+    b.post(syscall::CHANNEL_SEND, [raw(right), DATA, 2, 0, 0]);
+    park(&b, Block::Page);
+    space.change(DATA, PageChange::Arrive);
+    c.check("full queue with call history waits for a reply prefix")
+        .equals((complete(&mut b), complete(&mut a)), (Ok(0), Ok(0)));
+    for _ in 0..QUEUE_MESSAGES {
+        request(&mut a, left);
+    }
+
+    for bytes in [&[][..], &[0xff][..], &[0xff, 0x7f, 0x42, 0x26][..]] {
+        send(&mut b, right, bytes, &[]).expect("ordinary send after a call");
+        c.check("ordinary bytes survive reply classification")
+            .equals(request(&mut a, left).as_slice(), bytes);
+    }
+}
+
+fn copied_request_endpoint(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let (source, reader) = pair(&mut a, 1, 0);
+    a.write(DATA, b"xy");
+    a.write(TRANSFERS, &copying(source, WRITE).encode());
+    let record = CallRequest {
+        request_count: 1,
+        ..shape()
+    };
+    let input = args(&mut a, left, (record, FOREVER));
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    crate::syscall::close_handle(process_id(&a), raw(source)).expect("close original writer");
+    let (wire, grants, _) = receive(&mut b, right, 32, 1).expect("request copied a writer");
+    c.check("a copied request endpoint survives closing its source")
+        .equals(send(&mut b, handle(grants[0].handle), b"x", &[]), Ok(0));
+    send(&mut b, right, &wire, &[]).expect("reply");
+    c.check("copied request writer still reaches its reader")
+        .equals(
+            (complete(&mut a), request(&mut a, reader)),
+            (Ok(0), b"x".to_vec()),
+        );
 }
 
 fn cross_writer(a: &mut Proxy, source: Handle, relay: &mut Proxy) -> Handle {
@@ -650,11 +802,43 @@ fn deadlines(c: &mut Checks) {
         send(&mut b, right, &wire, &[]).expect("send at selected tick");
         c.check(name).equals(complete(&mut a), expected);
     }
-    post(&mut a, left, 20);
+    post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
     request(&mut b, right);
+    edit_call(&a, |call| call.deadline = clock::ticks() + 20);
+    // The waiter must re-register with the test's newly selected deadline.
+    scheduler::wake_message_waiters(1 << a.slot());
     c.check("a real deadline wakes a call without a reply")
         .equals(complete(&mut a), Err(UNKNOWN));
+}
+
+fn wait_for_tick(deadline: u64) {
+    while clock::ticks() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
+fn delivery_after_deadline(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let space = a.space();
+    space.change(OUTPUT, PageChange::Leave);
+    post(&mut a, left, 150);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[]).expect("reply before the deadline");
+    park(&a, Block::Page);
+
+    let mut deadline = 0;
+    edit_call(&a, |call| deadline = call.deadline);
+    space.change(OUTPUT, PageChange::Arrive);
+    assert!(
+        clock::ticks() < deadline,
+        "page must arrive before the deadline"
+    );
+    // The kernel thread keeps the CPU so the caller runs after the deadline.
+    wait_for_tick(deadline);
+    c.check("a supplied reply page wins when the caller runs after its deadline")
+        .equals(complete(&mut a), Ok(0));
 }
 
 fn lost_peer(c: &mut Checks) {
@@ -735,6 +919,84 @@ fn lost_caller_handle(c: &mut Checks) {
         );
 }
 
+fn send_reply_before_caller(b: &mut Proxy, right: Handle, wire: &[u8]) -> Result<u64, AxiomError> {
+    b.write(DATA, wire);
+    crate::syscall::send_as(process_id(b), [raw(right), DATA, wire.len() as u64, 0, 0])
+}
+
+fn arrival_after_loss(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let writer = b
+        .duplicate(right, WRITE)
+        .expect("leave service writer alive");
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    crate::syscall::close_handle(process_id(&b), raw(right)).expect("lose the peer reader");
+    let sent = send_reply_before_caller(&mut b, writer, &wire);
+    c.check("a reply after peer reader loss cannot arrive")
+        .equals((sent, complete(&mut a)), (Ok(0), Err(UNKNOWN)));
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller");
+    let sent = send_reply_before_caller(&mut b, right, &wire);
+    c.check("a reply after closing the caller handle sees no reader")
+        .equals(
+            (sent, complete(&mut a)),
+            (Err(AxiomError::PeerClosed), Err(UNKNOWN)),
+        );
+    drop((a, b));
+
+    let (mut a, left, mut b, right) = fixture();
+    let (transit, _inbox) = pair(&mut a, 1, 1);
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    move_from_waiter(&mut a, (left, transit));
+    let sent = send_reply_before_caller(&mut b, right, &wire);
+    c.check("a reply after moving the caller handle cannot arrive")
+        .equals((sent, complete(&mut a)), (Ok(0), Err(UNKNOWN)));
+}
+
+fn caller_still_reads(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    post(&mut a, left, FOREVER);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    let id = process_id(&a);
+    objects::with_objects(|arena, _| {
+        // Simulate the post-replacement state in one hold. There is no
+        // public handle_replace yet. The table keeps the endpoint reference.
+        let p = arena
+            .get_mut(id)
+            .expect("caller")
+            .as_process_mut()
+            .expect("process");
+        let end = p.handles.close(left).expect("take the caller's handle");
+        let source = p
+            .handles
+            .insert(
+                handle_table::Access::new(abi::ObjectKind::Channel, READ),
+                end,
+            )
+            .expect("keep caller's reader");
+        let thread = p.thread;
+        assert!(ipc::remove_rights(arena, end, WRITE).is_none());
+        calls::get_mut(arena, thread).handle = source;
+    });
+    scheduler::wake_message_waiters(1 << a.slot());
+    scheduler::kernel_yield();
+    c.check("a waiting call keeps its reply right when the caller keeps READ")
+        .equals(a.is_done(), false);
+    send(&mut b, right, &wire, &[]).expect("answer to the read-only caller");
+    c.check("a caller with READ can still receive the reply")
+        .equals(complete(&mut a), Ok(0));
+}
+
 fn delivery(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
@@ -782,7 +1044,7 @@ fn delivery(c: &mut Checks) {
         let (mut a, left, mut b, right) = fixture();
         let space = a.space();
         space.change(OUTPUT, PageChange::Leave);
-        let timeout = if mode == 2 { 50 } else { FOREVER };
+        let timeout = if mode == 2 { 200 } else { FOREVER };
         let slots = free_slots(&a);
         a.write(DATA, b"xy");
         let record = CallRequest {
@@ -794,15 +1056,10 @@ fn delivery(c: &mut Checks) {
         park(&a, Block::Message { deadline: FOREVER });
         let wire = request(&mut b, right);
         send(&mut b, right, &wire, &[]).expect("reply");
+        park(&a, Block::Page);
         match mode {
-            0 => {
-                park(&a, Block::Page);
-                scheduler::refuse_page_waiters(space.root);
-            }
-            1 => {
-                park(&a, Block::Page);
-                space.unmap(OUTPUT);
-            }
+            0 => scheduler::refuse_page_waiters(space.root),
+            1 => space.unmap(OUTPUT),
             _ => {}
         }
         c.check("failed reply delivery reports only OutcomeUnknown")
@@ -810,6 +1067,81 @@ fn delivery(c: &mut Checks) {
         c.check("failed delivery returns the reply's payload charge and slot")
             .equals((ipc::payload_bytes(), free_slots(&a)), (0, slots));
     }
+}
+
+fn delivery_endpoint_counts(c: &mut Checks) {
+    let (mut a, left, mut b, right) = fixture();
+    let (towards, carried) = pair(&mut b, 1, 1);
+    let spare = b
+        .duplicate(carried, WRITE | COPY)
+        .expect("writer on the carried endpoint");
+    let (_, nested) = pair(&mut b, 1, 1);
+    let (transport, inbox) = connect(&mut a, &mut b);
+    send(&mut a, transport, b"", &[copying(left, WRITE | COPY)]).expect("share caller writer");
+    let (_, grants, _) = receive(&mut b, inbox, 0, 1).expect("get caller writer");
+    let caller_writer = handle(grants[0].handle);
+    let (stash, held) = pair(&mut b, 1, 1);
+    let record = CallRequest {
+        reply_count: 1,
+        ..shape()
+    };
+    a.write(DATA, b"xy");
+    let input = args(&mut a, left, (record, FOREVER));
+    let space = a.space();
+    space.change(OUTPUT, PageChange::Leave);
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[moving(spare, WRITE)]).expect("reply with endpoint");
+    park(&a, Block::Page);
+    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller reader");
+
+    c.check("closing the caller reader preserves the arrived reply's held count")
+        .equals(
+            send(&mut b, stash, b"", &[copying(caller_writer, WRITE)]),
+            Err(AxiomError::TransferBlocked),
+        );
+    c.check("a pending reply keeps the carried endpoint counted as queued")
+        .equals(
+            send(&mut b, towards, b"", &[moving(nested, ALL)]),
+            Err(AxiomError::TransferBlocked),
+        );
+    scheduler::refuse_page_waiters(space.root);
+    c.check("discarding the reply removes both endpoint counts")
+        .equals(
+            (
+                complete(&mut a),
+                send(&mut b, stash, b"", &[copying(caller_writer, WRITE)]),
+                send(&mut b, towards, b"", &[moving(nested, ALL)]),
+            ),
+            (Err(UNKNOWN), Ok(0), Ok(0)),
+        );
+    receive(&mut b, held, 0, 1).expect("caller endpoint was queued");
+    receive(&mut b, carried, 0, 1).expect("nested endpoint was queued");
+
+    // Arrival followed by a successful copy must clear the same graph counts.
+    let (mut a, left, mut b, right) = fixture();
+    let (towards, carried) = pair(&mut b, 1, 1);
+    let (_, nested) = pair(&mut b, 1, 1);
+    a.write(DATA, b"xy");
+    let input = args(&mut a, left, (record, FOREVER));
+    let space = a.space();
+    space.change(OUTPUT, PageChange::Leave);
+    a.post(syscall::CHANNEL_CALL, input);
+    park(&a, Block::Message { deadline: FOREVER });
+    let wire = request(&mut b, right);
+    send(&mut b, right, &wire, &[copying(carried, WRITE)]).expect("reply with endpoint");
+    park(&a, Block::Page);
+    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller reader");
+    space.change(OUTPUT, PageChange::Arrive);
+    c.check("after caller close, delivery releases the endpoint's queued count")
+        .equals(
+            (
+                complete(&mut a),
+                send(&mut b, towards, b"", &[moving(nested, ALL)]),
+            ),
+            (Ok(0), Ok(0)),
+        );
 }
 
 fn caller_end(c: &mut Checks) {
@@ -975,5 +1307,13 @@ fn reservations(c: &mut Checks) {
         );
     c.check("budget refusal queues nothing")
         .equals(receive(&mut b, right, 32, 0), Err(BUSY));
+    a.write(DATA, b"xy");
+    let input = args(&mut a, left, (shape(), 20));
+    super::hooks::arm(1, || wait_for_tick(clock::ticks() + 20));
+    c.check("allocation failure with present pages takes precedence over timeout")
+        .equals(
+            a.call(syscall::CHANNEL_CALL, input),
+            Err(AxiomError::OutOfMemory),
+        );
     drop(held);
 }

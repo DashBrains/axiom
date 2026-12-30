@@ -32,6 +32,28 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, AxiomError> 
         clock::ticks().saturating_add(timeout)
     };
     let handle = user_handle(raw)?;
+    let (thread, reply) = begin(caller, handle, (pointer, timeout, deadline))?;
+    finish_call(caller, thread, (deadline, &reply))
+}
+
+#[inline(never)]
+fn begin(
+    caller: ObjectId,
+    handle: Handle,
+    timing: (u64, u64, u64),
+) -> Result<(ObjectId, Outputs), AxiomError> {
+    let mut effects = SendEffects::new();
+    let started = start(caller, handle, (timing, &mut effects))?;
+    effects.release();
+    Ok(started)
+}
+
+#[inline(never)]
+fn start(
+    caller: ObjectId,
+    handle: Handle,
+    ((pointer, timeout, deadline), effects): ((u64, u64, u64), &mut SendEffects),
+) -> Result<(ObjectId, Outputs), AxiomError> {
     let mut requests = [Request::EMPTY; MESSAGE_HANDLES];
     let (request, requests, reply) = prepare(
         (caller, handle),
@@ -46,8 +68,10 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, AxiomError> 
         requests,
         reply: &reply,
     };
-    let thread = begin(caller, &input)?;
-    finish_call(caller, thread, (deadline, &reply))
+    let thread = complete_before(caller, deadline, |round| {
+        request_round(round, caller, (&input, effects))
+    })?;
+    Ok((thread, reply))
 }
 
 #[inline(never)]
@@ -56,8 +80,15 @@ fn finish_call(
     thread: ObjectId,
     (deadline, output): (u64, &Outputs),
 ) -> Result<u64, AxiomError> {
-    let result = wait_for_reply(caller, thread)
-        .and_then(|()| complete_before(caller, deadline, |round| deliver(round, thread, output)));
+    let result = wait_for_reply(caller, thread).and_then(|()| {
+        let mut delivery = |round: &mut Round<'_>| deliver(round, thread, output);
+        match complete_before(caller, deadline, &mut delivery) {
+            // The reply already arrived. A woken page wait can time out
+            // before the caller runs, so check once more (S6).
+            Err(AxiomError::TimedOut) => complete_before(caller, deadline, delivery),
+            result => result,
+        }
+    });
     finish(caller, thread);
     result.map(|()| 0).map_err(|_| AxiomError::OutcomeUnknown)
 }
@@ -175,16 +206,6 @@ struct Input<'a> {
 }
 
 #[inline(never)]
-fn begin(caller: ObjectId, input: &Input<'_>) -> Result<ObjectId, AxiomError> {
-    let mut effects = SendEffects::new();
-    let thread = complete_before(caller, input.deadline, |round| {
-        request_round(round, caller, (input, &mut effects))
-    })?;
-    effects.release();
-    Ok(thread)
-}
-
-#[inline(never)]
 fn request_round(
     round: &mut Round<'_>,
     caller: ObjectId,
@@ -216,9 +237,6 @@ fn request_round(
     if round.handles.free_slots() < reply.capacity {
         return Err(AxiomError::OutOfMemory.into());
     }
-    if input.deadline != FOREVER && clock::ticks() >= input.deadline {
-        return Err(AxiomError::TimedOut.into());
-    }
     let present = round.memory.ready()?;
 
     let new_entries = if here.calls().is_none() {
@@ -234,7 +252,8 @@ fn request_round(
     let Some((prefix, _)) = payload.as_mut_slice().split_first_chunk_mut::<2>() else {
         panic!("validated call request lacks its ID");
     };
-    let mut call = reserve_reply(caller, input, (route, *prefix))?;
+    let mut owner = reserve_reply(caller, input, (route, *prefix))?;
+    let [call] = owner.as_mut();
     round.arena.retain(end).map_err(arena_error)?;
     if let Err(error) = retain_copies(round.arena, input.requests, carried) {
         drop_reference(round.arena, end);
@@ -277,7 +296,7 @@ fn request_round(
         panic!("committing call lost its thread");
     };
     assert!(thread_object.call.is_none(), "thread already owns a call");
-    thread_object.call = Some(call);
+    thread_object.call = Some(owner);
 
     move_or_copy(
         (round.arena, round.handles),
@@ -304,8 +323,8 @@ fn reserve_reply(
     caller: ObjectId,
     input: &Input<'_>,
     (route, original): (Route, [u8; 2]),
-) -> Result<Box<Call>, AxiomError> {
-    Box::try_new(Call {
+) -> Result<Box<[Call; 1]>, AxiomError> {
+    calls::allocate_one(Call {
         caller,
         handle: input.handle,
         end: route.sender,
@@ -318,7 +337,6 @@ fn reserve_reply(
         capacity: input.reply.capacity,
         phase: Phase::Waiting,
     })
-    .map_err(|_| AxiomError::OutOfMemory)
 }
 
 fn register(arena: &mut ObjectArena, peer: ObjectId) {
@@ -357,8 +375,7 @@ fn poll(
         Phase::Waiting => {}
         Phase::Delivered => panic!("delivered call waited for a reply"),
     }
-    if handles.get(call.handle, ACCESS) != Ok(call.end) || !call.peer_open(arena) || call.expired()
-    {
+    if !call.handle_live(handles) || !call.peer_open(arena) || call.expired() {
         return Err(AxiomError::OutcomeUnknown);
     }
 
@@ -426,8 +443,9 @@ fn finish(caller: ObjectId, thread: ObjectId) {
     let result = with_own_handles(caller, |arena, handles| {
         Ok(calls::take(arena, thread, handles))
     });
-    let Ok(Some(call)) = result else {
+    let Ok(Some(owner)) = result else {
         panic!("finishing thread lost its call")
     };
+    let [call] = owner.as_ref();
     objects::release_refs(call.references());
 }

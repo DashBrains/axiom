@@ -692,11 +692,16 @@ rules.
   space in the same hold of `OBJECTS`. An arriving page, a changed mapping, or
   a closed handle in that address space ends the wait, so an event between
   the check and the block is kept too (U7). The deadline of the call is part of
-  the registration. The scheduler ends the wait when it passes. A thread that
-  was woken in time, but runs again only after its deadline, has timed out too:
-  the wake does not say which page arrived.
+  the registration. The scheduler ends the wait when the deadline passes.
+  An ordinary page wake before the deadline can still return `TimedOut`
+  when the caller resumes afterward. A wake does not identify the page that
+  arrived. Delivery in `channel_call` checks the output pages once more
+  after a timeout.
+  The reply is already in the call's own memory, so the caller delivers it
+  if the pages are present. It never sleeps again past the deadline.
   Checked by the `sched` case (a sleeper beside a spinner), the `input`
   case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
+  The `msg-call` case checks the delivery exception.
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack, each with
   a save area of 512 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates.
@@ -873,13 +878,14 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
-  - A full new queue owns 32 references. One object releases at most 32
-    children. A process releases up to 27, including its table, thread,
-    address space, and the call's endpoint and eight reply handles.
-    A detached queue can also release 32. The depth-first list holds 302
-    references. It allows 32 starting references, an increase of 26 for
-    each of eight processes, and an increase of 31 for a queue and again
-    for a nested endpoint. The cycle rule bounds queue release chains (X5).
+  - A full new queue owns 32 references. A detached queue can also release
+    32. A process releases at most 19. Its table and arrived reply share
+    the same 16 slots. Its thread, address space, and call endpoint add
+    three references. The simple count of 27 counts the eight reply
+    handles separately. The depth-first list uses that upper bound and
+    holds 302 references. It allows 32 starting references, up to eight
+    processes adding 26 each, and 31 for a queue and again for a nested
+    endpoint. The cycle rule bounds queue release chains (X5).
   - Queued payloads on new channels and reply buffers reserved by calls
     share a 1 MiB allowance. Send and call reserve the allocator's rounded
     size before allocating. Empty buffers have no charge. Receipt, queue

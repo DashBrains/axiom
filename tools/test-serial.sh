@@ -1341,8 +1341,8 @@ check_case() {
             ;;
         msg-call)
             expect_status "$status_success"
-            expect_lines '^msg-call: .* ok$' 103
-            expect_lines '^test msg-call: 103 checks passed$' 1
+            expect_lines '^msg-call: .* ok$' 130
+            expect_lines '^test msg-call: 130 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)

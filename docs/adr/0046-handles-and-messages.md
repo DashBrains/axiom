@@ -418,9 +418,9 @@ can also give that client a wrong answer at any time.
 
 1. **Request.** The kernel checks every argument. The reply buffers must be mapped
    for writing, but their pages may be absent. It allocates memory for the largest
-   reply the caller allows and reserves its handle slots. That reply memory
-   counts against the shared payload allowance, like a queued payload.
-   In the same hold of the
+   reply the caller allows and reserves its handle slots before any moved
+   handles leave the table. That reply memory counts against the shared
+   payload allowance, like a queued payload. In the same hold of the
    lock it queues the request and registers the wait. From here on, handles in the
    request belong to the service.
 2. **Arrival.** The kernel moves a reply that fits, and its handles, into the memory

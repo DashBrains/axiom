@@ -166,7 +166,7 @@ struct NativeEnd {
     reader: bool,
     writers: u32,
     queue: NativeQueue,
-    calls: Option<Box<calls::Entries>>,
+    calls: Option<Box<[calls::Entries; 1]>>,
 }
 
 enum Messages {
@@ -218,9 +218,9 @@ pub(crate) struct Endpoint {
     room_waiters: u16,
     reader_loss_waiters: u16,
     call_waiters: u16,
-    /// Endpoints carried by the messages in `queue`.
+    /// Endpoint grants in queued messages and replies awaiting delivery here.
     holds: u16,
-    /// Queued messages (anywhere) that carry this endpoint.
+    /// Grants of this endpoint in queued messages and replies awaiting delivery.
     queued_in: u16,
 }
 
@@ -283,19 +283,19 @@ impl Endpoint {
 
     pub(crate) fn calls(&self) -> Option<&calls::Entries> {
         match &self.messages {
-            Messages::Native(end) => end.calls.as_deref(),
+            Messages::Native(end) => end.calls.as_deref().map(|[entries]| entries),
             Messages::Legacy(_) => None,
         }
     }
 
     pub(crate) fn calls_mut(&mut self) -> Option<&mut calls::Entries> {
         match &mut self.messages {
-            Messages::Native(end) => end.calls.as_deref_mut(),
+            Messages::Native(end) => end.calls.as_deref_mut().map(|[entries]| entries),
             Messages::Legacy(_) => None,
         }
     }
 
-    pub(crate) fn install_calls(&mut self, entries: Box<calls::Entries>) {
+    pub(crate) fn install_calls(&mut self, entries: Box<[calls::Entries; 1]>) {
         let Messages::Native(end) = &mut self.messages else {
             panic!("call entries need a new endpoint");
         };

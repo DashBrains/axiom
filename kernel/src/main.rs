@@ -7,7 +7,6 @@
 )]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 #![no_main]
-#![cfg_attr(target_arch = "x86_64", feature(allocator_ext))]
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 // Each test image runs one case and leaves most services unused. Dead code is
 // checked on the normal image, where everything must be reachable, and on

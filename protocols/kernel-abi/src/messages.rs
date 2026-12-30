@@ -275,6 +275,7 @@ fn decode<const WORDS: usize, const BYTES: usize>(bytes: &[u8; BYTES]) -> [u32; 
 }
 
 const _: () = {
+    assert!(size_of::<CallRequest>() == CallRequest::SIZE);
     assert!(size_of::<ChannelPair>() == ChannelPair::SIZE);
     assert!(size_of::<HandleTransfer>() == HandleTransfer::SIZE);
     assert!(size_of::<ReceivedHandle>() == ReceivedHandle::SIZE);

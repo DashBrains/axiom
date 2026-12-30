@@ -3,8 +3,8 @@
 //!
 //! The scheduler records the running process here on every switch. Syscalls
 //! run on the thread's own kernel stack and are never preempted (S1).
-//! `read`, `sleep`, `wait`, `receive`, `wait_any`, and `channel_wait` can
-//! block. A call with a buffer can also wait for an absent page. A
+//! `read`, `sleep`, `wait`, `receive`, `wait_any`, `channel_wait`, and
+//! `channel_call` can block. A call with a buffer can also wait for an absent page. A
 //! thread releases its locks before it waits or gives up the CPU (S2).
 
 use core::sync::atomic::{AtomicU32, Ordering};

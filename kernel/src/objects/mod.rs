@@ -43,15 +43,16 @@ pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 /// A process's handle table.
 pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 
-/// One object yields at most 32 children (a queue, including detached
-/// queues) or 27 (a process table, thread and address space, plus
-/// the call's endpoint and up to eight reply handles).
+/// A queue, including a detached queue, can release 32 children.
+/// A process releases at most 19: 16 table slots shared with reply handles,
+/// its thread and address space, and the call's endpoint.
+/// The simple bound below counts the reply handles separately.
 const RELEASE_CHILDREN: usize = QUEUE_REFERENCES;
 const _: () = assert!(RELEASE_CHILDREN >= PROCESS_HANDLES + 3 + abi::channel::MESSAGE_HANDLES);
 
-/// Depth-first bound of 302 pending references. Start with at most 32.
-/// Up to eight processes can add 26 each with a call after popping their
-/// parent. A queue and one nested endpoint can add at most 31 each (X5).
+/// Conservative depth-first bound of 302 pending references. The simple
+/// count allows 32 initial references, up to eight processes adding 26
+/// each, and a queue and nested endpoint adding 31 each (X5).
 const RELEASE_BATCH: usize = QUEUE_REFERENCES
     + usermode::KERNEL_STACK_SLOTS * (PROCESS_HANDLES + 2 + abi::channel::MESSAGE_HANDLES)
     + 2 * (QUEUE_REFERENCES - 1);
@@ -328,7 +329,7 @@ pub(crate) struct Thread {
     /// the CPU. They go with the thread if it is ended there.
     pub building: Option<Pages>,
     pub label: u64,
-    pub call: Option<alloc::boxed::Box<ipc::calls::Call>>,
+    pub call: Option<alloc::boxed::Box<[ipc::calls::Call; 1]>>,
 }
 
 struct Objects {
@@ -763,7 +764,8 @@ fn finalize(object: Object, mut release: impl FnMut(HandleRef)) {
             let call = with_objects(|arena, _| {
                 ipc::calls::take(arena, process.thread, &mut process.handles)
             });
-            if let Some(call) = call {
+            if let Some(owner) = call {
+                let [call] = owner.as_ref();
                 for reference in call.references() {
                     release(reference);
                 }

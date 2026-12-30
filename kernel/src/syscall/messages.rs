@@ -339,8 +339,7 @@ fn call_handle_live(round: &Round<'_>, call: &calls::Call, sender: ObjectId) -> 
         };
         &process.handles
     };
-    let access = Access::new(abi::ObjectKind::Channel, Rights::READ | Rights::WRITE);
-    handles.get(call.handle, access) == Ok(call.end)
+    call.handle_live(handles)
 }
 
 fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {

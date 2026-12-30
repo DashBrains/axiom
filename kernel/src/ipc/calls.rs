@@ -1,13 +1,27 @@
 //! Endpoint reply IDs and the resources owned by a calling thread.
 
 use abi::channel::{FOREVER, MESSAGE_HANDLES};
-use abi::{AxiomError, Handle};
-use alloc::boxed::Box;
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use alloc::{boxed::Box, vec::Vec};
+use handle_table::Access;
 use object_arena::ObjectId;
 
 use super::{Interest, Payload, Transfer, endpoint, endpoint_mut};
 use crate::objects::{HandleRef, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, clock};
+
+/// Allocates one value and keeps a thin pointer to it.
+pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(1)
+        .map_err(|_| AxiomError::OutOfMemory)?;
+    values.push(value);
+    let Ok(single) = Box::<[T; 1]>::try_from(values.into_boxed_slice()) else {
+        panic!("single-value allocation changed length");
+    };
+    Ok(single)
+}
 
 pub(crate) const MAX_CALLS: usize = 16;
 pub(crate) const FIRST_ID: u16 = 0x8000;
@@ -24,12 +38,11 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    pub(crate) fn allocate() -> Result<Box<Self>, AxiomError> {
-        Box::try_new(Self {
+    pub(crate) fn allocate() -> Result<Box<[Self; 1]>, AxiomError> {
+        allocate_one(Self {
             next: FIRST_ID,
             occupied: [None; MAX_CALLS],
         })
-        .map_err(|_| AxiomError::OutOfMemory)
     }
 
     pub(crate) fn is_full(&self) -> bool {
@@ -144,6 +157,11 @@ impl Call {
         self.deadline != FOREVER && now >= self.deadline
     }
 
+    pub(crate) fn handle_live(&self, handles: &ProcessHandles) -> bool {
+        let access = Access::new(ObjectKind::Channel, Rights::READ);
+        handles.get(self.handle, access) == Ok(self.end)
+    }
+
     pub(crate) fn peer_open(&self, arena: &ObjectArena) -> bool {
         endpoint(arena, self.peer).is_some_and(|end| end.has_reader() && end.has_writer())
     }
@@ -153,7 +171,7 @@ impl Call {
             Phase::Arrived(reply) => reply.handles(),
             Phase::Waiting | Phase::Failed | Phase::Delivered => &[],
         };
-        core::iter::once(HandleRef::new(self.end, abi::Rights::NONE))
+        core::iter::once(HandleRef::new(self.end, Rights::NONE))
             .chain(handles.iter().map(|transfer| transfer.reference()))
     }
 }
@@ -164,6 +182,7 @@ pub(crate) fn get(arena: &ObjectArena, thread: ObjectId) -> &Call {
         .ok()
         .and_then(|object| object.as_thread().ok())
         .and_then(|thread| thread.call.as_deref())
+        .map(|[call]| call)
     else {
         panic!("thread lost its committed call");
     };
@@ -176,6 +195,7 @@ pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> &mut Call {
         .ok()
         .and_then(|object| object.as_thread_mut().ok())
         .and_then(|thread| thread.call.as_deref_mut())
+        .map(|[call]| call)
     else {
         panic!("thread lost its committed call");
     };
@@ -194,10 +214,11 @@ pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
     handles: &mut ProcessHandles,
-) -> Option<Box<Call>> {
+) -> Option<Box<[Call; 1]>> {
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
     let slot = thread.kernel_stack;
-    let mut call = thread.call.take()?;
+    let mut owner = thread.call.take()?;
+    let [call] = owner.as_mut();
     withdraw(arena, (call.peer, slot));
 
     match &call.phase {
@@ -214,7 +235,7 @@ pub(crate) fn take(
     for token in call.slots.iter_mut().filter_map(Option::take) {
         handles.cancel_reserved(token);
     }
-    Some(call)
+    Some(owner)
 }
 
 pub(crate) fn leave_reply(arena: &mut ObjectArena, end: ObjectId, reply: &Reply) {
