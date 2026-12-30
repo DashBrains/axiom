@@ -2,11 +2,11 @@
 
 use super::USER_THREADS;
 
-const _: () = assert!(USER_THREADS <= u64::BITS as usize);
+const _: () = assert!(USER_THREADS <= u32::BITS as usize);
 
 /// Some of the user threads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ThreadSet(u64);
+pub(crate) struct ThreadSet(u32);
 
 impl ThreadSet {
     pub(crate) const EMPTY: Self = Self(0);

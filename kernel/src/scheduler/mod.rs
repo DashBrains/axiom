@@ -64,6 +64,9 @@ pub(crate) enum Block {
     /// Until the reset of a device ends, or the tick count reaches `deadline`
     /// (`u64::MAX`: never).
     Device { deadline: u64 },
+    /// Until an entry of a wait set is ready, or the tick count reaches `deadline`
+    /// (`u64::MAX`: never).
+    Set { deadline: u64 },
     /// Until a wake for a word chooses the thread or its mapping ends, or the
     /// tick count reaches `deadline` (`u64::MAX`: never).
     Word { deadline: u64 },
@@ -90,6 +93,7 @@ impl Block {
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
             | Self::Device { deadline }
+            | Self::Set { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
             Self::Page => false,
         }
@@ -446,7 +450,8 @@ pub(crate) fn members(threads: ThreadSet) -> [Option<Member>; USER_THREADS] {
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-threads-negative",
-    feature = "test-udev-negative"
+    feature = "test-udev-negative",
+    feature = "test-waitset"
 ))]
 pub(crate) fn refuse_page(threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();

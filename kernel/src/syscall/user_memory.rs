@@ -441,6 +441,17 @@ impl CheckedBuffer<'_, Write> {
         }
     }
 
+    /// Writes one part of the checked buffer.
+    pub(super) fn write_part(&self, _present: &PagesPresent<'_>, (offset, source): (usize, &[u8])) {
+        assert!(
+            offset <= self.length && source.len() <= self.length - offset,
+            "validated syscall output part is out of range"
+        );
+        if memory::write_user(self.memory.address(self.pointer + offset as u64), source).is_none() {
+            page_left();
+        }
+    }
+
     /// Copies `source` to the start of the buffer.
     ///
     /// # Errors

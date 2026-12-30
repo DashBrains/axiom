@@ -1,0 +1,210 @@
+//! Wait set objects (ADR 0061, W2 to W4). The crate `wait-set` has the entries and
+//! their lists. Here are the object, its limits, and its end.
+//!
+//! - **Owner:** a set belongs to the process that made it, because its entries
+//!   name handles of that process. No message can carry one.
+//! - **References:** an entry has none. It goes in the hold that takes its handle
+//!   out of the table ([`super::take_handle`]), so the object outlives it.
+//! - **The end:** the hold that drops the last handle closes the set and puts it on
+//!   the list here. The `close` then takes the entries out of the lists of their
+//!   objects, [`STEP`] in each hold. If its thread has to stop, the reaper goes on
+//!   before it takes that thread, so before the process has ended.
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use abi::conditions::Conditions;
+use abi::wait_set::{PROCESS_ENTRIES, RIGHTS};
+use abi::{AxiomError, Handle, ObjectKind};
+use alloc::boxed::Box;
+use handle_table::Access;
+use object_arena::ObjectId;
+use wait_set::{Set, Store, Watchers};
+
+use super::wait::{self, CallError, Event};
+use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
+use crate::ipc::calls::allocate_one;
+use crate::scheduler::ThreadSet;
+use crate::synchronization::{Lock, LockName};
+
+/// The most entries that all sets together have room for: 512 KiB of the heap.
+const ALL_ENTRIES: usize = 8192;
+/// The most entries that one hold takes out of a closed set.
+pub(super) const STEP: usize = 64;
+
+/// Room for entries that live sets have taken. Changes only in a hold of `OBJECTS`.
+static USED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// The closed sets with a step to do, linked through [`WaitSet::next`]. The lock is
+/// taken only in a hold of `OBJECTS`, and nothing is taken after it.
+static CLOSED: Lock<Option<ObjectId>> = Lock::new(LockName::Reaper, None);
+
+pub(crate) struct WaitSet {
+    pub entries: Set,
+    /// Threads that wait for an event.
+    pub waiters: ThreadSet,
+    /// The next closed set.
+    next: Option<ObjectId>,
+}
+
+/// The sets and the watched objects in the arena.
+pub(crate) struct Sets<'a>(pub &'a mut ObjectArena);
+
+impl Store for Sets<'_> {
+    fn set(&mut self, id: ObjectId) -> &mut Set {
+        &mut set_at(self.0, id).entries
+    }
+
+    fn watchers(&mut self, id: ObjectId) -> &mut Watchers {
+        match self.0.get_mut(id).ok().and_then(Object::watchers) {
+            Some(watchers) => watchers,
+            None => panic!("an entry of a wait set names no object (W2)"),
+        }
+    }
+
+    fn wake(&mut self, id: ObjectId) {
+        wait::wake(self.0, (id, Event::Set));
+    }
+}
+
+fn set_at(arena: &mut ObjectArena, id: ObjectId) -> &mut WaitSet {
+    let Ok(set) = arena
+        .get_mut(id)
+        .map_err(arena_error)
+        .and_then(Object::as_wait_set_mut)
+    else {
+        panic!("a wait set that is still in use is gone (W2)");
+    };
+    set
+}
+
+/// Creates a set of the process `owner` with room for `capacity` entries, and
+/// returns a handle to it.
+///
+/// # Errors
+///
+/// `OutOfMemory` over a limit, and without room on the heap, for the object, or for
+/// its handle.
+pub(crate) fn create(
+    arena: &mut ObjectArena,
+    handles: &mut ProcessHandles,
+    (owner, capacity): (ObjectId, u16),
+) -> Result<Handle, AxiomError> {
+    let process = arena.get(owner).map_err(arena_error)?.as_process()?;
+    let used = USED_ENTRIES.load(Ordering::Relaxed) + usize::from(capacity);
+    let used_here = process.set_entries + capacity;
+    if used > ALL_ENTRIES || used_here > PROCESS_ENTRIES || !arena.has_free_slot() {
+        return Err(AxiomError::OutOfMemory);
+    }
+
+    let set = allocate_one(WaitSet {
+        entries: Set::new(owner, capacity).map_err(|_| AxiomError::OutOfMemory)?,
+        waiters: ThreadSet::EMPTY,
+        next: None,
+    })?;
+    let id = arena.insert(Object::WaitSet(set)).map_err(arena_error)?;
+    let handle = handles
+        .insert(Access::new(ObjectKind::WaitSet, RIGHTS), id)
+        .inspect_err(|_| drop_reference(arena, id))?;
+
+    arena
+        .get_mut(owner)
+        .map_err(arena_error)?
+        .as_process_mut()?
+        .set_entries = used_here;
+    USED_ENTRIES.store(used, Ordering::Relaxed);
+    Ok(handle)
+}
+
+/// Puts the entries that watch one of `conditions` of the object `id` on the ready
+/// lists of their sets. An object without a list has no entries.
+pub(super) fn signal(arena: &mut ObjectArena, id: ObjectId, conditions: Conditions) {
+    if has_entries(arena, id) {
+        wait_set::signal(&mut Sets(arena), id, conditions);
+    }
+}
+
+/// Removes the entries of the process `owner` for a handle that leaves its table in
+/// this hold.
+pub(super) fn forget(arena: &mut ObjectArena, owner: ObjectId, (handle, id): (Handle, ObjectId)) {
+    if has_entries(arena, id) {
+        wait_set::forget(&mut Sets(arena), owner, (handle, id));
+    }
+}
+
+fn has_entries(arena: &mut ObjectArena, id: ObjectId) -> bool {
+    let watchers = arena.get_mut(id).ok().and_then(Object::watchers);
+    watchers.is_some_and(|watchers| !watchers.is_empty())
+}
+
+/// Closes a set whose last handle is about to go, and keeps the reference of that
+/// handle for the steps that take it apart. The `close` wakes the threads of the process
+/// ([`crate::process::handles_changed`]), so one that waits on the set finds the handle
+/// gone. For any other object, and for a set with more handles, nothing happens, and it
+/// returns `false`.
+pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
+    if arena.references(id) != Ok(1) || !matches!(arena.get(id), Ok(Object::WaitSet(_))) {
+        return false;
+    }
+
+    let next = CLOSED.lock().replace(id);
+    let set = set_at(arena, id);
+    set.entries.close();
+    set.next = next;
+    true
+}
+
+/// Closes a set of a process that has ended. Its handles go later.
+pub(super) fn close(arena: &mut ObjectArena, id: ObjectId) {
+    set_at(arena, id).entries.close();
+}
+
+/// Takes at most [`STEP`] entries out of the closed set `id`. Returns whether none is
+/// left.
+pub(super) fn take_apart(arena: &mut ObjectArena, id: ObjectId) -> bool {
+    wait_set::take_apart(&mut Sets(arena), id, STEP)
+}
+
+/// Whether a closed set has a step to do.
+pub(super) fn has_work() -> bool {
+    CLOSED.lock().is_some()
+}
+
+/// What a step has left over. Its memory is freed after the hold (O3).
+pub(super) type Remains = Option<Box<[WaitSet; 1]>>;
+
+/// Does one step for the first closed set. `None` if there is none.
+pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
+    let id = (*CLOSED.lock())?;
+    if !take_apart(arena, id) {
+        return Some(None);
+    }
+
+    let set = set_at(arena, id);
+    *CLOSED.lock() = set.next.take();
+    let (owner, capacity) = (set.entries.owner(), set.entries.capacity());
+    USED_ENTRIES.fetch_sub(capacity.into(), Ordering::Relaxed);
+    // The process is not settled before its sets are gone.
+    if let Ok(process) = arena
+        .get_mut(owner)
+        .map_err(arena_error)
+        .and_then(Object::as_process_mut)
+    {
+        process.set_entries -= capacity;
+    }
+    match arena.release(id) {
+        Ok(Some(Object::WaitSet(set))) => Some(Some(set)),
+        _ => panic!("a closed wait set has another reference (W2)"),
+    }
+}
+
+/// Takes every closed set apart, with the one that the caller has closed among them.
+///
+/// # Errors
+///
+/// [`CallError::Ended`] if the thread is marked. The reaper goes on without it.
+pub(crate) fn finish_closed() -> Result<(), CallError> {
+    while let Some(remains) = wait::until(|arena, _| Ok(step(arena)))? {
+        drop(remains);
+    }
+    Ok(())
+}

@@ -15,15 +15,18 @@
 //! Every change of the state has its one function here, in one hold of
 //! `OBJECTS`: [`assign`], [`drop_last_handle`], and [`settle`].
 
+use abi::conditions::Conditions;
 use abi::device::{DeviceState, RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{Object, ObjectArena, ProcessHandles, arena_error, drop_reference, with_objects};
+use super::{
+    Object, ObjectArena, ProcessHandles, arena_error, conditions, drop_reference, with_objects,
+};
 use crate::console::println;
 use crate::devices::registry::{self, AssignError, OwnerError, Refusal, Settled};
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::ThreadSet;
 
 pub(crate) struct Device {
     pub address: pci::Address,
@@ -140,8 +143,7 @@ pub(super) fn run() {
 /// stuck, and the object goes too.
 fn settle(arena: &mut ObjectArena, address: pci::Address) -> Option<Settled> {
     let settled = registry::settle(address)?;
-    let device = arena.get_mut(settled.object).ok()?.as_device_mut().ok()?;
-    scheduler::wake(core::mem::take(&mut device.waiters));
+    conditions::changed(arena, settled.object, Conditions::SETTLED);
     if settled.is_abandoned {
         // The object holds nothing, so there is no more to destroy.
         drop_reference(arena, settled.object);

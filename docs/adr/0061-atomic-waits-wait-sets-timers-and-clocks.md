@@ -17,7 +17,8 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
 | 256 handles, 1,024 objects, and the limit of 128 open files and directories under `/disk` ([Limits](#limits)) | Decided here and built. No call and no record changes, so the version stays 1.11. |
 | [The end of a process](#when-a-process-ends) in several holds, without wait sets | Decided here and built, in the order of [ADR 0063](0063-delegated-process-control.md#the-end-of-a-process). No call and no record changes, so the version stays 1.11. |
-| Everything else below, unless a row names other work | Decided here, not built |
+| [Wait sets](#wait-sets) with channels, processes, threads, and the network device | Decided here and built, with the kind 24 and the numbers 102 to 106 in ABI version 1.12. The runtime has the type `WaitSet`. |
+| [Timers](#timers) in sets, and everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
 | The conditions of jobs, domains, fault ports, and record queues | Later, with the work that builds each object |
@@ -272,9 +273,8 @@ entry and looks at the domain again from time to time, until the work on revocat
 condition for it.
 
 `object_wait(handle, conditions, deadline)` waits for one object and returns the watched bits that
-hold. It has replaced `channel_wait`, which watched up to eight channels. Until sets exist, no call
-waits for room on one channel and for something on another object at once. No program in the tree
-needs that.
+hold. It has replaced `channel_wait`, which watched up to eight channels. A wait for room on one channel and
+for something on another object at once needs a set.
 
 **Settled of a process has one definition in the kernel.** `wait` and `object_wait` both follow it. A
 process has settled at the end of its teardown, when its handles and its memory are gone and everyone
@@ -282,7 +282,13 @@ who watches its channels [has been told](#when-a-process-ends). Before the end o
 into steps, it had settled once its last thread had stopped.
 
 The network device is polled. Until its driver leaves the kernel, it has the condition readable in a
-set. Each round looks at it once, and the thread parks until the next tick at most.
+set. Each round looks at it once, and the thread parks until the next tick at most. An entry for it that
+shows no frame counts as one look in every round.
+
+**The table is `objects/conditions.rs`.** It says for each object which conditions it has, whether one
+holds, which right it needs, and where a thread waits for it. `object_wait` and the sets both read it.
+A call that changes an object names the conditions that can have become true in one place, which wakes
+the threads and signals the entries.
 
 ## Wait sets
 
@@ -336,6 +342,9 @@ programs together can use up this allowance for all programs.
   removes the limit of processes and has to decide this again.
 - **An interrupt has one entry.** While it exists, `interrupt_wait` with deadline 0 acknowledges as
   usual. Any other deadline returns `Busy` with no effect.
+- **What a set does not take yet.** A device returns `Unsupported` until [step 9](#order-of-work),
+  and `object_wait` stays the wait for it. The condition timer, and a deadline or a period that is not
+  0, return `InvalidArgument` until [step 7](#order-of-work).
 - **A set in a set** is refused with `WrongKind`. It would bring cycles and a walk of unknown depth
   into each send.
 
@@ -401,18 +410,22 @@ memory, because the entry itself is the report and keeps its place. Only the rep
 
 An object has a list of the entries that watch it. An entry needs no reference to the object,
 because its handle holds one. In the hold of a change it walks that list, puts each entry that
-watches this condition on the ready list of its set, and wakes the threads of the sets once at the
-end. It skips entries that are on the list already and those of a set that is being closed. A send
+watches this condition on the ready list of its set, and wakes the threads of that set. A thread
+registers once in a round, so it is woken once. The walk skips entries that are on the list already and those of a set that is being closed. A send
 to a channel with one watcher touches one entry, however many the set has. At worst it touches 128.
 
 ### Closing a set
 
-The `close` of the last handle takes the entries out of the lists of their objects, 64 in each hold,
-and returns when all are out. So the program can use the room and its interrupts again at once. If
-the thread is ended in the middle, it puts the set on a list of the reaper before it stops. The list
-is linked through the sets, and the kernel thread empties it before it takes another thread. So
-these entries are out too before the process counts as settled. A thread that waits on a set whose
-handle another thread closes gets `InvalidHandle`.
+The hold that drops the last handle marks the set as closed and puts it on a list of closed sets. The
+list is linked through the sets, so it needs no memory. The `close` then empties that list: it takes
+the entries out of the lists of their objects, 64 in each hold, and returns when all are out. So the
+program can use the room and its interrupts again at once. If the thread is ended in the middle, it
+has nothing to hand over. The reaper goes on with the list before it takes another thread, so also
+before it takes this one. So these entries are out too before the process counts as settled. A thread
+that waits on a set whose handle another thread closes gets `InvalidHandle`.
+
+Two threads that close two sets at once work on one list, and each of them can take steps for the
+other.
 
 ### When a process ends
 
@@ -636,16 +649,22 @@ them later:
 | Limit | Before | Now | What has changed with it |
 | --- | --- | --- | --- |
 | Handles in a process | 16 | 256 | The table is on the heap, where it takes 3 KiB. Only the 24 bytes that name the allocation move over a kernel stack. The teardown keeps no array of that length, because the table itself is its list. A heap without room for the table refuses the new process with `OutOfMemory`. |
-| Objects | 128 | 1,024 | The table is on the heap too, and is made at boot. The record of a thread has an allocation of its own, so an entry has 104 bytes and not 184. The table takes 104 KiB, and nothing in the image. |
+| Objects | 128 | 1,024 | The table is on the heap too, and is made at boot. The record of a thread has an allocation of its own, so an entry has 96 bytes and not 184. The table takes 96 KiB, and nothing in the image. |
 
 A handle has 16 bits for the slot, so 256 slots do not change its format.
 
 **Memory for 1,024 objects.** The kernel's heap has 4 MiB. The largest load that was measured is 992
 ends of new channels with full queues. With four messages of 256 bytes and eight handles in each queue,
-2,689,376 bytes are in use. The files of the RAM root take 1,060,864 of these. If they took their
-whole budget of 2 MiB, 468,640 bytes would still be free. The bytes of all messages have a budget
+2,681,280 bytes are in use. The files of the RAM root take 1,060,864 of these. If they took their
+whole budget of 2 MiB, 476,736 bytes would still be free. The bytes of all messages have a budget
 of 1 MiB, which that load uses almost completely, so longer messages do not add to it. As many ends of old
-channels, which reserve their queues when they are made, need 2,435,424 bytes.
+channels, which reserve their queues when they are made, need 2,427,328 bytes.
+
+**Memory for wait sets.** A slot of a set has 64 bytes, so 8,192 of them take 512 KiB, and each set has
+another 72 bytes. Twelve sets of four programs with all 8,192 entries took 525,232 bytes. Beside the
+largest load above, 987,792 bytes would still be free. If the files of the RAM root also took their
+whole budget, the heap would be too small by 48,496 bytes. `wait_set_create` takes its memory at once,
+so it is one of the calls that would return `OutOfMemory` then.
 
 These numbers leave out two things. An end that was used for a `channel_call` also has a record for 16
 calls, and memory objects have lists of their pages. The budgets of the RAM root, of messages, and of
@@ -734,8 +753,8 @@ Every case passes after each step, and each step is right without the later ones
 | 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/`, `tests/futex/`, test-only hooks in `syscall/atomic.rs` and `scheduler/clock.rs` |
 | 4 | 256 handles, 1,024 objects, the limit under `/disk`. The heap in use with 1,024 objects is measured before step 6 relies on it. The end of a process in several holds is [step 2 of ADR 0063](0063-delegated-process-control.md#order-of-work), which says what this step keeps until then. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, `system/filesystem/vfs/`, `system/filesystem/fat32/`, new `tests/limits.rs`, tests that fill a table |
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | new `syscall/object_wait.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `device.rs`, `messages.rs`, `process.rs`, `objects/wait.rs`, `objects/device.rs`, `ipc/mod.rs`, `process/mod.rs`, `scheduler/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `deadlines.rs`, `last_close.rs`, `msg_call.rs`, `futex/mappings.rs`, `devices/`, `tools/test-serial.sh`, `docs/` |
-| 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists and the heap, new `objects/wait_set.rs`, `objects/wait.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `handles.rs`, `messages.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `tools/test-serial.sh`, a test program |
-| 7 | Timers in sets, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `scheduler/mod.rs`, `syscall/wait_set.rs`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
+| 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5; step 2 of ADR 0063 | new crate `kernel/wait-set/` for the lists, new `objects/wait_set.rs`, new `objects/conditions.rs`, `objects/wait.rs`, `objects/mod.rs`, `device.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `object_wait.rs`, `handles.rs`, `ipc.rs`, `messages.rs`, `message_call.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/waitset/`, `tools/check-layout.sh`, `tools/build-image.sh`, `tools/test-serial.sh`, a program in `tests/kernel/threadtest/` |
+| 7 | Timers in sets with their heap of deadlines, and the case `timers` | 6 | `kernel/wait-set/`, `objects/wait_set.rs`, `scheduler/mod.rs`, `syscall/wait_set.rs`, `runtime/native/`, `kernel/Cargo.toml`, `tools/test-serial.sh`, the test program |
 | 8 | `netd` and `wcd` move, and the runtime loses `wait_any` | 6 | `system/networking/netd/`, `system/utilities/wcd/`, `runtime/native/`, `tests/kernel/threadtest/src/floats.rs`, `tests/netd.rs`, `services.rs` |
 | 9 | Interrupts and devices in sets, and the conditions of interrupts | 6; steps 2a and 4 of ADR 0060 | `objects/device.rs`, `objects/wait_set.rs`, `scheduler/mod.rs`, `devices/message_interrupts.rs`, `arch/x86_64/serial.rs`, `arch/x86_64/interrupts.rs`, `syscall/device.rs` |
 
@@ -831,14 +850,21 @@ Host tests cover the layouts of the three records, the ready list, the lists of 
 the rounding of deadlines, and the range of the offset. Miri runs on the crate of the set if it gets
 `unsafe` code.
 
+**Rows of `waitset` that wait for a later step.** `handle_replace` and the revocation of a guard come
+with the calls themselves. No call ends one thread or another process yet, so in the case another
+thread of the process calls `exit` while the first one closes the set. A `close` cannot settle a
+process or a thread that a set watches, because the entry goes with the handle. An old channel has no
+condition closed.
+
 **Checked for this record.** The sizes and offsets of `SetEntry`, `SetEvent`, and `ClockInfo` were
-compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes, and
+compiled on the host. So were a kernel entry with the fields described here, which has 64 bytes as in the kernel now, and
 the handle table with 16 and 256 slots, which has 192 and 3,072 bytes. The case `limits` measures the
 heap with the most objects that the calls can make.
 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on
-one CPU. The case `stop` ends a process with 256 channel ends step by step. That no wake is lost on
+one CPU. The case `stop` ends a process with 256 channel ends step by step, and `waitset` one with 900 entries
+in a set. No test has 128 entries of 32 processes for one object. That no wake is lost on
 several CPUs, and the bounds of the holds, come from reading the code. That a program can use `rdtsc`
 and `str` comes from the kernel's code, which never sets the bits that forbid them.
 

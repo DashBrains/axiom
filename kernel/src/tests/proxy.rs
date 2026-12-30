@@ -386,7 +386,11 @@ impl Proxy {
 
     /// Waits for the posted syscall's result, and looks for it before each turn
     /// of the reaper. So the kernel is as the call has left it.
-    #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
+    #[cfg(any(
+        feature = "test-delegate-end",
+        feature = "test-last-close",
+        feature = "test-waitset"
+    ))]
     pub(super) fn returned(&mut self) -> Result<u64, AxiomError> {
         loop {
             scheduler::yield_now();

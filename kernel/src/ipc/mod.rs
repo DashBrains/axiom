@@ -17,21 +17,25 @@
 //!   endpoints (nesting is one level deep, which bounds release chains).
 //! - **Waiting:** a receiver watches its own queue and a sender watches
 //!   the peer's queue. Enqueue, dequeue, and endpoint destruction wake the
-//!   affected slots under `OBJECTS`.
+//!   affected slots under `OBJECTS`, and put the entries of wait sets on their
+//!   ready lists ([`changed`]).
 //! - **Bounds:** at most [`QUEUE_MESSAGES`] messages of [`MAX_BYTES`]
 //!   bytes and [`MAX_HANDLES`] handles per old endpoint. New endpoints
 //!   reserve queue slots at creation, and sends allocate the message bytes.
 
 use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
+use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
 use object_arena::ObjectId;
+use wait_set::Watchers;
 
 use crate::objects::{
-    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, drop_reference, undo_insert,
+    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, conditions::changed,
+    drop_reference, undo_insert,
 };
 use crate::scheduler::{self, ThreadSet};
 
@@ -222,6 +226,8 @@ pub(crate) struct Endpoint {
     room_waiters: ThreadSet,
     reader_loss_waiters: ThreadSet,
     call_waiters: ThreadSet,
+    /// The entries of wait sets that name this end.
+    watchers: Watchers,
     /// Endpoint grants in queued messages and replies awaiting delivery here.
     holds: u16,
     /// Grants of this endpoint in queued messages and replies awaiting delivery.
@@ -237,6 +243,7 @@ impl Endpoint {
             room_waiters: ThreadSet::EMPTY,
             reader_loss_waiters: ThreadSet::EMPTY,
             call_waiters: ThreadSet::EMPTY,
+            watchers: Watchers::EMPTY,
             holds: 0,
             queued_in: 0,
         }
@@ -338,6 +345,10 @@ impl Endpoint {
         }
     }
 
+    pub(crate) const fn watchers(&mut self) -> &mut Watchers {
+        &mut self.watchers
+    }
+
     /// Whether a wait on this end would return now: a message is queued, or
     /// the peer is gone (which the caller checks).
     pub(crate) fn has_message(&self) -> bool {
@@ -389,7 +400,8 @@ impl Endpoint {
         .sum()
     }
 
-    /// Wakes every waiter (each re-checks and re-registers if needed).
+    /// Wakes every waiter (each re-checks and re-registers if needed). A change that
+    /// makes a condition true goes through [`changed`] instead.
     pub(crate) fn wake(&mut self, interest: Interest) {
         scheduler::wake(core::mem::take(self.waiters(interest)));
     }
@@ -470,8 +482,8 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
     }
 }
 
-/// Wakes those who wait for a change that the loss of `rights` at the new channel
-/// end `id` can have made.
+/// Tells those who watch for a change that the loss of `rights` at the new channel
+/// end `id` can have made. Every condition is one of the other end.
 pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
@@ -481,16 +493,16 @@ pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     };
 
     let lost_writer = rights.contains(Rights::WRITE) && end.writers == 0;
-    if rights.contains(Rights::READ) {
-        endpoint.wake(Interest::Room);
-        endpoint.wake(Interest::ReaderLoss);
-    }
-    if lost_writer || rights.contains(Rights::READ) {
+    let lost_reader = rights.contains(Rights::READ);
+    if lost_writer || lost_reader {
         endpoint.wake(Interest::CallPeer);
     }
     let peer = endpoint.peer;
-    if lost_writer && let Some(peer) = endpoint_mut(arena, peer) {
-        peer.wake(Interest::Message);
+    if lost_reader {
+        changed(arena, peer, Conditions::WRITABLE | Conditions::CLOSED);
+    }
+    if lost_writer {
+        changed(arena, peer, Conditions::READABLE);
     }
 }
 
@@ -595,8 +607,8 @@ fn open_with_rights(
 /// Destroys an endpoint that lost its last reference (outside the
 /// `OBJECTS` lock): hands its queued handles to `release`, marks the
 /// endpoints among them as out of its queue. Wakes the threads that wait at the
-/// endpoint itself, and the readers on the peer, which can still drain the
-/// peer's queue.
+/// endpoint itself, and tells those who watch the peer, which can still drain its
+/// queue.
 pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef)) {
     let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
     let mut count = 0;
@@ -628,9 +640,9 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef
         ] {
             endpoint.wake(interest);
         }
-        if let Some(peer) = endpoint_mut(arena, endpoint.peer) {
-            peer.wake(Interest::Message);
-        }
+        // The peer looks for this end in the arena, where it is gone.
+        let all = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
+        changed(arena, endpoint.peer, all);
     });
 }
 

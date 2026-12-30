@@ -3,7 +3,11 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-stop",
+    feature = "test-waitset"
+))]
 use abi::channel::{MESSAGE_BYTES, MESSAGE_HANDLES};
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 use abi::memory::MapRequest;
@@ -12,11 +16,19 @@ use abi::{Handle, ObjectKind};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-stop",
+    feature = "test-waitset"
+))]
 use crate::ipc::{self, Limits};
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 use crate::objects::address_space::CHANGE_GROUP;
-#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-stop",
+    feature = "test-waitset"
+))]
 use crate::objects::with_objects;
 use crate::process;
 #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
@@ -25,7 +37,11 @@ use crate::tests::hooks::{settles, turns_until};
 use crate::tests::mem_client::{ALL, Client, FREE, PAGE, read_write};
 use crate::tests::proxy::Proxy;
 
-#[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-waitset"
+))]
 pub(super) fn id(p: &Proxy) -> ObjectId {
     process::object_id(p.process()).expect("process id")
 }
@@ -60,7 +76,11 @@ pub(super) fn slow(groups: u64) -> Client {
 }
 
 /// The two ends of a new channel in the tables of two processes.
-#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-stop",
+    feature = "test-waitset"
+))]
 pub(super) struct Link {
     /// The handle in the first process.
     pub(super) near: Handle,
@@ -72,7 +92,11 @@ pub(super) struct Link {
 
 /// Gives each of the two processes, by their kernel handles, one end of a new
 /// channel. The kernel keeps no handle to it.
-#[cfg(any(feature = "test-delegate-end", feature = "test-stop"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-stop",
+    feature = "test-waitset"
+))]
 pub(super) fn link(first: Handle, second: Handle) -> Link {
     let limits = Limits {
         bytes: u32::try_from(MESSAGE_BYTES).expect("small"),

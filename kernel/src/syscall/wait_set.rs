@@ -1,0 +1,297 @@
+//! Wait sets: one wait for many objects (ADR 0061, W2 to W4). They are provisional.
+//!
+//! An add and a change look at the conditions in the hold in which they arm the
+//! entry, and a wait looks again in the hold in which it reports. In between, the
+//! ready list says where something has happened.
+
+use abi::clock::tick_of_deadline;
+use abi::conditions::Conditions;
+use abi::wait_set::{MAX_CAPACITY, MAX_EVENTS, OBJECT_ENTRIES, ONCE, SetEntry, SetEvent};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use handle_table::Access;
+use object_arena::ObjectId;
+use wait_set::{Scan, Store, Watch};
+
+use super::user_memory::{Read, Record, Round, Stop, UserBuffer, Write, complete, copy_in};
+use super::{user_handle, with_own_handles};
+use crate::devices::net::POLL_TICKS;
+use crate::objects::conditions::{holding, needed, watches};
+use crate::objects::wait::{CallError, Event, NEVER};
+use crate::objects::wait_set::{self as sets, Sets};
+use crate::objects::{Object, ObjectArena, ProcessHandles, arena_error};
+use crate::scheduler::{self, Block, clock};
+
+const CHANGE: Access = Access::new(ObjectKind::WaitSet, Rights::WRITE);
+const WAIT: Access = Access::new(ObjectKind::WaitSet, Rights::READ);
+
+/// `wait_set_create(capacity, flags)`: a handle to a new set.
+pub(super) fn create(caller: ObjectId, capacity: u64, flags: u64) -> Result<u64, AxiomError> {
+    let capacity = u16::try_from(capacity)
+        .ok()
+        .filter(|capacity| (1..=MAX_CAPACITY).contains(capacity) && flags == 0)
+        .ok_or(AxiomError::InvalidArgument)?;
+
+    with_own_handles(caller, |arena, handles| {
+        let set = sets::create(arena, handles, (caller, capacity))?;
+        Ok(set.to_raw().into())
+    })
+}
+
+/// `wait_set_add(set, pointer)`: the number of the new entry.
+pub(super) fn add(caller: ObjectId, set: u64, pointer: u64) -> Result<u64, CallError> {
+    let set = user_handle(set)?;
+    let request = Request::read(caller, set, pointer)?;
+
+    let entry = with_own_handles(caller, |arena, handles| {
+        let set = handles.get(set, CHANGE)?;
+        let armed = request.resolve(arena, handles)?;
+        let mut sets = Sets(arena);
+        if wait_set::count(&mut sets, caller, armed.0.object) >= OBJECT_ENTRIES {
+            return Err(AxiomError::OutOfMemory);
+        }
+        wait_set::add(&mut sets, set, armed).ok_or(AxiomError::OutOfMemory)
+    })?;
+    Ok(entry)
+}
+
+/// `wait_set_change(set, entry, pointer)`.
+pub(super) fn change(
+    caller: ObjectId,
+    (set, entry): (u64, u64),
+    pointer: u64,
+) -> Result<u64, CallError> {
+    let set = user_handle(set)?;
+    let request = Request::read(caller, set, pointer)?;
+
+    with_own_handles(caller, |arena, handles| {
+        let set = handles.get(set, CHANGE)?;
+        let old = Sets(arena).set(set).watch(entry);
+        if u64::from(old.ok_or(AxiomError::NotFound)?.handle.to_raw()) != request.handle {
+            return Err(AxiomError::InvalidArgument);
+        }
+        let armed = request.resolve(arena, handles)?;
+        wait_set::change(&mut Sets(arena), (set, entry), armed);
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+/// `wait_set_remove(set, entry)`.
+pub(super) fn remove(caller: ObjectId, set: u64, entry: u64) -> Result<u64, AxiomError> {
+    let set = user_handle(set)?;
+
+    with_own_handles(caller, |arena, handles| {
+        let set = handles.get(set, CHANGE)?;
+        if !wait_set::remove(&mut Sets(arena), (set, entry)) {
+            return Err(AxiomError::NotFound);
+        }
+        Ok(0)
+    })
+}
+
+/// A [`SetEntry`] whose values its table accepts. Its handle is not checked.
+struct Request {
+    handle: u64,
+    key: u64,
+    conditions: Option<Conditions>,
+    is_once: bool,
+}
+
+impl Request {
+    /// Copies the record at `pointer` for the set `set` of the process `caller`.
+    fn read(caller: ObjectId, set: Handle, pointer: u64) -> Result<Self, CallError> {
+        let check = |handles: &ProcessHandles| handles.get(set, CHANGE).map(|_| ());
+        with_own_handles(caller, |_, handles| check(handles))?;
+
+        let mut bytes = [0; SetEntry::SIZE];
+        let record = Record {
+            source: UserBuffer::<Read>::new(pointer, SetEntry::SIZE as u64)?,
+            destination: &mut bytes,
+            deadline: NEVER,
+        };
+        copy_in(caller, record, check)?;
+        Ok(Self::decode(SetEntry::decode(&bytes))?)
+    }
+
+    fn decode(record: SetEntry) -> Result<Self, AxiomError> {
+        let SetEntry {
+            handle,
+            key,
+            conditions,
+            flags,
+            deadline,
+            period,
+            reserved,
+        } = record;
+        let watched = Conditions::from_bits(conditions);
+        let is_known = watched.is_some() || conditions == 0;
+        if !is_known || flags & !ONCE != 0 || (deadline, period, reserved) != (0, 0, 0) {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        Ok(Self {
+            handle,
+            key,
+            conditions: watched,
+            is_once: flags & ONCE != 0,
+        })
+    }
+
+    /// What the entry watches, and whether one of the conditions holds now.
+    fn resolve(
+        &self,
+        arena: &ObjectArena,
+        handles: &ProcessHandles,
+    ) -> Result<(Watch, bool), AxiomError> {
+        let handle = user_handle(self.handle)?;
+        let (_, held, object) = handles.resolve(handle)?;
+        let is_polled = is_polled(arena.get(object).map_err(arena_error)?)?;
+        let holding = holding_now(arena, object, self.conditions)?;
+        if !held.contains(self.conditions.map_or(Rights::NONE, needed)) {
+            return Err(AxiomError::AccessDenied);
+        }
+        if object == scheduler::current_thread() {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        let watch = Watch {
+            handle,
+            object,
+            key: self.key,
+            conditions: self.conditions,
+            is_once: self.is_once,
+            is_polled,
+        };
+        Ok((watch, holding.is_some()))
+    }
+}
+
+/// Whether a set has to look at `object` in every round, because it gives no signal.
+///
+/// # Errors
+///
+/// `WrongKind` for an object without conditions, and `Unsupported` for a device,
+/// which only `object_wait` knows so far.
+const fn is_polled(object: &Object) -> Result<bool, AxiomError> {
+    match object {
+        Object::Channel(_) | Object::Process(_) | Object::Thread(_) => Ok(false),
+        Object::NetDevice(_) => Ok(true),
+        Object::Device(_) => Err(AxiomError::Unsupported),
+        Object::Console
+        | Object::KernelTask
+        | Object::Heap
+        | Object::AddressSpace(_)
+        | Object::Memory(_)
+        | Object::File(_)
+        | Object::Directory(_)
+        | Object::WaitSet(_)
+        | Object::DevicesRoot => Err(AxiomError::WrongKind),
+    }
+}
+
+/// Those of the watched conditions that hold now. A paused entry has none.
+fn holding_now(
+    arena: &ObjectArena,
+    object: ObjectId,
+    conditions: Option<Conditions>,
+) -> Result<Option<Conditions>, AxiomError> {
+    let Some(conditions) = conditions else {
+        return Ok(None);
+    };
+    Ok(holding(&watches(arena, object, conditions)?))
+}
+
+/// `wait_set_wait(set, pointer, count, deadline)`: how many events it has written.
+/// Events that are there count also after the deadline.
+pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
+    let [set, pointer, count, deadline] = args;
+    let set = user_handle(set)?;
+    with_own_handles(caller, |_, handles| handles.get(set, WAIT).map(|_| ()))?;
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_EVENTS).contains(count))
+        .ok_or(AxiomError::InvalidArgument)?;
+    let length = (count * SetEvent::SIZE) as u64;
+    let buffer = UserBuffer::<Write>::with_limit(pointer, length, length)?;
+    let deadline = tick_of_deadline(deadline);
+
+    // An event that is there waits for its page also after the deadline.
+    complete(caller, |round| {
+        let Round {
+            arena,
+            handles,
+            wait,
+            memory,
+        } = round;
+        let set = handles.get(set, WAIT)?;
+        let events = memory.check(arena, &buffer)?;
+
+        let mut sets = Sets(arena);
+        let mut scan = Scan::start(&mut sets, set);
+        let mut next = scan.find(&mut sets, look);
+        if next.is_none() {
+            memory.settled()?;
+            let block = nothing_ready(&mut sets, set, deadline)?;
+            wait.register(arena, (set, Event::Set));
+            return Err(Stop::Event(block));
+        }
+
+        // Nothing is taken off the list before every page is there.
+        let present = memory.ready()?;
+        let mut written = 0;
+        while let Some(found) = next {
+            let event = SetEvent {
+                key: found.key,
+                entry: found.entry,
+                conditions: found.conditions.bits(),
+                ..SetEvent::default()
+            };
+            events.write_part(&present, (written * SetEvent::SIZE, &event.encode()));
+            scan.report(&mut sets);
+            written += 1;
+            next = if written < count {
+                scan.find(&mut sets, look)
+            } else {
+                None
+            };
+        }
+        Ok(written as u64)
+    })
+}
+
+/// Looks at a ready entry again.
+fn look(sets: &mut Sets<'_>, watch: Watch) -> Option<Conditions> {
+    #[cfg(feature = "test-waitset")]
+    crate::tests::waitset::count_look();
+
+    match holding_now(sets.0, watch.object, watch.conditions) {
+        Ok(holding) => holding,
+        Err(_) => panic!("an entry watches an object that does not have its condition (W2)"),
+    }
+}
+
+/// How a thread goes on after a round without an event.
+///
+/// # Errors
+///
+/// `TimedOut` if the deadline has passed and no entry is left to look at.
+fn nothing_ready(sets: &mut Sets<'_>, set: ObjectId, deadline: u64) -> Result<Block, AxiomError> {
+    let set = sets.set(set);
+    let now = clock::ticks();
+    if set.has_ready() {
+        // The rest gets its turn in another hold, without a park.
+        return Ok(Block::Set { deadline: now });
+    }
+    if deadline != NEVER && now >= deadline {
+        return Err(AxiomError::TimedOut);
+    }
+
+    let next_look = if set.has_polled() {
+        deadline.min(now.saturating_add(POLL_TICKS))
+    } else {
+        deadline
+    };
+    Ok(Block::Set {
+        deadline: next_look,
+    })
+}

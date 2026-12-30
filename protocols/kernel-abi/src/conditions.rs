@@ -1,5 +1,5 @@
-//! The conditions of an object for which a thread can wait with `object_wait`
-//! (ADR 0061). They are provisional.
+//! The conditions of an object for which a thread can wait with `object_wait`, or
+//! with a wait set (ADR 0061). They are provisional.
 //!
 //! A condition says that a call is worth trying. The call can still find that
 //! another thread was faster.
@@ -12,8 +12,8 @@ use core::ops::BitOr;
 pub struct Conditions(u32);
 
 impl Conditions {
-    /// A channel has a message, or its other end has no writer left. Needs
-    /// `READ`.
+    /// A channel has a message, or its other end has no writer left. In a wait
+    /// set also: the network device has a frame. Needs `READ`.
     pub const READABLE: Self = Self(1);
     /// The queue at the other end of a channel has room, or that end has no
     /// reader left. Needs `WRITE`.
@@ -49,6 +49,11 @@ impl Conditions {
     /// Whether every condition in `other` is also in `self`.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Whether `self` and `other` have a condition in common.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 
     pub const fn union(self, other: Self) -> Self {
@@ -110,5 +115,7 @@ mod tests {
         assert!(set.iter().eq([Conditions::READABLE, Conditions::CLOSED]));
         assert!(set.contains(Conditions::CLOSED));
         assert!(!set.contains(Conditions::CLOSED | Conditions::WRITABLE));
+        assert!(set.intersects(Conditions::CLOSED | Conditions::WRITABLE));
+        assert!(!set.intersects(Conditions::SETTLED | Conditions::WRITABLE));
     }
 }

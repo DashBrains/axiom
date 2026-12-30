@@ -69,7 +69,8 @@ pub(crate) fn nanos() -> u64 {
     feature = "test-stop",
     feature = "test-threads",
     feature = "test-udev-reset",
-    feature = "test-user-copy"
+    feature = "test-user-copy",
+    feature = "test-waitset"
 ))]
 pub(crate) fn advance_to(tick: u64) {
     TICKS.fetch_max(tick, Ordering::Relaxed);

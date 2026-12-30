@@ -16,8 +16,8 @@ waits for its reply.
 has replaced `channel_wait` and `WaitEntry` in ABI version 1.11. It waits for conditions of one object
 and returns those that hold. What this record says about the two is history, except the times at which
 an end is ready to receive, ready to send, or without a reader. Those are now readable, writable, and
-closed. A wait for room can no longer be cancelled by a message on a second endpoint. A wait set will
-do that.
+closed. A wait for room that a message on a second endpoint cancels needs a wait set, which ABI version
+1.12 has.
 
 | Part | Built by |
 | --- | --- |

@@ -708,7 +708,7 @@ mod positive {
         let boot = objects::boot_handles().expect("boot handles");
         let net = objects::with_objects(|arena, handles| {
             let id = arena
-                .insert(objects::Object::NetDevice)
+                .insert(objects::Object::NetDevice(wait_set::Watchers::EMPTY))
                 .expect("fixture object");
             handles
                 .insert(Access::new(ObjectKind::NetDevice, READ | COPY), id)

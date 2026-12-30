@@ -5,6 +5,7 @@ use abi::channel::{
     MESSAGE_HANDLES, MessageInfo, PEER_HAS_NO_READER, QUEUE_MESSAGES, ReceivedHandle,
     TransferOperation,
 };
+use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -12,10 +13,11 @@ use object_arena::ObjectId;
 use super::ipc::{carried_endpoints, endpoints, free_slots, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
-use crate::ipc::{self, Interest, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
+use crate::ipc::{self, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
 use crate::objects::wait::{CallError, NEVER};
 use crate::objects::{
-    self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, drop_reference,
+    self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, conditions::changed,
+    drop_reference,
 };
 use crate::process;
 
@@ -282,7 +284,7 @@ fn send_round(
     let length = payload.len();
 
     move_or_copy(
-        (round.arena, round.handles),
+        (round.arena, round.handles, caller),
         requests,
         (&transfers, effects),
     );
@@ -373,7 +375,7 @@ pub(super) fn enqueue(arena: &mut ObjectArena, peer: ObjectId, message: NativeMe
         panic!("validated message destination changed kind");
     };
     queue.push_back(message);
-    destination.wake(Interest::Message);
+    changed(arena, peer, Conditions::READABLE);
 }
 
 fn mark_carried(arena: &mut ObjectArena, destination: ObjectId, carried: &[Transfer]) {
@@ -582,9 +584,9 @@ pub(super) fn copied_ids<'a>(
 }
 
 /// This is the send's commit. All references and slots have already been
-/// checked or reserved. A move keeps its original reference.
+/// checked or reserved. A move keeps its original reference. `owner` has the table.
 pub(super) fn move_or_copy(
-    (arena, handles): (&mut ObjectArena, &mut ProcessHandles),
+    (arena, handles, owner): (&mut ObjectArena, &mut ProcessHandles, ObjectId),
     requests: &[Request],
     (transfers, effects): (&Transfers, &mut SendEffects),
 ) {
@@ -599,7 +601,7 @@ pub(super) fn move_or_copy(
             let Some(handle) = source.handle else {
                 panic!("unresolved move source")
             };
-            if handles.close(handle).is_err() {
+            if objects::take_handle(arena, handles, (handle, Some(owner))).is_err() {
                 panic!("validated move source disappeared");
             }
             let lost = source.held.difference(transfer.rights);
@@ -698,7 +700,8 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError
             panic!("validated receive message disappeared");
         };
         end.remove_holds(carried);
-        end.wake(Interest::Room);
+        let sender = end.peer();
+        changed(round.arena, sender, Conditions::WRITABLE);
         for transfer in endpoints(message.handles()) {
             if let Some(end) = ipc::endpoint_mut(round.arena, transfer.id) {
                 end.leave_queue();
@@ -749,7 +752,8 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
             | Object::Memory(_)
             | Object::File(_)
             | Object::Directory(_)
-            | Object::NetDevice
+            | Object::NetDevice(_)
+            | Object::WaitSet(_)
             | Object::DevicesRoot
             | Object::Device(_) => {}
         }

@@ -25,6 +25,7 @@ handle-table = { path = "handle-table" }
 object-arena = { path = "object-arena" }
 message-queue = { path = "message-queue" }
 mapping-table = { path = "mapping-table" }
+wait-set = { path = "wait-set" }
 cmos-rtc = { path = "cmos-rtc" }
 pci = { path = "../system/device-manager/pci" }
 virtio-blk = { path = "../drivers/storage/virtio-blk" }
@@ -127,6 +128,7 @@ test-udev-reset = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-udev-negative = ["thread-hooks", "proxy-siblings", "device-hooks"]
 test-futex = ["thread-hooks", "proxy-siblings"]
 test-smp-lock = ["thread-hooks"]
+test-waitset = ["thread-hooks", "proxy-siblings"]
 test-delegate-end = ["thread-hooks", "proxy-siblings"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).

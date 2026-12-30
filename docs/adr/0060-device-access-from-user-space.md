@@ -284,7 +284,7 @@ one owner, and needs its route from the firmware's AML. Neither is built.
 gets its turn at the next tick, 10 ms at most for each busy thread before it. An idle machine wakes
 at once.
 
-One interrupt has one waiting thread until wait sets exist. A second one gets `Busy`.
+One interrupt has one waiting thread until interrupts can be in wait sets. A second one gets `Busy`.
 
 ### Vectors
 

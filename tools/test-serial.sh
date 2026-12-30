@@ -115,6 +115,7 @@ readonly x86_session_table=(
     'thread-program|self|batch|-|fat|-|an ordinary program runs closures as threads, joins them, and fails to start them'
     'tls|self|batch|-|fat|-|programs have thread-local variables in each thread, with alignments up to a page'
     'futex|self|batch|-|fat|-|threads wait for a word in memory, alone and through a shared object, and no wake is lost'
+    'waitset|self|batch|peer|fat|-|one wait for many channels, processes, threads, and the network device, and their entries go with their handles'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1400,8 +1401,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.12, this kernel has 1\.11$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.11$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.13, this kernel has 1\.12$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.12$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1461,7 +1462,7 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex)
+        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex | waitset)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=135 ;;
@@ -1474,12 +1475,13 @@ check_case() {
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
                 futex) stop_checks=283 ;;
+                waitset) stop_checks=184 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"
             expect_lines "^test $session: $stop_checks checks passed\$" 1
             expect_lines 'KERNEL PANIC' 0
-            if [[ "$session" == stop ]]; then
+            if [[ "$session" == stop || "$session" == waitset ]]; then
                 expect_peer_lines 'quit' 1
                 expect_clean_peer
             fi
@@ -1806,8 +1808,8 @@ check_case() {
             ;;
         udev-negative)
             expect_status "$status_success"
-            expect_lines '^udev-negative: .* ok$' 50
-            expect_lines '^test udev-negative: 50 checks passed$' 1
+            expect_lines '^udev-negative: .* ok$' 51
+            expect_lines '^test udev-negative: 51 checks passed$' 1
             # A refused call does not log an assignment.
             expect_lines '^devices: PCI .* is assigned and trusted$' 6
             ;;

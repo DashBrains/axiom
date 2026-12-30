@@ -65,7 +65,8 @@ mod clock;
     feature = "test-threads",
     feature = "test-udev-negative",
     feature = "test-udev-reset",
-    feature = "test-user-copy"
+    feature = "test-user-copy",
+    feature = "test-waitset"
 ))]
 mod deadlines;
 #[cfg(feature = "test-delegate-end")]
@@ -112,7 +113,8 @@ mod ipc;
     feature = "test-futex",
     feature = "test-mem-program",
     feature = "test-thread-program",
-    feature = "test-tls"
+    feature = "test-tls",
+    feature = "test-waitset"
 ))]
 mod job_program;
 #[cfg(feature = "test-last-close")]
@@ -151,7 +153,8 @@ mod memory;
     feature = "test-msg-negative",
     feature = "test-msg-call",
     feature = "test-shm-negative",
-    feature = "test-threads"
+    feature = "test-threads",
+    feature = "test-waitset"
 ))]
 mod msg;
 #[cfg(feature = "test-msg-call")]
@@ -177,7 +180,8 @@ mod process;
 #[cfg(any(
     feature = "test-delegate-end",
     feature = "test-last-close",
-    feature = "test-stop"
+    feature = "test-stop",
+    feature = "test-waitset"
 ))]
 mod processes;
 #[cfg(any(
@@ -256,6 +260,8 @@ mod user;
 pub(crate) mod user_copy;
 #[cfg(feature = "test-user-negative")]
 mod user_negative;
+#[cfg(feature = "test-waitset")]
+pub(crate) mod waitset;
 
 use crate::arch;
 #[cfg(feature = "test-breakpoint")]
@@ -433,6 +439,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-thread-program") as usize
     + cfg!(feature = "test-tls") as usize
     + cfg!(feature = "test-futex") as usize
+    + cfg!(feature = "test-waitset") as usize
     + cfg!(feature = "test-smp-lock") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -582,6 +589,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     tls::run();
     #[cfg(feature = "test-futex")]
     futex::run();
+    #[cfg(feature = "test-waitset")]
+    waitset::run();
     #[cfg(feature = "test-smp-lock")]
     smp_lock::run();
 

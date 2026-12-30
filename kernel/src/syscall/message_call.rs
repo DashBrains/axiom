@@ -295,7 +295,7 @@ fn request_round(
     thread_object.call = Some(owner);
 
     move_or_copy(
-        (round.arena, round.handles),
+        (round.arena, round.handles, caller),
         input.requests,
         (&transfers, effects),
     );

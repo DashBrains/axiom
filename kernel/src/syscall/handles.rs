@@ -5,14 +5,15 @@ use object_arena::ObjectId;
 
 use super::{check_rights, user_handle, with_own_handles};
 use crate::objects::wait::{self, CallError};
-use crate::objects::{self, arena_error, undo_insert};
+use crate::objects::{self, Ending, arena_error, undo_insert, wait_set};
 use crate::{ipc, process};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
 /// reference. The calls of the process that wait check their handles again.
 ///
 /// If it was the last handle to a process, that process is killed, and the call
-/// returns when it is gone, with every process whose last handle went with it.
+/// returns when it is gone, with every process whose last handle went with it. If
+/// it was the last handle to a wait set, no object has an entry of it any more.
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     let handle = user_handle(handle)?;
     let released = with_own_handles(process, |arena, handles| {
@@ -24,7 +25,8 @@ pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), CallError> {
     crate::tests::hooks::after_round();
 
     match released.finish() {
-        Some(ending) => wait::until_gone(ending),
+        Some(Ending::Process(ending)) => wait::until_gone(ending),
+        Some(Ending::WaitSet) => wait_set::finish_closed(),
         None => Ok(()),
     }
 }
