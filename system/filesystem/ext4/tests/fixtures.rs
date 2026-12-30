@@ -23,6 +23,7 @@ const FIXTURES: &[(&str, u64)] = &[
     ("uninit-1k", 24),
     ("odd-4k", 8),
     ("dirty-4k", 8),
+    ("journal-v3-1k", 8),
     ("sb-bigalloc", 0),
     ("sb-meta_bg", 0),
     ("sb-mmp", 0),

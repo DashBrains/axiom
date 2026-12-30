@@ -11,7 +11,7 @@ const CRC32C: Crc<u32> = Crc::<u32>::new(&Algorithm {
     ..CRC_32_ISCSI
 });
 
-fn crc32c<const N: usize>(initial: u32, pieces: [&[u8]; N]) -> u32 {
+pub(crate) fn crc32c<const N: usize>(initial: u32, pieces: [&[u8]; N]) -> u32 {
     // crc takes the initial value before reflecting it. The ext4 seed is
     // already in reflected register order.
     let mut digest = CRC32C.digest_with_initial(initial.reverse_bits());
@@ -98,6 +98,14 @@ impl InodeSeed {
         let suffix = rest.get(2..)?;
 
         Some(crc32c(self.0, [prefix, &[0; 2], middle, &[0; 2], suffix]))
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the private recovery planner")
+    )]
+    pub(crate) fn orphan_block(self, block: u64, entries: &[u8]) -> u32 {
+        crc32c(self.0, [&block.to_le_bytes(), entries])
     }
 
     /// Checksums the bytes before the tail of an extent or directory leaf block.

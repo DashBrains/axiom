@@ -601,8 +601,8 @@ Evidence from 2026-12-29, on arm64 macOS with Docker. No Axiom code exists yet.
 - A trial script written from the documents read images with 1, 2, and 4 KiB blocks, both seeds, and
   both index levels. Every checksum in the table matched, and the scan found every name.
 - All fixtures except the dirty one and the single superblocks passed `e2fsck -fn` with status 0.
-- `e2fsck` accepts the created profile, a value of 0 bytes, a 5 GiB file without `large_file`, and a
-  descriptor size of 64 without `64bit`.
+- `e2fsck` accepts the created profile, an attribute value of 0 bytes, and a descriptor size of
+  64 without `64bit`. It reports a regular file of 2 GiB or more without `large_file`.
 - The same `mke2fs` command gives other images on arm64 and x86-64, because the sign of the name
   hash differs. So the fixtures use one architecture.
 

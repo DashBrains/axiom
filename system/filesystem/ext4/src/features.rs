@@ -24,6 +24,7 @@ pub(crate) const SPARSE_SUPER2: u32 = 0x200;
 pub(crate) const ORPHAN_FILE: u32 = 0x1000;
 pub(crate) const SPARSE_SUPER: u32 = 0x1;
 pub(crate) const HUGE_FILE: u32 = 0x8;
+const LARGE_FILE: u32 = 0x2;
 pub(crate) const DIR_NLINK: u32 = 0x20;
 pub(crate) const QUOTA: u32 = 0x100;
 pub(crate) const PROJECT: u32 = 0x2000;
@@ -84,4 +85,20 @@ impl FeatureWords {
 
         Ok(())
     }
+}
+
+pub(crate) fn writable(features: FeatureWords) -> bool {
+    const COMPATIBLE: u32 = HAS_JOURNAL | 0x1 | 0x8 | 0x10 | 0x20 | 0x800 | ORPHAN_FILE;
+    const INCOMPATIBLE: u32 = SUPPORTED_INCOMPATIBLE;
+    const REQUIRED_RO: u32 = LARGE_FILE | HUGE_FILE | EXTRA_ISIZE | METADATA_CSUM;
+    const READ_ONLY: u32 = REQUIRED_RO | SPARSE_SUPER | DIR_NLINK | ORPHAN_PRESENT;
+
+    features.compatible & HAS_JOURNAL != 0
+        && features.compatible & !COMPATIBLE == 0
+        && features.incompatible & (REQUIRED | BIT64) == REQUIRED | BIT64
+        && features.incompatible & !INCOMPATIBLE == 0
+        && features.read_only_compatible & REQUIRED_RO == REQUIRED_RO
+        && features.read_only_compatible & !READ_ONLY == 0
+        && (features.read_only_compatible & ORPHAN_PRESENT == 0
+            || features.compatible & ORPHAN_FILE != 0)
 }

@@ -23,8 +23,8 @@ E2FSPROGS_FAKE_TIME=1704067200 mke2fs -q -F -t ext4 \
     -U aaaa1111-bbbb-2222-cccc-3333dddd4444
 ```
 
-`make.sh` then runs a fixed list of `debugfs` commands for the content. All volumes except the dirty
-one and the `sb-` files pass `e2fsck -fn` with status 0.
+`make.sh` then runs a fixed list of `debugfs` commands for the content. All volumes except the two with pending journal
+transactions and the `sb-` files pass `e2fsck -fn` with status 0.
 
 | Volume | Size and options | Content | SHA-256 of the `.sparse` file |
 | --- | --- | --- | --- |
@@ -38,6 +38,7 @@ one and the `sb-` files pass `e2fsck -fn` with status 0.
 | `uninit-1k` | `24M`, `-b 1024 -I 256 -O ^metadata_csum,uninit_bg` | CRC16 descriptors in three groups | `6db8367a5a40e2eb516a461710cc1fcac3962168d3648f2f11dae83d29ca6142` |
 | `odd-4k` | `8M`, `-b 4096 -I 256 -O verity` | A file with the verity flag and a block-mapped file | `8fc74d393acbffd4116e9143068336461bf2d38a6ef84edf1a8f26d03e2435be` |
 | `dirty-4k` | `8M`, `-b 4096 -I 256` | `needs_recovery`, with one committed block in the journal | `5d7c389ae5875e6b0fe68f63a545ccb4c2d17c8e0873a6c49170a9af80459dec` |
+| `journal-v3-1k` | `8M`, `-b 1024 -I 256` | A pending checksum-v3 transaction from `debugfs`. The fixture recipe uses `e2fsck` to replay a copy and compares the resulting file bytes. | `e56a4e6f8015ff2a58426666a1aec3a0925a4158f1faf67b027c0dd33b302521` |
 | `sb-bigalloc` | `16M`, `-b 4096 -I 256 -O bigalloc` | First 4 KiB. The feature is refused. | `9c58e31f937aee1c048975c9e84ae6f75000fff779ca6062816ef3d8ee4dd36c` |
 | `sb-meta_bg` | `16M`, `-b 4096 -I 256 -O meta_bg,^resize_inode` | First 4 KiB. The feature is refused. | `af0de8e3b837eb622d78f1480e7244f091af80059aab1e77560663eb39d078ad` |
 | `sb-mmp` | `16M`, `-b 4096 -I 256 -O mmp` | First 4 KiB. The feature is refused. | `7cc5ecaddbf2cf204812b1f45d0f069c5d46e1440672919263983d031e8a1629` |
@@ -58,3 +59,5 @@ the tools wrote.
   corrects its checksum.
 - `dirty-4k` has a commit block in its journal. Its seconds and nanoseconds, 12 bytes at `0x30`, get
   a fixed value. That journal has no checksums, and the reader does not open it.
+- `journal-v3-1k` gets the same commit time. The script checks the original commit checksum and
+  computes a new one over the normalized block.

@@ -762,6 +762,11 @@ on 20,000 damaged ones.
   works again and gives the same result. A failed read leaves its cache slot
   empty. An inode or a position of another mount is `WrongVolume`.
 
+The private ext4 recovery planner checks committed images before returning any
+of them. It protects inode 8 and the addresses needed to find the journal. Its
+overlay validates the primary superblock, group descriptors, and orphan file in
+the state that replay would leave them.
+
 ## Channels
 
 Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
