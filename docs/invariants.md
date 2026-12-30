@@ -708,6 +708,33 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   the kernel shell's `reboot` flush the device and set the clean flag.
   Nothing else is promised durable after `write` returns.
 
+## Reading ext4
+
+Established with ADR 0056. No service uses the library yet. The `ext4` host
+tests check these rules on generated volumes, on volumes from e2fsprogs, and
+on 20,000 damaged ones.
+
+- **V16. Nothing on an ext4 volume is trusted.** Every field is checked
+  before it becomes a block number, an index, or a length. A volume with
+  metadata checksums has each one checked before the block is used. A cached
+  block skips only the checksum, and only for the kind and owner for which it
+  passed. It is parsed again at each use. A failed read, an eviction, or
+  another kind or owner checks again.
+- **V17. Damage is an error.** An invalid volume gives a typed error. It
+  never causes a panic, a read outside the device, or content that breaks a
+  rule of the record. The record names the damage that the reader does not
+  detect.
+- **V18. Every call ends.** A call makes at most 64 metadata visits and
+  reads at most 64 blocks of file data. It starts a unit of work only if the
+  largest cost of the unit fits. A call that stops early returns a later
+  position or a short count. A unit that costs more than was reserved is a
+  broken invariant, which debug builds assert.
+- **V19. A mount uses fixed memory.** It allocates 68 KiB once, and the
+  allocation can fail. No later call allocates.
+- **V20. A failed call changes nothing.** After a device error the same call
+  works again and gives the same result. A failed read leaves its cache slot
+  empty. An inode or a position of another mount is `WrongVolume`.
+
 ## Channels
 
 Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The

@@ -65,7 +65,8 @@ Run `tools/ci.sh all` for each milestone. CI runs the same checks in
 Ubuntu 24.04 jobs, and a fourth job for the release cases:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
-  `shellcheck tools/*.sh`, `cargo metadata --no-deps`, and `cargo deny check`.
+  `shellcheck` on `tools/*.sh` and the ext4 fixture scripts,
+  `cargo metadata --no-deps`, and `cargo deny check`.
   It runs workspace Clippy with warnings denied for the normal image, each
   x86-64 kernel test feature, and all x86-64 cases together with
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
@@ -73,6 +74,14 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   runs `cargo test --workspace --exclude kernel` and the host tests of UART
   polling, APIC register validation, and timer calibration. It builds the
   release image and generates third-party notices against `about.toml`.
+- `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
+  compares generated ext4 images at 1, 2, and 4 KiB block sizes with
+  `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
+  rejects an image with a damaged superblock checksum and that the committed
+  volumes of the ext4 tests still have their recorded hashes. Linux requires
+  e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
+  Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
+  which read the committed volumes, without these tools.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
   `virtio-net` under Miri. The wrap tests use fewer requests there, and the
   simulated block disk is smaller.
@@ -330,6 +339,22 @@ These notes cover the implementation through 0.7.0. The
 
 ### Storage and devices
 
+- Run `tools/ext4-images.sh check` to compare all six ext4 image sets with
+  e2fsprogs. To keep a sparse image and its expected contents, run
+  `cargo run --locked -p mkext4 -- empty 4096 empty.img > empty.list` in
+  the workspace. The tool requires a new image path. The manifest writes
+  directory names and journal bytes in hexadecimal.
+- The volumes in `system/filesystem/ext4/tests/images/` come from e2fsprogs.
+  To add one, extend `tools/mkext4/fixtures/make.sh`, run
+  `tools/ext4-images.sh make NEW-DIRECTORY` with Docker, compare the result
+  with the committed files, and copy only the new ones. Then update
+  `size.index`, `SHA256SUMS`, and the README there. Never replace an old
+  volume to make a test pass.
+- `cargo test -p ext4 --test fuzz` damages ext4 volumes in memory. Every run
+  uses the same seed and 20,000 cases. A failure prints the seed and the
+  case. Set `AXIOM_EXT4_FUZZ_SEED` and `AXIOM_EXT4_FUZZ_CASES` for another
+  or a longer run, which must end before the watchdog's 120 seconds. Give
+  each fault that it finds a small test of its own in `mounted.rs`.
 - Inspect QEMU's `info pci` after OVMF assigns BARs. Keep driver logic in
   host-tested crates and simulate DMA by physical address. Test each
   acceptance and rejection. Put QEMU fault hooks behind the driver's
