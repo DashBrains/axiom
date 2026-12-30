@@ -42,6 +42,31 @@ pub(crate) enum Mistake {
     NoSuperblockChecksum,
     RetryFlush,
     IgnoreLostWrites,
+    UseDataBeforeCommit,
+    UseMetadataBeforeCheckpoint,
+    NoDescriptorChecksum,
+    NoBitmapChecksum,
+    NoNodeChecksum,
+    NoOrphanChecksum,
+    KeepGroupCount,
+    KeepDirectoryCount,
+    KeepInodeBlocks,
+    /// Frees an attribute block that other inodes use.
+    FreeSharedAttributes,
+    /// Gives a file that already waits another entry.
+    SecondOrphanEntry,
+    /// Removes the entry with the first step of a shortening.
+    OrphanLeavesEarly,
+    /// Frees all blocks of an extent that keeps some.
+    FreeKeptBlocks,
+    /// Leaves the old length in an extent that becomes shorter.
+    KeepExtentLength,
+    /// Marks the rest of an unwritten extent as written.
+    ForgetUnwritten,
+    /// Frees the block that a new size ends in.
+    RoundSizeDown,
+    /// Marks the volume as clean at an unmount although files wait.
+    ClearFlagsWithOrphans,
 }
 
 #[cfg(not(test))]

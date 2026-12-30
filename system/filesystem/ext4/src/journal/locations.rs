@@ -8,7 +8,7 @@ use crate::disk_bytes::Bytes;
 use crate::extent::{ENTRY, ExtentRun, Source, index_entry, node_entries};
 use crate::features::FLEX_BG;
 use crate::geometry::Geometry;
-use crate::inode::{InodeContext, InodeLocation};
+use crate::inode::{InodeContext, InodeLocation, Names};
 use crate::superblock::CheckedSuperblock;
 use crate::{BlockRead, Corruption, Inode, InodeNumber, Kind};
 
@@ -22,7 +22,7 @@ pub(crate) struct Locations {
 }
 
 impl Locations {
-    pub(super) fn blocks(&self) -> u64 {
+    pub(crate) fn blocks(&self) -> u64 {
         self.blocks
     }
 
@@ -34,7 +34,7 @@ impl Locations {
         Some(run.physical.start + logical - run.logical.start)
     }
 
-    pub(super) fn intersects(&self, range: &Range<u64>) -> bool {
+    pub(crate) fn intersects(&self, range: &Range<u64>) -> bool {
         self.runs.iter().any(|run| overlaps(&run.physical, range))
             || self.nodes.iter().any(|block| range.contains(block))
     }
@@ -295,6 +295,7 @@ pub(super) fn read_inode(
             number: InodeNumber(number),
             location,
             sb,
+            names: Names::Required,
         },
     )
     .map_err(|_| invalid)
@@ -312,7 +313,8 @@ pub(super) fn inode_record<'a>(
     block.get(location.offset..location.offset + usize::from(geo.inode_size))
 }
 
-pub(super) fn descriptor_block(geo: &Geometry, group: u32) -> u64 {
+/// The block with the descriptor of this group.
+pub(crate) fn descriptor_block(geo: &Geometry, group: u32) -> u64 {
     geo.first_data_block
         + 1
         + u64::from(group) * u64::from(geo.descriptor_size) / u64::from(geo.block_size)

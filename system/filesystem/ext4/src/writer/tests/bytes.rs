@@ -16,9 +16,13 @@ const TABLE: [u32; 256] = {
     table
 };
 
+#[expect(
+    clippy::cast_lossless,
+    reason = "a call for each byte takes most of the time of a debug build"
+)]
 pub(super) fn crc(mut state: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        state = (state >> 8) ^ TABLE[usize::from(state.to_le_bytes()[0] ^ byte)];
+        state = (state >> 8) ^ TABLE[((state ^ byte as u32) & 0xff) as usize];
     }
 
     state

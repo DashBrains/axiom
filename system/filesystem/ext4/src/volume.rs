@@ -6,7 +6,7 @@ use crate::attribute::InlineVisit;
 use crate::cache::{Block, Budget, Cache, Kind as BlockKind, MOUNT_BYTES, Request, Slot};
 use crate::descriptor::{BitmapQuery, Descriptor, DescriptorContext};
 use crate::features::FLEX_BG;
-use crate::inode::{InodeContext, InodeLocation};
+use crate::inode::{InodeContext, InodeLocation, Names};
 use crate::superblock::{CheckedSuperblock, FIRST_READ_BYTES, MetadataChecksums, Superblock};
 use crate::{
     Corruption, DeviceError, Error, FeatureWords, Inode, InodeId, InodeNumber, Kind, MountError,
@@ -132,14 +132,28 @@ impl<D: BlockRead> Volume<D> {
     ///
     /// A missing or hidden inode, an I/O failure, or invalid metadata.
     pub fn inode(&mut self, number: InodeNumber) -> Result<Inode, Error> {
-        let mut budget = Budget::new();
-        let location = self.inode_location(number, &mut budget)?;
+        let named = InodeQuery {
+            number,
+            names: Names::Required,
+        };
+
+        self.query_inode(named, &mut Budget::new())
+    }
+
+    /// Reads an inode with at most four visits.
+    pub(crate) fn query_inode(
+        &mut self,
+        query: InodeQuery,
+        budget: &mut Budget,
+    ) -> Result<Inode, Error> {
+        let InodeQuery { number, names } = query;
+        let location = self.inode_location(number, budget)?;
         let slot = self.visit(
             Block {
                 physical: location.block,
                 kind: BlockKind::InodeTable,
             },
-            &mut budget,
+            budget,
         )?;
         let bytes = self
             .inode_bytes(slot, location)
@@ -151,16 +165,11 @@ impl<D: BlockRead> Volume<D> {
                 number,
                 location,
                 sb: &self.sb,
+                names,
             },
         )?;
         self.cache.confirm(slot);
-        self.read_access_lists(
-            &mut inode,
-            InlineVisit {
-                slot,
-                budget: &mut budget,
-            },
-        )?;
+        self.read_access_lists(&mut inode, InlineVisit { slot, budget })?;
 
         Ok(inode)
     }
@@ -231,7 +240,11 @@ impl<D: BlockRead> Volume<D> {
         })
     }
 
-    fn descriptor(&mut self, group: u32, budget: &mut Budget) -> Result<Descriptor, Error> {
+    pub(crate) fn descriptor(
+        &mut self,
+        group: u32,
+        budget: &mut Budget,
+    ) -> Result<Descriptor, Error> {
         let geometry = &self.sb.geometry;
         let descriptor_size = u64::from(geometry.descriptor_size);
         let offset = u64::from(group) * descriptor_size;
@@ -248,7 +261,16 @@ impl<D: BlockRead> Volume<D> {
             },
             budget,
         )?;
+
+        self.descriptor_in(slot, group)
+    }
+
+    /// Reads the descriptor of a group from the block that holds it.
+    pub(crate) fn descriptor_in(&mut self, slot: Slot, group: u32) -> Result<Descriptor, Error> {
         let geometry = &self.sb.geometry;
+        let offset = u64::from(group) * u64::from(geometry.descriptor_size);
+        let block_size = u64::from(geometry.block_size);
+        let block = geometry.first_data_block + 1 + offset / block_size;
         let start =
             usize::try_from(offset % block_size).map_err(|_| Corruption::Descriptor(block))?;
         let end = start + usize::from(geometry.descriptor_size);
@@ -299,6 +321,12 @@ impl<D: BlockRead> Volume<D> {
 
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InodeQuery {
+    pub(crate) number: InodeNumber,
+    pub(crate) names: Names,
 }
 
 /// A number that no earlier mount has.

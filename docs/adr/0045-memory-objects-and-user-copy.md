@@ -343,10 +343,9 @@ A call that waits for an event, such as a message, checks its output buffers for
 access before that wait. If the range of a buffer is changing, its access is not
 known yet, so the call waits for the end of the change first. A call that fails for
 another reason during the change, such as a passed deadline, reports that one.
-After the event it runs the loop again. If another
-thread took the message during a page wait, step 1 finds the queue as it now is
-and the call answers for that. The one call that has an effect before a wait is
-`channel_call`. [ADR 0046](0046-handles-and-messages.md) lists what it still checks
+After the event it runs the loop again. If another thread took the message during a
+page wait, step 1 finds the queue as it now is and the call answers for that. The
+one call that has an effect before a wait is `channel_call`. [ADR 0046](0046-handles-and-messages.md) lists what it still checks
 after its request is queued.
 
 These rules complete the steps.

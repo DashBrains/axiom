@@ -6,12 +6,22 @@ const SLOTS: usize = 16;
 const SLOT_BYTES: usize = 4096;
 pub(crate) const MOUNT_BYTES: usize = (SLOTS + 1) * SLOT_BYTES;
 const VISITS: u8 = 64;
+/// For one change of the writer.
+const CHANGE_VISITS: u8 = 192;
 
 pub(crate) struct Budget(u8);
 
 impl Budget {
     pub(crate) fn new() -> Self {
         Self(VISITS)
+    }
+
+    pub(crate) fn for_change() -> Self {
+        Self(CHANGE_VISITS)
+    }
+
+    pub(crate) fn with(visits: u8) -> Self {
+        Self(visits)
     }
 
     pub(crate) fn fits(&self, cost: u8) -> bool {
@@ -32,11 +42,13 @@ impl Budget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Descriptor,
+    BlockBitmap(u32),
     InodeBitmap(u32),
     InodeTable,
     Extent(InodeId),
     Directory(InodeId, u64),
     Attribute,
+    OrphanFile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

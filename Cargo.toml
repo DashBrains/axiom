@@ -113,6 +113,14 @@ missing_panics_doc = "warn"
 fallible_impl_from = "warn"
 large_stack_arrays = "warn"
 
+# The crash tests of ext4 recover many thousand volumes. This makes them about
+# five times as fast. Overflow checks and debug assertions stay on.
+[profile.dev.package.ext4]
+opt-level = 1
+
+[profile.dev.package.crc]
+opt-level = 1
+
 # Arithmetic overflow panics in release builds too: the user programs
 # (always release) and the `--release` kernel.
 [profile.release]

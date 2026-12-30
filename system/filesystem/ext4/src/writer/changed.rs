@@ -2,6 +2,7 @@
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::journal::{MAX_IMAGES, MAX_TRANSACTION_IMAGES, zeroed};
 
@@ -66,6 +67,11 @@ impl Changed {
             .or_else(|| self.find(block, |state| state != State::Operation))?;
 
         self.image(index)
+    }
+
+    /// True if one of these blocks has an image.
+    pub(super) fn holds(&self, blocks: &Range<u64>) -> bool {
+        self.position(|slot| blocks.contains(&slot.block)).is_some()
     }
 
     /// Adds a block to the operation. A block that is not there yet starts

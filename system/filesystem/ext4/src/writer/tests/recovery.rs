@@ -12,7 +12,7 @@ use super::audit::audit;
 use super::cuts::{self, Cut, Kind, Plan};
 use super::disk::{Event, Image, SECTOR};
 use super::journal::{self, Header, Number, Writer};
-use super::life::{Life, Trace};
+use super::life::{Life, Trace, is_scribble};
 use super::walk::{Layout, Tree, walk};
 
 /// Recovers the cuts of one trace.
@@ -34,6 +34,9 @@ pub(super) enum Depth {
     /// each one that starts with a torn superblock or that must renew the UUID. Old records go to the next
     /// place in the log of every fifth disk.
     Deep,
+    /// The same for every eightieth recovery, some with a torn superblock, and
+    /// every fortieth disk.
+    Sample,
     Flat,
 }
 
@@ -99,7 +102,7 @@ impl<'a> Checker<'a> {
         life.unmount()
             .map_err(|error| format!("unmount: {error:?}"))?;
         let after = life.drive.image();
-        self.unchanged_elsewhere(&after)?;
+        self.unchanged_elsewhere(image, &after)?;
         let layout = &self.layout;
         let key = after.fingerprint(|offset| layout.log_place(offset).is_none());
         let tree = if let Some(tree) = self.trees.get(&key) {
@@ -113,14 +116,18 @@ impl<'a> Checker<'a> {
             self.trees.insert(key, tree.clone());
             tree
         };
-        if self.depth == Depth::Deep {
-            let renews = journal::header(image, &self.layout).counter() >= 1 << 31;
-            if cut.torn || renews || self.counts.disks % 10 == 1 {
-                self.again(image, &tree)?;
-            }
-            if self.counts.disks % 5 == 2 {
-                self.old_records(cut, &tree)?;
-            }
+        let (cuts, torn, records) = match self.depth {
+            Depth::Deep => (10, 1, 5),
+            Depth::Sample => (80, 16, 40),
+            Depth::Flat => return Ok(tree),
+        };
+        let renews = journal::header(image, &self.layout).counter() >= 1 << 31;
+        let disks = self.counts.disks;
+        if (cut.torn && disks.is_multiple_of(torn)) || renews || disks % cuts == 1 {
+            self.again(image, &tree)?;
+        }
+        if disks % records == 2 {
+            self.old_records(cut, &tree)?;
         }
 
         Ok(tree)
@@ -129,6 +136,7 @@ impl<'a> Checker<'a> {
     /// Cuts the recovery and the first commit after it.
     fn again(&mut self, image: &Image, tree: &Rc<Tree>) -> Result<(), String> {
         let mut life = Life::with_tree(image.flatten(), (**tree).clone(), 11);
+        life.area = self.trace.area.clone();
         life.open().map_err(|error| format!("again: {error:?}"))?;
         let file = life.any_file();
         let fields = life.any_fields(file);
@@ -197,13 +205,23 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    /// Apart from the journal, only the superblock and used inode records can
-    /// differ from the start.
-    fn unchanged_elsewhere(&self, after: &Image) -> Result<(), String> {
+    /// Only the journal and the metadata of files can differ from the start, and
+    /// a recovery keeps what is written in freed blocks.
+    fn unchanged_elsewhere(&self, before: &Image, after: &Image) -> Result<(), String> {
         let layout = &self.layout;
-        let first = &self.trace.states[0];
+        let area = &self.trace.area;
         for (offset, bytes) in after.changes() {
-            if layout.log_place(offset).is_some() || (1024..2048).contains(&offset) {
+            let free = is_scribble(&before.bytes(offset, SECTOR));
+            if free && before.bytes(offset, SECTOR) != bytes {
+                return Err(format!("the recovery wrote to the freed bytes at {offset}"));
+            }
+            let descriptors = layout.descriptor_at(0)..layout.descriptor_at(layout.groups);
+            if free
+                || layout.log_place(offset).is_some()
+                || (1024..2048).contains(&offset)
+                || descriptors.contains(&offset)
+                || area.metadata.contains(&(offset / layout.block))
+            {
                 continue;
             }
             let old = self.trace.base.bytes(offset, SECTOR);
@@ -211,7 +229,7 @@ impl<'a> Checker<'a> {
                 let at = index * 256;
                 let used = layout
                     .in_inode_table(offset + at)
-                    .is_some_and(|number| first.nodes.contains_key(&number));
+                    .is_some_and(|number| area.inodes.contains(&number));
                 if !used && old[at..at + 256] != bytes[at..at + 256] {
                     return Err(format!("the bytes at {} changed", offset + at));
                 }

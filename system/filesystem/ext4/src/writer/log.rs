@@ -124,6 +124,11 @@ impl Log {
         })
     }
 
+    /// The blocks of the journal.
+    pub(super) fn locations(&self) -> &Locations {
+        &self.locations
+    }
+
     pub(super) fn id(&self) -> LogId {
         self.id
     }
