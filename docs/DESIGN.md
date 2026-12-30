@@ -1103,8 +1103,10 @@ A private writer follows [ADR 0058](adr/0058-ext4-writes-journal-and-durability.
 volume that is clean or that Axiom left behind, replays the journal, and takes over a clean volume
 of another system. It changes modes, owners, and times. A change goes to the journal first, and
 `sync` makes it durable. After a failed write or flush the volume stays readable and refuses every
-change until the next mount. The writer cannot create, write, or remove files yet, so no program can
-use it. FAT32 and exFAT serve removable drives and boot partitions.
+change until the next mount. It frees the blocks and the inode of a file without a name, and the
+blocks behind the end of a file that became shorter, in bounded steps. A mount finishes these steps
+after a power cut. The writer cannot create or write files or change directories yet, so no program
+can use it. FAT32 and exFAT serve removable drives and boot partitions.
 
 A native Axiom filesystem can come later. These are the foundational
 properties to consider:

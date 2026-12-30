@@ -1,14 +1,14 @@
-use alloc::vec::Vec;
-
-use crate::cache::{Block, Budget, Kind as BlockKind};
-use crate::inode::InodeContext;
-use crate::journal::GroupNumbers;
+use crate::cache::Budget;
+use crate::inode::Names;
+use crate::volume::InodeQuery;
 use crate::{Inode, InodeId, Timestamp, Volume};
 
 use super::device::{BlockWrite, Live};
+use super::edit::RecordEdit;
 use super::log::Log;
-use super::metadata::{check_time, record_mut};
-use super::superblock::Totals;
+use super::metadata::check_time;
+use super::orphans::Orphans;
+use super::space::Space;
 use super::{Cause, SetMetadata, WriteError};
 
 /// Names one file of one mount. Every call reads the inode again.
@@ -43,11 +43,20 @@ pub(crate) struct VolumeStats {
     pub(crate) free_inodes: u32,
 }
 
-/// What a sync would make durable.
+/// Whether work is left that needs another call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Progress {
+    More,
+    Done,
+}
+
+/// What a sync would make durable, and what an unmount would leave behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Waiting {
     /// Metadata blocks that no commit block in the log covers.
     pub(crate) changes: usize,
+    /// Files whose shortening or removal has not ended.
+    pub(crate) orphans: usize,
     pub(crate) frozen: Option<Cause>,
 }
 
@@ -56,7 +65,12 @@ pub(crate) struct Waiting {
 pub(crate) struct WritableVolume<D> {
     pub(super) reader: Volume<Live<D>>,
     pub(super) log: Log,
-    pub(super) groups: Vec<GroupNumbers>,
+    pub(super) space: Space,
+    pub(super) orphans: Orphans,
+    /// Groups in one flexible group.
+    pub(super) per_flex: u32,
+    /// The block with the pointers of the resize inode, or 0.
+    pub(super) resize: u64,
     pub(super) root: InodeId,
     /// The running transaction holds more than changed times.
     pub(super) data_waits: bool,
@@ -81,10 +95,16 @@ impl<D: BlockWrite> WritableVolume<D> {
         if file.mount != self.reader.mount {
             return Err(WriteError::WrongVolume);
         }
+        let number = file.id.number;
+        // Only a file that waits for its removal can be without a name.
+        let names = match self.orphans.get(number) {
+            Some(orphan) if orphan.is_nameless() => Names::Optional,
+            _ => Names::Required,
+        };
         let inode = self
             .reader
-            .inode(file.id.number)
-            .map_err(WriteError::from_inode_read)?;
+            .query_inode(InodeQuery { number, names }, &mut Budget::new())
+            .map_err(WriteError::from_read)?;
         if inode.id != file.id {
             return Err(WriteError::Stale);
         }
@@ -94,7 +114,7 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     pub(crate) fn stats(&self) -> VolumeStats {
         let geometry = &self.reader.sb.geometry;
-        let totals = self.totals();
+        let totals = self.space.totals();
 
         VolumeStats {
             block_size: geometry.block_size,
@@ -108,6 +128,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     pub(crate) fn waiting(&self) -> Waiting {
         Waiting {
             changes: self.reader.device.changed.running(),
+            orphans: self.orphans.len(),
             frozen: self.reader.device.io.frozen(),
         }
     }
@@ -150,32 +171,21 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(())
     }
 
-    /// The sums over all groups. The superblock on the disk can be wrong.
-    pub(super) fn totals(&self) -> Totals {
-        Totals {
-            free_blocks: self
-                .groups
-                .iter()
-                .map(|group| u64::from(group.free_blocks))
-                .sum(),
-            free_inodes: self.groups.iter().map(|group| group.free_inodes).sum(),
-        }
-    }
-
-    fn not_frozen(&self) -> Result<(), WriteError> {
+    pub(super) fn not_frozen(&self) -> Result<(), WriteError> {
         match self.reader.device.io.frozen() {
             Some(cause) => Err(WriteError::ReadOnly(cause)),
             None => Ok(()),
         }
     }
 
-    /// Gives one operation the blocks that it may change.
+    /// Gives one operation the blocks that it may change and the ranges that it
+    /// may free.
     pub(super) fn make_room(&mut self, now: Timestamp) -> Result<(), WriteError> {
         let changed = &self.reader.device.changed;
-        if !changed.transaction_has_room() || !changed.memory_has_room() {
+        if !changed.transaction_has_room() || !changed.memory_has_room() || !self.space.has_room() {
             self.commit(now)?;
         }
-        if !self.reader.device.changed.memory_has_room() {
+        if !self.reader.device.changed.memory_has_room() || !self.space.has_room() {
             self.checkpoint()?;
         }
         if self.log.worn() {
@@ -188,48 +198,13 @@ impl<D: BlockWrite> WritableVolume<D> {
     pub(super) fn change_inode(&mut self, change: &SetMetadata) -> Result<Inode, WriteError> {
         let inode = self.inode(change.file)?;
         change.allowed(&inode)?;
+        self.reader.edit_inode(RecordEdit {
+            inode: &inode,
+            apply: |record: &mut [u8]| change.apply(record),
+            budget: &mut Budget::new(),
+        })?;
 
-        let location = inode.location;
-        let slot = self
-            .reader
-            .visit(
-                Block {
-                    physical: location.block,
-                    kind: BlockKind::InodeTable,
-                },
-                &mut Budget::new(),
-            )
-            .map_err(WriteError::from_inode_read)?;
-        let Volume {
-            cache,
-            device,
-            sb,
-            mount,
-        } = &mut self.reader;
-        let geometry = &sb.geometry;
-        let current = cache
-            .bytes(slot, geometry.block_bytes())
-            .map_err(WriteError::from_inode_read)?;
-        let block = device.changed.change(location.block, current)?;
-        let damaged = WriteError::Corrupted(inode.corrupt());
-        let record = record_mut(block, location, geometry.inode_size).ok_or(damaged)?;
-        change.apply(record, &inode).ok_or(damaged)?;
-        let mut new = Inode::parse(
-            record,
-            InodeContext {
-                mount: *mount,
-                number: inode.id.number,
-                location,
-                sb,
-            },
-        )
-        .map_err(WriteError::from_inode_read)?;
-        // Every later read must see the change.
-        cache.forget(location.block);
-        new.metadata.access_list = inode.metadata.access_list;
-        new.metadata.default_access_list = inode.metadata.default_access_list;
-
-        Ok(new)
+        self.inode(change.file)
     }
 
     /// Adds the operation to the transaction, or drops it.
@@ -241,6 +216,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         match result {
             Ok(value) => {
                 self.reader.device.changed.join();
+                self.space.join();
+                self.orphans.join();
                 Ok(value)
             }
             Err(error) => {
@@ -257,5 +234,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     fn drop_operation(&mut self) {
         let Volume { cache, device, .. } = &mut self.reader;
         device.changed.drop_operation(|block| cache.forget(block));
+        self.space.drop_operation();
+        self.orphans.drop_operation();
     }
 }

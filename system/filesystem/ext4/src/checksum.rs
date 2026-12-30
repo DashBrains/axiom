@@ -57,6 +57,11 @@ impl MetadataSeed {
         crc32c(self.0, [bytes])
     }
 
+    /// Checksums the bits of a full group. The caller omits block padding.
+    pub(crate) fn block_bitmap(self, bytes: &[u8]) -> u32 {
+        crc32c(self.0, [bytes])
+    }
+
     /// Derives the seed for a particular inode and its metadata blocks.
     pub fn inode(self, number: u32, generation: u32) -> InodeSeed {
         InodeSeed(crc32c(

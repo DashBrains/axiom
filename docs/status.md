@@ -1,5 +1,98 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 3
+
+Complete. The private writer in the `ext4` crate frees blocks, tree nodes,
+attribute blocks and inodes. A file that loses its last name, or that becomes
+shorter, gets an entry on the disk in the same transaction. Its blocks are then
+freed from the end, in steps with fixed limits. A mount finishes every entry
+that a power cut left, and is ready only after that. Both forms work, the list
+in the inodes and the orphan file. The writer still has no call that removes a
+name or sets a size, so tests change the directory or start the shortening. No
+program can use the writer.
+
+The tests cut the power at every write and flush of 15 runs on four volumes,
+which gave 11,466 different disks. They cover files without a name, files with a
+name, and both at once, trees of depth 0 to 3, holes, unwritten extents, and
+attribute blocks with one and more users. Files become shorter inside an extent
+of several blocks, also over the border of two groups and behind 4 GiB. 160 of
+the recoveries were cut again, which gave 18,882 more disks. Each request of a
+release, a shortening and a cleanup also fails once, in three ways, which gave
+4,555 disks.
+
+A random test plants 96 files with extents of 1 to 70 blocks and trees of depth
+0 to 5. 220 extents lie over the border of two groups. Of 240 shortenings to any
+byte, 197 end inside an extent, and 73 of them inside one over a border. This
+gave 24,870 more disks. One longer run outside the suite, with 2,400 files, gave
+644,342 disks, and all were legal.
+
+The model writes new bytes to every freed block that the writer calls usable, so
+a block that is used too early shows as damage.
+
+- `system/filesystem/ext4/src/writer/` has six new files. `space.rs` keeps the
+  numbers per group and the ranges that wait. `edit.rs` changes one block or
+  record. `free.rs` checks and frees blocks, inodes and attribute blocks.
+  `tree.rs` cuts the end of an extent tree. `orphans.rs` keeps the entries, and
+  `shorten.rs` has the steps. `opening.rs`, `life.rs` and `volume.rs` use them.
+- The recovery planner returns the orphan entries instead of refusing them.
+  `inode.rs` can read an inode without links if the caller asks for it.
+- `src/mistake.rs` names 44 mistakes. The 17 new ones are a block that is used
+  too early, a missing checksum or counter, a second entry, an entry that goes
+  too early, flags that an unmount clears too early, and a wrong end of the last
+  extent in four ways.
+- `src/writer/tests/orphans.rs`, `random.rs`, `places.rs` and `damage.rs` are
+  new. The other test files learned to plant files with a given tree and to
+  count the users of attribute blocks.
+- `tools/mkext4/fixtures/crash.pl` gives the new disks to `e2fsck`. With a file
+  that waits to be shortened, `debugfs` replays the journal instead. A line of
+  output passes only with a cause in the entries on the disk, and with the right
+  numbers.
+- ADR 0058 and the architecture, design, development and invariant documents
+  describe the change. Invariants V27 to V29 are new, and V25 and V26 changed.
+- `Cargo.toml` compiles the `ext4` and `crc` crates at level 1 in debug builds.
+  Overflow checks and debug assertions stay on. The tests of the library take 14
+  seconds with four threads.
+- No dependency was added.
+
+Decisions:
+
+- The entries and inodes of all files that wait are checked before the first
+  write of a mount, with what the root of each tree shows alone. Damage in
+  other nodes, in bitmaps or in attribute blocks appears only during the
+  cleanup, and so does a root that names a block of fixed metadata. The finished
+  steps stay then, the volume gets the mark for errors, and the mount fails.
+- No step writes a block that it also frees. On a damaged volume a file can name
+  one block as a tree node and as data.
+- `release` takes the time of the call, because a commit block has a time.
+- `unmount` reports how many files still wait. Such a volume stays in use, and
+  the next mount for writing finishes it.
+- `e2fsck` 1.47.0 damages a file with tree nodes outside the inode when it
+  finishes its shortening. The same happens on a volume that only `mke2fs` and
+  `debugfs` wrote. Mount such a volume with Axiom first.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 249 tests, 160 of them in the
+  library of `ext4`.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy -p ext4 -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `perl -c tools/mkext4/fixtures/crash.pl` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` or
+  `debugfs` got 9,967 disks of the crash tests.
+- Each of 78 checks of the new code was removed or changed once in a copy. A
+  test failed for 72 of them. The other six change no guarantee, because an earlier read
+  or parser makes the same check.
+
+Known limits: `e2fsck` cannot check its own cleanup of a shortened file, because of the fault
+above. A shortening leaves old bytes behind the new end in the last block, and
+how Linux grows such a file is not tested. No disk went through a Linux mount,
+and no real drive lost power. Hosted CI remains pending. The next step, allocation and writing files, is not
+started.
+
 ## M35 messages, step 3
 
 Complete. The boot counting and network services use the provisional

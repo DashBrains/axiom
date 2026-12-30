@@ -11,7 +11,7 @@ use crate::{BlockRead, Corruption};
 use super::locations::{
     GroupDescriptor, GroupNumbers, Groups, Locations, descriptor_block, inode_record, inode_visible,
 };
-use super::orphans::CheckedOrphans;
+use super::orphans::OrphanPlaces;
 use super::scan::{Images, Overlay};
 use super::{JOURNAL_INODE, Refusal, SuperblockState, VISITS, read_block};
 
@@ -25,13 +25,13 @@ pub(super) enum RecoveryFlags {
 #[derive(Clone, Copy)]
 pub(super) struct Outcome {
     pub(super) flags: RecoveryFlags,
-    /// True if an entry of either form waits.
-    pub(super) orphans: bool,
+    /// The first inode of the orphan list, or 0.
+    pub(super) first_orphan: u32,
 }
 
 pub(super) struct AfterReplay {
     pub(super) outcome: Outcome,
-    pub(super) orphan_file: Option<Locations>,
+    pub(super) orphan_file: Option<OrphanPlaces>,
 }
 
 pub(super) struct Protected<'a> {
@@ -112,39 +112,38 @@ impl Protected<'_> {
             return Err(Refusal::Corrupted);
         }
 
-        let orphans = image.le32::<0xe8>() != 0;
+        let first_orphan = image.le32::<0xe8>();
         let flags = if needs_recovery || orphan_present {
             RecoveryFlags::Set
         } else {
-            if state & 1 == 0 || orphans {
+            if state & 1 == 0 || first_orphan != 0 {
                 return Err(Refusal::Corrupted);
             }
             RecoveryFlags::Clear
         };
-        let outcome = Outcome { flags, orphans };
+        let outcome = Outcome {
+            flags,
+            first_orphan,
+        };
         let number = image.le32::<0x280>();
 
         Ok((outcome, has_orphan_file.then_some(number)))
     }
 
-    /// Adds what the orphan file holds to the outcome.
+    /// Adds the orphan file. Clear flags say that it has no entry.
     pub(super) fn with_orphan_file(
         &self,
         outcome: Outcome,
-        file: CheckedOrphans,
+        file: OrphanPlaces,
     ) -> Result<AfterReplay, Refusal> {
-        let CheckedOrphans { locations, entries } = file;
-        let left_behind = entries && outcome.flags == RecoveryFlags::Clear;
-        if left_behind || locations.overlaps(self.locations) {
+        let left_behind = !file.entries.is_empty() && outcome.flags == RecoveryFlags::Clear;
+        if left_behind || file.locations.overlaps(self.locations) {
             return Err(Refusal::Corrupted);
         }
 
         Ok(AfterReplay {
-            outcome: Outcome {
-                orphans: outcome.orphans || entries,
-                ..outcome
-            },
-            orphan_file: Some(locations),
+            outcome,
+            orphan_file: Some(file),
         })
     }
 
@@ -181,7 +180,7 @@ impl Protected<'_> {
             }
             outside_descriptor(self.locations, geo, &descriptor)?;
             if let Some(orphan) = &after.orphan_file {
-                outside_descriptor(orphan, geo, &descriptor)?;
+                outside_descriptor(&orphan.locations, geo, &descriptor)?;
             }
             numbers.push(descriptor.numbers);
         }

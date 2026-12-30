@@ -17,7 +17,9 @@ pub(crate) struct Descriptor {
     pub(crate) inode_table: u64,
     pub(crate) unused: u32,
     pub(crate) inode_uninitialized: bool,
+    pub(crate) block_uninitialized: bool,
     bitmap_checksum: u32,
+    pub(crate) block_bitmap_checksum: u32,
 }
 
 pub(crate) struct DescriptorContext<'a> {
@@ -78,15 +80,18 @@ impl Descriptor {
             return Err(invalid.into());
         }
         let bitmap_checksum = halves(fields, 0x1a, wide.then_some(0x3a)).ok_or(invalid)?;
-        let inode_uninitialized = fields.u16(0x12).ok_or(invalid)? & 1 != 0;
+        let block_bitmap_checksum = halves(fields, 0x18, wide.then_some(0x38)).ok_or(invalid)?;
+        let flags = fields.u16(0x12).ok_or(invalid)?;
 
         Ok(Self {
             block_bitmap,
             inode_bitmap,
             inode_table,
             unused,
-            inode_uninitialized,
+            inode_uninitialized: flags & 1 != 0,
+            block_uninitialized: flags & 2 != 0,
             bitmap_checksum,
+            block_bitmap_checksum,
         })
     }
 

@@ -1,5 +1,6 @@
 //! Reads the orphan file in bounded steps.
 
+use alloc::vec::Vec;
 use core::mem;
 
 use crate::checksum::InodeSeed;
@@ -10,15 +11,18 @@ use crate::{BlockRead, Corruption};
 use super::locations::{
     ExtentFile, Groups, InodeRecord, Locations, TreeRead, TreeWalk, descriptor_block, read_inode,
 };
-use super::{Refusal, VISITS, read_block};
+use super::{MAX_ORPHANS, Refusal, VISITS, read_block};
 
+/// Starts the tail of each block.
+pub(crate) const ORPHAN_MAGIC: u32 = 0x0b10_ca04;
 /// The largest orphan file.
 const MAX_BLOCKS: u16 = 512;
 
 pub(super) struct OrphanCheck {
     invalid: Refusal,
+    number: u32,
     seed: InodeSeed,
-    entries: bool,
+    entries: Vec<OrphanEntry>,
     stage: Stage,
 }
 
@@ -29,10 +33,20 @@ enum Stage {
 }
 
 /// An orphan file with a valid tree and valid blocks.
-pub(super) struct CheckedOrphans {
-    pub(super) locations: Locations,
-    /// True if any place has an entry.
-    pub(super) entries: bool,
+pub(crate) struct OrphanPlaces {
+    /// The inode of the file itself.
+    pub(crate) number: u32,
+    pub(crate) seed: InodeSeed,
+    pub(crate) locations: Locations,
+    /// The places in use, in rising order.
+    pub(crate) entries: Vec<OrphanEntry>,
+}
+
+/// One place of the orphan file that is in use.
+#[derive(Clone, Copy)]
+pub(crate) struct OrphanEntry {
+    pub(crate) place: u32,
+    pub(crate) inode: u32,
 }
 
 impl OrphanCheck {
@@ -90,10 +104,14 @@ impl OrphanCheck {
             },
         )?;
 
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(MAX_ORPHANS)?;
+
         Ok(Self {
             invalid,
+            number,
             seed: inode.seed.ok_or(invalid)?,
-            entries: false,
+            entries,
             stage: Stage::Tree(walk),
         })
     }
@@ -103,7 +121,7 @@ impl OrphanCheck {
     pub(super) fn advance(
         &mut self,
         read: TreeRead<'_, impl BlockRead>,
-    ) -> Result<Option<CheckedOrphans>, Refusal> {
+    ) -> Result<Option<OrphanPlaces>, Refusal> {
         let invalid = self.invalid;
         let (locations, next) = match &mut self.stage {
             Stage::Tree(walk) => {
@@ -126,21 +144,34 @@ impl OrphanCheck {
             let (places, tail) = block.split_at_checked(block.len() - 8).ok_or(invalid)?;
             let magic = Bytes(tail).u32(0);
             let checksum = Bytes(tail).u32(4);
-            if magic != Some(0x0b10_ca04)
+            if magic != Some(ORPHAN_MAGIC)
                 || checksum != Some(self.seed.orphan_block(physical, places))
             {
                 return Err(invalid);
             }
-            self.entries |= places.iter().any(|&byte| byte != 0);
+            let places = places.as_chunks::<4>().0;
+            let first = *next * u32::try_from(places.len()).map_err(|_| invalid)?;
+            for (place, inode) in (first..).zip(places) {
+                let inode = u32::from_le_bytes(*inode);
+                if inode == 0 {
+                    continue;
+                }
+                if self.entries.len() == MAX_ORPHANS {
+                    return Err(invalid);
+                }
+                self.entries.push(OrphanEntry { place, inode });
+            }
             *next += 1;
         }
         if *next < length {
             return Ok(None);
         }
 
-        Ok(Some(CheckedOrphans {
+        Ok(Some(OrphanPlaces {
+            number: self.number,
+            seed: self.seed,
             locations: mem::take(locations),
-            entries: self.entries,
+            entries: mem::take(&mut self.entries),
         }))
     }
 }

@@ -7,6 +7,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::bytes::{crc, le16, le32, split16};
 use super::disk::{Image, span};
@@ -40,6 +41,7 @@ pub(super) struct Layout {
     pub(super) inode_tables: Vec<usize>,
     pub(super) seed: u32,
     pub(super) orphan_file: Option<u32>,
+    pub(super) orphan_blocks: Vec<usize>,
     /// The physical place of each journal block.
     pub(super) journal: Vec<usize>,
     /// The logical place of each physical block that belongs to the journal.
@@ -69,18 +71,16 @@ impl Layout {
             inode_tables: Vec::new(),
             seed,
             orphan_file: (le32(&sb, 0x5c) & 0x1000 != 0).then(|| le32(&sb, 0x280)),
+            orphan_blocks: Vec::new(),
             journal: Vec::new(),
             places: vec![None; blocks],
         };
         layout.inode_tables = (0..layout.groups)
             .map(|group| le32(&layout.descriptor(image, group), 8) as usize)
             .collect();
-        let record = layout.record(image, JOURNAL);
-        let extents = layout
-            .extents(image, (JOURNAL, &record))
-            .unwrap_or_else(|error| panic!("journal: {error}"));
-        for (_, physical, length, _) in extents.runs {
-            layout.journal.extend(physical..physical + length);
+        layout.journal = layout.blocks_of(image, JOURNAL);
+        if let Some(number) = layout.orphan_file {
+            layout.orphan_blocks = layout.blocks_of(image, number);
         }
 
         for (logical, &physical) in layout.journal.iter().enumerate() {
@@ -88,6 +88,64 @@ impl Layout {
         }
 
         layout
+    }
+
+    /// The blocks of an inode without holes, in logical order.
+    pub(super) fn blocks_of(&self, image: &Image, number: u32) -> Vec<usize> {
+        let record = self.record(image, number);
+        let extents = self
+            .extents(image, (number, &record))
+            .unwrap_or_else(|error| panic!("inode {number}: {error}"));
+
+        extents
+            .runs
+            .into_iter()
+            .flat_map(|(_, physical, length, _)| physical..physical + length)
+            .collect()
+    }
+
+    /// The blocks of an inode, those of its extent tree, and its attributes.
+    pub(super) fn all_blocks_of(&self, image: &Image, number: u32) -> BTreeSet<usize> {
+        let record = self.record(image, number);
+        let mut blocks = BTreeSet::new();
+        if le32(&record, 0x20) & 0x80000 != 0 {
+            blocks.extend(self.blocks_of(image, number));
+            blocks.extend(self.extents(image, (number, &record)).unwrap().nodes);
+        }
+        let attributes = le32(&record, 0x68) as usize;
+        if attributes != 0 {
+            blocks.insert(attributes);
+        }
+
+        blocks
+    }
+
+    /// The inodes that wait, from the entries on the disk.
+    pub(super) fn orphans(&self, image: &Image) -> Vec<u32> {
+        if self.orphan_file.is_some() {
+            return self
+                .orphan_blocks
+                .iter()
+                .flat_map(|block| {
+                    let bytes = image.bytes(block * self.block, self.block);
+                    let entries: Vec<_> = (0..self.block / 4 - 2)
+                        .map(|place| le32(&bytes, place * 4))
+                        .collect();
+                    entries
+                })
+                .filter(|&inode| inode != 0)
+                .collect();
+        }
+
+        let mut orphans = Vec::new();
+        let mut next = le32(&image.bytes(1024, 1024), 0xe8);
+        while next != 0 {
+            assert!(!orphans.contains(&next), "inode {next} waits twice");
+            orphans.push(next);
+            next = le32(&self.record(image, next), 0x14);
+        }
+
+        orphans
     }
 
     /// The journal's block at this byte of the volume.
@@ -126,6 +184,10 @@ impl Layout {
         image.bytes(self.journal[logical] * self.block, self.block)
     }
 
+    pub(super) fn last_inode(&self) -> u32 {
+        u32::try_from(self.groups).unwrap() * self.inodes_per_group
+    }
+
     pub(super) fn group_length(&self, group: usize) -> usize {
         (self.blocks - self.first - group * self.per_group).min(self.per_group)
     }
@@ -162,6 +224,7 @@ impl Layout {
             .node(ExtentNode {
                 bytes: &record[0x28..0x64],
                 depth: None,
+                keys: 0..1 << 32,
             })
             .map_err(|error| format!("inode {number}: {error}"))?;
 
@@ -183,8 +246,11 @@ impl ExtentReader<'_> {
         let count = usize::from(le16(bytes, 2));
         let depth = le16(bytes, 6);
         ensure!(node.depth.is_none_or(|want| want == depth), "extent depth");
-        for entry in bytes[12..].as_chunks::<12>().0.iter().take(count) {
+        self.found.untidy |= count == 0 && (node.depth.is_some() || depth > 0);
+        let entries = &bytes[12..].as_chunks::<12>().0[..count];
+        for (index, entry) in entries.iter().enumerate() {
             let logical = le32(entry, 0) as usize;
+            self.found.untidy |= !node.keys.contains(&logical);
             if depth == 0 {
                 let raw = le16(entry, 4);
                 let unwritten = raw > 32768;
@@ -192,6 +258,7 @@ impl ExtentReader<'_> {
                 let physical = le32(entry, 8) as usize;
                 let end = self.found.runs.last().map_or(0, |run| run.0 + run.2);
                 ensure!(logical >= end, "extent order");
+                self.found.untidy |= logical + length > node.keys.end;
                 self.found.runs.push((logical, physical, length, unwritten));
                 continue;
             }
@@ -200,12 +267,14 @@ impl ExtentReader<'_> {
             let block = self.image.bytes(child * self.block, self.block);
             let tail = 12 + 12 * usize::from(le16(&block, 4));
             ensure!(
-                crc(self.seed, &block[..tail]) == le32(&block, tail),
+                self.image.crc(self.seed, span(child * self.block, tail)) == le32(&block, tail),
                 "extent block checksum"
             );
+            let next = entries.get(index + 1);
             self.node(ExtentNode {
                 bytes: &block,
                 depth: Some(depth - 1),
+                keys: logical..next.map_or(node.keys.end, |next| le32(next, 0) as usize),
             })?;
         }
 
@@ -216,6 +285,8 @@ impl ExtentReader<'_> {
 struct ExtentNode<'a> {
     bytes: &'a [u8],
     depth: Option<u16>,
+    /// The logical blocks that its entries may cover.
+    keys: Range<usize>,
 }
 
 /// Logical start, physical start, length, and whether it is unwritten.
@@ -225,6 +296,8 @@ type Run = (usize, usize, usize, bool);
 struct Extents {
     runs: Vec<Run>,
     nodes: Vec<usize>,
+    /// A node is empty, or an entry lies outside the keys of its parents.
+    untidy: bool,
 }
 
 /// One time as it lies on the disk: seconds and nanoseconds.
@@ -239,11 +312,16 @@ pub(super) struct Node {
     pub(super) accessed: Time,
     pub(super) changed: Time,
     pub(super) modified: Time,
-    /// All other bytes of the record.
-    rest: u32,
     pub(super) links: u16,
-    /// Data, link target, or directory blocks, and an attribute block.
-    content: u32,
+    pub(super) size: u64,
+    /// Each logical block that is not a hole, with the checksum of its bytes, or
+    /// `None` if it is unwritten. The names of a directory are in the tree.
+    pub(super) content: Vec<(usize, Option<u32>)>,
+    /// The attribute block without its count of users.
+    attributes: u32,
+    /// All other bytes of the record. The walk checks the root of an extent tree
+    /// and the number of blocks.
+    rest: u32,
 }
 
 /// The names and files of a volume.
@@ -258,32 +336,64 @@ pub(super) struct Walked {
     pub(super) tree: Tree,
     /// The owner of each block, or `None`.
     pub(super) owners: Vec<Option<u32>>,
+    /// Blocks that an operation can change in place, apart from inode tables,
+    /// descriptors, and the superblock.
+    pub(super) metadata: BTreeSet<usize>,
+    /// The number of directories in each group.
+    pub(super) directories: Vec<u32>,
     /// The recovery flag is set.
     pub(super) in_use: bool,
+}
+
+/// What a volume may still have to do.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    /// Files wait to be removed or shortened.
+    Waiting,
+    Finished,
 }
 
 /// Owns the blocks that belong to no inode.
 const FIXED: u32 = 0;
 
 pub(super) fn walk(image: &Image) -> Outcome<Walked> {
+    walk_with(image, State::Finished)
+}
+
+/// Finds every owner that a name leads to, but does not look at bitmaps, counts,
+/// and orphans.
+pub(super) fn walk_owners(image: &Image) -> Outcome<Walked> {
+    walk_with(image, State::Waiting)
+}
+
+fn walk_with(image: &Image, state: State) -> Outcome<Walked> {
     let layout = Layout::read(image);
     let mut walk = Walk {
         image,
         owners: vec![None; layout.blocks],
         layout: &layout,
+        finished: state == State::Finished,
         tree: Tree::default(),
         directories: BTreeSet::new(),
         links: BTreeMap::new(),
+        metadata: BTreeSet::new(),
+        attributes: BTreeMap::new(),
     };
     let in_use = walk.superblock()?;
     walk.fixed_blocks()?;
     walk.reserved_inodes()?;
     walk.files()?;
-    walk.groups()?;
+    if walk.finished {
+        walk.shared_attributes()?;
+        walk.groups()?;
+    }
+    let directories = (0..layout.groups).map(|group| walk.directories_in(group));
 
     Ok(Walked {
+        directories: directories.collect(),
         tree: walk.tree,
         owners: walk.owners,
+        metadata: walk.metadata,
         in_use,
     })
 }
@@ -291,11 +401,24 @@ pub(super) fn walk(image: &Image) -> Outcome<Walked> {
 struct Walk<'a> {
     image: &'a Image,
     layout: &'a Layout,
+    /// Free counts must be right, and no file may wait.
+    finished: bool,
     owners: Vec<Option<u32>>,
     tree: Tree,
     directories: BTreeSet<u32>,
     /// The names that lead to each inode.
     links: BTreeMap<u32, u16>,
+    metadata: BTreeSet<usize>,
+    /// The number of inodes that use each attribute block.
+    attributes: BTreeMap<usize, u32>,
+}
+
+/// What an inode holds.
+struct Content {
+    record: Vec<u8>,
+    runs: Vec<Run>,
+    blocks: Vec<(usize, Option<u32>)>,
+    attributes: u32,
 }
 
 impl Walk<'_> {
@@ -306,7 +429,7 @@ impl Walk<'_> {
             "superblock checksum"
         );
         ensure!(le16(&sb, 0x3a) == 1, "superblock state");
-        ensure!(le32(&sb, 0xe8) == 0, "orphan list");
+        ensure!(le32(&sb, 0xe8) == 0 || !self.finished, "orphan list");
         let in_use = le32(&sb, 0x60) & 4 != 0;
         let present = le32(&sb, 0x64) & 0x10000 != 0;
         ensure!(
@@ -346,8 +469,11 @@ impl Walk<'_> {
                 }
             }
             let raw = layout.descriptor(self.image, group);
-            self.claim(le32(&raw, 0) as usize, FIXED)?;
-            self.claim(le32(&raw, 4) as usize, FIXED)?;
+            for at in [0, 4] {
+                let bitmap = le32(&raw, at) as usize;
+                self.claim(bitmap, FIXED)?;
+                self.metadata.insert(bitmap);
+            }
             let table = le32(&raw, 8) as usize;
             for block in table..table + layout.table_blocks() {
                 self.claim(block, FIXED)?;
@@ -368,30 +494,31 @@ impl Walk<'_> {
             return Ok(());
         };
 
-        let record = self.layout.record(self.image, number);
-        let seed = self.layout.inode_seed(number, &record);
-        self.content(number)?;
-        for (_, physical, length, _) in self.layout.extents(self.image, (number, &record))?.runs {
+        let content = self.content(number)?;
+        let seed = self.layout.inode_seed(number, &content.record);
+        for (_, physical, length, _) in content.runs {
             for block in physical..physical + length {
+                self.metadata.insert(block);
                 let bytes = self
                     .image
                     .bytes(block * self.layout.block, self.layout.block);
                 let (entries, tail) = bytes.split_at(bytes.len() - 8);
+                let all = span(block * self.layout.block, entries.len());
                 let start = crc(seed, &(block as u64).to_le_bytes());
                 ensure!(
-                    le32(tail, 0) == 0x0b10_ca04 && le32(tail, 4) == crc(start, entries),
+                    le32(tail, 0) == 0x0b10_ca04 && le32(tail, 4) == self.image.crc(start, all),
                     "orphan block {block}"
                 );
-                ensure!(entries.iter().all(|&byte| byte == 0), "orphan entry");
+                let empty = entries.iter().all(|&byte| byte == 0);
+                ensure!(empty || !self.finished, "orphan entry");
             }
         }
 
         Ok(())
     }
 
-    /// Checks the record, claims every block of the inode, and returns the
-    /// record, the data blocks in order, and the checksum of the content.
-    fn content(&mut self, number: u32) -> Outcome<(Vec<u8>, Vec<Run>, u32)> {
+    /// Checks the record, and claims every block of the inode.
+    fn content(&mut self, number: u32) -> Outcome<Content> {
         let layout = self.layout;
         let record = layout.record(self.image, number);
         let seed = layout.inode_seed(number, &record);
@@ -406,57 +533,92 @@ impl Walk<'_> {
         let kind = le16(&record, 0) >> 12;
         let flags = le32(&record, 0x20);
         let mut blocks = 0;
-        let mut sum = 0;
+        let mut content = Vec::new();
         let mut runs = Vec::new();
         if flags & 0x80000 != 0 {
             let extents = layout.extents(self.image, (number, &record))?;
+            ensure!(!extents.untidy, "inode {number} has a wrong extent tree");
             for node in &extents.nodes {
                 self.claim(*node, number)?;
+                self.metadata.insert(*node);
                 blocks += 1;
             }
             for &(logical, physical, length, unwritten) in &extents.runs {
                 for block in physical..physical + length {
                     self.claim(block, number)?;
+                    if kind == 4 {
+                        self.metadata.insert(block);
+                    }
                     blocks += 1;
-                }
-                sum = crc(sum, &(logical as u64).to_le_bytes());
-                if !unwritten && number != JOURNAL {
-                    let bytes = self
-                        .image
-                        .bytes(physical * layout.block, length * layout.block);
-                    sum = crc(sum, &bytes);
+                    let sum = (!unwritten).then(|| match number {
+                        JOURNAL => 0,
+                        _ => self.image.crc(0, span(block * layout.block, layout.block)),
+                    });
+                    content.push((logical + block - physical, sum));
                 }
             }
             runs = extents.runs;
         } else {
             ensure!(kind != 4 && kind != 8, "inode {number} has a block map");
         }
-        let attributes = le32(&record, 0x68) as usize;
-        if attributes != 0 {
-            self.claim(attributes, number)?;
+        let block = le32(&record, 0x68) as usize;
+        let mut attributes = 0;
+        if block != 0 {
+            let users = self.attributes.entry(block).or_default();
+            *users += 1;
+            if *users == 1 {
+                self.claim(block, number)?;
+                self.metadata.insert(block);
+            }
             blocks += 1;
-            let bytes = self.image.bytes(attributes * layout.block, layout.block);
-            let start = crc(layout.seed, &(attributes as u64).to_le_bytes());
+            let mut bytes = self.image.bytes(block * layout.block, layout.block);
+            let start = crc(layout.seed, &(block as u64).to_le_bytes());
             let start = crc(crc(start, &bytes[..0x10]), &[0; 4]);
             ensure!(
                 crc(start, &bytes[0x14..]) == le32(&bytes, 0x10),
                 "attribute block of {number}"
             );
-            sum = crc(sum, &bytes);
+            bytes[4..8].fill(0);
+            bytes[0x10..0x14].fill(0);
+            attributes = crc(0, &bytes);
         }
         let sectors = le32(&record, 0x1c) as usize;
+        // The flag of an inode that counts whole blocks.
+        let unit = if flags & 0x40000 == 0 {
+            layout.block / 512
+        } else {
+            1
+        };
         ensure!(
-            sectors == blocks * (layout.block / 512),
+            sectors == blocks * unit,
             "inode {number} counts {sectors} sectors for {blocks} blocks"
         );
 
-        Ok((record, runs, sum))
+        Ok(Content {
+            record,
+            runs,
+            blocks: content,
+            attributes,
+        })
+    }
+
+    fn shared_attributes(&self) -> Outcome<()> {
+        for (&block, &users) in &self.attributes {
+            let stored = le32(&self.image.bytes(block * self.layout.block, 512), 4);
+            ensure!(
+                stored == users,
+                "attribute block {block} has {users} users and counts {stored}"
+            );
+        }
+
+        Ok(())
     }
 
     fn files(&mut self) -> Outcome<()> {
         let mut waiting = vec![(ROOT, ROOT)];
         while let Some((number, parent)) = waiting.pop() {
-            let (record, runs, content) = self.content(number)?;
+            let mut content = self.content(number)?;
+            let record = content.record;
             let mode = le16(&record, 0);
             if mode >> 12 == 4 {
                 self.directories.insert(number);
@@ -464,17 +626,26 @@ impl Walk<'_> {
                     number,
                     parent,
                     record: &record,
-                    runs: &runs,
+                    runs: &content.runs,
                 };
                 waiting.extend(
                     self.entries(directory)?
                         .into_iter()
                         .map(|child| (child, number)),
                 );
+                // Nothing here changes a directory with an index.
+                if le32(&record, 0x20) & 0x1000 == 0 {
+                    for (_, sum) in &mut content.blocks {
+                        *sum = Some(0);
+                    }
+                }
             }
             let mut rest = record.clone();
-            for field in [0..4, 0x08..0x14, 0x18..0x1a, 0x78..0x7e, 0x82..0x90] {
+            for field in [0..0x14, 0x18..0x20, 0x6c..0x70, 0x78..0x7e, 0x82..0x90] {
                 rest[field].fill(0);
+            }
+            if le32(&record, 0x20) & 0x80000 != 0 && [4, 8, 10].contains(&(mode >> 12)) {
+                rest[0x28..0x64].fill(0);
             }
             let node = Node {
                 mode,
@@ -483,9 +654,11 @@ impl Walk<'_> {
                 accessed: time(&record, 0x08, 0x8c),
                 changed: time(&record, 0x0c, 0x84),
                 modified: time(&record, 0x10, 0x88),
-                rest: crc(0, &rest),
                 links: le16(&record, 0x1a),
-                content,
+                size: u64::from(le32(&record, 4)) | u64::from(le32(&record, 0x6c)) << 32,
+                content: content.blocks,
+                attributes: content.attributes,
+                rest: crc(0, &rest),
             };
             self.tree.nodes.insert(number, Rc::new(node));
         }
@@ -530,8 +703,9 @@ impl Walk<'_> {
                 } else {
                     let end = layout.block - 12;
                     ensure!(bytes[end..end + 8] == LEAF_TAIL, "directory {number} tail");
+                    let all = span((physical + index) * layout.block, end);
                     ensure!(
-                        crc(seed, &bytes[..end]) == le32(&bytes, end + 8),
+                        self.image.crc(seed, all) == le32(&bytes, end + 8),
                         "directory {number} checksum"
                     );
                     end
@@ -599,16 +773,20 @@ impl Walk<'_> {
             .bytes(le32(raw, 0) as usize * layout.block, layout.block);
         let uninitialized = le16(raw, 0x12) & 2 != 0;
         let mut free = 0;
-        for index in 0..layout.block * 8 {
-            let used = index >= length || self.owners[first + index].is_some();
-            free += u32::from(!used);
+        for (index, owner) in self.owners[first..first + length].iter().enumerate() {
+            free += u32::from(owner.is_none());
             let bit = bitmap[index / 8] & (1 << (index % 8)) != 0;
             ensure!(
-                uninitialized || bit == used,
+                uninitialized || bit == owner.is_some(),
                 "block {} is marked as {bit}",
                 first + index
             );
         }
+        // No block belongs to the bits behind the group. They are set.
+        let (last, behind) = (length.div_ceil(8), length % 8);
+        let padded = behind == 0 || bitmap[last - 1] >> behind == 0xff >> behind;
+        let set = padded && bitmap[last..].iter().all(|&byte| byte == 0xff);
+        ensure!(uninitialized || set, "the end of block bitmap {group}");
         if !uninitialized {
             ensure!(
                 crc(layout.seed, &bitmap[..layout.per_group / 8]) == split16(raw, 0x18, 0x38),
@@ -655,13 +833,20 @@ impl Walk<'_> {
         }
         let stored = split16(raw, 0x0e, 0x2e);
         ensure!(stored == free, "group {group}: {stored} free inodes");
-        let directories = self.directories.range(first..first + count).count();
         ensure!(
-            split16(raw, 0x10, 0x30) as usize == directories,
+            split16(raw, 0x10, 0x30) == self.directories_in(group),
             "group {group}: directories"
         );
 
         Ok(free)
+    }
+
+    fn directories_in(&self, group: usize) -> u32 {
+        let count = self.layout.inodes_per_group;
+        let first = u32::try_from(group).unwrap() * count + 1;
+        let directories = self.directories.range(first..first + count).count();
+
+        u32::try_from(directories).unwrap()
     }
 }
 

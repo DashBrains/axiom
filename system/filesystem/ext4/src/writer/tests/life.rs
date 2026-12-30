@@ -1,31 +1,65 @@
 //! Drives a volume and a model of it side by side.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::metadata::SetMetadata;
+use super::super::edit::{Edit, RecordEdit};
+use super::super::free::Work;
+use super::super::life::Unmounted;
+use super::super::metadata::{SetMetadata, put_time};
 use super::super::opening::{OpenStep, Opening};
-use super::super::volume::{Handle, Scope, Sync, WritableVolume};
+use super::super::orphans::Usage;
+use super::super::shorten::{LastName, Shortening};
+use super::super::volume::{Handle, Progress, Scope, Sync, WritableVolume};
 use super::super::{OpenError, WriteError};
-use super::bytes::{Rng, le32};
-use super::disk::{Drive, Event, Image, Note};
-use super::walk::{Layout, Node, Time, Tree, walk};
-use crate::{Inode, InodeId, InodeNumber, Timestamp};
+use super::bytes::{Rng, crc, le16, le32, put16, put32};
+use super::disk::{Drive, Event, Image, Note, SECTOR};
+use super::walk::{Layout, Node, Time, Tree, Walked, walk};
+use crate::cache::{Block, Budget, Kind as BlockKind};
+use crate::mistake::{Mistake, planted};
+use crate::{BlockRead, Corruption, Inode, InodeId, InodeNumber, Kind, Timestamp};
 
 /// All that happened to a disk, and every state of the model.
 pub(super) struct Trace {
     pub(super) base: Image,
     pub(super) events: Vec<Event>,
     pub(super) states: Vec<Tree>,
+    pub(super) area: Rc<Area>,
+}
+
+/// The parts of a disk that changes may reach. No step allocates, so they are
+/// the same for the whole trace.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Area {
+    /// Bitmaps, extent blocks, attribute blocks, and blocks of directories and
+    /// of the orphan file.
+    pub(super) metadata: BTreeSet<usize>,
+    pub(super) inodes: BTreeSet<u32>,
+    /// All blocks that an inode has.
+    owned: BTreeSet<usize>,
+}
+
+impl Area {
+    pub(super) fn new(walked: Walked) -> Self {
+        Self {
+            inodes: walked.tree.nodes.keys().copied().collect(),
+            owned: (0..walked.owners.len())
+                .filter(|&block| walked.owners[block].is_some())
+                .collect(),
+            metadata: walked.metadata,
+        }
+    }
 }
 
 pub(super) type Mounted = WritableVolume<Drive>;
 
 pub(super) struct Life {
     base: Image,
+    layout: Rc<Layout>,
     pub(super) drive: Drive,
     pub(super) volume: Option<Mounted>,
     pub(super) states: Vec<Tree>,
@@ -35,6 +69,17 @@ pub(super) struct Life {
     clock: i64,
     /// The last state that changed more than times.
     data: usize,
+    pub(super) area: Rc<Area>,
+    /// Files that wait for the end of a shortening or for their removal.
+    pub(super) orphans: BTreeMap<u32, Waits>,
+    /// Blocks that hold bytes of [`Self::scribble`].
+    scribbled: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Waits {
+    pub(super) shortening: bool,
+    pub(super) nameless: bool,
 }
 
 /// Which fields a change sets.
@@ -67,14 +112,27 @@ pub(super) fn open(drive: Drive, now: Timestamp, random: [u8; 12]) -> Result<Mou
 
 impl Life {
     pub(super) fn new(base: Image, stream: u64) -> Self {
-        let tree = walk(&base).unwrap().tree;
+        let walked = walk(&base).unwrap();
+        let tree = walked.tree.clone();
+        let mut life = Self::with_tree(base, tree, stream);
+        life.area = Rc::new(Area::new(walked));
 
-        Self::with_tree(base, tree, stream)
+        life
+    }
+
+    /// Another life that starts from the same volume.
+    pub(super) fn again(&self) -> Self {
+        let tree = self.states[0].clone();
+        let mut life = Self::with_tree(self.base.clone(), tree, 0);
+        life.random = self.random.clone();
+        life.area = self.area.clone();
+
+        life
     }
 
     /// For a volume that needs recovery, whose tree the test knows.
     pub(super) fn with_tree(base: Image, tree: Tree, stream: u64) -> Self {
-        let layout = Layout::read(&base);
+        let layout = Rc::new(Layout::read(&base));
         let files = tree
             .nodes
             .keys()
@@ -89,12 +147,19 @@ impl Life {
         Self {
             drive: Drive::new(base.clone()),
             base,
+            layout,
             volume: None,
-            states: vec![tree],
             files,
             random: Rng::new(stream),
             clock: 1_800_000_000,
             data: 0,
+            area: Rc::new(Area {
+                inodes: tree.nodes.keys().copied().collect(),
+                ..Area::default()
+            }),
+            orphans: BTreeMap::new(),
+            scribbled: BTreeSet::new(),
+            states: vec![tree],
         }
     }
 
@@ -120,6 +185,7 @@ impl Life {
         let now = self.now();
         let random = self.random_bytes();
         self.volume = Some(open(self.drive.clone(), now, random)?);
+        self.orphans.clear();
 
         Ok(())
     }
@@ -129,7 +195,14 @@ impl Life {
         let last = self.states.len() - 1;
         let result = self.volume.take().unwrap().unmount(now);
         match result {
-            Ok(_) => {
+            Ok(end) => {
+                let left = match end {
+                    Unmounted::Clean(_) => 0,
+                    Unmounted::OrphansLeft { orphans, .. } => orphans,
+                };
+                if !planted(Mistake::ClearFlagsWithOrphans) {
+                    assert_eq!(left, self.orphans.len());
+                }
                 self.drive.note(Note::Durable(last));
                 Ok(())
             }
@@ -232,6 +305,245 @@ impl Life {
         Ok(())
     }
 
+    /// Runs one operation, like those that will use this step's parts.
+    fn operation<T>(
+        &mut self,
+        work: impl FnOnce(&mut Mounted, Timestamp) -> Result<T, WriteError>,
+    ) -> Result<(T, Timestamp), WriteError> {
+        let now = self.now();
+        self.drive.note(Note::Started(self.states.len()));
+        let volume = self.volume.as_mut().unwrap();
+        volume.make_room(now)?;
+        let done = work(volume, now);
+        let done = volume.finish_operation(done, now)?;
+        volume.data_waits = true;
+
+        Ok((done, now))
+    }
+
+    fn push(&mut self, tree: Tree) {
+        let next = self.states.len();
+        self.drive.note(Note::Completed(next));
+        self.states.push(tree);
+        self.data = next;
+    }
+
+    pub(super) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub(super) fn tree(&self) -> &Tree {
+        &self.states[self.states.len() - 1]
+    }
+
+    /// The inode that this name of `lost+found` had at the start.
+    pub(super) fn planted(&self, name: &str) -> InodeId {
+        self.named(LOST_FOUND, name)
+    }
+
+    /// The same for a name of the root directory.
+    pub(super) fn planted_root(&self, name: &str) -> InodeId {
+        self.named(2, name)
+    }
+
+    fn named(&self, directory: u32, name: &str) -> InodeId {
+        let number = self.states[0].names[&(directory, name.as_bytes().to_vec())];
+        let record = self.layout.record(&self.base, number);
+
+        InodeId {
+            number: InodeNumber(number),
+            generation: le32(&record, 0x64),
+        }
+    }
+
+    /// Removes a name of `lost+found` like the later operation: the name, the
+    /// link, and with the last link the entry, all in one step.
+    pub(super) fn unlink(&mut self, name: &str, usage: Usage) -> Result<InodeId, WriteError> {
+        let id = self.planted(name);
+        let layout = self.layout.clone();
+        let directory = InodeId {
+            number: InodeNumber(LOST_FOUND),
+            generation: le32(&layout.record(&self.base, LOST_FOUND), 0x64),
+        };
+        let blocks = layout.blocks_of(&self.base, LOST_FOUND);
+        let [parent, file] = [directory, id].map(|id| self.handle(id));
+        let (_, now) = self.operation(|volume, now| {
+            let parent = volume.inode(parent)?;
+            let inode = volume.inode(file)?;
+            let mut budget = Budget::for_change();
+            let entry = Entry {
+                layout: &layout,
+                directory: &parent,
+                blocks: &blocks,
+                name,
+            };
+            remove_name(volume, &entry, &mut budget)?;
+            let links = inode.metadata.links.unwrap();
+            if inode.metadata.kind == Kind::Directory {
+                let left = parent.metadata.links.unwrap() - 1;
+                set_links(volume, (&parent, left, now), &mut budget)?;
+            } else if links > 1 {
+                return set_links(volume, (&inode, links - 1, now), &mut budget);
+            }
+
+            let mut work = Work {
+                inode: &inode,
+                budget: &mut budget,
+            };
+            volume.lose_last_name(LastName { usage, now }, &mut work)
+        })?;
+
+        let mut tree = self.tree().clone();
+        tree.names.remove(&(LOST_FOUND, name.as_bytes().to_vec()));
+        let node = Rc::make_mut(tree.nodes.get_mut(&id.number.0).unwrap());
+        if node.mode >> 12 == 4 {
+            let parent = Rc::make_mut(tree.nodes.get_mut(&LOST_FOUND).unwrap());
+            parent.links -= 1;
+            parent.changed = stamp(now);
+        } else if node.links > 1 {
+            node.links -= 1;
+            node.changed = stamp(now);
+            self.push(tree);
+            return Ok(id);
+        }
+        tree.nodes.remove(&id.number.0);
+        self.files.retain(|file| *file != id);
+        self.orphans.entry(id.number.0).or_default().nameless = true;
+        self.push(tree);
+
+        Ok(id)
+    }
+
+    /// Makes a file end in a hole. The operation for it comes later.
+    pub(super) fn set_size(&mut self, id: InodeId, size: u32) {
+        let file = self.handle(id);
+        self.operation(|volume, _| {
+            let inode = volume.inode(file)?;
+            volume.reader.edit_inode(RecordEdit {
+                inode: &inode,
+                apply: |record: &mut [u8]| {
+                    put32(record, 4, size);
+                    Some(())
+                },
+                budget: &mut Budget::for_change(),
+            })
+        })
+        .unwrap();
+        let mut tree = self.tree().clone();
+        Rc::make_mut(tree.nodes.get_mut(&id.number.0).unwrap()).size = u64::from(size);
+        self.push(tree);
+    }
+
+    /// Makes a file shorter by whole blocks.
+    pub(super) fn shorten(&mut self, id: InodeId, blocks: usize) -> Result<(), WriteError> {
+        self.shorten_to(id, (blocks * self.layout.block) as u64)
+    }
+
+    /// Makes a file shorter like the later operation, but frees nothing yet. The
+    /// block that the size ends in keeps all its bytes.
+    pub(super) fn shorten_to(&mut self, id: InodeId, size: u64) -> Result<(), WriteError> {
+        let blocks = size.div_ceil(self.layout.block as u64);
+        let file = self.handle(id);
+        let (_, now) = self.operation(|volume, now| {
+            let inode = volume.inode(file)?;
+            let mut work = Work {
+                inode: &inode,
+                budget: &mut Budget::for_change(),
+            };
+            volume.shorten(Shortening { size, now }, &mut work)
+        })?;
+
+        let mut tree = self.tree().clone();
+        if let Some(node) = tree.nodes.get_mut(&id.number.0) {
+            let node = Rc::make_mut(node);
+            node.size = size;
+            node.content
+                .retain(|&(logical, _)| (logical as u64) < blocks);
+            node.modified = stamp(now);
+            node.changed = stamp(now);
+        }
+        self.orphans.entry(id.number.0).or_default().shortening = true;
+        self.push(tree);
+
+        Ok(())
+    }
+
+    /// Does the next step of a shortening.
+    pub(super) fn go_on(&mut self, id: InodeId) -> Result<Progress, WriteError> {
+        let now = self.now();
+        let file = self.handle(id);
+        let progress = self.volume.as_mut().unwrap().go_on_shortening(file, now)?;
+        if progress == Progress::Done
+            && let Some(waits) = self.orphans.get_mut(&id.number.0)
+        {
+            waits.shortening = false;
+            if !waits.nameless {
+                self.orphans.remove(&id.number.0);
+            }
+        }
+
+        Ok(progress)
+    }
+
+    /// Does the next step of a removal.
+    pub(super) fn release(&mut self, id: InodeId) -> Result<Progress, WriteError> {
+        let now = self.now();
+        let file = self.handle(id);
+        let progress = self.volume.as_mut().unwrap().release(file, now)?;
+        if progress == Progress::Done {
+            self.orphans.remove(&id.number.0);
+        }
+
+        Ok(progress)
+    }
+
+    /// Checks that the usable blocks of each group are the free ones that do not
+    /// wait. Then writes new bytes to some usable blocks that a file had, as an
+    /// allocation may do.
+    pub(super) fn scribble(&mut self, most: usize) -> usize {
+        let layout = self.layout.clone();
+        let volume = self.volume.as_mut().unwrap();
+        let mut usable = Vec::new();
+        for group in 0..layout.groups {
+            let number = u32::try_from(group).unwrap();
+            let descriptor = volume
+                .reader
+                .descriptor(number, &mut Budget::new())
+                .unwrap();
+            if descriptor.block_uninitialized {
+                continue;
+            }
+            let mut bitmap = vec![0; layout.block];
+            let at = descriptor.block_bitmap * layout.block as u64;
+            volume.reader.device.read(at, &mut bitmap).unwrap();
+            let first = layout.first + group * layout.per_group;
+            let free: Vec<_> = (0..layout.group_length(group))
+                .filter(|index| bitmap[index / 8] & (1 << (index % 8)) == 0)
+                .map(|index| first + index)
+                .filter(|&block| {
+                    let block = block as u64;
+                    volume.space.waits(&(block..block + 1)).is_none()
+                })
+                .collect();
+            assert_eq!(volume.space.usable(number) as usize, free.len());
+            usable.extend(free);
+        }
+
+        usable.retain(|block| self.area.owned.contains(block) && !self.scribbled.contains(block));
+        usable.truncate(most);
+        for &block in &usable {
+            volume
+                .reader
+                .device
+                .io
+                .write_block(block as u64, &scribbled(&layout, block))
+                .unwrap();
+            self.scribbled.insert(block);
+        }
+
+        usable.len()
+    }
+
     pub(super) fn any_file(&mut self) -> InodeId {
         let index = self.random.below(self.files.len());
 
@@ -278,8 +590,118 @@ impl Life {
             base: self.base.clone(),
             events: self.drive.events(),
             states: self.states.clone(),
+            area: self.area.clone(),
         }
     }
+}
+
+const LOST_FOUND: u32 = 11;
+
+/// The bytes that [`Life::scribble`] writes to a block.
+pub(super) fn scribbled(layout: &Layout, block: usize) -> Vec<u8> {
+    let mut bytes = vec![0x5c; layout.block];
+    for sector in bytes.chunks_mut(SECTOR) {
+        sector[..8].copy_from_slice(SCRIBBLE);
+        sector[8..16].copy_from_slice(&(block as u64).to_le_bytes());
+    }
+
+    bytes
+}
+
+const SCRIBBLE: &[u8; 8] = b"SCRIBBLE";
+
+pub(super) fn is_scribble(bytes: &[u8]) -> bool {
+    bytes.starts_with(SCRIBBLE)
+}
+
+/// A name in a directory without an index.
+struct Entry<'a> {
+    layout: &'a Layout,
+    directory: &'a Inode,
+    /// Those of the directory.
+    blocks: &'a [usize],
+    name: &'a str,
+}
+
+fn remove_name(
+    volume: &mut Mounted,
+    entry: &Entry<'_>,
+    budget: &mut Budget,
+) -> Result<(), WriteError> {
+    let Entry {
+        layout,
+        directory,
+        blocks,
+        name,
+    } = *entry;
+    let id = directory.id;
+    let mut seed = crc(layout.seed, &id.number.0.to_le_bytes());
+    seed = crc(seed, &id.generation.to_le_bytes());
+    for (logical, &physical) in blocks.iter().enumerate() {
+        let mut bytes = vec![0; layout.block];
+        let at = (physical * layout.block) as u64;
+        volume
+            .reader
+            .device
+            .read(at, &mut bytes)
+            .map_err(|_| WriteError::Device)?;
+        let Some((before, at)) = find_name(&bytes, name) else {
+            continue;
+        };
+        let image = volume.reader.edit(Edit {
+            block: Block {
+                physical: physical as u64,
+                kind: BlockKind::Directory(id, logical as u64),
+            },
+            valid: |_: &[u8]| true,
+            damage: Corruption::Directory(physical as u64),
+            budget,
+        })?;
+        match before {
+            Some(before) => {
+                let length = le16(image, before + 4) + le16(image, at + 4);
+                put16(image, before + 4, length);
+            }
+            None => put32(image, at, 0),
+        }
+        let end = image.len() - 12;
+        let sum = crc(seed, &image[..end]);
+        put32(image, end + 8, sum);
+        return Ok(());
+    }
+
+    panic!("{name} is not in the directory");
+}
+
+/// The places of the entry before a name and of its own.
+fn find_name(bytes: &[u8], name: &str) -> Option<(Option<usize>, usize)> {
+    let mut before = None;
+    let mut at = 0;
+    while at < bytes.len() - 12 {
+        let entry = &bytes[at + 8..at + 8 + usize::from(bytes[at + 6])];
+        if le32(bytes, at) != 0 && entry == name.as_bytes() {
+            return Some((before, at));
+        }
+        before = Some(at);
+        at += usize::from(le16(bytes, at + 4));
+    }
+
+    None
+}
+
+fn set_links(
+    volume: &mut Mounted,
+    (inode, links, now): (&Inode, u16, Timestamp),
+    budget: &mut Budget,
+) -> Result<(), WriteError> {
+    volume.reader.edit_inode(RecordEdit {
+        inode,
+        apply: |record: &mut [u8]| {
+            put16(record, 0x1a, links);
+            put_time(record, [0x0c, 0x84], now)
+        },
+        budget,
+    })
 }
 
 fn stamp(time: Timestamp) -> Time {
@@ -309,6 +731,7 @@ pub(super) fn same_inode(inode: &Inode, node: &Node) -> Result<(), String> {
         && got.uid == node.uid
         && got.gid == node.gid
         && got.links == Some(node.links)
+        && got.size == node.size
         && stamp(got.accessed) == node.accessed
         && stamp(got.changed) == node.changed
         && stamp(got.modified) == node.modified;

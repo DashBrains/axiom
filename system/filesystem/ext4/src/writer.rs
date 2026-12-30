@@ -5,17 +5,23 @@
 
 mod changed;
 mod device;
+mod edit;
 mod error;
+mod free;
 mod life;
 mod log;
 mod metadata;
 mod opening;
+mod orphans;
+mod shorten;
+mod space;
 mod superblock;
+mod tree;
 mod volume;
 
 use error::{Cause, OpenError, UnmountError, WriteError};
 use metadata::SetMetadata;
-use volume::{Handle, WritableVolume};
+use volume::{Handle, Progress, WritableVolume};
 
 #[cfg(test)]
 mod tests;

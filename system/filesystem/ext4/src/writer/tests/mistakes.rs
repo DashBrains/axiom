@@ -3,6 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::cuts::Plan;
 use super::directed::{
     a_log_never_moves_the_journal, a_torn_orphan_block_is_replayed,
     the_counter_is_renewed_at_any_cut, the_last_counter_ends_a_mount,
@@ -10,6 +11,8 @@ use super::directed::{
 };
 use super::faults::one_fault_anywhere;
 use super::foreign::dirty_disks_are_refused;
+use super::orphans::{cleanup_at_start_zero, short_orphans};
+use super::recovery::{Checker, Depth};
 use super::simulation::short_mix;
 use super::std::panic::{AssertUnwindSafe, catch_unwind};
 use super::std::{eprintln, thread};
@@ -29,8 +32,24 @@ fn foreign() -> Result<(), String> {
     dirty_disks_are_refused("file-1k")
 }
 
+fn orphans() -> Result<(), String> {
+    short_orphans("file-1k")
+}
+
+fn orphan_list() -> Result<(), String> {
+    short_orphans("list-1k")
+}
+
+fn start_zero() -> Result<(), String> {
+    let trace = cleanup_at_start_zero("file-1k");
+
+    Checker::new(&trace, Depth::Flat)
+        .all(Plan::full(20, 99))
+        .map(drop)
+}
+
 /// Each mistake, with the scenario that must find it.
-const MISTAKES: [(Mistake, Scenario); 27] = [
+const MISTAKES: [(Mistake, Scenario); 48] = [
     (Mistake::NoFlushBeforeCommit, mix),
     (Mistake::NoFlushAfterCommit, mix),
     (Mistake::NoFlushAfterHomes, mix),
@@ -51,6 +70,7 @@ const MISTAKES: [(Mistake, Scenario); 27] = [
     (Mistake::OrphanFlagIsIdentity, mix),
     (Mistake::SuperblockWithoutCopy, mix),
     (Mistake::WorkAtStartZero, mix),
+    (Mistake::WorkAtStartZero, start_zero),
     (Mistake::OrphanBlockAtHome, a_torn_orphan_block_is_replayed),
     (Mistake::LogMovesJournal, a_log_never_moves_the_journal),
     (Mistake::IgnoreOrder, mix),
@@ -61,6 +81,27 @@ const MISTAKES: [(Mistake, Scenario); 27] = [
     (Mistake::NoSuperblockChecksum, mix),
     (Mistake::RetryFlush, faults),
     (Mistake::IgnoreLostWrites, faults),
+    (Mistake::UseDataBeforeCommit, orphans),
+    (Mistake::UseMetadataBeforeCheckpoint, orphans),
+    (Mistake::NoDescriptorChecksum, orphans),
+    (Mistake::NoBitmapChecksum, orphans),
+    (Mistake::NoNodeChecksum, orphans),
+    (Mistake::NoOrphanChecksum, orphans),
+    (Mistake::KeepGroupCount, orphans),
+    (Mistake::KeepDirectoryCount, orphans),
+    (Mistake::KeepInodeBlocks, orphans),
+    (Mistake::FreeSharedAttributes, orphans),
+    (Mistake::SecondOrphanEntry, orphans),
+    (Mistake::OrphanLeavesEarly, orphans),
+    (Mistake::ClearFlagsWithOrphans, orphans),
+    // A list has its entries in the inodes and the superblock.
+    (Mistake::SecondOrphanEntry, orphan_list),
+    (Mistake::OrphanLeavesEarly, orphan_list),
+    (Mistake::ClearFlagsWithOrphans, orphan_list),
+    (Mistake::FreeKeptBlocks, orphans),
+    (Mistake::KeepExtentLength, orphans),
+    (Mistake::ForgetUnwritten, orphans),
+    (Mistake::RoundSizeDown, orphans),
 ];
 
 /// What the scenario says with the mistake, or `None` if it passes.
@@ -106,7 +147,7 @@ fn every_planted_mistake_is_found() {
 
 #[test]
 fn the_scenarios_pass_without_a_mistake() {
-    for scenario in [mix as Scenario, foreign] {
+    for scenario in [mix as Scenario, foreign, orphans, orphan_list, start_zero] {
         scenario().unwrap();
     }
 }

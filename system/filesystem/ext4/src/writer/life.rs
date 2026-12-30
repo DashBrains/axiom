@@ -2,28 +2,42 @@
 //! flags in the superblock.
 
 use crate::cache::Cache;
-use crate::journal::{Plan, Refusal, superblock_in};
+use crate::journal::{Plan, Refusal};
 use crate::mistake::{Mistake, planted};
-use crate::superblock::SUPERBLOCK_BYTES;
 use crate::volume::{ROOT, next_mount};
-use crate::{BlockRead, Corruption, Error, Kind, SuperblockField, Timestamp, Volume};
+use crate::{Corruption, InodeNumber, Kind, Timestamp, Volume};
 
 use super::device::{BlockWrite, Io, Live, Memory};
+use super::edit::{DAMAGED_SUPERBLOCK, SuperblockError};
+use super::free::RESIZE;
 use super::log::{Log, NewLog, OnDisk, Start};
 use super::metadata::check_time;
+use super::orphans::{Listing, Orphans};
+use super::space::Space;
 use super::superblock::{Change, InUse};
 use super::{Cause, OpenError, UnmountError, WritableVolume, WriteError};
 
 /// Images of the log that one step of a mount writes home.
 const IMAGES_PER_STEP: usize = 64;
 
-const DAMAGED_SUPERBLOCK: Cause =
-    Cause::Corrupted(Corruption::Superblock(SuperblockField::Checksum));
+/// What an unmount leaves on the disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unmounted<D> {
+    Clean(D),
+    /// Every change is home, but files still wait to be shortened or removed.
+    /// The volume keeps its flags, and the next mount for writing finishes
+    /// them.
+    OrphansLeft {
+        device: D,
+        orphans: usize,
+    },
+}
 
 impl<D: BlockWrite> WritableVolume<D> {
     /// Allocates the memory, and checks the root directory as it will be after
-    /// the replay. Writes nothing.
-    pub(super) fn assemble(io: Io<D>, plan: Plan) -> Result<Self, OpenError> {
+    /// the replay. Writes nothing. The caller passes the listing to
+    /// [`Self::read_orphans`].
+    pub(super) fn assemble(io: Io<D>, plan: Plan) -> Result<(Self, Listing), OpenError> {
         let geometry = &plan.sb.geometry;
         let mut memory = Memory::allocate(geometry.block_bytes()).map_err(Refusal::from)?;
         for image in plan.images {
@@ -32,6 +46,9 @@ impl<D: BlockWrite> WritableVolume<D> {
                 .restore(image.block, &image.bytes)
                 .ok_or(Refusal::Log)?;
         }
+        let space = Space::allocate(plan.groups, geometry).map_err(Refusal::from)?;
+        let (orphans, listing) =
+            Orphans::allocate(plan.orphans, geometry.block_size).map_err(Refusal::from)?;
         let mount = next_mount().map_err(|_| Refusal::OutOfMemory)?;
         let log = Log::new(
             OnDisk {
@@ -52,18 +69,30 @@ impl<D: BlockWrite> WritableVolume<D> {
             cache: Cache::new(memory.reader),
         };
 
-        let root = reader.inode(ROOT).map_err(root_cause)?;
+        let damaged = |number: InodeNumber| Cause::Corrupted(Corruption::Inode(number.0));
+        let root = reader
+            .inode(ROOT)
+            .map_err(|error| Cause::of_read(error, damaged(ROOT)))?;
         if root.metadata.kind != Kind::Directory {
             return Err(Cause::Corrupted(root.corrupt()).into());
         }
 
-        Ok(Self {
+        let resize = reader
+            .resize_block()
+            .map_err(|error| Cause::of_read(error, damaged(RESIZE)))?;
+
+        let volume = Self {
             root: root.id,
             reader,
             log,
-            groups: plan.groups,
+            space,
+            orphans,
+            per_flex: plan.per_flex,
+            resize,
             data_waits: false,
-        })
+        };
+
+        Ok((volume, listing))
     }
 
     /// Writes the next images of the log home, after this block. Returns the
@@ -110,7 +139,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             self.log.replace(&mut self.reader.device.io, new)?;
         }
 
-        self.change_superblock(Change::Totals(self.totals()))?;
+        self.change_superblock(Change::Totals(self.space.totals()))?;
 
         self.commit(now)
     }
@@ -135,6 +164,7 @@ impl<D: BlockWrite> WritableVolume<D> {
 
         self.log.commit(&mut self.reader.device, now)?;
         self.reader.device.changed.mark_committed();
+        self.space.committed();
         self.data_waits = false;
 
         Ok(())
@@ -152,6 +182,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             self.log.empty(&mut self.reader.device.io, Start::First)?;
         }
         self.reader.device.changed.clear();
+        self.space.emptied();
 
         Ok(())
     }
@@ -171,23 +202,25 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(())
     }
 
-    /// Writes everything home and marks the volume as clean.
+    /// Writes everything home. Marks the volume as clean if no file waits.
     ///
     /// # Errors
     ///
     /// Returns the device with the error. The next mount for writing recovers
     /// the volume. A frozen volume always fails.
-    pub(crate) fn unmount(mut self, now: Timestamp) -> Result<D, UnmountError<D>> {
+    pub(crate) fn unmount(mut self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>> {
         let result = self.finish(now);
         let device = self.reader.device.io.into_device();
 
         match result {
-            Ok(()) => Ok(device),
+            Ok(0) => Ok(Unmounted::Clean(device)),
+            Ok(orphans) => Ok(Unmounted::OrphansLeft { device, orphans }),
             Err(error) => Err(UnmountError { device, error }),
         }
     }
 
-    fn finish(&mut self, now: Timestamp) -> Result<(), WriteError> {
+    /// Returns the number of files that still wait.
+    fn finish(&mut self, now: Timestamp) -> Result<usize, WriteError> {
         if let Some(cause) = self.reader.device.io.frozen() {
             return Err(WriteError::ReadOnly(cause));
         }
@@ -195,16 +228,22 @@ impl<D: BlockWrite> WritableVolume<D> {
 
         self.commit_running(now)?;
         self.write_home()?;
+        let orphans = self.orphans.len();
+        if orphans > 0 && !planted(Mistake::ClearFlagsWithOrphans) {
+            self.log.empty(&mut self.reader.device.io, Start::First)?;
+            return Ok(orphans);
+        }
+
         self.log.empty(&mut self.reader.device.io, Start::Nothing)?;
         self.reader.device.changed.clear();
         self.write_flags(InUse::No, now)?;
 
-        Ok(())
+        Ok(0)
     }
 
     /// Logs the superblock with new flags, then writes it home.
     fn write_flags(&mut self, in_use: InUse, now: Timestamp) -> Result<(), Cause> {
-        self.change_superblock(Change::InUse(in_use, self.totals()))?;
+        self.change_superblock(Change::InUse(in_use, self.space.totals()))?;
         if !planted(Mistake::SuperblockWithoutCopy) {
             self.log.commit_flags(&mut self.reader.device, now)?;
         }
@@ -230,53 +269,15 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Adds a new superblock to the running transaction, if it differs.
     fn change_superblock(&mut self, change: Change) -> Result<(), Cause> {
-        let Volume {
-            cache, device, sb, ..
-        } = &mut self.reader;
-        let geometry = &sb.geometry;
-        let size = geometry.block_bytes();
-        let current = cache.spare(size).map_err(|_| Cause::Device)?;
-        device
-            .read(
-                geometry.first_data_block * u64::from(geometry.block_size),
-                current,
-            )
-            .map_err(|_| Cause::Device)?;
-        let home = superblock_in(current, geometry).map_err(|_| DAMAGED_SUPERBLOCK)?;
-        if !home.checksum_matches() {
-            return Err(DAMAGED_SUPERBLOCK);
-        }
-        if change.is_done(&home) {
-            return Ok(());
-        }
-
-        let block = device
-            .changed
-            .change(geometry.first_data_block, current)
-            .map_err(|_| DAMAGED_SUPERBLOCK)?;
-        let offset = if size == SUPERBLOCK_BYTES {
-            0
-        } else {
-            SUPERBLOCK_BYTES
-        };
-        let record = block
-            .get_mut(offset..)
-            .and_then(<[u8]>::first_chunk_mut)
-            .ok_or(DAMAGED_SUPERBLOCK)?;
-        change.apply(record);
-        device.changed.join();
+        self.reader
+            .edit_superblock(change)
+            .map_err(|error| match error {
+                SuperblockError::Cause(cause) => cause,
+                // No operation is under way, so one block always fits.
+                SuperblockError::Full => DAMAGED_SUPERBLOCK,
+            })?;
+        self.reader.device.changed.join();
 
         Ok(())
     }
-}
-
-fn root_cause(error: Error) -> Cause {
-    if error == Error::Device {
-        return Cause::Device;
-    }
-    if let Error::Corrupted(corruption) = error {
-        return Cause::Corrupted(corruption);
-    }
-
-    Cause::Corrupted(Corruption::Inode(ROOT.0))
 }

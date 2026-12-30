@@ -33,6 +33,8 @@ impl Totals {
 pub(super) enum Change {
     InUse(InUse, Totals),
     Totals(Totals),
+    /// The first inode of the orphan list, or 0.
+    FirstOrphan(u32),
     /// Metadata of the volume is damaged.
     Errors,
 }
@@ -42,7 +44,7 @@ impl Change {
     pub(super) fn is_done(self, sb: &Superblock<'_>) -> bool {
         match self {
             Self::Totals(totals) => Totals::read(sb) == totals,
-            Self::InUse(..) | Self::Errors => false,
+            Self::InUse(..) | Self::FirstOrphan(_) | Self::Errors => false,
         }
     }
 
@@ -68,6 +70,7 @@ impl Change {
                 put_totals(record, totals);
             }
             Self::Totals(totals) => put_totals(record, totals),
+            Self::FirstOrphan(inode) => put::<0xe8, 4>(record, inode.to_le_bytes()),
             Self::Errors => put::<0x3a, 2>(record, (state | 2).to_le_bytes()),
         }
 

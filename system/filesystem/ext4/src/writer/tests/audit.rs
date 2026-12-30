@@ -7,7 +7,7 @@ use alloc::string::String;
 use super::bytes::be32;
 use super::disk::{Event, Image};
 use super::journal::{self, Header, MAGIC, WORD, mark_header, read_log};
-use super::life::Trace;
+use super::life::{Trace, is_scribble};
 use super::walk::Layout;
 
 struct Audit<'a> {
@@ -54,9 +54,14 @@ pub(super) fn audit(trace: &Trace) -> Result<(), String> {
 
 impl Audit<'_> {
     fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
+        let old = self.image.bytes(offset, data.len());
+        if is_scribble(&old) && old != data {
+            return Err(format!("a write to the freed bytes at {offset}"));
+        }
         match self.layout.log_place(offset) {
             Some(0) => self.header(data)?,
             Some(place) => self.record(place, data)?,
+            None if is_scribble(data) => {}
             None => self.home(offset, data)?,
         }
         self.image.write(offset, data);

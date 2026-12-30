@@ -12,8 +12,9 @@ place can be newer.
 
 | Part | State |
 | --- | --- |
-| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built, for volumes without orphans. No program can use it yet. |
-| Allocation, files, directories, links, orphans | Decided here, not built |
+| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built. No program can use it yet. |
+| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built, without the calls that remove a name or set a size |
+| Allocation, files, directories, links | Decided here, not built |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
@@ -49,7 +50,7 @@ source that completed writes are durable.
 | `fdatasync` | As `fsync`, but times can be old | |
 | Create, link, remove | The change is visible | Completely or not at all |
 | Rename | The change is visible | One of the two states, also for a directory and its `..`. A name that existed durably before is never missing. |
-| Truncate | The new size is visible | The old size with the old content, or the new size. Old bytes behind the new size never come back. |
+| Truncate | The new size is visible | The old size with the old content, or the new size. Old bytes behind the new size never come back while Axiom grows the file. |
 
 - Metadata changes become durable in the order of the calls.
 - After a rename of a new file over an old one without a sync, a crash leaves one of the two complete
@@ -69,7 +70,10 @@ another or a removed file never appear, also after a crash. Three rules give thi
 2. A freed block is not used again until the transaction that freed it is durable.
 3. When a file grows, bytes from its old end to the end of that block are written as zeros first. If the
    running transaction made the file shorter and that block stays, the transaction is committed before
-   the zeros go to disk.
+   the zeros, or data in their place, go to disk. One mark for the whole transaction is enough. A
+   shortening that ends inside a block sets it, for any file, and the commit clears it. While it is set,
+   a call commits before it writes anything behind the old end in that block, zeros or data. So a commit
+   can come too often, but never too late.
 
 Emptying a file and rewriting it appear together only if both fit in one transaction and the disk has
 other free blocks. Else a crash can leave the file empty or partly written.
@@ -323,6 +327,16 @@ place of the inode table. So a torn write cannot hide the log.
 | 6. Totals | Blocks read before step 4 came from the images, so the cache stays valid. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |
 | 7. Cleanup | Ordinary transactions finish the orphans. Then it is `Ready`. |
 
+All orphan entries and their inodes are checked before step 4, with all that the record of an inode
+shows. A file or directory must use extents, also without a block. The root of the tree must have a
+valid header and entries in order, inside the volume, and without a block twice. `i_blocks` must count
+at least the blocks that the root and the attributes need. An operation makes the same checks before it
+adds an entry. Step 7 reads the nodes, bitmaps, and attribute blocks of the orphans, and compares each
+block with the fixed metadata. If one is damaged or lies there, the step changes nothing, the log gets
+state bit `0x2`, and the mount fails with `Refused`. Earlier steps stay, and the next mount for writing
+refuses the volume. An orphan without a name can be any kind of inode, one with a name only a regular
+file.
+
 Step 3 looks through the images, because a cut during a checkpoint can tear an orphan block at home
 while its right image is in the log. Until step 5 is durable, a replay can be repeated.
 
@@ -390,8 +404,9 @@ hold old bytes, so none is read, and a new inode is written over its full size.
 
 **Damage must not spread.** A block that is written or freed must be inside the volume, and outside
 fixed metadata, the reserved blocks of `resize_inode`, the journal, the orphan file, and the bitmaps and
-tables of its flexible group. A block to free must be marked as used, and one to allocate as free. Else
-`Corrupted`.
+tables of its flexible group. A block to free must be marked as used, and one to allocate as free. The
+group of a block that a file already has must have a valid bitmap. No operation writes a block that it
+also frees, or one that waits. Else `Corrupted`.
 
 **No space.** Without a usable block, waiting blocks are released by a commit, or by a checkpoint, and
 the choice is made once more. `NoSpace` changes nothing. `write` returns the count that it finished
@@ -499,7 +514,8 @@ When a link count falls to 0, `remove` or `rename` adds an orphan entry in the s
 returns the handle. The file stays readable and writable. The service calls `release` when the last user
 is gone. `release` accepts only an orphan without a name. It frees the blocks in steps, from the end,
 and then the inode. Shortening a file sets the new size and the entry in one operation, then frees in
-steps, and then removes the entry.
+steps. The entry goes in the operation that frees the last block behind the end. A file without a name
+loses its entry and its inode in one operation of its own, after the last block.
 
 An inode has at most one entry on disk. Memory keeps two facts: the shortening is not finished, and no
 name is left. The entry goes when neither holds.
@@ -592,7 +608,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     pub fn write(&mut self, at: WriteAt<'_>) -> Result<WriteStep, WriteError>;
     pub fn set_size(&mut self, change: SetSize) -> Result<Progress, WriteError>;
     pub fn set_metadata(&mut self, change: SetMetadata) -> Result<Inode, WriteError>;
-    pub fn release(&mut self, file: Handle) -> Result<Progress, WriteError>;
+    pub fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError>;
     pub fn sync(&mut self, sync: Sync) -> Result<(), WriteError>;
     pub fn waiting(&self) -> Waiting; // changes, orphans, frozen or not
     pub fn unmount(self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>>;
@@ -675,11 +691,18 @@ fixed mix has about 200 calls and each operation at least twice. It includes
 
 - a write across the old end, holes, unwritten extents, three tree depths, a full disk, and emptying and
   rewriting a file;
+- shortening into written and unwritten extents of several blocks, also over the border of two groups,
+  and with the limit of 16 groups in the middle of an extent;
 - growing during a shortening, shortening an open file without a name, a full orphan table reached in
   each way, and a shared attribute block;
 - a rename of each kind, long links, a dropped index, a takeover with wrong totals, a full log, a
   transaction with 128 blocks, a second life after a crash, and another writer after a clean unmount;
 - an unmount during a shortening, a crash with the counter at 2^31, and its end with a small limit.
+
+A random test plants files with extents of 1 to 70 blocks and trees up to depth 5. Every other extent
+of several blocks lies over the border of two groups if there is a free one. It shortens each file up to
+four times to any byte, with syncs, checkpoints, mounts, removals, and new bytes in usable blocks
+between the steps.
 
 40 random sequences of 60 calls use few names and sizes, so that they collide. Volumes have 1 and 4 KiB
 blocks, both orphan forms, both checksum seeds, at most 8 MiB, and groups of 256 to 1,024 blocks in
@@ -694,7 +717,7 @@ the version.
 
 - Recovery, model, and a walk by a separate parser that counts every block, link, and free bit run in
   `cargo test`, with a target of 30 seconds in a debug build on the CI runner. A tenth of the recoveries
-  is itself cut at every write and run again.
+  is itself cut at every write and run again. For the orphans it is one in 80.
 - `e2fsck -fy` on the raw image and then `-fn` give status 0, no "wrong" or "Fix", and legal names and
   content. This runs in `tools/ci.sh ext4`, with a target of 2 minutes, for all required cuts of the
   fixed mix and then random ones.
@@ -702,7 +725,15 @@ the version.
 
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
 only with text from a short list of exact lines: for volumes with `orphan_file`, and for the directed
-first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`.
+first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`. A raw
+image with orphans gives a line for each inode that `e2fsck` removes, and status 1 with `orphan_file`.
+If a file with a name waits to be shortened, or if a commit block is torn while an orphan waits,
+`debugfs` replays the journal instead, and the bytes must equal those of Axiom's replay. A copy gets the
+old sizes back, and `e2fsck -fn` must then complain about exactly what waits: each file without a name,
+an orphan file with entries, and each inode of a list that names a next one. Other files with a name
+give no line, so the tests look for their entries on the disk themselves. The lines are compared with
+the numbers of their inodes, blocks, and groups.
+
 For a commit block torn across sectors, `e2fsck` prints `Journal transaction <number> was corrupt, replay
 was aborted.` and exits with 0. The files are right, because `sync` had not returned.
 
@@ -721,6 +752,8 @@ was aborted.` and exits with 0. The files are right, because `sync` had not retu
 - File data written after the commit. A freed data block used before the commit, or a freed metadata
   block before the checkpoint.
 - A tail changed in place after an uncommitted truncate, or not cleared in a new block.
+- A shortening that frees blocks the file keeps, leaves the old length in the last extent, makes an
+  unwritten extent written, or rounds the size down to whole blocks.
 - Growing before a shortening is finished. A second orphan entry, or one removed too early.
 - `fdatasync` without a commit after a file grew, a hole was filled, or an extent was converted.
 - A recovery that ignores order, escapes, or the last commit's checksum. Wrong totals that stay.
@@ -738,6 +771,13 @@ journal outside their own code.
   (tested).
 - On a volume that needs recovery, a partial restore, a raw edit, or a mix of two copies can damage
   files, as on every journaled ext4 volume. Only whole copies are safe.
+- After a crash during a shortening, mount with Axiom before `e2fsck -fy` runs. Version 1.47.0
+  can damage such a file if its tree has nodes outside the inode: some of its blocks go, and the file
+  gets a size that covers the rest. It does the same on a volume that only `mke2fs` and `debugfs` wrote
+  (tested).
+- A shortening leaves the old bytes behind the new end in the last block, and the rule above clears them
+  when Axiom grows the file. If another system grows it, that system must clear them. What Linux does
+  there is not tested.
 - Mounts by Axiom do not show in the volume's mount count and times.
 - The first new name in an indexed directory removes its index. Another system searches it slowly until
   `e2fsck -D` runs.

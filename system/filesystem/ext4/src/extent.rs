@@ -10,9 +10,12 @@ use crate::geometry::Geometry;
 use crate::{BlockRead, Corruption, Error, Inode, Kind, Unsupported, Volume};
 
 pub(crate) const LOGICAL_END: u64 = 1 << 32;
-const INITIALIZED_MAX: u16 = 32_768;
+/// The longest written extent. A longer raw length marks an unwritten one.
+pub(crate) const INITIALIZED_MAX: u16 = 32_768;
 const READ_BLOCKS: u64 = 64;
-const HEADER: usize = 12;
+/// Interior nodes and a leaf on the longest path below a root.
+pub(crate) const MAX_DEPTH: u8 = 5;
+pub(crate) const HEADER: usize = 12;
 pub(crate) const ENTRY: usize = 12;
 
 /// A file and a byte offset for a bounded read.
@@ -221,7 +224,7 @@ impl Inode {
         Bytes(&self.block_field)
             .u16(6)
             .and_then(|depth| u8::try_from(depth).ok())
-            .filter(|&depth| depth <= 5)
+            .filter(|&depth| depth <= MAX_DEPTH)
             .ok_or_else(|| self.corrupt().into())
     }
 }
@@ -406,12 +409,7 @@ impl<D: BlockRead> Volume<D> {
                 .map_err(|_| Error::Device)?;
             bytes.get(..len).ok_or(link.corrupt())?
         } else {
-            let attribute_blocks = if link.attribute_block == 0 {
-                0
-            } else {
-                u64::from(self.sb.geometry.block_size / link.block_unit)
-            };
-            if link.blocks != attribute_blocks {
+            if !link.is_inline(self.sb.geometry.block_size) {
                 return Err(Unsupported::BlockMapped.into());
             }
             if !(1..=59).contains(&len) {

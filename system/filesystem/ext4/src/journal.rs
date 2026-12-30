@@ -21,20 +21,23 @@ use crate::{BlockRead, Corruption, MountError, SuperblockField};
 
 use self::format::Header;
 use self::locations::{
-    ExtentFile, Groups, InodeRecord, TreeRead, TreeWalk, descriptor_block, inode_record, read_inode,
+    ExtentFile, Groups, InodeRecord, TreeRead, TreeWalk, inode_record, read_inode,
 };
 use self::orphans::{OrphanCheck, OrphanFile};
 use self::scan::{Images, LogRead, Overlay, Replay, Scan};
 use self::verify::{AfterReplay, DescriptorPass, Outcome, RecoveryFlags};
 
 pub(crate) use self::format::MountIdentity;
-pub(crate) use self::locations::{GroupNumbers, Locations};
+pub(crate) use self::locations::{GroupNumbers, Locations, descriptor_block};
+pub(crate) use self::orphans::{ORPHAN_MAGIC, OrphanEntry, OrphanPlaces};
 pub(crate) use self::scan::{Image, MAX_IMAGES, MAX_TRANSACTION_IMAGES};
 pub(crate) use self::verify::superblock_in;
 
 pub(crate) const JOURNAL_INODE: u32 = 8;
 /// Blocks of one kind that a step reads at most.
-const VISITS: usize = 64;
+pub(crate) const VISITS: usize = 64;
+/// Files that can wait to be removed or shortened at one time.
+pub(crate) const MAX_ORPHANS: usize = 4096;
 /// Blocks in the extent tree of the journal. The first step also reads the
 /// superblock, a descriptor, inode 8, and the header.
 const JOURNAL_NODES: usize = VISITS - 4;
@@ -118,7 +121,17 @@ pub(crate) struct Plan {
     pub(crate) next_sequence: u32,
     /// The free counts of every group after the replay.
     pub(crate) groups: Vec<GroupNumbers>,
-    pub(crate) orphans: bool,
+    /// Groups in one flexible group.
+    pub(crate) per_flex: u32,
+    pub(crate) orphans: FoundOrphans,
+}
+
+/// What a volume says about its orphans after the replay. Their inodes are not
+/// checked yet.
+pub(crate) enum FoundOrphans {
+    /// The first inode of the list, or 0.
+    List(u32),
+    File(OrphanPlaces),
 }
 
 /// What leads to the log. Axiom never changes any of it.
@@ -387,7 +400,11 @@ impl Planner {
                 )?;
                 if done {
                     let outcome = after.outcome;
-                    return self.finish(outcome).map(Planning::Done);
+                    let orphans = match after.orphan_file.take() {
+                        Some(file) => FoundOrphans::File(file),
+                        None => FoundOrphans::List(outcome.first_orphan),
+                    };
+                    return self.finish(outcome.flags, orphans).map(Planning::Done);
                 }
             }
         }
@@ -395,8 +412,7 @@ impl Planner {
         Ok(Planning::More(self))
     }
 
-    fn finish(self, outcome: Outcome) -> Result<Plan, Refusal> {
-        let Outcome { flags, orphans } = outcome;
+    fn finish(self, flags: RecoveryFlags, orphans: FoundOrphans) -> Result<Plan, Refusal> {
         let found = self.found;
         if found.header.start != 0 && flags == RecoveryFlags::Clear {
             return Err(Refusal::Corrupted);
@@ -419,6 +435,7 @@ impl Planner {
             sequence: found.header.sequence,
             next_sequence: self.next_sequence,
             groups: self.groups,
+            per_flex: found.per_flex,
             orphans,
         })
     }

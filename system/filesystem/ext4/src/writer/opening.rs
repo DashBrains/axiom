@@ -5,7 +5,8 @@ use crate::mistake::{Mistake, planted};
 use super::device::{BlockWrite, Io, Persistence};
 use super::log::{LogId, NewLog, Start};
 use super::metadata::check_time;
-use super::{OpenError, WritableVolume};
+use super::orphans::Listing;
+use super::{OpenError, Progress, WritableVolume};
 
 /// A mount for writing, in steps of bounded work. It recovers what an earlier
 /// mount of Axiom left behind. Stopping between two steps is as safe as a
@@ -20,9 +21,13 @@ enum Stage<D> {
     Start(Io<D>),
     Plan(Io<D>, Planner),
     Check(Io<D>, Plan),
+    /// Some orphans are not checked yet.
+    Orphans(Checked<D>, Listing),
     /// The images after this block are not home yet.
     Replay(Checked<D>, Option<u64>),
-    Ready(Checked<D>),
+    Mount(Checked<D>),
+    /// Files wait to be shortened or removed.
+    CleanUp(WritableVolume<D>),
 }
 
 /// A volume that passed every check. Until the replay ends, it sees the images
@@ -64,12 +69,19 @@ impl<D: BlockWrite> Opening<D> {
         })
     }
 
+    /// True if the next step finishes a part of an orphan.
+    #[cfg(test)]
+    pub(super) fn finishes_orphans(&self) -> bool {
+        matches!(self.stage, Stage::CleanUp(_))
+    }
+
     /// Does the next piece of work.
     ///
     /// # Errors
     ///
-    /// A refused volume is unchanged. After a device failure, opening the
-    /// volume again repeats the recovery.
+    /// A refused volume is unchanged, unless the damage was only met while an
+    /// orphan was finished. Then the volume is marked, and earlier steps stay.
+    /// After a device failure, opening the volume again repeats the recovery.
     pub(crate) fn step(self) -> Result<OpenStep<D>, OpenError> {
         let Self { now, random, stage } = self;
         let stage = match stage {
@@ -84,29 +96,44 @@ impl<D: BlockWrite> Opening<D> {
                 Planning::Done(plan) => Stage::Check(io, plan),
             },
             Stage::Check(mut io, plan) => {
-                if plan.orphans {
-                    return Err(OpenError::Orphans);
-                }
                 io.set_block_size(plan.sb.geometry.block_size);
                 #[cfg(test)]
                 if planted(Mistake::RenewBeforeReplay) {
                     renew_before_replay(&mut io, &plan, random)?;
                 }
+                let (state, sequence) = (plan.state, plan.sequence);
+                let next_sequence = plan.next_sequence;
+                let (volume, listing) = WritableVolume::assemble(io, plan)?;
                 let checked = Checked {
-                    state: plan.state,
-                    sequence: plan.sequence,
-                    next_sequence: plan.next_sequence,
-                    volume: WritableVolume::assemble(io, plan)?,
+                    volume,
+                    state,
+                    sequence,
+                    next_sequence,
                 };
-                Stage::Replay(checked, None)
+                Stage::Orphans(checked, listing)
+            }
+            Stage::Orphans(mut checked, mut listing) => {
+                if checked.volume.read_orphans(&mut listing)? {
+                    Stage::Replay(checked, None)
+                } else {
+                    Stage::Orphans(checked, listing)
+                }
             }
             Stage::Replay(mut checked, after) => match checked.volume.replay(after)? {
                 Some(last) => Stage::Replay(checked, Some(last)),
-                None => Stage::Ready(checked),
+                None => Stage::Mount(checked),
             },
-            Stage::Ready(checked) => {
-                return finish(checked, Mount { now, random }).map(OpenStep::Ready);
+            Stage::Mount(checked) => {
+                let volume = finish(checked, Mount { now, random })?;
+                if volume.waiting().orphans == 0 {
+                    return Ok(OpenStep::Ready(volume));
+                }
+                Stage::CleanUp(volume)
             }
+            Stage::CleanUp(mut volume) => match volume.clean_up(now)? {
+                Progress::More => Stage::CleanUp(volume),
+                Progress::Done => return Ok(OpenStep::Ready(volume)),
+            },
         };
 
         Ok(OpenStep::More(Self { now, random, stage }))
@@ -146,7 +173,8 @@ struct Mount {
     random: [u8; 12],
 }
 
-/// Everything after the replay. The images are home and durable.
+/// Takes the log and the flags after the replay. The images are home and
+/// durable.
 fn finish<D: BlockWrite>(
     checked: Checked<D>,
     mount: Mount,

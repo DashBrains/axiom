@@ -5,11 +5,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
+use super::super::orphans::Usage;
 use super::super::volume::Scope;
 use super::super::{Cause, OpenError, WriteError};
 use super::cuts::{self, Plan};
 use super::disk::{Fault, Image};
-use super::files::volume;
+use super::files::{orphan_volume, volume};
 use super::life::{Life, NOTHING};
 use super::recovery::{Checker, Depth};
 use super::std;
@@ -28,7 +29,55 @@ enum Call {
     Sync(Scope),
     Checkpoint,
     Unmount,
+    /// Takes a name of a file that is in use.
+    Unlink(&'static str),
+    Shorten(&'static str, usize),
+    /// Frees more of a file that is shorter now.
+    GoOn(&'static str),
+    Release(&'static str),
 }
+
+/// Calls for one volume.
+#[derive(Clone, Copy)]
+struct Mix {
+    volume: fn(&str) -> Image,
+    calls: &'static [Call],
+    /// The first call that gets faults.
+    from: usize,
+}
+
+const METADATA: Mix = Mix {
+    volume,
+    calls: &CALLS,
+    from: 0,
+};
+
+const ORPHANS: Mix = Mix {
+    volume: orphan_volume,
+    calls: &[
+        Call::Open,
+        Call::Shorten("cut1", 2),
+        Call::Sync(Scope::Data),
+        Call::GoOn("cut1"),
+        Call::Unlink("cut1"),
+        Call::Unlink("share1"),
+        Call::Sync(Scope::All),
+        Call::Release("cut1"),
+        Call::Release("cut1"),
+        Call::Checkpoint,
+        Call::Release("share1"),
+        Call::Unlink("dir"),
+        Call::Unlink("alone"),
+        Call::Release("share1"),
+        Call::Sync(Scope::All),
+        Call::Release("alone"),
+        Call::Shorten("cut3", 0),
+        Call::GoOn("cut3"),
+        // The directory and the rest of the last file still wait.
+        Call::Unmount,
+    ],
+    from: 1,
+};
 
 const CALLS: [Call; 22] = [
     Call::Open,
@@ -80,6 +129,10 @@ fn call(life: &mut Life, call: Call) -> Result<(), Failed> {
                 .map_err(WriteError::from)
         }
         Call::Unmount => return life.unmount().map_err(Failed::Unmount),
+        Call::Unlink(name) => life.unlink(name, Usage::InUse).map(drop),
+        Call::Shorten(name, blocks) => life.shorten(life.planted(name), blocks),
+        Call::GoOn(name) => life.go_on(life.planted(name)).map(drop),
+        Call::Release(name) => life.release(life.planted(name)).map(drop),
     };
 
     done.map_err(Failed::Call)
@@ -95,10 +148,10 @@ enum Failed {
 /// Runs the calls with one fault. A volume that froze must stay frozen, and a
 /// failed read may have no effect at all. Also returns true if the fault ended
 /// the life.
-fn run(name: &str, request: usize, fault: Fault) -> Result<(Life, bool), String> {
-    let mut life = Life::new(volume_of(name), 51);
+fn run(mix: Mix, base: &Life, (request, fault): (usize, Fault)) -> Result<(Life, bool), String> {
+    let mut life = base.again();
     life.drive.plan(request, fault);
-    for step in CALLS {
+    for &step in mix.calls {
         let states = life.states.len();
         let Err(failed) = call(&mut life, step) else {
             let volume = life.volume.as_ref();
@@ -164,34 +217,29 @@ fn stays_frozen(mut life: Life) -> Result<Life, String> {
     Ok(life)
 }
 
-fn volume_of(name: &str) -> Image {
-    std::thread_local! {
-        static LAST: core::cell::RefCell<Option<(String, Image)>> =
-            const { core::cell::RefCell::new(None) };
-    }
-    LAST.with_borrow_mut(|last| {
-        if last.as_ref().is_none_or(|(of, _)| of != name) {
-            *last = Some((name.into(), volume(name)));
-        }
-
-        last.as_ref().unwrap().1.clone()
-    })
-}
-
 /// The mix with a fault in each request, then every cut from there on.
 pub(super) fn one_fault_anywhere(name: &str) -> Result<usize, String> {
+    one_fault_in(name, METADATA)
+}
+
+fn one_fault_in(name: &str, mix: Mix) -> Result<usize, String> {
+    let base = Life::new((mix.volume)(name), 51);
     let requests = {
-        let mut life = Life::new(volume_of(name), 51);
-        for step in CALLS {
+        let mut life = base.again();
+        let mut first = 0;
+        for (index, &step) in mix.calls.iter().enumerate() {
+            if index == mix.from {
+                first = life.drive.total();
+            }
             call(&mut life, step).unwrap();
         }
-        life.drive.total()
+        first..life.drive.total()
     };
     let mut disks = 0;
-    for request in 0..requests {
+    for request in requests {
         for fault in FAULTS {
             let context = |error| format!("{name}, {fault:?} at request {request}: {error}");
-            let (life, stopped) = run(name, request, fault).map_err(context)?;
+            let (life, stopped) = run(mix, &base, (request, fault)).map_err(context)?;
             let trace = life.trace();
             // Without an effect, the rest of the mix is like any other.
             let from = if stopped {
@@ -213,6 +261,21 @@ pub(super) fn one_fault_anywhere(name: &str) -> Result<usize, String> {
     Ok(disks)
 }
 
+fn orphans_survive_faults(name: &str) {
+    let disks = one_fault_in(name, ORPHANS).unwrap();
+    std::eprintln!("faults with orphans on {name}: {disks} disks");
+}
+
+#[test]
+fn every_request_with_an_orphan_file_fails_once() {
+    orphans_survive_faults("file-1k");
+}
+
+#[test]
+fn every_request_with_an_orphan_list_fails_once() {
+    orphans_survive_faults("list-4k");
+}
+
 #[test]
 fn every_request_fails_once_on_file_1k() {
     let disks = one_fault_anywhere("file-1k").unwrap();
@@ -228,7 +291,7 @@ fn every_request_fails_once_on_list_4k() {
 /// Disks that need a recovery, each with the only legal state: one in use, and
 /// every torn superblock.
 fn unfinished(name: &str) -> Result<Vec<(Image, Tree)>, String> {
-    let mut life = Life::new(volume_of(name), 53);
+    let mut life = Life::new(volume(name), 53);
     life.open().unwrap();
     for _ in 0..2 {
         let file = life.any_file();
@@ -254,37 +317,93 @@ fn unfinished(name: &str) -> Result<Vec<(Image, Tree)>, String> {
 
 /// One fault in each request of a mount that recovers, then every cut.
 pub(super) fn one_fault_in_a_recovery(name: &str) -> Result<[usize; 2], String> {
-    let mut runs = 0;
-    let mut disks = 0;
+    let mut counts = [0; 2];
     for (index, (image, tree)) in unfinished(name)?.into_iter().enumerate() {
-        let requests = {
-            let mut life = Life::with_tree(image.clone(), tree.clone(), 55);
-            life.open().map_err(|error| format!("{error:?}"))?;
-            life.drive.total()
-        };
-        for request in 0..requests {
-            for fault in FAULTS {
-                let context =
-                    |error| format!("{name}, disk {index}, {fault:?} at {request}: {error}");
-                let mut life = Life::with_tree(image.clone(), tree.clone(), 55);
-                life.drive.plan(request, fault);
-                let harmless = match life.open() {
-                    Ok(()) => fault == Fault::SucceedsAndLoses && !life.drive.lost(),
-                    Err(error) => error == OpenError::Refused(Refusal::Device),
-                };
-                if !life.drive.faulted() || !harmless {
-                    return Err(context("the mount hid the fault".into()));
-                }
-                let counts = Checker::new(&life.trace(), Depth::Flat)
-                    .all(Plan::full(0, 56))
-                    .map_err(context)?;
-                runs += 1;
-                disks += counts.disks;
+        let base = Life::with_tree(image, tree, 55);
+        one_fault_in_a_mount(&base, Cuts::All, &mut counts)
+            .map_err(|error| format!("{name}, disk {index}, {error}"))?;
+    }
+
+    Ok(counts)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Cuts {
+    All,
+    /// Those after the fault. The others are the same without it.
+    Later,
+}
+
+fn one_fault_in_a_mount(
+    base: &Life,
+    cuts: Cuts,
+    [runs, disks]: &mut [usize; 2],
+) -> Result<(), String> {
+    let requests = {
+        let mut life = base.again();
+        life.open().map_err(|error| format!("{error:?}"))?;
+        life.drive.total()
+    };
+    for request in 0..requests {
+        for fault in FAULTS {
+            let context = |error| format!("{fault:?} at {request}: {error}");
+            let mut life = base.again();
+            life.drive.plan(request, fault);
+            let harmless = match life.open() {
+                Ok(()) => fault == Fault::SucceedsAndLoses && !life.drive.lost(),
+                Err(error) => error == OpenError::Refused(Refusal::Device),
+            };
+            if !life.drive.faulted() || !harmless {
+                return Err(context("the mount hid the fault".into()));
             }
+            let from = match cuts {
+                Cuts::All => 0,
+                Cuts::Later if life.volume.is_some() => life.trace().events.len(),
+                Cuts::Later => life.drive.faulted_at(),
+            };
+            let plan = Plan {
+                from,
+                ..Plan::full(0, 56)
+            };
+            let counts = Checker::new(&life.trace(), Depth::Flat)
+                .all(plan)
+                .map_err(context)?;
+            *runs += 1;
+            *disks += counts.disks;
         }
     }
 
-    Ok([runs, disks])
+    Ok(())
+}
+
+/// The same for a mount that finishes orphans.
+fn cleanup_survives_faults(name: &str) {
+    let mut life = Life::new(orphan_volume(name), 57);
+    life.open().unwrap();
+    for (name, blocks) in [("cut1", 2), ("cut3", 0), ("both1", 1)] {
+        life.shorten(life.planted(name), blocks).unwrap();
+    }
+    for name in ["both1", "share1", "dir"] {
+        life.unlink(name, Usage::Unused).unwrap();
+    }
+    life.sync(Scope::All).unwrap();
+
+    let mut base = Life::with_tree(life.drive.image().flatten(), life.tree().clone(), 58);
+    base.area = life.area.clone();
+    let mut counts = [0; 2];
+    one_fault_in_a_mount(&base, Cuts::Later, &mut counts).unwrap();
+    let [runs, disks] = counts;
+    std::eprintln!("faults in a cleanup of {name}: {runs} runs, {disks} disks");
+}
+
+#[test]
+fn every_request_of_a_cleanup_fails_once_with_a_list() {
+    cleanup_survives_faults("list-1k");
+}
+
+#[test]
+fn every_request_of_a_cleanup_fails_once_with_an_orphan_file() {
+    cleanup_survives_faults("file-4k");
 }
 
 fn recovery_survives_faults(name: &str) {

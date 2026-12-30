@@ -22,6 +22,25 @@ impl fmt::Display for Cause {
 
 impl core::error::Error for Cause {}
 
+impl Cause {
+    /// An error of the reader for metadata that must exist.
+    pub(super) fn of_read(error: Error, missing: Self) -> Self {
+        match error {
+            Error::Device => Self::Device,
+            Error::Corrupted(cause) => Self::Corrupted(cause),
+            Error::Unsupported(_)
+            | Error::NotFound
+            | Error::NotDirectory
+            | Error::NotFile
+            | Error::NotSymlink
+            | Error::InvalidName
+            | Error::InvalidPosition
+            | Error::WrongVolume
+            | Error::BufferTooSmall { .. } => missing,
+        }
+    }
+}
+
 /// Why a volume cannot be opened for writing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OpenError {
@@ -29,9 +48,6 @@ pub(crate) enum OpenError {
     NoFlush,
     ReadOnlyDevice,
     InvalidTime,
-    /// Files wait to be removed or shortened, which needs the operations that
-    /// free blocks.
-    Orphans,
     Refused(Refusal),
 }
 
@@ -41,7 +57,6 @@ impl fmt::Display for OpenError {
             Self::NoFlush => "the device cannot make ext4 writes durable",
             Self::ReadOnlyDevice => "the ext4 device is read-only",
             Self::InvalidTime => "the time does not fit an ext4 volume",
-            Self::Orphans => "unfinished removals on an ext4 volume are not supported",
             Self::Refused(cause) => return cause.fmt(f),
         };
         f.write_str(message)
@@ -62,6 +77,32 @@ impl From<Cause> for OpenError {
             Cause::Device => Refusal::Device,
             Cause::Corrupted(corruption) => Refusal::Metadata(corruption),
         })
+    }
+}
+
+/// A failed cleanup after the replay. The volume is frozen then, and every
+/// other error belongs to calls that name a file.
+impl From<WriteError> for OpenError {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Corrupted(corruption)
+            | WriteError::ReadOnly(Cause::Corrupted(corruption)) => {
+                Cause::Corrupted(corruption).into()
+            }
+            WriteError::Device | WriteError::ReadOnly(Cause::Device) => Cause::Device.into(),
+            WriteError::RemountNeeded
+            | WriteError::WrongVolume
+            | WriteError::Stale
+            | WriteError::Protected
+            | WriteError::InvalidTime
+            | WriteError::InvalidMode
+            | WriteError::Unsupported(_)
+            | WriteError::AccessList
+            | WriteError::SmallInode
+            | WriteError::TooLarge
+            | WriteError::HasName
+            | WriteError::TooManyOrphans => Self::Refused(Refusal::Corrupted),
+        }
     }
 }
 
@@ -92,6 +133,10 @@ pub(crate) enum WriteError {
     SmallInode,
     /// The operation needed more blocks than one may change.
     TooLarge,
+    /// Only a file without a name can be released.
+    HasName,
+    /// Too many files wait to be shortened or removed.
+    TooManyOrphans,
 }
 
 impl fmt::Display for WriteError {
@@ -115,12 +160,20 @@ impl fmt::Display for WriteError {
             Self::AccessList => "changing the mode of an ext4 access list is not supported",
             Self::SmallInode => "the ext4 inode has no room for complete times",
             Self::TooLarge => "the ext4 change needs too many blocks",
+            Self::HasName => "the ext4 file still has a name",
+            Self::TooManyOrphans => "too many ext4 files wait to be shortened or removed",
         };
         f.write_str(message)
     }
 }
 
 impl core::error::Error for WriteError {}
+
+impl From<Unsupported> for WriteError {
+    fn from(cause: Unsupported) -> Self {
+        Self::Unsupported(cause)
+    }
+}
 
 impl From<Cause> for WriteError {
     fn from(cause: Cause) -> Self {
@@ -132,14 +185,14 @@ impl From<Cause> for WriteError {
 }
 
 impl WriteError {
-    /// An error of the reader for an inode that a handle names.
-    pub(super) fn from_inode_read(error: Error) -> Self {
+    /// An error of the reader for a block, or for an inode that a handle names.
+    pub(super) fn from_read(error: Error) -> Self {
         match error {
             Error::Corrupted(cause) => Self::Corrupted(cause),
             Error::Unsupported(cause) => Self::Unsupported(cause),
             Error::NotFound => Self::Stale,
             Error::WrongVolume => Self::WrongVolume,
-            // Reading an inode by number gives none of the others.
+            // These reads give none of the others.
             Error::Device
             | Error::NotDirectory
             | Error::NotFile
