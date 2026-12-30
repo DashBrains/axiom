@@ -136,6 +136,11 @@ pub(crate) fn draw_panic(_info: &core::panic::PanicInfo<'_>) {}
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::pci_config::PciConfig as ConfigAccess;
 
+/// Whether the accesses of devices see the caches of the CPU. If not, a driver
+/// has to maintain them for the memory that it shares with a device.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use self::machine::HAS_COHERENT_DEVICES;
+
 /// What the firmware tables keep from drivers. The backend reads the tables
 /// once, in `start_interrupts`, and a table that it cannot use does not stop
 /// the boot.

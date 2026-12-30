@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod devices;
 pub mod heap;
 pub mod memory;
 mod messages;
@@ -37,6 +38,7 @@ mod service;
 pub mod thread;
 mod thread_local;
 mod threads;
+pub use devices::*;
 pub use messages::*;
 pub use service::*;
 pub use threads::*;

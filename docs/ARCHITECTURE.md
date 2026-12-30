@@ -105,7 +105,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.7 can create memory objects and map, reserve,
+A program built for ABI version 1.8 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -217,6 +217,15 @@ ABI 1.7 adds `thread_self`, `thread_create`, `thread_start`, `thread_exit`,
 `thread_wait`, and `thread_set_pointer`. A handle to a thread cannot be sent or
 granted. Several threads can call or wait at one endpoint, and each message or reply
 goes to one of them.
+
+ABI 1.8 adds `device_info`, `device_assign`, and `device_wait`. A handle to the devices
+root lists every PCI function of the boot scan and assigns one of them. The result is a
+device object for one use. Its handles can be copied and sent. The kernel thread resets
+the device, one short step in each turn, and `device_wait` returns when it is ready or
+stuck. A device is stuck if it does not confirm its reset. It then stays out of use until
+another `device_assign` succeeds. The registry in `devices/` has the only copy of this
+state. A program cannot start or use a device yet, and only test images make a handle to
+the root. [Device access from user space](adr/0060-device-access-from-user-space.md)
 
 `wait_any` watches up to eight read handles on channels or the network device.
 `channel_wait` watches up to eight channels for messages, room to send, or
@@ -331,7 +340,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
   the validation and programming of message capabilities, the steps of a
   confirmed reset, and the checks before a function, its registers, or its
-  ports are given out. No program can get a device yet
+  ports are given out
   ([ADR 0060](adr/0060-device-access-from-user-space.md)). The x86-64 adapter binds and counts
   message vectors. `drivers/` owns the VirtIO libraries and
   `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter

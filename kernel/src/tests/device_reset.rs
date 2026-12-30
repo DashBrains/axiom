@@ -17,7 +17,10 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use pci::{PageRefusal, PageRequest, Progress, ResetError};
+use core::sync::atomic::Ordering;
+
+use object_arena::ObjectId;
+use pci::{GroupRefusal, PageRefusal, PageRequest, Progress, ResetError};
 
 use super::checks::Checks;
 use super::low_byte;
@@ -25,8 +28,8 @@ use crate::arch;
 use crate::devices;
 use crate::devices::block::{self, SpareDisk, VIRTIO_BLK_MODERN, VIRTIO_VENDOR};
 use crate::devices::message_interrupts::{self as messages, Mode};
-use crate::devices::registry::{self, OwnerError, Refusal};
-use crate::devices::reset::{DeviceReset, StartError};
+use crate::devices::registry::{self, AssignError, OwnerError, Refusal};
+use crate::devices::reset::hooks::HIDE_CONFIRMATION;
 use crate::memory;
 use crate::scheduler::clock;
 
@@ -40,6 +43,42 @@ const LINE_AND_LATENCY: u8 = 0x0c;
 const BARS: [u8; 6] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24];
 const FIRST_CAPABILITY: u8 = 0x34;
 const CAP_EXPRESS: u8 = 0x10;
+
+/// Why a reset cannot start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartError {
+    /// The function does not exist, or it has an owner.
+    Owner(OwnerError),
+    /// It cannot be given out.
+    Refused(GroupRefusal),
+}
+
+/// The reset of an assigned function, driven by this case and not by the
+/// kernel thread. No device object belongs to it. At its end the case itself
+/// frees the function. How the kernel does that is checked by `udev-reset`.
+struct DeviceReset(pci::Address);
+
+impl DeviceReset {
+    fn new(address: pci::Address) -> Result<Self, StartError> {
+        let nobody = ObjectId::from_raw(0);
+        registry::assign(address, || Ok(nobody)).map_err(|error| match error {
+            AssignError::Refused(Refusal::Owner(error)) => StartError::Owner(error),
+            AssignError::Refused(Refusal::Check(error)) => StartError::Refused(error),
+            AssignError::NoObject(error) => panic!("the case makes no object: {error:?}"),
+        })?;
+        Ok(Self(address))
+    }
+
+    fn step(&self) -> Result<Progress, OwnerError> {
+        let progress = registry::step_reset(self.0).ok_or(OwnerError::NotClaimed)?;
+        if matches!(progress, Progress::Confirmed | Progress::Failed(_)) {
+            let again = [(); 2].map(|()| registry::step_reset(self.0));
+            assert_eq!(again, [Some(progress); 2], "more steps change nothing");
+            registry::forget_assignment(self.0);
+        }
+        Ok(progress)
+    }
+}
 
 fn find(description: &str, matches: impl Fn(&pci::Function) -> bool) -> pci::Function {
     devices::functions().find(matches).expect(description)
@@ -95,7 +134,7 @@ fn express_capability(address: pci::Address) -> u8 {
 }
 
 /// Steps until the reset ends. Returns the end and the ticks that it took.
-fn finish(reset: &mut DeviceReset) -> (Progress, u64) {
+fn finish(reset: &DeviceReset) -> (Progress, u64) {
     let start = clock::ticks();
     for _ in 0..1000 {
         match reset.step().expect("the reset owns the disk") {
@@ -113,8 +152,8 @@ fn finish(reset: &mut DeviceReset) -> (Progress, u64) {
 }
 
 fn reset(address: pci::Address) -> Progress {
-    let mut reset = DeviceReset::new(address).expect("a reset can start");
-    finish(&mut reset).0
+    let reset = DeviceReset::new(address).expect("a reset can start");
+    finish(&reset).0
 }
 
 fn pattern(round: u8) -> [u8; virtio_blk::SECTOR_SIZE] {
@@ -214,8 +253,11 @@ fn owners(c: &mut Checks) {
         (function.class, function.subclass) == (0x01, 0x06)
     })
     .address;
-    c.check("a function without a function-level reset has none")
-        .equals(DeviceReset::new(ahci).err(), Some(StartError::Unsupported));
+    c.check("one of several functions cannot be reset alone")
+        .equals(
+            DeviceReset::new(ahci).err(),
+            Some(StartError::Refused(GroupRefusal::SeveralFunctions)),
+        );
     let nowhere = pci::Address {
         bus: 0xff,
         device: 0x1f,
@@ -236,7 +278,7 @@ fn ranges(c: &mut Checks, modern: pci::Address, transitional: pci::Address) {
     );
     c.check("a root port cannot").equals(
         registry::check_group(port),
-        Err(Refusal::Check(pci::GroupRefusal::Header)),
+        Err(Refusal::Check(GroupRefusal::Header)),
     );
 
     let page = |bar, offset| {
@@ -268,8 +310,8 @@ fn rounds(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
     let pages = mapped_pages();
 
     for round in 0..ROUNDS {
-        let mut reset = DeviceReset::new(address).expect("a reset can start");
-        let (end, ticks) = finish(&mut reset);
+        let reset = DeviceReset::new(address).expect("a reset can start");
+        let (end, ticks) = finish(&reset);
         assert_eq!(end, Progress::Confirmed, "round {round}");
         assert!(ticks >= 12, "round {round}: only {ticks} ticks of silence");
         assert_eq!(&Registers::read(address), settings, "round {round}");
@@ -301,14 +343,14 @@ fn failure(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
         length: 0x1000,
     };
     let page = registry::check_pages(address, request);
-    let mut reset = DeviceReset::new(address).expect("a reset can start");
-    reset.hide_confirmation();
+    let reset = DeviceReset::new(address).expect("a reset can start");
+    HIDE_CONFIRMATION.store(true, Ordering::Relaxed);
     let failed = Progress::Failed(ResetError::NotCleared);
 
     c.check("a reset without its confirmation has failed")
-        .equals(finish(&mut reset).0, failed);
-    c.check("more steps change nothing")
-        .equals([reset.step(), reset.step()], [Ok(failed), Ok(failed)]);
+        .equals(finish(&reset).0, failed);
+    HIDE_CONFIRMATION.store(false, Ordering::Relaxed);
+    c.pass("more steps change nothing");
     c.check("the device has lost its addresses").equals(
         BARS.map(|offset| read(address, offset) & !0xf),
         [0; BARS.len()],
@@ -329,7 +371,7 @@ fn failure(c: &mut Checks, disk: &mut SpareDisk, settings: &Registers) {
 }
 
 fn owned_meanwhile(c: &mut Checks, address: pci::Address) {
-    let mut reset = DeviceReset::new(address).expect("a reset can start");
+    let reset = DeviceReset::new(address).expect("a reset can start");
     assert_eq!(reset.step(), Ok(Progress::Working));
     c.check("nobody can claim a function during its reset")
         .equals(registry::claim(address), Err(OwnerError::Busy));
@@ -342,18 +384,7 @@ fn owned_meanwhile(c: &mut Checks, address: pci::Address) {
         Some(StartError::Owner(OwnerError::Busy)),
     );
     c.check("the reset goes on and is confirmed")
-        .equals(finish(&mut reset).0, Progress::Confirmed);
-    c.check("then the function is free")
-        .equals(registry::claim(address), Ok(()));
-    registry::release(address).expect("release the disk");
-
-    let mut dropped = DeviceReset::new(address).expect("a reset can start");
-    for _ in 0..2 {
-        assert_eq!(dropped.step(), Ok(Progress::Working));
-    }
-    drop(dropped);
-    c.check("a reset that is dropped frees it too")
-        .equals(self::reset(address), Progress::Confirmed);
+        .equals(finish(&reset).0, Progress::Confirmed);
 }
 
 fn message_table(c: &mut Checks, disk: &mut SpareDisk) {

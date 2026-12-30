@@ -443,6 +443,7 @@ mod messages {
         class: 0,
         subclass: 0,
         prog_if: 0,
+        revision: 0,
         header_type: 0,
         multi_function: false,
     };

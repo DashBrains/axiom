@@ -127,6 +127,8 @@ readonly x86_session_table=(
     'userland|self|userland|-|fat|-|usermode sh and its utilities, exit back to the kernel shell, a second session'
     'block|self|batch|-|fixture|-|the VirtIO block device: reads, write/flush/reread, refusals, errors, recovery'
     'device-reset|self|batch|-|fat|-|two disks behind root ports that no driver owns: owners, checks, resets, and a failed one'
+    'udev-reset|self|batch|-|fat|-|a program gets a device: its first reset, a stuck one, last handles, and waits'
+    'udev-negative|self|batch|-|fat|-|the device calls refuse bad arguments, busy and unsupported functions, and full tables in order'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
     'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
@@ -494,8 +496,17 @@ run_qemu() {
     local device_args=()
     if [[ "$session" == apic ]]; then
         device_args=(-nic none -device edu -device e1000e)
-    elif [[ "$session" == device-reset ]]; then
+    elif [[ "$session" == device-reset || "$session" == udev-* ]]; then
         attach_port_disks
+    fi
+    if [[ "$session" == udev-negative ]]; then
+        # The first one has a reset and MSI-X, and says that it is one of several
+        # functions. The second one sits on the root bus and has no reset.
+        device_args+=(
+            -device "pcie-root-port,id=port3,chassis=3,slot=3"
+            -device "virtio-rng-pci,bus=port3,multifunction=on"
+            -device "virtio-rng-pci,disable-legacy=on"
+        )
     fi
     if [[ "$session_cpu" != - ]]; then
         cpu_args=(-cpu "$session_cpu")
@@ -1328,8 +1339,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
             expect_lines '^test abi-version: 21 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.8, this kernel has 1\.7$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.7$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.9, this kernel has 1\.8$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.8$' 4
             expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1719,8 +1730,22 @@ check_case() {
             ;;
         device-reset)
             expect_status "$status_success"
-            expect_lines '^device-reset: .* ok$' 39
-            expect_lines '^test device-reset: 39 checks passed$' 1
+            expect_lines '^device-reset: .* ok$' 37
+            expect_lines '^test device-reset: 37 checks passed$' 1
+            ;;
+        udev-reset)
+            expect_status "$status_success"
+            expect_lines '^udev-reset: .* ok$' 61
+            expect_lines '^test udev-reset: 61 checks passed$' 1
+            expect_lines '^devices: PCI 01:00\.0 is assigned and trusted$' 20
+            expect_lines '^devices: PCI 01:00\.0 is stuck and stays out of use: device kept its state through the reset$' 4
+            ;;
+        udev-negative)
+            expect_status "$status_success"
+            expect_lines '^udev-negative: .* ok$' 46
+            expect_lines '^test udev-negative: 46 checks passed$' 1
+            # A refused call does not log an assignment.
+            expect_lines '^devices: PCI .* is assigned and trusted$' 6
             ;;
         spawn)
             expect_status "$status_success"

@@ -749,7 +749,9 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
             | Object::Memory(_)
             | Object::File(_)
             | Object::Directory(_)
-            | Object::NetDevice => {}
+            | Object::NetDevice
+            | Object::DevicesRoot
+            | Object::Device(_) => {}
         }
 
         let present = round.memory.ready()?;

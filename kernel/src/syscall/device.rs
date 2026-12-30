@@ -1,0 +1,106 @@
+//! The calls for devices (ADR 0060). They are provisional, so only a program
+//! built for this ABI version reaches them.
+
+use abi::device::{DeviceInfo, DeviceState};
+use abi::{AxiomError, Handle, ObjectKind, Rights};
+use handle_table::Access;
+use object_arena::ObjectId;
+
+use super::user_memory::{Stop, UserBuffer, Write, complete, complete_before};
+use super::{user_handle, with_own_handles};
+use crate::console::println;
+use crate::devices::{self, registry};
+use crate::objects::wait::{CallError, Event, NEVER};
+use crate::objects::{ObjectArena, ProcessHandles, arena_error, device};
+use crate::scheduler::{Block, clock};
+
+/// `device_info(root or device, index, pointer)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn info(
+    caller: ObjectId,
+    source: u64,
+    index: u64,
+    pointer: u64,
+) -> Result<u64, CallError> {
+    let handle = user_handle(source)?;
+    with_own_handles(caller, |_, handles| described(handles, handle))?;
+    let index = u32::try_from(index).map_err(|_| AxiomError::InvalidArgument)?;
+    let destination = UserBuffer::<Write>::new(pointer, DeviceInfo::SIZE as u64)?;
+
+    complete(caller, |round| {
+        let id = described(round.handles, handle)?;
+        let destination = round.memory.check(round.arena, &destination)?;
+        let info = describe(round.arena, id, index)?;
+        let present = round.memory.ready()?;
+
+        destination.write_from(&present, &info.encode())?;
+        Ok(0)
+    })
+}
+
+/// The devices root or the device behind `handle`, which needs `READ`.
+fn described(handles: &ProcessHandles, handle: Handle) -> Result<ObjectId, AxiomError> {
+    let (kind, _, _) = handles.resolve(handle)?;
+    if kind != ObjectKind::DevicesRoot && kind != ObjectKind::Device {
+        return Err(AxiomError::WrongKind);
+    }
+    handles.get(handle, Access::new(kind, Rights::READ))
+}
+
+/// The record for the root or the device `id`, which [`described`] has found.
+fn describe(arena: &ObjectArena, id: ObjectId, index: u32) -> Result<DeviceInfo, AxiomError> {
+    let object = arena.get(id).map_err(arena_error)?;
+    let info = match object.as_device() {
+        // A device is one function until the kernel can assign several.
+        Ok(device) if index == 0 => registry::describe_object(device.address, id),
+        Ok(_) => None,
+        Err(_) => registry::describe(index),
+    };
+    info.ok_or(AxiomError::NotFound)
+}
+
+/// `device_assign(root, number)`.
+pub(super) fn assign(caller: ObjectId, root: u64, number: u64) -> Result<u64, AxiomError> {
+    let root = user_handle(root)?;
+    let (address, handle) = with_own_handles(caller, |arena, handles| {
+        handles.get(root, Access::new(ObjectKind::DevicesRoot, Rights::ADMIN))?;
+        let address = devices::address_of(number).ok_or(AxiomError::NotFound)?;
+        Ok((address, device::assign(arena, handles, address)?))
+    })?;
+
+    let pci::Address {
+        bus,
+        device,
+        function,
+    } = address;
+    println!("devices: PCI {bus:02x}:{device:02x}.{function} is assigned and trusted");
+    Ok(u64::from(handle.to_raw()))
+}
+
+/// `device_wait(device, timeout)`. Several threads can wait, and each gets the
+/// state. A state that ends the wait is reported even if the deadline has
+/// passed.
+pub(super) fn wait(caller: ObjectId, device: u64, timeout: u64) -> Result<u64, CallError> {
+    let handle = user_handle(device)?;
+    // `FOREVER` stays the highest tick count, which never passes.
+    let deadline = clock::ticks().saturating_add(timeout);
+
+    complete_before(caller, deadline, |round| {
+        let id = round
+            .handles
+            .get(handle, Access::new(ObjectKind::Device, Rights::READ))?;
+        let state = device::state(round.arena, id)?;
+        if !matches!(state, DeviceState::Preparing | DeviceState::Stopping) {
+            return Ok(state as u64);
+        }
+
+        if deadline != NEVER && clock::ticks() >= deadline {
+            return Err(AxiomError::TimedOut.into());
+        }
+        round.wait.register(round.arena, (id, Event::Device));
+        Err(Stop::Event(Block::Device { deadline }))
+    })
+}

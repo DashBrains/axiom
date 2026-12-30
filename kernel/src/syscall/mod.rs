@@ -20,6 +20,7 @@ use crate::scheduler::{self, Block, clock};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
 mod console;
+mod device;
 mod fs;
 mod handles;
 mod ipc;
@@ -162,6 +163,9 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
             scheduler::set_thread_pointer(arg0)?;
             Ok(0)
         }
+        syscall::DEVICE_INFO => device::info(process, arg0, arg1, arg2),
+        syscall::DEVICE_ASSIGN => Ok(device::assign(process, arg0, arg1)?),
+        syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

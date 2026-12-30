@@ -129,9 +129,11 @@ fn park(p: &Proxy, blocked: Block) {
         let wanted = match blocked {
             Block::Message { .. } => matches!(state, ThreadState::Blocked(Block::Message { .. })),
             Block::Page | Block::PageUntil(_) => is_waiting(p.slot()),
-            Block::Input | Block::Until(_) | Block::Process | Block::Thread { .. } => {
-                state == ThreadState::Blocked(blocked)
-            }
+            Block::Input
+            | Block::Until(_)
+            | Block::Process
+            | Block::Thread { .. }
+            | Block::Device { .. } => state == ThreadState::Blocked(blocked),
         };
         if wanted {
             return;

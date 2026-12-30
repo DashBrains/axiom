@@ -13,8 +13,10 @@ use core::fmt;
 use core::ops::BitOr;
 
 pub mod arch;
+pub mod device;
 pub mod memory;
 mod messages;
+mod record;
 pub mod thread;
 pub mod version;
 
@@ -164,10 +166,15 @@ pub enum ObjectKind {
     Directory = 9,
     /// The network device: raw Ethernet frames in and out.
     NetDevice = 10,
+    /// The list of all devices, from which they are assigned
+    /// ([`crate::device`]).
+    DevicesRoot = 30,
+    /// One assigned device, for one use ([`crate::device`]).
+    Device = 31,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Task,
         Self::Channel,
         Self::MemoryRegion,
@@ -178,6 +185,8 @@ impl ObjectKind {
         Self::File,
         Self::Directory,
         Self::NetDevice,
+        Self::DevicesRoot,
+        Self::Device,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -192,13 +201,28 @@ impl ObjectKind {
             8 => Some(Self::File),
             9 => Some(Self::Directory),
             10 => Some(Self::NetDevice),
+            30 => Some(Self::DevicesRoot),
+            31 => Some(Self::Device),
             _ => None,
         }
     }
 
     /// Dense index into [`ObjectKind::ALL`].
     pub const fn index(self) -> usize {
-        self as usize - 1
+        match self {
+            Self::Task => 0,
+            Self::Channel => 1,
+            Self::MemoryRegion => 2,
+            Self::Console => 3,
+            Self::Process => 4,
+            Self::Thread => 5,
+            Self::AddressSpace => 6,
+            Self::File => 7,
+            Self::Directory => 8,
+            Self::NetDevice => 9,
+            Self::DevicesRoot => 10,
+            Self::Device => 11,
+        }
     }
 }
 
@@ -590,6 +614,23 @@ pub mod syscall {
     /// needs `READ`). The timeout counts ticks, as in `wait_any`.
     /// `InvalidArgument` for the calling thread itself.
     pub const THREAD_WAIT: u64 = PROVISIONAL + 19;
+    // `PROVISIONAL + 20` belongs to the architecture, see `crate::arch`.
+    /// `device_info(root or device, index, pointer)`: writes a
+    /// [`crate::device::DeviceInfo`] record (the handle needs `READ`). On the
+    /// root the index counts all functions of the machine, on a device those
+    /// of the device. `NotFound` for an index past the last one.
+    pub const DEVICE_INFO: u64 = PROVISIONAL + 21;
+    /// `device_assign(root, number)`: gives the device with this number to
+    /// the caller and returns a handle to it with
+    /// [`crate::device::RIGHTS`] (the root needs `ADMIN`). The kernel resets
+    /// the device meanwhile, see `device_wait`. `NotFound` if there is no such
+    /// function, `Busy` if it has an owner, and `Unsupported` if the kernel
+    /// cannot give it out. A stuck device can be assigned again.
+    pub const DEVICE_ASSIGN: u64 = PROVISIONAL + 22;
+    /// `device_wait(device, timeout)`: blocks while the device is preparing or
+    /// stopping and returns its [`crate::device::DeviceState`] (the handle
+    /// needs `READ`). The timeout counts ticks, as in `wait_any`.
+    pub const DEVICE_WAIT: u64 = PROVISIONAL + 25;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1271,6 +1312,14 @@ mod tests {
             ],
             [79, 80, 81, 82, 83, 84]
         );
+        assert_eq!(
+            [
+                syscall::DEVICE_INFO,
+                syscall::DEVICE_ASSIGN,
+                syscall::DEVICE_WAIT,
+            ],
+            [85, 86, 89]
+        );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -1350,6 +1399,12 @@ mod tests {
 
         assert_eq!(ObjectKind::from_u8(0), None);
         assert_eq!(ObjectKind::from_u8(11), None);
+        assert_eq!(ObjectKind::from_u8(29), None);
+        assert_eq!(ObjectKind::from_u8(32), None);
+        assert_eq!(
+            [ObjectKind::DevicesRoot as u8, ObjectKind::Device as u8],
+            [30, 31]
+        );
     }
 
     #[test]

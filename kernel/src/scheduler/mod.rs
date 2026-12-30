@@ -61,6 +61,9 @@ pub(crate) enum Block {
     /// Until a thread stops, or the tick count reaches `deadline` (`u64::MAX`:
     /// never).
     Thread { deadline: u64 },
+    /// Until the reset of a device ends, or the tick count reaches `deadline`
+    /// (`u64::MAX`: never).
+    Device { deadline: u64 },
 }
 
 impl Block {
@@ -81,7 +84,8 @@ impl Block {
             Self::Until(deadline)
             | Self::Message { deadline }
             | Self::PageUntil(deadline)
-            | Self::Thread { deadline } => clock::ticks() >= deadline,
+            | Self::Thread { deadline }
+            | Self::Device { deadline } => clock::ticks() >= deadline,
             Self::Page | Self::Process => false,
         }
     }
@@ -409,7 +413,8 @@ pub(crate) fn wake(threads: ThreadSet) {
     feature = "test-user-copy",
     feature = "test-msg-negative",
     feature = "test-msg-call",
-    feature = "test-threads-negative"
+    feature = "test-threads-negative",
+    feature = "test-udev-negative"
 ))]
 pub(crate) fn refuse_page(threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();

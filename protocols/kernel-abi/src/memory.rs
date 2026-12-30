@@ -7,6 +7,7 @@
 //! not its end. Records are little-endian.
 
 use crate::Rights;
+use crate::record::{Reader, Writer};
 
 /// The rights `memory_create` accepts.
 pub const OBJECT_RIGHTS: Rights = Rights::READ
@@ -141,7 +142,7 @@ impl MapRequest {
         record.word(self.maximum);
         record.word(self.flags);
         record.word(self.reserved);
-        record.bytes
+        record.finish()
     }
 
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
@@ -193,7 +194,7 @@ impl RegionInfo {
         record.word(self.kind);
         record.word(self.cache_mode);
         record.word(self.reserved);
-        record.bytes
+        record.finish()
     }
 
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
@@ -234,7 +235,7 @@ impl AddressSpaceInfo {
         record.long(self.mapped);
         record.word(self.page_size);
         record.word(self.reserved);
-        record.bytes
+        record.finish()
     }
 
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
@@ -274,7 +275,7 @@ impl MemoryInfo {
         record.word(self.cache_mode);
         record.word(self.flags);
         record.word(self.reserved);
-        record.bytes
+        record.finish()
     }
 
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
@@ -287,69 +288,6 @@ impl MemoryInfo {
             flags: record.word(),
             reserved: record.word(),
         }
-    }
-}
-
-/// Fills a record of `N` bytes field by field.
-struct Writer<const N: usize> {
-    bytes: [u8; N],
-    at: usize,
-}
-
-impl<const N: usize> Writer<N> {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; N],
-            at: 0,
-        }
-    }
-
-    fn long(&mut self, value: u64) {
-        self.put(value.to_le_bytes());
-    }
-
-    fn word(&mut self, value: u32) {
-        self.put(value.to_le_bytes());
-    }
-
-    /// A field past the end would be a layout mistake. The layout tests
-    /// compare every field, so they would catch it.
-    fn put<const M: usize>(&mut self, field: [u8; M]) {
-        if let Some(slot) = self.bytes.get_mut(self.at..self.at + M) {
-            slot.copy_from_slice(&field);
-        }
-        self.at += M;
-    }
-}
-
-/// Reads a record of `N` bytes field by field.
-struct Reader<'a, const N: usize> {
-    bytes: &'a [u8; N],
-    at: usize,
-}
-
-impl<'a, const N: usize> Reader<'a, N> {
-    const fn new(bytes: &'a [u8; N]) -> Self {
-        Self { bytes, at: 0 }
-    }
-
-    fn long(&mut self) -> u64 {
-        u64::from_le_bytes(self.take())
-    }
-
-    fn word(&mut self) -> u32 {
-        u32::from_le_bytes(self.take())
-    }
-
-    /// See [`Writer::put`] for a field past the end.
-    fn take<const M: usize>(&mut self) -> [u8; M] {
-        let field = self
-            .bytes
-            .get(self.at..)
-            .and_then(<[u8]>::first_chunk)
-            .copied();
-        self.at += M;
-        field.unwrap_or([0; M])
     }
 }
 

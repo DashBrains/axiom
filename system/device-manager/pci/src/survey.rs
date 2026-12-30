@@ -6,8 +6,8 @@ use core::ops::Range;
 use crate::{
     Address, BAR_COUNT, BAR0, Bar, BarError, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY,
     Capability, ConfigSpace, Function, HEADER_TYPE, MAX_CAPABILITIES, MessageCapabilities,
-    MessageError, Msix, MsixLayout, Register, capabilities, command, decode, is_wide, low_word,
-    probe_mask, read8, read16, set_command,
+    MessageError, Msix, MsixLayout, Register, SUBSYSTEM, capabilities, command, decode, is_wide,
+    low_word, probe_mask, read8, read16, set_command,
 };
 
 const DECODING: u16 = COMMAND_IO | COMMAND_MEMORY;
@@ -25,7 +25,7 @@ const CAP_ENHANCED_ALLOCATION: u8 = 0x14;
 /// How long the capability for conventional devices says that it is.
 const ADVANCED_LENGTH: u8 = 6;
 
-const HEADER_CARDBUS: u8 = 2;
+pub(crate) const HEADER_CARDBUS: u8 = 2;
 
 /// The measured base address registers of one function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,12 +333,21 @@ impl Settings {
     };
 }
 
+/// The product that the function is part of, as its maker numbers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Subsystem {
+    pub vendor: u16,
+    pub device: u16,
+}
+
 /// One function as the boot found it. The checks and the reset use this copy
 /// and never ask the device again, so a device that failed or lies gets the
 /// same answer as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Survey {
     pub function: Function,
+    /// 0 for a bridge, whose header has it elsewhere or not at all.
+    pub subsystem: Subsystem,
     pub bars: Bars,
     pub settings: Settings,
     pub(crate) messages: Result<MessageCapabilities, MessageError>,
@@ -353,6 +362,7 @@ impl Survey {
     pub fn take(config: &mut impl ConfigSpace, function: Function) -> Self {
         let mut survey = Self {
             function,
+            subsystem: Subsystem::default(),
             bars: Bars::NONE,
             settings: Settings::NONE,
             messages: Err(MessageError::UnsupportedHeader),
@@ -369,6 +379,11 @@ impl Survey {
 
     fn read_endpoint(&mut self, config: &mut impl ConfigSpace) {
         let address = self.function.address;
+        let subsystem = config.read32(address.register(SUBSYSTEM));
+        self.subsystem = Subsystem {
+            vendor: low_word(subsystem),
+            device: low_word(subsystem >> 16),
+        };
         self.settings.command = command(config, address);
         self.settings.line_and_latency = low_word(config.read32(address.register(HEADER_TYPE)));
         for (index, bar) in (0..BAR_COUNT).zip(&mut self.settings.bars) {

@@ -11,6 +11,7 @@ use crate::console::boot_log;
 
 pub(crate) mod block;
 pub(crate) mod entropy;
+mod information;
 #[cfg_attr(
     not(feature = "test-apic"),
     expect(dead_code, reason = "only the APIC case configures message interrupts")
@@ -18,14 +19,11 @@ pub(crate) mod entropy;
 pub(crate) mod message_interrupts;
 pub(crate) mod net;
 pub(crate) mod registry;
-#[cfg_attr(
-    not(feature = "test-device-reset"),
-    expect(dead_code, reason = "only a test case resets a device")
-)]
 pub(crate) mod reset;
 pub(crate) mod virtio;
 pub(crate) mod wall_clock;
 
+pub(crate) use information::address_of;
 pub(crate) use registry::functions;
 
 /// Fills the device registry, binds the block and network devices, if any,
