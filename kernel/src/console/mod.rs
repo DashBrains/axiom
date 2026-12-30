@@ -1,9 +1,9 @@
 //! Kernel console: the platform serial writer behind a spin lock, and a
-//! lock-free input ring filled by the serial receive interrupt.
+//! lock-free input ring filled by the boot drain and serial receive interrupt.
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
 //! paths use [`force_write_fmt`], which never waits for it. Input has a
-//! single producer (the interrupt handler) and consumers that never run
+//! single producer at a time and consumers that never run
 //! concurrently (the shell task and `read` syscalls, which are never
 //! preempted), so atomics suffice (C1).
 
@@ -45,7 +45,7 @@ pub(crate) fn write_bytes(bytes: &[u8]) {
 
 const INPUT_CAPACITY: usize = 256;
 static INPUT: [AtomicU8; INPUT_CAPACITY] = [const { AtomicU8::new(0) }; INPUT_CAPACITY];
-/// Next slot the interrupt handler writes (only it advances `INPUT_HEAD`).
+/// Next slot the producer writes (only it advances `INPUT_HEAD`).
 static INPUT_HEAD: AtomicUsize = AtomicUsize::new(0);
 /// Next slot a consumer reads (only consumers advance `INPUT_TAIL`).
 static INPUT_TAIL: AtomicUsize = AtomicUsize::new(0);
@@ -54,8 +54,8 @@ static INPUT_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Bytes taken per receive interrupt, bounding the handler's work.
 const BYTES_PER_INTERRUPT: usize = 32;
 
-/// Called only by the serial receive interrupt handler: moves received bytes
-/// into the input ring. Lock-free and allocation-free (I1).
+/// Moves bytes into the input ring from the boot drain or receive handler.
+/// Both callers run with CPU interrupts masked. Lock-free and allocation-free.
 pub(crate) fn receive_interrupt() {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.

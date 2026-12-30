@@ -1,17 +1,19 @@
 //! x86_64 support: the bootloader adapter, COM1 serial output, descriptor
-//! tables, exception and IRQ handlers, user entry, the PIC/PIT timer, paging,
+//! tables, exception and IRQ handlers, user entry, the APIC timer, paging,
 //! interrupt control, halting, the CMOS registers and RDRAND, and QEMU tests.
 
 pub(super) mod boot;
+mod calibration;
 pub(crate) mod cmos;
 pub(crate) mod entropy;
 pub(super) mod framebuffer;
 mod gdt;
 mod interrupts;
+mod io_apic;
+mod local_apic;
 pub(crate) mod paging;
 pub(super) mod pci_config;
 mod pic;
-mod pit;
 #[cfg(feature = "qemu-test")]
 mod qemu;
 pub(crate) mod serial;
@@ -20,7 +22,6 @@ pub(crate) mod testing;
 pub(crate) mod user;
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts as cpu_interrupts;
@@ -29,7 +30,8 @@ use x86_64::instructions::tables::lidt;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 use x86_64::structures::DescriptorTablePointer;
 
-pub(crate) use pit::TICK_HZ;
+pub(crate) use calibration::TICK_HZ;
+pub(crate) use interrupts::start_interrupts;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with
 /// interrupts disabled, and disables x87/SIMD. Call once, early in boot.
@@ -79,24 +81,6 @@ pub(crate) fn pointer_at<T>(address: u64) -> *mut T {
 pub(crate) unsafe fn switch_address_space(root: u64) {
     // SAFETY: forwarded from this function's contract.
     unsafe { paging::switch_root(root) };
-}
-
-static TIMER_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// Remaps and masks the PICs, starts the PIT, and enables interrupts. Call
-/// after [`init`]; later calls do nothing.
-pub(crate) fn start_timer() {
-    if TIMER_STARTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    // SAFETY: `init` disabled interrupts and nothing has enabled them yet;
-    // the swap above makes this the only PIC programming ever done.
-    unsafe { pic::init() };
-
-    // SAFETY: as above, for the PIT.
-    unsafe { pit::init() };
-
-    cpu_interrupts::enable();
 }
 
 /// Sets `RSP0`, the stack used when ring-3 code enters the kernel.

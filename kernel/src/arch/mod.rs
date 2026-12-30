@@ -7,6 +7,8 @@
 //! | Call | Made by | State |
 //! | --- | --- | --- |
 //! | `boot::kernel_main` | Boot entry, once | Before the heap exists |
+//! | `memory::copy_firmware`, `memory::mmio::map` | Interrupt setup | IRQs masked, heap ready |
+//! | `console::receive_interrupt` | Boot drain after unmasking the serial pin | CPU IRQs masked |
 //! | `scheduler::clock::tick`, then `scheduler::task::wake` | Timer IRQ | IRQs masked |
 //! | `scheduler::charge_tick`, then `scheduler::preempt` | Timer IRQ that interrupted user code | IRQs masked, IRQ acknowledged |
 //! | `console::receive_interrupt`, then `scheduler::task::wake` | Serial IRQ | IRQs masked |
@@ -51,11 +53,11 @@ pub(crate) use self::machine::disable_interrupts;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{enable_interrupts, enable_interrupts_and_wait};
 
-/// Boot starts the logical tick after `init` and scheduler setup. The first
-/// call enables IRQs, and later calls do nothing. The IRQ acknowledges
-/// hardware before any preemption and allocates nothing.
+/// Boot takes over interrupt routing after `init` and scheduler setup.
+/// The first success starts the logical tick and enables IRQs. Later
+/// calls do nothing. IRQ acknowledgement precedes any preemption.
 #[cfg(target_arch = "x86_64")]
-pub(crate) use self::machine::{TICK_HZ, start_timer};
+pub(crate) use self::machine::{TICK_HZ, start_interrupts};
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no

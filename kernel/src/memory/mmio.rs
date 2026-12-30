@@ -18,22 +18,32 @@ pub(crate) struct MmioRange {
 }
 
 /// Maps `[phys, phys + len)` of device memory, uncached. Refuses ranges
-/// that are not page-aligned, overflow, overlap RAM (any `Usable` or
-/// `KernelReserved` region), or do not fit the window (D1).
+/// with an unaligned start, overflowing page bounds, pages that overlap
+/// RAM or the framebuffer, or pages that do not fit the window (D1).
 pub(crate) fn map(phys: u64, len: u64) -> Result<MmioRange, MemoryError> {
-    let end = phys.checked_add(len).ok_or(MemoryError::NotDeviceMemory)?;
     if len == 0 || !phys.is_multiple_of(FRAME_SIZE) {
         return Err(MemoryError::NotDeviceMemory);
     }
     let pages = len.div_ceil(FRAME_SIZE);
+    let end = pages
+        .checked_mul(FRAME_SIZE)
+        .and_then(|bytes| phys.checked_add(bytes))
+        .ok_or(MemoryError::NotDeviceMemory)?;
 
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().ok_or(MemoryError::NotInitialized)?;
     let overlaps_ram = memory.regions.iter().any(|region| {
-        use crate::boot::MemoryRegionKind::{KernelReserved, Usable};
-        matches!(region.kind, Usable | KernelReserved) && region.start < end && phys < region.end
+        use crate::boot::MemoryRegionKind::{FirmwareRam, KernelReserved, Usable};
+        matches!(region.kind, Usable | KernelReserved | FirmwareRam)
+            && region.start < region.end
+            && region.start < end
+            && phys < region.end
     });
-    if overlaps_ram {
+    let overlaps_framebuffer = memory
+        .framebuffer
+        .as_ref()
+        .is_some_and(|range| range.start < end && phys < range.end);
+    if overlaps_ram || overlaps_framebuffer {
         return Err(MemoryError::NotDeviceMemory);
     }
     if memory.mmio_pages + pages > MMIO_PAGES {

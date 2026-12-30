@@ -53,7 +53,7 @@ user address space and shares the supervisor-only kernel half. The loader
 validates static ELF segment ranges and permissions and maps a guarded user
 stack. It rejects writable executable segments. The scheduler runs one thread
 per process and a kernel thread that runs the cooperative executor and idle
-loop. The 100 Hz PIT preempts only ring 3. Blocking kernel paths switch
+loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
@@ -107,14 +107,18 @@ kernel internals.
 
 1. UEFI starts the bootloader, which maps the kernel, boot information, and
    ramdisk. The x86-64 adapter passes the common boot sequence a read-only
-   memory map view, the physical-memory offset, the archive, and an optional
-   validated framebuffer. The common sequence initializes the display for
-   boot and panic output, then COM1, x86-64 interrupt state, memory, the RAM
+   memory map view, the physical-memory offset, the archive, and optional ACPI
+   root and framebuffer addresses. The common sequence initializes the display
+   for boot and panic output, then COM1, the takeover IDT, memory, the RAM
    filesystem, the object arena, the kernel stack pool, and the scheduler.
-2. The kernel installs validated archive programs into `/bin`, enables the
-   timer, scans PCI, and binds available VirtIO devices. It reads CMOS for
-   wall-clock time and detects RDRAND for entropy. It then attempts the FAT32
-   mount at `/disk`.
+   The memory map distinguishes firmware RAM from device memory. The mapping
+   code uses the framebuffer's physical range to keep MMIO pages disjoint.
+2. The kernel installs validated archive programs into `/bin`. It copies
+   ACPI tables from firmware RAM, masks the legacy PIC, drains inherited
+   interrupts, and loads the final IDT. The I/O APIC routes COM1. The local
+   APIC timer starts after calibration against the ACPI power-management timer
+   or PIT channel 2. The kernel then scans PCI, binds available VirtIO devices,
+   reads CMOS, probes for RDRAND, and attempts the FAT32 mount at `/disk`.
 3. In normal images, the kernel shell starts `wcd` and starts `netd` if a
    network device handle is available. It retains one connect endpoint for
    each service. Programs launched by the shell receive the console and base
@@ -182,7 +186,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `kernel/src/`.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.
-  The x86-64 boot path has yet to call the parser.
+  The x86-64 boot path uses it to read the interrupt and timer tables.
 - Keep package names stable when moving directories. User program directories
   carry the program name and their packages keep the `user-<name>` prefix.
   A program can contain its own host-tested library, as in
