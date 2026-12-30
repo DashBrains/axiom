@@ -474,6 +474,32 @@ pub(super) fn plant_full_path(
     number: u32,
     (depth, piece): (u16, Extent),
 ) -> usize {
+    plant_path(image, number, (depth, piece, Side::Middle))
+}
+
+/// Gives a directory a tree in which every node at its end is full, and all
+/// others have one entry. No two blocks lie next to each other, and none is
+/// missing. The caller fills these blocks.
+pub(super) fn plant_full_end(image: &mut Image, number: u32, depth: u16) -> Vec<usize> {
+    let piece = Extent {
+        logical: 0,
+        physical: 0,
+        length: 1,
+        unwritten: false,
+    };
+    plant_path(image, number, (depth, piece, Side::End));
+
+    Layout::read(image).blocks_of(image, number)
+}
+
+/// Where the full nodes of a tree lie.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Side {
+    Middle,
+    End,
+}
+
+fn plant_path(image: &mut Image, number: u32, (depth, piece, side): (u16, Extent, Side)) -> usize {
     let layout = Layout::read(image);
     let free = free_blocks(image);
     let mut planter = PathPlanter {
@@ -489,12 +515,14 @@ pub(super) fn plant_full_path(
         layout: &layout,
         image: &mut *image,
         piece,
+        side,
         logical: 0,
         leaf: 0,
         blocks: 0,
     };
+    let full = if side == Side::End { 3 } else { 1 };
     let entries: Vec<_> = (0..4)
-        .map(|index| planter.child(depth, if index == 1 { Way::Full } else { Way::Thin }))
+        .map(|index| planter.child(depth, if index == full { Way::Full } else { Way::Thin }))
         .collect();
     let (blocks, end, leaf) = (planter.blocks, planter.logical, planter.leaf);
     change_record(image, number, |record| {
@@ -518,6 +546,7 @@ struct PathPlanter<'a> {
     single: Vec<usize>,
     taken: BTreeSet<usize>,
     piece: Extent,
+    side: Side,
     /// The next logical block.
     logical: usize,
     leaf: usize,
@@ -542,10 +571,15 @@ impl PathPlanter<'_> {
             self.leaf = first;
         }
         let count = if way == Way::Full { self.room } else { 1 };
+        let full = if self.side == Side::End {
+            count - 1
+        } else {
+            count / 2
+        };
         let entries: Vec<_> = (0..count)
             // All pieces of the leaf are the same, and one node of others is full.
             .map(|index| {
-                let next = if depth == 1 || index == count / 2 {
+                let next = if depth == 1 || index == full {
                     way
                 } else {
                     Way::Thin
@@ -577,7 +611,10 @@ impl PathPlanter<'_> {
             length,
             unwritten,
         };
-        self.logical += length + HOLE;
+        self.logical += length;
+        if self.side == Side::Middle {
+            self.logical += HOLE;
+        }
 
         extent(&run)
     }
@@ -1167,7 +1204,7 @@ fn plant_runs(
     }
 }
 
-fn put_tail(bytes: &mut [u8], seed: u32) {
+pub(super) fn put_tail(bytes: &mut [u8], seed: u32) {
     let end = bytes.len() - 12;
     bytes[end..end + 8].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde]);
     let sum = crc(seed, &bytes[..end]);

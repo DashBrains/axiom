@@ -82,7 +82,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
   rejects an image with a damaged superblock checksum and that the committed
   volumes of the ext4 tests still have their recorded hashes. It gives about
-  12,800 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
+  15,100 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
   recovery, and compares the files with the model. Linux requires
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
@@ -522,11 +522,17 @@ These notes cover the implementation through 0.7.0. The
   keeps every version of their bytes. `allocation.rs` damages what an allocation
   reads. `limits.rs` has the dearest writes, full trees, and calls that must
   change nothing.
+- `names.rs` in the tests changes names in the model and in the volume, and
+  compares each answer. `directories.rs` has the traces of names, `scans.rs` the
+  end of scans and listings during changes, and `refusals.rs` the calls that
+  must change nothing. `bounds.rs` builds the dearest directories by hand.
 - `random.rs` plants files with random extents and shortens them to random
-  sizes. Its other test writes at random places. For a longer run, raise
-  `ROUNDS` there.
-- A new operation of the ext4 writer needs its calls in `simulation.rs` and
-  `faults.rs` and its effect in the model. A rule whose loss can damage a volume
+  sizes. Its other test writes at random places. `random_names.rs` creates,
+  links, renames, and removes few names, so that they collide. For a longer run,
+  raise `ROUNDS` in these files.
+- A new operation of the ext4 writer needs its calls in a trace of
+  `simulation.rs`, `orphans.rs`, `writes.rs`, or `directories.rs`, its calls in
+  `faults.rs`, and its effect in the model. A rule whose loss can damage a volume
   also needs a variant of `Mistake` in `src/mistake.rs`, with the scenario in
   `mistakes.rs` that finds it. Only the test build can plant a mistake.
 - `tools/mkext4/fixtures/crash.pl` runs `e2fsck` on the disks of the crash
@@ -534,7 +540,9 @@ These notes cover the implementation through 0.7.0. The
   compares the numbers in it. `tools.rs` reads these causes from the disk. Add
   a line only after the cause is known. A disk with a file that waits to be
   shortened goes to `debugfs`, which only replays the journal, because `e2fsck`
-  1.47.0 can damage such a file.
+  1.47.0 can damage such a file. A repair rebuilds each directory of three
+  blocks or more that has no index, apart from `lost+found`. The test names
+  these directories and compares their entries.
 - `cargo test -p ext4 --test fuzz` damages ext4 volumes in memory. Every run
   uses the same seed and 20,000 cases. A failure prints the seed and the
   case. Set `AXIOM_EXT4_FUZZ_SEED` and `AXIOM_EXT4_FUZZ_CASES` for another

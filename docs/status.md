@@ -1,5 +1,91 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 5
+
+Complete. The writer in the `ext4` crate changes names. It creates files,
+directories, and symbolic links, adds hard links, and removes and renames all of
+them. Each of these changes is one operation, so it is whole after a power cut or
+it did not happen. The writer is public now. No filesystem service exists yet, so
+no program can use it.
+
+A caller first scans the directory. A scan answers whether a name exists,
+whether a directory is empty, or whether one directory lies below another. It
+takes bounded calls, and 64 scans can be open at a time. The change takes its
+names from the scans. A scan ends when its answer can be wrong, and a change that
+uses it fails with `Stale` then. A directory with a hash index takes a new name
+only after `drop_index`. That call removes the index in one operation, and no
+entry moves.
+
+The tests cut the power at every write and flush of 17 runs of names, which gave
+27,127 different disks. They cover every kind of rename, names of 1 and 255
+bytes, a directory that grows and becomes empty again, a full disk, and a
+directory that loses its index. 374 of the recoveries were cut again, which gave
+29,154 more disks. Each request of three mixes of names also fails once, in three
+ways, which gave 6,050 disks. In a random test, 1,920 calls on four volumes gave
+21,276 disks. The model predicts the result of each call there.
+
+- `system/filesystem/ext4/src/writer/` has three new files. `scan.rs` has the
+  scans, `entries.rs` changes blocks of directories and drops an index, and
+  `names.rs` has the calls.
+- `src/directory.rs` checks a whole block for the reader and the writer, and
+  finds room for a name. `src/lib.rs` exports the writer.
+- `src/checksum.rs` uses larger tables for CRC32C.
+- `src/mistake.rs` names 82 mistakes. The 14 new ones are a wrong type or
+  checksum of an entry, an index whose flag stays, wrong link counts, a wrong
+  parent, an old name that stays, a replaced file that nobody releases, a move
+  below itself, a link target that is late or has old bytes behind it, and scans
+  that live too long.
+- `src/writer/tests/names.rs`, `directories.rs`, `random_names.rs`, `scans.rs`,
+  `refusals.rs`, and `bounds.rs` are new. `walk.rs` also checks the index of a
+  directory.
+- `tools/mkext4/fixtures/crash.pl` and `tools.rs` accept that `e2fsck` rebuilds a
+  large directory without an index, and only if the disk has one.
+- ADR 0058 and the architecture, design, development, and invariant documents
+  describe the change. Invariants V31 and V32 are new, and V24 and V26 changed.
+- No dependency was added.
+
+Decisions:
+
+- Dropping an index makes at most 335 metadata visits. ADR 0058 had 256. The
+  largest index that the writer drops needs 334.
+- A scan or a read that finds damage fails, but does not freeze the volume. Only
+  a change that finds it does.
+- A name that is missing in an indexed directory gives an answer of its own, so a
+  caller knows that `drop_index` comes first.
+- A directory with a default access list takes links and renamed files, but no
+  new ones.
+- A new file does not get the flags of its directory.
+- Checksums use the mode of the `crc` crate that takes 16 bytes at a time. It
+  needs 16 KiB of tables. The library tests take 91 seconds of processor time
+  with it, and 158 without.
+- The dearest change of a name in the tests changes 26 blocks and makes 95
+  visits. The limits are 48 and 192.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 342 tests, 253 of them in the library of
+  `ext4`. These take 17 seconds with four threads.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy -p ext4 -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `perl -c tools/mkext4/fixtures/crash.pl` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` or
+  `debugfs` got 15,082 disks of the crash tests.
+- Each of 75 checks of the new code was removed or weakened once. A test failed
+  for 74 of them. The last one only refuses earlier what a later check refuses
+  too.
+
+Known limits: a new name in an indexed directory needs `drop_index`, and another
+system then searches the directory slowly until `e2fsck` runs. An index with more
+than 32 blocks below its root stays, and its directory takes no new names. A
+directory never gets shorter. No file can be created in a directory with a
+default access list. No disk went through a Linux mount, and no real drive lost
+power. The next step, longer random runs, fuzzing of writes, and measurements, is
+not started.
+
 ## M37 waits and clocks, step 1
 
 Complete. A program can read two clocks in nanoseconds: the time since boot and the date.

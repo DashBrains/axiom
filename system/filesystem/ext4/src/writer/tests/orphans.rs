@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::orphans::Usage;
-use super::super::volume::{Progress, Scope};
+use super::super::volume::{Progress, SyncScope};
 use super::audit::audit;
 use super::bytes::{le32, put_be};
 use super::cuts::Plan;
@@ -62,10 +62,10 @@ impl Script {
             Pace::Mixed => self.life.random.below(3) == 0,
         };
         if durable {
-            self.life.sync(Scope::All).unwrap();
+            self.life.sync(SyncScope::All).unwrap();
         }
         if self.life.random.below(6) == 0 {
-            self.life.sync(Scope::All).unwrap();
+            self.life.sync(SyncScope::All).unwrap();
             self.life.volume.as_mut().unwrap().checkpoint().unwrap();
         }
         self.scribbled += self.life.scribble(2);
@@ -85,7 +85,7 @@ impl Script {
         self.pause();
     }
 
-    fn remove(&mut self, name: &str) {
+    pub(super) fn remove(&mut self, name: &str) {
         let id = self.unlink(name, Usage::Unused);
         self.release(id);
     }
@@ -279,7 +279,7 @@ fn cleanup(name: &str) -> Trace {
     let mut life = Life::new(orphan_volume(name), 95);
     life.open().unwrap();
     waiting_files(&mut life);
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     finish(&life)
 }
@@ -545,7 +545,7 @@ fn a_freed_block_waits_as_long_as_its_contents_need() {
         assert_eq!(count(&script.life), 0);
         while script.life.release(id).unwrap() == Progress::More {}
         assert_eq!(count(&script.life), data + metadata, "{name}");
-        script.life.sync(Scope::All).unwrap();
+        script.life.sync(SyncScope::All).unwrap();
         assert_eq!(count(&script.life), metadata, "{name}");
         script.life.volume.as_mut().unwrap().checkpoint().unwrap();
         assert_eq!(count(&script.life), 0, "{name}");

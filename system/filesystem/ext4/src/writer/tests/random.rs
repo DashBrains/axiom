@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::super::orphans::Usage;
-use super::super::volume::{Progress, Scope};
+use super::super::volume::{Progress, SyncScope};
 use super::super::write::WriteStep;
 use super::audit::audit;
 use super::bytes::Rng;
@@ -277,7 +277,7 @@ fn random_call(script: &mut Script, name: &str, counts: &mut WriteCounts) {
             life.go_on(id).unwrap();
         }
         15 if life.random.below(3) == 0 => script.remount(),
-        _ => life.sync(Scope::Data).unwrap(),
+        _ => life.sync(SyncScope::Data).unwrap(),
     }
     // Several calls share a transaction.
     if script.life.random.below(3) == 0 {

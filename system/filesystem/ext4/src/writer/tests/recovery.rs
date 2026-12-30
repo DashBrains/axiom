@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::volume::Scope;
+use super::super::volume::SyncScope;
 use super::audit::audit;
 use super::cuts::{self, Cut, Kind, Plan};
 use super::disk::{Event, Image, SECTOR};
@@ -143,7 +143,7 @@ impl<'a> Checker<'a> {
         let file = life.any_file();
         let fields = life.any_fields(file);
         life.change(file, fields)
-            .and_then(|()| life.sync(Scope::All))
+            .and_then(|()| life.sync(SyncScope::All))
             .and_then(|()| life.unmount())
             .map_err(|error| format!("second life: {error:?}"))?;
 

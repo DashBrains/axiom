@@ -7,6 +7,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -14,6 +15,7 @@ use core::fmt::Write as _;
 use super::super::opening::{OpenStep, Opening};
 use super::bytes::{be32, le16, le32, split16};
 use super::cuts::{Cut, Kind, Plan, each};
+use super::directories::NAMES;
 use super::disk::{Drive, Image, SECTOR};
 use super::files::VOLUMES;
 use super::foreign::{Totals, takeover};
@@ -23,7 +25,7 @@ use super::orphans::TRACES;
 use super::simulation::mix;
 use super::std::path::PathBuf;
 use super::std::{env, eprintln, fs, thread};
-use super::walk::{Layout, Node, walk, walk_owners};
+use super::walk::{Layout, Node, Tree, walk, walk_owners};
 use super::writes::WRITES;
 use crate::Timestamp;
 
@@ -153,6 +155,51 @@ impl Waits {
     }
 }
 
+/// Directories of three blocks or more without an index. A repair rebuilds each
+/// but `lost+found`, which is shorter or has an index then.
+fn large_directories(image: &Image, layout: &Layout, lost_found: u32) -> Vec<u32> {
+    // The feature `dir_index`.
+    if le32(&image.bytes(1024, 1024), 0x5c) & 0x20 == 0 {
+        return Vec::new();
+    }
+
+    (2..=layout.last_inode())
+        .filter(|&number| number == 2 || number >= layout.first_inode && number != lost_found)
+        // An unused record can hold anything.
+        .filter(|&number| {
+            let index = number - 1;
+            let group = (index / layout.inodes_per_group) as usize;
+            let bit = (index % layout.inodes_per_group) as usize;
+            let raw = layout.descriptor(image, group);
+            let bitmap = le32(&raw, 4) as usize * layout.block + bit / 8;
+            let bits = image.bytes(bitmap / SECTOR * SECTOR, SECTOR)[bitmap % SECTOR];
+
+            le16(&raw, 0x12) & 1 == 0 && bits & (1 << (bit % 8)) != 0
+        })
+        .filter(|&number| {
+            let record = layout.record(image, number);
+            let is_directory = le16(&record, 0) >> 12 == 4 && le16(&record, 0x1a) != 0;
+
+            is_directory
+                && le32(&record, 0x20) & 0x1000 == 0
+                && le32(&record, 4) as usize >= 3 * layout.block
+        })
+        .collect()
+}
+
+/// Gives the directories that a repair rebuilt the shape that we left. The walk has
+/// checked theirs, and the names are compared.
+fn forget_new_shapes(tree: &mut Tree, ours: &Tree, large: &[u32]) {
+    for number in large {
+        let ours = &ours.nodes[number];
+        let node = Rc::make_mut(tree.nodes.get_mut(number).unwrap());
+        assert!(node.size < ours.size || node.flags & 0x1000 != 0);
+        node.size = ours.size;
+        node.flags = ours.flags;
+        node.content.clone_from(&ours.content);
+    }
+}
+
 /// The size that covers all blocks of an inode.
 fn end_of(node: &Node, layout: &Layout) -> u64 {
     node.content
@@ -190,6 +237,17 @@ struct Disk<'a> {
     /// Before our own recovery finished what waits.
     replayed: &'a Image,
     waits: &'a Waits,
+    /// The directories that a repair rebuilds.
+    large: &'a [u32],
+}
+
+impl Disk<'_> {
+    fn is_repaired(&self) -> bool {
+        match self.task {
+            Task::Raw | Task::TornCommit | Task::OldCommit => true,
+            Task::Recovered | Task::Replayed => false,
+        }
+    }
 }
 
 /// Which disks of a trace the tools see.
@@ -205,6 +263,7 @@ type Visit<'a> = &'a mut dyn FnMut(&Disk<'_>);
 /// Calls `visit` for the disks of a trace, in the same order each time.
 fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
     let layout = Layout::read(&trace.base);
+    let lost_found = trace.states[0].names[&(2, b"lost+found".to_vec())];
     let mut raw = BTreeSet::new();
     let mut recovered = BTreeSet::new();
     each(trace, Plan::full(sample.random, 81), &mut |cut| {
@@ -218,6 +277,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
             None => Waits::default(),
         };
         let replayed = replayed.as_ref().unwrap_or(&ours);
+        let large = large_directories(replayed, &layout, lost_found);
         let torn = has_torn_commit(cut.image, &layout);
         let waiting = !waits.is_empty();
         // The tool needs a second superblock for a torn one, so it gets these
@@ -236,6 +296,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
                 ours: &ours,
                 replayed,
                 waits: &waits,
+                large: &large,
             });
         }
         let old = with_old_commit(cut, &layout).filter(|_| !waiting);
@@ -247,6 +308,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
                 ours: &ours,
                 replayed,
                 waits: &waits,
+                large: &large,
             });
         }
 
@@ -259,6 +321,7 @@ fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
                 ours: &ours,
                 replayed,
                 waits: &waits,
+                large: &large,
             });
         }
 
@@ -370,7 +433,8 @@ fn for_each_trace(work: impl Fn(&str, &Trace, Sample) + Sync) {
         }
         let removals = TRACES.iter().map(|trace| (trace, 2));
         let writes = WRITES.iter().map(|trace| (trace, 8));
-        for (&(kind, traced, names), every) in removals.chain(writes) {
+        let changes = NAMES.iter().map(|trace| (trace, 8));
+        for (&(kind, traced, names), every) in removals.chain(writes).chain(changes) {
             for &name in names {
                 scope.spawn(move || {
                     work(
@@ -429,6 +493,10 @@ fn disks_go_to_other_tools() {
             if disk.task != Task::Recovered {
                 disk.waits.write(&mut lines);
             }
+            if disk.is_repaired() {
+                let large: Vec<_> = disk.large.iter().map(|&inode| [inode.into()]).collect();
+                field(&mut lines, "large", &large);
+            }
             for (offset, bytes) in disk.image.changes() {
                 let place = pool.place(bytes);
                 write!(lines, " {}:{place}", offset / SECTOR).unwrap();
@@ -468,6 +536,7 @@ fn other_tools_find_the_same_files() {
         let mut lines = lines.lines();
         let layout = Layout::read(&trace.base);
         let mut trees = BTreeMap::new();
+        let mut rebuilt = 0;
         let mut count = 0;
         disks(trace, sample, &mut |disk| {
             count += 1;
@@ -487,13 +556,8 @@ fn other_tools_find_the_same_files() {
                 );
                 return;
             }
-            let walked = walk(&image).unwrap_or_else(|error| panic!("{context}: {error}"));
+            let mut walked = walk(&image).unwrap_or_else(|error| panic!("{context}: {error}"));
             assert!(!walked.in_use, "{context}");
-            let found = trace.history.found(&image, walked);
-            assert!(
-                trace.history.allows((&trace.states, disk.cut), &found),
-                "{context}"
-            );
             // Both recoveries find the same transactions.
             let key = disk
                 .ours
@@ -501,9 +565,19 @@ fn other_tools_find_the_same_files() {
             let ours = trees
                 .entry(key)
                 .or_insert_with(|| walk(disk.ours).unwrap().tree);
-            assert!(*ours == found.tree, "{context}");
+            if disk.is_repaired() {
+                rebuilt += disk.large.len();
+                forget_new_shapes(&mut walked.tree, ours, disk.large);
+            }
+            assert!(*ours == walked.tree, "{context}");
+
+            let found = trace.history.found(&image, walked);
+            assert!(
+                trace.history.allows((&trace.states, disk.cut), &found),
+                "{context}"
+            );
         });
         assert_eq!(lines.next(), None);
-        eprintln!("{name}: e2fsck left {count} legal disks");
+        eprintln!("{name}: e2fsck left {count} legal disks, and rebuilt {rebuilt} directories");
     });
 }

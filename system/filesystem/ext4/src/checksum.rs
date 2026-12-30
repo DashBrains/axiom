@@ -4,9 +4,11 @@
 //! "The Contents of inode.i_block", "Directory Entries", and "Extended
 //! Attributes", Linux ext4 documentation, read 2026-12-29.
 
-use crc::{Algorithm, CRC_32_ISCSI, Crc};
+use crc::{Algorithm, CRC_32_ISCSI, Crc, Table};
 
-const CRC32C: Crc<u32> = Crc::<u32>::new(&Algorithm {
+/// Takes 16 bytes at a time with 16 KiB of tables, because every block of the
+/// journal is checksummed several times.
+static CRC32C: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&Algorithm {
     xorout: 0,
     ..CRC_32_ISCSI
 });
@@ -105,10 +107,6 @@ impl InodeSeed {
         Some(crc32c(self.0, [prefix, &[0; 2], middle, &[0; 2], suffix]))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the private recovery planner")
-    )]
     pub(crate) fn orphan_block(self, block: u64, entries: &[u8]) -> u32 {
         crc32c(self.0, [&block.to_le_bytes(), entries])
     }

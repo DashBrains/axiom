@@ -13,9 +13,9 @@ place can be newer.
 | Part | State |
 | --- | --- |
 | Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built. No program can use it yet. |
-| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built, without the calls that remove a name |
+| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built |
 | Allocation, `write`, `set_size`, reading files, `stats` | Decided here and built |
-| Directories, names, links, scans | Decided here, not built |
+| Directories, names, links, scans, `drop_index` | Decided here and built. The writer is public now. |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
@@ -471,9 +471,12 @@ A scan ends when
 
 - a change used it and succeeded, or the caller calls `end_scan`, which it must do for every other scan;
 - a 65th scan starts and takes the place that was idle longest;
-- its directory changed or was removed, or for ancestry any directory got another parent.
+- its directory changed, was removed, or lost blocks in `release`, or for ancestry any directory got
+  another parent.
 
-An ended number gives `Stale`.
+An ended number gives `Stale`. A change without a scan that it needs, or with one that is not complete or
+had another question, gives `WrongScan`. It ends no scan if it fails. A scan that finds damage gives
+`Corrupted` and freezes nothing, because it changes nothing.
 
 Writes to files and changes of other directories end no scan. `.` and `..` are refused in every change
 with `InvalidName`.
@@ -482,7 +485,8 @@ with `InvalidName`.
 - **Remove.** The record before takes over its length. The first record of a block gets inode 0.
 - **Live records.** Never move. A position from `read_dir` inside a merged record continues at the next
   one, and each entry that stays is returned once.
-- **Size.** A directory does not get shorter.
+- **Size.** A directory does not get shorter. A block that another system left behind its end is written
+  whole when the directory grows into it.
 - **Type in the entry.** Always from the inode. `e2fsck` rejects a wrong one (tested).
 
 **Index.** Removing an entry and changing `..` keep a hash index valid. Inserting needs the hash of the
@@ -491,16 +495,23 @@ It is a call and an operation of its own, and makes every scan of the directory 
 
 The inode loses its flag `INDEX`. In the root, the record of `..` ends 12 bytes earlier, and in each
 interior block the unused record does. A checksum tail follows in both. Entries stay. `e2fsck` accepts
-the result, `-D` builds an index again, and Linux works in such a directory (tested). More than 32
-interior blocks, about 60 MiB of directory at 4 KiB, are `Unsupported` for inserts.
+the result, `-D` builds an index again, and Linux works in such a directory (tested). `e2fsck -fy` also
+rebuilds each directory of 3 blocks or more without an index, apart from `lost+found`. The directory is
+shorter then or has an index (tested with 1.47.0). More than 32 interior blocks, about 60 MiB of directory
+at 4 KiB, are `Unsupported` for inserts.
+
+A `Find` scan of an indexed directory that finds nothing gives `MissingInIndex` and not `Missing`. A
+change that uses it gives `Indexed`.
 
 ### Names and links
 
 - **Create.** Inode, first block if needed, entry, and counters in one operation.
 - **Hard link.** Not for a directory or a file without a name, and at most 65,000 links.
 - **Directory links.** 2 plus the subdirectories. Above 65,000, 1 with `dir_nlink`, else `TooManyLinks`.
-  A value of 1 stays.
-- **Remove a directory.** Needs an `Empty` scan. The parent loses a link.
+  A value of 1 stays. A higher count of another system goes down as usual, and one below 2 without
+  `dir_nlink` is `Corrupted`.
+- **Remove a directory.** Needs an `Empty` scan. The parent loses a link. If `..` does not name the parent,
+  or the link count is neither 2 nor 1, the directory is `Corrupted`.
 - **Rename.** One operation. It replaces an entry by changing its inode number and type in place. Two
   names of one inode change nothing. A directory replaces only an empty directory, and a file only a
   file.
@@ -523,8 +534,10 @@ interior blocks, about 60 MiB of directory at 4 KiB, are `Unsupported` for inser
 - **Owner, mode.** Set by the service, which also clears setuid bits.
 - **Attribute block.** Freeing an inode lowers its reference count, or frees the block at 1.
 - **Access lists.** Kept. Changing the mode of an inode with one, and creating in a directory with a
-  default list, is `Unsupported`.
-- **Flags `IMMUTABLE`, `APPEND`.** Every change gives `Protected`.
+  default list, gives `AccessList`. A link and a rename into such a directory work, because a default list
+  is only for new files.
+- **Flags `IMMUTABLE`, `APPEND`.** Every change gives `Protected`. A new file gets no flags from its
+  directory.
 - **An extra size below 24, flag `JOURNAL_DATA`, block-mapped content, or content that the reader
   refuses.** No change of content and no removal of the last link: `Unsupported`. With the small extra
   size, no change at all.
@@ -612,19 +625,20 @@ pub struct Handle { /* mount, inode number, generation. Private and Copy. */ }
 pub struct ScanId { /* mount, number. Private and Copy. */ }
 
 impl<D: BlockWrite> Opening<D> {
-    pub fn new(device: D, now: Timestamp, random: [u8; 12]) -> Result<Self, MountError>;
-    pub fn step(self) -> Result<OpenStep<D>, MountError>; // More(Self) or Ready(WritableVolume)
+    pub fn new(device: D, now: Timestamp, random: [u8; 12]) -> Result<Self, OpenError>;
+    pub fn step(self) -> Result<OpenStep<D>, OpenError>; // More(Self) or Ready(WritableVolume)
 }
 
 impl<D: BlockWrite> WritableVolume<D> {
     // `lookup`, `read`, `read_dir`, `read_link`, and `attribute`, as in the reader, with a `Handle`.
     pub fn root(&self) -> Handle;
+    pub fn handle(&mut self, number: InodeNumber) -> Result<Handle, WriteError>; // of an entry
     pub fn inode(&mut self, file: Handle) -> Result<Inode, WriteError>;
     pub fn stats(&self) -> VolumeStats;
     pub fn scan(&mut self, question: Question<'_>) -> Result<ScanId, WriteError>;
     pub fn continue_scan(&mut self, scan: ScanId) -> Result<Answer, WriteError>; // or More
     pub fn end_scan(&mut self, scan: ScanId) -> Result<(), WriteError>;
-    pub fn drop_index(&mut self, directory: Handle) -> Result<(), WriteError>;
+    pub fn drop_index(&mut self, directory: Handle, now: Timestamp) -> Result<(), WriteError>;
     pub fn create(&mut self, new: Create<'_>) -> Result<Handle, WriteError>;
     pub fn link(&mut self, link: Link) -> Result<(), WriteError>;
     pub fn remove(&mut self, entry: Remove) -> Result<Option<Handle>, WriteError>;
@@ -633,7 +647,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     pub fn set_size(&mut self, change: SetSize) -> Result<Progress, WriteError>;
     pub fn set_metadata(&mut self, change: SetMetadata) -> Result<Inode, WriteError>;
     pub fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError>;
-    pub fn sync(&mut self, sync: Sync) -> Result<(), WriteError>;
+    pub fn sync(&mut self, scope: SyncScope, now: Timestamp) -> Result<(), WriteError>;
     pub fn waiting(&self) -> Waiting; // changes, orphans, frozen or not
     pub fn unmount(self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>>;
 }
@@ -665,19 +679,21 @@ Memory is allocated once. At 4 KiB blocks it is 1,224 KiB for 256 changed blocks
 operation, and 2 for the records of the log and for work on one block, 68 KiB for the reader, and less
 than 96 KiB for ranges, orphans, scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for
 1 TiB. A mount also holds the images of the log, at most 1 MiB, until they are in the memory for changed
-blocks.
+blocks. The tables for checksums are 16 KiB of constant data.
 
 | Work in one call | Limit |
 | --- | --- |
-| Metadata visits | 192. An allocation needs at most 15: 5 for the group of the wanted block, if that block is taken, and 10 for the group it chooses. The 10 are two for the descriptor, and two rounds over the 4 descriptor blocks of its flexible group, if it computes the bitmap. With bitmaps on the disk it needs 10 in all. 256 for dropping an index. Scans keep the reader's 64. |
+| Metadata visits | 192. An allocation needs at most 15: 5 for the group of the wanted block, if that block is taken, and 10 for the group it chooses. The 10 are two for the descriptor, and two rounds over the 4 descriptor blocks of its flexible group, if it computes the bitmap. With bitmaps on the disk it needs 10 in all. 335 for dropping an index: 10 for the root and for each of 32 blocks below it, and 5 for the inode. Scans keep the reader's 64. |
 | File data in `write` | One run of at most 64 blocks |
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
 | `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
 
 Most of these are first choices and not measured. The dearest write of the tests changes 21 blocks and
 makes 73 visits. It adds a node on each level of the deepest tree that can still grow, and takes blocks
-from six groups. A small sync costs 2 flushes, a clean mount 6, and an unmount
-at most 7.
+from six groups. The dearest change of a name does the same to the tree of a directory: a new
+directory changes 26 blocks and makes 88 visits, and a rename changes 26 and makes 95. Dropping the
+largest index changes 34 blocks and makes 334 visits. A small sync costs 2 flushes, a clean mount 6, and
+an unmount at most 7.
 
 ### Blocking, and what the service must do
 
@@ -792,6 +808,11 @@ was aborted.` and exits with 0. The files are right, because `sync` had not retu
 - A recovery that ignores order, escapes, or the last commit's checksum. Wrong totals that stay.
 - A forgotten checksum, group counter, or `i_blocks`. A failed flush that is tried again with success,
   and a reset in a read that nobody notices.
+- A wrong type in an entry, a wrong link count of a file or a parent, `..` that stays after a move, an old
+  name that stays after a rename, or a replaced file without an orphan entry.
+- An index whose flag stays, or whose root has an old checksum.
+- A long link that is committed before its target is written, or with old bytes behind it.
+- A scan that lives after a change of its directory or of the way to the root, or a move below itself.
 
 The reader's fuzz test gets a writing part: 5,000 damaged volumes, each with 32 changes. Nothing may
 panic, write outside the volume, exceed a limit, or write to the superblock, the descriptors, or the
@@ -812,8 +833,8 @@ journal outside their own code.
   when Axiom grows the file. If another system grows it, that system must clear them. What Linux does
   there is not tested.
 - Mounts by Axiom do not show in the volume's mount count and times.
-- The first new name in an indexed directory removes its index. Another system searches it slowly until
-  `e2fsck -D` runs.
+- A new name in an indexed directory needs `drop_index` first. Another system searches the directory slowly
+  until `e2fsck -fy` or `-D` runs.
 - A crash while a superblock goes home can leave a volume that only Axiom can open. Documentation must
   warn against the mount option `sb=`.
 - No file can be created in a directory with a default access list until access lists can be written.

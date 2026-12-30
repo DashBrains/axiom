@@ -5,10 +5,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
+use super::super::names::NewNode;
 use super::super::orphans::Usage;
-use super::super::volume::Scope;
+use super::super::volume::{Progress, SyncScope};
 use super::super::{Cause, OpenError, WriteError};
 use super::cuts::{self, Plan};
+use super::directories::index_volume;
 use super::disk::{Fault, Image};
 use super::files::{orphan_volume, volume};
 use super::life::{Life, NOTHING};
@@ -28,7 +30,7 @@ enum Call {
     /// Changes times alone.
     Touch,
     Read,
-    Sync(Scope),
+    Sync(SyncScope),
     Checkpoint,
     Unmount,
     /// Takes a name of a file that is in use.
@@ -44,6 +46,15 @@ enum Call {
     Grow(&'static str, u64),
     /// Compares the bytes of a file with the model.
     ReadBytes(&'static str),
+    /// Changes of names, each a path like `lost+found/one`.
+    Create(&'static str, NewNode<'static>),
+    Link(&'static str, &'static str),
+    Remove(&'static str),
+    Rename(&'static str, &'static str),
+    DropIndex(&'static str),
+    List(&'static str),
+    /// Frees all of the first file without a name.
+    ReleaseFirst,
 }
 
 /// Calls for one volume.
@@ -66,11 +77,11 @@ const ORPHANS: Mix = Mix {
     calls: &[
         Call::Open,
         Call::Shorten("cut1", 2),
-        Call::Sync(Scope::Data),
+        Call::Sync(SyncScope::Data),
         Call::GoOn("cut1"),
         Call::Unlink("cut1"),
         Call::Unlink("share1"),
-        Call::Sync(Scope::All),
+        Call::Sync(SyncScope::All),
         Call::Release("cut1"),
         Call::Release("cut1"),
         Call::Checkpoint,
@@ -78,7 +89,7 @@ const ORPHANS: Mix = Mix {
         Call::Unlink("dir"),
         Call::Unlink("alone"),
         Call::Release("share1"),
-        Call::Sync(Scope::All),
+        Call::Sync(SyncScope::All),
         Call::Release("alone"),
         Call::Shorten("cut3", 0),
         Call::GoOn("cut3"),
@@ -94,13 +105,13 @@ const WRITES: Mix = Mix {
         Call::Open,
         // In place, with both ends inside a block.
         Call::Write("flat", 1, 4),
-        Call::Sync(Scope::Data),
+        Call::Sync(SyncScope::Data),
         // Into the hole, the unwritten extent, and behind the end.
         Call::Write("flat", 9, 2),
         Call::Write("flat", 15, 1),
         Call::ReadBytes("flat"),
         Call::Write("flat", 29, 6),
-        Call::Sync(Scope::Data),
+        Call::Sync(SyncScope::Data),
         Call::Checkpoint,
         Call::ReadBytes("flat"),
         // The old bytes behind the end wait for the commit.
@@ -115,7 +126,7 @@ const WRITES: Mix = Mix {
         Call::Write("one", 0, 5),
         Call::Write("one", 0, 5),
         Call::ReadBytes("one"),
-        Call::Sync(Scope::All),
+        Call::Sync(SyncScope::All),
         Call::Write("one", 0, 2),
         Call::Unmount,
     ],
@@ -139,9 +150,56 @@ const HIDDEN: Mix = Mix {
         Call::Write("twice", 6, 1),
         Call::ReadBytes("share1"),
         Call::ReadBytes("flat"),
-        Call::Sync(Scope::Data),
+        Call::Sync(SyncScope::Data),
         Call::ReadBytes("share3"),
         Call::ReadBytes("twice"),
+        Call::Unmount,
+    ],
+    from: 1,
+};
+
+const LONG: NewNode<'static> = NewNode::Symlink(&[b'x'; 300]);
+
+const NAMES: Mix = Mix {
+    volume: data_volume,
+    calls: &[
+        Call::Open,
+        Call::Create("d", NewNode::Directory),
+        Call::Create("d/long", LONG),
+        Call::Create("d/file", NewNode::File),
+        Call::Sync(SyncScope::Data),
+        Call::Create("e", NewNode::Directory),
+        Call::Link("d/other", "d/file"),
+        Call::Rename("d/file", "e/file"),
+        Call::Checkpoint,
+        Call::List("d"),
+        // Over a file, to another parent, and over an empty directory.
+        Call::Rename("d/other", "lost+found/one"),
+        Call::Create("d/sub", NewNode::Directory),
+        Call::Rename("d/sub", "e/sub"),
+        Call::Sync(SyncScope::All),
+        Call::Rename("e/sub", "lost+found/dir"),
+        Call::ReleaseFirst,
+        Call::Remove("e/file"),
+        Call::Remove("e"),
+        Call::ReleaseFirst,
+        Call::Unmount,
+    ],
+    from: 1,
+};
+
+/// A directory with 700 names loses its index, and takes a new one.
+const INDEXED: Mix = Mix {
+    volume: |_| index_volume(),
+    calls: &[
+        Call::Open,
+        Call::Create("d", NewNode::Directory),
+        Call::Rename("index", "d/index"),
+        Call::DropIndex("d/index"),
+        Call::Link("d/index/new", "shared"),
+        Call::Sync(SyncScope::All),
+        Call::Checkpoint,
+        Call::Remove("d/index/new"),
         Call::Unmount,
     ],
     from: 1,
@@ -151,16 +209,16 @@ const CALLS: [Call; 22] = [
     Call::Open,
     Call::Change,
     Call::Change,
-    Call::Sync(Scope::All),
+    Call::Sync(SyncScope::All),
     Call::Read,
     Call::Touch,
-    Call::Sync(Scope::Data),
+    Call::Sync(SyncScope::Data),
     Call::Change,
     Call::Touch,
-    Call::Sync(Scope::Data),
+    Call::Sync(SyncScope::Data),
     Call::Checkpoint,
     Call::Touch,
-    Call::Sync(Scope::All),
+    Call::Sync(SyncScope::All),
     Call::Change,
     Call::Checkpoint,
     Call::Read,
@@ -213,9 +271,56 @@ fn call(life: &mut Life, call: Call) -> Result<(), Failed> {
         }
         Call::GoOn(name) => life.go_on(life.planted(name)).map(drop),
         Call::Release(name) => life.release(life.planted(name)).map(drop),
+        Call::Create(path, node) => {
+            let (directory, name) = parent_of(life, path);
+            life.create((directory, name), node).map(drop)
+        }
+        Call::Link(path, file) => {
+            let file = parent_of(life, file);
+            let id = life.at(file).unwrap();
+            life.link(parent_of(life, path), id)
+        }
+        Call::Remove(path) => life.remove(parent_of(life, path), Usage::InUse).map(drop),
+        Call::Rename(from, to) => {
+            let names = [from, to].map(|path| parent_of(life, path));
+            life.rename(names, Usage::InUse).map(drop)
+        }
+        Call::DropIndex(path) => {
+            let directory = parent_of(life, path);
+            life.drop_index(life.at(directory).unwrap())
+        }
+        Call::List(path) => {
+            let directory = parent_of(life, path);
+            life.list(life.at(directory).unwrap())
+        }
+        Call::ReleaseFirst => release_first(life),
     };
 
     done.map_err(Failed::Call)
+}
+
+/// The directory of a path, and the last name of it.
+fn parent_of<'a>(life: &Life, path: &'a str) -> (InodeId, &'a [u8]) {
+    let mut parts: Vec<_> = path.split('/').map(str::as_bytes).collect();
+    let name = parts.pop().unwrap();
+    let directory = parts.into_iter().fold(life.root(), |directory, name| {
+        life.at((directory, name)).unwrap()
+    });
+
+    (directory, name)
+}
+
+fn release_first(life: &mut Life) -> Result<(), WriteError> {
+    let volume = life.volume.as_ref().unwrap();
+    let number = volume.orphans.first().unwrap().number();
+    // Its record says the generation, also when only memory has it.
+    let id = InodeId {
+        number,
+        generation: life.generations[&number.0],
+    };
+    while life.release(id)? == Progress::More {}
+
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -272,8 +377,8 @@ fn stays_frozen(mut life: Life) -> Result<Life, String> {
     let requests = life.drive.requests();
     let frozen = Err(WriteError::ReadOnly(Cause::Device));
     for step in [
-        Call::Sync(Scope::All),
-        Call::Sync(Scope::Data),
+        Call::Sync(SyncScope::All),
+        Call::Sync(SyncScope::Data),
         Call::Change,
         Call::Touch,
     ] {
@@ -361,6 +466,27 @@ fn every_request_fails_once_with_a_block_behind_the_end() {
     }
 }
 
+/// The same for a mix of names.
+pub(super) fn one_fault_in_names(name: &str) -> Result<usize, String> {
+    one_fault_in(name, NAMES)
+}
+
+#[test]
+fn every_request_of_a_name_fails_once() {
+    std::thread::scope(|scope| {
+        for name in ["list-1k", "file-4k"] {
+            scope.spawn(move || {
+                let disks = one_fault_in_names(name).unwrap();
+                std::eprintln!("faults with names on {name}: {disks} disks");
+            });
+        }
+        scope.spawn(|| {
+            let disks = one_fault_in("index-1k", INDEXED).unwrap();
+            std::eprintln!("faults with an index: {disks} disks");
+        });
+    });
+}
+
 #[test]
 fn every_request_of_a_write_fails_once_with_a_list() {
     let disks = one_fault_in_writes("list-4k").unwrap();
@@ -408,7 +534,7 @@ fn unfinished(name: &str) -> Result<Vec<(Image, Tree)>, String> {
     for _ in 0..2 {
         let file = life.any_file();
         life.change(file, NOTHING).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
     }
     let last = life.states[life.states.len() - 1].clone();
     let mut disks = vec![(life.drive.image(), last)];
@@ -498,7 +624,7 @@ fn cleanup_survives_faults(name: &str) {
     for name in ["both1", "share1", "dir"] {
         life.unlink(name, Usage::Unused).unwrap();
     }
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     let mut base = Life::with_tree(life.drive.image().flatten(), life.tree().clone(), 58);
     base.area = life.area.clone();

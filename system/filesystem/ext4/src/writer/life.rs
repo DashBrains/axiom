@@ -13,6 +13,7 @@ use super::free::RESIZE;
 use super::log::{Log, NewLog, OnDisk, Start};
 use super::metadata::check_time;
 use super::orphans::{Listing, Orphans};
+use super::scan::Scans;
 use super::space::Space;
 use super::superblock::{Change, InUse};
 use super::{Cause, OpenError, UnmountError, WritableVolume, WriteError};
@@ -22,7 +23,7 @@ const IMAGES_PER_STEP: usize = 64;
 
 /// What an unmount leaves on the disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Unmounted<D> {
+pub enum Unmounted<D> {
     Clean(D),
     /// Every change is home, but files still wait to be shortened or removed.
     /// The volume keeps its flags, and the next mount for writing finishes
@@ -49,6 +50,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         let space = Space::allocate(plan.groups, geometry).map_err(Refusal::from)?;
         let (orphans, listing) =
             Orphans::allocate(plan.orphans, geometry.block_size).map_err(Refusal::from)?;
+        let scans = Scans::allocate().map_err(Refusal::from)?;
         let mount = next_mount().map_err(|_| Refusal::OutOfMemory)?;
         let log = Log::new(
             OnDisk {
@@ -91,11 +93,14 @@ impl<D: BlockWrite> WritableVolume<D> {
             reserved_blocks: plan.profile.reserved_blocks,
             new_extra: plan.profile.new_extra,
             resize,
+            scans,
             data_waits: false,
             tail_waits: false,
             scratch: memory.scratch,
             #[cfg(test)]
             most_visits: 0,
+            #[cfg(test)]
+            near: None,
         };
 
         Ok((volume, listing))
@@ -217,7 +222,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// Returns the device with the error. The next mount for writing recovers
     /// the volume. A frozen volume always fails.
-    pub(crate) fn unmount(mut self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>> {
+    pub fn unmount(mut self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>> {
         let result = self.finish(now);
         let device = self.reader.device.io.into_device();
 

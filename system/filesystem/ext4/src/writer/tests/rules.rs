@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::super::device::{Io, Persistence};
 use super::super::metadata::SetMetadata;
 use super::super::opening::{OpenStep, Opening};
-use super::super::volume::{Scope, Sync};
+use super::super::volume::SyncScope;
 use super::super::{Cause, OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put16, put32};
 use super::directed::{append, many_files};
@@ -136,11 +136,8 @@ fn times_must_fit_the_inode() {
             now: time,
         };
         assert_eq!(mounted.set_metadata(change), Err(WriteError::InvalidTime));
-        let sync = Sync {
-            scope: Scope::All,
-            now: time,
-        };
-        assert_eq!(mounted.sync(sync), Err(WriteError::InvalidTime));
+        let done = mounted.sync(SyncScope::All, time);
+        assert_eq!(done, Err(WriteError::InvalidTime));
         assert_eq!(mounted.waiting().frozen, None);
 
         let drive = Drive::new(volume("list-1k"));
@@ -261,19 +258,19 @@ fn waiting_counts_each_changed_block_once() {
     life.change(file, NOTHING).unwrap();
     assert_eq!(waiting(&life), 1);
     // Times alone can stay behind.
-    life.sync(Scope::Data).unwrap();
+    life.sync(SyncScope::Data).unwrap();
     assert_eq!(waiting(&life), 1);
     life.change(file, MODE).unwrap();
-    life.sync(Scope::Data).unwrap();
+    life.sync(SyncScope::Data).unwrap();
     assert_eq!(waiting(&life), 0);
     // The commit covered the mode, so later times can stay behind again.
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::Data).unwrap();
+    life.sync(SyncScope::Data).unwrap();
     assert_eq!(waiting(&life), 1);
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     // Nothing is left to do, so nothing is asked of the device.
     let requests = life.drive.requests();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     assert_eq!(life.drive.requests(), requests);
 }
 
@@ -409,7 +406,7 @@ fn damage_is_recorded_with_the_changes_before_it() {
     assert!(matches!(corruption, Corruption::Inode(_)));
     let frozen = Cause::Corrupted(corruption);
     assert_eq!(life.volume.as_ref().unwrap().waiting().frozen, Some(frozen));
-    assert_eq!(life.sync(Scope::All), Err(WriteError::ReadOnly(frozen)));
+    assert_eq!(life.sync(SyncScope::All), Err(WriteError::ReadOnly(frozen)));
     assert_eq!(
         life.change(first, NOTHING),
         Err(WriteError::ReadOnly(frozen))
@@ -498,7 +495,7 @@ fn in_use(name: &str) -> Image {
     let mut life = opened(name);
     let file = life.files[0];
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     life.drive.image()
 }
@@ -540,7 +537,7 @@ fn a_damaged_root_directory_is_refused_before_a_replay() {
     // The root directory and this file share no block.
     let file = id(&life.drive.image(), "listed");
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     let good = life.drive.image();
     let mut bad = good.clone();
     damage_root(&mut bad);
@@ -596,7 +593,7 @@ fn a_mount_has_steps_of_bounded_work() {
     for part in [&files[..48], &files[48..80], &files[80..128]] {
         life.change_together(part).unwrap();
     }
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     let steps = steps(life.drive.image().flatten());
     // 128 images go home in two steps.

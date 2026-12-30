@@ -5,7 +5,7 @@ use crate::{Corruption, Error, Unsupported};
 
 /// What froze a volume. Every later change and sync names the first cause.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Cause {
+pub enum Cause {
     /// A request failed, or earlier writes may be lost.
     Device,
     Corrupted(Corruption),
@@ -43,7 +43,7 @@ impl Cause {
 
 /// Why a volume cannot be opened for writing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OpenError {
+pub enum OpenError {
     /// The device cannot make completed writes durable.
     NoFlush,
     ReadOnlyDevice,
@@ -104,17 +104,32 @@ impl From<WriteError> for OpenError {
             | WriteError::FileTooLarge
             | WriteError::NoSpace
             | WriteError::HasName
-            | WriteError::TooManyOrphans => Self::Refused(Refusal::Corrupted),
+            | WriteError::TooManyOrphans
+            | WriteError::InvalidName
+            | WriteError::InvalidTarget
+            | WriteError::InvalidPosition
+            | WriteError::BufferTooSmall { .. }
+            | WriteError::NotDirectory
+            | WriteError::IsDirectory
+            | WriteError::NotSymlink
+            | WriteError::NotFound
+            | WriteError::Exists
+            | WriteError::NotEmpty
+            | WriteError::BelowItself
+            | WriteError::TooManyLinks
+            | WriteError::Indexed
+            | WriteError::WrongScan => Self::Refused(Refusal::Corrupted),
         }
     }
 }
 
 /// Why a call on a writable volume failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WriteError {
+pub enum WriteError {
     /// A read failed and nothing changed, or the volume is frozen now.
     Device,
-    /// The change was not made. The volume is frozen now.
+    /// The change was not made, and the volume is frozen now. Only a call that
+    /// changes nothing does not freeze it.
     Corrupted(Corruption),
     /// The volume is frozen until it is mounted again.
     ReadOnly(Cause),
@@ -122,7 +137,7 @@ pub(crate) enum WriteError {
     RemountNeeded,
     /// The handle belongs to another mount.
     WrongVolume,
-    /// The inode is free, or it holds another file now.
+    /// The inode is free, or it holds another file now. Or the scan has ended.
     Stale,
     /// The inode is marked as immutable or append-only.
     Protected,
@@ -130,7 +145,8 @@ pub(crate) enum WriteError {
     /// Bits outside the permission and special bits.
     InvalidMode,
     Unsupported(Unsupported),
-    /// The mode of an inode with an access list cannot change.
+    /// The mode of an inode with an access list cannot change. A directory with a
+    /// default list takes no new files.
     AccessList,
     /// The inode has no room for the complete times.
     SmallInode,
@@ -138,7 +154,8 @@ pub(crate) enum WriteError {
     TooLarge,
     /// The content of this kind of inode cannot be read or written as bytes.
     NotFile,
-    /// The file would have more than 2^32 - 1 blocks.
+    /// The file would have more than 2^32 - 1 blocks, or the directory more than
+    /// 2^32 - 1 bytes.
     FileTooLarge,
     /// No block or inode is left for this call. Nothing changed.
     NoSpace,
@@ -146,6 +163,34 @@ pub(crate) enum WriteError {
     HasName,
     /// Too many files wait to be shortened or removed.
     TooManyOrphans,
+    /// The name is empty, too long, has `/` or a zero byte, or is `.` or `..`.
+    InvalidName,
+    /// The target of a new link is empty, too long, or has a zero byte.
+    InvalidTarget,
+    /// The position belongs to another file.
+    InvalidPosition,
+    /// Nothing was copied.
+    BufferTooSmall {
+        needed: usize,
+    },
+    NotDirectory,
+    IsDirectory,
+    NotSymlink,
+    /// Nothing has the name, or the file or directory has none any more.
+    NotFound,
+    /// Something has the name.
+    Exists,
+    /// The directory has entries.
+    NotEmpty,
+    /// A directory cannot move into itself.
+    BelowItself,
+    /// A file has at most 65,000 names, and a directory without the feature
+    /// `dir_nlink` about as many directories.
+    TooManyLinks,
+    /// The directory takes a new name only without its hash index.
+    Indexed,
+    /// The scan is not complete, had another question, or is missing.
+    WrongScan,
 }
 
 impl fmt::Display for WriteError {
@@ -166,7 +211,7 @@ impl fmt::Display for WriteError {
             Self::InvalidTime => "the time does not fit an ext4 volume",
             Self::InvalidMode => "the mode has bits outside the permission bits",
             Self::Unsupported(cause) => return cause.fmt(f),
-            Self::AccessList => "changing the mode of an ext4 access list is not supported",
+            Self::AccessList => "this change needs an ext4 access list, which is not supported",
             Self::SmallInode => "the ext4 inode has no room for complete times",
             Self::TooLarge => "the ext4 change needs too many blocks",
             Self::NotFile => "the ext4 inode is not a regular file",
@@ -174,6 +219,22 @@ impl fmt::Display for WriteError {
             Self::NoSpace => "the ext4 volume is full",
             Self::HasName => "the ext4 file still has a name",
             Self::TooManyOrphans => "too many ext4 files wait to be shortened or removed",
+            Self::InvalidName => "invalid ext4 name",
+            Self::InvalidTarget => "invalid target of an ext4 symbolic link",
+            Self::InvalidPosition => "the ext4 position belongs to another file",
+            Self::BufferTooSmall { needed } => {
+                return write!(f, "ext4 buffer needs {needed} bytes");
+            }
+            Self::NotDirectory => "the ext4 inode is not a directory",
+            Self::IsDirectory => "the ext4 inode is a directory",
+            Self::NotSymlink => "the ext4 inode is not a symbolic link",
+            Self::NotFound => "the ext4 name was not found",
+            Self::Exists => "the ext4 name is taken",
+            Self::NotEmpty => "the ext4 directory is not empty",
+            Self::BelowItself => "an ext4 directory cannot move into itself",
+            Self::TooManyLinks => "the ext4 inode has too many links",
+            Self::Indexed => "the ext4 directory must lose its index first",
+            Self::WrongScan => "the ext4 change needs another complete scan",
         };
         f.write_str(message)
     }
@@ -205,20 +266,19 @@ impl WriteError {
             Error::NotFound => Self::Stale,
             Error::WrongVolume => Self::WrongVolume,
             Error::NotFile => Self::NotFile,
-            // These reads give none of the others.
-            Error::Device
-            | Error::NotDirectory
-            | Error::NotSymlink
-            | Error::InvalidName
-            | Error::InvalidPosition
-            | Error::BufferTooSmall { .. } => Self::Device,
+            Error::NotDirectory => Self::NotDirectory,
+            Error::NotSymlink => Self::NotSymlink,
+            Error::InvalidName => Self::InvalidName,
+            Error::InvalidPosition => Self::InvalidPosition,
+            Error::BufferTooSmall { needed } => Self::BufferTooSmall { needed },
+            Error::Device => Self::Device,
         }
     }
 }
 
 /// A failed unmount. The device holds a volume that a mount recovers.
 #[derive(Debug)]
-pub(crate) struct UnmountError<D> {
-    pub(crate) device: D,
-    pub(crate) error: WriteError,
+pub struct UnmountError<D> {
+    pub device: D,
+    pub error: WriteError,
 }

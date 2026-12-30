@@ -7,26 +7,21 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::allocate::{NewKind, NewRecord, Wanted};
-use super::super::edit::{Edit, RecordEdit};
 use super::super::free::Work;
 use super::super::insert::Found;
 use super::super::life::Unmounted;
-use super::super::metadata::{SetMetadata, put_time};
+use super::super::metadata::SetMetadata;
 use super::super::opening::{OpenStep, Opening};
-use super::super::orphans::Usage;
-use super::super::shorten::LastName;
-use super::super::superblock::Change;
-use super::super::volume::{Handle, Progress, Scope, Sync, WritableVolume};
+use super::super::volume::{Handle, Progress, SyncScope, WritableVolume};
 use super::super::write::{ReadFrom, Reserve, SetSize, WriteAt, WriteStep};
 use super::super::{OpenError, WriteError};
-use super::bytes::{Rng, crc, le16, le32, put16, put32};
+use super::bytes::{Rng, le32};
 use super::disk::{Drive, Event, Image, Note, SECTOR};
 use super::history::{History, NewBytes, is_written};
-use super::walk::{Layout, Node, RECORD, Time, Tree, Walked, walk};
-use crate::cache::{Block, Budget, Kind as BlockKind};
+use super::walk::{Layout, Node, Time, Tree, Walked, walk};
+use crate::cache::Budget;
 use crate::mistake::{Mistake, planted};
-use crate::{BlockRead, Corruption, Inode, InodeId, InodeNumber, Kind, Timestamp};
+use crate::{BlockRead, Inode, InodeId, InodeNumber, Timestamp};
 
 /// All that happened to a disk, and every state of the model.
 pub(super) struct Trace {
@@ -36,14 +31,15 @@ pub(super) struct Trace {
     pub(super) area: Rc<Area>,
     pub(super) history: History,
     pub(super) cost: Cost,
+    pub(super) names: BTreeMap<&'static str, Cost>,
 }
 
-/// The most that one write needed so far.
+/// The most that one call needed so far.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Cost {
     /// Blocks that it changed.
     pub(super) credits: usize,
-    pub(super) visits: u8,
+    pub(super) visits: u16,
 }
 
 /// What a sync of data must do to keep a change.
@@ -102,12 +98,15 @@ pub(super) struct Life {
     /// The last state that changed more than times.
     data: usize,
     pub(super) area: Rc<Area>,
+    /// The generation of each new inode, also after its last name is gone.
+    pub(super) generations: BTreeMap<u32, u32>,
     /// Files that wait for the end of a shortening or for their removal.
     pub(super) orphans: BTreeMap<u32, Waits>,
     /// Blocks that hold bytes of [`Self::scribble`].
     scribbled: BTreeSet<usize>,
     pub(super) history: History,
     pub(super) cost: Cost,
+    pub(super) names: BTreeMap<&'static str, Cost>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -170,6 +169,10 @@ impl Life {
     pub(super) fn with_tree(base: Image, tree: Tree, stream: u64) -> Self {
         let layout = Rc::new(Layout::read(&base));
         let files = files_of(&base, (&layout, &tree));
+        let generations = files
+            .iter()
+            .map(|id| (id.number.0, id.generation))
+            .collect();
 
         Self {
             drive: Drive::new(base.clone()),
@@ -184,10 +187,12 @@ impl Life {
                 inodes: tree.nodes.keys().copied().collect(),
                 ..Area::default()
             }),
+            generations,
             orphans: BTreeMap::new(),
             scribbled: BTreeSet::new(),
             history: History::new(layout.block),
             cost: Cost::default(),
+            names: BTreeMap::new(),
             states: vec![tree],
         }
     }
@@ -256,13 +261,13 @@ impl Life {
         }
     }
 
-    pub(super) fn sync(&mut self, scope: Scope) -> Result<(), WriteError> {
+    pub(super) fn sync(&mut self, scope: SyncScope) -> Result<(), WriteError> {
         let now = self.now();
         let state = match scope {
-            Scope::All => self.states.len() - 1,
-            Scope::Data => self.data,
+            SyncScope::All => self.states.len() - 1,
+            SyncScope::Data => self.data,
         };
-        self.volume.as_mut().unwrap().sync(Sync { scope, now })?;
+        self.volume.as_mut().unwrap().sync(scope, now)?;
         self.drive.note(Note::Durable {
             state,
             data: self.states.len() - 1,
@@ -354,23 +359,23 @@ impl Life {
         Ok(())
     }
 
-    /// Runs one operation, like those that will use this step's parts.
-    fn operation<T>(
-        &mut self,
-        work: impl FnOnce(&mut Mounted, Timestamp) -> Result<T, WriteError>,
-    ) -> Result<(T, Timestamp), WriteError> {
-        let now = self.now();
+    /// Notes that the next call can already reach the disk.
+    pub(super) fn start_call(&self) {
         self.drive.note(Note::Started(self.states.len()));
-        let volume = self.volume.as_mut().unwrap();
-        volume.make_room(now)?;
-        let done = work(volume, now);
-        let done = volume.finish_operation(done, now)?;
-        volume.data_waits = true;
-
-        Ok((done, now))
     }
 
-    fn push(&mut self, tree: Tree) {
+    pub(super) fn start(&self) -> &Image {
+        &self.base
+    }
+
+    /// Follows a new inode.
+    pub(super) fn add_inode(&mut self, id: InodeId) {
+        Rc::make_mut(&mut self.area).inodes.insert(id.number.0);
+        self.generations.insert(id.number.0, id.generation);
+        self.files.push(id);
+    }
+
+    pub(super) fn push(&mut self, tree: Tree) {
         self.push_as(tree, Need::Commit);
     }
 
@@ -409,72 +414,6 @@ impl Life {
             number: InodeNumber(number),
             generation: le32(&record, 0x64),
         }
-    }
-
-    /// Removes a name of `lost+found` like the later operation: the name, the
-    /// link, and with the last link the entry, all in one step.
-    pub(super) fn unlink(&mut self, name: &str, usage: Usage) -> Result<InodeId, WriteError> {
-        self.unlink_id((name, self.planted(name)), usage)
-    }
-
-    /// The same for a file that the test knows.
-    pub(super) fn unlink_id(
-        &mut self,
-        (name, id): (&str, InodeId),
-        usage: Usage,
-    ) -> Result<InodeId, WriteError> {
-        let layout = self.layout.clone();
-        let directory = InodeId {
-            number: InodeNumber(LOST_FOUND),
-            generation: le32(&layout.record(&self.base, LOST_FOUND), 0x64),
-        };
-        let blocks = layout.blocks_of(&self.base, LOST_FOUND);
-        let [parent, file] = [directory, id].map(|id| self.handle(id));
-        let (_, now) = self.operation(|volume, now| {
-            let parent = volume.inode(parent)?;
-            let inode = volume.inode(file)?;
-            let mut budget = Budget::for_change();
-            let entry = Entry {
-                layout: &layout,
-                directory: &parent,
-                blocks: &blocks,
-                name,
-            };
-            remove_name(volume, &entry, &mut budget)?;
-            let links = inode.metadata.links.unwrap();
-            if inode.metadata.kind == Kind::Directory {
-                let left = parent.metadata.links.unwrap() - 1;
-                set_links(volume, (&parent, left, now), &mut budget)?;
-            } else if links > 1 {
-                return set_links(volume, (&inode, links - 1, now), &mut budget);
-            }
-
-            let mut work = Work {
-                inode: &inode,
-                budget: &mut budget,
-            };
-            volume.lose_last_name(LastName { usage, now }, &mut work)
-        })?;
-
-        let mut tree = self.tree().clone();
-        tree.names.remove(&(LOST_FOUND, name.as_bytes().to_vec()));
-        let node = Rc::make_mut(tree.nodes.get_mut(&id.number.0).unwrap());
-        if node.mode >> 12 == 4 {
-            let parent = Rc::make_mut(tree.nodes.get_mut(&LOST_FOUND).unwrap());
-            parent.links -= 1;
-            parent.changed = stamp(now);
-        } else if node.links > 1 {
-            node.links -= 1;
-            node.changed = stamp(now);
-            self.push(tree);
-            return Ok(id);
-        }
-        tree.nodes.remove(&id.number.0);
-        self.files.retain(|file| *file != id);
-        self.orphans.entry(id.number.0).or_default().nameless = true;
-        self.push(tree);
-
-        Ok(id)
     }
 
     /// Writes new bytes, as many as one call takes.
@@ -522,6 +461,7 @@ impl Life {
 
         let volume = self.volume.as_mut().unwrap();
         volume.reader.device.changed.largest = 0;
+        volume.most_visits = 0;
         let done = volume.write(at);
         if let Ok(WriteStep::Written(_)) = done {
             let credits = volume.reader.device.changed.largest;
@@ -714,89 +654,6 @@ impl Life {
         self.read_bytes(id, (size.saturating_sub(2 * block as u64), 3 * block))
     }
 
-    /// Makes a file or a directory in `lost+found`, like the later operation: the
-    /// inode, a first block for a directory, the name, and the counts. The inode
-    /// comes from this group, or from a later one.
-    pub(super) fn create(
-        &mut self,
-        name: &str,
-        (near, kind): (u32, NewKind),
-    ) -> Result<InodeId, WriteError> {
-        let layout = self.layout.clone();
-        let found = InodeId {
-            number: InodeNumber(LOST_FOUND),
-            generation: le32(&layout.record(&self.base, LOST_FOUND), 0x64),
-        };
-        let blocks = layout.blocks_of(&self.base, LOST_FOUND);
-        let parent = self.handle(found);
-        self.allow_writes();
-        let ((id, record), now) = self.operation(|volume, now| {
-            let parent = volume.inode(parent)?;
-            let mut budget = Budget::for_change();
-            let new = volume.allocate_inode((near, kind), &mut budget)?;
-            let id = new.id;
-            let mut record = new_record(id, (kind, now));
-            put16(&mut record, 0x80, layout.new_extra);
-            if kind == NewKind::Directory {
-                let wanted = Wanted {
-                    goal: None,
-                    near: (id.number.0 - 1) / layout.inodes_per_group,
-                    length: 1,
-                };
-                let block = volume.allocate(wanted, &mut budget)?.start;
-                let seed = layout.inode_seed(id.number.0, &record);
-                let bytes = volume.reader.create_block(block)?;
-                fill_new_directory(bytes, (id.number.0, LOST_FOUND, seed));
-                give_block(&mut record, (&layout, block));
-                let links = parent.metadata.links.unwrap() + 1;
-                set_links(volume, (&parent, links, now), &mut budget)?;
-            }
-            volume.write_new_inode(NewRecord {
-                new: &new,
-                apply: |bytes: &mut [u8]| {
-                    // The library wrote the generation and the size of the extra
-                    // part. The checksum comes last.
-                    assert_eq!(bytes[0x64..0x68], record[0x64..0x68]);
-                    assert_eq!(bytes[0x80..0x82], record[0x80..0x82]);
-                    bytes.copy_from_slice(&record);
-                    Some(())
-                },
-                budget: &mut budget,
-            })?;
-            let entry = Entry {
-                layout: &layout,
-                directory: &parent,
-                blocks: &blocks,
-                name,
-            };
-            add_name(volume, (&entry, id.number.0, kind), &mut budget)?;
-            let totals = volume.space.totals();
-            volume.reader.edit_superblock(Change::Totals(totals))?;
-            Ok((id, record))
-        })?;
-
-        let mut tree = self.tree().clone();
-        let content = match kind {
-            NewKind::File => Vec::new(),
-            NewKind::Directory => {
-                let parent = Rc::make_mut(tree.nodes.get_mut(&LOST_FOUND).unwrap());
-                parent.links += 1;
-                parent.changed = stamp(now);
-                vec![(0, Some(0))]
-            }
-        };
-        let number = id.number.0;
-        let node = Rc::new(Node::new(&record, (content, 0)));
-        assert!(tree.nodes.insert(number, node).is_none());
-        tree.names
-            .insert((LOST_FOUND, name.as_bytes().to_vec()), number);
-        Rc::make_mut(&mut self.area).inodes.insert(number);
-        self.files.push(id);
-        self.push(tree);
-
-        Ok(id)
-    }
-
     /// Makes a file shorter by whole blocks.
     pub(super) fn shorten(&mut self, id: InodeId, blocks: usize) -> Result<(), WriteError> {
         self.shorten_to(id, (blocks * self.layout.block) as u64)
@@ -971,6 +828,7 @@ impl Life {
             area: self.area.clone(),
             history: self.history.clone(),
             cost: self.cost,
+            names: self.names.clone(),
         }
     }
 }
@@ -1019,195 +877,7 @@ pub(super) fn is_scribble(bytes: &[u8]) -> bool {
     bytes.starts_with(SCRIBBLE)
 }
 
-/// A name in a directory without an index.
-struct Entry<'a> {
-    layout: &'a Layout,
-    directory: &'a Inode,
-    /// Those of the directory.
-    blocks: &'a [usize],
-    name: &'a str,
-}
-
-/// The complete record of a new inode without blocks, but for its checksum.
-fn new_record(id: InodeId, (kind, now): (NewKind, Timestamp)) -> Vec<u8> {
-    let mut record = vec![0; RECORD];
-    let (mode, links) = match kind {
-        NewKind::File => (0o100_640, 1),
-        NewKind::Directory => (0o40_750, 2),
-    };
-    put16(&mut record, 0, mode);
-    put16(&mut record, 0x1a, links);
-    put32(&mut record, 0x20, 0x80000);
-    put16(&mut record, 0x28, 0xf30a);
-    put16(&mut record, 0x2c, 4);
-    put32(&mut record, 0x64, id.generation);
-    for fields in [[0x08, 0x8c], [0x0c, 0x84], [0x10, 0x88], [0x90, 0x94]] {
-        put_time(&mut record, fields, now).unwrap();
-    }
-
-    record
-}
-
-/// Gives a new directory its only block.
-fn give_block(record: &mut [u8], (layout, block): (&Layout, u64)) {
-    put32(record, 0x04, u32::try_from(layout.block).unwrap());
-    put32(record, 0x1c, u32::try_from(layout.block / 512).unwrap());
-    put16(record, 0x2a, 1);
-    put16(record, 0x38, 1);
-    put32(record, 0x3c, u32::try_from(block).unwrap());
-}
-
-fn fill_new_directory(bytes: &mut [u8], (number, parent, seed): (u32, u32, u32)) {
-    let end = bytes.len() - 12;
-    for (at, inode, length) in [(0, number, 12), (12, parent, end - 12)] {
-        put32(bytes, at, inode);
-        put16(bytes, at + 4, u16::try_from(length).unwrap());
-        bytes[at + 6] = if at == 0 { 1 } else { 2 };
-        bytes[at + 7] = 2;
-        bytes[at + 8] = b'.';
-    }
-    bytes[21] = b'.';
-    bytes[end..end + 8].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde]);
-    let sum = crc(seed, &bytes[..end]);
-    put32(bytes, end + 8, sum);
-}
-
-/// Puts a name behind an entry that has room, or into an empty one.
-fn add_name(
-    volume: &mut Mounted,
-    (entry, number, kind): (&Entry<'_>, u32, NewKind),
-    budget: &mut Budget,
-) -> Result<(), WriteError> {
-    let need = (8 + entry.name.len()).next_multiple_of(4);
-    let id = entry.directory.id;
-    for (logical, &physical) in entry.blocks.iter().enumerate() {
-        let image = volume.reader.edit(Edit {
-            block: Block {
-                physical: physical as u64,
-                kind: BlockKind::Directory(id, logical as u64),
-            },
-            valid: |_: &[u8]| true,
-            damage: Corruption::Directory(physical as u64),
-            budget: &mut *budget,
-        })?;
-        let end = image.len() - 12;
-        let mut at = 0;
-        while at < end {
-            let length = usize::from(le16(image, at + 4));
-            let used = if le32(image, at) == 0 {
-                0
-            } else {
-                (8 + usize::from(image[at + 6])).next_multiple_of(4)
-            };
-            if length - used < need {
-                at += length;
-                continue;
-            }
-            if used > 0 {
-                put16(image, at + 4, u16::try_from(used).unwrap());
-            }
-            let place = at + used;
-            put32(image, place, number);
-            put16(image, place + 4, u16::try_from(length - used).unwrap());
-            image[place + 6] = u8::try_from(entry.name.len()).unwrap();
-            image[place + 7] = match kind {
-                NewKind::File => 1,
-                NewKind::Directory => 2,
-            };
-            image[place + 8..place + 8 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
-            let mut seed = crc(entry.layout.seed, &id.number.0.to_le_bytes());
-            seed = crc(seed, &id.generation.to_le_bytes());
-            let sum = crc(seed, &image[..end]);
-            put32(image, end + 8, sum);
-            return Ok(());
-        }
-    }
-
-    panic!("lost+found is full");
-}
-
-fn remove_name(
-    volume: &mut Mounted,
-    entry: &Entry<'_>,
-    budget: &mut Budget,
-) -> Result<(), WriteError> {
-    let Entry {
-        layout,
-        directory,
-        blocks,
-        name,
-    } = *entry;
-    let id = directory.id;
-    let mut seed = crc(layout.seed, &id.number.0.to_le_bytes());
-    seed = crc(seed, &id.generation.to_le_bytes());
-    for (logical, &physical) in blocks.iter().enumerate() {
-        let mut bytes = vec![0; layout.block];
-        let at = (physical * layout.block) as u64;
-        volume
-            .reader
-            .device
-            .read(at, &mut bytes)
-            .map_err(|_| WriteError::Device)?;
-        let Some((before, at)) = find_name(&bytes, name) else {
-            continue;
-        };
-        let image = volume.reader.edit(Edit {
-            block: Block {
-                physical: physical as u64,
-                kind: BlockKind::Directory(id, logical as u64),
-            },
-            valid: |_: &[u8]| true,
-            damage: Corruption::Directory(physical as u64),
-            budget,
-        })?;
-        match before {
-            Some(before) => {
-                let length = le16(image, before + 4) + le16(image, at + 4);
-                put16(image, before + 4, length);
-            }
-            None => put32(image, at, 0),
-        }
-        let end = image.len() - 12;
-        let sum = crc(seed, &image[..end]);
-        put32(image, end + 8, sum);
-        return Ok(());
-    }
-
-    panic!("{name} is not in the directory");
-}
-
-/// The places of the entry before a name and of its own.
-fn find_name(bytes: &[u8], name: &str) -> Option<(Option<usize>, usize)> {
-    let mut before = None;
-    let mut at = 0;
-    while at < bytes.len() - 12 {
-        let entry = &bytes[at + 8..at + 8 + usize::from(bytes[at + 6])];
-        if le32(bytes, at) != 0 && entry == name.as_bytes() {
-            return Some((before, at));
-        }
-        before = Some(at);
-        at += usize::from(le16(bytes, at + 4));
-    }
-
-    None
-}
-
-fn set_links(
-    volume: &mut Mounted,
-    (inode, links, now): (&Inode, u16, Timestamp),
-    budget: &mut Budget,
-) -> Result<(), WriteError> {
-    volume.reader.edit_inode(RecordEdit {
-        inode,
-        apply: |record: &mut [u8]| {
-            put16(record, 0x1a, links);
-            put_time(record, [0x0c, 0x84], now)
-        },
-        budget,
-    })
-}
-
-fn stamp(time: Timestamp) -> Time {
+pub(super) fn stamp(time: Timestamp) -> Time {
     (time.seconds, time.nanoseconds)
 }
 

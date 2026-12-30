@@ -4,7 +4,7 @@ use alloc::string::String;
 
 use super::std::eprintln;
 
-use super::super::volume::Scope;
+use super::super::volume::SyncScope;
 use super::audit::audit;
 use super::cuts::Plan;
 use super::files::volume;
@@ -23,11 +23,11 @@ pub(super) fn mix(name: &str, stream: u64, calls: usize) -> Life {
                 life.change(file, fields).unwrap();
             }
             10 => life.change(file, NOTHING).unwrap(),
-            11..14 => life.sync(Scope::All).unwrap(),
-            14 => life.sync(Scope::Data).unwrap(),
+            11..14 => life.sync(SyncScope::All).unwrap(),
+            14 => life.sync(SyncScope::Data).unwrap(),
             15 | 16 => life.read(file).unwrap(),
             17 | 18 => {
-                life.sync(Scope::All).unwrap();
+                life.sync(SyncScope::All).unwrap();
                 life.volume.as_mut().unwrap().checkpoint().unwrap();
             }
             _ if call % 2 == 0 => {

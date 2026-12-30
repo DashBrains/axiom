@@ -336,14 +336,17 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
-  library inspects and mounts ext4 volumes through a read-only device trait.
+  library inspects and mounts ext4 volumes through a read-only device trait,
+  and mounts them for writing through a second trait with writes and flushes.
   Its private `journal/` module identifies pending work, scans committed
   transactions and checks the resulting block images through an overlay. It
-  also encodes the records that Axiom adds. The private `writer` module owns
+  also encodes the records that Axiom adds. The `writer` module owns
   the device while a volume is writable: changed blocks, the log, the flags in
-  the superblock, free and freed blocks, file data, files that wait to be
-  removed or shortened, and recovery. Its crash tests in `writer/tests/` have their
-  own parser, journal reader, and model.
+  the superblock, free and freed blocks, file data, names and the scans before
+  they change, files that wait to be removed or shortened, and recovery. The
+  crate exports `Opening` and `WritableVolume` from it, with their requests and
+  errors. Its crash tests in `writer/tests/` have their own parser, journal
+  reader, and model.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,

@@ -502,7 +502,7 @@ system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capabi
 drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
-system/filesystem/ext4/     no_std ext4 reader and private writer (host-tested)
+system/filesystem/ext4/     no_std ext4 reader and writer (host-tested)
 drivers/display/boot-text/  no_std bounded ASCII text renderer for framebuffer diagnostics
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)

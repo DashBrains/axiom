@@ -33,7 +33,7 @@ const MAP: usize = MAX_ORPHANS / 64;
 
 /// Whether anybody has a file open when its last name goes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Usage {
+pub enum Usage {
     InUse,
     Unused,
 }

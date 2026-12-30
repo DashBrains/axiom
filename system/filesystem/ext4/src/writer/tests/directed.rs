@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
-use super::super::volume::Scope;
+use super::super::volume::SyncScope;
 use super::super::{OpenError, WriteError};
 use super::audit::audit;
 use super::bytes::{be32, le32, put_be, put32};
@@ -36,7 +36,7 @@ fn ours(name: &str) -> (Image, Image, Life) {
     life.open().unwrap();
     let file = life.files[2];
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     let active = life.drive.image();
     life.unmount().unwrap();
 
@@ -48,7 +48,7 @@ fn some_calls(life: &mut Life) {
         let file = life.any_file();
         let fields = life.any_fields(file);
         life.change(file, fields).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
         life.volume.as_mut().unwrap().checkpoint().unwrap();
     }
     let file = life.any_file();
@@ -95,7 +95,7 @@ pub(super) fn the_last_counter_ends_a_mount() -> Result<(), String> {
     life.open().unwrap();
     let file = life.files[3];
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     let volume = life.volume.as_mut().unwrap();
     volume.log.set_counter(u32::MAX - 2);
     volume.checkpoint().unwrap();
@@ -105,8 +105,8 @@ pub(super) fn the_last_counter_ends_a_mount() -> Result<(), String> {
     if refused != Err(WriteError::RemountNeeded) {
         return Err(format!("a change on a used up log gave {refused:?}"));
     }
-    life.sync(Scope::All).unwrap();
-    life.sync(Scope::Data).unwrap();
+    life.sync(SyncScope::All).unwrap();
+    life.sync(SyncScope::Data).unwrap();
     life.read(file).unwrap();
     life.unmount().unwrap();
     let layout = Layout::read(&life.drive.image());
@@ -439,7 +439,7 @@ fn an_unmount_empties_the_log_once() {
     // The commit of the unmount takes 3 blocks and leaves fewer than 132.
     for _ in 0..(free(&life) - 132) / 3 {
         life.change(file, NOTHING).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
     }
     assert!((132..135).contains(&free(&life)));
     life.change(file, NOTHING).unwrap();
@@ -521,7 +521,7 @@ fn a_commit_empties_the_log_when_a_large_one_no_longer_fits() {
     let mut commits = 0;
     while header(&life.drive.image(), &layout) == start {
         life.change(life.files[0], NOTHING).unwrap();
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
         commits += 1;
     }
     // One commit earlier, the next free block was 892, and 132 were left.
@@ -547,10 +547,10 @@ fn full_memory(last: Last) -> Life {
     // 80 of 128 blocks are used, so the largest operation still fits.
     life.change_together(&files[80..128]).unwrap();
     assert_eq!(life.volume.as_ref().unwrap().waiting().changes, 128);
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     life.change_together(&files[128..176]).unwrap();
     life.change_together(&files[176..208]).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     // 208 of 256 blocks are used, so the largest operation still fits.
     life.change_together(&files[208..209]).unwrap();
     let waiting = |life: &Life| {
@@ -565,7 +565,7 @@ fn full_memory(last: Last) -> Life {
     assert_eq!(waiting(&life), 209);
     assert_eq!(header(&life.drive.image(), &layout), start);
     if last == Last::Synced {
-        life.sync(Scope::All).unwrap();
+        life.sync(SyncScope::All).unwrap();
     }
 
     life.change_together(&files[..1]).unwrap();
