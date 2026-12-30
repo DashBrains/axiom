@@ -388,9 +388,10 @@ fn ranges() -> Outcome {
 
 /// Threads that fit beside the job's first thread.
 const SIBLINGS: usize = 15;
-/// Close these threads' startup handles to fit the thread limit in a program
-/// that also needs the console, its job channel, and its address space.
-const RAW_THREADS: usize = 3;
+/// Threads whose handles the job closes. The program also needs the console, its
+/// job channel, and its address space, and two slots stay free. A start takes no
+/// more than that, so only the thread limit can refuse the next one.
+const RAW_THREADS: usize = 4;
 
 static RAW_TURN: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -442,9 +443,7 @@ fn threads() -> Outcome {
 
     let before = held()?;
     raw_threads()?;
-    // One slot must stay free while spawn maps the new stack. The cap keeps
-    // this case at the thread limit even with a larger handle table.
-    let most = free_slots().saturating_sub(1).min(SIBLINGS - RAW_THREADS);
+    let most = free_slots().saturating_sub(2).min(SIBLINGS - RAW_THREADS);
     expect(
         "enough handle slots to reach the thread limit",
         most + RAW_THREADS,

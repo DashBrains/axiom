@@ -106,10 +106,14 @@ where
         returned,
         next: None,
     });
-    if let Err(error) = start(&entry.thread, (&entry.range, work)) {
+    if let Err((error, work)) = start(&entry.thread, (&entry.range, work)) {
+        let Entry { thread, range, .. } = *entry;
         // SAFETY: the thread has not started, so nothing has ever used the
         // range.
-        unsafe { entry.range.unmap() };
+        unsafe { range.unmap() };
+        drop(thread);
+        // Last, because a captured value's destructor can call thread_exit.
+        drop(work);
         return Err(error);
     }
 
@@ -150,7 +154,8 @@ impl<T> JoinHandle<T> {
             self.entry = Some(entry);
             return Err(error);
         }
-        entry.reclaim();
+        // SAFETY: the wait above has seen the thread stop.
+        unsafe { entry.reclaim() };
         self.value
             .as_ref()
             .and_then(|value| value.lock().take())
@@ -195,15 +200,19 @@ struct Entry {
 }
 
 impl Entry {
-    /// The caller has already waited successfully for the thread to stop.
-    fn reclaim(self) {
+    /// Closes the handle, and gives the range back if the closure returned.
+    ///
+    /// # Safety
+    ///
+    /// The caller has waited for the thread, and the wait has succeeded.
+    unsafe fn reclaim(self) {
         drop(self.thread);
 
         // Acquire sees the worker's publication after it releases the result.
         if self.returned.load(Ordering::Acquire) {
-            // SAFETY: the thread stopped after the closure returned and released
-            // its result. The result is 'static and the program follows the
-            // module rule for TLS borrows.
+            // SAFETY: the caller promises that the thread stopped, and that was
+            // after the closure returned and released its result. The result is
+            // 'static and the program follows the module rule for TLS borrows.
             unsafe { self.range.unmap() };
         }
     }
@@ -232,13 +241,17 @@ fn reap_detached() {
 
     while let Some(mut entry) = finished {
         finished = entry.next.take();
-        entry.reclaim();
+        // SAFETY: only entries whose wait succeeded are on this list.
+        unsafe { entry.reclaim() };
     }
 }
 
-/// Starts the created `thread` on `range` with `work`. If it does not start,
-/// `work` is dropped here.
-fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), AxiomError> {
+/// Starts the created `thread` on `range` with `work`.
+///
+/// # Errors
+///
+/// The error of `thread_start`, with `work`, which has not run.
+fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), (AxiomError, Work)> {
     // A pointer of one word, for a register.
     let work = Box::into_raw(Box::new(work));
     let start = ThreadStart {
@@ -253,13 +266,11 @@ fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), Axio
     // thread alone, and stays until the thread has stopped: only `spawn`, if the
     // start fails, and a join or reap, after its wait, unmap it. Its block fits the
     // variables of this program.
-    let started = unsafe { thread_start(thread, &start) };
-    if started.is_err() {
+    unsafe { thread_start(thread, &start) }.map_err(|error| {
         // SAFETY: the pointer comes from `into_raw` above, and no thread has got
         // it.
-        drop(unsafe { Box::from_raw(work) });
-    }
-    started
+        (error, *unsafe { Box::from_raw(work) })
+    })
 }
 
 /// Where a thread begins, with the aligned end of its stack in `rsp` and its
