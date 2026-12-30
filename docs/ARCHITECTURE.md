@@ -11,7 +11,8 @@ the 0.5 prototype.
 Axiom boots on x86-64 under QEMU q35. One privileged Rust kernel runs
 separately mapped ring-3 programs. The kernel still runs the VFS, the RAM and
 FAT32 filesystems, the PCI and VirtIO drivers, the ELF loader, and the serial
-recovery shell.
+recovery shell. A supported UEFI framebuffer shows x86-64 boot logs and
+the panic message. [Framebuffer emergency output](adr/0057-framebuffer-emergency-output.md)
 
 On ARM64 QEMU `virt-8.2`, Axiom's UEFI loader boots an EL1 kernel with an
 interim handoff. That kernel initializes its stack and vectors, prints over
@@ -61,7 +62,7 @@ serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
 
 The scheduler runs one thread
 per process and a kernel thread that runs the cooperative executor and idle
-loop. The 100 Hz PIT preempts only ring 3. Blocking kernel paths switch
+loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
@@ -130,13 +131,18 @@ kernel internals.
 
 1. UEFI starts the bootloader, which maps the kernel, boot information, and
    ramdisk. The x86-64 adapter passes the common boot sequence a read-only
-   memory map view, the physical-memory offset, and the archive. The common
-   sequence initializes COM1, x86-64 interrupt state, memory, the RAM
+   memory map view, the physical-memory offset, the archive, and optional ACPI
+   root and framebuffer addresses. The common sequence initializes the display
+   for boot and panic output, then COM1, the takeover IDT, memory, the RAM
    filesystem, the object arena, the kernel stack pool, and the scheduler.
-2. The kernel installs validated archive programs into `/bin`, enables the
-   timer, scans PCI, and binds available VirtIO devices. It reads CMOS for
-   wall-clock time and detects RDRAND for entropy. It then attempts the FAT32
-   mount at `/disk`.
+   The memory map distinguishes firmware RAM from device memory. The mapping
+   code uses the framebuffer's physical range to keep MMIO pages disjoint.
+2. The kernel installs validated archive programs into `/bin`. It copies
+   ACPI tables from firmware RAM, masks the legacy PIC, drains inherited
+   interrupts, and loads the final IDT. The I/O APIC routes COM1. The local
+   APIC timer starts after calibration against the ACPI power-management timer
+   or PIT channel 2. The kernel then scans PCI, binds available VirtIO devices,
+   reads CMOS, probes for RDRAND, and attempts the FAT32 mount at `/disk`.
 3. In normal images, the kernel shell starts `wcd` and starts `netd` if a
    network device handle is available. It retains one connect endpoint for
    each service. Programs launched by the shell receive the console and base
@@ -156,7 +162,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
@@ -182,7 +188,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `synchronization/` | Kernel locks and wait primitives. |
 | `syscall/` | Syscall dispatch and user-memory validation. |
 | `process/` | Processes, program loading, and boot services. |
-| `console/` | Serial console and recovery shell. |
+| `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
 | `devices/` | PCI, MMIO, DMA, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
@@ -197,8 +203,14 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs` and `fat32`. `system/process/` owns
   `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
-  enumeration. `drivers/` owns the VirtIO libraries. Kernel glue sits in
+  enumeration. `drivers/` owns the VirtIO libraries and `drivers/display/boot-text`
+  owns the host-tested renderer. The x86-64 adapter owns the framebuffer
+  mapping and volatile writes. `tools/debugger` owns the host decoder and
+  uses the renderer's font. Kernel glue sits in
   `kernel/src/`.
+- `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
+  selection and ISA overrides. Its host tests use captured firmware bytes.
+  The x86-64 boot path uses it to read the interrupt and timer tables.
 - Keep package names stable when moving directories. User program directories
   carry the program name and their packages keep the `user-<name>` prefix.
   A program can contain its own host-tested library, as in

@@ -19,16 +19,17 @@ use crate::boot::MemoryRegionKind;
 use crate::console::println;
 use crate::memory::frame::FRAME_SIZE;
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
-use crate::memory::{self, MemoryError, Pages, mmio};
+use crate::memory::{self, FirmwareCopyError, MemoryError, Pages, mmio};
 
 use super::{low_byte, to_usize};
 
 static DATA_PROBE: u64 = 0xA710;
 
-pub(super) fn run() {
+pub(super) fn run(acpi_root: Option<u64>) {
     heap();
     refused_mappings();
     device_memory();
+    firmware_memory(acpi_root);
     frames();
 }
 
@@ -208,6 +209,61 @@ fn device_memory() {
     println!("test memory: device memory ok, misaligned absolute reads refused");
 }
 
+fn firmware_memory(acpi_root: Option<u64>) {
+    let root = acpi_root.expect("QEMU supplies the ACPI root pointer");
+    let prefix = memory::copy_firmware(root, 20).expect("copy the RSDP legacy prefix");
+    assert_eq!(prefix.get(..8), Some(b"RSD PTR ".as_slice()));
+    assert_eq!(prefix.iter().copied().fold(0_u8, u8::wrapping_add), 0);
+
+    let regions = memory::regions().expect("memory map");
+    for kind in [
+        MemoryRegionKind::DeviceMemory,
+        MemoryRegionKind::OtherReserved,
+        MemoryRegionKind::Usable,
+        MemoryRegionKind::KernelReserved,
+    ] {
+        let region = regions
+            .iter()
+            .find(|region| region.kind == kind && region.start != 0 && region.end > region.start)
+            .expect("QEMU reports this memory kind");
+        assert_eq!(
+            memory::copy_firmware(region.start, 1),
+            Err(FirmwareCopyError::InvalidRange)
+        );
+    }
+    assert_eq!(
+        memory::copy_firmware(0, 1),
+        Err(FirmwareCopyError::InvalidRange)
+    );
+    assert_eq!(
+        memory::copy_firmware(root, 0),
+        Err(FirmwareCopyError::InvalidRange)
+    );
+    assert_eq!(
+        memory::copy_firmware(u64::MAX, 2),
+        Err(FirmwareCopyError::InvalidRange)
+    );
+    memory::test_firmware_coverage();
+
+    let framebuffer = memory::framebuffer_start().expect("QEMU supplies a framebuffer");
+    assert_eq!(
+        memory::copy_firmware(framebuffer, 1),
+        Err(FirmwareCopyError::InvalidRange)
+    );
+    for address in [root, framebuffer] {
+        let page = address & !(FRAME_SIZE - 1);
+        assert!(matches!(
+            mmio::map(page, FRAME_SIZE),
+            Err(MemoryError::NotDeviceMemory)
+        ));
+        let previous_page = page.checked_sub(FRAME_SIZE).expect("preceding page");
+        assert!(matches!(
+            mmio::map(previous_page, FRAME_SIZE + 1),
+            Err(MemoryError::NotDeviceMemory)
+        ));
+    }
+}
+
 fn frames() {
     let regions = memory::regions().expect("memory map");
     let at_boot = memory::stats().expect("memory stats");
@@ -231,7 +287,7 @@ fn frames() {
 
     let stack_probe = 0u8;
     let reserved = [
-        ("kernel code", run as fn() as usize as u64),
+        ("kernel code", frames as fn() as usize as u64),
         ("kernel data", &raw const DATA_PROBE as u64),
         ("kernel stack", &raw const stack_probe as u64),
         ("boot info", regions.backing_address()),

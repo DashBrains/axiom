@@ -2,6 +2,11 @@
 
 pub(crate) mod programs;
 
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+pub(crate) fn verify_interrupt_timer() {
+    super::interrupts::verify_timer();
+}
+
 /// Address outside the user window for buffer and ELF validation cases.
 #[cfg(any(
     feature = "test-clock",

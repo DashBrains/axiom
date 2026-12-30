@@ -127,6 +127,10 @@ which address space runs, when its frames can be reclaimed, and how a syscall
 validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
+The x86-64 interrupt path takes its routing from copied ACPI tables.
+It masks the legacy interrupt controllers and uses the local APIC timer
+and the I/O APIC serial route. Message interrupt support is a later step. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
+
 The first ARM64 kernel uses its own UEFI loader, an interim EL1 handoff, and
 architecture-local entry, serial, and exception code on QEMU. Shared
 initialization begins once the ARM64 adapter supplies the memory map and
@@ -1227,8 +1231,8 @@ The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, or fails for good later, the supervisor
 opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
-its input through a user-space serial driver. The kernel itself keeps only its
-panic message and serial output.
+its input through a user-space serial driver. The kernel keeps its serial
+diagnostics and emergency framebuffer output.
 
 ---
 
@@ -1315,6 +1319,11 @@ services. Replacing the whole Linux userland changes only the userland.
 ---
 
 ## 15. Display, input, audio, and portals
+
+On x86-64, the kernel uses a supported UEFI framebuffer for bounded boot text.
+A future ring-3 display owner takes over drawing. The kernel then touches the
+framebuffer only to show a panic. The recovery shell continues to use serial.
+[Framebuffer emergency output](adr/0057-framebuffer-emergency-output.md)
 
 Axiom Desktop has its own display service and compositor. Applications draw
 into memory objects and hand them over as **surfaces**. The compositor places

@@ -29,7 +29,7 @@ fail() {
 # with "Source layout" in docs/ARCHITECTURE.md.
 allowed_in() {
     case "$1" in
-        kernel) echo "src boot-handoff handle-table loader mapping-table object-arena message-queue cmos-rtc" ;;
+        kernel) echo "src acpi-tables boot-handoff handle-table loader mapping-table object-arena message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
         runtime) echo "native libc posix" ;;
@@ -145,6 +145,7 @@ if ((${#kernel_sources[@]})); then
             names = "asm global_asm naked_asm target_arch target_feature"
             names = names " x86_64 aarch64 pic pit gdt idt tss cmos cmos_rtc rdrand ring3 PciConfig"
             names = names " bootloader_api BootInfo BootloaderConfig BOOTLOADER_CONFIG entry_point"
+            names = names " apic local_apic io_apic x2apic IA32_APIC_BASE"
             names = names " abi_x86_interrupt Faulted FaultKind FaultSite SyscallFrame"
             names = names " VirtAddr PhysAddr PageTableFlags level_4_entry_present kernel_half_matches"
             names = names " KernelHalfFrozen HugePage com1 com1_emergency COM1 RDRAND HPET_BASE"
@@ -174,6 +175,9 @@ if ((${#kernel_sources[@]})); then
 
             # The bootloader macro, not a value of that name.
             if (symbol == "entry_point") return token[i+1] != "!"
+
+            if (symbol == "apic" && path == "kernel/src/tests/mod.rs")
+                return matches(i-1, "mod apic ;") || matches(i, "apic :: run ( ) ;")
 
             if (path == "kernel/src/main.rs") {
                 # Only x86-64 needs the interrupt ABI feature.

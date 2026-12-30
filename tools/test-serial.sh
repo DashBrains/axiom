@@ -10,8 +10,8 @@
 # per-case expectations are in `check_case`.
 #
 # Every case also fails if the build fails, QEMU runs past the timeout, or
-# the boot banner does not appear exactly once. Serial logs (the full
-# transcript for the interactive sessions) are kept at
+# the boot banner does not appear exactly once on its checked output. Serial
+# logs (the full transcript for interactive sessions) are kept at
 # target/test-serial-SESSION.log, with aarch64- before ARM64 session names.
 #
 # Interactive sessions talk to the guest through QEMU's `pipe` chardev:
@@ -65,12 +65,12 @@ readonly banner_pattern="^Axiom ${workspace_version//./\\.}\$"
 #                A case is a row without the `-N` suffix; its boots are that
 #                row and the `CASE-N` rows after it.
 #   image        The kernel test case that is built and booted: `self` is
-#                the session's own case, `plain` the generic test image.
-#   drive        `batch` for a session that runs to QEMU's exit by itself;
-#                otherwise it is driven over serial by the script that
-#                `drive_guest` maps the name to: `shell` and `input` have
-#                their own driver, the rest are step arrays that
-#                `drive_session` plays.
+#                the session's own case, `plain` the generic test image, and
+#                `normal` the production image.
+#   drive        `batch` for a session that runs to QEMU's exit by itself,
+#                `screen` for QEMU monitor capture and exit, or a name
+#                from `drive_guest`. The `shell` and `input` drivers handle
+#                their own steps. The others use `drive_session`.
 #   network      `-`, or `peer [lease=SECONDS] [dns=ADDRESS]`: a NIC whose
 #                only neighbor is netpeer, with the DHCP lease and DNS server
 #                it hands out (defaults: 3600 s, 10.0.2.2).
@@ -89,6 +89,10 @@ readonly x86_session_table=(
     'memory|self|batch|-|fat|-|heap, refused mappings, device memory, and frame allocator'
     'heap-oom|self|batch|-|fat|-|an oversized allocation takes the fatal path; failure'
     'timer|self|batch|-|fat|-|ticks advance and two tasks share the executor'
+    'apic|self|apic|-|fat|-|interrupt takeover, calibrated ticks, spurious interrupt, and COM1'
+    'apic-pit|self|batch|-|fat|-|the local timer falls back to the PIT channel 2 reference'
+    'apic-no-reference|self|batch|-|fat|-|boot stops when neither reference clock is usable'
+    'apic-no-acpi|self|batch|-|fat|-|boot stops without an ACPI root'
     'shell|self|shell|-|fixture|-|a scripted session of the kernel shell, ending with reboot'
     'user|self|batch|-|fat|-|a ring-3 program writes via int 0x80 and exits; the kernel stays responsive'
     'user-negative|self|batch|-|fat|-|bad syscall arguments and handles are rejected, ring-3 faults contained'
@@ -130,6 +134,8 @@ readonly x86_session_table=(
     'https-2|self|batch|peer|keep|qemu64|boot 2, without RDRAND: HTTPS refused, HTTP works'
     'route|self|batch|peer dns=192.0.2.80|fat|-|routing: netpeer is the router, with a host behind it'
     'ping|disk|ping|peer|fat-tls|-|ping, net, host, nc, and fetch through sh and the network service'
+    'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
+    'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
 
 arch=x86_64
@@ -262,7 +268,7 @@ trap stop_background EXIT
 
 # Whether the loaded session is driven over serial.
 is_interactive() {
-    [[ "$session_drive" != batch ]]
+    [[ "$session_drive" != batch && "$session_drive" != screen ]]
 }
 
 # Whether the loaded session gets the NIC and netpeer.
@@ -319,6 +325,7 @@ drive_guest() {
     case "$session_drive" in
         shell) drive_shell ;;
         input) drive_input ;;
+        apic) drive_apic ;;
         userland) drive_session "${userland_steps[@]}" ;;
         disk) drive_session "${disk_steps[@]}" ;;
         persist) drive_session "${persist_steps[@]}" ;;
@@ -335,11 +342,77 @@ drive_guest() {
     esac
 }
 
+# Captures one complete frame. The status reply follows the dump and lets the
+# decoder open a finished file even when QEMU takes time to draw the screen.
+capture_screen() {
+    capture_count=$((capture_count + 1))
+    rm -f "$screen_dump"
+    if ! printf 'screendump %s\ninfo status\n' "$screen_dump" >&4; then
+        fail_case "could not send the screen capture command"
+        return 1
+    fi
+    wait_for_count 'VM status:' "$capture_count" 'screendump' || return 1
+    if ! target/debug/framebuffer-dump "$screen_dump" >"$screen_log" 2>&1; then
+        fail_case "could not decode the screen capture"
+        return 1
+    fi
+}
+
+screen_has_target() {
+    if [[ "$session" == framebuffer-panic ]]; then
+        [[ "$(tail -n 4 "$screen_log" | sed -n '1p')" == 'KERNEL PANIC: intentional framebuffer panic' ]]
+    else
+        grep -aFxq 'Axiom: services: wcd started' "$screen_log"
+    fi
+}
+
+drive_screen() {
+    local shell_transcript="$monitor_log" capture_count=0 deadline matched=0
+    local missing="shell startup missing from the decoded boot screen"
+    wait_for_text '(qemu)' || return 1
+    if [[ "$session" == framebuffer-panic ]]; then
+        missing="panic message missing from the first reserved row"
+        shell_transcript="$log"
+        wait_for_text 'intentional framebuffer panic' || return 1
+        shell_transcript="$monitor_log"
+    fi
+
+    deadline=$((SECONDS + step_timeout_secs))
+    while ((SECONDS < deadline)); do
+        sleep 1
+        capture_screen || return 1
+        if screen_has_target; then
+            matched=1
+            break
+        fi
+    done
+    if ((!matched)); then
+        fail_case "$missing"
+        return 1
+    fi
+
+    if [[ "$session" == framebuffer-panic ]] && ! grep -aFxq 'test framebuffer: interrupted' "$screen_log"; then
+        fail_case "the interrupted boot write is missing from the decoded screen"
+        return 1
+    fi
+    if [[ "$(grep -aFxc 'Axiom: booted' "$screen_log")" != 1 ]]; then
+        fail_case "expected exactly one boot banner on the screen"
+        return 1
+    fi
+    if ! grep -aEq '^Axiom: memory [0-9]+ KiB usable in [0-9]+ regions, ' "$screen_log"; then
+        fail_case "memory summary missing from the decoded boot screen"
+        return 1
+    fi
+}
+
 # Boots $image with serial captured to $log; interactive sessions are
 # driven over serial. Sets `status` and `timed_out`.
 run_qemu() {
     local image=$1 marker="$log.timed-out" pipe_base="${log%.log}"
-    local serial_args=(-serial "file:$log")
+    local serial_args=(-serial "file:$log") monitor_args=(-monitor none)
+    local session_exit_args=("${exit_args[@]}")
+    local monitor_base="${log%.log}.monitor" monitor_log
+    local screen_dump="${log%.log}.ppm" screen_log="${log%.log}.screen.log"
     rm -f "$log" "$marker"
     if is_interactive; then
         rm -f "$pipe_base.in" "$pipe_base.out"
@@ -348,6 +421,21 @@ run_qemu() {
         # Read-write, so opening the FIFO never blocks.
         exec 4<>"$pipe_base.in"
         serial_args=(-chardev "pipe,id=com1,path=$pipe_base" -serial chardev:com1)
+    elif [[ "$session_drive" == screen ]]; then
+        rm -f "$monitor_base.in" "$monitor_base.out" "$screen_dump" "$screen_log"
+        mkfifo "$monitor_base.in"
+        : >"$monitor_base.out"
+        # QEMU opens both paths by name. Its output file is the monitor log.
+        monitor_log="$monitor_base.out"
+        exec 4<>"$monitor_base.in"
+        monitor_args=(-monitor "pipe:$monitor_base")
+        # Without isa-debug-exit the panic handler halts and the VGA stays live.
+        session_exit_args=()
+        if [[ "$session" == framebuffer-boot ]]; then
+            serial_args=(-serial none)
+        else
+            : >"$log"
+        fi
     fi
     data_disk_args=()
     if [[ "$session_disk" != - ]]; then
@@ -366,6 +454,10 @@ run_qemu() {
     # Every session sees the same date, and its RTC follows QEMU's virtual
     # clock like the kernel's ticks, not the host's.
     local cpu_args=("${qemu_cpu_args[@]}")
+    local device_args=()
+    if [[ "$session" == apic ]]; then
+        device_args=(-nic none -device edu -device e1000e)
+    fi
     if [[ "$session_cpu" != - ]]; then
         cpu_args=(-cpu "$session_cpu")
     fi
@@ -377,22 +469,32 @@ run_qemu() {
         "${boot_drive_args[@]}" \
         ${data_disk_args[@]+"${data_disk_args[@]}"} \
         ${net_args[@]+"${net_args[@]}"} \
+        ${device_args[@]+"${device_args[@]}"} \
         -display none \
-        -monitor none \
+        "${monitor_args[@]}" \
         "${serial_args[@]}" \
-        "${exit_args[@]}" \
+        ${session_exit_args[@]+"${session_exit_args[@]}"} \
         </dev/null &
     qemu_pid=$!
     (
         sleep "$timeout_secs"
         touch "$marker"
         kill "$qemu_pid" 2>/dev/null
+        # QEMU handles SIGTERM in its main loop, which a stuck device write
+        # can block for good.
+        sleep 5
+        kill -KILL "$qemu_pid" 2>/dev/null
     ) >/dev/null 2>&1 &
     watchdog_pid=$!
 
     if is_interactive; then
         shell_transcript="$pipe_base.out"
         drive_guest
+    elif [[ "$session_drive" == screen ]]; then
+        drive_screen || true
+        if kill -0 "$qemu_pid" 2>/dev/null; then
+            printf 'quit\n' >&4
+        fi
     fi
 
     status=0
@@ -406,6 +508,10 @@ run_qemu() {
         exec 4>&-
         mv "$pipe_base.out" "$log"
         rm -f "$pipe_base.in"
+    elif [[ "$session_drive" == screen ]]; then
+        exec 4>&-
+        mv "$monitor_log" "$monitor_base.log"
+        rm -f "$monitor_base.in"
     fi
     timed_out=0
     if [[ -f "$marker" ]]; then
@@ -506,6 +612,11 @@ drive_input() {
     printf 'echo shell\r' >&4
     wait_for_prompts 2 "echo shell" || return 0
     printf 'reboot\r' >&4
+}
+
+drive_apic() {
+    wait_for_text "test apic: waiting for COM1" || return 0
+    printf 'route\n' >&4
 }
 
 # Waits until the transcript holds at least $2 copies of the fixed string
@@ -841,6 +952,10 @@ host_lists() {
 }
 
 check_case() {
+    if [[ "$session" == framebuffer-boot ]]; then
+        expect_status 0
+        return
+    fi
     expect_lines '^Axiom: booted$' 1
     if [[ "$arch" == aarch64 ]]; then
         local diagnostic="" diagnostic_line banner_line
@@ -860,6 +975,25 @@ check_case() {
         boot)
             expect_status "$status_success"
             ;;
+        apic)
+            expect_status "$status_success"
+            expect_lines '^test apic: takeover drained one in-service and four pending vectors$' 1
+            expect_lines '^test apic: reference rates [0-9]+ and [0-9]+ Hz$' 1
+            expect_lines '^test apic: timer rate verified$' 1
+            expect_lines '^test apic: COM1 line received$' 1
+            ;;
+        apic-pit)
+            expect_status "$status_success"
+            expect_lines '^test apic: timer rate verified$' 1
+            ;;
+        apic-no-reference)
+            expect_status "$status_failure"
+            expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoClockReference$' 1
+            ;;
+        apic-no-acpi)
+            expect_status "$status_failure"
+            expect_lines '^KERNEL PANIC at .+: interrupt setup failed: NoAcpiRoot$' 1
+            ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1
@@ -871,6 +1005,10 @@ check_case() {
         panic)
             expect_status "$status_failure"
             expect_lines '^KERNEL PANIC at .+: intentional test panic$' 1
+            ;;
+        framebuffer-panic)
+            expect_status 0
+            expect_lines '^KERNEL PANIC at .+: intentional framebuffer panic$' 1
             ;;
         page-fault)
             expect_status "$status_failure"
@@ -1509,6 +1647,7 @@ check_case() {
 # Sets `image_args` to the arguments that build the loaded session's image.
 set_image_args() {
     case "$session_image" in
+        normal) image_args=() ;;
         plain) image_args=(--test) ;;
         self) image_args=(--test-case "$case") ;;
         *) image_args=(--test-case "$session_image") ;;
@@ -1523,13 +1662,21 @@ run_session() {
     log="target/test-serial-${log_arch}$session.log"
     status=none
 
-    if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} "${image_args[@]}" | tail -n 1)"; then
+    if ! image="$(tools/build-image.sh ${build_args[@]+"${build_args[@]}"} ${image_args[@]+"${image_args[@]}"} | tail -n 1)"; then
         fail_case "image build failed"
+        return 0
+    fi
+
+    if [[ "$session_drive" == screen ]] && ! cargo build -q -p framebuffer-dump; then
+        fail_case "framebuffer decoder build failed"
         return 0
     fi
 
     echo "[$session] booting $image (timeout ${timeout_secs}s)" >&2
     run_qemu "$image"
+    if [[ "$session_drive" == screen ]] && ((case_failed)); then
+        return 0
+    fi
     if ((timed_out)); then
         fail_case "QEMU did not exit within ${timeout_secs}s"
         return 0
@@ -1542,6 +1689,10 @@ run_session() {
 show_serial_log() {
     echo "--- serial log ($log) ---" >&2
     cat "$log" >&2 2>/dev/null || echo "(no serial log)" >&2
+    if [[ "$session_drive" == screen && -f "${log%.log}.screen.log" ]]; then
+        echo "--- decoded screen ---" >&2
+        cat "${log%.log}.screen.log" >&2
+    fi
 }
 
 # Prints the case's `PASS` line (or records the failure) and its `RESULT`

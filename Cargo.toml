@@ -1,10 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
+    "drivers/display/boot-text",
     "drivers/network/virtio-net",
     "drivers/storage/virtio-blk",
     "drivers/virtio/core",
     "kernel",
+    "kernel/acpi-tables",
     "kernel/boot-handoff",
     "kernel/cmos-rtc",
     "kernel/handle-table",
@@ -50,6 +52,7 @@ members = [
     "system/utilities/wcd",
     "system/utilities/write",
     "tools/boot-image",
+    "tools/debugger",
     "tools/mkdatadisk",
     "tools/mkfatdisk",
     "tools/mkinitramfs",
@@ -57,7 +60,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 license = "MPL-2.0"

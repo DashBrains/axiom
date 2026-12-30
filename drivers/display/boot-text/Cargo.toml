@@ -1,0 +1,10 @@
+[package]
+name = "boot-text"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Bounded bitmap text for boot and panic diagnostics"
+
+[lints]
+workspace = true

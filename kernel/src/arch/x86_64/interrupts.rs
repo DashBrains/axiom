@@ -1,94 +1,161 @@
-//! IDT: CPU exceptions, the PIC timer IRQ, the spurious IRQ 7/15 vectors, and
-//! the `int 0x80` syscall gate.
-//!
-//! Handlers stay minimal and allocation-free. Breakpoint reports and returns.
-//! Every exception a ring-3 program can raise is contained when the saved CS
-//! is at CPL 3: the program is terminated and control returns to the kernel
-//! (invariant U8). The same exceptions from CPL 0 are fatal and go through
-//! the panic path, and a double fault is always fatal. IRQ handlers only
-//! update atomics and acknowledge the PIC (invariant I1).
+//! Exception entry, the interrupt-controller takeover, and the final IDT.
 
+mod firmware;
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use acpi_tables::{Error as AcpiError, IoApicRoute, Madt, Trigger};
 use spin::Once;
+use x86_64::instructions::interrupts as cpu_interrupts;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 use x86_64::{PrivilegeLevel, VirtAddr};
 
+use super::calibration::{self, Device};
 use super::gdt::DOUBLE_FAULT_IST_INDEX;
+use super::io_apic::Controller;
+use super::local_apic::LocalApic;
 use super::pic;
 use super::user::{self, FaultKind, FaultSite, SyscallFrame};
 use crate::console;
+use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
+use crate::memory::{MemoryError, mmio};
 use crate::scheduler::clock;
 use crate::scheduler::task;
 
-const TIMER_IRQ: u8 = 0;
-const COM1_IRQ: u8 = 4;
-const MASTER_SPURIOUS_IRQ: u8 = 7;
-const SLAVE_SPURIOUS_IRQ: u8 = 15;
-const CASCADE_IRQ: u8 = 2;
+pub(super) const COM1_VECTOR: u8 = 48;
+pub(super) const TIMER_VECTOR: u8 = 240;
+pub(super) const ERROR_VECTOR: u8 = 241;
+pub(super) const SPURIOUS_VECTOR: u8 = 255;
+const COM1_SOURCE: u8 = 4;
+const MAX_CONTROLLERS: usize = 8;
 
-static IDT: Once<InterruptDescriptorTable> = Once::new();
+static TAKEOVER_IDT: Once<InterruptDescriptorTable> = Once::new();
+static FINAL_IDT: Once<InterruptDescriptorTable> = Once::new();
+static LOCAL: Once<LocalApic> = Once::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static TAKEOVER_COUNTS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+static ERROR_BITS: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterruptError {
+    NoAcpiRoot,
+    UnsupportedAcpiRevision,
+    BadAcpiRoot,
+    NoMadt,
+    BadMadt,
+    OutOfMemory,
+    NoLocalApic,
+    LocalApicDisabled,
+    X2ApicMode,
+    BadApicId,
+    BadControllerPage,
+    BadIoApic,
+    NoIoApicForCom1,
+    ReservedCom1Flags,
+    LevelCom1,
+    DeliveryPending,
+    TakeoverFailed,
+    NoClockReference,
+}
 
 pub(super) fn init() {
-    let idt = IDT.call_once(|| {
-        let mut idt = InterruptDescriptorTable::new();
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.debug.set_handler_fn(debug_handler);
-        idt.overflow.set_handler_fn(overflow_handler);
-        idt.bound_range_exceeded.set_handler_fn(bound_range_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.device_not_available
-            .set_handler_fn(device_not_available_handler);
-        idt.invalid_tss.set_handler_fn(invalid_tss_handler);
-        idt.segment_not_present
-            .set_handler_fn(segment_not_present_handler);
-        idt.stack_segment_fault
-            .set_handler_fn(stack_segment_handler);
-        idt.general_protection_fault
-            .set_handler_fn(general_protection_handler);
-        idt.x87_floating_point
-            .set_handler_fn(x87_floating_point_handler);
-        idt.alignment_check.set_handler_fn(alignment_check_handler);
-        idt.simd_floating_point
-            .set_handler_fn(simd_floating_point_handler);
+    TAKEOVER_IDT.call_once(idt::<true>).load();
+}
 
-        // SAFETY: `syscall_entry` is a naked stub written to be entered only
-        // through an interrupt gate: it saves every register, calls the
-        // dispatcher, restores them, and `iretq`s. DPL 3 lets ring 3 invoke
-        // it; a trap gate keeps interrupts enabled during syscalls.
-        let syscall_gate = unsafe {
-            idt[abi::syscall::VECTOR].set_handler_addr(VirtAddr::new(user::syscall_entry_address()))
-        };
-        syscall_gate
-            .set_privilege_level(PrivilegeLevel::Ring3)
-            .disable_interrupts(false);
+fn idt<const TAKEOVER: bool>() -> InterruptDescriptorTable {
+    let mut idt = InterruptDescriptorTable::new();
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+    idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
+    idt.page_fault.set_handler_fn(page_fault_handler);
+    idt.divide_error.set_handler_fn(divide_error_handler);
+    idt.debug.set_handler_fn(debug_handler);
+    idt.overflow.set_handler_fn(overflow_handler);
+    idt.bound_range_exceeded.set_handler_fn(bound_range_handler);
+    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+    idt.device_not_available
+        .set_handler_fn(device_not_available_handler);
+    idt.invalid_tss.set_handler_fn(invalid_tss_handler);
+    idt.segment_not_present
+        .set_handler_fn(segment_not_present_handler);
+    idt.stack_segment_fault
+        .set_handler_fn(stack_segment_handler);
+    idt.general_protection_fault
+        .set_handler_fn(general_protection_handler);
+    idt.x87_floating_point
+        .set_handler_fn(x87_floating_point_handler);
+    idt.alignment_check.set_handler_fn(alignment_check_handler);
+    idt.simd_floating_point
+        .set_handler_fn(simd_floating_point_handler);
 
-        // SAFETY: `gdt::init` has loaded a TSS whose IST slot
-        // `DOUBLE_FAULT_IST_INDEX` points at a dedicated stack used by no
-        // other handler.
-        unsafe {
-            idt.double_fault
-                .set_handler_fn(double_fault_handler)
-                .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+    // SAFETY: gdt::init installed the dedicated double-fault stack.
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+    }
+
+    macro_rules! vectors {
+        ($base:literal, $($offset:literal),+ $(,)?) => { $(
+            idt[$base + $offset].set_handler_fn(external::<TAKEOVER, { $base + $offset }>);
+        )+ };
+    }
+    macro_rules! vector_blocks {
+        ($($base:literal),+ $(,)?) => { $(
+            vectors!($base, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        )+ };
+    }
+    vector_blocks!(
+        32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240
+    );
+
+    if !TAKEOVER {
+        install_runtime_gates(&mut idt);
+    }
+    idt
+}
+
+fn install_runtime_gates(idt: &mut InterruptDescriptorTable) {
+    // SAFETY: syscall_entry saves registers, invokes the dispatcher and
+    // returns with iretq. Ring 3 uses this trap gate with interrupts enabled.
+    let gate = unsafe {
+        idt[abi::syscall::VECTOR].set_handler_addr(VirtAddr::new(user::syscall_entry_address()))
+    };
+    gate.set_privilege_level(PrivilegeLevel::Ring3)
+        .disable_interrupts(false);
+
+    // SAFETY: timer_entry is an interrupt stub that saves registers,
+    // calls the handler with IRQs masked, and returns with iretq.
+    unsafe {
+        idt[TIMER_VECTOR].set_handler_addr(VirtAddr::new(
+            timer_entry as unsafe extern "sysv64" fn() as usize as u64,
+        ));
+    }
+    idt[COM1_VECTOR].set_handler_fn(com1_handler);
+    idt[ERROR_VECTOR].set_handler_fn(error_handler);
+}
+
+extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
+    _frame: InterruptStackFrame,
+) {
+    if TAKEOVER {
+        if let Some(count) = TAKEOVER_COUNTS.get(usize::from(VECTOR)) {
+            count.fetch_add(1, Ordering::Relaxed);
         }
-
-        // SAFETY: `timer_entry` is a naked stub written to be entered only
-        // through an interrupt gate: it saves every register, calls the
-        // handler, restores them, and `iretq`s. The gate keeps interrupts
-        // disabled while it runs.
-        unsafe {
-            idt[pic::MASTER_OFFSET + TIMER_IRQ].set_handler_addr(VirtAddr::new(
-                timer_entry as unsafe extern "sysv64" fn() as usize as u64,
-            ));
+        #[cfg(feature = "test-apic")]
+        if VECTOR == HELD_VECTOR && HOLD_INTERRUPT.swap(false, Ordering::Relaxed) {
+            return;
         }
+        if VECTOR != SPURIOUS_VECTOR && local().in_service(VECTOR) {
+            local().acknowledge();
+        }
+    } else if VECTOR != SPURIOUS_VECTOR {
+        panic!("unexpected interrupt vector {VECTOR}");
+    }
+}
 
-        idt[pic::MASTER_OFFSET + COM1_IRQ].set_handler_fn(com1_handler);
-        idt[pic::MASTER_OFFSET + MASTER_SPURIOUS_IRQ].set_handler_fn(master_spurious_handler);
-        idt[pic::SLAVE_OFFSET + (SLAVE_SPURIOUS_IRQ - 8)].set_handler_fn(slave_spurious_handler);
-        idt
-    });
-    idt.load();
+extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    panic!("EXCEPTION: NMI");
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
@@ -238,16 +305,20 @@ unsafe extern "sysv64" fn timer_entry() {
     )
 }
 
-/// The timer's work (I1): count the tick, request an executor round,
-/// acknowledge the PIC, and, only if the tick interrupted ring 3, let the
-/// scheduler preempt the running thread (S1). Interrupts are disabled here.
+/// Counts and acknowledges a tick before any ring-3 preemption.
 extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     clock::tick();
     task::wake();
 
-    // SAFETY: this is the handler of IRQ 0, a genuine PIT interrupt; the EOI
-    // is sent before any thread switch, so the PIC keeps delivering ticks.
-    unsafe { pic::end_of_interrupt(TIMER_IRQ) };
+    let local = local();
+    #[cfg(feature = "test-apic")]
+    check_spurious(local);
+    local.acknowledge();
+    #[cfg(feature = "qemu-test")]
+    assert!(
+        !local.in_service(TIMER_VECTOR),
+        "timer interrupt was not acknowledged before switching"
+    );
 
     if frame.is_from_user() {
         crate::scheduler::charge_tick();
@@ -255,43 +326,342 @@ extern "sysv64" fn timer_interrupt(frame: &SyscallFrame) {
     }
 }
 
-/// COM1 receive interrupt (I1, C1): moves received bytes into the console's
-/// lock-free input ring and requests an executor round.
 extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
     console::receive_interrupt();
     task::wake();
-    // SAFETY: this is the handler of IRQ 4, a genuine COM1 interrupt.
-    unsafe { pic::end_of_interrupt(COM1_IRQ) };
+    local().acknowledge();
 }
 
-/// IRQ 7 is masked, so it is almost always spurious: acknowledge it only if
-/// the master really has it in service.
-extern "x86-interrupt" fn master_spurious_handler(_frame: InterruptStackFrame) {
-    // SAFETY: IRQ handler, interrupts disabled.
-    let in_service = unsafe { pic::in_service(MASTER_SPURIOUS_IRQ) };
-    if !in_service {
+extern "x86-interrupt" fn error_handler(_frame: InterruptStackFrame) {
+    let local = local();
+    ERROR_BITS.fetch_or(local.collect_error(), Ordering::Relaxed);
+    local.acknowledge();
+    #[cfg(feature = "test-apic")]
+    ERROR_ENTRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn local() -> &'static LocalApic {
+    match LOCAL.get() {
+        Some(local) => local,
+        None => panic!("interrupt entered before the local APIC was mapped"),
+    }
+}
+
+pub(super) fn map_controller(physical: u64) -> Result<mmio::MmioRegion, InterruptError> {
+    if physical == 0 {
+        return Err(InterruptError::BadControllerPage);
+    }
+    mmio::map(physical, FRAME_SIZE)
+        .map_err(|error| match error {
+            MemoryError::OutOfFrames | MemoryError::OutOfHeap | MemoryError::WindowFull => {
+                InterruptError::OutOfMemory
+            }
+            MemoryError::AlreadyInitialized
+            | MemoryError::NotInitialized
+            | MemoryError::MissingPhysicalMemoryMapping
+            | MemoryError::InvalidFramebufferMapping
+            | MemoryError::Map(_)
+            | MemoryError::NotDeviceMemory => InterruptError::BadControllerPage,
+        })?
+        .region(0, FRAME_BYTES)
+        .ok_or(InterruptError::BadControllerPage)
+}
+
+/// Runs once with IRQs masked after the heap and scheduler are ready.
+/// The first success enables IRQs. A failure is fatal to boot.
+pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> {
+    if STARTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let root = if cfg!(feature = "test-apic-no-acpi") {
+        None
+    } else {
+        root
+    };
+    let tables = firmware::read(root)?;
+    let local_apic = LocalApic::map()?;
+    let wiring = Wiring::map(&tables.madt, local_apic.physical)?;
+    let local = LOCAL.call_once(|| local_apic);
+
+    takeover(local, &wiring)?;
+    FINAL_IDT.call_once(idt::<false>).load();
+
+    let rate = calibrate(local, tables.pm_timer_port)?;
+    let count = calibration::periodic_count(rate);
+    wiring.route_serial(local.id);
+    local.start_periodic(count);
+
+    #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+    check_start(local, tables.pm_timer_port, count);
+
+    STARTED.store(true, Ordering::Release);
+    cpu_interrupts::enable();
+    Ok(())
+}
+
+struct Wiring {
+    controllers: [Option<Controller>; MAX_CONTROLLERS],
+    serial: IoApicRoute,
+}
+
+impl Wiring {
+    fn map(madt: &Madt, local_address: u64) -> Result<Self, InterruptError> {
+        let mut controllers = [None; MAX_CONTROLLERS];
+        let mut last_pins = [0; MAX_CONTROLLERS];
+        for ((slot, last_pin), descriptor) in controllers
+            .iter_mut()
+            .zip(&mut last_pins)
+            .zip(madt.io_apics())
+        {
+            let controller = Controller::map(descriptor, local_address)?;
+            *last_pin = controller.last_pin;
+            *slot = Some(controller);
+        }
+        let pins = last_pins
+            .get(..madt.io_apics().count())
+            .ok_or(InterruptError::BadIoApic)?;
+        let serial = madt.io_apic_route(COM1_SOURCE, pins).map_err(|error| {
+            if matches!(error, AcpiError::NoIoApicForGsi(_)) {
+                InterruptError::NoIoApicForCom1
+            } else if matches!(
+                error,
+                AcpiError::ReservedPolarity(_) | AcpiError::ReservedTrigger(_)
+            ) {
+                InterruptError::ReservedCom1Flags
+            } else {
+                InterruptError::BadIoApic
+            }
+        })?;
+        if serial.trigger == Trigger::Level {
+            return Err(InterruptError::LevelCom1);
+        }
+
+        Ok(Self {
+            controllers,
+            serial,
+        })
+    }
+
+    fn route_serial(&self, destination: u8) {
+        let route = self.serial;
+        for controller in self.controllers.iter().flatten() {
+            if controller.descriptor == route.controller {
+                controller.route_serial(route, destination);
+            }
+            #[cfg(feature = "test-apic")]
+            controller
+                .check_masks((controller.descriptor == route.controller).then_some(route.pin));
+        }
+    }
+}
+
+fn takeover(local: &LocalApic, wiring: &Wiring) -> Result<(), InterruptError> {
+    // SAFETY: startup has masked CPU interrupts and only this boot CPU
+    // programs the legacy interrupt controllers.
+    if !unsafe { pic::disable() } {
+        return Err(InterruptError::TakeoverFailed);
+    }
+    #[cfg(feature = "test-apic")]
+    let (seeded_controller, seeded_pin) = {
+        let seeded = wiring.controllers.iter().flatten().find_map(|controller| {
+            let serial = wiring.serial;
+            let serial_pin = (controller.descriptor == serial.controller).then_some(serial.pin);
+            controller
+                .seed_unused_pin(serial_pin)
+                .map(|pin| (controller, pin))
+        });
+        let Some(seeded) = seeded else {
+            panic!("test requires an unused I/O APIC pin");
+        };
+        seeded
+    };
+    for controller in wiring.controllers.iter().flatten() {
+        controller.mask_pins();
+    }
+    for controller in wiring.controllers.iter().flatten() {
+        controller.wait_for_delivery_idle()?;
+    }
+    #[cfg(feature = "test-apic")]
+    seeded_controller.check_takeover_pin(seeded_pin);
+
+    #[cfg(feature = "test-apic")]
+    local.seed_extint();
+    local.prepare();
+    #[cfg(feature = "test-apic")]
+    stage_takeover(local);
+
+    for _ in 0..256 {
+        if !local.has_in_service() {
+            break;
+        }
+        local.acknowledge();
+    }
+    if local.has_in_service() || local.exception_pending() {
+        return Err(InterruptError::TakeoverFailed);
+    }
+
+    // A forwarded PIC interrupt can be waiting without setting an IRR bit.
+    deliver_pending();
+    for _ in 0..256 {
+        if local.exception_pending() {
+            return Err(InterruptError::TakeoverFailed);
+        }
+        if !local.has_pending() {
+            break;
+        }
+        deliver_pending();
+    }
+    if local.has_pending() || local.has_in_service() {
+        return Err(InterruptError::TakeoverFailed);
+    }
+
+    #[cfg(feature = "test-apic")]
+    check_takeover(local);
+
+    Ok(())
+}
+
+fn deliver_pending() {
+    // SAFETY: the takeover table is loaded, its handlers return, and the
+    // boot CPU holds no locks. The nop ends STI's interrupt shadow. CLI
+    // restores the caller's masked state before the loop reads the APIC.
+    unsafe { core::arch::asm!("sti", "nop", "cli") };
+}
+
+fn calibrate(local: &LocalApic, pm_port: Option<u16>) -> Result<u32, InterruptError> {
+    let pm_rate = if cfg!(any(
+        feature = "test-apic-pit",
+        feature = "test-apic-no-reference"
+    )) {
+        None
+    } else {
+        pm_port.and_then(|port| Device::PowerManagement(port).calibrate(local))
+    };
+    if let Some(rate) = pm_rate {
+        #[cfg(feature = "test-apic")]
+        check_reference_agreement(local, rate);
+        return Ok(rate);
+    }
+
+    let pit_rate = if cfg!(feature = "test-apic-no-reference") {
+        None
+    } else {
+        Device::Pit.calibrate(local)
+    };
+    pit_rate.ok_or(InterruptError::NoClockReference)
+}
+
+#[cfg(feature = "test-apic")]
+const HELD_VECTOR: u8 = 96;
+#[cfg(feature = "test-apic")]
+const PENDING_VECTORS: [u8; 4] = [32, 81, 144, TIMER_VECTOR];
+#[cfg(feature = "test-apic")]
+static HOLD_INTERRUPT: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-apic")]
+static SPURIOUS_TESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-apic")]
+static ERROR_ENTRIES: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+static TEST_PM_PORT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+#[cfg(feature = "test-apic")]
+fn stage_takeover(local: &LocalApic) {
+    HOLD_INTERRUPT.store(true, Ordering::Relaxed);
+    local.send_to_self(HELD_VECTOR);
+    cpu_interrupts::enable();
+    core::hint::spin_loop();
+    cpu_interrupts::disable();
+    assert!(
+        local.in_service(HELD_VECTOR),
+        "test interrupt did not enter service"
+    );
+
+    for vector in PENDING_VECTORS {
+        local.send_to_self(vector);
+        assert!(local.pending(vector), "test vector {vector} is not pending");
+    }
+}
+
+#[cfg(feature = "test-apic")]
+fn check_takeover(local: &LocalApic) {
+    for vector in core::iter::once(HELD_VECTOR).chain(PENDING_VECTORS) {
+        let count = TAKEOVER_COUNTS
+            .get(usize::from(vector))
+            .map(|count| count.load(Ordering::Relaxed));
+        assert_eq!(count, Some(1), "test vector {vector} was not drained once");
+    }
+    let errors = TAKEOVER_COUNTS
+        .get(usize::from(ERROR_VECTOR))
+        .map(|count| count.load(Ordering::Relaxed));
+    assert_eq!(errors, Some(0), "APIC error during takeover");
+    assert_eq!(pic::masks(), (0xff, 0xff));
+    local.check_lint0();
+    super::io_apic::check_redirection_builder();
+    crate::console::println!("test apic: takeover drained one in-service and four pending vectors");
+}
+
+#[cfg(feature = "test-apic")]
+fn check_reference_agreement(local: &LocalApic, pm_rate: u32) {
+    let Some(pit_rate) = Device::Pit.calibrate(local) else {
+        panic!("PIT calibration failed in the timer comparison");
+    };
+    assert!(u64::from(pm_rate.abs_diff(pit_rate)) * 200 <= u64::from(pm_rate));
+    crate::console::println!("test apic: reference rates {pm_rate} and {pit_rate} Hz");
+}
+
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+fn check_start(local: &LocalApic, pm_port: Option<u16>, count: u32) {
+    let Some(port) = pm_port else {
+        panic!("test requires a power-management timer");
+    };
+    TEST_PM_PORT.store(port, Ordering::Relaxed);
+    local.check_timer(count);
+}
+
+#[cfg(feature = "test-apic")]
+fn check_spurious(local: &LocalApic) {
+    if SPURIOUS_TESTED.swap(true, Ordering::Relaxed) {
         return;
     }
 
-    // SAFETY: IRQ 7 is in service, so it is genuine.
-    unsafe { pic::end_of_interrupt(MASTER_SPURIOUS_IRQ) };
+    assert!(local.in_service(TIMER_VECTOR));
+    // SAFETY: vector 255 uses the final spurious handler. The frame returns
+    // to this interrupted timer routine without acknowledging its IRQ.
+    unsafe { core::arch::asm!("int {vector}", vector = const SPURIOUS_VECTOR) };
+    assert!(
+        local.in_service(TIMER_VECTOR),
+        "spurious vector acknowledged a real interrupt"
+    );
 }
 
-/// A spurious IRQ 15 still went through the master's cascade line, so the
-/// master (but not the slave) needs an EOI.
-extern "x86-interrupt" fn slave_spurious_handler(_frame: InterruptStackFrame) {
-    // SAFETY: IRQ handler, interrupts disabled.
-    let in_service = unsafe { pic::in_service(SLAVE_SPURIOUS_IRQ) };
+#[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
+pub(super) fn verify_timer() {
+    calibration::check_tick_rate(TEST_PM_PORT.load(Ordering::Relaxed));
+    #[cfg(feature = "test-apic")]
+    {
+        assert!(SPURIOUS_TESTED.load(Ordering::Relaxed));
+        check_error_delivery();
+        assert_eq!(ERROR_BITS.load(Ordering::Relaxed), 0);
+    }
+}
 
-    // A genuine IRQ 15 gets a full EOI; a spurious one acknowledges only the
-    // master's cascade IRQ.
-    let acknowledged = if in_service {
-        SLAVE_SPURIOUS_IRQ
-    } else {
-        CASCADE_IRQ
-    };
+#[cfg(feature = "test-apic")]
+fn check_error_delivery() {
+    let local = local();
+    cpu_interrupts::disable();
+    let before = ERROR_ENTRIES.load(Ordering::Relaxed);
+    assert_eq!(before, 0, "APIC error before the test");
+    local.send_to_self(ERROR_VECTOR);
+    assert!(local.pending(ERROR_VECTOR));
+    cpu_interrupts::enable();
+    core::hint::spin_loop();
+    cpu_interrupts::disable();
 
-    // SAFETY: IRQ handler, interrupts disabled; `acknowledged` is the IRQ the
-    // PICs really delivered.
-    unsafe { pic::end_of_interrupt(acknowledged) };
+    assert_eq!(ERROR_ENTRIES.load(Ordering::Relaxed), before + 1);
+    assert!(
+        !local.in_service(ERROR_VECTOR),
+        "APIC error handler missed EOI"
+    );
+    cpu_interrupts::enable();
 }

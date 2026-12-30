@@ -1,12 +1,13 @@
 //! Kernel console: the platform serial writer behind a spin lock, and a
-//! lock-free input ring filled by the serial receive interrupt.
+//! lock-free input ring filled by the boot drain and serial receive interrupt.
 //!
 //! Exceptions can interrupt code that holds the lock, so exception and panic
 //! paths use [`force_write_fmt`], which never waits for it. Input has a
-//! single producer (the interrupt handler) and consumers that never run
+//! single producer at a time and consumers that never run
 //! concurrently (the shell task and `read` syscalls, which are never
 //! preempted), so atomics suffice (C1).
 
+pub(crate) mod framebuffer;
 pub(crate) mod shell;
 
 use core::fmt;
@@ -44,7 +45,7 @@ pub(crate) fn write_bytes(bytes: &[u8]) {
 
 const INPUT_CAPACITY: usize = 256;
 static INPUT: [AtomicU8; INPUT_CAPACITY] = [const { AtomicU8::new(0) }; INPUT_CAPACITY];
-/// Next slot the interrupt handler writes (only it advances `INPUT_HEAD`).
+/// Next slot the producer writes (only it advances `INPUT_HEAD`).
 static INPUT_HEAD: AtomicUsize = AtomicUsize::new(0);
 /// Next slot a consumer reads (only consumers advance `INPUT_TAIL`).
 static INPUT_TAIL: AtomicUsize = AtomicUsize::new(0);
@@ -53,8 +54,8 @@ static INPUT_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Bytes taken per receive interrupt, bounding the handler's work.
 const BYTES_PER_INTERRUPT: usize = 32;
 
-/// Called only by the serial receive interrupt handler: moves received bytes
-/// into the input ring. Lock-free and allocation-free (I1).
+/// Moves bytes into the input ring from the boot drain or receive handler.
+/// Both callers run with CPU interrupts masked. Lock-free and allocation-free.
 pub(crate) fn receive_interrupt() {
     // SAFETY: reading the receive and line-status registers touches no
     // memory and does not disturb a writer holding the console lock.
@@ -129,19 +130,26 @@ pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
 /// exception and panic paths only: output may interleave with a writer that
 /// was interrupted mid-line.
 pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
-    if let Some(mut console) = CONSOLE.try_lock()
-        && let Some(port) = console.as_mut()
-    {
-        port.write_args(args);
-        return;
-    }
-    // SAFETY: serial output touches no memory the kernel uses. The lock
-    // holder (if any) is suspended beneath this exception on the single CPU,
-    // so the worst case is interleaved or garbled output, which this path
-    // accepts.
+    // SAFETY: serial output touches no memory the kernel uses. A writer
+    // interrupted on the single CPU may leave interleaved output, which
+    // emergency reporting accepts.
     let mut port = unsafe { SerialPort::unlocked() };
-    port.write_args(args);
+    port.write_emergency_args(args);
 }
+
+/// Writes a boot diagnostic to the display and the serial console.
+pub(crate) fn write_boot_log(args: fmt::Arguments<'_>) {
+    framebuffer::boot_log(args);
+    write_fmt(args);
+}
+
+/// Prints a boot diagnostic with a trailing newline.
+macro_rules! boot_log {
+    ($($arg:tt)*) => {
+        $crate::console::write_boot_log(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+pub(crate) use boot_log;
 
 /// Prints to the console, with a trailing newline.
 macro_rules! println {

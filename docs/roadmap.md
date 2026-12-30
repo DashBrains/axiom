@@ -6,7 +6,7 @@ This roadmap is a plan under review. It carries no dates, and release numbers ca
 
 ## Current state
 
-Today, [Axiom 0.6.0](status.md#060-today) is a prototype that boots in QEMU on x86-64 with a serial console. Drivers and filesystems still run inside the kernel.
+Today, [Axiom 0.7.0](status.md#070-today) is a prototype that boots in QEMU on x86-64 with a serial console, and shows its boot messages and panics on the screen. Drivers and filesystems still run inside the kernel.
 
 | Release | Completed work |
 | --- | --- |
@@ -16,11 +16,12 @@ Today, [Axiom 0.6.0](status.md#060-today) is a prototype that boots in QEMU on x
 | [0.4](releases/v0.4.0.md) | Channel IPC, a user-space network service, and HTTP and HTTPS downloads. |
 | [0.5](releases/v0.5.0.md) | Routing, Internet access through QEMU, HTTPS to public sites, and [0.5.1](releases/v0.5.1.md), [0.5.2](releases/v0.5.2.md), and [0.5.3](releases/v0.5.3.md) fixes. |
 | [0.6](releases/v0.6.0.md) | One message format for the network and counting services, and one interface for the machine-specific kernel code. |
+| [0.7](releases/v0.7.0.md) | A first ARM64 boot in QEMU, and boot messages and panics on the screen on x86-64. |
 
 ADRs [0044](adr/0044-kernel-abi-version-and-entry-library.md), [0045](adr/0045-memory-objects-and-user-copy.md), and [0046](adr/0046-handles-and-messages.md) define the shape of the new kernel interface. ADRs [0048](adr/0048-jobs-and-quotas.md), [0049](adr/0049-revocation-domains.md), and [0050](adr/0050-exceptions-and-foreign-execution.md) add jobs with limits, revocation, and fault handling. ADRs [0051](adr/0051-system-manifest-and-settings.md), [0052](adr/0052-service-lifecycle.md), and [0053](adr/0053-event-log-and-audit.md) define the system manifest, service lifecycle, and audit. The version check, memory objects, and the first mapping calls of ADRs 0044 and 0045 exist in the development tree. The rest is not built yet.
 
-The development tree also boots Axiom's own ARM64 UEFI loader and kernel
-on QEMU. The ARM64 canary exercises entry, serial output, and exceptions.
+Axiom also has its own ARM64 UEFI loader and a minimal ARM64 kernel, built
+from source and run in QEMU. The ARM64 canary exercises entry, serial output, and exceptions.
 The [architecture interface](adr/0047-kernel-architecture-interface.md)
 defines what the ARM64 memory work needs before it can run common kernel code.
 
