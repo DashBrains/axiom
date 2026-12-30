@@ -143,15 +143,29 @@ fi
 
 # Archive name = crate name without the `user-` prefix.
 programs=(user-hello user-sh user-ls user-cat user-write user-edit user-mkdir user-rm user-rmdir user-stat user-sync user-wc user-wcd user-netd user-ping user-net user-host user-nc user-fetch user-date user-crash)
-# A program that only its test case needs.
-if [[ "$suffix" == -test-mem-program || "$suffix" == -test-msg ]]; then
-    programs+=(user-memtest)
-fi
-readonly programs
+# Programs that only their test cases need. `threadtest` builds several.
+packages=("${programs[@]}")
+case "$suffix" in
+    -test-mem-program | -test-msg)
+        packages+=(user-memtest)
+        programs+=(user-memtest)
+        ;;
+    -test-thread-program)
+        packages+=(user-threadtest)
+        programs+=(user-threadtest)
+        ;;
+    -test-tls)
+        packages+=(user-threadtest)
+        programs+=(user-tls-mixed user-tls-zeros user-tls-pages)
+        ;;
+esac
+readonly packages programs
 program_args=()
 pack_args=()
+for package in "${packages[@]}"; do
+    program_args+=(-p "$package")
+done
 for program in "${programs[@]}"; do
-    program_args+=(-p "$program")
     pack_args+=("${program#user-}=target/$target/release/$program")
 done
 # Panic locations in registry crates (`fetch`'s TLS stack) carry this

@@ -318,3 +318,108 @@ fn a_record_is_read_from_any_address() {
         assert_eq!(read.loadable(FULL), Ok(record.image), "at {start}");
     }
 }
+
+const START: ThreadStart = ThreadStart {
+    entry: user::WINDOW_START,
+    stack: user::WINDOW_START + 16,
+    thread_pointer: 0,
+    args: [3, u64::MAX],
+    flags: 0,
+    reserved: 0,
+};
+
+#[test]
+fn the_start_record_has_a_fixed_layout() {
+    let record = ThreadStart {
+        entry: 0x0101,
+        stack: 0x0202,
+        thread_pointer: 0x0303,
+        args: [0x0404, 0x0505],
+        flags: 0x0606,
+        reserved: 0x0707,
+    };
+    let bytes = record.encode();
+    for (at, value) in [
+        (0, 0x0101),
+        (8, 0x0202),
+        (16, 0x0303),
+        (24, 0x0404),
+        (32, 0x0505),
+        (40, 0x0606),
+        (44, 0x0707),
+    ] {
+        assert_eq!(half(&bytes, at), value, "at {at}");
+    }
+    assert_eq!(bytes.iter().filter(|&&byte| byte != 0).count(), 14);
+    assert_eq!(ThreadStart::decode(&bytes), record);
+}
+
+#[test]
+fn a_start_accepts_exactly_the_documented_values() {
+    let end = user::WINDOW_END;
+    let accepted = [
+        START,
+        ThreadStart {
+            entry: end - 1,
+            ..START
+        },
+        ThreadStart {
+            stack: end,
+            ..START
+        },
+        ThreadStart {
+            thread_pointer: end - 1,
+            ..START
+        },
+        ThreadStart {
+            thread_pointer: 1,
+            ..START
+        },
+    ];
+    for record in accepted {
+        assert_eq!(record.check(), Ok(()), "{record:?}");
+    }
+
+    let refused = [
+        ThreadStart {
+            entry: user::WINDOW_START - 1,
+            ..START
+        },
+        ThreadStart {
+            entry: end,
+            ..START
+        },
+        ThreadStart {
+            stack: user::WINDOW_START,
+            ..START
+        },
+        ThreadStart {
+            stack: START.stack + 8,
+            ..START
+        },
+        ThreadStart {
+            stack: end + 16,
+            ..START
+        },
+        ThreadStart {
+            thread_pointer: end,
+            ..START
+        },
+        ThreadStart {
+            thread_pointer: u64::MAX,
+            ..START
+        },
+        ThreadStart { flags: 1, ..START },
+        ThreadStart {
+            reserved: 1,
+            ..START
+        },
+    ];
+    for record in refused {
+        assert_eq!(
+            record.check(),
+            Err(AxiomError::InvalidArgument),
+            "{record:?}"
+        );
+    }
+}

@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use crate::console::shell::ShellTask;
 use crate::filesystem;
 use crate::process::loader;
+use crate::process::usermode::{KERNEL_STACK_SLOTS, TakenStacks};
 use crate::scheduler::clock;
 use crate::scheduler::task::Executor;
 use crate::tests::checks::Checks;
@@ -37,6 +38,9 @@ use crate::{console, objects, scheduler};
 
 const READ: u64 = Rights::READ.bits() as u64;
 const WRITE: u64 = Rights::WRITE.bits() as u64;
+/// Kernel stacks that are free for children when the case starts as many as it
+/// can.
+const FREE_STACKS: usize = 7;
 /// `sh` commands for the scripted cycles.
 const SH_CYCLES: usize = 10;
 
@@ -95,13 +99,18 @@ pub(super) fn run() {
     lifetimes(&mut c, &mut p, handles);
 
     // Destroying the parent kills every child it still holds.
+    let taken = TakenStacks::all_but(FREE_STACKS);
     let (children, error) = spawn_until_refused(&mut p, handles.console, handles.root);
     c.check("spawning past the thread limit is OutOfMemory")
         .equals(error, AxiomError::OutOfMemory);
     c.check("the proxy and its children use every ring-0 stack")
-        .equals(children + 1, crate::process::usermode::KERNEL_STACK_SLOTS);
+        .equals(
+            (children, taken.count() + children + 1),
+            (FREE_STACKS, KERNEL_STACK_SLOTS),
+        );
 
     drop(p);
+    drop(taken);
     c.check("destroying the parent killed its children; counts at baseline")
         .equals(counts(), baseline.clone());
     c.check("no killed child still claims the console")

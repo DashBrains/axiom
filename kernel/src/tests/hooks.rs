@@ -70,13 +70,13 @@ pub(crate) fn after_round() {
 static ARE_CHANGES_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Holds the changes that system calls make after their next group.
-#[cfg(feature = "test-last-close")]
+#[cfg(any(feature = "test-last-close", feature = "test-threads"))]
 pub(super) fn hold_changes() {
     ARE_CHANGES_HELD.store(true, Ordering::Relaxed);
 }
 
 /// Lets the held changes go on.
-#[cfg(feature = "test-last-close")]
+#[cfg(any(feature = "test-last-close", feature = "test-threads"))]
 pub(super) fn release_changes() {
     ARE_CHANGES_HELD.store(false, Ordering::Relaxed);
 }
@@ -138,7 +138,8 @@ impl Space {
     #[cfg(any(
         feature = "test-user-copy",
         feature = "test-msg-negative",
-        feature = "test-msg-call"
+        feature = "test-msg-call",
+        feature = "test-threads-negative"
     ))]
     pub(super) fn refuse(self) {
         with_objects(|arena, _| {
@@ -232,6 +233,27 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Lets everything run, the reaper too, until `done` holds. `false` if that takes
+/// too long.
+#[cfg(any(feature = "test-threads", feature = "test-threads-negative"))]
+pub(super) fn settles(mut done: impl FnMut() -> bool) -> bool {
+    let end = clock::ticks() + PATIENCE_TICKS;
+    while !done() {
+        if clock::ticks() > end {
+            return false;
+        }
+        scheduler::kernel_yield();
+    }
+    true
+}
+
+/// Gives turns until the thread in `slot` is blocked for something that
+/// `is_wait` accepts. `false` if that takes too long.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn waits_in(slot: usize, is_wait: impl Fn(Block) -> bool) -> bool {
+    turns_until(|| matches!(scheduler::state(slot), ThreadState::Blocked(block) if is_wait(block)))
+}
+
 /// Ends a process as the `exit` of another of its threads would.
 #[cfg(feature = "thread-hooks")]
 pub(super) fn exit_beside(id: ObjectId, code: u64) {
@@ -275,11 +297,14 @@ pub(super) fn registrations() -> u32 {
             .map(|(_, object)| match object {
                 Object::Channel(endpoint) => endpoint.waiting(),
                 Object::AddressSpace(space) => space.waiting(),
-                Object::Process(process) => process.waiters.len(),
+                Object::Process(process) => {
+                    let [process] = process.as_ref();
+                    process.waiters.len()
+                }
+                Object::Thread(thread) => thread.waiters.len(),
                 Object::Console
                 | Object::KernelTask
                 | Object::Heap
-                | Object::Thread(_)
                 | Object::Memory(_)
                 | Object::File(_)
                 | Object::Directory(_)
@@ -319,4 +344,41 @@ pub(super) fn page_waits() -> usize {
             .map(|space| space.waiting() as usize)
             .sum()
     })
+}
+
+/// Objects that take every free place in the arena and in the kernel's table.
+#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+pub(super) struct Fillers {
+    handles: alloc::vec::Vec<abi::Handle>,
+    ids: alloc::vec::Vec<ObjectId>,
+}
+
+#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+impl Fillers {
+    pub(super) fn new() -> Self {
+        let mut handles = alloc::vec::Vec::with_capacity(objects::CAPACITY);
+        let mut ids = alloc::vec::Vec::with_capacity(objects::OBJECT_CAPACITY);
+        with_objects(|arena, kernel| {
+            while let Ok(id) = arena.insert(Object::KernelTask) {
+                match kernel.insert(
+                    handle_table::Access::new(abi::ObjectKind::Task, Rights::NONE),
+                    id,
+                ) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => ids.push(id),
+                }
+            }
+        });
+        Self { handles, ids }
+    }
+}
+
+#[cfg(any(feature = "test-stop", feature = "test-threads-negative"))]
+impl Drop for Fillers {
+    fn drop(&mut self) {
+        for &handle in &self.handles {
+            process::close(handle).expect("close");
+        }
+        objects::release(&self.ids);
+    }
 }

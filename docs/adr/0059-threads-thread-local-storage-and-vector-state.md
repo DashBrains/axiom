@@ -20,9 +20,12 @@ target of their own.
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
 
-Vector state on x86-64 is built, except the calls that read and write it. The rest is planned. The
-calls are provisional under [ADR 0044](0044-kernel-abi-version-and-entry-library.md). Lazy switching, AVX, and several CPUs are not
-included.
+Steps 1 to 4 of the [order of work](#order-of-work) are built: vector state on x86-64, except the
+calls that read and write it, how threads stop and wait, the calls for threads, and thread-local
+storage and threads in the runtime. The user target is planned. The calls have the numbers 79 to 84
+and are in ABI version 1.7. They are provisional under
+[ADR 0044](0044-kernel-abi-version-and-entry-library.md). Lazy switching, AVX, and several CPUs are
+not included.
 
 ## Terms
 
@@ -298,14 +301,14 @@ not made. All of them are freed.
 
 At most 32 threads exist in the system and 16 in one process. Created and live threads count, and
 those that the reaper has not reached, but not the kernel thread. The stacks of 16 KiB are mapped at
-boot (P6). `ThreadSet`, a `u64`, replaces the smaller sets of slots.
+boot (P6), which takes 512 KiB for all 32. `ThreadSet`, a `u64`, replaces the smaller sets of slots.
 
 A stopped thread takes no slot, but while a handle names it, it takes one of the 128 objects and one
 of the 16 handles. So a program that keeps a handle to each thread reaches the 16 handles first.
 Many small processes, with up to 12 objects each, reach the 128 objects first.
 
-The kernel thread waits up to 320 ms for its turn beside 32 busy threads (S3), against 80 ms today,
-until the shares of ADR 0048 exist.
+The kernel thread waits up to 320 ms for its turn beside 32 busy threads (S3), until the shares of
+ADR 0048 exist.
 
 ## What several threads change
 
@@ -348,8 +351,9 @@ size and a header to check, and QEMU's default CPU lacks it.
 
 ### The switch
 
-Each user slot has a save area of 512 bytes, aligned to 16, in one array beside the scheduler. That
-is 4 KiB for 8 slots, and 16 KiB for the 32 slots of step 3. In the thread object it would enlarge
+Each user slot has a save area of 512 bytes, aligned to 16, in one array beside the scheduler. The
+thread pointer lies next to it. With the padding that is 528 bytes for each slot, and 16.5 KiB for
+the 32 slots. In the thread object it would enlarge
 each of the 128 objects. Preparing a new thread writes the initial state into its area. Saving and
 loading follow the table below and are never lazy.
 
@@ -482,7 +486,12 @@ and the block with the 64 bytes. It copies the template and zeroes the rest.
 
 **The first version of the runtime has join and no detach.** A failed start closes the handle and
 frees the range. A dropped join handle closes the kernel handle, but the stack and the block stay
-mapped until the process ends, and the documentation says so. Detaching comes with atomic waits.
+mapped until the process ends, and the documentation says so. The same holds for a thread that
+leaves with `thread_exit` inside its closure, because values on its stack can still be in use.
+Detaching comes with atomic waits.
+
+A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
+lets it run without a pointer.
 
 ## The user target
 
@@ -607,7 +616,7 @@ These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
 ## Consequences
 
 - These [invariants](../invariants.md) change: I7, which is replaced, and U7 to U9, O1, O3, O4, S2
-  to S7, C1, X3, X6, G4, R4, and N7.
+  to S7, U11, C1, X3, X6, G4, G7, R4, and N7. G8 is new.
 - The cost of a switch with 512 bytes to save and load is not measured.
 
 ## Order of work

@@ -1,5 +1,6 @@
 //! The runtime every Axiom user program links: the `_start` entry stub,
-//! typed syscall wrappers, console output, the heap, and the panic handler.
+//! typed syscall wrappers, console output, the heap, threads with their
+//! thread-local variables, and the panic handler.
 //!
 //! A program provides its entry with [`main!`]:
 //!
@@ -27,12 +28,18 @@
               cannot see"
 )]
 
+extern crate alloc;
+
 pub mod heap;
 pub mod memory;
 mod messages;
-pub use messages::*;
 mod service;
+pub mod thread;
+mod thread_local;
+mod threads;
+pub use messages::*;
 pub use service::*;
+pub use threads::*;
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
@@ -136,8 +143,9 @@ unsafe extern "Rust" {
 static CONSOLE: AtomicU32 = AtomicU32::new(0);
 
 /// Entry point. The kernel enters it with the stack 16-byte aligned; this
-/// realigns and `call`s, so `rust_start` sees the SysV entry alignment. The
-/// six argument registers pass through untouched.
+/// realigns and `call`s, so both functions see the SysV entry alignment. The
+/// first one prepares the thread-local variables that `rust_start` and the
+/// program can use, and the six argument registers wait on the stack meanwhile.
 ///
 /// # Safety
 ///
@@ -147,7 +155,26 @@ static CONSOLE: AtomicU32 = AtomicU32::new(0);
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
-    naked_asm!("and rsp, -16", "call {}", "ud2", sym rust_start)
+    naked_asm!(
+        "and rsp, -16",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push r8",
+        "push r9",
+        "call {first_block}",
+        "pop r9",
+        "pop r8",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "call {start}",
+        "ud2",
+        first_block = sym thread_local::enter_first_block,
+        start = sym rust_start,
+    )
 }
 
 extern "C" fn rust_start(h0: u64, h1: u64, h2: u64, h3: u64, args: u64, len: u64) -> ! {

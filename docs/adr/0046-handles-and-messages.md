@@ -654,14 +654,15 @@ stay.
 
 The `shm` case counts shared memory through the boot counting service.
 The readiness checks in `shm` and `shm-negative` still exercise old
-channels. See [status](../status.md) for results. Tests with
-two threads in one process need the thread work. The `msg` and
-`msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
+channels. See [status](../status.md) for results. The `threads` case has
+two threads of one process at one endpoint, which receive, wait, and call.
+The `msg` and `msg-negative` cases exercise the ABI 1.5 operations and
+channel lifetimes.
 The `msg-call` case exercises the ABI 1.6 call through a ring-3 proxy.
 It advances the ID counter to test wraparound without running 32,768
 requests. It uses 15 abandoned entries and one arrived reply waiting for
-a page to exercise the 16-entry limit. Testing 16 simultaneous arrived
-replies needs more threads. The page tests simulate absence, refusal,
+a page to exercise the 16-entry limit. No case has 16 arrived replies at the
+same time. The page tests simulate absence, refusal,
 and unmap.
 
 This record extends [ADR 0033](0033-kernel-abi-transition.md). It revisits

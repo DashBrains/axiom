@@ -1,6 +1,7 @@
 use super::*;
 
 mod notes;
+mod thread_local;
 
 const WINDOW_START: u64 = 0x0000_0080_0000_0000;
 const WINDOW_END: u64 = 0x0000_0080_4000_0000;
@@ -19,7 +20,6 @@ const POLICY: Policy<'static> = Policy {
 const KERNEL_ABI: Version = Version::new(1, 3);
 
 const PT_NULL: u32 = 0;
-const PF_R: u32 = 4;
 
 const RX: u32 = PF_R | PF_X;
 const R: u32 = PF_R;
@@ -269,7 +269,7 @@ fn program_header_table_must_lie_inside_the_file() {
 }
 
 #[test]
-fn dynamic_linking_and_tls_are_rejected() {
+fn dynamic_linking_and_thread_local_storage_of_1_0_are_rejected() {
     for kind in [PT_DYNAMIC, PT_INTERP, PT_SHLIB, PT_TLS] {
         let mut segments = valid_segments();
         segments.push(other(kind));

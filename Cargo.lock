@@ -1107,6 +1107,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread-block"
+version = "0.7.0"
+
+[[package]]
 name = "tls-client"
 version = "0.7.0"
 dependencies = [
@@ -1330,6 +1334,7 @@ dependencies = [
  "abi",
  "program-heap",
  "spin",
+ "thread-block",
  "wire",
 ]
 
@@ -1350,6 +1355,13 @@ dependencies = [
 
 [[package]]
 name = "user-sync"
+version = "0.7.0"
+dependencies = [
+ "user-runtime",
+]
+
+[[package]]
+name = "user-threadtest"
 version = "0.7.0"
 dependencies = [
  "user-runtime",

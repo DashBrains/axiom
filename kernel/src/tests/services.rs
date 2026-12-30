@@ -41,7 +41,8 @@ use crate::ipc;
 use crate::objects;
 use crate::process::UserReturn;
 use crate::process::services::Service;
-use crate::process::{self, loader, services, usermode};
+use crate::process::usermode::TakenStacks;
+use crate::process::{self, loader, services};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -692,16 +693,11 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
 
     // `wc`, started as `usermode` starts it, with exactly one free ring-0
     // stack.
-    let mut fillers = Vec::new();
-    let slots = u32::try_from(usermode::KERNEL_STACK_SLOTS).expect("a few stack slots");
-    while usermode::kernel_stacks_in_use() < slots - 1 {
-        fillers.push(Proxy::new(&[]).0);
-    }
-
+    let taken = TakenStacks::all_but(1);
     let status = run_wc(b"disk/notes/todo.txt");
     c.check("wc counts through the running service on the last free ring-0 stack")
         .equals(status, UserReturn::Exited(0));
-    drop(fillers);
+    drop(taken);
 
     let bytes = count_header().request_bytes();
     c.check("stopping the service leaves a queued request's outcome unknown")

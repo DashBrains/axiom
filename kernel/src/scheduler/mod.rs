@@ -1,9 +1,10 @@
 //! Preemptive round-robin scheduling of user threads and the kernel thread
 //! (invariants S1–S7).
 //!
-//! There are nine threads: one per kernel stack slot for user threads, plus
-//! the kernel thread (the boot context, which runs the cooperative executor
-//! and the idle loop).
+//! There is one thread per kernel stack slot for user threads, plus the kernel
+//! thread (the boot context, which runs the cooperative executor and the idle
+//! loop). A process has one or more of the user threads, and the scheduler
+//! treats them alike.
 //!
 //! - **Preemption:** the timer preempts a user thread only when it
 //!   interrupted user mode (S1). Kernel code, including every syscall, is never
@@ -57,6 +58,9 @@ pub(crate) enum Block {
     PageUntil(u64),
     /// Until a process ends or is gone.
     Process,
+    /// Until a thread stops, or the tick count reaches `deadline` (`u64::MAX`:
+    /// never).
+    Thread { deadline: u64 },
 }
 
 impl Block {
@@ -74,9 +78,10 @@ impl Block {
     fn holds(self) -> bool {
         match self {
             Self::Input => console::input_available(),
-            Self::Until(deadline) | Self::Message { deadline } | Self::PageUntil(deadline) => {
-                clock::ticks() >= deadline
-            }
+            Self::Until(deadline)
+            | Self::Message { deadline }
+            | Self::PageUntil(deadline)
+            | Self::Thread { deadline } => clock::ticks() >= deadline,
             Self::Page | Self::Process => false,
         }
     }
@@ -161,7 +166,7 @@ static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler {
 /// Saved kernel stack pointer of each thread that is not running.
 static CONTEXTS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// The registers that only programs use, of each user thread that is not
-/// running (I7). The kernel thread has none.
+/// running, and the thread pointer of each (I7). The kernel thread has none.
 static SAVE_AREAS: [SaveArea; USER_THREADS] = [const { SaveArea::new() }; USER_THREADS];
 /// The running thread, readable without the lock (from the timer).
 static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
@@ -221,7 +226,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     let saved_stack = unsafe { user::prepare_user_stack(usermode::kernel_stack_top(slot), entry)? };
     store(&CONTEXTS, slot, saved_stack);
     if let Some(area) = SAVE_AREAS.get(slot) {
-        area.reset();
+        area.reset(entry.thread_pointer);
     }
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
@@ -342,6 +347,21 @@ pub(crate) fn current_thread() -> ObjectId {
     ObjectId::from_raw(with_current(|slot| slot.thread).unwrap_or(0))
 }
 
+/// `thread_set_pointer`: sets the thread pointer of the running thread. The next
+/// instruction of the program sees it.
+///
+/// # Errors
+///
+/// `InvalidArgument` for a value that no thread can have.
+pub(crate) fn set_thread_pointer(value: u64) -> Result<(), AxiomError> {
+    let area = SAVE_AREAS.get(current_slot()).ok_or(AxiomError::Busy)?;
+    with_interrupts_masked(|| {
+        // SAFETY: interrupts are masked, and this is the area of the running
+        // thread, which no switch touches before the call returns.
+        unsafe { area.set_thread_pointer(value) }
+    })
+}
+
 /// Whether the kernel thread runs, and not a user thread.
 pub(crate) fn is_kernel_thread() -> bool {
     current_slot() == KERNEL_THREAD
@@ -388,7 +408,8 @@ pub(crate) fn wake(threads: ThreadSet) {
 #[cfg(any(
     feature = "test-user-copy",
     feature = "test-msg-negative",
-    feature = "test-msg-call"
+    feature = "test-msg-call",
+    feature = "test-threads-negative"
 ))]
 pub(crate) fn refuse_page(threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();
@@ -475,18 +496,19 @@ pub(crate) fn park(block: Block) {
     });
 }
 
-/// Runs `switch`, which needs interrupts masked, and puts their state back
-/// when the thread is switched in again. The rest of a system call can take
-/// long, so it must not run with interrupts masked.
-fn with_interrupts_masked(switch: impl FnOnce()) {
+/// Runs `f`, which needs interrupts masked, and puts their state back. If `f`
+/// switches, that is when the thread is switched in again. The rest of a system
+/// call can take long, so it must not run with interrupts masked.
+fn with_interrupts_masked<R>(f: impl FnOnce() -> R) -> R {
     let were_enabled = arch::interrupts_enabled();
     arch::disable_interrupts();
 
-    switch();
+    let result = f();
 
     if were_enabled {
         arch::enable_interrupts();
     }
+    result
 }
 
 /// Lets the kernel thread's turn go round: runs the user threads, and then the

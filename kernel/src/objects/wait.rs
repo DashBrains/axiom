@@ -74,6 +74,8 @@ pub(crate) enum Event {
     Page,
     /// A process ended, or is gone.
     Process,
+    /// A thread stopped.
+    Thread,
 }
 
 /// The wait of the running thread: where it is registered.
@@ -150,7 +152,13 @@ impl Wait {
         self.outcome = match self.parked.take() {
             Some(Block::Page) => after_page_wait(NEVER),
             Some(Block::PageUntil(deadline)) => after_page_wait(deadline),
-            Some(Block::Input | Block::Until(_) | Block::Message { .. } | Block::Process)
+            Some(
+                Block::Input
+                | Block::Until(_)
+                | Block::Message { .. }
+                | Block::Process
+                | Block::Thread { .. },
+            )
             | None => None,
         };
         Ok(())
@@ -168,7 +176,11 @@ fn waiters(arena: &mut ObjectArena, object: ObjectId, event: Event) -> Option<&m
     match (arena.get_mut(object).ok()?, event) {
         (Object::Channel(endpoint), Event::Channel(interest)) => Some(endpoint.waiters(interest)),
         (Object::AddressSpace(space), Event::Page) => Some(space.waiters()),
-        (Object::Process(process), Event::Process) => Some(&mut process.waiters),
+        (Object::Process(process), Event::Process) => {
+            let [process] = process.as_mut();
+            Some(&mut process.waiters)
+        }
+        (Object::Thread(thread), Event::Thread) => Some(&mut thread.waiters),
         _ => None,
     }
 }

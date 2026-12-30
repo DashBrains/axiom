@@ -221,7 +221,12 @@ These notes cover the implementation through 0.7.0. The
   emits the ABI version note as `.note.axiom`. Each `link.ld` keeps that
   section beside `.rodata` and discards other notes. It places `.data.rel.ro`
   in `.data`, because that section makes its segment writable, and the
-  read-only note cannot share a page with it. Unstripped
+  read-only note cannot share a page with it. It also reserves the block of
+  thread-local variables of the first thread at the start of `.bss`, and describes
+  their template in `axiom_thread_local` at the end of `.rodata`. A program whose
+  script lacks that symbol does not link. The part is the same in every script, so
+  copy a whole script for a new program. Keep symbols out of `.tdata` and `.tbss`,
+  because a symbol keeps an empty section in the file. Unstripped
   symbol names hash the checkout path. Bare-metal-only crates set
   `default-target` and `test = false` so mixed workspace commands can
   build host tools on ARM64 hosts. Use Cargo `--target` to override the
@@ -322,32 +327,41 @@ These notes cover the implementation through 0.7.0. The
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn` | 11,864 |
-  | `read` | 9,792 |
-  | `write` | 9,632 |
+  | `spawn` | 11,416 |
+  | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 9,488 |
   | `open` that creates a file on the FAT32 volume | 9,384 |
-  | `channel_send` that discards a reply with the last handle to a changed file on the FAT32 volume | 9,368 |
-  | `close` that writes a changed file to the FAT32 volume | 9,144 |
-  | `channel_wait` | 8,992 |
-  | `channel_call` that moves a reader, with such a file in its queue, or gives back a reply with one | 8,952 |
-  | `map` | 8,192 |
+  | `map` | 8,600 |
+  | `channel_send` that discards a reply with the last handle to such a file | 7,992 |
   | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
-  | `close` of the last handle to a process | 7,880 |
-  | `channel_send`, with 8,192 bytes, eight grants, and a queue to release | 7,640 |
-  | `channel_receive` | 6,728 |
+  | `write` | 7,880 |
+  | `read` | 7,336 |
+  | `close` that writes a changed file to the FAT32 volume | 7,272 |
   | `mkdir` on the FAT32 volume | 6,696 |
+  | `channel_receive` | 6,584 |
+  | `channel_wait` | 6,336 |
+  | `close` of the last handle to a process | 5,520 |
+  | `thread_start` | 5,064 |
+  | `thread_wait` | 4,456 |
+  | `thread_create` | 3,752 |
   | `sync` of the FAT32 volume | 3,024 |
   | A page fault that waits | 1,864 |
-  | The reaper on the kernel thread, whose stack has 80 KiB | 22,056 |
+  | `thread_exit` | 1,408 |
+  | The reaper on the kernel thread, whose stack has 80 KiB | 18,520 |
 
-  With a timer interrupt, the deepest of these leaves 4,048 bytes of the 16 KiB in
-  debug. Measure again after a change on one of these paths.
-- The end of a process does not remove its thread. It sets a mark, and the
+  With a timer interrupt, the deepest of these leaves 4,496 bytes of the 16 KiB in
+  debug. Measure again after a change on one of these paths. In debug, each move of
+  a value takes its size again. So a large record in `Object` or in a process makes
+  every path deeper that releases a reference.
+- The end of a process does not remove its threads. It sets a mark, and each
   thread unwinds and stops at the return to user mode (S4, U9). A call that
   waits uses `objects::wait::until`, or `complete` if it has buffers. The round
   checks, and registers with `Wait::register` in the same hold. The loop removes
   the registrations and checks the mark. Pass `CallError::Ended` up with `?`,
   after giving back what the call holds. It never reaches a program.
+- Several threads of one process can be inside calls at once (S8). Never find the
+  work of a call through its process. Use `scheduler::current_thread`, or keep the
+  value on the kernel stack. After each point that gives up the CPU, take the handle
+  and the object again, because another thread can have closed or changed them.
 - Release references outside the lock, with `objects::release`. A handle goes with
   `objects::close_handle` in the hold and `finish` after it. From the kernel thread,
   closing the last handle to a process runs user threads until it is gone.
@@ -379,6 +393,18 @@ These notes cover the implementation through 0.7.0. The
   that would need cleanup. A value that is large for the stack must be built in
   place: `vec![0; n]` does this, and `Box::new(value)` does not. Without `alloc`,
   a program makes no memory call.
+- `user_runtime::thread::spawn` runs a closure as a thread. Join each one. A dropped
+  `JoinHandle` leaves at least 68 KiB of memory mapped until the program ends. A
+  `JoinHandle` takes one of the 16 handles, and a start needs one more for a moment. The
+  first start takes another one for the address space, if the heap has not. The
+  program ends when `run` returns, also if threads still run. A new thread starts with
+  the default rounding modes, whatever the thread that started it uses.
+- `#[thread_local]` works with the pinned toolchain on `x86_64-unknown-none`, and needs
+  `#![feature(thread_local)]`. Such a static needs no `Sync`, so use `Cell` or
+  `RefCell`. Never hold a reference to one across an `await`: the pinned compiler
+  accepts that, and the future could use the variable after its thread is gone. The
+  block of the first thread counts toward the 120 pages. No destructor runs at the end
+  of a thread.
 - Large state of a service that must not run out of memory belongs in a constant static initialized in place.
   `Option::insert(value)` and `*self = Self::new()` first build the value
   on the stack. `netd` uses `Static::new(Service::EMPTY)` and resets a
@@ -534,12 +560,25 @@ These notes cover the implementation through 0.7.0. The
   `user-copy` also takes the user half of the page table away during each round,
   so a copy through a user address faults. With the hooks, the kernel also panics
   if the pages of a memory object go while the object lock is held.
-- The feature `thread-hooks` adds to these what `stop`, `last-close`, and
-  `fault-wait` need. `exit_beside` ends a process as the `exit` of another of its
-  threads would. A hook after a round is the point between the check and the
-  park. `turn` gives user threads one turn and the reaper none, which shows what
+- The feature `proxy-siblings` lets a proxy have more threads. `Proxy::sibling`
+  creates one that takes calls through a mailbox of its own, so two calls of one
+  process can wait beside each other. `turns_until` runs user threads until a state
+  is reached. Use it instead of a count of turns.
+- The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
+  `fault-wait`, `threads`, and `threads-negative` need. `exit_beside` ends a process in the exact
+  round that a test names. A second thread cannot do that, because it runs only when
+  the first one has given up the CPU. A hook after a round is the point between the
+  check and the park. `turn` gives user threads one turn and the reaper none, which shows what
   a call has left when it returns. Compare `resources` before and after each
   group, and check that `registrations` is 0.
+- `mem-program`, `thread-program`, and `tls` drive ordinary programs through
+  `kernel/src/tests/job_program.rs`. The program does one job for each message and
+  replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
+  `tools/build-image.sh` packs each one only into the image of its case. An ended
+  process keeps its 1.0 channel ends until its last handle closes, so the harness
+  closes that handle when the program ends without a reply. The variables of
+  `tls-pages` have a size that is no multiple of their alignment. Keep it so, because
+  the other two programs also pass with a block that starts at the wrong offset.
 - `shm` sends one counted length and a read-only memory grant to the real
   `wcd` program. The test fills the object through the writer's mapping.
   It also parks two senders on one full queue and drains one slot, which

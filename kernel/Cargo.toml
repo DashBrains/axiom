@@ -57,6 +57,8 @@ user-page-hooks = ["qemu-test"]
 # Hooks that end a process or a thread at a chosen point, and turns without the
 # reaper, for the cases about stops.
 thread-hooks = ["user-page-hooks"]
+# The syscall proxy can have several threads, each with calls of its own.
+proxy-siblings = ["user-page-hooks"]
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
@@ -109,10 +111,14 @@ test-shm = ["user-page-hooks", "dep:word-count"]
 test-shm-negative = ["user-page-hooks"]
 test-msg = ["user-page-hooks"]
 test-msg-negative = ["user-page-hooks"]
-test-stop = ["thread-hooks"]
-test-last-close = ["thread-hooks"]
+test-stop = ["thread-hooks", "proxy-siblings"]
+test-last-close = ["thread-hooks", "proxy-siblings"]
 test-fault-wait = ["thread-hooks"]
-test-msg-call = ["user-page-hooks"]
+test-msg-call = ["proxy-siblings"]
+test-threads = ["thread-hooks", "proxy-siblings"]
+test-threads-negative = ["thread-hooks", "proxy-siblings"]
+test-thread-program = ["user-page-hooks"]
+test-tls = ["user-page-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

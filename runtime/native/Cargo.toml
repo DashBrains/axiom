@@ -20,7 +20,8 @@ bench = false
 wire = { path = "../../protocols/wire" }
 abi = { path = "../../protocols/kernel-abi" }
 program-heap = { path = "heap" }
-spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex"] }
+thread-block = { path = "thread-block" }
+spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 
 [lints]
 workspace = true

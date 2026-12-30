@@ -86,6 +86,178 @@ cover it. New inodes have a test, but no call of the writer makes one yet. No
 disk went through a Linux mount, and no real drive lost power. Hosted CI remains
 pending. The next step, names and directories, is not started.
 
+## M36 threads and vector state, step 4
+
+Complete. A program can run closures as threads, and each thread has its own copy of
+the program's thread-local variables. `user_runtime::thread::spawn` starts a thread and
+`JoinHandle::join` returns the value of its closure. No system call was added or
+changed, and the ABI version stays 1.7.
+
+Changed files:
+
+- `system/process/elf-check/` accepts one `PT_TLS` segment in a program that is not of
+  version 1.0, checks it, and maps nothing for it.
+- `runtime/native/thread-block/` is a new crate. It has the layout of the variables
+  around a thread pointer as pure functions, for x86-64 and for ARM64.
+- `runtime/native/src/thread.rs` has `spawn` and `join`, and `thread_local.rs` makes the
+  block of each thread. `lib.rs` prepares that of the first thread before other Rust code
+  runs. `memory.rs` keeps the one handle to the address space, which the heap and the
+  threads share.
+- The `link.ld` of every program reserves the block of the first thread and describes the
+  template.
+- `tests/kernel/threadtest/` is a new package with four test programs. The kernel cases
+  `thread-program` and `tls` drive them, and `kernel/src/tests/job_program.rs` is the part
+  that they share with `mem-program`. `tools/build-image.sh` packs the programs only for
+  their cases.
+- The invariants, architecture, design, development guide, README, and ADRs 0035 and
+  0059 describe the change. The entry of step 3 below now names ADR 0048 too.
+
+Decisions:
+
+- `join` frees the range of a thread, because `thread_wait` has returned and the closure
+  has returned its value. The range stays if the handle was dropped, or if the thread left
+  with `thread_exit` or joined itself. In those cases values on its stack can be in use.
+- A start takes the thread first, then its memory, then heap memory for the closure. Each
+  failure gives back what came before it.
+- The runtime goes on if the kernel refuses the thread pointer and the program has no
+  thread-local variables. That is a 1.0 program, which cannot start threads either.
+- No dependency was added. The runtime uses `Once` of `spin`, which was a dependency
+  already.
+
+The archive of the 21 programs grows from 1,006,592 to 1,011,024 bytes. `hello` grows from
+12,808 to 12,824 bytes, and most programs grow by 0 to 64 bytes. `fetch` and `net` grow by
+about one page in the file, and `netd` shrinks by about one.
+
+Every existing case keeps its expected values. The `threads` job of `memtest` puts back the
+thread pointer of the runtime where it wrote 0 before.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p elf-check -p thread-block -p program-heap` passed 83 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and with `test-tls`,
+  `test-thread-program`, and `test-mem-program` alone. ARM64 Clippy passed for the loader
+  and the kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `cargo deny check`, `git diff --check`, and `tools/check-vector-use.sh` on the release
+  kernel passed.
+- These cases passed in debug: `tls` (15 checks), `thread-program` (20), `threads`,
+  `threads-negative`, `spawn`, `process`, `stop`, `last-close`, `mem-program`,
+  `abi-version`, `services`, `userland`, `shell`, `netd`, `https`, `elf`,
+  `elf-malformed`, `fpu-preempt`, and `fault-wait`. In release, `tls`, `thread-program`,
+  `threads`, `spawn`, and `userland` passed.
+
+Not run: the full `tools/ci.sh` targets, the other cases, Ubuntu, and physical hardware.
+
+Known limitations: there is no detach, so the memory of a thread that nobody joins stays
+until the program ends. Thread-local variables have no destructors. `spawn` panics if the
+heap has no memory for the closure or its value. The pinned compiler lets an `async` block
+hold a reference to a thread-local variable across an `await`, which can outlive the
+thread, so the runtime's documentation forbids it. Each start and join uses up a little of
+the kernel's handle and object generations, so a program can do that about 500,000
+times. The programs are still built without vector registers, so the test of the rounding
+modes computes in assembly. The next step gives all programs a user target with SSE, and
+has not started.
+
+## M36 threads and vector state, step 3
+
+Complete. A program can have several threads. ABI 1.7 adds `thread_self` (79),
+`thread_create` (80), `thread_start` (81), `thread_exit` (82), `thread_wait` (83),
+and `thread_set_pointer` (84). A program of version 1.0 gets the same
+results as before. 32 user threads can exist, and 16 in one process. The limit of
+address spaces rises from 16 to 32 with them.
+
+The threads of a process share its memory and its handles. The program supplies the
+stack of each thread. A process ends with code 0 when its last thread leaves with
+`thread_exit`. `exit` and a fault end all of them. The last handle to a thread that
+was only created stops it, and the last handle to a running one does not. The switch
+loads the thread pointer, the base of `fs`. The heap of the runtime works with
+several threads, and a thread that finds it taken yields.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the numbers, `ThreadStart`, `ThreadExit`, the rights of
+  a thread handle, the check of a thread pointer, and version 1.7.
+- `kernel/src/syscall/threads.rs` holds the calls, and
+  `kernel/src/process/mod.rs` creates, starts, stops, and forgets threads.
+- `kernel/src/syscall/user_memory.rs`, `process.rs`, `ipc.rs`, and `console.rs` make a
+  call wait for a change of its output range before it waits for its event.
+- `kernel/src/objects/` keeps the exit record and the waiters of a thread, and the
+  record of a process on the kernel heap.
+- `kernel/src/arch/x86_64/vector.rs`, `user.rs`, and `kernel/src/scheduler/` keep and
+  load the thread pointer. `kernel/src/process/usermode.rs` has 32 kernel stacks.
+- `runtime/native/src/threads.rs` has a typed function for each call, and `heap.rs`
+  the lock that yields.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the cases `threads` and
+  `threads-negative`. A proxy can have several threads. `tests/kernel/memtest/` has a
+  job in which four threads share the heap.
+- The invariants, architecture, design, development guide, README, and ADRs 0043,
+  0044, 0045, 0046, 0048, and 0059 describe the change.
+
+Decisions:
+
+- The record of a process lies on the kernel heap, 416 bytes each. With places for 16
+  threads in the table of objects, `spawn` needed 13,832 bytes of kernel stack in
+  debug, because each move of any object took the size of the largest one.
+- The thread pointer lies in the save area of the slot, which grows from 512 to 528
+  bytes.
+- `thread_self`, `thread_create`, `thread_exit`, and `thread_set_pointer` are in the
+  closed list of ADR 0044 now.
+- The kernel stacks take 512 KiB instead of 128, and the save areas 16.5 KiB instead
+  of 4. The table of objects is 20 KiB smaller.
+- No dependency was added.
+
+Changed expectations: `msg-call` has 139 checks instead of 136, and `mem-program` 22
+instead of 20. `spawn` fills all but seven slots before it counts how many children
+fit, so the number stays the same with 32 slots. `services`, `last-close`, and `stop`
+take slots directly in place of a program for each one. `abi-version` names 1.7 and
+1.8. Every other expected value is the same, and the version 1.0 parent still runs.
+In `stop`, `last-close`, and `msg-call`, real threads replace the hooks wherever they
+reach the same point.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p handle-table -p mapping-table -p object-arena -p program-heap`
+  passed 143 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and for the kernel
+  with each of its 57 test features alone. ARM64 Clippy passed for the loader and for
+  the kernel, also with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, and `tools/check-vector-use.sh` on the release kernel passed.
+- With ports from 47701 up, these cases passed in debug: `threads` (121 checks),
+  `threads-negative` (61), `stop` (115), `last-close` (22), `fault-wait` (31), `sched`,
+  `fpu-preempt`, `spawn` (45), `process`, `user-copy` (185), `ipc`, `services`, `shm`,
+  `msg`, `msg-negative`, `msg-call` (139), `mem-program` (22), `mem-objects`,
+  `mem-negative`, `abi-version`, `boot`, `userland`, and `fat-write`. In release,
+  `threads`, `threads-negative`, `stop`, `last-close`, `sched`, `spawn`, and
+  `msg-call` passed, and so did `mem-program`.
+- `threads` and `threads-negative` passed six more times in a row on a busy host.
+- 45 deliberate mistakes each failed their case and were reverted.
+- The deepest measured call is `spawn` with 11,416 bytes of kernel stack in debug,
+  against 11,912 before this step. `read` needs 7,336 against 9,792, and
+  `channel_call` 9,488 against 8,952. The calls that change the FAT32 volume were
+  measured before the two changes came together. DEVELOPMENT.md has all paths.
+- In release, a program needs 25 microseconds to create a thread, 34 to start it, 30
+  until it has ended and the wait has returned, and 27 to close the handle (medians on
+  QEMU, each with the way through the test program). One cycle of `bin/hello` takes
+  212, 30, and 58 microseconds for `spawn`, `wait`, and `close`, against 215, 27, and
+  57 before. The way from the kernel thread to a program and back takes 13.4
+  microseconds, against 12.2 before.
+
+Limits:
+
+- Hosted CI, the ext4 comparison, Miri, and the other QEMU cases have not run for
+  these changes. ARM64 was not booted.
+- The programs in the image still have one thread each. The runtime has no
+  thread-local storage, no closures as threads, and no lock for programs.
+- The heap of a program is one lock. A panic in one thread can cut off the panic
+  message of another one that ends at the same time.
+- QEMU clears the base of `fs` with its selector. So no test fails if the kernel does
+  not write a base of 0.
+- The next step, `PT_TLS`, the linker scripts, and threads in the runtime, is not
+  started.
+
 ## M61 ext4 writes and journal, step 3
 
 Complete. The private writer in the `ext4` crate frees blocks, tree nodes,

@@ -24,7 +24,7 @@ use super::msg::{
     ALL, COPY, INFO, READ, WRITE, connect, copying, current, handle, moving, pair, query, receive,
     resources, send,
 };
-use super::proxy::{DATA, PATH_B, Proxy, raw};
+use super::proxy::{DATA, PATH_B, Proxy, Sibling, raw};
 
 const RECORD: u64 = INFO + 128;
 const TRANSFERS: u64 = INFO + 256;
@@ -129,7 +129,7 @@ fn park(p: &Proxy, blocked: Block) {
         let wanted = match blocked {
             Block::Message { .. } => matches!(state, ThreadState::Blocked(Block::Message { .. })),
             Block::Page | Block::PageUntil(_) => is_waiting(p.slot()),
-            Block::Input | Block::Until(_) | Block::Process => {
+            Block::Input | Block::Until(_) | Block::Process | Block::Thread { .. } => {
                 state == ThreadState::Blocked(blocked)
             }
         };
@@ -183,8 +183,8 @@ fn edit_call_of(process: ObjectId, edit: impl FnOnce(&mut calls::Call)) {
 
 fn only_thread(arena: &ObjectArena, process: ObjectId) -> ObjectId {
     let process = arena.get(process).expect("process");
-    let [thread] = process.as_process().expect("proxy").threads;
-    thread.expect("a live thread")
+    let mut threads = process.as_process().expect("proxy").threads.iter();
+    threads.find_map(|&thread| thread).expect("a live thread")
 }
 
 /// Starts the next round of the wait of `p`.
@@ -422,13 +422,16 @@ fn refused_body(c: &mut Checks) {
     abandoned((&mut a, left), (&mut b, right));
     let split = DATA + user::PAGE_SIZE - 2;
     b.write(split, b"normal");
+    let mut sibling = b.sibling();
     let space = b.space();
     space.change(DATA + user::PAGE_SIZE, PageChange::Leave);
     b.post(syscall::CHANNEL_SEND, [raw(right), split, 6, 0, 0]);
     park(&b, Block::Page);
     for _ in 0..QUEUE_MESSAGES {
         let args = [raw(right), split, 2, 0, 0];
-        from_sibling(crate::syscall::send_as(process_id(&b), args)).expect("fill the queue");
+        sibling
+            .call(syscall::CHANNEL_SEND, args)
+            .expect("fill the queue");
     }
     space.refuse();
     c.check("a full queue takes precedence over a refused page behind the prefix")
@@ -596,6 +599,7 @@ fn ordinary_with_calls(c: &mut Checks) {
 fn copied_request_endpoint(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let (source, reader) = pair(&mut a, 1, 0);
+    let mut sibling = a.sibling();
     a.write(DATA, b"xy");
     a.write(TRANSFERS, &copying(source, WRITE).encode());
     let record = CallRequest {
@@ -605,7 +609,7 @@ fn copied_request_endpoint(c: &mut Checks) {
     let input = args(&mut a, left, (record, FOREVER));
     a.post(syscall::CHANNEL_CALL, input);
     park(&a, Block::Message { deadline: FOREVER });
-    crate::syscall::close_handle(process_id(&a), raw(source)).expect("close original writer");
+    close_by(&mut sibling, source);
     let (wire, grants, _) = receive(&mut b, right, 32, 1).expect("request copied a writer");
     c.check("a copied request endpoint survives closing its source")
         .equals(send(&mut b, handle(grants[0].handle), b"x", &[]), Ok(0));
@@ -815,6 +819,7 @@ fn arrival_releases_entry(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let (mut next, _) = current(&[]);
     let (transit, inbox) = connect(&mut a, &mut next);
+    let mut sibling = a.sibling();
     for _ in 0..15 {
         abandoned((&mut a, left), (&mut b, right));
     }
@@ -827,7 +832,7 @@ fn arrival_releases_entry(c: &mut Checks) {
         .equals(entry_count(&a, left), 16);
     send(&mut b, right, &wire, &[]).expect("reply to first caller");
     park(&a, Block::Page);
-    move_from_waiter(&mut a, (left, transit));
+    move_by(&mut sibling, &mut a, (left, transit));
     let (_, moved, _) = receive(&mut next, inbox, 0, 1).expect("move caller end");
     let left = handle(moved[0].handle);
     post(&mut next, left, FOREVER);
@@ -842,20 +847,23 @@ fn arrival_releases_entry(c: &mut Checks) {
 }
 
 fn reply_before_park(c: &mut Checks) {
-    let (mut a, left, mut b, right) = fixture();
-    b.write(DATA, &[0, 128]);
-    let responder = process_id(&b);
-    // The request record and commit consume two hooks. The third is
-    // between checking for the reply and blocking for it.
-    super::hooks::arm(3, move || {
-        crate::syscall::send_as(responder, [raw(right), DATA, 2, 0, 0])
-            .expect("reply between registration and park");
-    });
-    post(&mut a, left, FOREVER);
-    c.check("reply wake between registration and park is kept")
-        .equals(complete(&mut a), Ok(0));
-    c.check("the early reply leaves the original request queued")
-        .equals(request(&mut b, right), [0, 128].to_vec());
+    // The request record and the commit use two hooks. The third one is between
+    // the look for the reply and the park.
+    for (round, name) in [
+        (2, "a reply directly after the commit is kept"),
+        (3, "reply wake between registration and park is kept"),
+    ] {
+        let (mut a, left, mut b, right) = fixture();
+        b.write(DATA, &[0, 128]);
+        let responder = process_id(&b);
+        super::hooks::arm(round, move || {
+            crate::syscall::send_as(responder, [raw(right), DATA, 2, 0, 0]).expect("early reply");
+        });
+        post(&mut a, left, FOREVER);
+        c.check(name).equals(complete(&mut a), Ok(0));
+        c.check("the early reply leaves the original request queued")
+            .equals(request(&mut b, right), [0, 128].to_vec());
+    }
 }
 
 fn deadlines(c: &mut Checks) {
@@ -974,6 +982,23 @@ fn lost_peer(c: &mut Checks) {
         .equals(complete(&mut a), Err(AxiomError::PeerClosed));
 }
 
+/// Another thread of the process moves `end` into `transit`.
+fn move_by(sibling: &mut Sibling, a: &mut Proxy, (end, transit): (Handle, Handle)) {
+    a.write(TRANSFERS, &moving(end, ALL).encode());
+    let args = [raw(transit), DATA, 0, TRANSFERS, 1];
+    sibling
+        .call(syscall::CHANNEL_SEND, args)
+        .expect("move by another thread");
+}
+
+/// Another thread of the process closes `handle`.
+fn close_by(sibling: &mut Sibling, handle: Handle) {
+    sibling
+        .call(syscall::CLOSE, [raw(handle), 0, 0, 0, 0])
+        .expect("close by another thread");
+}
+
+/// The same without a turn, so the waiting call has not run since.
 fn move_from_waiter(a: &mut Proxy, (end, transit): (Handle, Handle)) {
     a.write(TRANSFERS, &moving(end, ALL).encode());
     crate::syscall::send_as(process_id(a), [raw(transit), DATA, 0, TRANSFERS, 1])
@@ -982,18 +1007,20 @@ fn move_from_waiter(a: &mut Proxy, (end, transit): (Handle, Handle)) {
 
 fn lost_caller_handle(c: &mut Checks) {
     let (mut a, left, _b, _right) = fixture();
+    let mut sibling = a.sibling();
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
-    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close as sibling");
+    close_by(&mut sibling, left);
     c.check("closing the caller handle wakes the call")
         .equals(complete(&mut a), Err(UNKNOWN));
 
     let (mut a, left, mut b, right) = fixture();
     let (transit, inbox) = pair(&mut a, 1, 1);
+    let mut sibling = a.sibling();
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
-    move_from_waiter(&mut a, (left, transit));
+    move_by(&mut sibling, &mut a, (left, transit));
     c.check("moving the caller handle wakes the call")
         .equals(complete(&mut a), Err(UNKNOWN));
     let (_, received, _) = receive(&mut a, inbox, 0, 1).expect("receive moved caller endpoint");
@@ -1088,13 +1115,14 @@ fn delivery(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let space = a.space();
     let (transit, inbox) = pair(&mut a, 1, 1);
+    let mut sibling = a.sibling();
     space.change(OUTPUT, PageChange::Leave);
     post(&mut a, left, FOREVER);
     park(&a, Block::Message { deadline: FOREVER });
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[]).expect("reply");
     park(&a, Block::Page);
-    move_from_waiter(&mut a, (left, transit));
+    move_by(&mut sibling, &mut a, (left, transit));
     let sender = process_id(&b);
     let label = objects::with_objects(|arena, _| {
         arena
@@ -1115,6 +1143,7 @@ fn delivery(c: &mut Checks) {
     receive(&mut a, inbox, 0, 1).expect("receive moved reader");
 
     let (mut a, left, mut b, right) = fixture();
+    let mut sibling = a.sibling();
     let space = a.space();
     space.change(OUTPUT, PageChange::Leave);
     post(&mut a, left, FOREVER);
@@ -1122,7 +1151,7 @@ fn delivery(c: &mut Checks) {
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[]).expect("reply");
     park(&a, Block::Page);
-    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close after arrival");
+    close_by(&mut sibling, left);
     space.change(OUTPUT, PageChange::Arrive);
     c.check("closing the caller's handle after arrival preserves the reply")
         .equals(complete(&mut a), Ok(0));
@@ -1161,6 +1190,19 @@ fn delivery(c: &mut Checks) {
     }
 }
 
+/// In how many places the endpoint behind `handle` is queued, and how many
+/// endpoints its own queue and reply hold.
+fn graph(p: &Proxy, handle: Handle) -> (u16, u16) {
+    let process = process_id(p);
+    objects::with_objects(|arena, _| {
+        let process = arena.get(process).expect("process");
+        let handles = &process.as_process().expect("proxy").handles;
+        let (_, _, end) = handles.resolve(handle).expect("channel");
+        let end = ipc::endpoint(arena, end).expect("endpoint");
+        (end.queued_in(), end.holds())
+    })
+}
+
 fn delivery_endpoint_counts(c: &mut Checks) {
     let (mut a, left, mut b, right) = fixture();
     let (towards, carried) = pair(&mut b, 1, 1);
@@ -1173,6 +1215,7 @@ fn delivery_endpoint_counts(c: &mut Checks) {
     let (_, grants, _) = receive(&mut b, inbox, 0, 1).expect("get caller writer");
     let caller_writer = handle(grants[0].handle);
     let (stash, held) = pair(&mut b, 1, 1);
+    let mut sibling = a.sibling();
     let record = CallRequest {
         reply_count: 1,
         ..shape()
@@ -1186,9 +1229,18 @@ fn delivery_endpoint_counts(c: &mut Checks) {
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[moving(spare, WRITE)]).expect("reply with endpoint");
     park(&a, Block::Page);
-    // The queue goes with the reader. The reply that waits does not.
-    send(&mut b, right, b"ordinary", &[]).expect("queue a message");
-    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller reader");
+    // The queue goes with the reader. The reply that waits does not. The message
+    // has an endpoint of its own, so each count has one source.
+    let (plain, _) = pair(&mut b, 1, 0);
+    send(&mut b, right, b"ordinary", &[copying(plain, WRITE)]).expect("queue a message");
+    let counts = |b: &Proxy| {
+        let [message, reply, caller] = [plain, carried, caller_writer].map(|end| graph(b, end));
+        (message.0, reply.0, caller.1)
+    };
+    let before = counts(&b);
+    close_by(&mut sibling, left);
+    c.check("closing the caller reader drops the queued message and not the reply")
+        .equals((before, counts(&b)), ((1, 1, 2), (0, 1, 1)));
 
     c.check("closing the caller reader preserves the arrived reply's held count")
         .equals(
@@ -1215,6 +1267,7 @@ fn delivery_endpoint_counts(c: &mut Checks) {
 
     // Arrival followed by a successful copy must clear the same graph counts.
     let (mut a, left, mut b, right) = fixture();
+    let mut sibling = a.sibling();
     let (towards, carried) = pair(&mut b, 1, 1);
     let (_, nested) = pair(&mut b, 1, 1);
     a.write(DATA, b"xy");
@@ -1226,7 +1279,7 @@ fn delivery_endpoint_counts(c: &mut Checks) {
     let wire = request(&mut b, right);
     send(&mut b, right, &wire, &[copying(carried, WRITE)]).expect("reply with endpoint");
     park(&a, Block::Page);
-    crate::syscall::close_handle(process_id(&a), raw(left)).expect("close caller reader");
+    close_by(&mut sibling, left);
     space.change(OUTPUT, PageChange::Arrive);
     c.check("after caller close, delivery releases the endpoint's queued count")
         .equals(

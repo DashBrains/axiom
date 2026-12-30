@@ -27,7 +27,7 @@ use object_arena::ObjectId;
 use spin::Mutex;
 
 use super::{
-    HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released,
+    HandleRef, Object, ObjectArena, PROCESS_HANDLES, Process, ProcessState, Released, arena_error,
     drop_reference, release_in, release_object, with_objects,
 };
 use crate::ipc::{self, Endpoint};
@@ -204,6 +204,7 @@ fn remove(arena: &mut ObjectArena, id: ObjectId) {
     let Ok(Some(Object::Process(gone))) = arena.release(id) else {
         panic!("the reaper does not have the last reference to a process (O7)");
     };
+    let [gone] = gone.as_ref();
     scheduler::wake(gone.waiters);
 
     if let Some(dropper) = gone.teardown.dropped_by {
@@ -286,8 +287,12 @@ fn dequeue(arena: &mut ObjectArena) {
 
 /// A process that a thread, a link, or the list still names.
 fn process(arena: &mut ObjectArena, id: ObjectId) -> &mut Process {
-    match arena.get_mut(id) {
-        Ok(Object::Process(process)) => process,
-        _ => panic!("a process that is still in use is gone (O7)"),
-    }
+    let Ok(process) = arena
+        .get_mut(id)
+        .map_err(arena_error)
+        .and_then(Object::as_process_mut)
+    else {
+        panic!("a process that is still in use is gone (O7)");
+    };
+    process
 }

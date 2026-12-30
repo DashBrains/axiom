@@ -7,10 +7,13 @@
 //!
 //! An allocation fails if the kernel has no memory, no object, or no
 //! addresses left, or if the program has too few free handle slots: two for the
-//! first memory, one of which the heap keeps, and one while it grows later. Then
+//! first memory, one of which the runtime keeps, and one while it grows later. Then
 //! `Vec::try_reserve` and the like report it, and the program can go on. The
 //! other allocating functions panic, which ends the program with
 //! [`PANIC_STATUS`](crate::PANIC_STATUS).
+//!
+//! All threads of a program share the heap. A lock lets one in at a time, and the
+//! others give up their turns meanwhile.
 
 #![expect(
     clippy::too_many_arguments,
@@ -23,31 +26,14 @@ use core::ptr::{self, NonNull};
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Rights};
 use program_heap::{Memory, ProgramHeap};
-use spin::Mutex;
+use spin::mutex::Mutex;
 
 use crate::memory::{self, AddressSpace, Afterward};
+use crate::threads::Yield;
 use crate::{close_quietly, raw, word};
 
 /// Memory objects that only their mapping keeps alive.
-struct Objects {
-    /// Opened for the first segment, and kept from then on, so that giving a
-    /// segment back never needs a free handle slot.
-    space: Option<AddressSpace>,
-}
-
-impl Objects {
-    fn map_new(&mut self, length: usize) -> Result<NonNull<u8>, AxiomError> {
-        if let Some(space) = &self.space {
-            return map_object(space, length);
-        }
-
-        // Without a segment, the program gets its handle slot back.
-        let space = AddressSpace::own()?;
-        let start = map_object(&space, length)?;
-        self.space = Some(space);
-        Ok(start)
-    }
-}
+struct Objects;
 
 /// Maps a new object of `length` bytes. This needs a free handle slot for the
 /// time of the call.
@@ -72,25 +58,24 @@ fn map_object(space: &AddressSpace, length: usize) -> Result<NonNull<u8>, AxiomE
 // them, and the compiler knows no other object there.
 unsafe impl Memory for Objects {
     fn map(&mut self, length: usize) -> Option<NonNull<u8>> {
-        self.map_new(length).ok()
+        memory::with_own_space(|space| map_object(space, length)).ok()
     }
 
     unsafe fn unmap(&mut self, start: NonNull<u8>, length: usize) -> bool {
-        let Some(space) = &self.space else {
-            return false;
-        };
-
         let start = word(start.as_ptr().expose_provenance());
-        // SAFETY: the caller promises that the range is one mapping of `map`,
-        // and that nothing uses it any more.
-        unsafe { space.unmap(start, word(length), Afterward::Free) }.is_ok()
+        memory::with_own_space(|space| {
+            // SAFETY: the caller promises that the range is one mapping of `map`,
+            // and that nothing uses it any more.
+            unsafe { space.unmap(start, word(length), Afterward::Free) }
+        })
+        .is_ok()
     }
 }
 
-struct GlobalHeap(Mutex<ProgramHeap<Objects>>);
+struct GlobalHeap(Mutex<ProgramHeap<Objects>, Yield>);
 
 #[global_allocator]
-static HEAP: GlobalHeap = GlobalHeap(Mutex::new(ProgramHeap::new(Objects { space: None })));
+static HEAP: GlobalHeap = GlobalHeap(Mutex::new(ProgramHeap::new(Objects)));
 
 // SAFETY: `ProgramHeap` hands out memory of its own segments that fits the
 // layout and overlaps nothing in use, and the lock lets one thread in at a

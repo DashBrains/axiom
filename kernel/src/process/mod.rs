@@ -1,12 +1,14 @@
 //! User processes: `spawn`, `wait`, and `close`, with the kernel or a user
 //! process as parent.
 //!
-//! A process owns one address space, one thread, and a private handle table
-//! that holds only what its parent delegated into it. A user parent reaches
+//! A process owns one address space, its threads, and a private handle table
+//! that starts with what its parent delegated into it. A user parent reaches
 //! this through the `spawn` and `wait` syscalls (`syscall::process`); the
 //! handle it gets back holds only READ and cannot be passed on, so closing
-//! it (or the parent's destruction) kills the child. `start` hands its thread
-//! to the scheduler. `try_wait` looks for the end without blocking, for kernel
+//! it (or the parent's destruction) kills the child. `start` hands its first
+//! thread to the scheduler, and the program can make more ([`create_thread`]).
+//! The threads of a process are equal: the first one can leave before the
+//! others. `try_wait` looks for the end without blocking, for kernel
 //! tasks that must stay responsive; `wait` lets user threads run until the
 //! child ends.
 //!
@@ -28,6 +30,7 @@ use object_arena::{Arena, ObjectId};
 use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
+use crate::ipc::calls::allocate_one;
 use crate::objects::address_space::{self, AddressSpace, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
@@ -272,6 +275,8 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         };
 
         let mut handles = ProcessHandles::new();
+        // Four granted handles, then the program's argument bytes and their
+        // length.
         let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
         for (&grant, register) in grants.iter().zip(registers.iter_mut()) {
             let handle = registration.delegate(grant, &mut handles)?;
@@ -279,19 +284,28 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
         }
 
         let thread = registration.insert(Object::Thread(Thread {
-            entry,
-            stack_top: args_address,
-            args: registers,
+            process: ObjectId::from_raw(0),
+            first_entry: Some(UserEntry {
+                instruction_pointer: entry,
+                stack_pointer: args_address,
+                args: registers,
+                thread_pointer: 0,
+            }),
             slot,
             state: ThreadLife::Created,
             label: thread_label,
+            waiters: ThreadSet::EMPTY,
             call: None,
         }))?;
+        let mut threads = [None; PROCESS_THREADS];
+        if let Some(first) = threads.first_mut() {
+            *first = Some(thread);
+        }
 
-        let process = Object::Process(Process {
+        let process = allocate_one(Process {
             handles,
             address_space: Some(space),
-            threads: [Some(thread); PROCESS_THREADS],
+            threads,
             state: ProcessState::Ready,
             version: image.version(),
             label: process_label,
@@ -299,11 +313,17 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             reads_console: false,
             end_reported: false,
             teardown: Teardown::default(),
-        });
-        let process = registration.arena.insert(process).map_err(arena_error)?;
+        })?;
+        let process = registration
+            .arena
+            .insert(Object::Process(process))
+            .map_err(arena_error)?;
         // The process owns them now. Nothing after this can fail.
         partial.space = None;
         partial.kernel_stack = None;
+        if let Ok(thread) = thread_mut(registration.arena, thread) {
+            thread.process = process;
+        }
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
         {
             *LAST_CREATED.lock() = Some((process, registers));
@@ -459,11 +479,78 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
         .ok_or(AxiomError::InvalidHandle)
 }
 
+/// Creates a thread in the process `id`, for `thread_create`. It belongs to the
+/// process, which holds its only reference. The caller gives out a handle, and
+/// stops the thread again ([`stop_created`]) if it cannot.
+///
+/// # Errors
+///
+/// `OutOfMemory` if the process has all the threads it can have, or if no thread
+/// slot or object is free.
+pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
+    let place = process_ref(arena, id)?
+        .threads
+        .iter()
+        .position(Option::is_none)
+        .ok_or(AxiomError::OutOfMemory)?;
+
+    let slot = usermode::allocate_kernel_stack()?;
+    let inserted = new_label().and_then(|label| {
+        let thread = Object::Thread(Thread {
+            process: id,
+            first_entry: None,
+            slot,
+            state: ThreadLife::Created,
+            label,
+            waiters: ThreadSet::EMPTY,
+            call: None,
+        });
+        arena.insert(thread).map_err(arena_error)
+    });
+    let thread = inserted.inspect_err(|_| usermode::free_kernel_stack(slot))?;
+
+    if let Some(entry) = process_mut(arena, id)?.threads.get_mut(place) {
+        *entry = Some(thread);
+    }
+    Ok(thread)
+}
+
+/// Stops a thread that was not started. It leaves its process, and its slot is
+/// free.
+pub(crate) fn stop_created(arena: &mut ObjectArena, id: ObjectId, thread: ObjectId) {
+    if let Ok(thread) = thread_ref(arena, thread) {
+        usermode::free_kernel_stack(thread.slot);
+    }
+    forget_thread(arena, id, (thread, ThreadEnd::WithProcess));
+}
+
+/// Stops the object `id` if it is a created thread whose last handle closes in
+/// this hold, because nobody can start it any more. Then only two references are
+/// left: that of the handle and that of the process.
+///
+/// The first thread of a process that was not started is not meant. It has no
+/// handle in a program, and the process starts it.
+pub(crate) fn stop_if_last_handle(arena: &mut ObjectArena, id: ObjectId) {
+    let Ok(thread) = thread_ref(arena, id) else {
+        return;
+    };
+    let process = thread.process;
+    if thread.state == ThreadLife::Created
+        && thread.first_entry.is_none()
+        && arena.references(id) == Ok(2)
+    {
+        stop_created(arena, process, id);
+    }
+}
+
 /// The slots of the live threads of the process `id`.
 pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
     let mut live = ThreadSet::EMPTY;
-    let threads = process_ref(arena, id).map(|process| process.threads);
-    for thread in threads.into_iter().flatten().flatten() {
+    let Ok(process) = process_ref(arena, id) else {
+        return live;
+    };
+
+    for &thread in process.threads.iter().flatten() {
         if let Ok(thread) = thread_ref(arena, thread)
             && thread.state == ThreadLife::Live
         {
@@ -526,25 +613,32 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
         process.state = reason;
     }
 
-    for thread in process.threads.into_iter().flatten() {
+    // By place, because a thread that stops leaves the list, and a copy of it is
+    // large for a kernel stack.
+    for place in 0..PROCESS_THREADS {
+        let Some(thread) = thread_at(arena, id, place) else {
+            continue;
+        };
         let Ok(Thread { state, slot, .. }) = thread_ref(arena, thread) else {
             continue;
         };
-        let slot = *slot;
         match state {
-            ThreadLife::Created => {
-                usermode::free_kernel_stack(slot);
-                forget_thread(arena, id, (thread, ThreadEnd::WithProcess));
-            }
-            ThreadLife::Live => scheduler::mark(slot, ThreadEnd::WithProcess),
+            ThreadLife::Created => stop_created(arena, id, thread),
+            ThreadLife::Live => scheduler::mark(*slot, ThreadEnd::WithProcess),
             ThreadLife::Stopped(_) => {}
         }
     }
 }
 
-/// Takes a thread that has stopped, or never started, off the process `id`, and
-/// stores how it ended. Its slot is free already. It holds nothing, so its
-/// reference goes in this hold.
+/// The thread at `place` in the list of the process `id`.
+fn thread_at(arena: &ObjectArena, id: ObjectId, place: usize) -> Option<ObjectId> {
+    let process = process_ref(arena, id).ok()?;
+    *process.threads.get(place)?
+}
+
+/// Takes a thread that has stopped, or never started, off the process `id`,
+/// stores how it ended, and wakes those who wait for that. Its slot is free
+/// already. It holds nothing, so its reference goes in this hold.
 pub(crate) fn forget_thread(
     arena: &mut ObjectArena,
     id: ObjectId,
@@ -553,6 +647,7 @@ pub(crate) fn forget_thread(
     if let Ok(thread) = thread_mut(arena, thread) {
         assert!(thread.call.is_none(), "a thread stopped inside a call");
         thread.state = ThreadLife::Stopped(end);
+        scheduler::wake(core::mem::take(&mut thread.waiters));
     }
     if let Ok(process) = process_mut(arena, id)
         && let Some(entry) = process
@@ -563,6 +658,12 @@ pub(crate) fn forget_thread(
         *entry = None;
         drop_reference(arena, thread);
     }
+}
+
+/// `thread_exit`: ends the running thread with `code`, on its way back to user
+/// mode. The reaper ends the process if no other thread is live then.
+pub(crate) fn exit_thread(code: u64) {
+    scheduler::mark(scheduler::current_slot(), ThreadEnd::Exited(code));
 }
 
 /// `exit`: ends the running process with `code`. Its threads, the caller too,
@@ -682,41 +783,61 @@ pub(crate) fn start_owned(process: Handle) -> Result<Handle, LoadError> {
 }
 
 /// `start` under the `OBJECTS` lock; the scheduler lock is taken inside it
-/// and never switches (S2). From here on the thread holds a reference to its
-/// process.
+/// and never switches (S2).
 pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let process = process_ref(arena, id)?;
     if process.state != ProcessState::Ready {
         return Err(AxiomError::Busy);
     }
-    let [Some(first)] = process.threads else {
-        return Err(AxiomError::Busy);
-    };
+    let first = process.threads.first().copied().flatten();
+    let first = first.ok_or(AxiomError::Busy)?;
+    let entry = thread_ref(arena, first)?
+        .first_entry
+        .ok_or(AxiomError::Busy)?;
 
-    let root = address_space(arena, id)?.root();
-    let thread = thread_ref(arena, first)?;
-    let entry = UserEntry {
-        instruction_pointer: thread.entry,
-        stack_pointer: thread.stack_top,
-        args: thread.args,
-    };
-    let slot = thread.slot;
+    start_thread(arena, first, &entry)?;
+    process_mut(arena, id)?.state = ProcessState::Running;
+    Ok(())
+}
 
-    arena.retain(id).map_err(arena_error)?;
+/// Makes the thread `id` runnable at `entry`. From here on it holds a reference
+/// to its process.
+///
+/// # Errors
+///
+/// `AlreadyExists` if the thread is live, and `NotFound` if it has stopped.
+pub(crate) fn start_thread(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    entry: &UserEntry,
+) -> Result<(), AxiomError> {
+    let &Thread {
+        process,
+        slot,
+        state,
+        ..
+    } = thread_ref(arena, id)?;
+    match state {
+        ThreadLife::Created => {}
+        ThreadLife::Live => return Err(AxiomError::AlreadyExists),
+        ThreadLife::Stopped(_) => return Err(AxiomError::NotFound),
+    }
+    let root = address_space(arena, process)?.root();
+
+    arena.retain(process).map_err(arena_error)?;
     let started = scheduler::start(NewThread {
         slot,
-        process: id,
-        thread: first,
+        process,
+        thread: id,
         root,
-        entry: &entry,
+        entry,
     });
     if let Err(error) = started {
-        drop_reference(arena, id);
+        drop_reference(arena, process);
         return Err(error);
     }
 
-    thread_mut(arena, first)?.state = ThreadLife::Live;
-    process_mut(arena, id)?.state = ProcessState::Running;
+    thread_mut(arena, id)?.state = ThreadLife::Live;
     Ok(())
 }
 
@@ -805,6 +926,27 @@ fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomErro
         .ok_or(AxiomError::NotFound)
 }
 
+/// The scheduler slot of the thread behind `thread` in the process's own table.
+#[cfg(feature = "proxy-siblings")]
+pub(crate) fn slot_behind(process: Handle, thread: Handle) -> Result<usize, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| {
+        let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;
+        Ok(thread_ref(arena, thread)?.slot)
+    })
+}
+
+/// How the thread behind `thread` in the process's own table ended.
+#[cfg(feature = "test-threads")]
+pub(crate) fn end_behind(process: Handle, thread: Handle) -> Result<Option<ThreadEnd>, AxiomError> {
+    with_process(process, Rights::READ, |arena, _, id| {
+        let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;
+        Ok(match thread_ref(arena, thread)?.state {
+            ThreadLife::Created | ThreadLife::Live => None,
+            ThreadLife::Stopped(end) => Some(end),
+        })
+    })
+}
+
 /// Processes whose end no `wait` has reported (test kernels).
 #[cfg(feature = "test-user-copy")]
 pub(crate) fn unreported_ends() -> usize {
@@ -864,8 +1006,9 @@ pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(
 
         let thread = first_thread(arena, id)?;
         let thread = thread_mut(arena, thread)?;
-        thread.entry = entry;
-        thread.args = [a0, a1, a2, a3, 0, 0];
+        let first = thread.first_entry.as_mut().ok_or(AxiomError::Busy)?;
+        first.instruction_pointer = entry;
+        first.args = [a0, a1, a2, a3, 0, 0];
         Ok(())
     })
 }

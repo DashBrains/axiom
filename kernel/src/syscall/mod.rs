@@ -1,17 +1,18 @@
 //! System calls: the dispatcher and the helpers every syscall
 //! shares (U6, U7).
 //!
-//! The scheduler records the running process here on every switch. Syscalls
-//! run on the thread's own kernel stack and are never preempted (S1).
-//! `read`, `sleep`, `wait`, `receive`, `wait_any`, `channel_wait`, and
-//! `channel_call` can block. A call with a buffer can also wait for an absent page. A
-//! thread releases its locks before it waits or gives up the CPU (S2).
+//! The scheduler records the running process here on every switch. Syscalls run
+//! on the thread's own kernel stack and are never preempted (S1). `read`,
+//! `sleep`, `wait`, `receive`, `wait_any`, `channel_wait`, `channel_call`, and
+//! `thread_wait` can block. A call with a buffer can also wait for an absent
+//! page. A thread releases its locks before it waits or gives up the CPU (S2).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
 
+use crate::arch::user::THREAD_SET_POINTER;
 use crate::devices::{self, entropy};
 use crate::objects::wait::{self, CallError, Pause};
 use crate::objects::{self, ObjectArena, ProcessHandles};
@@ -27,6 +28,7 @@ mod message_call;
 mod messages;
 mod net;
 mod process;
+mod threads;
 mod user_memory;
 
 /// Closes a handle as another thread of `process` would (the copy tests).
@@ -148,6 +150,18 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::CHANNEL_RECEIVE => messages::receive(process, args),
         syscall::HANDLE_INFO => messages::handle_info(process, arg0, arg1),
         syscall::CHANNEL_CALL => message_call::call(process, [arg0, arg1, arg2]),
+        syscall::THREAD_SELF => Ok(threads::own(process)?),
+        syscall::THREAD_CREATE => Ok(threads::create(process, arg0, arg1)?),
+        syscall::THREAD_START => threads::start(process, arg0, arg1),
+        syscall::THREAD_EXIT => {
+            crate::process::exit_thread(arg0);
+            Err(CallError::Ended)
+        }
+        syscall::THREAD_WAIT => threads::wait(process, arg0, arg1, arg2),
+        THREAD_SET_POINTER => {
+            scheduler::set_thread_pointer(arg0)?;
+            Ok(0)
+        }
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }
