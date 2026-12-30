@@ -4,6 +4,11 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
+#[cfg(feature = "thread-hooks")]
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "thread-hooks")]
+use abi::Rights;
 use abi::memory::Permissions;
 use abi::user;
 use alloc::boxed::Box;
@@ -15,7 +20,19 @@ use crate::arch::paging::{PageChange, UserAddress};
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, Change, Refused};
 use crate::objects::{self, with_objects};
+#[cfg(feature = "thread-hooks")]
+use crate::objects::{Object, ProcessState};
+#[cfg(feature = "thread-hooks")]
+use crate::process::{self, UserReturn};
+#[cfg(feature = "thread-hooks")]
+use crate::scheduler::clock;
 use crate::scheduler::{self, Block, ThreadState};
+#[cfg(feature = "thread-hooks")]
+use crate::tests::proxy::Proxy;
+
+/// Ticks to give the user threads before a check fails.
+#[cfg(feature = "thread-hooks")]
+pub(super) const PATIENCE_TICKS: u64 = 2_000;
 
 /// An action for [`after_round`] to run.
 struct Hook {
@@ -48,6 +65,30 @@ pub(crate) fn after_round() {
     }
 }
 
+/// Whether a change of a mapping stays between two of its groups.
+#[cfg(feature = "thread-hooks")]
+static ARE_CHANGES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Holds the changes that system calls make after their next group.
+#[cfg(feature = "test-last-close")]
+pub(super) fn hold_changes() {
+    ARE_CHANGES_HELD.store(true, Ordering::Relaxed);
+}
+
+/// Lets the held changes go on.
+#[cfg(feature = "test-last-close")]
+pub(super) fn release_changes() {
+    ARE_CHANGES_HELD.store(false, Ordering::Relaxed);
+}
+
+/// Called by a system call between two groups of a change, with no lock held.
+#[cfg(feature = "thread-hooks")]
+pub(crate) fn between_groups() {
+    while ARE_CHANGES_HELD.load(Ordering::Relaxed) {
+        scheduler::yield_now();
+    }
+}
+
 /// Called when the pages of a memory object go. That can free many frames, so
 /// it never happens under the object lock (O3).
 pub(crate) fn pages_dropped() {
@@ -75,10 +116,36 @@ impl Space {
         memory::change_user_page(self.address(page), change).expect("a mapped page");
         match change {
             PageChange::Arrive | PageChange::Protect => {
-                scheduler::wake_page_waiters(self.root);
+                self.wake();
             }
             PageChange::Leave | PageChange::Clean => {}
         }
+    }
+
+    /// Wakes the threads that wait in the address space, as a page that arrives
+    /// does.
+    pub(super) fn wake(self) {
+        with_objects(|arena, _| {
+            let space = arena.get_mut(self.id).expect("a live address space");
+            space
+                .as_address_space_mut()
+                .expect("an address space")
+                .wake();
+        });
+    }
+
+    /// Wakes them because no page can be supplied.
+    #[cfg(any(
+        feature = "test-user-copy",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
+    pub(super) fn refuse(self) {
+        with_objects(|arena, _| {
+            let space = arena.get_mut(self.id).expect("a live address space");
+            let space = space.as_address_space_mut().expect("an address space");
+            scheduler::refuse_page(core::mem::take(space.waiters()));
+        });
     }
 
     /// Unmaps the page at `page`.
@@ -110,6 +177,16 @@ impl Space {
         }))
     }
 
+    /// Whether a change that covers `address` is not finished.
+    #[cfg(feature = "thread-hooks")]
+    pub(super) fn is_changing(self, address: u64) -> bool {
+        with_objects(|arena, _| {
+            let space = arena.get(self.id).expect("a live address space");
+            let space = space.as_address_space().expect("an address space");
+            space.mappings().change_at(address).is_some()
+        })
+    }
+
     /// Maps a new page that starts with `bytes`.
     pub(super) fn map(self, page: u64, bytes: &[u8]) {
         let mut pages = Pages::new(1).expect("a page");
@@ -129,5 +206,117 @@ fn begun(result: Result<Change, Refused>) -> Change {
 
 /// Whether the thread in `slot` waits for a page.
 pub(super) fn is_waiting(slot: usize) -> bool {
-    matches!(scheduler::state(slot), ThreadState::Blocked(Block::Page))
+    matches!(
+        scheduler::state(slot),
+        ThreadState::Blocked(Block::Page | Block::PageUntil(_))
+    )
+}
+
+/// Gives every user thread that can run a turn, and the reaper none.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn turn() {
+    scheduler::yield_now();
+}
+
+/// Gives turns, and none to the reaper, until `done` holds. `false` if that
+/// takes too long.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
+    let end = clock::ticks() + PATIENCE_TICKS;
+    while !done() {
+        if clock::ticks() > end {
+            return false;
+        }
+        turn();
+    }
+    true
+}
+
+/// Ends a process as the `exit` of another of its threads would.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn exit_beside(id: ObjectId, code: u64) {
+    with_objects(|arena, _| {
+        let reason = ProcessState::Finished(UserReturn::Exited(code));
+        process::end(arena, id, reason);
+    });
+}
+
+/// Drops a handle of a process as a call of its own does, without the wait.
+#[cfg(feature = "test-last-close")]
+pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
+    let released = with_objects(|arena, _| {
+        process::with_handles_taken(arena, id, |arena, handles| {
+            objects::close_handle(arena, handles, handle, Some(id))
+        })
+    });
+    released.expect("a live handle").finish();
+}
+
+/// Drops a handle of the kernel, without the wait for a process that goes with
+/// it.
+#[cfg(feature = "test-last-close")]
+pub(super) fn drop_kernel_handle(handle: abi::Handle) {
+    let released = with_objects(|arena, kernel| objects::close_handle(arena, kernel, handle, None));
+    released.expect("a live handle").finish();
+}
+
+/// Whether the thread in `slot` has stopped, and the reaper has not seen it.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn has_stopped(slot: usize) -> bool {
+    matches!(scheduler::state(slot), ThreadState::Stopped(_))
+}
+
+/// How many registrations there are at all objects.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn registrations() -> u32 {
+    with_objects(|arena, _| {
+        arena
+            .iter()
+            .map(|(_, object)| match object {
+                Object::Channel(endpoint) => endpoint.waiting(),
+                Object::AddressSpace(space) => space.waiting(),
+                Object::Process(process) => process.waiters.len(),
+                Object::Console
+                | Object::KernelTask
+                | Object::Heap
+                | Object::Thread(_)
+                | Object::Memory(_)
+                | Object::File(_)
+                | Object::Directory(_)
+                | Object::NetDevice => 0,
+            })
+            .sum()
+    })
+}
+
+/// Runs a program from a file once. That builds the page tables that every
+/// address space shares, and lets the file system take the room it keeps.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn warm_up() {
+    let root = objects::boot_handles().expect("boot handles").root;
+    let read = u64::from(Rights::READ.bits());
+    let (mut p, handles) = Proxy::new(&[(root, Rights::READ)]);
+    let root = *handles.first().expect("one handle");
+    let file = p.open(root, "bin/hello", read).expect("open");
+    let child = p.spawn(file, &[], b"").expect("spawn");
+    p.wait(child).expect("wait");
+}
+
+/// Everything a process can hold, and the heap.
+#[cfg(feature = "thread-hooks")]
+pub(super) fn resources() -> (super::Counts, usize) {
+    let heap = memory::stats().expect("memory stats").heap_used;
+    (super::counts(), heap)
+}
+
+/// How many threads are registered in the address spaces.
+#[cfg(feature = "test-user-copy")]
+pub(super) fn page_waits() -> usize {
+    with_objects(|arena, _| {
+        arena
+            .iter()
+            .filter_map(|(_, object)| object.as_address_space().ok())
+            .map(|space| space.waiting() as usize)
+            .sum()
+    })
 }

@@ -90,6 +90,8 @@ pub(super) fn run() {
 struct Running {
     context: UserContext,
     root: u64,
+    /// Kept, because the program leaves its slot when it ends.
+    slot: usize,
 }
 
 impl Running {
@@ -125,11 +127,16 @@ impl Running {
             .expect("start");
 
         let root = context.root().expect("root");
-        Self { context, root }
+        let slot = context.slot().expect("slot");
+        Self {
+            context,
+            root,
+            slot,
+        }
     }
 
     fn slot(&self) -> usize {
-        self.context.slot().expect("slot")
+        self.slot
     }
 
     fn rounds(&self) -> u64 {

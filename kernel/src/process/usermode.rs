@@ -4,8 +4,6 @@
 //! Processes are created by `process::create`, and their threads run under
 //! the scheduler on their own kernel stacks; syscalls are in `syscall`.
 
-use core::sync::atomic::{AtomicU8, Ordering};
-
 use abi::memory::Permissions;
 #[cfg(feature = "qemu-test")]
 use abi::version::Version;
@@ -15,6 +13,7 @@ use abi::{Handle, Rights};
 #[cfg(feature = "qemu-test")]
 use handle_table::Access;
 use object_arena::ObjectId;
+use spin::Mutex;
 
 use crate::arch::paging::KERNEL_MANAGED_START;
 #[cfg(feature = "qemu-test")]
@@ -31,6 +30,7 @@ use crate::objects::address_space;
 use crate::process::UserReturn;
 #[cfg(feature = "qemu-test")]
 use crate::process::{self, ProgramImage, loader::LoadError};
+use crate::scheduler::ThreadSet;
 
 /// Where the embedded test-program image is mapped (read + execute).
 #[cfg(feature = "qemu-test")]
@@ -51,8 +51,9 @@ const KERNEL_STACK_PAGES: u64 = 4;
 /// Threads that can exist at once (one kernel stack each).
 pub(crate) const KERNEL_STACK_SLOTS: usize = 8;
 
-/// Bitmask of kernel stack slots in use.
-static KERNEL_STACKS_USED: AtomicU8 = AtomicU8::new(0);
+/// The kernel stack slots in use. The lock is taken alone or after `OBJECTS`,
+/// and nothing is taken after it.
+static KERNEL_STACKS_USED: Mutex<ThreadSet> = Mutex::new(ThreadSet::EMPTY);
 
 /// Prepares user execution: checks that the kernel's own table leaves the
 /// user window unused (U1), and maps the guarded kernel stack
@@ -80,35 +81,21 @@ pub(crate) fn kernel_stack_top(slot: usize) -> u64 {
 
 /// Reserves a kernel stack slot for a new thread.
 pub(crate) fn allocate_kernel_stack() -> Result<usize, AxiomError> {
-    let mut used = KERNEL_STACKS_USED.load(Ordering::Acquire);
-    loop {
-        let slot = (!used).trailing_zeros() as usize;
-        if slot >= KERNEL_STACK_SLOTS {
-            return Err(AxiomError::OutOfMemory);
-        }
-        match KERNEL_STACKS_USED.compare_exchange(
-            used,
-            used | (1 << slot),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Ok(slot),
-            Err(current) => used = current,
-        }
-    }
+    let mut used = KERNEL_STACKS_USED.lock();
+    let slot = used.first_missing().ok_or(AxiomError::OutOfMemory)?;
+    used.insert(slot);
+    Ok(slot)
 }
 
-/// Returns a kernel stack slot (its thread is destroyed).
+/// Returns a kernel stack slot. No thread runs on the stack.
 pub(crate) fn free_kernel_stack(slot: usize) {
-    if slot < KERNEL_STACK_SLOTS {
-        KERNEL_STACKS_USED.fetch_and(!(1 << slot), Ordering::AcqRel);
-    }
+    KERNEL_STACKS_USED.lock().remove(slot);
 }
 
 /// Kernel stack slots in use.
 #[cfg(feature = "qemu-test")]
 pub(crate) fn kernel_stacks_in_use() -> u32 {
-    KERNEL_STACKS_USED.load(Ordering::Acquire).count_ones()
+    KERNEL_STACKS_USED.lock().len()
 }
 
 /// Maps the user stack (read + write, no-execute) below `STACK_TOP` in the

@@ -8,25 +8,33 @@
 //!    the change needs, and mark the range. A refusal has no effect.
 //! 2. **Change the page tables**, at most [`CHANGE_GROUP`] entries in a hold.
 //!    Protect and unmap also make every CPU forget the old translations.
+//!    Protect first takes the lost access away in the whole range, and only then
+//!    gives the new one, so no part of the range is writable while another is
+//!    executable.
 //! 3. **Finish**: give back the objects of an unmapped range, remove the mark,
 //!    and wake the calls that wait for the range.
 //!
 //! The caller may give up the CPU between two holds. Until the mark is gone,
-//! every other call that touches the range waits. Everything a change needs is
-//! in the table and in the page tables. If the process ends in between, the
-//! teardown of the address space finds it there.
+//! every other call that touches the range waits. A change that has begun is
+//! always finished: the thread that runs it looks at its mark only afterward.
+//!
+//! A program can touch a page of a marked range. [`wait_for_change`] decides
+//! whether that fault is real.
 
 use abi::memory::Permissions;
 use abi::{AxiomError, user};
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
+use super::wait::{self, CallError, Event, Pause};
 use super::{
-    Object, ObjectArena, arena_error, drop_reference, insert_memory, release, with_objects,
+    Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
+    with_objects,
 };
 use crate::arch::paging::{UserMapping, UserPage, UserRange};
+use crate::console;
 use crate::memory::{self, MemoryError, Pages};
-use crate::{console, scheduler};
+use crate::scheduler::{self, Block, ThreadSet};
 
 /// Page-table entries that a change writes in one hold of the lock.
 pub(crate) const CHANGE_GROUP: u64 = 512;
@@ -41,6 +49,8 @@ const WINDOW: Span = match Span::new(user::WINDOW_START, user::WINDOW_END - user
 pub(crate) struct AddressSpace {
     root: u64,
     mappings: MappingTable<ObjectId>,
+    /// Threads that wait for a page, or for the end of a change.
+    waiters: ThreadSet,
 }
 
 impl AddressSpace {
@@ -50,6 +60,22 @@ impl AddressSpace {
 
     pub(crate) const fn mappings(&self) -> &MappingTable<ObjectId> {
         &self.mappings
+    }
+
+    pub(crate) const fn waiters(&mut self) -> &mut ThreadSet {
+        &mut self.waiters
+    }
+
+    /// How many threads are registered here.
+    #[cfg(any(feature = "test-user-copy", feature = "thread-hooks"))]
+    pub(crate) const fn waiting(&self) -> u32 {
+        self.waiters.len()
+    }
+
+    /// Wakes every thread that waits in this address space: a page arrived, or
+    /// a mapping changed.
+    pub(crate) fn wake(&mut self) {
+        scheduler::wake(core::mem::take(&mut self.waiters));
     }
 
     /// Frees the page tables, and then gives back the mapped objects. Holds no
@@ -64,8 +90,7 @@ impl AddressSpace {
         }
 
         for object in self.mappings.into_objects() {
-            // A memory object holds no other object, so this goes no deeper.
-            release(&[object]);
+            release_mapped(object);
         }
     }
 }
@@ -131,6 +156,7 @@ pub(crate) fn create() -> Result<ObjectId, AxiomError> {
     let space = AddressSpace {
         root,
         mappings: MappingTable::new(WINDOW),
+        waiters: ThreadSet::EMPTY,
     };
 
     with_objects(|arena, _| arena.insert(Object::AddressSpace(space)))
@@ -219,6 +245,7 @@ pub(crate) fn begin_map(
         space,
         span,
         done: 0,
+        pass: Pass::Give,
         kind: ChangeKind::Map { mapping, page },
     })
 }
@@ -259,6 +286,7 @@ pub(crate) fn begin_unmap(
         space,
         span,
         done: 0,
+        pass: Pass::Take,
         kind: ChangeKind::Unmap(afterward),
     })
 }
@@ -278,22 +306,28 @@ pub(crate) fn begin_protect(
 ) -> Result<Change, Refused> {
     let place_in = space_mut(arena, space)?;
     let split = place_in.mappings.check_protect(span, permissions)?;
-    let page = user_page(permissions);
-    if page.is_some() {
+    if user_page(permissions).is_some() {
         // A mapping that had no permissions may have no page tables yet.
         let root = place_in.root;
         memory::prepare_user_range(UserRange { root, span }).map_err(AxiomError::from)?;
     }
     retain_split(arena, split)?;
 
-    space_mut(arena, space)?
-        .mappings
-        .begin_protect(span, permissions)?;
+    let mappings = &mut space_mut(arena, space)?.mappings;
+    mappings.begin_protect(span, permissions)?;
+    let old = || {
+        mappings
+            .changing_mappings(span)
+            .map(|(_, mapping)| mapping.permissions)
+    };
+    let gives = old().any(|old| !old.contains(permissions));
+    let takes = old().any(|old| !permissions.contains(old));
     Ok(Change {
         space,
         span,
         done: 0,
-        kind: ChangeKind::Protect { permissions, page },
+        pass: if takes { Pass::Take } else { Pass::Give },
+        kind: ChangeKind::Protect { permissions, gives },
     })
 }
 
@@ -305,6 +339,11 @@ fn retain_split(arena: &mut ObjectArena, split: [Option<ObjectId>; 2]) -> Result
         arena.retain(object).map_err(arena_error)?;
     }
     Ok(())
+}
+
+/// The permissions in both sets. If both are mappable, so is the result.
+fn common(first: Permissions, second: Permissions) -> Permissions {
+    Permissions::from_bits(first.bits() & second.bits()).unwrap_or(Permissions::NONE)
 }
 
 /// How pages with `permissions`, which are mappable, are mapped. `None` if the
@@ -329,9 +368,19 @@ enum ChangeKind {
     },
     Protect {
         permissions: Permissions,
-        page: Option<UserPage>,
+        /// Some page gets access that it did not have.
+        gives: bool,
     },
     Unmap(Afterward),
+}
+
+/// What one pass over the range does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Takes the lost access away.
+    Take,
+    /// Gives the new access.
+    Give,
 }
 
 /// A prepared change of a marked range. The caller keeps the address space
@@ -341,7 +390,8 @@ enum ChangeKind {
 pub(crate) struct Change {
     space: ObjectId,
     span: Span,
-    /// Bytes from the start whose page-table entries have changed.
+    /// The pass that goes on, and the bytes from the start that it is done with.
+    pass: Pass,
     done: u64,
     kind: ChangeKind,
 }
@@ -351,7 +401,8 @@ impl Change {
         self.span
     }
 
-    /// Carries the change out. Runs `pause` between two holds of the lock.
+    /// Carries the change out. Runs `pause` between two holds of the lock. A
+    /// mark on the thread does not end it.
     ///
     /// # Errors
     ///
@@ -366,7 +417,7 @@ impl Change {
 
         if matches!(self.kind, ChangeKind::Unmap(_)) {
             while let Some(object) = self.take_object()? {
-                release(&[object]);
+                release_mapped(object);
             }
         }
 
@@ -379,14 +430,19 @@ impl Change {
                 }
                 ChangeKind::Unmap(afterward) => space.mappings.finish_unmap(self.span, afterward),
             }
-            scheduler::wake_page_waiters(space.root);
+            space.wake();
             Ok(())
         })
     }
 
     /// The pages whose entries change in the next hold.
     fn next_part(&self) -> Option<Span> {
-        if matches!(self.kind, ChangeKind::Map { page: None, .. }) {
+        let has_pass = match (self.kind, self.pass) {
+            (ChangeKind::Map { page, .. }, _) => page.is_some(),
+            (ChangeKind::Protect { gives, .. }, Pass::Give) => gives,
+            (ChangeKind::Protect { .. }, Pass::Take) | (ChangeKind::Unmap(_), _) => true,
+        };
+        if !has_pass {
             return None;
         }
 
@@ -420,12 +476,16 @@ impl Change {
                     }))
                 }
                 ChangeKind::Map { page: None, .. } => Ok(Ok(())),
-                ChangeKind::Protect { page, .. } => {
+                ChangeKind::Protect { permissions, .. } => {
                     let space = arena.get(self.space).map_err(arena_error)?;
                     let mappings = space.as_address_space()?.mappings();
                     for (span, mapping) in mappings.changing_mappings(part) {
-                        let range = UserRange { span, ..range };
-                        if let Err(error) = protect_part(arena, (range, page), &mapping)? {
+                        let part = ProtectPart {
+                            range: UserRange { span, ..range },
+                            pass: self.pass,
+                            permissions,
+                        };
+                        if let Err(error) = protect_part(arena, part, &mapping)? {
                             return Ok(Err(error));
                         }
                     }
@@ -439,6 +499,11 @@ impl Change {
         }
 
         self.done += part.length();
+        let is_protect = matches!(self.kind, ChangeKind::Protect { .. });
+        if is_protect && self.pass == Pass::Take && self.done == self.span.length() {
+            self.pass = Pass::Give;
+            self.done = 0;
+        }
         Ok(())
     }
 
@@ -451,32 +516,52 @@ impl Change {
     }
 }
 
-/// Changes the page-table entries of `range`, which shows `mapping` with its
-/// old permissions, so that they allow what `page` does.
+/// Pages of one mapping in one pass of a protect.
+struct ProtectPart {
+    range: UserRange,
+    pass: Pass,
+    /// What the change gives in the end.
+    permissions: Permissions,
+}
+
+/// Changes the page-table entries of `part`, which shows `mapping` with its old
+/// permissions. Between the two passes the pages allow what is in both the old
+/// and the new permissions.
 fn protect_part(
     arena: &ObjectArena,
-    (range, page): (UserRange, Option<UserPage>),
+    part: ProtectPart,
     mapping: &Mapping<ObjectId>,
 ) -> Result<Result<(), MemoryError>, AxiomError> {
-    let object = arena.get(mapping.object).map_err(arena_error)?;
-    let frames = object
-        .as_memory()?
-        .frames(mapping.offset, range.span.length())
-        .unwrap_or_default();
+    let ProtectPart {
+        range,
+        pass,
+        permissions,
+    } = part;
+    let old = mapping.permissions;
+    let kept = user_page(common(old, permissions));
+    if pass == Pass::Take {
+        return Ok(match (user_page(old), kept) {
+            (None, _) => Ok(()),
+            (Some(_), None) => memory::unmap_user_range(range),
+            (Some(_), Some(kind)) => memory::take_user_access(range, kind),
+        });
+    }
 
-    Ok(match (user_page(mapping.permissions), page) {
-        (None, None) => Ok(()),
-        (Some(_), None) => memory::unmap_user_range(range),
-        (None, Some(kind)) => memory::map_user_range(UserMapping {
-            range,
-            frames,
-            kind,
-        }),
-        (Some(_), Some(kind)) => memory::protect_user_range(UserMapping {
-            range,
-            frames,
-            kind,
-        }),
+    let Some(kind) = user_page(permissions) else {
+        return Ok(Ok(()));
+    };
+    let object = arena.get(mapping.object).map_err(arena_error)?;
+    let new = UserMapping {
+        range,
+        frames: object
+            .as_memory()?
+            .frames(mapping.offset, range.span.length())
+            .unwrap_or_default(),
+        kind,
+    };
+    Ok(match kept {
+        None => memory::map_user_range(new),
+        Some(_) => memory::give_user_access(new),
     })
 }
 
@@ -484,6 +569,56 @@ fn protect_part(
 /// done, and a page may show a frame of another object.
 fn entries_differ(error: MemoryError) -> ! {
     panic!("the page tables of a marked range differ from its record (P3): {error:?}");
+}
+
+/// What a page fault of a program means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The program goes on at the same instruction, unless its thread is marked.
+    Retry,
+    /// The program may not use the page so.
+    Real,
+}
+
+/// Decides about a fault of the running thread, which needed `access` at
+/// `address`.
+///
+/// If an unfinished change covers the address, the permissions after that
+/// change decide at once. If they allow the access, the thread waits for the
+/// end of that change, and of no later one, and then tries again. So a later
+/// change can hide no fault.
+///
+/// On one CPU no change can end between the fault and the first hold, because
+/// kernel code is not preempted (S1). With several CPUs it can, and then the
+/// absence of a change does not make the fault real (ADR 0059).
+pub(crate) fn wait_for_change(process: ObjectId, (address, access): (u64, Permissions)) -> Fault {
+    let mut awaited = None;
+    let outcome = wait::until(|arena, wait| {
+        let id = crate::process::address_space_id(arena, process)?;
+        let change = space_mut(arena, id)?.mappings.change_at(address);
+        if let Some(awaited) = awaited
+            && change.map(|change| change.id) != Some(awaited)
+        {
+            return Ok(Fault::Retry);
+        }
+        let Some(change) = change.filter(|change| change.permissions.contains(access)) else {
+            return Ok(Fault::Real);
+        };
+
+        awaited = Some(change.id);
+        wait.register(arena, (id, Event::Page));
+        Err(Pause::Park(Block::Page))
+    });
+    match outcome {
+        Ok(fault) => fault,
+        // The thread stops on its way back, before it touches the page again.
+        Err(CallError::Ended) => Fault::Retry,
+        // A live thread keeps its process and address space, and a wait for a
+        // change is never refused and has no deadline.
+        Err(CallError::Failed(error)) => {
+            panic!("a running thread has no address space to look at (O1): {error:?}")
+        }
+    }
 }
 
 /// Maps a new object that shows `pages`, and that only the mapping keeps

@@ -19,7 +19,7 @@ use crate::process::UserReturn;
 use crate::process::loader;
 use crate::process::loader::LoadError;
 use crate::scheduler::clock;
-use crate::{arch, console, devices, filesystem, memory, objects, process, scheduler};
+use crate::{arch, console, devices, filesystem, memory, objects, process};
 
 /// Maximum characters per input line.
 pub(crate) const LINE_CAPACITY: usize = 128;
@@ -282,7 +282,7 @@ impl Task for ShellTask {
         process::services::reap();
         // The foreground child, and any user thread that reads the console,
         // owns its input until it is reaped or killed (C1).
-        let budget = if self.kernel.child.is_some() || scheduler::console_input_claimed() {
+        let budget = if self.kernel.child.is_some() || process::console_input_claimed() {
             0
         } else {
             MAX_BYTES_PER_POLL

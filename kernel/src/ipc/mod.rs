@@ -33,8 +33,7 @@ use object_arena::{Arena, ObjectId};
 use crate::objects::{
     self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, drop_reference, undo_insert,
 };
-use crate::process::usermode::KERNEL_STACK_SLOTS;
-use crate::scheduler;
+use crate::scheduler::{self, ThreadSet};
 
 pub(crate) mod calls;
 
@@ -134,7 +133,8 @@ impl Drop for Payload {
 #[cfg(any(
     feature = "test-msg",
     feature = "test-msg-negative",
-    feature = "test-msg-call"
+    feature = "test-msg-call",
+    feature = "test-stop"
 ))]
 pub(crate) fn payload_bytes() -> usize {
     PAYLOAD_BYTES.load(Ordering::Relaxed)
@@ -196,11 +196,8 @@ impl Messages {
     }
 }
 
-// Waiters are a bit mask of user thread slots.
-const _: () = assert!(KERNEL_STACK_SLOTS <= u16::BITS as usize);
-
 /// Which change a waiter watches on this queue.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Interest {
     Message,
     Room,
@@ -214,10 +211,10 @@ pub(crate) struct Endpoint {
     peer: ObjectId,
     /// Messages sent to this end, oldest first.
     messages: Messages,
-    message_waiters: u16,
-    room_waiters: u16,
-    reader_loss_waiters: u16,
-    call_waiters: u16,
+    message_waiters: ThreadSet,
+    room_waiters: ThreadSet,
+    reader_loss_waiters: ThreadSet,
+    call_waiters: ThreadSet,
     /// Endpoint grants in queued messages and replies awaiting delivery here.
     holds: u16,
     /// Grants of this endpoint in queued messages and replies awaiting delivery.
@@ -229,10 +226,10 @@ impl Endpoint {
         Self {
             peer,
             messages,
-            message_waiters: 0,
-            room_waiters: 0,
-            reader_loss_waiters: 0,
-            call_waiters: 0,
+            message_waiters: ThreadSet::EMPTY,
+            room_waiters: ThreadSet::EMPTY,
+            reader_loss_waiters: ThreadSet::EMPTY,
+            call_waiters: ThreadSet::EMPTY,
             holds: 0,
             queued_in: 0,
         }
@@ -324,26 +321,13 @@ impl Endpoint {
         }
     }
 
-    fn waiters(&mut self, interest: Interest) -> &mut u16 {
+    /// The threads that watch this queue for `interest`.
+    pub(crate) const fn waiters(&mut self, interest: Interest) -> &mut ThreadSet {
         match interest {
             Interest::Message => &mut self.message_waiters,
             Interest::Room => &mut self.room_waiters,
             Interest::ReaderLoss => &mut self.reader_loss_waiters,
             Interest::CallPeer => &mut self.call_waiters,
-        }
-    }
-
-    /// Registers the running thread as a waiter.
-    pub(crate) fn add_waiter(&mut self, interest: Interest, slot: usize) {
-        if slot < KERNEL_STACK_SLOTS {
-            *self.waiters(interest) |= 1 << slot;
-        }
-    }
-
-    /// Withdraws a waiter that stopped waiting here.
-    pub(crate) fn remove_waiter(&mut self, interest: Interest, slot: usize) {
-        if slot < KERNEL_STACK_SLOTS {
-            *self.waiters(interest) &= !(1 << slot);
         }
     }
 
@@ -384,9 +368,23 @@ impl Endpoint {
         self.queued_in = self.queued_in.saturating_sub(1);
     }
 
+    /// How many registrations there are here.
+    #[cfg(feature = "thread-hooks")]
+    pub(crate) fn waiting(&self) -> u32 {
+        [
+            self.message_waiters,
+            self.room_waiters,
+            self.reader_loss_waiters,
+            self.call_waiters,
+        ]
+        .into_iter()
+        .map(ThreadSet::len)
+        .sum()
+    }
+
     /// Wakes every waiter (each re-checks and re-registers if needed).
     pub(crate) fn wake(&mut self, interest: Interest) {
-        scheduler::wake_message_waiters(core::mem::take(self.waiters(interest)));
+        scheduler::wake(core::mem::take(self.waiters(interest)));
     }
 }
 
@@ -439,9 +437,19 @@ pub(crate) fn remove_rights(
     id: ObjectId,
     rights: Rights,
 ) -> Option<NativeQueue> {
-    let endpoint = endpoint_mut(arena, id)?;
+    withdraw_rights(arena, id, rights);
+    take_unread(arena, id)
+}
+
+/// Withdraws the `rights` of one handle to the new channel end `id`, and wakes
+/// those who wait for that. The messages of a lost reader stay in the queue for
+/// [`take_unread`].
+pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+    let Some(endpoint) = endpoint_mut(arena, id) else {
+        return;
+    };
     let Messages::Native(end) = &mut endpoint.messages else {
-        return None;
+        return;
     };
 
     let mut lost_writer = false;
@@ -449,41 +457,44 @@ pub(crate) fn remove_rights(
         end.writers -= 1;
         lost_writer = end.writers == 0;
     }
-    let dropped = if rights.contains(Rights::READ) {
+    if rights.contains(Rights::READ) {
         end.reader = false;
-        let dropped = core::mem::take(&mut end.queue);
-        // Waiting replies still count as held at this endpoint.
-        let carried = dropped
-            .iter()
-            .flat_map(NativeMessage::handles)
-            .filter(|transfer| transfer.kind == ObjectKind::Channel)
-            .count();
-        let count =
-            u16::try_from(carried).unwrap_or_else(|_| panic!("queue exceeds its handle limit"));
-        endpoint.remove_holds(count);
         endpoint.wake(Interest::Room);
         endpoint.wake(Interest::ReaderLoss);
-        Some(dropped)
-    } else {
-        None
-    };
+    }
 
-    if lost_writer || dropped.is_some() {
+    if lost_writer || rights.contains(Rights::READ) {
         endpoint.wake(Interest::CallPeer);
     }
     let peer = endpoint.peer;
     if lost_writer && let Some(peer) = endpoint_mut(arena, peer) {
         peer.wake(Interest::Message);
     }
-    if let Some(queue) = &dropped {
-        for transfer in queue.iter().flat_map(NativeMessage::handles) {
-            if let Some(carried) = endpoint_mut(arena, transfer.id) {
-                carried.leave_queue();
-            }
-        }
+}
+
+/// Detaches the queue of a new channel end that has lost its reader.
+pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
+    let endpoint = endpoint_mut(arena, id)?;
+    let Messages::Native(end) = &mut endpoint.messages else {
+        return None;
+    };
+    if end.reader || end.queue.is_empty() {
+        return None;
     }
 
-    dropped
+    let queue = core::mem::take(&mut end.queue);
+    let mut count = 0;
+    for transfer in queue.iter().flat_map(NativeMessage::handles) {
+        if let Some(carried) = endpoint_mut(arena, transfer.id) {
+            carried.leave_queue();
+            count += 1;
+        }
+    }
+    // Replies that wait for their delivery still count as held here.
+    if let Some(endpoint) = endpoint_mut(arena, id) {
+        endpoint.remove_holds(count);
+    }
+    Some(queue)
 }
 
 /// Creates a connected pair in `arena`, one reference each. Fails with
@@ -552,24 +563,24 @@ pub(crate) fn open_pair<const N: usize>(
 
 /// Destroys an endpoint that lost its last reference (outside the
 /// `OBJECTS` lock): hands its queued handles to `release`, marks the
-/// endpoints among them as out of its queue. Wakes writers watching its
-/// queue and readers on the peer, which can still drain the peer's queue.
+/// endpoints among them as out of its queue. Wakes the threads that wait at the
+/// endpoint itself, and the readers on the peer, which can still drain the
+/// peer's queue.
 pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef)) {
-    // Native queues have already been detached when the reader disappeared.
-    let Messages::Legacy(queue) = &mut endpoint.messages else {
-        return;
-    };
     let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
     let mut count = 0;
-    queue.drain(|transfer| {
-        if transfer.kind == ObjectKind::Channel
-            && let Some(slot) = endpoints.get_mut(count)
-        {
-            *slot = transfer.id;
-            count += 1;
-        }
-        release(transfer.reference());
-    });
+    // A native queue has been detached with its reader.
+    if let Messages::Legacy(queue) = &mut endpoint.messages {
+        queue.drain(|transfer| {
+            if transfer.kind == ObjectKind::Channel
+                && let Some(slot) = endpoints.get_mut(count)
+            {
+                *slot = transfer.id;
+                count += 1;
+            }
+            release(transfer.reference());
+        });
+    }
 
     objects::with_objects(|arena, _| {
         // Still alive: the references are released after this.
@@ -578,7 +589,14 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef
                 carried.leave_queue();
             }
         }
-        endpoint.wake(Interest::Room);
+        for interest in [
+            Interest::Message,
+            Interest::Room,
+            Interest::ReaderLoss,
+            Interest::CallPeer,
+        ] {
+            endpoint.wake(interest);
+        }
         if let Some(peer) = endpoint_mut(arena, endpoint.peer) {
             peer.wake(Interest::Message);
         }

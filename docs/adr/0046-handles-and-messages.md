@@ -421,8 +421,9 @@ can also give that client a wrong answer at any time.
    reply the caller allows and reserves its handle slots before any moved
    handles leave the table. That reply memory counts against the shared
    payload allowance, like a queued payload. In the same hold of the
-   lock it queues the request and registers the wait. From here on, handles in the
-   request belong to the service.
+   lock it queues the request and enters the call at the endpoint. The next hold
+   looks for the reply and registers the wait, so a reply in between is not lost.
+   From here on, handles in the request belong to the service.
 2. **Arrival.** The kernel moves a reply that fits, and its handles, into the memory
    of the call, under the lock. This moment decides between the reply and everything
    else that could end the call. The entry is gone, so the call no longer counts
@@ -440,8 +441,8 @@ only ends a wait for an absent page during delivery.
 The thread object owns the memory, the reserved slots, and the reply with its
 handles. No other call can use the reserved slots. When the call completes, with
 success or not, the kernel releases the memory and every slot it did not fill. If the
-reply was not delivered, it is dropped and its handles are closed. Ending the thread
-does the same. All of this happens once.
+reply was not delivered, it is dropped and its handles are closed. A thread that has to
+stop does the same itself before it stops. All of this happens once.
 
 An endpoint in a reply that waits for delivery counts as queued at the caller's
 endpoint, both for the rule against cycles and for the release limit. The count

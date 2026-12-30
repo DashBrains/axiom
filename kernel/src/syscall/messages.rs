@@ -13,9 +13,11 @@ use super::ipc::{carried_endpoints, endpoints, free_slots, insert_received};
 use super::user_memory::{Read, Round, UserBuffer, Write, complete, complete_before};
 use super::{user_handle, with_own_handles};
 use crate::ipc::{self, Interest, Limits, NativeMessage, NativeQueue, Payload, Transfer, calls};
-use crate::objects::HandleRef;
-use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
-use crate::{process, scheduler};
+use crate::objects::wait::{CallError, NEVER};
+use crate::objects::{
+    self, HandleRef, Object, ObjectArena, ProcessHandles, arena_error, drop_reference,
+};
+use crate::process;
 
 const SEND: Access = Access::new(abi::ObjectKind::Channel, Rights::WRITE);
 const RECEIVE: Access = Access::new(abi::ObjectKind::Channel, Rights::READ);
@@ -29,9 +31,9 @@ pub(super) fn create(
     bytes: u64,
     handles: u64,
     pair: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     if bytes == 0 || bytes > MESSAGE_BYTES as u64 || handles > MESSAGE_HANDLES as u64 {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let limits = Limits {
         bytes: u32::try_from(bytes).map_err(|_| AxiomError::InvalidArgument)?,
@@ -114,13 +116,13 @@ pub(super) fn send(
     length: u64,
     transfers: u64,
     count: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
     let (_, limits) = with_own_handles(caller, |arena, handles| {
         native_end(arena, handles, (handle, SEND))
     })?;
     if count > u64::from(limits.handles) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let payload = if length == 0 {
         UserBuffer::<Read>::empty()
@@ -134,7 +136,7 @@ pub(super) fn send(
     let requests = requests
         .get_mut(..count)
         .ok_or(AxiomError::InvalidArgument)?;
-    read_requests(caller, (handle, SEND), (records, requests, u64::MAX))?;
+    read_requests(caller, (handle, SEND), (records, requests, NEVER))?;
 
     let mut effects = SendEffects::new();
     let outgoing = SendInput {
@@ -155,7 +157,7 @@ pub(super) fn read_requests(
     caller: ObjectId,
     endpoint: (Handle, Access),
     (records, requests, deadline): (UserBuffer<Read>, &mut [Request], u64),
-) -> Result<(), AxiomError> {
+) -> Result<(), CallError> {
     if requests.is_empty() {
         return Ok(());
     }
@@ -238,7 +240,7 @@ fn send_round(
         check_cycles(round.arena, peer, carried)?;
     }
     let present = round.memory.ready()?;
-    let sender = Sender::read(round.arena, caller)?;
+    let label = sender_label(round.arena, caller)?;
     let mut ordinary = if reply.is_none() {
         Some(Payload::allocate(payload.len())?)
     } else {
@@ -284,7 +286,7 @@ fn send_round(
         requests,
         (&transfers, effects),
     );
-    sender.wake_moves(requests);
+    wake_moves(round, caller, requests);
     match (reply, ordinary) {
         (None, Some(payload)) => enqueue(
             round.arena,
@@ -293,7 +295,7 @@ fn send_round(
                 payload,
                 transfers: transfers.entries,
                 count: requests.len(),
-                sender_label: sender.label,
+                sender_label: label,
             },
         ),
         (Some(ReplyRoute::Deliver { id, thread }), None) => {
@@ -302,7 +304,7 @@ fn send_round(
             calls::get_mut(round.arena, thread).phase = calls::Phase::Arrived(calls::Reply {
                 len: length,
                 count: requests.len(),
-                label: sender.label,
+                label,
                 transfers: transfers.entries,
             });
             calls::wake(round.arena, thread);
@@ -349,28 +351,16 @@ fn drop_entry(arena: &mut ObjectArena, end: ObjectId, id: u16) {
     entries.remove(id);
 }
 
-pub(super) struct Sender {
-    pub label: u64,
-    root: u64,
-    slot: usize,
+/// The label of the sending process.
+pub(super) fn sender_label(arena: &ObjectArena, caller: ObjectId) -> Result<u64, AxiomError> {
+    Ok(arena.get(caller).map_err(arena_error)?.as_process()?.label)
 }
 
-impl Sender {
-    pub(super) fn read(arena: &ObjectArena, caller: ObjectId) -> Result<Self, AxiomError> {
-        let sender = arena.get(caller).map_err(arena_error)?.as_process()?;
-        let root = process::address_space(arena, caller)?.root();
-        Ok(Self {
-            label: sender.label,
-            root,
-            slot: sender.kernel_stack,
-        })
-    }
-
-    pub(super) fn wake_moves(&self, requests: &[Request]) {
-        if requests.iter().any(|request| !request.operation.is_copy()) {
-            scheduler::wake_page_waiters(self.root);
-            scheduler::wake_message_waiters(1 << self.slot);
-        }
+/// Lets the other threads of `caller` look again after a commit that took
+/// handles out of its table.
+pub(super) fn wake_moves(round: &mut Round<'_>, caller: ObjectId, requests: &[Request]) {
+    if requests.iter().any(|request| !request.operation.is_copy()) {
+        process::handles_changed(round.arena, caller, round.handles);
     }
 }
 
@@ -423,8 +413,8 @@ impl SendEffects {
         for queue in self.queues.iter_mut().filter_map(Option::take) {
             objects::release_queue(queue);
         }
-        if self.discarded.iter().any(Option::is_some) {
-            objects::release_refs(self.discarded.iter_mut().filter_map(Option::take));
+        for reference in self.discarded.iter_mut().filter_map(Option::take) {
+            objects::release_handle(reference);
         }
     }
 }
@@ -618,7 +608,7 @@ pub(super) fn move_or_copy(
     }
 }
 
-pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomError> {
+pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, CallError> {
     let [raw, bytes, length, handles, count, info] = args;
     let handle = user_handle(raw)?;
     let (_, limits) = with_own_handles(caller, |arena, handles| {
@@ -641,7 +631,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomErro
     )?;
     let info = UserBuffer::<Write>::new(info, MessageInfo::SIZE as u64)?;
     if bytes.overlaps(&handles) || bytes.overlaps(&info) || handles.overlaps(&info) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
 
     complete(caller, |round| {
@@ -718,7 +708,7 @@ pub(super) fn receive(caller: ObjectId, args: [u64; 6]) -> Result<u64, AxiomErro
     })
 }
 
-pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(raw)?;
     let destination = UserBuffer::<Write>::new(pointer, HandleInfo::SIZE as u64)?;
 
