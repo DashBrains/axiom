@@ -1,5 +1,32 @@
 # Axiom status
 
+## 0.7.0 release
+
+Prepared, not published. The workspace version is 0.7.0. The release contains
+the ARM64 boot canary, the boot log and panic on the framebuffer, and the
+records for the system manifest, service lifecycle, audit, the boot path,
+x86-64 interrupts, and framebuffer output. The ACPI table parser is
+in the tree, and no boot code calls it. The [release notes](releases/v0.7.0.md)
+describe the release. The entries below name the dependencies that the ARM64
+loader adds. The x86-64 system adds none.
+
+Checks on arm64 macOS with QEMU 11.1.2:
+
+- `tools/test-serial.sh --release` passed all 43 x86-64 cases.
+- The interactive smoke test in the release image passed: files, name lookup,
+  ping, HTTP and HTTPS downloads, refused and timed-out connections, exit, and
+  reboot. `tools/run-qemu.sh --arch aarch64 --release` printed the ARM64 banner
+  once and ended with Ctrl-A then X.
+- The release boot archive has 903,792 bytes and the SHA-256
+  `ef7b7a8cc58e8e46a07d40b9c13816db1cc59c577fcd6198fb310ebbbf34064e`.
+- Every change in the release passed CI, which runs the full check set, Miri,
+  and the debug QEMU cases on Ubuntu 24.04.
+
+The release workflow repeats the full check set and the release cases when the
+tag is pushed. Opening the image with `-serial stdio` and a QEMU window, as the
+notes describe, was not tried. The next work is the memory object interface and
+the x86-64 interrupt cutover.
+
 ## M32 Boot log and panic on the framebuffer
 
 Complete. On x86-64, the kernel shows boot diagnostics on the UEFI
@@ -465,15 +492,18 @@ gone. The guest does not use `rustls`, and the 0.5.3 image is unaffected.
 `cargo deny check` and the 46 `netpeer` tests passed, and CI passed on the
 change.
 
-## 0.6.0 today
+## 0.7.0 today
 
-This section describes Axiom 0.6.0. The [release notes](releases/v0.6.0.md)
-list what changed since [0.5.3](https://github.com/DashBrains/axiom/releases/tag/v0.5.3),
-whose tag marks commit `855c986`. The release workflow publishes the x86-64
+This section describes Axiom 0.7.0. The [release notes](releases/v0.7.0.md)
+list what changed since [0.6.0](https://github.com/DashBrains/axiom/releases/tag/v0.6.0),
+whose tag marks commit `68273fe`. The release workflow publishes the x86-64
 UEFI image, `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html`, and
 `SHA256SUMS` when the tag is pushed.
 
-Axiom boots in QEMU with a serial recovery shell. The kernel runs validated
+On x86-64, Axiom boots in QEMU with a serial recovery shell and shows its boot
+messages and panics on the screen. On ARM64, a minimal kernel boots, prints to
+the serial port, and handles a breakpoint. The rest of this section describes
+x86-64. The kernel runs validated
 static ELF programs in ring 3, preempts them, and contains their faults.
 Programs can delegate rights through typed handles and exchange messages
 over channels. The user shell and utilities use a writable RAM filesystem
@@ -490,7 +520,9 @@ which is not built.
 
 - **Platform and authority.** The reference machine is single-CPU x86-64
   QEMU q35 with UEFI, a legacy PIC and 100 Hz PIT, and a COM1 console. The
-  kernel does not use the mapped framebuffer. Physical hardware is
+  screen shows only boot messages and panics, and the shell stays on the serial
+  port. The ARM64 kernel has no memory management, devices, or programs, and
+  the release ships no ARM64 image. Physical hardware is
   unverified. PCI and polled VirtIO drivers, the VFS, filesystems, and the
   loader run in kernel space. Axiom has no IOMMU isolation, device IRQ
   delivery, hotplug, generic capability revocation, or service supervisor.
