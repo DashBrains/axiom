@@ -3,7 +3,7 @@
 
 use abi::AxiomError;
 use abi::arch::x86_64::THREAD_SET_POINTER;
-use abi::channel::MAX_BYTES;
+use abi::channel::{MAX_BYTES, QUEUE_MESSAGES};
 use abi::syscall::{CLOSE, DUPLICATE, EXIT, READ, SLEEP, THREAD_EXIT, WAIT_ANY, WRITE, YIELD};
 
 core::arch::global_asm!(
@@ -458,8 +458,8 @@ core::arch::global_asm!(
     // Words 10 and 11 can each hold an address to read, right before and
     // right after the syscall. Word 12 gets what the second read found.
     // Word 13 can hold the address of a store after the syscall.
-    // In the shared-memory case, word 14 starts a busy sender and counts
-    // its attempts on a full queue. Word 15 supplies r9.
+    // In the shared-memory case, word 14 starts a busy sender and counts how
+    // often it had a full queue of requests without a reply. Word 15 supplies r9.
     // With nothing requested, it yields.
     ".global axiom_user_proxy",
     "axiom_user_proxy:",
@@ -474,7 +474,7 @@ core::arch::global_asm!(
     "13:",
     ".if {busy_fixture}",
     "cmp qword ptr [rbx + 112], 0",
-    "jne .Lbusy_send",
+    "jne .Lbusy_start",
     ".endif",
     "mov rcx, [rbx + 80]",
     "test rcx, rcx",
@@ -506,9 +506,15 @@ core::arch::global_asm!(
     "mov [rbx + 8], rax",
     "jmp 12b",
     ".if {busy_fixture}",
-    // Fill the request queue, then drain replies before retrying. A zero
-    // wait timeout lets the sender keep its place even without a reply.
+    // Send until as many requests as a queue holds have no reply, then drain the
+    // replies. r12 counts these requests. With more of them the replies might not
+    // fit their queue, and the service would close the channel. A zero wait
+    // timeout lets the sender keep its place even without a reply.
+    ".Lbusy_start:",
+    "xor r12d, r12d",
     ".Lbusy_send:",
+    "cmp r12, {queue_messages}",
+    "je .Lbusy_full",
     "mov rdi, [rbx + 24]",
     "mov rsi, [rbx + 32]",
     "mov rdx, [rbx + 40]",
@@ -517,9 +523,10 @@ core::arch::global_asm!(
     "mov eax, {send}",
     "int 0x80",
     "test eax, eax",
-    "jz .Lbusy_send",
-    "cmp eax, {busy}",
-    "jne .Lbusy_exit",
+    "jnz .Lbusy_exit",
+    "inc r12",
+    "jmp .Lbusy_send",
+    ".Lbusy_full:",
     "inc qword ptr [rbx + 112]",
     ".Lbusy_drain:",
     "lea rdi, [rbx + 24]",
@@ -540,7 +547,9 @@ core::arch::global_asm!(
     "mov eax, {receive}",
     "int 0x80",
     "test eax, eax",
-    "jz .Lbusy_drain",
+    "jnz .Lbusy_exit",
+    "dec r12",
+    "jmp .Lbusy_drain",
     ".Lbusy_exit:",
     "mov edi, eax",
     "mov eax, {exit}",
@@ -569,7 +578,7 @@ core::arch::global_asm!(
     send = const abi::syscall::CHANNEL_SEND,
     receive = const abi::syscall::CHANNEL_RECEIVE,
     wait_any = const WAIT_ANY,
-    busy = const AxiomError::Busy.code(),
+    queue_messages = const QUEUE_MESSAGES,
     timed_out = const AxiomError::TimedOut.code(),
     message_bytes = const MAX_BYTES,
 );
