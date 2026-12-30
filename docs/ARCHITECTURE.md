@@ -66,11 +66,12 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
-A program may use the x87, SSE, and SSE2 registers. Every switch saves those of
-the old thread and loads those of the new one, and a new thread starts in a
-fixed state. AVX is off. The kernel itself is built without these registers,
-and so are the programs in the boot archive for now. The registers `ds`, `es`,
-`fs`, and `gs` are not part of the kernel interface and read as 0 after a switch.
+A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
+user thread that leaves and has not finished, and loads those of a user thread
+that comes. The kernel thread has none. A new thread starts in a fixed state.
+AVX is off. The kernel itself is built without these registers, and so are the
+programs in the boot archive for now. The registers `ds`, `es`, `fs`, and `gs`
+are not part of the kernel interface and read as 0 after a switch.
 `VectorState` in `abi::arch::x86_64` is the provisional record for stored
 registers. No call uses it yet. [Invariant I7](invariants.md)
 

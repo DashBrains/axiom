@@ -152,7 +152,8 @@ fn has_zero_reserved_bytes(image: &[u8; IMAGE_SIZE]) -> bool {
 }
 
 /// `image` with a defined value in every byte. The registers, the masks, and
-/// the flags stay as they are.
+/// the flags stay as they are. A bit of `MXCSR` outside `mask` is cleared here
+/// for a saved area. For a program, `loadable` has refused it before.
 fn defined_image(image: &[u8; IMAGE_SIZE], mask: MxcsrMask) -> [u8; IMAGE_SIZE] {
     let control = half(image, 0) & CONTROL_WRITABLE | CONTROL_FIXED;
     let flags = half(image, 2) & !STATUS_PENDING;
@@ -170,7 +171,8 @@ fn defined_image(image: &[u8; IMAGE_SIZE], mask: MxcsrMask) -> [u8; IMAGE_SIZE] 
         defined[6..8].copy_from_slice(&opcode.to_le_bytes());
         defined[8..MXCSR].copy_from_slice(&image[8..MXCSR]);
     }
-    defined[MXCSR..28].copy_from_slice(&image[MXCSR..28]);
+    let mxcsr = word(image, MXCSR) & mask.bits();
+    defined[MXCSR..28].copy_from_slice(&mxcsr.to_le_bytes());
     defined[28..X87_REGISTERS].copy_from_slice(&mask.bits().to_le_bytes());
 
     let (to, _) = defined[X87_REGISTERS..XMM_REGISTERS].as_chunks_mut::<REGISTER_SLOT>();

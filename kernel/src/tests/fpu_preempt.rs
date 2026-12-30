@@ -5,6 +5,8 @@
 //!
 //! - Two programs keep different values, and one alone keeps its own, so each
 //!   switch between a program and the kernel thread is covered as well.
+//! - A program that blocks in a call, or yields, finds its registers as they
+//!   were when it entered the kernel.
 //! - A pending x87 error stays with its program, and no other one sees it.
 //! - A new program starts in the initial state, in a slot and after a program
 //!   that left other values.
@@ -13,7 +15,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::user;
+use abi::{syscall, user};
 use alloc::vec::Vec;
 
 use crate::arch::paging::UserAddress;
@@ -36,8 +38,14 @@ const PAGE: u64 = user::WINDOW_START + 0x60_0000;
 const END: u64 = PAGE;
 /// How often the program went through its loop.
 const ROUNDS: u64 = PAGE + 8;
+/// How often a program that loads selectors found all of them cleared.
+const CLEARED: u64 = PAGE + 16;
+/// The number of a call to make, and its first argument.
+const CALL: u64 = 16;
 const WANTED: u64 = 512;
 const COMPARED: u64 = 1024;
+/// The registers that a program takes in turn with those at [`WANTED`].
+const OTHER_WANTED: u64 = 2048;
 
 pub(super) fn run() {
     let mut checks = Checks::new("fpu-preempt");
@@ -52,6 +60,9 @@ pub(super) fn run() {
 
     one_program();
     checks.pass("one program beside the kernel thread keeps its values");
+
+    registers_across_calls();
+    checks.pass("a program that blocks in a call or yields keeps its values");
 
     used_slot();
     checks.pass("a program in a used slot starts in the initial state");
@@ -83,13 +94,35 @@ struct Running {
 
 impl Running {
     fn start(program: Program, registers: &Registers) -> Self {
-        let mut context = UserContext::new().expect("context");
         let mut page = Pages::new(1).expect("a page");
         page.write(WANTED, &registers.wanted).expect("in the page");
         page.write(COMPARED, &registers.compared)
             .expect("in the page");
+        Self::start_with(program, 0, page)
+    }
+
+    /// A program that makes this call between a load of its registers and the
+    /// comparison, with both patterns in turn.
+    fn start_calling(number: u64, argument: u64) -> Self {
+        let [first, second] = Registers::of_two_programs();
+        let mut page = Pages::new(1).expect("a page");
+        page.write(CALL, &number.to_le_bytes())
+            .expect("in the page");
+        page.write(CALL + 8, &argument.to_le_bytes())
+            .expect("in the page");
+        page.write(WANTED, &first.wanted).expect("in the page");
+        page.write(COMPARED, &first.compared).expect("in the page");
+        page.write(OTHER_WANTED, &second.wanted)
+            .expect("in the page");
+        Self::start_with(Program::Calls, 0, page)
+    }
+
+    fn start_with(program: Program, argument: u64, page: Pages) -> Self {
+        let mut context = UserContext::new().expect("context");
         context.map(PAGE, page).expect("map the page");
-        context.start(program, [PAGE, 0, 0, 0]).expect("start");
+        context
+            .start(program, [PAGE, argument, 0, 0])
+            .expect("start");
 
         let root = context.root().expect("root");
         Self { context, root }
@@ -100,13 +133,17 @@ impl Running {
     }
 
     fn rounds(&self) -> u64 {
-        let mut rounds = [0; 8];
+        self.word(ROUNDS)
+    }
+
+    fn word(&self, virt: u64) -> u64 {
+        let mut word = [0; 8];
         let from = UserAddress {
             root: self.root,
-            virt: ROUNDS,
+            virt,
         };
-        memory::read_user(from, &mut rounds).expect("the page is mapped");
-        u64::from_le_bytes(rounds)
+        memory::read_user(from, &mut word).expect("the page is mapped");
+        u64::from_le_bytes(word)
     }
 
     fn is_live(&self) -> bool {
@@ -166,6 +203,31 @@ fn one_program() {
     assert_eq!(program.end(), UserReturn::Exited(0));
 }
 
+/// The caller enters the kernel with one pattern, another program runs with its
+/// own, and the caller compares after its call has returned.
+fn registers_across_calls() {
+    for (number, argument) in [(syscall::SLEEP, 1), (syscall::YIELD, 0)] {
+        let caller = Running::start_calling(number, argument);
+        let [registers, _] = Registers::of_two_programs();
+        let other = Running::start(Program::Keep, &registers);
+        switch_between(&[&caller, &other]);
+
+        // The other program is always ready, so it is switched in each time
+        // that the caller leaves, before the caller comes back.
+        let before = (caller.rounds(), scheduler::switch_ins(other.slot()));
+        while caller.rounds() < before.0 + SWITCHES {
+            assert!(caller.is_live(), "ended early: {:?}", caller.context.wait());
+            scheduler::kernel_yield();
+        }
+        let calls = caller.rounds() - before.0;
+        let switches = scheduler::switch_ins(other.slot()) - before.1;
+        assert!(switches >= calls, "{switches} switches in {calls} calls");
+
+        assert_eq!(caller.end(), UserReturn::Exited(0));
+        assert_eq!(other.end(), UserReturn::Exited(0));
+    }
+}
+
 /// Both the slot and the registers have the values of the last program.
 fn used_slot() {
     let [registers, _] = Registers::of_two_programs();
@@ -192,23 +254,59 @@ fn pending_error() {
     assert_eq!(other.end(), UserReturn::Exited(0));
 }
 
-fn run_program(program: Program, argument: u64) -> UserReturn {
+fn run_program(program: Program) -> UserReturn {
     UserContext::new()
         .expect("context")
-        .run(program, [argument, 0, 0, 0])
+        .run(program, [0; 4])
         .expect("run")
 }
 
 fn selectors() {
-    // A timer tick between its load and its exit clears them, so a second try
-    // may be needed to see that the program does load them.
-    let leaves_selectors = (0..10).any(|_| run_program(Program::Selectors, 0) != exited(0));
-    assert!(leaves_selectors, "the program loads no selector");
-    assert_eq!(run_program(Program::ReadSelectors, 0), exited(0));
+    selectors_beside_the_kernel_thread();
+    selectors_beside_a_program();
 
-    for yields in [1, SWITCHES] {
-        assert_eq!(run_program(Program::Selectors, yields), exited(0));
+    // The registers of the CPU stay as they are here until the switch.
+    vector::load_user_selectors();
+    assert_eq!(run_program(Program::ReadSelectors), exited(0));
+}
+
+fn start_with_selectors() -> Running {
+    let page = Pages::new(1).expect("a page");
+    Running::start_with(Program::Selectors, SWITCHES, page)
+}
+
+/// Checks that the program has ended, and that in every round it loaded its
+/// selectors and found them cleared after the switch.
+fn check_cleared(program: &Running) {
+    assert_eq!(program.context.wait(), Ok(exited(0)));
+    assert_eq!(program.word(ROUNDS), SWITCHES, "saw its selectors loaded");
+    assert_eq!(program.word(CLEARED), SWITCHES, "saw them cleared");
+}
+
+fn selectors_beside_the_kernel_thread() {
+    check_cleared(&start_with_selectors());
+}
+
+/// Each program leaves its selectors loaded, and the other one comes next.
+fn selectors_beside_a_program() {
+    let programs = [start_with_selectors(), start_with_selectors()];
+    let mut from_kernel = 0;
+    while programs.iter().any(Running::is_live) {
+        scheduler::kernel_yield();
+        from_kernel += 1;
     }
+
+    programs.iter().for_each(check_cleared);
+    // The kernel thread starts at most one switch to a program each time it
+    // yields. All others are from one program directly to the other.
+    let to_programs: u64 = programs
+        .iter()
+        .map(|program| scheduler::switch_ins(program.slot()))
+        .sum();
+    assert!(
+        to_programs >= from_kernel + SWITCHES / 2,
+        "{to_programs} switches to programs, {from_kernel} from the kernel thread"
+    );
 }
 
 const fn exited(code: u64) -> UserReturn {
@@ -221,13 +319,13 @@ fn segment_bases() {
     vector::set_segment_bases(PAGE);
     assert_eq!(vector::segment_bases(), [PAGE; 2]);
 
-    assert_eq!(run_program(Program::ReadSelectors, 0), exited(0));
+    assert_eq!(run_program(Program::ReadSelectors), exited(0));
     assert_eq!(vector::segment_bases(), [0; 2]);
 }
 
 fn refused_instructions() {
     for program in testing::REFUSED_VECTOR_PROGRAMS {
-        match run_program(program, 0) {
+        match run_program(program) {
             UserReturn::Fault(fault) => {
                 assert_eq!(fault.class, FaultClass::InvalidInstruction, "{program:?}");
             }

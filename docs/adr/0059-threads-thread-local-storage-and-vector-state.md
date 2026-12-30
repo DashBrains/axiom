@@ -8,8 +8,9 @@
 A process can have several threads that share its address space and its handle table. The program
 supplies their stacks and thread-local storage.
 
-Ring 3 gets x87, SSE, and SSE2. The kernel saves and loads that state at every switch, and itself
-stays soft-float. Programs get a user target of their own.
+Ring 3 gets x87, SSE, and SSE2. The kernel saves that state when a user thread leaves the CPU and
+has not finished, and loads it when one comes. It stays soft-float itself. Programs get a user
+target of their own.
 
 | Part | Built by |
 | --- | --- |
@@ -316,9 +317,10 @@ size and a header to check, and QEMU's default CPU lacks it.
 
 ### The switch
 
-Each user slot has a save area of 512 bytes, aligned to 16, in one array of 16 KiB beside the
-scheduler. In the thread object it would enlarge each of the 128 objects. Preparing a new thread
-writes the initial state into its area. Every switch saves and loads, never lazily.
+Each user slot has a save area of 512 bytes, aligned to 16, in one array beside the scheduler. That
+is 4 KiB for 8 slots, and 16 KiB for the 32 slots of step 3. In the thread object it would enlarge
+each of the 128 objects. Preparing a new thread writes the initial state into its area. Saving and
+loading follow the table below and are never lazy.
 
 Interrupts are masked from before step 1 until the new thread is back in its own code. Only step 1
 takes a lock, and it releases it.
@@ -391,7 +393,7 @@ registers, vector state, and thread pointer come from one moment.
 | 2 | Status word, `u16` | As saved, but bits 7 and 15 are put right: 1 exactly if an error is flagged and not masked | The same |
 | 4 | Used registers, `u8` | As saved | Any value |
 | 6, 8, 16 | Opcode `u16`, instruction and data pointer 2 `u64` | Kept if bit 7 of the status word is 1 after it was put right, otherwise 0. Opcode bits 11 to 15 are 0. | The same |
-| 24 | `MXCSR`, `u32` | As saved | A bit outside the mask of this CPU returns `InvalidArgument`. |
+| 24 | `MXCSR`, `u32` | As saved, with each bit outside the mask of this CPU as 0 | A bit outside the mask of this CPU returns `InvalidArgument`. |
 | 28 | `MXCSR_MASK`, `u32` | The mask of this CPU | Ignored |
 | 32 + 16 *i* | x87 register *i*, 10 bytes | As saved | Any value |
 | 160 + 16 *i* | XMM register *i*, 16 bytes | As saved | Any value |

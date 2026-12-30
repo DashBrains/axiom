@@ -256,6 +256,23 @@ fn a_mxcsr_bit_outside_the_mask_is_refused() {
 }
 
 #[test]
+fn an_mxcsr_bit_outside_the_mask_is_not_handed_out() {
+    for (mask, given, wanted) in [
+        (FULL, 0x8000_df80, 0xdf80),
+        (FULL, u32::MAX, 0xffff),
+        (OLD, u32::MAX, 0xffbf),
+        (OLD, 0x1fc0, 0x1f80),
+    ] {
+        let mut area = area();
+        put(&mut area, 24, &u32::to_le_bytes(given));
+
+        let record = VectorState::from_saved(&area, mask);
+        assert_eq!(word(&record.image, 24), wanted, "{given:#x}");
+        assert_eq!(record.loadable(mask), Ok(record.image), "{given:#x}");
+    }
+}
+
+#[test]
 fn a_wrong_header_is_refused() {
     let good = VectorState::from_saved(&area(), FULL);
     assert!(good.loadable(FULL).is_ok());

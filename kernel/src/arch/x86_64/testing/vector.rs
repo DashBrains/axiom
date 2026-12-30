@@ -2,8 +2,10 @@
 
 use abi::arch::x86_64::{IMAGE_SIZE, VectorState};
 use x86_64::VirtAddr;
+use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags, Efer, EferFlags};
 use x86_64::registers::model_specific::{FsBase, GsBase};
+use x86_64::structures::gdt::SegmentSelector;
 
 use super::super::user::FaultKind;
 use super::super::vector::{SaveArea, mxcsr_mask};
@@ -135,6 +137,34 @@ pub(crate) fn is_x87_error(result: UserReturn) -> bool {
         }
         UserReturn::Exited(_) => false,
     }
+}
+
+/// Loads the user data selector into `ds`, `es`, `fs`, and `gs`, as if the last
+/// program had left it there.
+#[expect(
+    clippy::expect_used,
+    reason = "the test runs after the segments are set up"
+)]
+pub(crate) fn load_user_selectors() {
+    let (_, data) = super::super::gdt::user_selectors().expect("selectors");
+    let selector = SegmentSelector(data);
+
+    // SAFETY: 64-bit code does not use the segment in `ds`.
+    unsafe { DS::set_reg(selector) };
+
+    // SAFETY: as for `ds`.
+    unsafe { ES::set_reg(selector) };
+
+    // SAFETY: the kernel has no address relative to `fs`.
+    unsafe { FS::set_reg(selector) };
+
+    // SAFETY: the kernel has no address relative to `gs`.
+    unsafe { GS::set_reg(selector) };
+
+    assert_eq!(
+        [DS::get_reg(), ES::get_reg(), FS::get_reg(), GS::get_reg()],
+        [selector; 4]
+    );
 }
 
 /// Puts an address into the bases of `fs` and `gs`, as if the last program had

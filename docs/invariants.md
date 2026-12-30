@@ -244,13 +244,16 @@ cited below.
     zone. So a call, a handler, or a panic changes no vector register, and an
     entry that returns to the same thread saves none. The kernel has no
     address relative to `fs` or `gs`. `tools/check-vector-use.sh` reads the
-    disassembly of the release kernel for this.
+    disassembly of the release kernel for this. It also wants `FXSAVE64` at
+    the start of the save, and the two instructions of the load at the start
+    of the load.
   - `arch::init` stops the boot, before it changes `CR4`, on a CPU without
     FPU, FXSR, SSE, or SSE2, and names what is missing. It clears `CR0.EM` and
     `CR0.TS` and sets `CR0.MP` and `CR0.NE`. It sets `CR4.OSFXSR` and
     `CR4.OSXMMEXCPT`, and clears `CR4.OSXSAVE` and `CR4.FSGSBASE`. It clears
     `EFER.FFXSR` only if it reads as 1, because Intel reserves the bit.
-  - Each user thread slot has a save area of 512 bytes beside the scheduler.
+  - Each user thread slot has a save area of 512 bytes beside the scheduler,
+    4 KiB for the 8 slots.
     `scheduler::start` writes the initial state into it, over all that an
     earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80, and
     every register is empty or 0.
@@ -267,9 +270,9 @@ cited below.
     6. Load the address space.
     7. Store the running thread and process.
     8. Change the stack. The thread goes on where it was in the kernel.
-  - Every switch saves and loads. A switch to the kernel thread can leave the
-    values of the last program in the registers, and no other program can read
-    them there. None of the three instructions waits for a pending x87 error,
+  - The save and the load never wait for a first use. The kernel thread has no
+    area. A switch to it can leave the values of the last program in the
+    registers, and no other program can read them there. None of the three instructions waits for a pending x87 error,
     so the error stays with its thread.
   - `FNINIT` clears the pointers of the last x87 error, which AMD leaves out of
     the save and the load unless an error is pending.
@@ -281,7 +284,8 @@ cited below.
     invalid instruction. From ring 3 they are contained (U8). From the kernel
     they are fatal.
   - Checked by the `fpu-preempt` case, on the default CPU and on `max`, and by
-    the `sched` case. Emulation does not raise #XM and does not keep the x87
+    the `sched` case. The first covers a timer tick in ring 3, a yield, and a
+    call that blocks, and switches from one program directly to another. Emulation does not raise #XM and does not keep the x87
     pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:

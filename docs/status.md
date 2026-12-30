@@ -3,8 +3,8 @@
 ## M36 threads and vector state, step 1
 
 Complete. Programs on x86-64 may use the x87, SSE, and SSE2 registers. The
-kernel saves them at every switch away from a program and loads them at every
-switch to one. It never leaves this for later. A new program starts in a fixed
+kernel saves them when a user thread leaves the CPU and has not finished, and
+loads them when one comes. It never leaves this for later. A new program starts in a fixed
 state, also in a slot that another program used. AVX, `xgetbv`, and `rdfsbase`
 stay invalid instructions in ring 3. The kernel itself uses no vector register.
 
@@ -29,8 +29,8 @@ Changed files:
   `tools/test-serial.sh` add the case `fpu-preempt`, which boots on the default
   CPU and on `max`. `kernel/src/tests/sched.rs` replaces the check of the old
   policy.
-- `tools/check-vector-use.sh` reads the disassembly of the release kernel.
-  `tools/ci.sh checks` runs it.
+- `tools/check-vector-use.sh` reads the disassembly of the release kernel, after
+  it has checked itself with short listings. `tools/ci.sh checks` runs it.
 - The invariants, architecture, design, development guide, README,
   `CONTRIBUTING.md`, and `AGENTS.md` describe the new rule. Comments in
   `.cargo/config.toml` and `system/networking/tls/Cargo.toml` give the current
@@ -38,11 +38,13 @@ Changed files:
 
 Decisions:
 
-- The switch saves and loads always, instead of on first use. Loading on first
+- The switch saves and loads at once, instead of on first use. Loading on first
   use would show a program whether another one used the registers.
 - Save areas stand beside the scheduler, not on the kernel stacks.
 - The selectors `ds`, `es`, `fs`, and `gs` read as 0 after a switch. They are
   not part of the kernel interface.
+- `VectorState` hands out no bit of `MXCSR` that the CPU does not support, so a
+  state that the kernel handed out is always accepted on the same CPU.
 - The kernel ABI stays at 1.4. No call and no record that a program can reach
   has changed, and no shipped program needs the registers.
 - [ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md) decides
@@ -55,7 +57,7 @@ with #UD. No other expectation changed.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test -p abi` passed 52 tests. The two host tests in
+- `cargo test -p abi` passed 53 tests. The two host tests in
   `vector/features.rs` passed.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed. So did the
   same command with `--features kernel/lint-all-cases,<every kernel test feature>`,

@@ -127,10 +127,10 @@ which address space runs, when its frames can be reclaimed, and how a syscall
 validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
-On x86-64 the kernel saves and loads the x87, SSE, and SSE2 registers at every
-switch and does not use them itself. It never leaves the values of one program
-for a later moment, because a program could then find out that another one used
-them. AVX needs a larger save area and stays off. ARM64 gets the same rule with
+On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
+leaves the CPU and has not finished, and loads them when one comes. It does not
+use them itself. It never waits for the first use, because a program could then
+find out that another one used them. AVX needs a larger save area and stays off. ARM64 gets the same rule with
 its user mode.
 
 The x86-64 interrupt path takes its routing from copied ACPI tables.

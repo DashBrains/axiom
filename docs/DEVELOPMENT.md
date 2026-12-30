@@ -256,9 +256,12 @@ These notes cover the implementation through 0.7.0. The
   `sha256rnds2` when adding a dependency that can select these instructions.
 - `tools/check-vector-use.sh KERNEL...` disassembles a built x86-64 kernel
   with `llvm-objdump` from the pinned toolchain. It refuses every vector
-  register and every address relative to `fs` or `gs`, and wants `fxsave64`,
-  `fninit`, and `fxrstor64` once each. New assembly in the kernel must keep to
-  this. Programs that use these registers in a test belong in
+  register, every address relative to `fs` or `gs`, and the instructions for
+  their bases. `fxsave64` must start the save function, and `fninit` with
+  `fxrstor64` the load function. `llvm-objdump` does not print the segment of
+  `xlatb`, `monitor`, `monitorx`, `umonitor`, and `clzero`, so the script
+  refuses these as a whole. Each run first checks short listings that it has to
+  refuse. New assembly in the kernel must keep to this. Programs that use these registers in a test belong in
   `arch/x86_64/testing/programs.rs`, which is data to the kernel.
 - QEMU's emulation does not raise #XM, accepts reserved bits in `MXCSR`, and does
   not keep the x87 instruction and data pointers. The host tests of `abi` and

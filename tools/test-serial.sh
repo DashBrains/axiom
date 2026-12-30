@@ -1187,8 +1187,8 @@ check_case() {
             ;;
         fpu-preempt | fpu-preempt-2)
             expect_status "$status_success"
-            expect_lines '^fpu-preempt: .* ok$' 9
-            expect_lines '^test fpu-preempt: 9 checks passed$' 1
+            expect_lines '^fpu-preempt: .* ok$' 10
+            expect_lines '^test fpu-preempt: 10 checks passed$' 1
             ;;
         input)
             expect_status 0
