@@ -1,6 +1,8 @@
 //! Platform fixtures and termination for QEMU test images.
 
 pub(crate) mod programs;
+#[cfg(feature = "test-fpu-preempt")]
+pub(crate) mod vector;
 
 #[cfg(any(feature = "test-apic", feature = "test-apic-pit"))]
 pub(crate) fn verify_interrupt_timer() {
@@ -28,17 +30,21 @@ pub(crate) use super::qemu::{ExitCode, exit};
 use super::user::FaultKind;
 #[cfg(feature = "test-user-negative")]
 use crate::process::UserReturn;
-#[cfg(any(feature = "test-sched", feature = "test-user-negative"))]
+#[cfg(any(
+    feature = "test-fpu-preempt",
+    feature = "test-sched",
+    feature = "test-user-negative"
+))]
 use programs::Program;
 
+/// Programs that calculate with SSE2 and with x87, and their results.
 #[cfg(feature = "test-sched")]
-pub(crate) const DISABLED_VECTOR_CASES: [(Program, crate::arch::FaultClass); 2] = [
-    (Program::Simd, crate::arch::FaultClass::InvalidInstruction),
-    (
-        Program::X87,
-        crate::arch::FaultClass::UnavailableExecutionState,
-    ),
-];
+pub(crate) const VECTOR_PROGRAMS: [(Program, u64); 2] = [(Program::Simd, 7), (Program::X87, 2)];
+
+/// Programs with an instruction that the kernel keeps off for all of them.
+#[cfg(any(feature = "test-fpu-preempt", feature = "test-sched"))]
+pub(crate) const REFUSED_VECTOR_PROGRAMS: [Program; 3] =
+    [Program::Avx, Program::Xgetbv, Program::ReadBase];
 
 #[cfg(feature = "test-user-negative")]
 pub(crate) const INVALID_STACK: Program = Program::BadStack;

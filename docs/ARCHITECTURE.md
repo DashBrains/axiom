@@ -66,6 +66,15 @@ loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths sw
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
+A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
+user thread that leaves and has not finished, and loads those of a user thread
+that comes. The kernel thread has none. A new thread starts in a fixed state.
+AVX is off. The kernel itself is built without these registers, and so are the
+programs in the boot archive for now. The registers `ds`, `es`, `fs`, and `gs`
+are not part of the kernel interface and read as 0 after a switch.
+`VectorState` in `abi::arch::x86_64` is the provisional record for stored
+registers. No call uses it yet. [Invariant I7](invariants.md)
+
 User programs enter the kernel through `int 0x80`. A system call checks its
 handles, buffers, and objects and takes effect in one hold of the object lock.
 It copies through the kernel's own mapping of physical memory and never uses a
@@ -215,7 +224,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `arch/` | Target-selected interface and machine operations. The check allows `x86_64/` and `aarch64/`. The `aarch64/` adapter implements entry, emergency serial, exceptions, halt, and QEMU test exit. |
 | `boot/` | Axiom boot data and common initialization order. The target adapter owns the loader configuration. |
 | `memory/` | Frames, the pages of memory objects, paging policy, and heap. |
-| `scheduler/` | Thread scheduling, timer ticks, and cooperative tasks. |
+| `scheduler/` | Thread scheduling, the save areas for vector state, timer ticks, and cooperative tasks. |
 | `objects/` | Object arena, handles, object lifetime, and address spaces with their mappings. |
 | `capabilities/` | Rights and delegation policy beyond handle tables. |
 | `ipc/` | Channels, events, and shared-memory grants. |

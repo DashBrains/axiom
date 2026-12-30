@@ -6,7 +6,8 @@
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, and all of them at once), host unit
-#           tests, release image build, third-party notices (cargo-about)
+#           tests, release image build, no vector registers in the kernel,
+#           third-party notices (cargo-about)
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
 #           ext4 volumes with their hashes
 #   miri    the host tests of the VirtIO drivers and the program heap under Miri
@@ -99,8 +100,15 @@ run_checks() {
     rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/local_apic/config.rs -o target/local-apic-tests
     target/local-apic-tests
 
+    step "Vector state feature host tests"
+    rustc --edition 2024 --test -D warnings kernel/src/arch/x86_64/vector/features.rs -o target/vector-feature-tests
+    target/vector-feature-tests
+
     step "tools/build-image.sh --release"
     tools/build-image.sh --release
+
+    step "tools/check-vector-use.sh"
+    tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel
 
     step "tools/notices.sh"
     require "cargo install cargo-about --locked --version 0.9.3 --features cli" cargo-about

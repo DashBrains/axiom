@@ -133,7 +133,7 @@ impl UserFault {
         abi::process::ExitStatus::Faulted(self.kind.vector())
     }
 
-    #[cfg(feature = "test-user-negative")]
+    #[cfg(any(feature = "test-fpu-preempt", feature = "test-user-negative"))]
     pub(super) const fn machine_kind(self) -> FaultKind {
         self.kind
     }

@@ -72,8 +72,9 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations. It then
   runs `cargo test --workspace --exclude kernel` and the host tests of UART
-  polling, APIC register validation, and timer calibration. It builds the
-  release image and generates third-party notices against `about.toml`.
+  polling, APIC register validation, timer calibration, and the CPU features
+  for vector state. It builds the release image, checks that its kernel uses
+  no vector register, and generates third-party notices against `about.toml`.
 - `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
   compares generated ext4 images at 1, 2, and 4 KiB block sizes with
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
@@ -247,10 +248,24 @@ These notes cover the implementation through 0.7.0. The
   from registry panic locations. Cargo does not fingerprint the wrapper.
   After editing it, rebuild with a clean `target/x86_64-unknown-none`. If
   archives differ, compare each program, its strings, and its disassembly.
-- Ring 3 has no x87 or SIMD. AES, GHASH, and SHA-2 use portable backends.
-  Some SIMD paths fail to compile for the soft-float target. Check target
+- The kernel saves x87 and SSE state for programs, but the programs in the
+  boot archive are still built for a soft-float target. AES, GHASH, and SHA-2
+  use portable backends. Some SIMD paths fail to compile for that target.
+  Turning SSE on with a target feature is not supported there. Check target
   disassembly for `xmm`, `ymm`, `pclmul`, `aesenc`, `sha1rnds4`, and
   `sha256rnds2` when adding a dependency that can select these instructions.
+- `tools/check-vector-use.sh KERNEL...` disassembles a built x86-64 kernel
+  with `llvm-objdump` from the pinned toolchain. It refuses every vector
+  register, every address relative to `fs` or `gs`, and the instructions for
+  their bases. `fxsave64` must start the save function, and `fninit` with
+  `fxrstor64` the load function. `llvm-objdump` does not print the segment of
+  `xlatb`, `monitor`, `monitorx`, `umonitor`, and `clzero`, so the script
+  refuses these as a whole. Each run first checks short listings that it has to
+  refuse. New assembly in the kernel must keep to this. Programs that use these registers in a test belong in
+  `arch/x86_64/testing/programs.rs`, which is data to the kernel.
+- QEMU's emulation does not raise #XM, accepts reserved bits in `MXCSR`, and does
+  not keep the x87 instruction and data pointers. The host tests of `abi` and
+  the disassembly cover what a guest cannot show.
 - On the pinned nightly, `__cpuid` is safe and atomic `fetch_update` is
   deprecated in favor of `try_update`. Adding an ABI error code can break
   exhaustive matches such as the editor's error text table. Update callers
