@@ -12,8 +12,9 @@ place can be newer.
 
 | Part | State |
 | --- | --- |
-| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built, for volumes without orphans. No program can use it yet. |
-| Allocation, files, directories, links, orphans | Decided here, not built |
+| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built. No program can use it yet. |
+| Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built, without the calls that remove a name or set a size |
+| Allocation, files, directories, links | Decided here, not built |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
@@ -323,6 +324,11 @@ place of the inode table. So a torn write cannot hide the log.
 | 6. Totals | Blocks read before step 4 came from the images, so the cache stays valid. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |
 | 7. Cleanup | Ordinary transactions finish the orphans. Then it is `Ready`. |
 
+All orphan entries and their inodes are checked before step 4. Step 7 reads the trees, bitmaps, and
+attribute blocks of the orphans. If one is damaged, the step changes nothing, the log gets state bit
+`0x2`, and the mount fails with `Refused`. Earlier steps stay, and the next mount for writing refuses
+the volume. An orphan without a name can be any kind of inode, one with a name only a regular file.
+
 Step 3 looks through the images, because a cut during a checkpoint can tear an orphan block at home
 while its right image is in the log. Until step 5 is durable, a replay can be repeated.
 
@@ -499,7 +505,8 @@ When a link count falls to 0, `remove` or `rename` adds an orphan entry in the s
 returns the handle. The file stays readable and writable. The service calls `release` when the last user
 is gone. `release` accepts only an orphan without a name. It frees the blocks in steps, from the end,
 and then the inode. Shortening a file sets the new size and the entry in one operation, then frees in
-steps, and then removes the entry.
+steps. The entry goes in the operation that frees the last block behind the end. A file without a name
+loses its entry and its inode in one operation of its own, after the last block.
 
 An inode has at most one entry on disk. Memory keeps two facts: the shortening is not finished, and no
 name is left. The entry goes when neither holds.
@@ -592,7 +599,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     pub fn write(&mut self, at: WriteAt<'_>) -> Result<WriteStep, WriteError>;
     pub fn set_size(&mut self, change: SetSize) -> Result<Progress, WriteError>;
     pub fn set_metadata(&mut self, change: SetMetadata) -> Result<Inode, WriteError>;
-    pub fn release(&mut self, file: Handle) -> Result<Progress, WriteError>;
+    pub fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError>;
     pub fn sync(&mut self, sync: Sync) -> Result<(), WriteError>;
     pub fn waiting(&self) -> Waiting; // changes, orphans, frozen or not
     pub fn unmount(self, now: Timestamp) -> Result<Unmounted<D>, UnmountError<D>>;
@@ -694,7 +701,7 @@ the version.
 
 - Recovery, model, and a walk by a separate parser that counts every block, link, and free bit run in
   `cargo test`, with a target of 30 seconds in a debug build on the CI runner. A tenth of the recoveries
-  is itself cut at every write and run again.
+  is itself cut at every write and run again. For the orphans it is one in 80.
 - `e2fsck -fy` on the raw image and then `-fn` give status 0, no "wrong" or "Fix", and legal names and
   content. This runs in `tools/ci.sh ext4`, with a target of 2 minutes, for all required cuts of the
   fixed mix and then random ones.
@@ -703,6 +710,11 @@ the version.
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
 only with text from a short list of exact lines: for volumes with `orphan_file`, and for the directed
 first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`.
+A raw image with orphans gives a line for each inode that `e2fsck` removes, and status 1 with
+`orphan_file`. If a file with a name waits to be shortened, or if a commit block is torn, `debugfs`
+replays the journal instead, and the bytes must equal those of Axiom's replay. A copy gets the old sizes
+back, and `e2fsck -fn` may then complain only about the entries and about files without a name.
+
 For a commit block torn across sectors, `e2fsck` prints `Journal transaction <number> was corrupt, replay
 was aborted.` and exits with 0. The files are right, because `sync` had not returned.
 
@@ -738,6 +750,10 @@ journal outside their own code.
   (tested).
 - On a volume that needs recovery, a partial restore, a raw edit, or a mix of two copies can damage
   files, as on every journaled ext4 volume. Only whole copies are safe.
+- After a crash during a shortening, mount with Axiom before `e2fsck -fy` runs. Version 1.47.0
+  can damage such a file if its tree has nodes outside the inode: some of its blocks go, and the file
+  gets a size that covers the rest. It does the same on a volume that only `mke2fs` and `debugfs` wrote
+  (tested).
 - Mounts by Axiom do not show in the volume's mount count and times.
 - The first new name in an indexed directory removes its index. Another system searches it slowly until
   `e2fsck -D` runs.

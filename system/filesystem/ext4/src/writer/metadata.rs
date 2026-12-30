@@ -1,14 +1,15 @@
 //! Changes to the metadata of one inode.
 //! Format source: "Index Nodes", Linux ext4 documentation, read 2026-12-29.
 
-use crate::inode::InodeLocation;
-use crate::mistake::{Mistake, planted};
-use crate::{AccessList, Inode, Timestamp};
+use crate::{AccessList, Inode, Timestamp, Unsupported};
 
+use super::edit::{put, put_split};
 use super::{Handle, WriteError};
 
 const IMMUTABLE: u32 = 0x10;
 const APPEND: u32 = 0x20;
+/// The data of the file goes through the journal.
+const JOURNAL_DATA: u32 = 0x4000;
 /// Holds the high parts of all four times.
 const EXTRA_FOR_TIMES: u16 = 24;
 const EARLIEST: i64 = -(1 << 31);
@@ -65,7 +66,7 @@ impl SetMetadata {
 
     /// Writes the change into the inode's record. `None` if the record is too
     /// short.
-    pub(super) fn apply(&self, record: &mut [u8], inode: &Inode) -> Option<()> {
+    pub(super) fn apply(&self, record: &mut [u8]) -> Option<()> {
         if let Some(mode) = self.mode {
             let kind = u16::from_le_bytes(*record.first_chunk()?) & 0xf000;
             put(record, 0, (kind | mode).to_le_bytes())?;
@@ -82,9 +83,8 @@ impl SetMetadata {
         if let Some(time) = self.modified {
             put_time(record, [0x10, 0x88], time)?;
         }
-        put_time(record, [0x0c, 0x84], self.now)?;
 
-        seal(record, inode)
+        put_time(record, [0x0c, 0x84], self.now)
     }
 }
 
@@ -97,32 +97,35 @@ pub(super) fn check_time(time: Timestamp) -> Result<(), WriteError> {
     Ok(())
 }
 
-pub(super) fn record_mut(
-    block: &mut [u8],
-    location: InodeLocation,
-    inode_size: u16,
-) -> Option<&mut [u8]> {
-    block
-        .get_mut(location.offset..)?
-        .get_mut(..usize::from(inode_size))
-}
-
-/// Computes the record's checksum again.
-fn seal(record: &mut [u8], inode: &Inode) -> Option<()> {
-    if planted(Mistake::NoInodeChecksum) {
-        return Some(());
+/// Checks whether the content of an inode can change, and whether its last name
+/// can go.
+pub(super) fn check_content_change(inode: &Inode, block_size: u32) -> Result<(), WriteError> {
+    if inode.flags & (IMMUTABLE | APPEND) != 0 {
+        return Err(WriteError::Protected);
     }
-    if let Some(seed) = inode.seed {
-        let sum = seed.record(record, inode.extra)?;
-        put_split(record, [0x7c, 0x82], sum)?;
+    if inode.extra < EXTRA_FOR_TIMES {
+        return Err(WriteError::SmallInode);
+    }
+    if inode.flags & JOURNAL_DATA != 0 {
+        return Err(Unsupported::InodeFlags(JOURNAL_DATA).into());
+    }
+    inode.contents().map_err(WriteError::from_read)?;
+    if inode.has_tree() {
+        return inode
+            .extent_depth()
+            .map(drop)
+            .map_err(WriteError::from_read);
+    }
+    if !inode.is_inline(block_size) {
+        return Err(Unsupported::BlockMapped.into());
     }
 
-    Some(())
+    Ok(())
 }
 
 /// Seconds outside 32 bits go to the low two bits of the extra word, below the
 /// nanoseconds.
-fn put_time(record: &mut [u8], [low, extra]: [usize; 2], time: Timestamp) -> Option<()> {
+pub(super) fn put_time(record: &mut [u8], [low, extra]: [usize; 2], time: Timestamp) -> Option<()> {
     let [a, b, c, d, ..] = time.seconds.to_le_bytes();
     let seconds = i32::from_le_bytes([a, b, c, d]);
     let epoch = u32::try_from((time.seconds - i64::from(seconds)) >> 32).ok()?;
@@ -133,18 +136,4 @@ fn put_time(record: &mut [u8], [low, extra]: [usize; 2], time: Timestamp) -> Opt
         extra,
         (epoch | (time.nanoseconds << 2)).to_le_bytes(),
     )
-}
-
-fn put_split(record: &mut [u8], [low, high]: [usize; 2], value: u32) -> Option<()> {
-    let [a, b, c, d] = value.to_le_bytes();
-    put(record, low, [a, b])?;
-
-    put(record, high, [c, d])
-}
-
-fn put<const N: usize>(record: &mut [u8], at: usize, bytes: [u8; N]) -> Option<()> {
-    record
-        .get_mut(at..)?
-        .first_chunk_mut()
-        .map(|field| *field = bytes)
 }

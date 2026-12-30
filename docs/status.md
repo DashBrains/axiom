@@ -1,5 +1,82 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 3
+
+Complete. The private writer in the `ext4` crate frees blocks, tree nodes,
+attribute blocks and inodes. A file that loses its last name, or that becomes
+shorter, gets an entry on the disk in the same transaction. Its blocks are then
+freed from the end, in steps with fixed limits. A mount finishes every entry
+that a power cut left, and is ready only after that. Both forms work, the list
+in the inodes and the orphan file. The writer still has no call that removes a
+name or sets a size, so tests change the directory or start the shortening. No
+program can use the writer.
+
+The tests cut the power at every write and flush of 14 runs on four volumes,
+which gave 8,979 different disks. They cover files without a name, files with a
+name, and both at once, trees of depth 0 to 3, holes, unwritten extents, and
+attribute blocks with one and more users. 130 of the recoveries were cut again,
+which gave 15,063 more disks. Each request of a release, a shortening and a
+cleanup also fails once, in three ways, which gave 4,587 disks. The model
+writes new bytes to every freed block that the writer calls usable, so a block
+that is used too early shows as damage.
+
+- `system/filesystem/ext4/src/writer/` has six new files. `space.rs` keeps the
+  numbers per group and the ranges that wait. `edit.rs` changes one block or
+  record. `free.rs` checks and frees blocks, inodes and attribute blocks.
+  `tree.rs` cuts the end of an extent tree. `orphans.rs` keeps the entries, and
+  `shorten.rs` has the steps. `opening.rs`, `life.rs` and `volume.rs` use them.
+- The recovery planner returns the orphan entries instead of refusing them.
+  `inode.rs` can read an inode without links if the caller asks for it.
+- `src/mistake.rs` names 40 mistakes. The 13 new ones are a block that is used
+  too early, a missing checksum or counter, a second entry, an entry that goes
+  too early, and flags that an unmount clears too early.
+- `src/writer/tests/orphans.rs`, `places.rs` and `damage.rs` are new. The other
+  test files learned to plant files with a given tree and to count the users of
+  attribute blocks.
+- `tools/mkext4/fixtures/crash.pl` gives the new disks to `e2fsck`. With a file
+  that waits to be shortened, `debugfs` replays the journal instead.
+- ADR 0058 and the architecture, design, development and invariant documents
+  describe the change. Invariants V27 to V29 are new, and V25 and V26 changed.
+- `Cargo.toml` compiles the `ext4` and `crc` crates at level 1 in debug builds.
+  Overflow checks and debug assertions stay on. The tests of the library take 9
+  seconds with four threads instead of 45.
+- No dependency was added.
+
+Decisions:
+
+- The entries and inodes of all files that wait are checked before the first
+  write of a mount. Damage in their trees, bitmaps or attribute blocks appears
+  only during the cleanup. The finished steps stay then, the volume gets the
+  mark for errors, and the mount fails.
+- `release` takes the time of the call, because a commit block has a time.
+- `unmount` reports how many files still wait. Such a volume stays in use, and
+  the next mount for writing finishes it.
+- `e2fsck` 1.47.0 damages a file with tree nodes outside the inode when it
+  finishes its shortening. The same happens on a volume that only `mke2fs` and
+  `debugfs` wrote. Mount such a volume with Axiom first.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 239 tests, 150 of them in the
+  library of `ext4`.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy -p ext4 -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `perl -c tools/mkext4/fixtures/crash.pl` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` or
+  `debugfs` got 8,300 disks of the crash tests.
+- Each of 59 checks of the new code was removed once in a copy. A test failed
+  for 52 of them. The other seven change no guarantee, because an earlier read
+  or parser makes the same check.
+
+Known limits: `e2fsck` cannot check its own cleanup of a shortened file, because of the fault
+above. No disk went through a Linux mount, and no real drive lost power. Hosted
+CI remains pending. The next step, allocation and writing files, is not
+started.
+
 ## M61 ext4 writes and journal, step 2
 
 Complete. A private writer in the `ext4` crate commits, checkpoints and

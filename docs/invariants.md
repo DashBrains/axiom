@@ -879,11 +879,32 @@ plant.
   errors then. Else the call reports the failure of the device.
 - **V25. A refused volume is unchanged.** All checks and allocations come
   before the first write, and they see the volume as it will be after the
-  replay. After the first write only the device can fail. A mount can stop
-  between any two writes and be repeated.
-- **V26. Changes use fixed memory.** One operation changes at most 48 blocks,
-  one transaction has at most 128, and at most 256 wait in memory. The mount
-  allocates the buffers for all of them. A change allocates nothing.
+  replay. The entries and inodes of all files that wait are among them. After
+  the first write only the device can fail, or damage appears in the tree, a
+  bitmap, or the attributes of a file that waits. Then the finished steps stay,
+  the volume gets the mark for errors, and the next mount for writing refuses
+  it. A mount can stop between any two writes and be repeated.
+- **V26. Changes use fixed memory.** One operation changes at most 48 blocks
+  and frees at most 256 ranges. One transaction has at most 128 blocks. At most
+  256 changed blocks and 1,024 freed ranges wait in memory. The mount allocates
+  the buffers for all of them. A change allocates nothing. One step that frees
+  blocks makes at most 192 metadata visits, in at most 16 groups and 16 leaves.
+- **V27. A freed block waits.** A block of file data can be used again when the
+  transaction that freed it is durable. A block that can have an image in the
+  log waits until a checkpoint empties the log. These are tree nodes, attribute
+  blocks, and blocks of a directory. The bitmap marks both as free at once, so
+  an allocation must also ask `Space::waits`.
+- **V28. A file that waits has one entry on the disk.** The entry comes in the
+  operation that takes the last name or sets the smaller size. It goes with the
+  last block behind the end, or with the inode of a file without a name. A
+  mount finishes every entry before the volume is ready. An unmount that leaves
+  an entry leaves the volume in use. The last place is kept for a file that
+  nobody uses.
+- **V29. Damage frees nothing else.** Before a bitmap, a tree node, or a
+  count of users changes, each block is compared with the end of the volume,
+  the journal, the orphan file, the pointers of the resize inode, and the
+  bitmaps and tables of its flexible group. A block that is already free, or a count above the size
+  of its group, is damage too. The whole operation is dropped then.
 
 ## Channels
 

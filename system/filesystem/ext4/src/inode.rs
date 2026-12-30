@@ -96,6 +96,9 @@ pub struct Inode {
     pub(crate) blocks: u64,
     pub(crate) block_unit: u32,
     pub(crate) flags: u32,
+    /// The inode after this one, while it is on the orphan list. The deletion
+    /// time of a removed inode lies in the same place.
+    pub(crate) next_orphan: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,11 +107,20 @@ pub(crate) struct InodeLocation {
     pub(crate) offset: usize,
 }
 
+/// Whether an inode without a name is valid where it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Names {
+    Required,
+    /// The inode is an orphan of the writer.
+    Optional,
+}
+
 pub(crate) struct InodeContext<'a> {
     pub(crate) mount: u64,
     pub(crate) number: InodeNumber,
     pub(crate) location: InodeLocation,
     pub(crate) sb: &'a CheckedSuperblock,
+    pub(crate) names: Names,
 }
 
 const INDEX: u32 = 0x1000;
@@ -158,8 +170,43 @@ impl Inode {
         self.flags & EXTENTS != 0
     }
 
+    /// True if the inode's blocks hang on an extent tree. Other kinds keep a
+    /// device number or nothing in the same place.
+    pub(crate) fn has_tree(&self) -> bool {
+        self.has_extents()
+            && matches!(
+                self.metadata.kind,
+                Kind::File | Kind::Directory | Kind::Symlink
+            )
+    }
+
+    /// True if the inode has no block but one for attributes.
+    pub(crate) fn is_inline(&self, block_size: u32) -> bool {
+        let attributes = if self.attribute_block == 0 {
+            0
+        } else {
+            u64::from(block_size / self.block_unit)
+        };
+
+        self.blocks == attributes
+    }
+
     pub(crate) fn is_indexed(&self) -> bool {
         self.flags & INDEX != 0
+    }
+
+    /// True once the last name is gone.
+    pub(crate) fn is_nameless(&self) -> bool {
+        self.metadata.links == Some(0)
+    }
+
+    /// How a later read of the same inode treats its names.
+    pub(crate) fn names(&self) -> Names {
+        if self.is_nameless() {
+            Names::Optional
+        } else {
+            Names::Required
+        }
     }
 
     pub(crate) fn corrupt(&self) -> Corruption {
@@ -191,7 +238,10 @@ fn decode(bytes: Bytes<'_>, ctx: &InodeContext<'_>) -> Option<Inode> {
     let mode = bytes.u16(0)?;
     let kind = Kind::from_mode(mode)?;
     let links = bytes.u16(0x1a)?;
-    if links == 0 || !extra.is_multiple_of(4) || 128 + usize::from(extra) > bytes.0.len() {
+    if (links == 0 && ctx.names == Names::Required)
+        || !extra.is_multiple_of(4)
+        || 128 + usize::from(extra) > bytes.0.len()
+    {
         return None;
     }
     let ro = ctx.sb.info.features.read_only_compatible;
@@ -258,6 +308,7 @@ fn decode(bytes: Bytes<'_>, ctx: &InodeContext<'_>) -> Option<Inode> {
         blocks,
         block_unit,
         flags,
+        next_orphan: bytes.u32(0x14)?,
     })
 }
 

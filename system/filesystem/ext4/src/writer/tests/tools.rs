@@ -7,21 +7,24 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use super::bytes::be32;
+use super::super::opening::{OpenStep, Opening};
+use super::bytes::{be32, le16};
 use super::cuts::{Cut, Kind, Plan, each};
-use super::disk::{Image, SECTOR};
+use super::disk::{Drive, Image, SECTOR};
 use super::files::VOLUMES;
 use super::foreign::{Totals, takeover};
 use super::journal::{self, Header, Number, Writer};
-use super::life::{Life, Trace};
+use super::life::Trace;
+use super::orphans::TRACES;
 use super::simulation::mix;
 use super::std::path::PathBuf;
 use super::std::{env, eprintln, fs, thread};
-use super::walk::{Layout, Tree, walk};
+use super::walk::{Layout, Tree, walk, walk_owners};
+use crate::Timestamp;
 
 /// What the tool does with a disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +39,58 @@ enum Task {
     /// A first descriptor with an old last sector, and an old commit block with
     /// its number. The tool reports that and replays nothing.
     OldCommit,
+    /// The same as a raw disk, but the tool would not finish what waits as a
+    /// mount does: a file with a name, or any file next to a torn commit block.
+    /// So another tool only replays the journal, and this one checks the result.
+    Replayed,
+}
+
+/// The inodes that wait after the journal was replayed.
+#[derive(Default)]
+struct Waits {
+    /// Without a name.
+    gone: Vec<u32>,
+    /// With blocks behind the end, and a size that covers them.
+    cut: Vec<(u32, usize)>,
+}
+
+impl Waits {
+    fn read(replayed: &Image, layout: &Layout) -> Self {
+        let mut waits = Self::default();
+        let last = u32::try_from(layout.groups).unwrap() * layout.inodes_per_group;
+        for number in layout.first_inode..=last {
+            let record = layout.record(replayed, number);
+            if le16(&record, 0) != 0 && le16(&record, 0x1a) == 0 {
+                waits.gone.push(number);
+            }
+        }
+        for (&number, node) in &walk_owners(replayed).unwrap().tree.nodes {
+            let end = match node.content.last() {
+                Some((logical, _)) => (logical + 1) * layout.block,
+                None => 0,
+            };
+            let size = usize::try_from(node.size).unwrap();
+            if size.next_multiple_of(layout.block) < end {
+                waits.cut.push((number, end));
+            }
+        }
+
+        waits
+    }
+
+    /// Writes the fields that `crash.pl` reads.
+    fn write(&self, line: &mut String) {
+        let gone: Vec<_> = self.gone.iter().map(u32::to_string).collect();
+        let cut = self.cut.iter();
+        let cut: Vec<_> = cut
+            .map(|(number, size)| format!("{number}:{size}"))
+            .collect();
+        for (name, inodes) in [("gone", gone), ("cut", cut)] {
+            if !inodes.is_empty() {
+                write!(line, " {name}={}", inodes.join(",")).unwrap();
+            }
+        }
+    }
 }
 
 struct Disk<'a> {
@@ -44,29 +99,47 @@ struct Disk<'a> {
     legal: &'a [Tree],
     /// After our own recovery.
     ours: &'a Image,
+    /// Before our own recovery finished what waits.
+    replayed: &'a Image,
+    waits: &'a Waits,
+}
+
+/// Which disks of a trace the tools see.
+#[derive(Clone, Copy)]
+struct Sample {
+    random: usize,
+    /// One of this many different disks.
+    every: usize,
 }
 
 type Visit<'a> = &'a mut dyn FnMut(&Disk<'_>);
 
-/// Calls `visit` for every disk of a trace, in the same order each time.
-fn disks(trace: &Trace, random: usize, visit: Visit<'_>) {
+/// Calls `visit` for the disks of a trace, in the same order each time.
+fn disks(trace: &Trace, sample: Sample, visit: Visit<'_>) {
     let layout = Layout::read(&trace.base);
     let mut raw = BTreeSet::new();
     let mut recovered = BTreeSet::new();
-    each(trace, Plan::full(random, 81), &mut |cut| {
+    each(trace, Plan::full(sample.random, 81), &mut |cut| {
         let legal = &trace.states[cut.low..=cut.high];
-        if !raw.insert(cut.image.fingerprint(|_| true)) {
+        let new = raw.insert(cut.image.fingerprint(|_| true));
+        if !new || !raw.len().is_multiple_of(sample.every) {
             return Ok(());
         }
-        let mut life = Life::with_tree(cut.image.clone(), Tree::default(), 82);
-        life.open().unwrap();
-        life.unmount().unwrap();
-        let ours = life.drive.image();
+        let (replayed, ours) = recover(cut.image);
+        let waits = match &replayed {
+            Some(replayed) => Waits::read(replayed, &layout),
+            None => Waits::default(),
+        };
+        let replayed = replayed.as_ref().unwrap_or(&ours);
+        let torn = has_torn_commit(cut.image, &layout);
+        let waiting = !(waits.gone.is_empty() && waits.cut.is_empty());
         // The tool needs a second superblock for a torn one, so it gets these
         // after our recovery alone.
         if !cut.torn {
             visit(&Disk {
-                task: if has_torn_commit(cut.image, &layout) {
+                task: if !waits.cut.is_empty() || torn && waiting {
+                    Task::Replayed
+                } else if torn {
                     Task::TornCommit
                 } else {
                     Task::Raw
@@ -74,14 +147,19 @@ fn disks(trace: &Trace, random: usize, visit: Visit<'_>) {
                 image: cut.image,
                 legal,
                 ours: &ours,
+                replayed,
+                waits: &waits,
             });
         }
-        if let Some(image) = with_old_commit(cut, &layout) {
+        let old = with_old_commit(cut, &layout).filter(|_| !waiting);
+        if let Some(image) = old {
             visit(&Disk {
                 task: Task::OldCommit,
                 image: &image,
                 legal,
                 ours: &ours,
+                replayed,
+                waits: &waits,
             });
         }
 
@@ -92,12 +170,40 @@ fn disks(trace: &Trace, random: usize, visit: Visit<'_>) {
                 image: &ours,
                 legal,
                 ours: &ours,
+                replayed,
+                waits: &waits,
             });
         }
 
         Ok(())
     })
     .unwrap();
+}
+
+/// Returns the disk after our recovery and unmount. If something waits, also the
+/// disk before the first step that finishes it.
+fn recover(image: &Image) -> (Option<Image>, Image) {
+    let drive = Drive::new(image.clone());
+    let now = Timestamp {
+        seconds: 1_800_000_000,
+        nanoseconds: 0,
+    };
+    let mut opening = Opening::new(drive.clone(), now, [82; 12]).unwrap();
+    let mut replayed = None;
+    let volume = loop {
+        match opening.step().unwrap() {
+            OpenStep::More(next) => {
+                if next.finishes_orphans() && replayed.is_none() {
+                    replayed = Some(drive.image());
+                }
+                opening = next;
+            }
+            OpenStep::Ready(volume) => break volume,
+        }
+    };
+    volume.unmount(now).map_err(|failed| failed.error).unwrap();
+
+    (replayed, drive.image())
 }
 
 fn has_torn_commit(image: &Image, layout: &Layout) -> bool {
@@ -144,22 +250,50 @@ fn with_old_commit(cut: &Cut<'_>, layout: &Layout) -> Option<Image> {
     Some(image)
 }
 
-/// Runs `work` for the name, the trace, and the random cuts of each long test,
+/// Runs `work` for the name, the trace, and the sample of each long test,
 /// all at the same time.
-fn for_each_trace(work: impl Fn(&str, &Trace, usize) + Sync) {
+fn for_each_trace(work: impl Fn(&str, &Trace, Sample) + Sync) {
     let work = &work;
     thread::scope(|scope| {
         for (stream, (name, _)) in (1..).zip(VOLUMES) {
             scope.spawn(move || {
                 let trace = mix(name, stream, 200).trace();
-                work(&format!("mix-{name}"), &trace, 60);
+                work(
+                    &format!("mix-{name}"),
+                    &trace,
+                    Sample {
+                        random: 60,
+                        every: 1,
+                    },
+                );
             });
         }
         for name in ["list-4k", "file-1k"] {
             scope.spawn(move || {
                 let trace = takeover(name, Totals::Right).trace();
-                work(&format!("takeover-{name}"), &trace, 10);
+                work(
+                    &format!("takeover-{name}"),
+                    &trace,
+                    Sample {
+                        random: 10,
+                        every: 1,
+                    },
+                );
             });
+        }
+        for (kind, traced, names) in TRACES {
+            for name in names {
+                scope.spawn(move || {
+                    work(
+                        &format!("{kind}-{name}"),
+                        &traced(name),
+                        Sample {
+                            random: 10,
+                            every: 2,
+                        },
+                    )
+                });
+            }
         }
     });
 }
@@ -189,13 +323,13 @@ fn directory() -> Option<PathBuf> {
 }
 
 /// Writes the base of each trace, the pool, and one line for each disk with
-/// its task, the form of its orphans, and its sectors.
+/// its task, the form of its orphans, the inodes that wait, and its sectors.
 #[test]
 fn disks_go_to_other_tools() {
     let Some(directory) = directory() else {
         return;
     };
-    for_each_trace(|name, trace, random| {
+    for_each_trace(|name, trace, sample| {
         let orphans = match Layout::read(&trace.base).orphan_file {
             Some(_) => "file",
             None => "list",
@@ -203,9 +337,12 @@ fn disks_go_to_other_tools() {
         let mut pool = Pool::default();
         let mut lines = String::new();
         let mut count = 0;
-        disks(trace, random, &mut |disk| {
+        disks(trace, sample, &mut |disk| {
             count += 1;
             write!(lines, "{:?} {orphans}", disk.task).unwrap();
+            if disk.task != Task::Recovered {
+                disk.waits.write(&mut lines);
+            }
             for (offset, bytes) in disk.image.changes() {
                 let place = pool.place(bytes);
                 write!(lines, " {}:{place}", offset / SECTOR).unwrap();
@@ -219,13 +356,25 @@ fn disks_go_to_other_tools() {
     });
 }
 
+/// The first sector that two replays left with different bytes. Each writes its
+/// own superblock and journal header.
+fn first_difference(one: &Image, two: &Image, layout: &Layout) -> Option<usize> {
+    let bytes = |image: &Image, offset| image.bytes(offset, SECTOR);
+
+    one.changes()
+        .chain(two.changes())
+        .map(|(offset, _)| offset)
+        .filter(|&offset| layout.log_place(offset).is_none() && !(1024..2048).contains(&offset))
+        .find(|&offset| bytes(one, offset) != bytes(two, offset))
+}
+
 /// Reads one line for each disk with the sectors that it has now.
 #[test]
 fn other_tools_find_the_same_files() {
     let Some(directory) = directory() else {
         return;
     };
-    for_each_trace(|name, trace, random| {
+    for_each_trace(|name, trace, sample| {
         let base = fs::read(directory.join(format!("{name}.base"))).unwrap();
         assert!(base == trace.base.base());
         let pool = fs::read(directory.join(format!("{name}.pool"))).unwrap();
@@ -234,7 +383,7 @@ fn other_tools_find_the_same_files() {
         let layout = Layout::read(&trace.base);
         let mut trees = BTreeMap::new();
         let mut count = 0;
-        disks(trace, random, &mut |disk| {
+        disks(trace, sample, &mut |disk| {
             count += 1;
             let context = format!("{name}, disk {count}, {:?}", disk.task);
             let mut image = trace.base.clone();
@@ -243,6 +392,14 @@ fn other_tools_find_the_same_files() {
                 let place: usize = place.parse().unwrap();
                 let sector: usize = sector.parse().unwrap();
                 image.write(sector * SECTOR, &pool[place * SECTOR..][..SECTOR]);
+            }
+            if disk.task == Task::Replayed {
+                assert_eq!(
+                    first_difference(&image, disk.replayed, &layout),
+                    None,
+                    "{context}"
+                );
+                return;
             }
             let walked = walk(&image).unwrap_or_else(|error| panic!("{context}: {error}"));
             assert!(!walked.in_use, "{context}");

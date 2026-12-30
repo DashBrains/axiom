@@ -58,6 +58,7 @@ pub enum Corruption {
     /// The primary superblock at byte 1024.
     Superblock(SuperblockField),
     Descriptor(u64),
+    BlockBitmap(u64),
     InodeBitmap(u64),
     Inode(u32),
     Extent(u64),
@@ -90,6 +91,7 @@ impl fmt::Display for Corruption {
                 write!(f, "invalid {field:?} in ext4 superblock at byte 1024")
             }
             Self::Descriptor(block) => write!(f, "invalid group descriptor at block {block}"),
+            Self::BlockBitmap(block) => write!(f, "invalid block bitmap at block {block}"),
             Self::InodeBitmap(block) => write!(f, "invalid inode bitmap at block {block}"),
             Self::Inode(number) => write!(f, "invalid inode {number}"),
             Self::Extent(block) => write!(f, "invalid extent node at block {block}"),

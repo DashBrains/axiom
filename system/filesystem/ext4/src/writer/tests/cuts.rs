@@ -20,6 +20,8 @@ pub(super) enum Kind {
     OnlyLast,
     /// One half of a superblock, with or without the writes before it.
     HalfSuperblock,
+    /// The same for a block of the orphan file.
+    HalfOrphanBlock,
     /// A descriptor without its last sector.
     OldTail,
     /// A torn block after a missing one.
@@ -184,16 +186,27 @@ impl Walk<'_> {
         }
 
         let superblock = 1024 / self.layout.block * self.layout.block;
-        if offset == superblock {
-            let first = (1 << ((1024 - superblock) / SECTOR + 1)) - 1;
+        let halves = if offset == superblock {
+            Some((Kind::HalfSuperblock, (1024 - superblock) / SECTOR + 1))
+        } else if self
+            .layout
+            .orphan_blocks
+            .contains(&(offset / self.layout.block))
+        {
+            Some((Kind::HalfOrphanBlock, data.len() / SECTOR / 2))
+        } else {
+            None
+        };
+        if let Some((kind, sectors)) = halves {
+            let first = (1 << sectors) - 1;
             for half in [first, !first] {
                 masks.fill(WHOLE);
                 masks[count - 1] = half;
-                self.cut(Kind::HalfSuperblock, &masks)?;
+                self.cut(kind, &masks)?;
                 if count > 1 {
                     masks.fill(0);
                     masks[count - 1] = half;
-                    self.cut(Kind::HalfSuperblock, &masks)?;
+                    self.cut(kind, &masks)?;
                 }
             }
             masks.fill(WHOLE);

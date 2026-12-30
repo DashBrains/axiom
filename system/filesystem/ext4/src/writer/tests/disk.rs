@@ -8,7 +8,7 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use super::super::device::{BlockWrite, Persistence};
-use super::bytes::Rng;
+use super::bytes::{Rng, crc};
 use crate::{BlockRead, DeviceError};
 
 pub(super) const SECTOR: usize = 512;
@@ -18,10 +18,15 @@ pub(super) fn span(start: usize, length: usize) -> Range<usize> {
     start..start + length
 }
 
+/// The checksum of a range of bytes, by its start, its end, and the first state.
+type Sums = BTreeMap<(usize, usize, u32), u32>;
+
 /// The content of a disk. Copies share the sectors that no write changed.
 #[derive(Clone)]
 pub(super) struct Image {
     base: Rc<Vec<u8>>,
+    /// Checksums of bytes that no write of a copy changed.
+    sums: Rc<RefCell<Sums>>,
     changed: BTreeMap<usize, Sector>,
 }
 
@@ -36,6 +41,7 @@ impl Image {
     pub(super) fn new(bytes: Vec<u8>) -> Self {
         Self {
             base: Rc::new(bytes),
+            sums: Rc::default(),
             changed: BTreeMap::new(),
         }
     }
@@ -59,6 +65,28 @@ impl Image {
         self.read(offset, &mut bytes);
 
         bytes
+    }
+
+    /// The checksum of these bytes, which starts from `state`. The offset is that
+    /// of a sector.
+    pub(super) fn crc(&self, state: u32, span: Range<usize>) -> u32 {
+        let first = span.start / SECTOR;
+        let end = span.end.div_ceil(SECTOR);
+        let sum = || {
+            let bytes = self.bytes(span.start, (end - first) * SECTOR);
+            crc(state, &bytes[..span.len()])
+        };
+        if self.changed.range(first..end).next().is_some() {
+            return sum();
+        }
+        let key = (span.start, span.end, state);
+        if let Some(&known) = self.sums.borrow().get(&key) {
+            return known;
+        }
+        let sum = sum();
+        self.sums.borrow_mut().insert(key, sum);
+
+        sum
     }
 
     pub(super) fn write(&mut self, offset: usize, data: &[u8]) {

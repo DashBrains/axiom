@@ -11,11 +11,12 @@ use super::bytes::{crc, le16, le32, put16, put32};
 use super::directed::{append, many_files};
 use super::disk::{Drive, Fault, Image, span};
 use super::files::{
-    Shape, change_record, change_superblock, free_blocks, number_of, plant_tree, volume,
+    Extent, Shape, change_record, change_superblock, free_blocks, number_of, plant_tree, settle,
+    volume,
 };
 use super::journal::{header, read_log};
 use super::life::{Fields, Life, NOTHING, open};
-use super::walk::{Layout, walk};
+use super::walk::{Layout, Tree, walk};
 use crate::journal::{Planner, Planning, Refusal};
 use crate::{BlockRead, Corruption, DeviceError, InodeId, InodeNumber, SuperblockField, Timestamp};
 
@@ -503,33 +504,6 @@ fn in_use(name: &str) -> Image {
 }
 
 #[test]
-fn orphans_are_not_supported_yet() {
-    let mut listed = in_use("list-1k");
-    change_superblock(&mut listed, |sb| put32(sb, 0xe8, 14));
-
-    let mut filed = in_use("file-1k");
-    let layout = Layout::read(&filed);
-    let number = layout.orphan_file.unwrap();
-    let record = layout.record(&filed, number);
-    let block = le32(&record, 0x3c) as usize;
-    let seed = layout.inode_seed(number, &record);
-    filed.edit(span(block * layout.block, layout.block), |bytes| {
-        put32(bytes, 8, 15);
-        let start = crc(seed, &(block as u64).to_le_bytes());
-        let end = bytes.len() - 8;
-        let sum = crc(start, &bytes[..end]);
-        put32(bytes, end + 4, sum);
-    });
-
-    for image in [listed, filed] {
-        let drive = Drive::new(image);
-        let error = open(drive.clone(), NOW, [3; 12]).map(drop);
-        assert_eq!(error, Err(OpenError::Orphans));
-        assert_eq!(drive.requests().writes, 0);
-    }
-}
-
-#[test]
 fn a_damaged_root_directory_leaves_the_header_alone() {
     let mut image = volume("list-1k");
     change_record(&mut image, 2, |record| put16(record, 0, 0o100_755));
@@ -651,14 +625,22 @@ fn large_orphan_file(image: &mut Image, entries: &[usize]) {
     let runs: Vec<_> = data
         .iter()
         .enumerate()
-        .map(|(logical, &block)| (logical, block, 1))
+        .map(|(logical, &physical)| Extent {
+            logical,
+            physical,
+            length: 1,
+            unwritten: false,
+        })
         .collect();
     let shape = Shape {
         runs: &runs,
         runs_per_leaf: 4,
+        fanout: usize::MAX,
+        depth: 2,
         free: tree,
     };
     assert_eq!(plant_tree(image, number, &shape), 130);
+    settle(image);
 }
 
 #[test]
@@ -678,17 +660,25 @@ fn every_block_of_the_orphan_file_counts() {
         large_orphan_file(&mut clean, &[entry]);
         let corrupted = OpenError::Refused(Refusal::Corrupted);
         let mut active = in_use("file-1k");
+        let mut life = Life::with_tree(active.clone(), Tree::default(), 72);
+        life.open().unwrap();
+        life.unmount().unwrap();
+        let files = walk(&life.drive.image()).unwrap().tree;
         large_orphan_file(&mut active, &[entry]);
-        for (image, error) in [(clean, corrupted), (active, OpenError::Orphans)] {
-            let drive = Drive::new(image);
-            assert_eq!(open(drive.clone(), NOW, [3; 12]).map(drop), Err(error));
-            assert_eq!(drive.requests().writes, 0);
-        }
+        let drive = Drive::new(clean);
+        assert_eq!(open(drive.clone(), NOW, [3; 12]).map(drop), Err(corrupted));
+        assert_eq!(drive.requests().writes, 0);
+
+        // The file has a name, and nothing lies behind its end.
+        let mut life = Life::with_tree(active, files.clone(), 72);
+        life.open().unwrap();
+        life.unmount().unwrap();
+        assert_eq!(walk(&life.drive.image()).unwrap().tree, files);
     }
 }
 
 /// Splits the journal into 64 runs.
-fn journal_runs(layout: &Layout) -> Vec<(usize, usize, usize)> {
+fn journal_runs(layout: &Layout) -> Vec<Extent> {
     let blocks = layout.journal.len();
     let length = blocks / 64;
 
@@ -696,7 +686,12 @@ fn journal_runs(layout: &Layout) -> Vec<(usize, usize, usize)> {
         .map(|run| {
             let first = run * length;
             let end = if run == 63 { blocks } else { first + length };
-            (first, layout.journal[first], end - first)
+            Extent {
+                logical: first,
+                physical: layout.journal[first],
+                length: end - first,
+                unwritten: false,
+            }
         })
         .collect()
 }
@@ -721,6 +716,8 @@ fn the_tree_of_the_journal_has_at_most_60_blocks() {
         let shape = Shape {
             runs: &runs,
             runs_per_leaf,
+            fanout: usize::MAX,
+            depth: 2,
             free: &free_blocks(&original),
         };
         assert_eq!(plant_tree(&mut image, 8, &shape), blocks);
@@ -744,6 +741,8 @@ fn a_tree_must_have_right_keys_and_lie_outside_its_file() {
     let mut shape = Shape {
         runs: &runs,
         runs_per_leaf: 4,
+        fanout: usize::MAX,
+        depth: 2,
         free: &free,
     };
     let mut wrong_key = original.clone();

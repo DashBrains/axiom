@@ -291,6 +291,7 @@ impl<D: BlockRead> Volume<D> {
                 number: inode.id.number,
                 location: inode.location,
                 sb: &self.sb,
+                names: inode.names(),
             },
         )?;
         if checked.id != inode.id {
