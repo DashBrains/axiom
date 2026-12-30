@@ -68,7 +68,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             },
             sb: plan.sb,
             mount,
-            cache: Cache::new(memory.reader),
+            cache: Cache::for_changes(memory.reader, memory.read),
         };
 
         let damaged = |number: InodeNumber| Cause::Corrupted(Corruption::Inode(number.0));
@@ -96,6 +96,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             scans,
             data_waits: false,
             tail_waits: false,
+            old_tail: None,
             scratch: memory.scratch,
             #[cfg(test)]
             most_visits: 0,

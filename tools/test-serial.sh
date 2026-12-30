@@ -1467,7 +1467,7 @@ check_case() {
                 stop) stop_checks=135 ;;
                 last-close) stop_checks=22 ;;
                 delegate-end) stop_checks=52 ;;
-                limits) stop_checks=33 ;;
+                limits) stop_checks=41 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;
                 threads-negative) stop_checks=61 ;;

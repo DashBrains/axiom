@@ -171,8 +171,9 @@ impl core::fmt::Display for MemoryStats {
     }
 }
 
-/// Most address spaces alive at once. The kernel objects run out first, because
-/// each process needs at least four of them.
+/// Most address spaces alive at once, a limit of its own until jobs remove it.
+/// It can be reached with most kernel objects still free. An ended process gives
+/// its address space back before it is settled, so it does not count here after that.
 pub(crate) const MAX_ADDRESS_SPACES: usize = 32;
 
 struct Memory {

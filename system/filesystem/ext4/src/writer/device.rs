@@ -1,4 +1,4 @@
-use crate::cache::MOUNT_BYTES;
+use crate::cache::{MOST_READ, MOUNT_BYTES};
 use crate::mistake::{Mistake, planted};
 use crate::{BlockRead, DeviceError};
 
@@ -192,6 +192,8 @@ impl<D: BlockWrite> BlockRead for Live<D> {
 pub(super) struct Memory {
     pub(super) changed: Changed,
     pub(super) reader: alloc::vec::Vec<u8>,
+    /// For the blocks that one operation reads as metadata.
+    pub(super) read: alloc::vec::Vec<u64>,
     /// One block for the records of the log.
     pub(super) record: alloc::vec::Vec<u8>,
     /// One block for a bitmap, a node, or a block of a file.
@@ -200,8 +202,12 @@ pub(super) struct Memory {
 
 impl Memory {
     pub(super) fn allocate(block_size: usize) -> Result<Self, alloc::collections::TryReserveError> {
+        let mut read = alloc::vec::Vec::new();
+        read.try_reserve_exact(MOST_READ)?;
+
         Ok(Self {
             changed: Changed::allocate(block_size)?,
+            read,
             reader: crate::journal::zeroed(MOUNT_BYTES)?,
             record: crate::journal::zeroed(block_size)?,
             scratch: crate::journal::zeroed(block_size)?,

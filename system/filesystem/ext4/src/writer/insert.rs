@@ -391,7 +391,7 @@ impl<D: BlockWrite> WritableVolume<D> {
                     // All entries move into a block, which has room for them.
                     let block = fresh.next().ok_or(damage)?;
                     part.room = room_of(block_bytes);
-                    let image = self.reader.create_block(block)?;
+                    let image = self.reader.create_block(block, inode.corrupt())?;
                     write_part(image, &part)
                         .and_then(|()| seal_node(image, seed))
                         .ok_or(damage)?;
@@ -488,7 +488,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
 
         part.entries = half..total;
-        let image = self.reader.create_block(second)?;
+        let image = self.reader.create_block(second, corrupt)?;
         write_part(image, &part)
             .and_then(|()| seal_node(image, seed))
             .ok_or(damage)?;

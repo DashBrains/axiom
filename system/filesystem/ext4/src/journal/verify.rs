@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use crate::descriptor::Descriptor;
 use crate::disk_bytes::Bytes;
 use crate::features::{NEEDS_RECOVERY, ORPHAN_FILE, ORPHAN_PRESENT};
 use crate::geometry::Geometry;
@@ -29,9 +30,30 @@ pub(super) struct Outcome {
     pub(super) first_orphan: u32,
 }
 
+/// The largest flexible group that can be written, in groups.
+const MAX_FLEXIBLE: usize = 64;
+
 pub(super) struct AfterReplay {
     pub(super) outcome: Outcome,
     pub(super) orphan_file: Option<OrphanPlaces>,
+    /// The descriptors before the next one in its flexible group.
+    pub(super) flexible: Vec<Descriptor>,
+}
+
+impl AfterReplay {
+    pub(super) fn new(
+        outcome: Outcome,
+        orphan_file: Option<OrphanPlaces>,
+    ) -> Result<Self, Refusal> {
+        let mut flexible = Vec::new();
+        flexible.try_reserve_exact(MAX_FLEXIBLE)?;
+
+        Ok(Self {
+            outcome,
+            orphan_file,
+            flexible,
+        })
+    }
 }
 
 pub(super) struct Protected<'a> {
@@ -105,7 +127,10 @@ impl Protected<'_> {
         if state & 4 != 0 && !planted(Mistake::StateBitIsClean) {
             return Err(Refusal::NeedsRecovery);
         }
-        if !image.checksum_matches()
+        // Without the clean bit, the bitmaps can be older than the files, and no log
+        // repairs that. A journal leaves the bit set.
+        if state & 1 == 0
+            || !image.checksum_matches()
             || orphan_present != (has_orphan_file && needs_recovery)
             || (has_orphan_file && image.le32::<0xe8>() != 0)
         {
@@ -116,7 +141,7 @@ impl Protected<'_> {
         let flags = if needs_recovery || orphan_present {
             RecoveryFlags::Set
         } else {
-            if state & 1 == 0 || first_orphan != 0 {
+            if first_orphan != 0 {
                 return Err(Refusal::Corrupted);
             }
             RecoveryFlags::Clear
@@ -141,10 +166,7 @@ impl Protected<'_> {
             return Err(Refusal::Corrupted);
         }
 
-        Ok(AfterReplay {
-            outcome,
-            orphan_file: Some(file),
-        })
+        AfterReplay::new(outcome, Some(file))
     }
 
     /// Checks the next group descriptors and adds their numbers. Returns true
@@ -155,7 +177,12 @@ impl Protected<'_> {
         pass: DescriptorPass<'_>,
     ) -> Result<bool, Refusal> {
         let DescriptorPass {
-            after,
+            after:
+                AfterReplay {
+                    orphan_file,
+                    flexible,
+                    ..
+                },
             numbers,
             block,
         } = pass;
@@ -179,10 +206,20 @@ impl Protected<'_> {
                 return Err(Refusal::Metadata(Corruption::Descriptor(physical)));
             }
             outside_descriptor(self.locations, geo, &descriptor)?;
-            if let Some(orphan) = &after.orphan_file {
+            if let Some(orphan) = orphan_file {
                 outside_descriptor(&orphan.locations, geo, &descriptor)?;
             }
+            if group.is_multiple_of(self.groups.per_flex) {
+                flexible.clear();
+            }
+            if flexible
+                .iter()
+                .any(|other| share_a_block(geo, [other, &descriptor.descriptor]))
+            {
+                return Err(Refusal::Metadata(Corruption::Descriptor(physical)));
+            }
             numbers.push(descriptor.numbers);
+            flexible.push(descriptor.descriptor);
         }
 
         Ok(true)
@@ -190,7 +227,7 @@ impl Protected<'_> {
 }
 
 pub(super) struct DescriptorPass<'a> {
-    pub(super) after: &'a AfterReplay,
+    pub(super) after: &'a mut AfterReplay,
     /// The numbers of the groups before the next one, with room for all.
     pub(super) numbers: &'a mut Vec<GroupNumbers>,
     pub(super) block: &'a mut [u8],
@@ -213,6 +250,25 @@ pub(super) fn outside_descriptor(
     }
 
     Ok(())
+}
+
+/// True if two groups have a bitmap or a part of their inode tables in the same
+/// place. A change for one of them would damage the other.
+fn share_a_block(geo: &Geometry, groups: [&Descriptor; 2]) -> bool {
+    let table_blocks = geo.table_blocks();
+    let [first, second] = groups.map(|group| {
+        [
+            group.block_bitmap..group.block_bitmap + 1,
+            group.inode_bitmap..group.inode_bitmap + 1,
+            group.inode_table..group.inode_table + table_blocks,
+        ]
+    });
+
+    first.iter().any(|one| {
+        second
+            .iter()
+            .any(|other| one.start < other.end && other.start < one.end)
+    })
 }
 
 pub(crate) fn superblock_in<'a>(

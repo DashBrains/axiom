@@ -1,6 +1,8 @@
 //! Changes to single blocks and records inside the running operation. Each
 //! checks the old bytes and computes the checksum of the new ones.
 
+use core::ops::Range;
+
 use crate::cache::{Block, Budget, Kind as BlockKind};
 use crate::checksum::{InodeSeed, MetadataSeed};
 use crate::disk_bytes::Bytes;
@@ -97,8 +99,24 @@ impl<D: BlockWrite> Volume<Live<D>> {
         Ok(image)
     }
 
-    /// Adds a new block of metadata to the operation. It has only zeros.
-    pub(super) fn create_block(&mut self, block: u64) -> Result<&mut [u8], WriteError> {
+    /// True if one of these blocks has an image, or if the operation has read one
+    /// of them as metadata. New bytes would then destroy what the operation
+    /// relies on, or a replay or a checkpoint would put the image over them.
+    pub(super) fn is_known_metadata(&self, blocks: &Range<u64>) -> bool {
+        self.device.changed.holds(blocks) || self.cache.has_read(blocks)
+    }
+
+    /// Adds a new block of metadata to the operation. It has only zeros. The
+    /// block is not known as metadata yet, unless a bitmap called one free that
+    /// is in use, maybe by the tree that this operation changes.
+    pub(super) fn create_block(
+        &mut self,
+        block: u64,
+        damage: Corruption,
+    ) -> Result<&mut [u8], WriteError> {
+        if self.is_known_metadata(&(block..block + 1)) {
+            return Err(WriteError::Corrupted(damage));
+        }
         let image = self.device.changed.create(block)?;
         self.cache.forget(block);
 

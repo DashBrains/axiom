@@ -635,19 +635,22 @@ them later:
 
 | Limit | Before | Now | What has changed with it |
 | --- | --- | --- | --- |
-| Handles in a process | 16 | 256 | The table is on the heap, where it takes 3 KiB. Only its address moves over a kernel stack. The teardown keeps no array of that length, because the table itself is its list. A heap without room for the table refuses the new process with `OutOfMemory`. |
+| Handles in a process | 16 | 256 | The table is on the heap, where it takes 3 KiB. Only the 24 bytes that name the allocation move over a kernel stack. The teardown keeps no array of that length, because the table itself is its list. A heap without room for the table refuses the new process with `OutOfMemory`. |
 | Objects | 128 | 1,024 | The table is on the heap too, and is made at boot. The record of a thread has an allocation of its own, so an entry has 104 bytes and not 184. The table takes 104 KiB, and nothing in the image. |
 
 A handle has 16 bits for the slot, so 256 slots do not change its format.
 
-**Memory for 1,024 objects.** The kernel's heap has 4 MiB. The ends of new channels with full queues
-need the most of it. With 992 of them, four messages of 256 bytes and eight handles in each queue,
+**Memory for 1,024 objects.** The kernel's heap has 4 MiB. The largest load that was measured is 992
+ends of new channels with full queues. With four messages of 256 bytes and eight handles in each queue,
 2,689,376 bytes are in use. The files of the RAM root take 1,060,864 of these. If they took their
 whole budget of 2 MiB, 468,640 bytes would still be free. The bytes of all messages have a budget
 of 1 MiB, which that load uses almost completely, so longer messages do not add to it. As many ends of old
-channels, which reserve their queues when they are made, need 2,435,424 bytes. The heap has no part
-that is set aside for one kind of object. A call that finds no room there returns `OutOfMemory` and
-leaves nothing behind.
+channels, which reserve their queues when they are made, need 2,435,424 bytes.
+
+These numbers leave out two things. An end that was used for a `channel_call` also has a record for 16
+calls, and memory objects have lists of their pages. The budgets of the RAM root, of messages, and of
+page lists together are larger than the heap. The heap has no part that is set aside for one kind of
+object. A call that finds no room there returns `OutOfMemory` and leaves nothing behind.
 
 **Files on the disk.** At most 128 files and directories together are open under `/disk`. `open`
 checks this before it creates or truncates anything and returns `OutOfMemory`. The volume counts its
@@ -803,7 +806,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `stop`, with step 2 of ADR 0063 | A process with 256 channel ends is killed. The first hold walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |
 | `fat-write` | 100 files and 28 directories are open under `/disk`. An `open` that would create one more returns `OutOfMemory`, and there is no new file. A file elsewhere still opens. | A limit for files alone, or a check after the file was created |
 | `mem-negative` | Several address spaces fill the 1,024 objects, because one has only 256 ranges. | An object that one refusal leaves behind |
-| `limits` | A process fills its 256 handles, uses the slots again in another order, spawns with a grant from the last one, and ends with every slot in use. Each call that makes an object is refused when none is free. Almost all objects are channel ends with full queues. A heap with holes of 2 KiB refuses a process, and one more hole of 3 KiB lets it start. | 255 handles or fewer objects. A slot that keeps its generation. An end that forgets a slot. Half a channel that stays. A stack slot that a refused process keeps |
+| `limits` | A process fills its 256 handles, uses the slots again in another order, spawns with a grant from the last one, and ends with every slot in use. Each call that makes an object is refused when none is free. Almost all objects are channel ends with full queues. A heap with holes of 2 KiB refuses a process, and one more hole of 3 KiB lets it start. A full heap refuses a thread, and a process at each of its records. Two programs with channel ends stop before the reaper runs. | 255 handles or fewer objects. A slot that keeps its generation. An end that forgets a slot. Half a channel that stays. A stack slot that a refused process or thread keeps. A reaper that halts with ends left, or that takes the next thread before them |
 | `msg`, `threads`, `stop`, `udev-reset` | `object_wait` with each condition of a channel, a process, a thread, and a device, already true and becoming true, also after the peer has ended. The caller's own thread is refused. `msg-negative` and `udev-negative` have the other rows of the failures. | One missing signal for each row of the table |
 | `waitset` | One set with 64 channels. Each gets a message in turn, and then all of them. Every key is reported. For one message the kernel counts the same number of checked entries with 8, 64, and 900 entries. | A limit below 64. A scan |
 | `waitset` | Three channels stay ready. With a count of 1, each is reported once in every three waits. With a count of 64, one wait returns exactly three events. | An entry that stays at the front, or one that is put back within the round |

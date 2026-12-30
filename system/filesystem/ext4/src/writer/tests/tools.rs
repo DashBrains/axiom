@@ -5,6 +5,7 @@
 //! with a directory in `AXIOM_EXT4_CRASH_DIR`. Without that variable the two
 //! tests do nothing.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -22,12 +23,68 @@ use super::foreign::{Totals, takeover};
 use super::journal::{self, Header, Number, Writer};
 use super::life::Trace;
 use super::orphans::TRACES;
+use super::random_names::{SHOWN, sequence};
 use super::simulation::mix;
 use super::std::path::PathBuf;
 use super::std::{env, eprintln, fs, thread};
 use super::walk::{Layout, Node, Tree, walk, walk_owners};
 use super::writes::WRITES;
 use crate::Timestamp;
+
+/// The disks of each trace that the tools see. A change of a trace or of the writer
+/// can change these numbers. Look at why before you write down new ones.
+const DISKS: [(&str, usize); 49] = [
+    ("both-file-4k", 1180),
+    ("both-list-1k", 1210),
+    ("cleanup-at-start-zero-file-1k", 136),
+    ("cleanup-at-start-zero-list-4k", 102),
+    ("cleanup-file-4k", 122),
+    ("cleanup-list-1k", 148),
+    ("data-syncs-list-4k", 53),
+    ("edges-file-1k", 357),
+    ("edges-list-4k", 346),
+    ("files-file-1k", 339),
+    ("files-list-4k", 301),
+    ("first-use-file-1k", 142),
+    ("first-use-list-4k", 139),
+    ("full-file-4k", 234),
+    ("full-list-1k", 244),
+    ("full-names-file-4k", 214),
+    ("full-names-list-1k", 171),
+    ("growing-file-1k", 185),
+    ("growing-list-4k", 192),
+    ("hidden-file-1k", 99),
+    ("hidden-list-4k", 91),
+    ("holes-file-4k", 331),
+    ("holes-list-1k", 320),
+    ("indexed-index-1k", 65),
+    ("kinds-file-4k", 545),
+    ("kinds-list-1k", 514),
+    ("largest-file-4k", 19),
+    ("largest-list-1k", 19),
+    ("mix-file-1k", 816),
+    ("mix-file-4k", 727),
+    ("mix-list-1k", 728),
+    ("mix-list-4k", 679),
+    ("random-file-1k", 289),
+    ("random-file-4k", 403),
+    ("random-list-1k", 300),
+    ("random-list-4k", 194),
+    ("removals-file-4k", 518),
+    ("removals-list-1k", 539),
+    ("renames-file-4k", 332),
+    ("renames-list-1k", 331),
+    ("rewriting-file-1k", 184),
+    ("rewriting-list-4k", 226),
+    ("shortenings-file-1k", 760),
+    ("shortenings-list-4k", 708),
+    ("takeover-file-1k", 32),
+    ("takeover-list-4k", 32),
+    ("unmounts-file-1k", 267),
+    ("unmounts-list-4k", 234),
+    ("wide-list-4k", 151),
+];
+const ALL_DISKS: usize = 16_268;
 
 /// What the tool does with a disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -400,52 +457,83 @@ fn with_old_commit(cut: &Cut<'_>, layout: &Layout) -> Option<Image> {
     Some(image)
 }
 
+/// How many disks of each kind of cut the tools saw.
+type Kinds = BTreeMap<Kind, usize>;
+
 /// Runs `work` for the name, the trace, and the sample of each long test,
-/// all at the same time.
-fn for_each_trace(work: impl Fn(&str, &Trace, Sample) + Sync) {
+/// all at the same time. It returns what the tools saw. Fewer disks than usual, or
+/// others, fail.
+fn for_each_trace(work: impl Fn(&str, &Trace, Sample) -> Kinds + Sync) {
     let work = &work;
-    thread::scope(|scope| {
+    let traces = thread::scope(|scope| {
+        let mut threads = Vec::new();
+        let mut start = |name: String, traced: Box<dyn FnOnce() -> Trace + Send>, sample| {
+            threads.push(scope.spawn(move || {
+                let kinds = work(&name, &traced(), sample);
+                (name, kinds)
+            }));
+        };
         for (stream, (name, _)) in (1..).zip(VOLUMES) {
-            scope.spawn(move || {
-                let trace = mix(name, stream, 200).trace();
-                work(
-                    &format!("mix-{name}"),
-                    &trace,
-                    Sample {
-                        random: 60,
-                        every: 1,
-                    },
-                );
-            });
+            let sample = Sample {
+                random: 60,
+                every: 1,
+            };
+            let traced = move || mix(name, stream, 200).trace();
+            start(format!("mix-{name}"), Box::new(traced), sample);
         }
         for name in ["list-4k", "file-1k"] {
-            scope.spawn(move || {
-                let trace = takeover(name, Totals::Right).trace();
-                work(
-                    &format!("takeover-{name}"),
-                    &trace,
-                    Sample {
-                        random: 10,
-                        every: 1,
-                    },
-                );
-            });
+            let sample = Sample {
+                random: 10,
+                every: 1,
+            };
+            let traced = move || takeover(name, Totals::Right).trace();
+            start(format!("takeover-{name}"), Box::new(traced), sample);
+        }
+        for shown in SHOWN {
+            let sample = Sample {
+                random: 10,
+                every: 2,
+            };
+            let (name, _) = VOLUMES[shown.0];
+            let traced = move || sequence(shown);
+            start(format!("random-{name}"), Box::new(traced), sample);
         }
         let removals = TRACES.iter().map(|trace| (trace, 2));
         let writes = WRITES.iter().map(|trace| (trace, 8));
         let changes = NAMES.iter().map(|trace| (trace, 8));
         for (&(kind, traced, names), every) in removals.chain(writes).chain(changes) {
             for &name in names {
-                scope.spawn(move || {
-                    work(
-                        &format!("{kind}-{name}"),
-                        &traced(name),
-                        Sample { random: 10, every },
-                    )
-                });
+                let sample = Sample { random: 10, every };
+                start(
+                    format!("{kind}-{name}"),
+                    Box::new(move || traced(name)),
+                    sample,
+                );
             }
         }
+
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<BTreeMap<_, _>>()
     });
+
+    let mut kinds = Kinds::new();
+    for (&kind, count) in traces.values().flatten() {
+        *kinds.entry(kind).or_default() += count;
+    }
+    let total: usize = kinds.values().sum();
+    eprintln!("{total} disks in all: {kinds:?}");
+    let expected = BTreeMap::from(DISKS);
+    for (name, kinds) in &traces {
+        let count = kinds.values().sum();
+        assert_eq!(expected.get(name.as_str()), Some(&count), "disks of {name}");
+    }
+    assert_eq!(traces.len(), DISKS.len(), "a trace is missing");
+    assert_eq!(total, ALL_DISKS);
+    for kind in Kind::ALL {
+        assert!(kinds.contains_key(&kind), "no disk of a cut with {kind:?}");
+    }
 }
 
 /// The sectors of many disks, each content once.
@@ -486,9 +574,9 @@ fn disks_go_to_other_tools() {
         };
         let mut pool = Pool::default();
         let mut lines = String::new();
-        let mut count = 0;
+        let mut kinds = Kinds::new();
         disks(trace, sample, &mut |disk| {
-            count += 1;
+            *kinds.entry(disk.cut.kind).or_default() += 1;
             write!(lines, "{:?} {orphans}", disk.task).unwrap();
             if disk.task != Task::Recovered {
                 disk.waits.write(&mut lines);
@@ -506,7 +594,8 @@ fn disks_go_to_other_tools() {
         fs::write(directory.join(format!("{name}.base")), trace.base.base()).unwrap();
         fs::write(directory.join(format!("{name}.pool")), &pool.bytes).unwrap();
         fs::write(directory.join(format!("{name}.disks")), lines).unwrap();
-        eprintln!("{name}: {count} disks for e2fsck");
+
+        kinds
     });
 }
 
@@ -538,8 +627,10 @@ fn other_tools_find_the_same_files() {
         let mut trees = BTreeMap::new();
         let mut rebuilt = 0;
         let mut count = 0;
+        let mut kinds = Kinds::new();
         disks(trace, sample, &mut |disk| {
             count += 1;
+            *kinds.entry(disk.cut.kind).or_default() += 1;
             let context = format!("{name}, disk {count}, {:?}", disk.task);
             let mut image = trace.base.clone();
             for entry in lines.next().unwrap().split_whitespace() {
@@ -579,5 +670,7 @@ fn other_tools_find_the_same_files() {
         });
         assert_eq!(lines.next(), None);
         eprintln!("{name}: e2fsck left {count} legal disks, and rebuilt {rebuilt} directories");
+
+        kinds
     });
 }

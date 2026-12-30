@@ -8,26 +8,8 @@ use ext4::checksum::{self, InodeSeed, MetadataSeed};
 use ext4::{BlockRead, DeviceError};
 use mkext4::{BlockSize, Image, Set, generate};
 
+use crate::rng::Rng;
 use crate::sparse::{Sparse, fixture};
-
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self(seed.max(1))
-    }
-
-    pub(crate) fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    pub(crate) fn below(&mut self, limit: usize) -> usize {
-        usize::try_from(self.next() % limit as u64).unwrap_or_else(|_| panic!("index fits usize"))
-    }
-}
 
 enum Medium {
     Generated(Image),

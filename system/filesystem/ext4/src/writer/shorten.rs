@@ -156,6 +156,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         let progress = self.cut_tree(keep, &mut work)?;
         if progress == Progress::Done || planted(Mistake::OrphanLeavesEarly) {
             self.end_shortening(&mut work)?;
+            // This can read the record of another file that waits.
+            self.check_freed(inode.corrupt())?;
         }
 
         Ok(progress)

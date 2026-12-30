@@ -20,6 +20,7 @@ pub mod device;
 pub mod memory;
 mod messages;
 mod record;
+pub mod start;
 pub mod thread;
 pub mod version;
 

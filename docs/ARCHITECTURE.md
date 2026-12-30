@@ -380,7 +380,8 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   they change, files that wait to be removed or shortened, and recovery. The
   crate exports `Opening` and `WritableVolume` from it, with their requests and
   errors. Its crash tests in `writer/tests/` have their own parser, journal
-  reader, and model.
+  reader, and model. `tests/write_fuzz.rs` changes damaged volumes through the
+  exported calls, on a device that checks each write.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
   `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,

@@ -429,10 +429,12 @@ impl Life {
 
         let mut tree = self.tree().clone();
         let node = Rc::make_mut(tree.nodes.get_mut(&id.number.0).unwrap());
-        if node.flags & INDEXED != 0 {
-            node.flags &= !INDEXED;
-            node.changed = stamp(now);
+        // Without an index nothing changes, so a sync has nothing to keep.
+        if node.flags & INDEXED == 0 {
+            return Ok(());
         }
+        node.flags &= !INDEXED;
+        node.changed = stamp(now);
         self.push(tree);
 
         Ok(())

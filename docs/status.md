@@ -82,6 +82,8 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
 Limits:
 
+- At most 32 address spaces still exist. An ended process no longer counts, also if handles to it are
+  open.
 - The first hold of an end still looks at up to 256 handles, and settling wakes all who wait for the
   process in one hold.
 - A change of a mapping that has begun is still finished when its process ends. The address space
@@ -108,6 +110,7 @@ Changed files:
 - `kernel/src/objects/mod.rs` has the two limits and makes the object table at boot.
   `kernel/src/process/mod.rs` makes the table of a process first. The record of a thread has its own
   allocation, which `kernel/src/objects/wait.rs` and `kernel/src/syscall/` follow.
+  `kernel/src/memory/mod.rs` says what the limit of 32 address spaces counts.
 - `kernel/src/objects/reaper.rs` keeps the place of its walk instead of a list of channel ends.
 - `kernel/src/ipc/mod.rs` checks at compile time that its counts fit the new limits.
 - `system/filesystem/vfs/`, `system/filesystem/fat32/`, and `kernel/src/filesystem/mod.rs` have the
@@ -140,7 +143,7 @@ Measurements:
 
 Changed expectations:
 
-- `fat-write` has 82 checks (67 before) and `mem-negative` 170 (165). The new case `limits` has 33.
+- `fat-write` has 82 checks (67 before) and `mem-negative` 170 (165). The new case `limits` has 41.
 - One program cannot fill the object table any more. `mem-negative` uses several programs, and
   `mem-program` takes most of the objects before `memtest` takes the rest.
 
@@ -158,7 +161,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `threads`, `threads-negative`, `thread-program`, `tls`, `futex`, `services`, `netd`, `shell`,
   `spawn`, `process`, `handles`, `sched`, `fs`, `fs-negative`, `fat`, `user-copy`, `udev-reset`, and
   `udev-negative`. `fat-write`, `stop`, `mem-negative`, and `limits` passed in release.
-- 16 mistakes, each made alone in a copy, all failed a case. Among them are a limit for files
+- After the last fixes, which also have eight of the checks in `limits`, the host tests, Clippy for the
+  workspace, for all cases together, and for `limits` alone, the format, and the layout passed again. So
+  did `limits`, `stop`, `last-close`, and `threads-negative` in debug, and `limits` in release.
+- 20 mistakes, each made alone in a copy, all failed a case. Among them are a limit for files
   alone, a check after the file was created, an object that a refusal leaves behind, and an end that
   withdraws the rights of only some channel ends in its first hold.
 - The full suites are left to the hosted CI.
@@ -166,13 +172,191 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 Limits:
 
 - The end of a process still withdraws all rights of its channel ends in one hold, now for up to 256
-  handles, and wakes the threads that wait at them.
+  handles, and wakes the threads that wait at them. The walk alone takes 0.18 ms for a full table in
+  debug on QEMU, and 2.5 microseconds in release.
+- Each turn of the kernel thread asks once whether a program has claimed the console input
+  (`process::console_input_claimed`), unless the kernel shell waits for a program. That looks at all
+  1,024 entries of the object table in a hold, also when most are empty, where it was 128 before. One
+  look takes 210 microseconds in debug on QEMU, and 4.8 in release. A count of the processes with a
+  claim would need no walk.
+- At most 32 address spaces exist, and programs can reach that with most objects still free. An ended
+  process counts while a handle to it is open, because its address space goes only after its last handle.
 - The searches for a free object look at up to 1,024 entries in a hold.
 - The heap has no part set aside for one kind of object. Programs that use the budgets for messages,
   RAM files, and page lists at once can fill it. Then calls return `OutOfMemory`.
 - The case for ext4 does not exist yet, because the kernel does not mount that file system.
 
 Step 6, the wait sets, has not started. It also needs the end of a process in several holds.
+
+## M61 ext4 writes and journal, step 6
+
+Complete. A test now changes damaged ext4 volumes, a random test mixes all
+operations of the writer, and the number of disks that `e2fsck` checks is fixed.
+The writer refuses six kinds of damage that it did not see before. All steps of
+ADR 0058 are built. No filesystem service exists yet, so no program can use the
+writer.
+
+The new fuzz test damages 5,000 volumes and makes 32 changes on each. Its device
+checks each write when it arrives. In the default run 3,849 volumes opened, 950
+of them were frozen by damage, and 60,199 of 110,268 changes succeeded. Runs with
+2,870,000 volumes and 21 other seeds end without a failed case. The random test
+makes 40 sequences of 60 calls. Every cut of them gave 22,339 disks, and 320
+recoveries were cut again, which gave 18,495 more.
+
+Faults that were found, each fixed and with a test of its own:
+
+- A damaged bitmap could call a block free that the same operation had read as
+  metadata: a tree node, a directory block, or an attribute block. The block then
+  became a block of a file as well. `write` returned success, and the bytes or
+  the tree were lost.
+- A file whose tree was damaged could free a block of attributes that belongs to
+  another shortened file, and read it as metadata in the same operation.
+- A damaged bitmap could also offer the old last block of a file that grows,
+  while the operation still needed its bytes.
+- Bytes that a damaged bitmap brought to a block of metadata left the old content
+  in the cache. The next mount showed other files than the running one.
+- A file whose own tree named one of its nodes as data could overwrite or free
+  that node.
+- Two groups with the same bitmap or parts of one table were accepted. A change
+  of one group then damaged the other. Such a volume is refused now.
+- A volume that was left with the flag for recovery but without the state bit for
+  a clean volume was recovered, but could not be opened again after an unmount. It
+  is refused now, before the first write.
+
+Changed files:
+
+- `system/filesystem/ext4/src/cache.rs` notes the blocks that an operation reads,
+  and `src/writer/allocate.rs` refuses to hand one of them out.
+- `system/filesystem/ext4/src/writer/` has the other checks in `edit.rs`,
+  `free.rs`, `write.rs`, and `names.rs`, and `src/journal/verify.rs` those of a
+  mount.
+- `system/filesystem/ext4/tests/write_fuzz.rs` and `tests/write_fuzz/` are new,
+  and `tests/support/rng.rs` has the random numbers of both fuzz tests.
+- `src/writer/tests/random_names.rs` mixes all operations. `costs.rs` there and
+  `tests/memory.rs` are new. They pin what calls cost and what a mounted volume
+  takes from the heap. The second one makes every call and allows no allocation
+  after the mount.
+- `src/writer/tests/tools.rs` has the number of disks of each trace. It also
+  gives four of the random sequences to `e2fsck`. `mistakes.rs` runs its
+  scenarios on four threads.
+- `src/writer/tests/allocation.rs` and `src/journal/tests.rs` have a test for
+  each fault, and for the choice of a group.
+- `Cargo.toml` builds `ext4` and `crc` with `opt-level` 3 for tests.
+- ADR 0058 has the new rules, the costs, and what a change of a damaged volume may
+  do. The architecture, development, and invariant documents follow. Invariants
+  V25 and V29 are stricter.
+- No dependency was added.
+
+Decisions:
+
+- One check where blocks are handed out covers every operation. It needs no more
+  visits, and 4 KiB of memory for each mount.
+- A damaged bitmap can still give away metadata that the operation did not read,
+  such as another block of names of the same directory. To find that, each change
+  would have to read the whole directory. ADR 0058 says so.
+- No check depends on the speed of the host. The fuzz test prints its time.
+- The target for the library tests is 60 seconds on the CI runner. ADR 0058 had
+  30. They took 49 seconds there before this change, spread evenly over the
+  cases, and no case was dropped.
+- `e2fsck` gets 16,268 disks. A run with fewer fails. The target stays at 2
+  minutes.
+- A volume takes 1,398 KiB from the heap with blocks of 4 KiB, all of it at the
+  mount. A sync after one new file writes 7 blocks and flushes twice.
+
+Times on the CI runner: 45 seconds for 268 library tests, 6 seconds for the fuzz
+test, and 104 seconds for the check with all 16,268 disks. One more library test
+came after that run.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 362 tests, 269 of them in the library of
+  `ext4`.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy -p ext4 -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0.
+- Each new check was removed or weakened once, and a test failed each time.
+
+Known limits: no disk went through a Linux mount, and no real drive lost power.
+Power cuts with blocks of 2 KiB and volumes with more than 2^32 blocks are not tested. A
+damaged inode bitmap that calls a used inode free lets a new file take its record.
+The filesystem service that uses the writer is the next milestone and not started.
+
+## M41 delegated process control, step 1a
+
+Complete. The `abi` crate now has a `no_std`, allocation-free writer and parser for the start
+record of ADR 0063, with typed names for item kinds and handle roles and host tests. No kernel
+path, runtime path, or program calls it yet, and the ABI version does not change.
+
+`encoded_len` computes the exact block length from a handle count and an argument slice, so a
+creator can reserve space before handle values are known. `write` encodes handles and arguments
+into a caller-supplied buffer, fails if any write does not fit or leaves bytes behind, and zeroes
+the header prefix on any error so no stale or half-valid record can pass parsing. `block_length`
+validates a 16-byte header prefix so a runtime can learn the block length before slicing the full
+record. `StartRecord::parse` reads every multi-byte field from bytes without requiring alignment,
+checks every rule of the record including exact block length before returning a value, ignores
+bytes past the declared length, and accepts unknown item kinds and unknown handle roles.
+
+Changed files:
+
+- `protocols/kernel-abi/src/start.rs` is new and holds the constants, `Kind`, `Role`,
+  `HandleEntry`, `StartError`, `block_length`, `StartRecord` (`parse`, `kinds`, `handles`, `find`,
+  `arguments`), `encoded_len`, `write`, and 14 host tests.
+- `protocols/kernel-abi/src/lib.rs` exports `pub mod start;`.
+- `docs/adr/0063-delegated-process-control.md` marks the start record writer and parser built
+  without callers in its part table.
+
+Decisions:
+
+- A handle value of 0 is refused by both parser and writer, because 0 is never a valid handle and
+  absent handles are omitted. Handles stay 64 bits on the wire (`u64`), with `HandleEntry::as_handle`
+  returning `Option<Handle>` for 32-bit handles.
+- Roles 1 to 3 refuse any non-zero argument, and role 16 refuses places above 3. Unknown roles
+  accept any argument and may repeat.
+- A non-zero reserved word in the header is refused, and duplicate item kinds are refused for
+  unknown kinds as well as known ones.
+- Unknown item kinds require a count of at least 1 and a valid aligned non-overlapping range, and
+  may have byte length 0. The next item, if there is one, starts at a strictly higher offset.
+- The declared block length must equal the end of the last item, or 16 when there are no items.
+  The parser ignores bytes past the declared length and does not reject non-zero bytes in
+  alignment gaps between items. In the writer, header, item directory, and handle entries are all
+  multiples of 8 bytes (checked by compile-time assertions) and arguments come last, so there are
+  no gap bytes between items.
+- No `spawn`-specific wrapper sits in `abi`. `encoded_len` takes a handle count. In the next step
+  `spawn` will pass `&[]` for empty argument bytes and `&[args]` for others.
+- No dependency and no `unsafe` code were added.
+
+Checks on arm64 macOS:
+
+- `cargo test -p abi` passed 89 tests (14 new tests in `start`, covering a hand-written byte
+  fixture, a 4-grant `MAX_ARGS` record, exact block length in both directions, a case for each
+  refusal including non-adjacent duplicate kinds and roles, second-entry zero handles, second-string
+  unterminated arguments, and 0-item lengths below 16, a valid block cut at every length, every
+  field changed, unknown kinds and roles, zero bytes in arguments, empty and absent arguments, 32
+  and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near `u32::MAX`, unaligned
+  input, writer error invalidation, and a 25,000-round fixed-seed mutation loop checked against an
+  independent reference oracle).
+- `cargo clippy --workspace --all-targets -- -D warnings` passed.
+- `cargo clippy --lib --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p abi -- -D warnings`
+  passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check` passed.
+- 25 wrong changes (12 initial plus 13 covering non-adjacent duplicates, second-entry checks,
+  exact length, and writer failures) were tried one at a time in scratch copies of
+  `protocols/kernel-abi/src/`, and the `start` host tests caught every one.
+- No kernel image, user program, QEMU case, or Miri run was executed because nothing outside `abi`
+  changed.
+
+Limits:
+
+- Nothing in the kernel or runtime writes or parses a start record yet.
+- `StartRecord::find` scans the handles item linearly, which can hold up to 4,094 entries within
+  the 64 KiB limit.
+
+The next step, writing the start record from `spawn` and the kernel's own starts and parsing it in
+the runtime, has not started.
 
 ## M37 waits and clocks, step 5
 

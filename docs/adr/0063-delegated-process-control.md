@@ -13,7 +13,8 @@ The end of a process becomes visible when its handles and its memory are gone.
 | Part | State |
 | --- | --- |
 | The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
-| The calls below, names, the start record, an address space that others can name, processes that outlive their handles, `process_exit_info` | Decided here, not built |
+| The start record | Decided here. The code that writes and reads it is built, and nothing calls it yet. |
+| The calls below, names, an address space that others can name, processes that outlive their handles, `process_exit_info` | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
