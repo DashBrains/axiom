@@ -73,6 +73,77 @@ Limits:
 The next step, writing the start record from `spawn` and the kernel's own starts and parsing it in
 the runtime, has not started.
 
+## M37 waits and clocks, step 3
+
+Complete. The runtime has `Mutex`, `Condvar`, and `Once` on private atomic words.
+An uncontended mutex makes no syscall. The heap and thread results use the mutex.
+The shared address-space handle uses the one-time cell.
+
+Dropping a join handle detaches the worker and releases its reference to the result.
+The last owner destroys an unused result in place. Spawn, join, and handle drop
+collect stopped entries separately. They close the handle and free the range if
+the closure returned and the worker released its reference to the result.
+
+### Changed files
+
+- `runtime/native/src/sync.rs` implements the locks. `heap.rs`, `memory.rs`, `thread.rs`,
+  and `lib.rs` use and expose them. `threads.rs` drops its yield-based wait.
+- `runtime/native/src/thread.rs` gives each thread a list entry and a completion flag.
+  The list keeps no closure result. `runtime/native/Cargo.toml` and `Cargo.lock` remove
+  the runtime's `spin` dependency.
+- `runtime/native/tests/sync.rs` checks guard traits, publication order, and notifications
+  during unlock. `tools/ci.sh` formats the host fixture and runs it through Clippy and Miri.
+- `tests/kernel/threadtest/`, `kernel/src/tests/futex/`, `job_program.rs`, and
+  `thread_program.rs` exercise the locks and detached resources. The atomic syscall counter
+  and short deadline clock hook are test-only. `tools/test-serial.sh` checks the new total.
+- ADR 0059, ADR 0061, G7, G8, the architecture, the design, the development guide, and the
+  README describe the runtime behavior.
+
+### Decisions
+
+- A finite condition wait reports a timeout after reacquiring its mutex. Other wait errors,
+  including a page the kernel cannot supply, end the program. A private wake passes only an
+  address. A waiter checks the state again before entering.
+- Calling `Once::call_once` from the same cell's initializer blocks. Calling `get` while
+  initialization runs returns no value.
+- Detaching needs no allocation. The runtime links the entry before releasing the result
+  reference. Polls have zero deadlines, and the heap and detached list locks are never
+  held together.
+- The `futex` case expects 282 checks. The `thread-program` case keeps 21. Three raw workers
+  close their startup handles so that the test can reach 16 live threads while some
+  runtime workers are detached. The job collects its detached workers before returning.
+
+### Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- The lock steps of `tools/ci.sh checks` and `tools/ci.sh miri` each passed ten host tests.
+  The Miri test execution took about two seconds.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. It also passed with
+  `kernel/lint-all-cases` and every kernel test feature. The program Clippy command
+  from `tools/ci.sh checks` passed for `x86_64-axiom-user`.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, and `git diff --check` passed.
+- With `AXIOM_NET_PORT=48801`, debug `tools/test-serial.sh` passed `futex`,
+  `thread-program`, `tls`, and `mem-program`. Release passed `futex` and
+  `thread-program`. Eight nested results used 288 bytes of stack per level
+  in the release-built user program.
+- Ten isolated behavior changes failed their QEMU cases. A compile check caught a
+  join handle that lacked `Sync`. Nine isolated changes failed the host checks.
+  The corrected tests passed with forced heap contention and with a wider handle table.
+  The restored QEMU case passed all 282 checks.
+- Earlier checks for this step also passed the release image and program artifact
+  checks, `cargo deny check`, third-party notices, and the named shell and network cases.
+
+### Limits
+
+- Without a later spawn, join, or handle drop, a stopped detached thread keeps its range
+  and handle until process exit. A worker that exits before releasing its result keeps
+  its range even when the runtime has collected the handle.
+- The condition sequence can wrap between snapshot and wait. A gap of exactly 2^32
+  notifications can hide the change from the waiter.
+- The runtime races ran in single-CPU QEMU. The full suites remain for hosted CI.
+
+The next step, raising the object and handle limits, has not started.
+
 ## M41 delegated process control, design
 
 Complete. ADR 0063 decides how one program builds, starts, watches, and ends another one. Only

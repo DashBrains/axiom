@@ -92,7 +92,7 @@ mod fs;
 #[cfg(feature = "test-fs-negative")]
 mod fs_negative;
 #[cfg(feature = "test-futex")]
-mod futex;
+pub(crate) mod futex;
 #[cfg(feature = "test-handles")]
 mod handles;
 #[cfg(feature = "user-page-hooks")]

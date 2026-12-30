@@ -805,19 +805,22 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   use goes back at once, except one spare that is not larger than the next growth.
   An allocation that fails leaves the heap usable, and if it was the first one, it
   leaves no handle behind. The heap uses no memory of a segment after its unmap.
-  One lock guards it, also across the calls that map and unmap a segment. A thread
-  that finds it taken yields until it is free. Checked by the `program-heap` host
-  tests and the `mem-program` case, in which four threads share the heap.
+  One mutex guards it, also across the calls that map and unmap a segment. A
+  contender parks on the mutex's private atomic word. Checked by the `program-heap`
+  host tests and the `mem-program` case, in which four threads share the heap.
 - **G8 — The stack of a thread outlives the thread.** The runtime maps one range for
   each thread that it starts: a page without memory, the stack, and the block with
-  its thread-local variables. Only two places unmap it. `spawn` does so if the thread
-  did not start, and `join` after `thread_wait` has returned and the closure has
-  returned a value. So no thread runs on the range, and no value on its stack is
-  still in use. In every other case the range stays until the process ends. One rule
-  is left to the program, because the pinned compiler does not check it: no `async`
-  block holds a reference to a thread-local variable across an `await`. Checked
-  by the `thread-program` case. The layout of the block is checked by the
-  `thread-block` host tests and the `tls` case.
+  its thread-local variables. Only three places in the runtime unmap it. Spawn
+  does so after a failed start. Join and detached cleanup do so after the kernel
+  confirms the thread stopped, the closure returned, and the worker released
+  its reference to the result. So no thread runs on the range, and no value on
+  its stack is still in use. In every other case the range stays until the
+  process ends. A later spawn, join, or handle drop collects stopped detached
+  entries. The last owner of a result destroys it in place outside the list
+  lock. One rule is left to the program because the pinned compiler does not
+  check it. No `async` block holds a reference to a thread-local variable
+  across an `await`. Checked by `thread-program` and `futex`. The
+  `thread-block` host tests and `tls` check the layout of the block.
 
 ## Scheduling
 

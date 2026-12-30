@@ -751,9 +751,12 @@ its own process. No thread has a special role: the first one can leave while oth
 go on, and the process ends when the last one has left. No call ends one thread from
 outside, because it could hold a lock that the others need. A fault in one thread ends
 the process for the same reason. The runtime of the programs builds threads that run a
-closure on these calls. A thread is joined, or its stack stays until the program ends.
+closure on these calls. Join can take the value and free the stack after the thread stops. A
+later spawn, join, or handle drop can free the stack of a stopped detached thread if its closure
+returned and the worker released its result. The last owner destroys the result in place. In
+other cases the range stays until the program ends.
 ABI 1.10 lets a thread wait for a word in memory, also in memory that two programs share. The
-locks of the runtime and detached threads that give their stack back need this wait and come later.
+runtime's mutex, condition variable, and one-time cell wait on private words.
 [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 An address space is a memory-mapping environment.

@@ -15,7 +15,7 @@ target of their own.
 | Part | Built by |
 | --- | --- |
 | Everything below, unless a row names other work | Threads, Mechanisms stage |
-| Locks for programs and detached threads | Atomic waits, Mechanisms stage |
+| Locks for programs and detached threads | Built with private atomic waits in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) |
 | Threads in other processes, decided in [ADR 0063](0063-delegated-process-control.md) | Delegated process control, Mechanisms stage |
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
@@ -340,7 +340,7 @@ between two calls. Beyond the sections above, these places change:
 | Two threads wait at one endpoint. | One message arrives. | Both wake, and one gets it. A new call returns `Busy` to the other. An old one waits again. |
 | `wait_any` and `channel_wait` report an entry. | A sibling is faster. | The result is a hint. |
 | `spawn` starts the child, then inserts its handle. | The insert can fail while the child is live. | It inserts first. The start cannot fail, because the slot is reserved. |
-| The holder of the runtime's heap lock keeps it across system calls. | A sibling spins for whole ticks. | The lock yields while it waits. |
+| The holder of the runtime's heap lock keeps it across system calls. | A sibling can occupy the CPU while the owner needs it. | A contender parks on the lock's private atomic word. |
 
 **File calls and `spawn` do not give up the CPU** between their last check and their effect. This is
 the rule until several CPUs run. The turns of ADR 0045 come with that work.
@@ -503,11 +503,11 @@ code copies `p_filesz` bytes and sets the pointer before other Rust code runs.
 **For later threads,** the runtime reserves one range: a guard page that stays unmapped, the stack,
 and the block with the 64 bytes. It copies the template and zeroes the rest.
 
-**The first version of the runtime has join and no detach.** A failed start closes the handle and
-frees the range. A dropped join handle closes the kernel handle, but the stack and the block stay
-mapped until the process ends, and the documentation says so. The same holds for a thread that
-leaves with `thread_exit` inside its closure, because values on its stack can still be in use.
-Detaching comes with the locks of the runtime, which use atomic waits.
+**The runtime supports joining and detaching.** A failed start closes the handle and frees the range.
+A dropped join handle detaches the thread. The next spawn, join, or handle drop checks if it has
+stopped. When the closure has returned and the worker released its result, the runtime can free the
+range. The range of a thread that leaves with `thread_exit` before then stays until the process ends,
+because values on its stack can still be in use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
 
 A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
 lets it run without a pointer.

@@ -5,7 +5,7 @@
 //! - **Values:** what a closure takes and returns.
 //! - **Failed starts:** no handle slot, addresses, ranges, or threads left. Each
 //!   leaves nothing.
-//! - **Without a join:** the memory of the thread stays, and nothing else.
+//! - **Without a join:** the thread stays live and a later operation reclaims it.
 //! - **The end:** a panic, an exit, and a stack overflow in one thread end the
 //!   whole program. A frame larger than the guard page does not jump over it.
 
@@ -68,13 +68,16 @@ fn without_join(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut program = JobProgram::start(PROGRAM, b"");
     for (name, job) in [
-        ("no start of a thread too many", "threads"),
         (
-            "a dropped handle leaves the thread and its memory",
+            "a dropped handle leaves the thread running until it finishes",
             "dropped",
         ),
         ("a thread that leaves early has no value", "left"),
         ("no thread joins itself", "itself"),
+        (
+            "no start beyond the thread limit with live detached threads",
+            "threads",
+        ),
         ("a thread can run on", "running"),
     ] {
         c.check(name).equals(program.ask(job), done());
