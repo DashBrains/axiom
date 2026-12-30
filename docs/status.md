@@ -101,15 +101,15 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   last mapping goes, uncleared objects, overlapping mappings, and provisional
   calls from an old program.
 - Hosted CI on `56ecb41` passed in all four jobs, on Ubuntu 24.04. That was before
-  the corrections above. The interactive smoke test on the merged release image
-  passed, with 23 objects live before and after.
+  the corrections above.
+- The interactive smoke test passed on the release image of the corrected code
+  merged with `main`.
 - The corrections passed the host tests of the changed crates, Clippy for the
   workspace, for the features of the changed tests, and for ARM64,
   `cargo fmt --all --check`, `tools/check-layout.sh`, and `shellcheck tools/*.sh`.
   `tools/test-serial.sh` passed `user-copy`, `mem-objects`, `mem-negative`,
   `memory`, `abi-version`, `boot`, `heap-oom`, `persist`, and `fat-write` in debug.
-  The hosted CI run on the corrected code, with every case in debug and release, is
-  pending.
+  The pull request's CI runs every case on the corrected code in debug and release.
 - 21 more mutations each failed a test and were reverted. They cover each of the
   corrections in the kernel, a promise that is not given back, and the published
   values of the interface.
@@ -207,6 +207,52 @@ change mappings between rounds from the kernel instead of from a second
 thread. A program that touches an absent page itself still faults. Two calls on
 one open file take turns only because device work never gives up the CPU. The
 Ubuntu 24.04 check and the interactive smoke test ran together with step 2.
+
+## M38 x86-64 platform, part 3
+
+Complete. The x86-64 kernel binds one message vector for an MSI or MSI-X
+source. The binding stays reserved until reboot, including after a failed
+setup or device disable. Bound interrupts increment a counter, wake the
+executor, and acknowledge the local APIC. VirtIO block and network still
+poll for completions.
+
+- `kernel/src/arch/` owns vector binding, message encoding, delivery and
+  counting. The PCI configuration adapter can write a single 16-bit field.
+- `system/device-manager/pci/` validates the MSI and MSI-X capability list and
+  MSI-X BAR ranges. It programs, masks and disables a source.
+- `kernel/src/devices/` holds the PCI lock for message setup and maps the MSI-X
+  table and pending bits through the existing MMIO window.
+- `kernel/src/tests/apic.rs` and `tools/test-serial.sh` check MSI delivery on EDU
+  and MSI-X delivery and masking on e1000e. The change adds no dependencies.
+
+Setup disables INTx and bus mastering before reading an endpoint's
+capabilities. With a valid list it turns off both message modes before
+selecting one. Requesting a missing mode leaves the vector pool intact.
+MSI-X masking and disable read Vector Control back to flush the mask write.
+
+Local checks used the pinned Rust toolchain on Apple silicon macOS with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 AXIOM_NET_PORT=47801`.
+
+- `cargo test -p pci` passed all 24 tests. Sixteen separate changes to PCI
+  rules or register ordering each caused a host test to fail.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy --workspace --all-targets --features kernel/test-apic -- -D warnings`
+  passed.
+- `AXIOM_NET_PORT=47801 tools/test-serial.sh apic apic-pit boot block`
+  passed in QEMU 11.1.2 debug images. The APIC case also failed with guest
+  status 35 when setup skipped the PCI command write and when a refused
+  setup took a vector. Both changes were reverted. Earlier debug runs
+  caught a wrong MSI vector and an MSI-X entry left masked.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check`
+  passed.
+
+The full checks, ext4 fixtures, Miri, and QEMU debug and release suites run
+in the pull request's CI. The local runs covered emulation and one vector
+per PCI endpoint. The periodic timer also wakes the executor, so the message
+wake has no isolated guest test. MSI-X mappings are permanent. Setting up
+the same device again consumes more of the MMIO window. Physical hardware,
+interrupt remapping, and delivery to multiple CPUs have no evidence from
+this step. User-space device access and vector reuse have not started here.
 
 ## M60 ext4 reader, part 3
 

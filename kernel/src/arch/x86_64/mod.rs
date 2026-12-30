@@ -11,6 +11,7 @@ mod gdt;
 mod interrupts;
 mod io_apic;
 mod local_apic;
+pub(super) mod message_interrupts;
 pub(crate) mod paging;
 pub(super) mod pci_config;
 mod pic;

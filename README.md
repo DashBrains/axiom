@@ -290,7 +290,7 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `memory` | `Axiom: memory …`, `test memory: heap ok, …`, `test memory: frames ok, …` | 33 |
 | `heap-oom` | `KERNEL PANIC …: memory allocation of N bytes failed` | 35 |
 | `timer` | `test timer: N ticks (… ms at 100 Hz), tasks polled A and B times in R rounds, …` | 33 |
-| `apic` | Drains inherited interrupts, checks the serial route, and compares timer calibration against both reference clocks. A spurious vector leaves the timer interrupt in service. The guest receives a line from the harness. | 33 |
+| `apic` | Drains inherited interrupts, checks the serial route, and compares timer calibration against both reference clocks. A spurious vector leaves the timer interrupt in service. The guest receives a line from the harness. EDU delivers MSI, and e1000e holds an MSI-X message pending while masked and delivers it on unmask. | 33 |
 | `apic-pit` | The local timer uses PIT channel 2 when the power-management reference is skipped. | 33 |
 | `apic-no-reference` | Interrupt setup stops with `NoClockReference` when neither reference is available. | 35 |
 | `apic-no-acpi` | Interrupt setup stops with `NoAcpiRoot` when no root is passed. | 35 |
@@ -430,7 +430,7 @@ rust-toolchain.toml         pinned nightly toolchain
 .cargo/config.toml          per-package feature resolution (see ADR 0001)
 kernel/                     the kernel crate (built for x86_64-unknown-none by default)
   src/main.rs               crate root: modules, panic handler
-  src/arch/x86_64/           bootloader entry, GDT/TSS/IDT, paging, local and I/O APIC, serial, ring 3, context switch, CMOS, RDRAND
+  src/arch/x86_64/           bootloader entry, GDT/TSS/IDT, paging, local and I/O APIC, message interrupts, serial, ring 3, context switch, CMOS, RDRAND
   src/arch/aarch64/         EL1 entry, PL011, vector table, and QEMU test exit
   loader/                   ARM64 UEFI application with a host-tested loader core
   boot-handoff/             loader-to-kernel record
