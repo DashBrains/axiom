@@ -53,8 +53,8 @@ Measurements:
   largest load of `limits`, 971,200 bytes stay free.
 - In debug, `wait_set_wait` took 5,808 bytes of kernel stack (5,792 before), `wait_set_change` 4,736 and
   `wait_set_create` 4,584 (4,664 and 4,408 before), and `wait_set_add` 4,664 as before.
-- The longest holds have 128 looks, of which each can move a timer through the heap, or 64 looks and 64
-  reports that do. In three runs of `timers` in release under emulation the longest round took 0.9 ms,
+- The longest hold has 128 looks and 64 reports. It moves timers through the heap 128 times at most, for
+  example 64 that are due and then get their next time. In three runs of `timers` in release under emulation the longest round took 0.9 ms,
   and the longest step of 64 entries at the end of a set 0.13 ms. In debug they took 5.7 ms and 0.22 ms.
 
 Changed expectations:

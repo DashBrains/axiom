@@ -66,16 +66,21 @@ fn missed_times_are_one_report_and_the_grid_stays() {
 #[test]
 fn a_time_that_does_not_fit_never_comes() {
     for (due, period, times) in [
+        (0, NEVER, 1),
+        (0, 1, NEVER),
         (100, NEVER, 1),
         (100, NEVER - 100, 1),
         (NEVER - 1, 1, 1),
         (NEVER - 20, 10, 2),
     ] {
-        let mut world = World::with_set(1);
-        let entry = world.add_timer(timer(1, due, period));
-        assert_eq!(world.fire(NEVER - 1), [(1, times)], "{due} {period}");
-        assert_eq!(world.due(entry), NEVER);
-        assert_eq!(world.fire(NEVER), []);
+        // The start of the last tick is all ones, and no time of a timer.
+        for now in [NEVER - 1, NEVER] {
+            let mut world = World::with_set(1);
+            let entry = world.add_timer(timer(1, due, period));
+            assert_eq!(world.fire(now), [(1, times)], "{due} {period} at {now}");
+            assert_eq!(world.due(entry), NEVER);
+            assert_eq!(world.fire(NEVER), []);
+        }
     }
 
     // One step earlier the next time still fits.
@@ -263,7 +268,7 @@ impl Model {
 /// Counts the times one by one, and leaves the next one.
 fn count_times(timer: &mut Timer, now: u64) -> u64 {
     let mut times = 0;
-    while timer.due <= now {
+    while timer.due <= now && timer.due != NEVER {
         times += 1;
         let next = timer.due.checked_add(timer.period);
         timer.due = next.filter(|_| timer.period > 0).unwrap_or(NEVER);

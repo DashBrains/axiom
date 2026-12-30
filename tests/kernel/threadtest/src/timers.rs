@@ -81,14 +81,22 @@ pub(crate) fn changes() -> Outcome {
     step("remove", set.remove_timer(timer))?;
     expect("a removed timer", poll(), nothing)?;
 
-    // No second time fits the clock.
+    // No second time fits the clock. The low 64 bits of the period are a short time.
     let long = Timer {
-        period: Duration::MAX,
+        period: Duration::from_secs(u64::MAX / 1_000_000_000 + 1),
         ..once(6, Deadline::PASSED)
     };
     step("a long period", set.add_timer(long))?;
     expect("the first time", poll(), Ok((6, Some(1))))?;
-    expect("no second time", poll(), nothing)
+    expect("no second time", poll(), nothing)?;
+
+    let short = Timer {
+        period: Duration::from_nanos(1),
+        ..once(7, Deadline::PASSED)
+    };
+    step("a short period", set.add_timer(short))?;
+    let many = poll().map(|(key, times)| (key, times > Some(1)));
+    expect("all times since the start", many, Ok((7, true)))
 }
 
 /// Three threads share a timer. Each time is an event for one of them.
