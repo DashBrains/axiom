@@ -55,6 +55,7 @@ records the choice. Tests and the status log record implementation evidence.
 | [0052](0052-service-lifecycle.md) | Service lifecycle |
 | [0053](0053-event-log-and-audit.md) | Event log and audit |
 | [0054](0054-boot-path.md) | Boot path |
+| [0056](0056-ext4-feature-profile.md) | ext4 feature profile and reader |
 
 [Archived records 0001–0031](../archive/adr/README.md) retain their
 numbers and original decisions. The archive index traces them to the

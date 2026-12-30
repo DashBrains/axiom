@@ -72,6 +72,13 @@ Ubuntu 24.04 jobs:
   normal and three test configurations. It then
   runs `cargo test --workspace --exclude kernel`, builds the release image,
   and generates third-party notices against `about.toml`.
+- `tools/ci.sh ext4` runs in the checks job with a five-minute limit. It
+  compares generated ext4 images at 1, 2, and 4 KiB block sizes with
+  `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
+  rejects an image with a damaged superblock checksum. Linux requires
+  e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
+  Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests
+  without these tools.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
   `virtio-net` under Miri. The wrap tests use fewer requests there, and the
   simulated block disk is smaller.
@@ -288,6 +295,11 @@ These notes cover the implementation through 0.6.0. The
 
 ### Storage and devices
 
+- Run `tools/ext4-images.sh check` to compare the ext4 `empty` image with
+  e2fsprogs. To keep a sparse image and its expected contents, run
+  `cargo run --locked -p mkext4 -- empty 4096 empty.img > empty.list` in
+  the workspace. The tool requires a new image path. The manifest writes
+  directory names and journal bytes in hexadecimal.
 - Inspect QEMU's `info pci` after OVMF assigns BARs. Keep driver logic in
   host-tested crates and simulate DMA by physical address. Test each
   acceptance and rejection. Put QEMU fault hooks behind the driver's

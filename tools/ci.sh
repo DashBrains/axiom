@@ -2,11 +2,12 @@
 # Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|miri|qemu|all]   (default: all)
+# Usage: tools/ci.sh [checks|ext4|miri|qemu|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, and all of them at once), host unit
 #           tests, release image build, third-party notices (cargo-about)
+#   ext4    compare generated ext4 images with e2fsprogs
 #   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
 set -euo pipefail
@@ -92,6 +93,11 @@ run_checks() {
     tools/notices.sh
 }
 
+run_ext4() {
+    step "tools/ext4-images.sh check"
+    tools/ext4-images.sh check
+}
+
 # The VirtIO drivers share DMA memory with the device through raw pointers,
 # so all their tests also run under Miri. Under `cfg(miri)` the ring-wrap
 # tests make a few hundred requests instead of 65,835, and virtio-blk's
@@ -119,15 +125,17 @@ run_qemu() {
 
 case "${1:-all}" in
     checks) run_checks ;;
+    ext4) run_ext4 ;;
     miri) run_miri ;;
     qemu) run_qemu ;;
     all)
         run_checks
+        run_ext4
         run_miri
         run_qemu
         ;;
     *)
-        echo "usage: $0 [checks|miri|qemu|all]" >&2
+        echo "usage: $0 [checks|ext4|miri|qemu|all]" >&2
         exit 2
         ;;
 esac

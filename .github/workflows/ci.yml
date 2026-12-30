@@ -52,6 +52,9 @@ jobs:
           tar xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
           sudo install -m 0755 "$RUNNER_TEMP/$archive/shellcheck" /usr/local/bin/shellcheck
       - run: tools/ci.sh checks
+      - name: Check ext4 images with e2fsprogs
+        timeout-minutes: 5
+        run: tools/ci.sh ext4
 
   miri:
     name: Miri (VirtIO drivers)

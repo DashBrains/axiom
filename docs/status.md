@@ -1,5 +1,45 @@
 # Axiom status
 
+## M60 ext4 reader, part 1
+
+Complete. The `ext4` library inspects the primary superblock with one 4 KiB
+device read. It validates feature flags, the superblock checksum, and geometry,
+then reports volume health. The `mkext4` host tool creates sparse `empty`
+images with root, `lost+found`, and a 1,024-block internal journal.
+
+- `system/filesystem/ext4/` owns the device trait, inspection errors, checked
+  superblock, and checksum routines. Tests cover all 96 feature bits in
+  both states, the order of checks, geometry limits, device failure and
+  retry, and checksum vectors from e2fsprogs with both seed modes.
+- `tools/mkext4/` owns independent image encoders and the expected
+  manifest. `tools/ext4-images.sh`, `tools/ci.sh`, and CI compare the
+  images with e2fsprogs. The workspace manifest, lockfile, and layout
+  check include both crates. The architecture, design, and development
+  guides describe the new library and host check.
+- Both crates pin `crc` 3.4.0 for CRC32C. It uses the existing lockfile
+  version and is licensed under MIT or Apache-2.0. The reader implements
+  the legacy group descriptor CRC16 itself.
+
+Local checks on macOS with bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 470 host tests, the release image
+  build, and the notices check.
+- `tools/ci.sh ext4` passed with e2fsprogs 1.47.0 in the pinned Ubuntu
+  24.04 container. All three block sizes matched the expected features,
+  inode metadata, directory entries, and journal contents. `e2fsck -fn`
+  rejected the image with a damaged superblock checksum.
+- `cargo check --locked -p ext4 --target x86_64-unknown-none` and
+  `cargo check --locked -p ext4 --target aarch64-unknown-none-softfloat`
+  passed.
+- The focused tests failed when the superblock checksum was skipped, an
+  unknown incompatible bit was accepted, two checks were swapped, or the
+  journal length was changed to 1,023. The e2fsprogs check also rejected
+  that journal length. Each mutation was restored.
+
+Hosted CI has not run. QEMU suites were skipped because the kernel did
+not change. Mounting, file access, full-image fixtures, and fuzzing have
+not started.
+
 ## M31 ARM64 boot canary
 
 Complete. Axiom's UEFI loader boots the
