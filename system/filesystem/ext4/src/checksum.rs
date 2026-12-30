@@ -84,6 +84,8 @@ pub struct InodeSeed(u32);
 
 impl InodeSeed {
     /// Checksums a complete inode with each present checksum half zeroed.
+    /// With fewer than four extra bytes, no high half exists. Its usual
+    /// byte positions, if present in the record, are hashed as stored.
     /// Returns `None` if a checksum field is missing from the supplied bytes.
     pub fn record(self, bytes: &[u8], extra_size: u16) -> Option<u32> {
         let (prefix, rest) = bytes.split_at_checked(0x7c)?;
@@ -134,4 +136,23 @@ fn descriptor_parts(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let suffix = rest.get(2..)?;
 
     Some((prefix, suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_inode_checksum_bytes_are_masked_only_when_the_field_exists() {
+        let seed = MetadataSeed::from_uuid(&[0x37; 16]).inode(7, 3);
+        let mut inode = [0; 256];
+        for extra in [3, 4] {
+            inode[0x80..0x82].copy_from_slice(&u16::to_le_bytes(extra));
+            let baseline = seed.record(&inode, extra);
+            inode[0x82..0x84].copy_from_slice(&[0xa5, 0xff]);
+            let changed = seed.record(&inode, extra);
+            assert_eq!(baseline == changed, extra == 4);
+            inode[0x82..0x84].fill(0);
+        }
+    }
 }

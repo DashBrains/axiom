@@ -28,6 +28,8 @@ pub enum Unsupported {
     LogBlockSize(u32),
     InodeSize(u16),
     DescriptorSize(u16),
+    InodeFlags(u32),
+    BlockMapped,
 }
 
 impl fmt::Display for Unsupported {
@@ -42,6 +44,8 @@ impl fmt::Display for Unsupported {
             Self::LogBlockSize(value) => write!(f, "unsupported ext4 log block size {value}"),
             Self::InodeSize(value) => write!(f, "unsupported ext4 inode size {value}"),
             Self::DescriptorSize(value) => write!(f, "unsupported ext4 descriptor size {value}"),
+            Self::InodeFlags(bits) => write!(f, "unsupported ext4 inode flags {bits:#x}"),
+            Self::BlockMapped => f.write_str("ext4 inode uses a block map"),
         }
     }
 }
@@ -53,6 +57,12 @@ impl core::error::Error for Unsupported {}
 pub enum Corruption {
     /// The primary superblock at byte 1024.
     Superblock(SuperblockField),
+    Descriptor(u64),
+    InodeBitmap(u64),
+    Inode(u32),
+    Extent(u64),
+    Directory(u64),
+    AttributeBlock(u64),
 }
 
 /// The check that failed in the primary superblock.
@@ -79,6 +89,12 @@ impl fmt::Display for Corruption {
             Self::Superblock(field) => {
                 write!(f, "invalid {field:?} in ext4 superblock at byte 1024")
             }
+            Self::Descriptor(block) => write!(f, "invalid group descriptor at block {block}"),
+            Self::InodeBitmap(block) => write!(f, "invalid inode bitmap at block {block}"),
+            Self::Inode(number) => write!(f, "invalid inode {number}"),
+            Self::Extent(block) => write!(f, "invalid extent node at block {block}"),
+            Self::Directory(block) => write!(f, "invalid directory at block {block}"),
+            Self::AttributeBlock(block) => write!(f, "invalid attributes at block {block}"),
         }
     }
 }
@@ -142,5 +158,57 @@ impl From<Unsupported> for MountError {
 impl From<SuperblockField> for MountError {
     fn from(field: SuperblockField) -> Self {
         Self::Corrupted(Corruption::Superblock(field))
+    }
+}
+
+/// Why a mounted-volume operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Device,
+    Corrupted(Corruption),
+    Unsupported(Unsupported),
+    NotFound,
+    NotDirectory,
+    NotFile,
+    NotSymlink,
+    InvalidName,
+    InvalidPosition,
+    WrongVolume,
+    BufferTooSmall { needed: usize },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Device => "could not read the ext4 device",
+            Self::Corrupted(cause) => return cause.fmt(f),
+            Self::Unsupported(cause) => return cause.fmt(f),
+            Self::NotFound => "ext4 inode was not found",
+            Self::NotDirectory => "ext4 inode is not a directory",
+            Self::NotFile => "ext4 inode is not a regular file",
+            Self::NotSymlink => "ext4 inode is not a symbolic link",
+            Self::InvalidName => "invalid ext4 lookup name",
+            Self::InvalidPosition => "invalid ext4 position",
+            Self::WrongVolume => "ext4 object belongs to another mount",
+            Self::BufferTooSmall { needed } => {
+                return write!(f, "ext4 buffer needs {needed} bytes");
+            }
+        };
+
+        f.write_str(message)
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl From<Corruption> for Error {
+    fn from(corruption: Corruption) -> Self {
+        Self::Corrupted(corruption)
+    }
+}
+
+impl From<Unsupported> for Error {
+    fn from(unsupported: Unsupported) -> Self {
+        Self::Unsupported(unsupported)
     }
 }

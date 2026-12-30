@@ -172,7 +172,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
   them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
-  library inspects volume metadata through a read-only device trait.
+  library inspects and mounts ext4 volumes through a read-only device trait.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
   enumeration. `drivers/` owns the VirtIO libraries. Kernel glue sits in

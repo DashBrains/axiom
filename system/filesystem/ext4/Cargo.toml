@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Read-only ext4 volume inspection"
+description = "Bounded read-only ext4 filesystem access"
 
 [dependencies]
 crc = { version = "=3.4.0", default-features = false }

@@ -1050,9 +1050,9 @@ locking, cancellation, and transaction semantics.
 The first filesystem with full Unix semantics is compatible with ext4 and
 written for Axiom. Alpine needs links, owners and permissions, and existing
 Linux tools can check the result. The [ext4 profile](adr/0056-ext4-feature-profile.md)
-specifies which features the reader accepts and refuses. The library currently
-validates the primary superblock and reports volume health. Mounting and file
-access are planned. FAT32 and exFAT serve removable drives and boot partitions.
+specifies which features the reader accepts and refuses. The library inspects
+volume health and mounts clean volumes for bounded, read-only access to ext4
+metadata and file data. FAT32 and exFAT serve removable drives and boot partitions.
 
 A native Axiom filesystem can come later. These are the foundational
 properties to consider:

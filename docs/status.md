@@ -1,5 +1,49 @@
 # Axiom status
 
+## M60 ext4 reader, part 2
+
+Complete. The ext4 library mounts clean volumes and reads files,
+directories, symbolic links, and extended attributes. It verifies the root
+inode at mount and checks allocation and metadata checksums before reading
+content. Attribute iteration preserves namespaces and reports the presence
+of access and default access lists.
+
+- `system/filesystem/ext4/` owns the checked geometry, group descriptors,
+  inode lookup, extent walks, directory scans, and attribute readers.
+  Mounts use 16 metadata cache slots and a spare block. Each call has a
+  metadata visit limit. File reads also have a logical block limit.
+- `tools/mkext4/` adds the `tree`, `names`, `attributes`, `sparse`,
+  and `groups` sets. `tools/ext4-images.sh` checks all six sets at
+  1, 2, and 4 KiB block sizes. The command removes a partial image if its
+  write or manifest output fails.
+- The host checks now cover geometry bounds independently at each size,
+  short and wide checksum fields, and debugfs subcommand failures.
+  The README, contribution guide, Atlas rules, and design and development
+  guides document the new checks and current reader scope. No dependency
+  was added.
+
+Local checks on macOS with bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 501 host tests, the release image
+  build, and the notices check. The existing kernel and TLS manifest
+  warnings also appear in the previous run.
+- `tools/ci.sh ext4` passed with e2fsprogs 1.47.0 in the pinned Ubuntu
+  24.04 container. All 18 images matched the expected features and
+  contents. The damaged superblock checksum failed the external check.
+- `cargo check --locked -p ext4 --target x86_64-unknown-none` and
+  `cargo check --locked -p ext4 --target aarch64-unknown-none-softfloat`
+  passed.
+- The reader matched four volumes made by e2fsprogs, including a directory
+  with an interior index level and a volume with a stored checksum seed.
+  A sparse in-memory device exercised inode tables, bitmaps, extent
+  blocks, attributes, and file data above block 2^32.
+- Six reader mutations and 17 additional mutations from the inspection
+  and image checks failed as expected. All mutations were restored.
+
+QEMU and Miri were skipped for this host-only change. Hosted CI and
+native Linux builds have not run. The full fixture set and fuzzing have
+not started.
+
 ## M60 ext4 reader, part 1
 
 Complete. The `ext4` library inspects the primary superblock with one 4 KiB

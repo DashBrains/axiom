@@ -1,7 +1,10 @@
 //! Format source: "Super Block", Linux ext4 documentation, read 2026-12-29.
 
-use crate::checksum;
-use crate::features::{NEEDS_RECOVERY, ORPHAN_PRESENT};
+use crate::checksum::{self, MetadataSeed};
+use crate::features::{
+    GDT_CSUM, HAS_JOURNAL, METADATA_CSUM_SEED, NEEDS_RECOVERY, ORPHAN_FILE, ORPHAN_PRESENT,
+    PROJECT, QUOTA,
+};
 use crate::geometry::Geometry;
 use crate::{FeatureWords, Health, MountError, SuperblockField, Unsupported, VolumeInfo};
 
@@ -11,6 +14,37 @@ const SUPERBLOCK_BYTES: usize = 1024;
 
 // The fixed-size record makes every literal field range an in-bounds access.
 pub(crate) struct Superblock<'a>(pub(crate) &'a [u8; SUPERBLOCK_BYTES]);
+
+pub(crate) struct CheckedSuperblock {
+    pub(crate) info: VolumeInfo,
+    pub(crate) geometry: Geometry,
+    pub(crate) checksums: MetadataChecksums,
+    hidden: [u32; 5],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataChecksums {
+    None,
+    Legacy([u8; 16]),
+    Crc32c(MetadataSeed),
+}
+
+impl MetadataChecksums {
+    pub(crate) fn seed(self) -> Option<MetadataSeed> {
+        match self {
+            Self::Crc32c(seed) => Some(seed),
+            Self::Legacy(_) | Self::None => None,
+        }
+    }
+}
+
+impl CheckedSuperblock {
+    pub(crate) fn visible(&self, number: u32) -> bool {
+        number == 2 && !self.hidden.contains(&2)
+            || (self.geometry.first_unreserved_inode..=self.geometry.inode_count).contains(&number)
+                && !self.hidden.contains(&number)
+    }
+}
 
 impl<'a> Superblock<'a> {
     pub(crate) fn from_first_read(bytes: &'a [u8]) -> Result<Self, MountError> {
@@ -22,7 +56,7 @@ impl<'a> Superblock<'a> {
         Ok(Self(record))
     }
 
-    pub(crate) fn inspect(&self, device_size: u64) -> Result<VolumeInfo, MountError> {
+    pub(crate) fn inspect(&self, device_size: u64) -> Result<CheckedSuperblock, MountError> {
         if self.le16::<0x38>() != 0xef53 {
             return Err(MountError::NotExt4);
         }
@@ -54,15 +88,54 @@ impl<'a> Superblock<'a> {
         features.check_combinations()?;
         let geometry = Geometry::parse(self, features, device_size)?;
 
-        Ok(VolumeInfo {
-            uuid: self.array::<0x68, 16>(),
-            label: self.array::<0x78, 16>(),
-            block_size: geometry.block_size,
-            block_count: geometry.block_count,
-            inode_count: geometry.inode_count,
-            features,
-            metadata_checksummed: features.metadata_checksummed(),
-            health: self.health(features),
+        let uuid = self.array::<0x68, 16>();
+        let checksums = if features.metadata_checksummed() {
+            let seed = if features.incompatible & METADATA_CSUM_SEED != 0 {
+                MetadataSeed::from_stored(self.le32::<0x270>())
+            } else {
+                MetadataSeed::from_uuid(&uuid)
+            };
+            MetadataChecksums::Crc32c(seed)
+        } else if features.read_only_compatible & GDT_CSUM != 0 {
+            MetadataChecksums::Legacy(uuid)
+        } else {
+            MetadataChecksums::None
+        };
+        let journal = if features.compatible & HAS_JOURNAL != 0 {
+            self.le32::<0xe0>()
+        } else {
+            0
+        };
+        let orphan = if features.compatible & ORPHAN_FILE != 0 {
+            self.le32::<0x280>()
+        } else {
+            0
+        };
+        let (user_quota, group_quota) = if features.read_only_compatible & QUOTA != 0 {
+            (self.le32::<0x240>(), self.le32::<0x244>())
+        } else {
+            (0, 0)
+        };
+        let project_quota = if features.read_only_compatible & PROJECT != 0 {
+            self.le32::<0x26c>()
+        } else {
+            0
+        };
+
+        Ok(CheckedSuperblock {
+            info: VolumeInfo {
+                uuid,
+                label: self.array::<0x78, 16>(),
+                block_size: geometry.block_size,
+                block_count: geometry.block_count,
+                inode_count: geometry.inode_count,
+                features,
+                metadata_checksummed: features.metadata_checksummed(),
+                health: self.health(features),
+            },
+            geometry,
+            checksums,
+            hidden: [journal, orphan, user_quota, group_quota, project_quota],
         })
     }
 

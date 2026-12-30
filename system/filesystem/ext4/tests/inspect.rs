@@ -355,61 +355,158 @@ fn volume_byte_count_and_64bit_rules() {
 
 #[test]
 fn group_and_inode_size_bounds() {
+    for size in [BlockSize::KiB1, BlockSize::KiB2, BlockSize::KiB4] {
+        let mut device = Device::new(size);
+        let bs = u32::from(size.bytes());
+        let capacity = 8 * bs;
+        device.blocks(256 + u64::from(size == BlockSize::KiB1));
+
+        for (count, accepted) in [
+            (0, false),
+            (248, false),
+            (255, false),
+            (256, true),
+            (257, false),
+            (capacity, true),
+            (capacity + 1, false),
+            (capacity + 8, false),
+        ] {
+            device.blocks_per_group(count);
+            let result = device.checked();
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "{size:?} blocks per group {count}: {result:?}"
+                );
+            } else {
+                assert_eq!(result, Err(corrupted(SuperblockField::BlocksPerGroup)));
+            }
+        }
+        device.blocks_per_group(capacity);
+        for (inode_size, accepted) in [
+            (64, false),
+            (127, false),
+            (128, true),
+            (129, false),
+            (size.bytes(), true),
+            (size.bytes() + 1, false),
+            (2 * size.bytes(), false),
+        ] {
+            device.half(0x58, inode_size);
+            device.half(0x15c, 0);
+            let result = device.checked();
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(Unsupported::InodeSize(inode_size).into()));
+            }
+        }
+        device.half(0x58, size.bytes() / 4);
+        for (count, accepted) in [
+            (0, false),
+            (1, false),
+            (4, false),
+            (7, false),
+            (8, true),
+            (capacity, true),
+            (capacity + 1, false),
+            (capacity + 8, false),
+        ] {
+            device.word(0x28, count);
+            device.word(0, 3 * count);
+            // With three groups, four inodes per group would satisfy the
+            // reserved-inode and inode-table alignment rules.
+            device.blocks(u64::from(2 * capacity + 1) + u64::from(size == BlockSize::KiB1));
+            device.size = u64::MAX;
+            let result = device.checked();
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(corrupted(SuperblockField::InodesPerGroup)));
+            }
+        }
+
+        device.half(0x58, 128);
+        device.word(0x28, bs / 128 + 8);
+        device.word(0, 3 * (bs / 128 + 8));
+        if bs > 1024 {
+            assert_eq!(
+                device.checked(),
+                Err(corrupted(SuperblockField::InodesPerGroup))
+            );
+        }
+    }
+}
+
+#[test]
+fn one_kib_groups_exclude_the_zero_block_and_use_narrow_descriptors() {
+    let mut device = Device::new(BlockSize::KiB1);
+    device.size = u64::MAX;
+    for full_groups in [1, 2] {
+        device.blocks(1 + u64::from(full_groups) * 8192);
+        device.word(0, full_groups * 128);
+        assert!(device.checked().is_ok());
+        device.blocks(2 + u64::from(full_groups) * 8192);
+        assert_eq!(
+            device.checked(),
+            Err(corrupted(SuperblockField::InodeCount))
+        );
+    }
+
+    device.blocks(4);
+    device.word(0, 128);
+    device.half(0xce, 1);
+    assert!(device.checked().is_ok());
+    device.half(0xce, 2);
+    assert_eq!(
+        device.checked(),
+        Err(corrupted(SuperblockField::DescriptorTable))
+    );
+
+    device.half(0xce, 0);
+    device.word(0x60, 0x242);
+    device.blocks_per_group(256);
+    let max_groups = 255 * 32;
+    device.blocks(1 + u64::from(max_groups) * 256);
+    device.word(0, max_groups * 128);
+    assert!(device.checked().is_ok());
+    device.blocks(2 + u64::from(max_groups) * 256);
+    device.word(0, (max_groups + 1) * 128);
+    assert_eq!(
+        device.checked(),
+        Err(corrupted(SuperblockField::DescriptorTable))
+    );
+}
+
+#[test]
+fn missing_features_precede_refused_incompatible_bits_and_bigalloc() {
     let mut device = Device::new(BlockSize::KiB4);
-    device.blocks(256);
+    device.word(0x60, 0x8000_0282);
+    device.word(0x64, 0x66b);
+    assert_eq!(
+        device.checked(),
+        Err(Unsupported::MissingFeatures(0x40).into())
+    );
 
-    for (count, accepted) in [
-        (255, false),
-        (256, true),
-        (257, false),
-        (32768, true),
-        (32769, false),
-    ] {
-        device.blocks_per_group(count);
-        let result = device.checked();
-        if accepted {
-            assert!(result.is_ok());
-        } else {
-            assert_eq!(result, Err(corrupted(SuperblockField::BlocksPerGroup)));
+    device.word(0x60, 0x8000_02c2);
+    assert_eq!(
+        device.checked(),
+        Err(Unsupported::Features {
+            word: FeatureWord::Incompatible,
+            bits: 0x8000_0000
         }
-    }
-    device.blocks_per_group(32768);
-    for (size, accepted) in [
-        (127, false),
-        (128, true),
-        (129, false),
-        (4096, true),
-        (4097, false),
-    ] {
-        device.half(0x58, size);
-        device.half(0x15c, 0);
-        let result = device.checked();
-        if accepted {
-            assert!(result.is_ok());
-        } else {
-            assert_eq!(result, Err(Unsupported::InodeSize(size).into()));
-        }
-    }
+        .into())
+    );
 
-    device.half(0x58, 256);
-    for (count, accepted) in [
-        (0, false),
-        (1, false),
-        (15, false),
-        (24, false),
-        (16, true),
-        (32768, true),
-        (32769, false),
-    ] {
-        device.word(0x28, count);
-        device.word(0, count);
-        let result = device.checked();
-        if accepted {
-            assert!(result.is_ok());
-        } else {
-            assert_eq!(result, Err(corrupted(SuperblockField::InodesPerGroup)));
+    device.word(0x60, 0x2c2);
+    assert_eq!(
+        device.checked(),
+        Err(Unsupported::Features {
+            word: FeatureWord::ReadOnlyCompatible,
+            bits: 0x200
         }
-    }
+        .into())
+    );
 }
 
 #[test]

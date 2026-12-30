@@ -54,7 +54,7 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 
 ## Working commands and validation
 
-Run targeted checks. CI runs the `checks`, `miri`, and `qemu` targets of `tools/ci.sh` on Ubuntu 24.04. Milestones run `tools/ci.sh all`. Exercise changed scripts through their normal entry points under macOS bash 3.2.
+Run targeted checks. CI runs the `checks`, `ext4`, `miri`, and `qemu` targets of `tools/ci.sh` on Ubuntu 24.04. Milestones run `tools/ci.sh all`. Exercise changed scripts through their normal entry points under macOS bash 3.2.
 
 | Command | Checks |
 | --- | --- |
@@ -66,6 +66,7 @@ Run targeted checks. CI runs the `checks`, `miri`, and `qemu` targets of `tools/
 | `tools/build-image.sh [--release] [--test] [--test-case NAME]` | Release user programs, initramfs, and UEFI image |
 | `tools/test-serial.sh [--release] [CASE...]` | Named or all QEMU cases (`AXIOM_NET_PORT` shifts UDP 47201/47202) |
 | `tools/ci.sh checks` | Layout, fmt, shellcheck, metadata, cargo-deny, all Clippy features (`lint-all-cases`), host tests, release image, third-party notices |
+| `tools/ci.sh ext4` | Compare `mkext4` test volumes with e2fsprogs 1.47.0 or later. macOS uses Docker. |
 | `tools/ci.sh miri` / `qemu` / `all` | Miri on VirtIO drivers (`virtio-core`, `virtio-blk`, `virtio-net`), all QEMU cases, or full sequence |
 | `tools/run-qemu.sh [--release] [--keep-disk] [--net \| --internet]` | Interactive QEMU boot (not a deterministic check) |
 

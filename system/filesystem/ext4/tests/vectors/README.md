@@ -42,3 +42,9 @@ inodes, and `-O '^metadata_csum,uninit_bg'`. The 32-byte variant adds
 inode bitmap bytes, and root inode on an 8 MiB image with 4 KiB blocks,
 128-byte inodes, and `-O 'metadata_csum,^64bit,^resize_inode,^extra_isize'`.
 All three use the same UUID as the UUID-seed image.
+
+The reserved-inode vector extracts inode 1 from the UUID-seed image. The
+record has 256 bytes and an extra inode size of zero. The descriptor32 vector
+extracts the group 1 descriptor from an 8 MiB image with 1 KiB blocks,
+1,024 blocks per group, and
+`-O 'metadata_csum,^64bit,^resize_inode'`. It uses the same UUID.

@@ -103,3 +103,21 @@ fn crc16_matches_both_descriptor_widths() {
         );
     }
 }
+
+#[test]
+fn narrow_checksum_on_a_full_size_inode_without_extra_fields() {
+    let seed = MetadataSeed::from_uuid(&field(UUID_SEED, 0x68));
+    let inode = include_bytes!("vectors/reserved-inode.bin");
+    assert_eq!(le16(inode, 0x80), 0);
+    let sum = seed.inode(1, le32(inode, 0x64)).record(inode, 0).unwrap();
+    assert_eq!(le16(&sum.to_le_bytes(), 0), le16(inode, 0x7c));
+}
+
+#[test]
+fn narrow_descriptor_checksum_covers_nonzero_group_number_in_disk_order() {
+    let seed = MetadataSeed::from_uuid(&field(SHORT, 0));
+    let first = &SHORT[16..48];
+    assert_eq!(seed.descriptor(0, first), Some(le16(first, 0x1e)));
+    let second = include_bytes!("vectors/descriptor32.bin");
+    assert_eq!(seed.descriptor(1, second), Some(le16(second, 0x1e)));
+}

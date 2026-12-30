@@ -9,14 +9,14 @@ fail() {
 }
 
 require_e2fsprogs() {
-    local version
+    local version tool
     for tool in e2fsck dumpe2fs debugfs; do
         command -v "$tool" >/dev/null ||
             fail "install e2fsprogs 1.47.0 or later (missing $tool)"
     done
     version="$(e2fsck -V 2>&1)"
     if ! awk '
-        NR == 1 && $1 == "e2fsck" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {
+        NR == 1 && $1 == "e2fsck" && $2 ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/ {
             split($2, n, ".")
             ok = n[1] > 1 || (n[1] == 1 && n[2] >= 47)
         }
@@ -26,68 +26,193 @@ require_e2fsprogs() {
     fi
 }
 
+debugfs_read() {
+    local request="$1" image="$2"
+    if ! debugfs -R "$request" "$image" 2>debugfs.stderr ||
+        ! awk '
+            NR == 1 && $1 == "debugfs" && $2 ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/ { banner = 1 }
+            END { exit !(banner && NR == 1) }
+        ' debugfs.stderr; then
+        cat debugfs.stderr >&2
+        fail "$image debugfs rejected $request"
+    fi
+}
+
 hex_bytes() {
     od -An -v -tx1 | tr -d ' \n'
 }
 
 verify_inode() {
-    local image="$1" row="$2" number kind mode generation user group size links time first length
-    read -r number kind mode generation user group size links time first length <<<"$row"
-
-    local stat extent
-    stat="$(debugfs -R "stat <$number>" "$image")"
-    if [[ "$length" == 1 ]]; then
-        extent="(0):$first"
-    else
-        extent="(0-$((length - 1))):$first-$((first + length - 1))"
-    fi
-
-    if ! awk -v inode="$number" -v kind="$kind" -v mode="$mode" \
+    local image="$1" list="$2" row="$3"
+    local number kind mode generation user group size links flags acl major minor atime ctime mtime crtime
+    read -r number kind mode generation user group size links flags acl major minor atime ctime mtime crtime <<<"$row"
+    local stat
+    stat="$(debugfs_read "stat <$number>" "$image")"
+    if ! awk -v inode="$number" -v kind="$kind" -v mode="$mode" -v flags="$flags" \
         -v generation="$generation" -v user="$user" -v group="$group" \
-        -v size="$size" -v links="$links" -v time="0x$time:00000000" -v extent="$extent" '
-        $1 == "Inode:" { identity = ($2 == inode && $4 == kind && $6 == mode && $8 == "0x80000") }
+        -v size="$size" -v links="$links" -v acl="$acl" -v device="$major:$minor" \
+        -v a="0x$atime" -v c="0x$ctime" -v m="0x$mtime" -v cr="0x$crtime" '
+        $1 == "Inode:" {
+            identity = ($2 == inode && $4 == kind && $(NF-2) == mode && $NF == flags)
+        }
         $1 == "Generation:" { gen = ($2 == generation) }
         $1 == "User:" { owner = ($2 == user && $4 == group && $8 == size) }
         $1 == "Links:" { linked = ($2 == links) }
-        $1 ~ /^(a|c|m|cr)time:$/ { times[$1] = ($2 == time) }
-        $1 == "File" && $2 == "ACL:" { no_acl = ($3 == 0) }
-        $0 == "EXTENTS:" { getline; allocation = ($0 == extent) }
-        END { exit !(identity && gen && owner && linked && allocation && no_acl &&
-                      times["atime:"] && times["ctime:"] && times["mtime:"] && times["crtime:"]) }
+        $1 ~ /^(a|c|m|cr)time:$/ { times[$1] = $2 }
+        $1 == "File" && $2 == "ACL:" { attr = ($3 == acl) }
+        /Device major\/minor number:/ { dev = ($(NF-2) == device) }
+        END { exit !(identity && gen && owner && linked && attr &&
+                      (!(kind == "character" || kind == "block") || dev) &&
+                      times["atime:"] == a && times["ctime:"] == c &&
+                      times["mtime:"] == m && times["crtime:"] == cr) }
     ' <<<"$stat"; then
         fail "$image inode $number differs from $row"$'\n'"$stat"
     fi
-    local attributes
-    attributes="$(debugfs -R "ea_list <$number>" "$image")"
-    [[ -z "$attributes" ]] ||
-        fail "$image inode $number has unexpected attributes"
+
+    local extents actual want
+    want="$(awk -v number="$number" '$1 == "extent" && $2 == number' "$list")"
+    if [[ "$flags" == 0x80000 ]]; then
+        extents="$(debugfs_read "extents <$number>" "$image")"
+        actual="$(awk -v number="$number" '
+            NR == 1 && $1 == "Level" { header = 1 }
+            NR > 1 {
+                gsub(/\/[[:space:]]+/, "/")
+                split($1, level, "/")
+                if (level[1] == level[2])
+                    print "extent", number, $3, $6, $9, ($10 == "Uninit" ? "unwritten" : "data")
+            }
+            END { exit !header }
+        ' <<<"$extents")"
+        [[ "$actual" == "$want" ]] || fail "$image inode $number extents differ from the manifest"
+    else
+        [[ -z "$want" ]] || fail "$list contains extents for inode $number"
+    fi
+
+    verify_attributes "$image" "$list" "$number"
+    if [[ "$kind" == directory ]]; then
+        verify_directory "$image" "$list" "$number"
+    elif [[ "$kind" == symlink && "$flags" == 0x0 ]]; then
+        want="$(single_row "$list" link "$number")"
+        actual="$(awk -F '"' '/^Fast link dest:/ { print $2 }' <<<"$stat")"
+        [[ "$(printf '%s' "$actual" | hex_bytes)" == "$want" ]] ||
+            fail "$image inline link $number differs from the manifest"
+    elif [[ "$number" == 8 ]]; then
+        verify_journal "$image" "$list" "$size"
+    elif [[ "$kind" == regular || "$kind" == symlink ]]; then
+        if ((size <= 1024 * 1024)); then
+            want="$(single_row "$list" data "$number")"
+            debugfs_read "dump <$number> file.dump" "$image"
+            actual="$(hex_bytes <file.dump)"
+            [[ "${actual:--}" == "$want" ]] ||
+                fail "$image file $number differs from the manifest"
+            rm -- file.dump
+        else
+            verify_windows "$image" "$list" "$row"
+        fi
+    fi
+}
+
+single_row() {
+    local list="$1" tag="$2" number="$3"
+    awk -v tag="$tag" -v number="$number" '
+        $1 == tag && $2 == number && NF == 3 { print $3; matches++ }
+        END { exit (matches != 1) }
+    ' "$list" || fail "$list must have one $tag row for inode $number"
+}
+
+verify_attributes() {
+    local image="$1" list="$2" number="$3" actual want rows name expected
+    actual="$(debugfs_read "ea_list <$number>" "$image")"
+    actual="$(awk '/^  [^ ]+ \(/ {print $1}' <<<"$actual" | sort)"
+    want="$(awk -v n="$number" '$1 == "attribute" && $2 == n { print $3 }' "$list" | sort)"
+    [[ "$actual" == "$want" ]] || fail "$image inode $number attribute names differ from the manifest"
+    rows="$(awk -v n="$number" '$1 == "attribute" && $2 == n { print $3, $4 }' "$list")"
+    [[ -n "$rows" ]] || return 0
+
+    while read -r name expected; do
+        debugfs_read "ea_get -r -f attribute.dump <$number> $name" "$image"
+        actual="$(hex_bytes <attribute.dump)"
+        [[ "${actual:--}" == "$expected" ]] ||
+            fail "$image inode $number attribute $name differs from the manifest"
+        rm -- attribute.dump
+    done <<<"$rows"
 }
 
 verify_directory() {
-    local image="$1" list="$2" number="$3" entries want actual
-    entries="$(debugfs -R "ls -p <$number>" "$image")"
+    local image="$1" list="$2" number="$3" want actual
     want="$(awk -v number="$number" '$1 == "dir" && $2 == number' "$list")"
-    actual="$(
-        while IFS=/ read -r _ child _ _ _ name _; do
-            [[ -n "$child" ]] || continue
-            printf 'dir %s %s %s\n' "$number" "$child" "$(printf '%s' "$name" | hex_bytes)"
-        done <<<"$entries"
-    )"
+    [[ -n "$want" ]] || fail "$list has no entries for directory $number"
+    debugfs_read "dump <$number> directory.dump" "$image"
+    # A dump preserves names containing newlines and invalid UTF-8. Parse
+    # the raw records without interpreting the name bytes as text.
+    actual="$(od -An -v -t u1 directory.dump | awk -v number="$number" '
+        { for (i = 1; i <= NF; i++) byte[n++] = $i }
+        END {
+            for (at = 0; at < n; at += len) {
+                inode = byte[at] + 256 * byte[at+1] + 65536 * byte[at+2] + 16777216 * byte[at+3]
+                len = byte[at+4] + 256 * byte[at+5]
+                name = byte[at+6]
+                kind = byte[at+7]
+                if (len < 8 || at + len > n || (inode && name > len - 8)) exit 1
+                if (!inode) continue
+                printf "dir %s %s %s ", number, inode, kind
+                for (i = 0; i < name; i++) printf "%02x", byte[at+8+i]
+                printf "\n"
+            }
+        }
+    ')"
     [[ "$actual" == "$want" ]] || fail "$image directory $number differs from the manifest"
+    rm -- directory.dump
 }
 
 verify_journal() {
-    local image="$1" list="$2" bytes="$3" dump="journal.dump" prefix remainder
-    debugfs -R "dump <8> $dump" "$image"
+    local image="$1" list="$2" bytes="$3" prefix remainder
+    debugfs_read "dump <8> journal.dump" "$image"
     check_space
-    [[ "$(wc -c <"$dump" | tr -d ' ')" == "$bytes" ]] ||
+    [[ "$(wc -c <journal.dump | tr -d ' ')" == "$bytes" ]] ||
         fail "$image journal has the wrong size"
-    prefix="$(od -An -N 68 -v -tx1 "$dump" | tr -d ' \n')"
+    prefix="$(od -An -N 68 -v -tx1 journal.dump | tr -d ' \n')"
     [[ "journal $prefix" == "$(awk '$1 == "journal"' "$list")" ]] ||
         fail "$image journal header differs from the manifest"
-    remainder="$(od -An -j 68 -tx1 "$dump" | tr -d ' 0*\n')"
+    remainder="$(od -An -j 68 -tx1 journal.dump | tr -d ' 0*\n')"
     [[ -z "$remainder" ]] || fail "$image journal has data after its header"
-    rm -- "$dump"
+    rm -- journal.dump
+}
+
+verify_windows() {
+    local image="$1" list="$2" inode_row="$3" inode size rows offset expected actual
+    read -r inode _ _ _ _ _ size _ <<<"$inode_row"
+    local bs="${image%.img}"
+    bs="${bs##*-}"
+    rows="$(awk -v number="$inode" '$1 == "window" && $2 == number { print $3, $4 }' "$list")"
+    [[ -n "$rows" ]] || fail "$list has no byte windows for inode $inode"
+
+    local end logical skip take physical piece
+    while read -r offset expected; do
+        end=$((offset + 4096))
+        if ((end > size)); then end="$size"; fi
+        actual=""
+        while ((offset < end)); do
+            logical=$((offset / bs))
+            skip=$((offset % bs))
+            take=$((bs - skip))
+            if ((take > end - offset)); then take=$((end - offset)); fi
+            physical="$(debugfs_read "bmap <$inode> $logical" "$image")"
+            if [[ "$physical" == 0 || "$physical" == *' (uninit)' ]]; then
+                piece="$(dd if=/dev/zero bs=1 count="$take" 2>/dev/null | hex_bytes)"
+            else
+                [[ "$physical" =~ ^[0-9]+$ ]] || fail "invalid bmap output ($physical)"
+                piece="$(
+                    dd if="$image" bs="$bs" skip="$physical" count=1 2>/dev/null |
+                        dd bs=1 skip="$skip" count="$take" 2>/dev/null | hex_bytes
+                )"
+            fi
+            actual="$actual$piece"
+            offset=$((offset + take))
+        done
+        [[ "${actual:--}" == "$expected" ]] ||
+            fail "$image file $inode byte window ending at $offset differs from the manifest"
+    done <<<"$rows"
 }
 
 check_space() {
@@ -99,45 +224,50 @@ check_space() {
 verify_images() {
     require_e2fsprogs
 
-    local size image list header features row number
+    local size set_name image list header features rows row
     local expected="has_journal ext_attr filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum"
     for size in 1024 2048 4096; do
-        image="empty-$size.img"
-        list="empty-$size.list"
-        check_space
-        e2fsck -fn "$image"
-        header="$(dumpe2fs -h "$image")"
-        features="$(awk '/^Filesystem features:/ { $1 = $2 = ""; sub(/^ +/, ""); print }' <<<"$header")"
-        [[ "$features" == "$expected" ]] || fail "$image has unexpected features ($features)"
-        [[ "$(awk '/^Total journal blocks:/ { print $4 }' <<<"$header")" == 1024 ]] ||
-            fail "$image does not have 1024 journal blocks"
-
-        for number in 2 8 11; do
-            row="$(awk -v number="$number" '
-                $1 == "inode" && $2 == number { matches++; print }
-                END { exit (matches != 1) }
-            ' "$list")" || fail "$list must have one row for inode $number"
-            verify_inode "$image" "${row#inode }"
-        done
-        verify_directory "$image" "$list" 2
-        verify_directory "$image" "$list" 11
-        verify_journal "$image" "$list" "$((size * 1024))"
-        check_space
-
-        if [[ "$size" == 4096 ]]; then
-            # Damage only the superblock checksum of a copy of the verified image.
-            cp -- "$image" bad-checksum.img
-            dd if=/dev/zero of=bad-checksum.img bs=1 seek=2044 count=4 conv=notrunc 2>/dev/null
+        for set_name in empty tree names attributes sparse groups; do
+            image="$set_name-$size.img"
+            list="$set_name-$size.list"
             check_space
-            if e2fsck -fn bad-checksum.img >bad-checksum.log 2>&1; then
-                fail "e2fsck accepted an image with a damaged checksum"
+            e2fsck -fn "$image"
+            header="$(dumpe2fs -h "$image")"
+            features="$(awk '/^Filesystem features:/ { $1 = $2 = ""; sub(/^ +/, ""); print }' <<<"$header")"
+            [[ "$features" == "$expected" ]] || fail "$image has unexpected features ($features)"
+            [[ "$(awk '/^Total journal blocks:/ { print $4 }' <<<"$header")" == 1024 ]] ||
+                fail "$image does not have 1024 journal blocks"
+
+            rows="$(awk '
+                $1 == "inode" {
+                    if (NF != 17 || seen[$2]++) invalid = 1
+                    sub(/^inode /, "")
+                    print
+                }
+                END { exit (invalid || !(seen[2] && seen[8] && seen[11])) }
+            ' "$list")" || fail "$list is missing required inode metadata"
+            while IFS= read -r row; do
+                verify_inode "$image" "$list" "$row"
+            done <<<"$rows"
+            check_space
+
+            if [[ "$size" == 4096 && "$set_name" == empty ]]; then
+                # The final check damages only the checksum of a verified image.
+                mv -- "$image" bad-checksum.img
+            else
+                rm -- "$image"
             fi
-            awk '/[Cc]hecksum does not match/ { found = 1 } END { exit !found }' bad-checksum.log ||
-                fail "e2fsck failed without reporting the damaged checksum"
-            rm -- bad-checksum.img bad-checksum.log
-        fi
-        rm -- "$image" "$list"
+            rm -- "$list"
+        done
     done
+
+    dd if=/dev/zero of=bad-checksum.img bs=1 seek=2044 count=4 conv=notrunc 2>/dev/null
+    if e2fsck -fn bad-checksum.img >bad-checksum.log 2>&1; then
+        fail "e2fsck accepted an image with a damaged checksum"
+    fi
+    awk '/[Cc]hecksum does not match/ { found = 1 } END { exit !found }' bad-checksum.log ||
+        fail "e2fsck failed without reporting the damaged checksum"
+    rm -- bad-checksum.img bad-checksum.log debugfs.stderr
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -165,7 +295,10 @@ mkdir -p target
 work="$(mktemp -d "$repo_root/target/ext4.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 for size in 1024 2048 4096; do
-    cargo run --locked --quiet -p mkext4 -- empty "$size" "$work/empty-$size.img" >"$work/empty-$size.list"
+    for set_name in empty tree names attributes sparse groups; do
+        image="$work/$set_name-$size"
+        cargo run --locked --quiet -p mkext4 -- "$set_name" "$size" "$image.img" >"$image.list"
+    done
 done
 
 if [[ "$host" == Darwin ]]; then

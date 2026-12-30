@@ -1,18 +1,21 @@
-//! Ext4 metadata encoders.
-//!
-//! Format sources: "Super Block", "Block Group Descriptors", "Block and
-//! inode Bitmaps", "Index Nodes", "The Contents of inode.i_block",
-//! "Directory Entries", "Checksums", and "Journal (jbd2)", Linux ext4
-//! documentation, read 2026-12-29.
+//! Inodes, extents, directory entries, and attributes.
+//! Format sources: "Index Nodes", "The Contents of inode.i_block", "Directory
+//! Entries", "Extended Attributes", and "Checksums", Linux ext4 documentation,
+//! read 2026-12-29.
+
+use std::fmt::Write as _;
 
 use crc::{Algorithm, CRC_32_ISCSI, Crc};
+
+use crate::BlockSize;
+use crate::image::{Builder, TIME};
 
 const CRC32C: Crc<u32> = Crc::<u32>::new(&Algorithm {
     xorout: 0,
     ..CRC_32_ISCSI
 });
 
-pub(super) fn crc32c<const N: usize>(initial: u32, pieces: [&[u8]; N]) -> u32 {
+pub(crate) fn crc32c<const N: usize>(initial: u32, pieces: [&[u8]; N]) -> u32 {
     let mut digest = CRC32C.digest_with_initial(initial.reverse_bits());
     for piece in pieces {
         digest.update(piece);
@@ -21,114 +24,472 @@ pub(super) fn crc32c<const N: usize>(initial: u32, pieces: [&[u8]; N]) -> u32 {
     digest.finalize()
 }
 
-pub(super) fn u16_at(bytes: &mut [u8], at: usize, value: u16) {
+pub(crate) fn u16_at(bytes: &mut [u8], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(super) fn u32_at(bytes: &mut [u8], at: usize, value: u32) {
+pub(crate) fn u32_at(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(super) fn bitmap(bytes: &mut [u8], used: u16, available: u16) {
-    for bit in (0..usize::from(used)).chain(usize::from(available)..bytes.len() * 8) {
-        bytes[bit / 8] |= 1 << (bit % 8);
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct Extent {
+    pub(crate) logical: u32,
+    pub(crate) physical: u32,
+    pub(crate) len: u16,
+    pub(crate) unwritten: bool,
 }
 
-pub(super) struct Inode {
-    pub(super) number: u16,
-    pub(super) mode: u16,
-    pub(super) links: u16,
-    pub(super) first_block: u16,
-    pub(super) blocks: u16,
-}
-
-impl Inode {
-    pub(super) fn size(&self, bs: u16) -> u32 {
-        u32::from(self.blocks) * u32::from(bs)
-    }
-
-    pub(super) fn encode(&self, bytes: &mut [u8], context: &InodeContext) {
-        u16_at(bytes, 0x00, self.mode);
-        u32_at(bytes, 0x04, self.size(context.block_size));
-        for offset in [0x08, 0x0c, 0x10, 0x90] {
-            u32_at(bytes, offset, context.time);
+impl Extent {
+    pub(crate) fn data(logical: u32, physical: u32, len: u16) -> Self {
+        Self {
+            logical,
+            physical,
+            len,
+            unwritten: false,
         }
-        u16_at(bytes, 0x1a, self.links);
-        u32_at(bytes, 0x1c, self.size(context.block_size) / 512);
-        u32_at(bytes, 0x20, 0x80000);
-        u16_at(bytes, 0x80, 32);
+    }
 
-        let extent = &mut bytes[0x28..0x64];
-        u16_at(extent, 0, 0xf30a);
-        u16_at(extent, 2, 1);
-        u16_at(extent, 4, 4);
-        u16_at(extent, 0x10, self.blocks);
-        u32_at(extent, 0x14, u32::from(self.first_block));
-
-        let checksum = crc32c(context.seed(self.number), [&*bytes]).to_le_bytes();
-        bytes[0x7c..0x7e].copy_from_slice(&checksum[..2]);
-        bytes[0x82..0x84].copy_from_slice(&checksum[2..]);
+    fn encode(self, bytes: &mut [u8]) {
+        u32_at(bytes, 0, self.logical);
+        u16_at(bytes, 4, self.len + if self.unwritten { 32768 } else { 0 });
+        u32_at(bytes, 8, self.physical);
     }
 }
 
-pub(super) struct InodeContext {
-    pub(super) block_size: u16,
-    pub(super) time: u32,
-    pub(super) volume_seed: u32,
+#[derive(Clone, Copy)]
+pub(crate) struct Time {
+    pub(crate) low: u32,
+    pub(crate) extra: u32,
 }
 
-impl InodeContext {
-    fn seed(&self, number: u16) -> u32 {
+#[derive(Clone, Copy)]
+pub(crate) struct NodeContext {
+    pub(crate) size: BlockSize,
+    pub(crate) seed: u32,
+}
+
+pub(crate) enum Kind {
+    Directory,
+    Regular,
+    Symlink,
+    Character { major: u32, minor: u32 },
+    Block { major: u32, minor: u32 },
+    Fifo,
+    Socket,
+}
+
+impl Kind {
+    fn mode(&self) -> u16 {
+        match self {
+            Self::Directory => 0o40000,
+            Self::Regular => 0o100000,
+            Self::Symlink => 0o120000,
+            Self::Character { .. } => 0o20000,
+            Self::Block { .. } => 0o60000,
+            Self::Fifo => 0o10000,
+            Self::Socket => 0o140000,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::Regular => "regular",
+            Self::Symlink => "symlink",
+            Self::Character { .. } => "character",
+            Self::Block { .. } => "block",
+            Self::Fifo => "FIFO",
+            Self::Socket => "socket",
+        }
+    }
+}
+
+pub(crate) struct Node {
+    pub(crate) number: u32,
+    pub(crate) kind: Kind,
+    pub(crate) mode: u16,
+    pub(crate) size: u64,
+    pub(crate) links: u16,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) generation: u32,
+    pub(crate) times: [Time; 4],
+    pub(crate) inline: Vec<Attribute>,
+    pub(crate) external: Vec<Attribute>,
+    pub(crate) attribute_block: u32,
+    pub(crate) extents: Vec<Extent>,
+    pub(crate) fast_link: Option<Vec<u8>>,
+    extent_root: [u8; 60],
+    tree_blocks: u32,
+}
+
+impl Node {
+    pub(crate) fn new(number: u32, kind: Kind, mode: u16) -> Self {
+        Self {
+            number,
+            kind,
+            mode,
+            links: 1,
+            size: 0,
+            uid: 0,
+            gid: 0,
+            generation: 0,
+            times: [Time {
+                low: TIME,
+                extra: 0,
+            }; 4],
+            inline: Vec::new(),
+            external: Vec::new(),
+            attribute_block: 0,
+            extents: Vec::new(),
+            fast_link: None,
+            extent_root: [0; 60],
+            tree_blocks: 0,
+        }
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self.kind, Kind::Directory)
+    }
+
+    fn uses_extents(&self) -> bool {
+        matches!(self.kind, Kind::Directory | Kind::Regular | Kind::Symlink)
+            && self.fast_link.is_none()
+    }
+
+    pub(crate) fn seed(&self, seed: u32) -> u32 {
         crc32c(
-            self.volume_seed,
-            [&u32::from(number).to_le_bytes(), &0u32.to_le_bytes()],
+            seed,
+            [&self.number.to_le_bytes(), &self.generation.to_le_bytes()],
         )
     }
-}
 
-pub(super) struct Directory<'a> {
-    pub(super) inode: u16,
-    pub(super) entries: &'a [(u16, &'a [u8])],
-}
+    pub(crate) fn store(&mut self, builder: &mut Builder) {
+        if !self.external.is_empty() {
+            self.external.sort_by(|a, b| a.key().cmp(&b.key()));
+            self.attribute_block = builder.allocate(1);
+            let seed = builder.seed;
+            let block = builder.block_mut(self.attribute_block);
+            u32_at(block, 0, 0xea02_0000);
+            u32_at(block, 4, 1);
+            u32_at(block, 8, 1);
+            let hash = attribute_entries(block, &self.external, AttrStorage::Block);
+            u32_at(block, 0x0c, hash);
+            let checksum = crc32c(
+                seed,
+                [&u64::from(self.attribute_block).to_le_bytes(), block],
+            );
+            u32_at(block, 0x10, checksum);
+        }
+        if self.uses_extents() {
+            self.write_tree(builder);
+        }
+    }
 
-impl Directory<'_> {
-    pub(super) fn encode(&self, bytes: &mut [u8], context: &InodeContext) {
-        let tail = context.block_size - 12;
-        let mut offset = 0;
-        for (index, &(child, name)) in self.entries.iter().enumerate() {
-            let len = if index + 1 == self.entries.len() {
-                usize::from(tail) - offset
-            } else {
-                (8 + name.len()).next_multiple_of(4)
-            };
-            u32_at(bytes, offset, u32::from(child));
-            // Directory entries and names come from the fixed image recipe.
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "an entry is at most 4096 bytes"
-            )]
-            u16_at(bytes, offset + 4, len as u16);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "all directory names fit in a byte"
-            )]
-            {
-                bytes[offset + 6] = name.len() as u8;
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixed image recipes bound extent counts and tree depth"
+    )]
+    fn write_tree(&mut self, builder: &mut Builder) {
+        let seed = self.seed(builder.seed);
+        if self.extents.len() <= 4 {
+            let count = u16::try_from(self.extents.len()).expect("at most four extents");
+            extent_header(
+                &mut self.extent_root,
+                ExtentHeader {
+                    count,
+                    maximum: 4,
+                    depth: 0,
+                },
+            );
+            for (entry, extent) in self.extent_root[12..].chunks_mut(12).zip(&self.extents) {
+                extent.encode(entry);
             }
-            bytes[offset + 7] = 2;
-            bytes[offset + 8..offset + 8 + name.len()].copy_from_slice(name);
-            offset += len;
+            return;
         }
 
-        let checksum = crc32c(context.seed(self.inode), [&bytes[..usize::from(tail)]]);
-        u16_at(bytes, usize::from(tail) + 4, 12);
-        bytes[usize::from(tail) + 7] = 0xde;
-        u32_at(bytes, usize::from(tail) + 8, checksum);
+        let capacity = (builder.size.bytes() - 16) / 12;
+        let mut level = Vec::new();
+        for group in self.extents.chunks(usize::from(capacity)) {
+            let physical = builder.allocate(1);
+            let bytes = builder.block_mut(physical);
+            extent_header(
+                bytes,
+                ExtentHeader {
+                    count: u16::try_from(group.len()).expect("extent block capacity fits"),
+                    maximum: capacity,
+                    depth: 0,
+                },
+            );
+            for (entry, extent) in bytes[12..].chunks_mut(12).zip(group) {
+                extent.encode(entry);
+            }
+            write_extent_sum(bytes, capacity, seed);
+            level.push((group[0].logical, physical));
+            self.tree_blocks += 1;
+        }
+
+        let mut depth = 1;
+        while level.len() > 4 {
+            let mut parents = Vec::new();
+            for group in level.chunks(usize::from(capacity)) {
+                let physical = builder.allocate(1);
+                let bytes = builder.block_mut(physical);
+                write_index(
+                    bytes,
+                    group,
+                    ExtentHeader {
+                        count: u16::try_from(group.len()).expect("extent index capacity fits"),
+                        maximum: capacity,
+                        depth,
+                    },
+                );
+                write_extent_sum(bytes, capacity, seed);
+                parents.push((group[0].0, physical));
+                self.tree_blocks += 1;
+            }
+            level = parents;
+            depth += 1;
+        }
+        write_index(
+            &mut self.extent_root,
+            &level,
+            ExtentHeader {
+                count: u16::try_from(level.len()).expect("extent root count fits"),
+                maximum: 4,
+                depth,
+            },
+        );
+    }
+
+    pub(crate) fn encode(&self, ctx: NodeContext) -> [u8; 256] {
+        let mut bytes = [0; 256];
+        u16_at(&mut bytes, 0, self.mode | self.kind.mode());
+        bytes[2..4].copy_from_slice(&self.uid.to_le_bytes()[..2]);
+        bytes[0x78..0x7a].copy_from_slice(&self.uid.to_le_bytes()[2..]);
+        bytes[0x18..0x1a].copy_from_slice(&self.gid.to_le_bytes()[..2]);
+        bytes[0x7a..0x7c].copy_from_slice(&self.gid.to_le_bytes()[2..]);
+        let size = self.size.to_le_bytes();
+        bytes[0x04..0x08].copy_from_slice(&size[..4]);
+        bytes[0x6c..0x70].copy_from_slice(&size[4..]);
+        for ((low, extra), time) in [(0x08, 0x8c), (0x0c, 0x84), (0x10, 0x88), (0x90, 0x94)]
+            .into_iter()
+            .zip(self.times)
+        {
+            u32_at(&mut bytes, low, time.low);
+            u32_at(&mut bytes, extra, time.extra);
+        }
+
+        u16_at(&mut bytes, 0x1a, self.links);
+        let allocated = self
+            .extents
+            .iter()
+            .map(|extent| u32::from(extent.len))
+            .sum::<u32>()
+            + self.tree_blocks
+            + u32::from(self.attribute_block != 0);
+        u32_at(
+            &mut bytes,
+            0x1c,
+            allocated * (u32::from(ctx.size.bytes()) / 512),
+        );
+        u32_at(&mut bytes, 0x64, self.generation);
+        u32_at(&mut bytes, 0x68, self.attribute_block);
+        u16_at(&mut bytes, 0x80, 32);
+        if self.uses_extents() {
+            u32_at(&mut bytes, 0x20, 0x80000);
+            bytes[0x28..0x64].copy_from_slice(&self.extent_root);
+        } else if let Some(target) = &self.fast_link {
+            bytes[0x28..0x28 + target.len()].copy_from_slice(target);
+        } else if let Kind::Character { major, minor } | Kind::Block { major, minor } = self.kind {
+            u32_at(
+                &mut bytes,
+                0x2c,
+                (major << 8) | (minor & 0xff) | ((minor & 0xfff00) << 12),
+            );
+        }
+        if !self.inline.is_empty() {
+            u32_at(&mut bytes, 160, 0xea02_0000);
+            attribute_entries(&mut bytes[164..], &self.inline, AttrStorage::Inline);
+        }
+
+        let checksum = crc32c(self.seed(ctx.seed), [&bytes]).to_le_bytes();
+        bytes[0x7c..0x7e].copy_from_slice(&checksum[..2]);
+        bytes[0x82..0x84].copy_from_slice(&checksum[2..]);
+
+        bytes
+    }
+
+    #[expect(clippy::expect_used, reason = "writing into a String cannot fail")]
+    pub(crate) fn describe(&self, manifest: &mut String) {
+        let kind = self.kind.name();
+        let flags = if self.uses_extents() { 0x80000 } else { 0 };
+        let (major, minor) = match self.kind {
+            Kind::Character { major, minor } | Kind::Block { major, minor } => (major, minor),
+            Kind::Directory | Kind::Regular | Kind::Symlink | Kind::Fifo | Kind::Socket => (0, 0),
+        };
+        write!(
+            manifest,
+            "inode {} {} {:04o} {} {} {} {} {} {flags:#x} {} {major} {minor}",
+            self.number,
+            kind,
+            self.mode,
+            self.generation,
+            self.uid,
+            self.gid,
+            self.size,
+            self.links,
+            self.attribute_block
+        )
+        .expect("String");
+        for time in self.times {
+            write!(manifest, " {:08x}:{:08x}", time.low, time.extra).expect("String");
+        }
+        manifest.push('\n');
+        for extent in &self.extents {
+            let state = if extent.unwritten {
+                "unwritten"
+            } else {
+                "data"
+            };
+            writeln!(
+                manifest,
+                "extent {} {} {} {} {state}",
+                self.number, extent.logical, extent.physical, extent.len
+            )
+            .expect("String");
+        }
+        for attr in self.inline.iter().chain(&self.external) {
+            let expected = if attr.value.is_empty() {
+                "-".to_string()
+            } else {
+                hex(&attr.value)
+            };
+            writeln!(
+                manifest,
+                "attribute {} {} {expected}",
+                self.number,
+                attr.full_name()
+            )
+            .expect("String");
+        }
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+struct ExtentHeader {
+    count: u16,
+    maximum: u16,
+    depth: u16,
+}
+
+fn extent_header(bytes: &mut [u8], header: ExtentHeader) {
+    u16_at(bytes, 0, 0xf30a);
+    u16_at(bytes, 2, header.count);
+    u16_at(bytes, 4, header.maximum);
+    u16_at(bytes, 6, header.depth);
+}
+
+fn write_index(bytes: &mut [u8], children: &[(u32, u32)], header: ExtentHeader) {
+    extent_header(bytes, header);
+    for (entry, &(logical, physical)) in bytes[12..].chunks_mut(12).zip(children) {
+        u32_at(entry, 0, logical);
+        u32_at(entry, 4, physical);
+    }
+}
+
+fn write_extent_sum(bytes: &mut [u8], maximum: u16, seed: u32) {
+    let tail = 12 + 12 * usize::from(maximum);
+    let checksum = crc32c(seed, [&bytes[..tail]]);
+    u32_at(bytes, tail, checksum);
+}
+
+pub(crate) struct Attribute {
+    pub(crate) prefix: u8,
+    pub(crate) name: &'static [u8],
+    pub(crate) value: Vec<u8>,
+}
+
+impl Attribute {
+    fn key(&self) -> (u8, usize, &[u8]) {
+        (self.prefix, self.name.len(), self.name)
+    }
+
+    fn full_name(&self) -> String {
+        let prefix = match self.prefix {
+            1 => "user.",
+            2 => "system.posix_acl_access",
+            3 => "system.posix_acl_default",
+            4 => "trusted.",
+            _ => unreachable!("test recipe uses known attribute prefixes"),
+        };
+
+        format!("{prefix}{}", String::from_utf8_lossy(self.name))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttrStorage {
+    Block,
+    Inline,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "attribute recipe sizes fit the chosen storage"
+)]
+fn attribute_entries(bytes: &mut [u8], attrs: &[Attribute], storage: AttrStorage) -> u32 {
+    let mut next_entry = if matches!(storage, AttrStorage::Block) {
+        32
+    } else {
+        0
+    };
+    let mut next_value = bytes.len();
+    let mut sum = 0_u32;
+    for attr in attrs {
+        next_value -= attr.value.len().next_multiple_of(4);
+        bytes[next_value..next_value + attr.value.len()].copy_from_slice(&attr.value);
+        bytes[next_entry] = u8::try_from(attr.name.len()).expect("attribute name fits");
+        bytes[next_entry + 1] = attr.prefix;
+        if !attr.value.is_empty() {
+            u16_at(
+                bytes,
+                next_entry + 2,
+                u16::try_from(next_value).expect("offset fits"),
+            );
+        }
+        u32_at(
+            bytes,
+            next_entry + 8,
+            u32::try_from(attr.value.len()).expect("value fits"),
+        );
+        let start = next_entry + 16;
+        bytes[start..start + attr.name.len()].copy_from_slice(attr.name);
+        if matches!(storage, AttrStorage::Block) {
+            let mut hash = 0_u32;
+            for &byte in attr.name {
+                hash = hash.rotate_left(5) ^ u32::from(byte);
+            }
+            for &word in bytes[next_value..next_value + attr.value.len().next_multiple_of(4)]
+                .as_chunks::<4>()
+                .0
+            {
+                hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
+            }
+            u32_at(bytes, next_entry + 12, hash);
+            sum = sum.rotate_left(16) ^ hash;
+        }
+        next_entry = start + attr.name.len().next_multiple_of(4);
+    }
+    assert!(
+        next_entry + 4 <= next_value,
+        "attribute entries and values overlap"
+    );
+
+    sum
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {

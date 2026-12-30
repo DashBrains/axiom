@@ -19,17 +19,26 @@ pub struct FeatureWords {
     pub read_only_compatible: u32,
 }
 
+pub(crate) const HAS_JOURNAL: u32 = 0x4;
+pub(crate) const SPARSE_SUPER2: u32 = 0x200;
+pub(crate) const ORPHAN_FILE: u32 = 0x1000;
+pub(crate) const SPARSE_SUPER: u32 = 0x1;
+pub(crate) const HUGE_FILE: u32 = 0x8;
+pub(crate) const DIR_NLINK: u32 = 0x20;
+pub(crate) const QUOTA: u32 = 0x100;
+pub(crate) const PROJECT: u32 = 0x2000;
+
 const FILETYPE: u32 = 0x2;
 const EXTENTS: u32 = 0x40;
 pub(crate) const NEEDS_RECOVERY: u32 = 0x4;
 pub(crate) const BIT64: u32 = 0x80;
-const FLEX_BG: u32 = 0x200;
-const METADATA_CSUM_SEED: u32 = 0x2000;
+pub(crate) const FLEX_BG: u32 = 0x200;
+pub(crate) const METADATA_CSUM_SEED: u32 = 0x2000;
 const REQUIRED: u32 = FILETYPE | EXTENTS;
 const SUPPORTED_INCOMPATIBLE: u32 =
     REQUIRED | NEEDS_RECOVERY | BIT64 | FLEX_BG | METADATA_CSUM_SEED;
 
-const GDT_CSUM: u32 = 0x10;
+pub(crate) const GDT_CSUM: u32 = 0x10;
 pub(crate) const EXTRA_ISIZE: u32 = 0x40;
 const BIGALLOC: u32 = 0x200;
 const METADATA_CSUM: u32 = 0x400;

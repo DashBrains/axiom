@@ -20,6 +20,7 @@ See the [design](docs/DESIGN.md) and [roadmap](docs/roadmap.md) for the path to
 | x86_64 UEFI firmware | edk2 `edk2-x86_64-code.fd` bundled with QEMU 11.1.1 | Linux: `apt install ovmf`; or point `OVMF_CODE` at any OVMF code image |
 | ARM64 QEMU and UEFI firmware | QEMU 11.1.2, `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` | macOS: `brew install qemu`. Ubuntu: `apt install qemu-system-arm qemu-efi-aarch64` |
 | bash | 3.2+ | For `tools/*.sh` |
+| e2fsprogs | 1.47.0 or later | For `tools/ci.sh ext4` and `all` on Linux. On macOS, start Docker to run the tools in Ubuntu. |
 
 Network access is needed on the first build: the `bootloader` crate's build
 script fetches and compiles the UEFI bootloader stage from crates.io.
@@ -334,7 +335,8 @@ missing output; the script prints the serial log of each failed case.
 
 ```sh
 tools/ci.sh           # everything below, exactly as CI runs it
-tools/ci.sh checks    # without Miri or QEMU
+tools/ci.sh checks    # format, lint, host tests, release image, notices
+tools/ci.sh ext4      # compare the generated ext4 images with e2fsprogs
 tools/ci.sh miri      # the VirtIO drivers' tests under Miri
 tools/ci.sh qemu      # QEMU cases only
 ```
@@ -347,7 +349,8 @@ every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`) and once for all of them together with
 `lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
 kernel`, `tools/build-image.sh --release`, and `tools/notices.sh` (needs
-cargo-about 0.9.3). `tools/ci.sh miri` runs all the
+cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
+and 4 KiB block sizes. `tools/ci.sh miri` runs all the
 VirtIO drivers' host tests under Miri, with smaller sizes under `cfg(miri)`:
 the ring-wrap tests go around the ring a few hundred times instead of past
 the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/ci.sh qemu` runs
@@ -362,7 +365,8 @@ same machine, `tools/ci.sh all` takes about 12 min.
 
 - **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull
   requests, and manual dispatch. Its three jobs run on Ubuntu 24.04:
-  `tools/ci.sh checks`, `tools/ci.sh miri`, and `tools/ci.sh qemu` with the
+  `tools/ci.sh checks` and `tools/ci.sh ext4` in the first job, `tools/ci.sh miri`
+  in the second, and `tools/ci.sh qemu` in the third. The QEMU job installs the
   distribution's `qemu-system-x86` and `ovmf` packages. When a QEMU case fails, its serial
   log is uploaded as the `serial-logs` artifact.
 - **Releases** (`.github/workflows/release.yml`) run when a `vX.Y.Z` tag is
@@ -430,6 +434,7 @@ system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capabi
 drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
+system/filesystem/ext4/     no_std read-only ext4 reader (host-tested)
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and DHCP and DNS clients for the network service (host-tested)
@@ -445,6 +450,7 @@ system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, sa
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
+tools/mkext4/              host tool: builds deterministic ext4 test volumes
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
 tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP, TLS, a router with one host behind it; test certificates in certs/)
 tools/mkdatadisk/           host tool + no_std fixture description: the disposable test data disk
@@ -454,6 +460,7 @@ tools/test-serial.sh        automated QEMU test cases
 tools/qemu-env.sh           shared QEMU/firmware discovery (sourced)
 tools/notices.sh            the third-party notices a release ships (cargo-about, about.toml)
 tools/check-layout.sh       source-layout and rule-8 check (first CI step)
+tools/ext4-images.sh        compare ext4 test volumes with e2fsprogs
 tools/ci.sh                 every required check, as run by CI
 .github/workflows/          CI and tag-driven release workflows
 docs/                       architecture, design, development, status, invariants, ADRs, release notes

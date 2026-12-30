@@ -295,7 +295,7 @@ These notes cover the implementation through 0.6.0. The
 
 ### Storage and devices
 
-- Run `tools/ext4-images.sh check` to compare the ext4 `empty` image with
+- Run `tools/ext4-images.sh check` to compare all six ext4 image sets with
   e2fsprogs. To keep a sparse image and its expected contents, run
   `cargo run --locked -p mkext4 -- empty 4096 empty.img > empty.list` in
   the workspace. The tool requires a new image path. The manifest writes

@@ -1,7 +1,9 @@
 //! Format sources: "Super Block" and "Block Group Descriptors", Linux ext4
 //! documentation, read 2026-12-29.
 
-use crate::features::{BIT64, EXTRA_ISIZE};
+use core::ops::Range;
+
+use crate::features::{BIT64, EXTRA_ISIZE, SPARSE_SUPER, SPARSE_SUPER2};
 use crate::superblock::Superblock;
 use crate::{FeatureWords, MountError, SuperblockField, Unsupported};
 
@@ -9,6 +11,15 @@ pub(crate) struct Geometry {
     pub(crate) block_size: u32,
     pub(crate) block_count: u64,
     pub(crate) inode_count: u32,
+    pub(crate) first_data_block: u64,
+    pub(crate) blocks_per_group: u64,
+    pub(crate) inodes_per_group: u32,
+    pub(crate) inode_size: u16,
+    pub(crate) first_unreserved_inode: u32,
+    pub(crate) descriptor_size: u16,
+    pub(crate) group_count: u32,
+    fixed_blocks: u64,
+    backups: Backups,
 }
 
 impl Geometry {
@@ -73,7 +84,8 @@ impl Geometry {
         if group_count.checked_mul(inodes_per_group) != Some(inode_count) {
             return Err(SuperblockField::InodeCount.into());
         }
-        if !(11..=inode_count).contains(&sb.le32::<0x54>()) {
+        let first_unreserved_inode = sb.le32::<0x54>();
+        if !(11..=inode_count).contains(&first_unreserved_inode) {
             return Err(SuperblockField::FirstUnreservedInode.into());
         }
         if features.read_only_compatible & EXTRA_ISIZE != 0 && sb.le16::<0x15c>() > inode_size - 128
@@ -101,10 +113,86 @@ impl Geometry {
             return Err(SuperblockField::DescriptorTable.into());
         }
 
+        let backups = if features.compatible & SPARSE_SUPER2 != 0 {
+            Backups::Named([sb.le32::<0x24c>(), sb.le32::<0x250>()])
+        } else if features.read_only_compatible & SPARSE_SUPER != 0 {
+            Backups::Sparse
+        } else {
+            Backups::All
+        };
+
         Ok(Self {
             block_size,
             block_count,
             inode_count,
+            first_data_block: u64::from(first_data_block),
+            blocks_per_group: u64::from(blocks_per_group),
+            inodes_per_group,
+            inode_size,
+            first_unreserved_inode,
+            descriptor_size,
+            group_count,
+            fixed_blocks,
+            backups,
         })
     }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.block_size as usize
+    }
+
+    pub(crate) fn group_range(&self, group: u32) -> Range<u64> {
+        // The validated group count fits u32, and each group has at most 32768 blocks.
+        let start = self.first_data_block + u64::from(group) * self.blocks_per_group;
+        start..(start + self.blocks_per_group).min(self.block_count)
+    }
+
+    pub(crate) fn data_range(&self, range: &Range<u64>) -> bool {
+        if range.start < self.first_data_block || range.end > self.block_count || range.is_empty() {
+            return false;
+        }
+
+        let first = (range.start - self.first_data_block) / self.blocks_per_group;
+        let last = (range.end - 1 - self.first_data_block) / self.blocks_per_group;
+        // Callers give a descriptor field or an extent, at most 32768 blocks.
+        for group in first..=last {
+            let Ok(group) = u32::try_from(group) else {
+                return false;
+            };
+            let start = self.group_range(group).start;
+            if self.backups.contains(group) && range.start < start + self.fixed_blocks {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+enum Backups {
+    All,
+    Sparse,
+    Named([u32; 2]),
+}
+
+impl Backups {
+    fn contains(&self, group: u32) -> bool {
+        if group <= 1 && (group == 0 || matches!(self, Self::Sparse)) {
+            return true;
+        }
+
+        match self {
+            Self::All => true,
+            Self::Sparse => [3, 5, 7].into_iter().any(|base| is_power(group, base)),
+            Self::Named(groups) => groups.contains(&group),
+        }
+    }
+}
+
+fn is_power(mut number: u32, base: u32) -> bool {
+    while number > 1 && number.is_multiple_of(base) {
+        number /= base;
+    }
+
+    number == 1
 }
