@@ -12,14 +12,26 @@ feature-unification = "package"
 # to this machine's toolchain path, which would make the boot archive
 # differ between hosts (ADR 0014). Keep the untranslated form.
 #
-# RustCrypto's AES and GHASH choose AES-NI and CLMUL at run time. Those need
-# SSE, and LLVM cannot compile them for this soft-float target, which the
-# programs still use although ring 3 may use SSE (I7). Force their portable
-# backends (ADR 0029).
+# RustCrypto's AES and GHASH can choose AES-NI and CLMUL at run time. Force
+# their portable backends, so that what runs does not depend on the CPU, or on
+# an update of a crate (ADR 0029). `tools/check-programs.sh` checks it.
+#
 # Panic locations in crates from the registry carry this machine's cargo
 # home; `tools/build-image.sh` remaps it (ADR 0029). Cargo's `trim-paths`
 # would too, but it changes `edit`'s code on Linux only (ADR 0029).
+#
+# The first target is that of the kernel, and the second that of the programs
+# (`runtime/targets/`, ADR 0059). A command without `--target`, such as
+# `cargo clippy --workspace`, also builds the programs for the first. LLVM
+# cannot compile the hardware backends for it at all.
 [target.x86_64-unknown-none]
+rustflags = [
+    "-Ztranslate-remapped-path-to-local-path=no",
+    "--cfg", "aes_force_soft",
+    "--cfg", "polyval_force_soft",
+]
+
+[target.x86_64-axiom-user]
 rustflags = [
     "-Ztranslate-remapped-path-to-local-path=no",
     "--cfg", "aes_force_soft",

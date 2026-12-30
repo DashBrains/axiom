@@ -7,7 +7,7 @@
 //!   leaves nothing.
 //! - **Without a join:** the memory of the thread stays, and nothing else.
 //! - **The end:** a panic, an exit, and a stack overflow in one thread end the
-//!   whole program.
+//!   whole program. A frame larger than the guard page does not jump over it.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -84,17 +84,21 @@ fn without_join(c: &mut Checks) {
 }
 
 fn last_jobs(c: &mut Checks) {
-    let mut program = JobProgram::start(PROGRAM, b"");
-    let guard = program.ask("overflow").expect("an address");
-    let end = program.end();
-    let UserReturn::Fault(fault) = end else {
-        panic!("{end:?} instead of a fault");
-    };
-    let page = fault
-        .address
-        .map(|address| format!("{:#x}", address & !(abi::user::PAGE_SIZE - 1)));
-    c.check("a stack overflow faults in the guard page")
-        .equals(page, Some(guard));
+    for (name, job) in [
+        ("a stack overflow faults in the guard page", "overflow"),
+        ("so does a frame that reaches past that page", "leap"),
+    ] {
+        let mut program = JobProgram::start(PROGRAM, b"");
+        let guard = program.ask(job).expect("an address");
+        let end = program.end();
+        let UserReturn::Fault(fault) = end else {
+            panic!("{end:?} instead of a fault");
+        };
+        let page = fault
+            .address
+            .map(|address| format!("{:#x}", address & !(abi::user::PAGE_SIZE - 1)));
+        c.check(name).equals(page, Some(guard));
+    }
 
     for (name, job, status) in [
         ("a panic in a thread ends the program", "panic", PANICKED),

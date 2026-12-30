@@ -52,10 +52,20 @@ impl JobProgram {
     /// Gives the program a job and returns its reply, or `PeerClosed` if it ended
     /// without one.
     pub(super) fn ask(&mut self, job: &str) -> Result<String, AxiomError> {
+        self.give(job);
+        self.reply()
+    }
+
+    /// Gives the program a job, or a message that its present job waits for.
+    pub(super) fn give(&mut self, job: &str) {
         self.proxy
             .send(self.channel, job.as_bytes(), &[])
             .expect("send");
+    }
 
+    /// Waits for the reply to the job that the program has, as [`ask`](Self::ask)
+    /// does.
+    pub(super) fn reply(&mut self) -> Result<String, AxiomError> {
         let args = Proxy::receive_args(self.channel, REPLY, 0);
         self.proxy.post(syscall::RECEIVE, args);
         while !self.proxy.is_done() {
@@ -65,6 +75,14 @@ impl JobProgram {
         let received = self.proxy.finish()?;
         let (bytes, _) = self.proxy.received(received);
         Ok(String::from_utf8(bytes).expect("a reply in UTF-8"))
+    }
+
+    /// How often the scheduler has chosen the first thread of the program, which
+    /// must be running.
+    pub(super) fn switch_ins(&self) -> u64 {
+        let program = self.program.as_ref().expect("a running program");
+        assert_eq!(program.try_wait(), Ok(None), "the program ended early");
+        scheduler::switch_ins(program.slot().expect("a slot"))
     }
 
     /// Closes the handle to the program if it has ended. Until then, its end of the

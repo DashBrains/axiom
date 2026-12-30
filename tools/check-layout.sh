@@ -32,7 +32,7 @@ allowed_in() {
         kernel) echo "src acpi-tables boot-handoff handle-table loader mapping-table object-arena message-queue cmos-rtc" ;;
         system) echo "supervisor process filesystem networking identity device-manager logging shell utilities linux" ;;
         drivers) echo "storage network usb display virtio" ;;
-        runtime) echo "native libc posix" ;;
+        runtime) echo "native targets libc posix" ;;
         sdk) echo "c rust cpp" ;;
         protocols) echo "kernel-abi filesystem device process network wire word-count" ;;
         tools) echo "boot-image mkinitramfs mkdatadisk mkext4 mkfatdisk netpeer package-manager debugger" ;;

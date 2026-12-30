@@ -244,12 +244,17 @@ cited below.
 - **I7. Each program has its own x87 and SSE state, and the kernel uses
   none.** ([ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md))
   - The kernel target (`x86_64-unknown-none`) is soft-float and has no red
-    zone. So a call, a handler, or a panic changes no vector register, and an
+    zone, unlike that of the programs. So a call, a handler, or a panic changes no vector register, and an
     entry that returns to the same thread saves none. The kernel has no
     address relative to `fs` or `gs`. `tools/check-vector-use.sh` reads the
     disassembly of the release kernel for this. It also wants `FXSAVE64` at
     the start of the save, and the two instructions of the load at the start
     of the load.
+  - The programs of the image are built for `x86_64-axiom-user`
+    (`runtime/targets/`), which has SSE2, stack probes, and a red zone of 128
+    bytes. The red zone is safe because every entry from ring 3 switches to the
+    kernel stack of the thread (U4), and the kernel writes nothing below a user
+    stack pointer. `tools/check-programs.sh` refuses AVX in them.
   - `arch::init` stops the boot, before it changes `CR4`, on a CPU without
     FPU, FXSR, SSE, or SSE2, and names what is missing. It clears `CR0.EM` and
     `CR0.TS` and sets `CR0.MP` and `CR0.NE`. It sets `CR4.OSFXSR` and
@@ -1192,8 +1197,9 @@ cases check these rules.
   malformed archive leaves the file system as it was. Inside a valid
   archive, a program that fails `elf-check` is reported and skipped. The host
   packer refuses both, so neither reaches a built image. The packer also
-  refuses a program without a version note, unless `--archived` names it, so a
-  note that a linker script drops stops the build.
+  refuses a program whose version note is missing or not that of its own
+  tree, so a note that a linker script drops, or an old build, stops the image
+  build. `--archived` names a program without a note or with version 1.0.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
@@ -1430,7 +1436,8 @@ host tests check N7.
     - prove the key with `CertificateVerify` over the handshake transcript.
   - A body that ends with the connection must end with `close_notify`.
   - TLS state lives in the program, in statics. Its cryptography uses
-    portable backends only, because the programs are built soft-float.
+    portable backends only, so what runs does not depend on the CPU.
+    `tools/check-programs.sh` checks the disassembly of the release programs.
 - **N8 — A packet goes to its next hop, and only to a host (M26, ADR
   0030).**
   - A destination on the local network is sent to its own MAC; any other
