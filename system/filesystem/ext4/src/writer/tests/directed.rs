@@ -225,7 +225,7 @@ pub(super) fn wrong_totals_are_corrected_at_any_cut() -> Result<(), String> {
 }
 
 /// Puts a transaction of ours with these images at the end of the log.
-fn append(image: &mut Image, images: &[(usize, Vec<u8>)]) {
+pub(super) fn append(image: &mut Image, images: &[(usize, Vec<u8>)]) {
     let layout = Layout::read(image);
     let first = header(image, &layout);
     let log = read_log(image, &layout, first);
@@ -399,6 +399,64 @@ fn a_recovery_goes_on_two_numbers_later_and_commits_the_totals() {
             assert_eq!(next.sequence, after.sequence + 1);
         }
     }
+}
+
+#[test]
+fn an_image_cannot_bring_orphans_to_a_volume_without_their_file() {
+    let (_, active, _) = ours("list-1k");
+    let mut sb = active.clone();
+    change_superblock(&mut sb, |sb| {
+        let flags = le32(sb, 0x64) | 0x10000;
+        put32(sb, 0x64, flags);
+    });
+    for torn in [false, true] {
+        let mut image = active.clone();
+        append(&mut image, &[(1, sb.bytes(1024, 1024))]);
+        if torn {
+            image.edit(span(1024 + 0x3fc, 1), |byte| byte[0] ^= 1);
+        }
+        let drive = Drive::new(image);
+        let now = Timestamp {
+            seconds: 1_900_000_000,
+            nanoseconds: 0,
+        };
+        let opened = open(drive.clone(), now, [1; 12]).map(drop);
+        assert_eq!(opened, Err(OpenError::Refused(Refusal::Corrupted)));
+        assert_eq!(drive.requests().writes, 0);
+    }
+}
+
+#[test]
+fn an_unmount_empties_the_log_once() {
+    let mut life = Life::new(volume("list-1k"), 45);
+    let file = life.files[1];
+    let layout = Layout::read(&life.drive.image());
+    let free = |life: &Life| {
+        let image = life.drive.image();
+        layout.journal.len() - read_log(&image, &layout, header(&image, &layout)).end
+    };
+    life.open().unwrap();
+    // The commit of the unmount takes 3 blocks and leaves fewer than 132.
+    for _ in 0..(free(&life) - 132) / 3 {
+        life.change(file, NOTHING).unwrap();
+        life.sync(Scope::All).unwrap();
+    }
+    assert!((132..135).contains(&free(&life)));
+    life.change(file, NOTHING).unwrap();
+    let counter = header(&life.drive.image(), &layout).counter();
+    let before = life.drive.requests();
+    let from = life.trace().events.len();
+    life.unmount().unwrap();
+    assert_eq!(life.drive.requests().flushes - before.flushes, 7);
+    assert_eq!(header(&life.drive.image(), &layout).counter(), counter + 1);
+
+    let trace = life.trace();
+    audit(&trace).unwrap();
+    let plan = Plan {
+        from,
+        ..Plan::full(0, 46)
+    };
+    Checker::new(&trace, Depth::Flat).all(plan).unwrap();
 }
 
 #[test]

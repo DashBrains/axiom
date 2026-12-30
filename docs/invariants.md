@@ -868,15 +868,19 @@ plant.
   The log is emptied only after the home blocks are durable.
 - **V23. No log takes an older record.** Each header that empties the log has a
   UUID that no earlier log had, because its counter rises by one. A block of
-  the log is written once under one UUID, except by the flag transaction. A
-  volume with its last counter takes no change before it is mounted again.
+  the log is written once under one UUID, except by the flag transaction. The
+  last value of the counter is kept for the unmount. A volume that has no other
+  value left takes no change before it is mounted again.
 - **V24. A failure stops all writes.** After a failed write or flush, or a
   request that lost earlier writes, the volume is frozen. It repeats nothing,
   writes nothing, and every change and `sync` fails. Reads go on. A read that
   fails without a loss changes nothing. Damaged metadata also freezes the
-  volume, after the log has the earlier changes and the mark for errors.
-- **V25. A refused volume is unchanged.** All checks come before the first
-  write. A mount can stop between any two writes and be repeated.
+  volume. If the device works, the log has the earlier changes and the mark for
+  errors then. Else the call reports the failure of the device.
+- **V25. A refused volume is unchanged.** All checks and allocations come
+  before the first write, and they see the volume as it will be after the
+  replay. After the first write only the device can fail. A mount can stop
+  between any two writes and be repeated.
 - **V26. Changes use fixed memory.** One operation changes at most 48 blocks,
   one transaction has at most 128, and at most 256 wait in memory. The mount
   allocates the buffers for all of them. A change allocates nothing.

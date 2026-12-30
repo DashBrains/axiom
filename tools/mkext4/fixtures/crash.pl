@@ -85,11 +85,9 @@ sub e2fsck {
 }
 
 sub run {
-    my ($name) = @_;
+    my ($name, $image) = @_;
     my $base  = slurp("$name.base");
     my $pool  = slurp("$name.pool");
-    # Two runs of e2fsck for each disk are much faster in memory.
-    my $image = (-d '/dev/shm' ? '/dev/shm' : '.') . "/axiom-$$-$name.img";
     my %place;
     my $places = length($pool) / $sector;
     open my $lines, '<', "$name.disks" or die "$name.disks: $!\n";
@@ -139,7 +137,6 @@ sub run {
     close $done or die "$name.done: $!\n";
     close $more or die "$name.pool: $!\n";
     close $disk or die "$image: $!\n";
-    unlink $image or die "$image: $!\n";
     print "$name: e2fsck accepts $count disks\n";
     return;
 }
@@ -149,8 +146,11 @@ for my $disks (glob '*.disks') {
     (my $name = $disks) =~ s/\.disks$//;
     my $child = fork // die "fork: $!\n";
     if (!$child) {
-        eval { run($name); 1 } or do { print STDERR $@; exit 1 };
-        exit 0;
+        # Two runs of e2fsck for each disk are much faster in memory.
+        my $image = (-d '/dev/shm' ? '/dev/shm' : '.') . "/axiom-$$-$name.img";
+        my $done  = eval { run($name, $image); 1 } or print STDERR $@;
+        unlink $image or !-e $image or die "$image: $!\n";
+        exit($done ? 0 : 1);
     }
     $running{$child} = $name;
 }

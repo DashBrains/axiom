@@ -8,9 +8,11 @@ use super::super::opening::{OpenStep, Opening};
 use super::super::volume::{Scope, Sync};
 use super::super::{Cause, OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put16, put32};
-use super::directed::many_files;
+use super::directed::{append, many_files};
 use super::disk::{Drive, Fault, Image, span};
-use super::files::{change_record, change_superblock, number_of, volume};
+use super::files::{
+    Shape, change_record, change_superblock, free_blocks, number_of, plant_tree, volume,
+};
 use super::journal::{header, read_log};
 use super::life::{Fields, Life, NOTHING, open};
 use super::walk::{Layout, walk};
@@ -432,26 +434,46 @@ fn damage_is_recorded_with_the_changes_before_it() {
     assert_eq!(error, Err(OpenError::Refused(Refusal::HasErrors)));
 }
 
+/// The requests of a change that meets damage, while another change waits.
+/// Reads the damaged inode with the first ones.
+fn damage_with_a_fault(fault: Option<(usize, Fault)>) -> (Life, WriteError, usize) {
+    let mut life = opened("list-4k");
+    let first = life.files[0];
+    life.change(first, MODE).unwrap();
+    let before = life.drive.total();
+    if let Some((request, fault)) = fault {
+        life.drive.plan(before + request, fault);
+    }
+    let error = hit_damage(&mut life).unwrap_err();
+    let requests = life.drive.total() - before;
+
+    (life, error, requests)
+}
+
 #[test]
 fn damage_on_a_failing_device_is_a_device_error() {
-    let mut requests = None;
-    for fault in [None, Some(Fault::Fails)] {
-        let mut life = opened("list-4k");
-        let before = life.drive.total();
-        if let (Some(_), Some(last)) = (fault, requests) {
-            life.drive.plan(last, Fault::Fails);
-        }
-        let error = hit_damage(&mut life).unwrap_err();
-        if fault.is_none() {
-            assert!(matches!(error, WriteError::Corrupted(_)));
-            assert!(life.drive.total() > before + 3);
-            requests = Some(life.drive.total() - 1);
-        } else {
-            assert_eq!(error, WriteError::Device);
+    let (_, error, requests) = damage_with_a_fault(None);
+    let WriteError::Corrupted(corruption) = error else {
+        panic!("{error:?}");
+    };
+    let mut after_damage = 0;
+    for request in 0..requests {
+        for fault in [Fault::Fails, Fault::FailsAndLoses] {
+            let (life, error, _) = damage_with_a_fault(Some((request, fault)));
+            assert_eq!(error, WriteError::Device, "{fault:?} at {request}");
             let frozen = life.volume.as_ref().unwrap().waiting().frozen;
-            assert_eq!(frozen, Some(Cause::Device));
+            match frozen {
+                // The volume did not see the damage yet.
+                None => assert_eq!(after_damage, 0),
+                Some(Cause::Device) => {}
+                // The superblock could not be read, so nothing was written.
+                Some(cause) => assert_eq!(cause, Cause::Corrupted(corruption)),
+            }
+            after_damage += usize::from(frozen.is_some());
         }
     }
+    // One read, four writes, and two flushes, each with two faults.
+    assert_eq!(after_damage, 14);
 }
 
 #[test]
@@ -531,16 +553,46 @@ fn a_damaged_root_directory_leaves_the_header_alone() {
     assert_eq!(drive.requests().writes, 0);
 }
 
-#[test]
-fn a_mount_has_steps_of_bounded_work() {
-    let (mut life, files) = many_files();
-    life.open().unwrap();
-    for part in [&files[..48], &files[48..80], &files[80..128]] {
-        life.change_together(part).unwrap();
-    }
-    life.sync(Scope::All).unwrap();
+/// Damages the root directory of this disk.
+fn damage_root(image: &mut Image) {
+    let at = Layout::read(image).record_at(2);
+    image.edit(span(at + 4, 1), |byte| byte[0] ^= 1);
+}
 
-    let drive = Drive::new(life.drive.image().flatten());
+#[test]
+fn a_damaged_root_directory_is_refused_before_a_replay() {
+    let refused = Err(OpenError::Refused(Refusal::Metadata(Corruption::Inode(2))));
+    let mut life = opened("list-1k");
+    // The root directory and this file share no block.
+    let file = id(&life.drive.image(), "listed");
+    life.change(file, NOTHING).unwrap();
+    life.sync(Scope::All).unwrap();
+    let good = life.drive.image();
+    let mut bad = good.clone();
+    damage_root(&mut bad);
+
+    let drive = Drive::new(bad.clone());
+    assert_eq!(open(drive.clone(), NOW, [4; 12]).map(drop), refused);
+    assert_eq!(drive.requests().writes, 0);
+
+    // The image in the log counts, not the block at home.
+    let layout = Layout::read(&good);
+    let block = layout.record_at(2) / layout.block;
+    let [good_block, bad_block] =
+        [&good, &bad].map(|image| image.bytes(block * layout.block, layout.block));
+    let mut logged = good;
+    append(&mut logged, &[(block, bad_block)]);
+    let drive = Drive::new(logged);
+    assert_eq!(open(drive.clone(), NOW, [4; 12]).map(drop), refused);
+    assert_eq!(drive.requests().writes, 0);
+
+    append(&mut bad, &[(block, good_block)]);
+    open(Drive::new(bad), NOW, [4; 12]).unwrap();
+}
+
+/// The reads and writes of each step of a mount.
+fn steps(image: Image) -> Vec<(usize, usize)> {
+    let drive = Drive::new(image);
     let mut opening = Opening::new(drive.clone(), NOW, [5; 12]).unwrap();
     let mut steps = Vec::new();
     loop {
@@ -556,10 +608,161 @@ fn a_mount_has_steps_of_bounded_work() {
     assert!(
         steps
             .iter()
-            .all(|&(reads, writes)| reads <= 68 && writes <= 64)
+            .all(|&(reads, writes)| reads <= 64 && writes <= 64),
+        "{steps:?}"
     );
+
+    steps
+}
+
+#[test]
+fn a_mount_has_steps_of_bounded_work() {
+    let (mut life, files) = many_files();
+    life.open().unwrap();
+    for part in [&files[..48], &files[48..80], &files[80..128]] {
+        life.change_together(part).unwrap();
+    }
+    life.sync(Scope::All).unwrap();
+
+    let steps = steps(life.drive.image().flatten());
     // 128 images go home in two steps.
     assert_eq!(steps.iter().filter(|&&(_, writes)| writes == 64).count(), 2);
+}
+
+/// Gives the volume an orphan file of 512 blocks, each with its own extent, and
+/// four of them in a leaf. The entries go to these blocks of the file.
+fn large_orphan_file(image: &mut Image, entries: &[usize]) {
+    let layout = Layout::read(image);
+    let number = layout.orphan_file.unwrap();
+    let seed = layout.inode_seed(number, &layout.record(image, number));
+    let free = free_blocks(image);
+    let (data, tree) = free.split_at(512);
+    for (logical, &block) in data.iter().enumerate() {
+        let mut bytes = alloc::vec![0; layout.block];
+        if entries.contains(&logical) {
+            put32(&mut bytes, 16, 15);
+        }
+        let end = layout.block - 8;
+        let sum = crc(crc(seed, &(block as u64).to_le_bytes()), &bytes[..end]);
+        put32(&mut bytes, end, 0x0b10_ca04);
+        put32(&mut bytes, end + 4, sum);
+        image.write(block * layout.block, &bytes);
+    }
+    let runs: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(logical, &block)| (logical, block, 1))
+        .collect();
+    let shape = Shape {
+        runs: &runs,
+        runs_per_leaf: 4,
+        free: tree,
+    };
+    assert_eq!(plant_tree(image, number, &shape), 130);
+}
+
+#[test]
+fn a_step_reads_at_most_64_blocks_of_the_orphan_file() {
+    let mut image = volume("file-1k");
+    large_orphan_file(&mut image, &[]);
+    let steps = steps(image);
+    // 130 blocks of the tree, then 512 of the file.
+    assert_eq!(steps.iter().filter(|&&(reads, _)| reads == 64).count(), 10);
+}
+
+#[test]
+fn every_block_of_the_orphan_file_counts() {
+    for entry in [0, 63, 64, 511] {
+        // Clear flags say that no file waits.
+        let mut clean = volume("file-1k");
+        large_orphan_file(&mut clean, &[entry]);
+        let corrupted = OpenError::Refused(Refusal::Corrupted);
+        let mut active = in_use("file-1k");
+        large_orphan_file(&mut active, &[entry]);
+        for (image, error) in [(clean, corrupted), (active, OpenError::Orphans)] {
+            let drive = Drive::new(image);
+            assert_eq!(open(drive.clone(), NOW, [3; 12]).map(drop), Err(error));
+            assert_eq!(drive.requests().writes, 0);
+        }
+    }
+}
+
+/// Splits the journal into 64 runs.
+fn journal_runs(layout: &Layout) -> Vec<(usize, usize, usize)> {
+    let blocks = layout.journal.len();
+    let length = blocks / 64;
+
+    (0..64)
+        .map(|run| {
+            let first = run * length;
+            let end = if run == 63 { blocks } else { first + length };
+            (first, layout.journal[first], end - first)
+        })
+        .collect()
+}
+
+/// Opens a volume after a change of the journal's inode, which the superblock
+/// repeats.
+fn open_with_journal(image: &Image) -> (Result<(), OpenError>, Drive) {
+    let mut image = image.clone();
+    let root = Layout::read(&image).record(&image, 8)[0x28..0x64].to_vec();
+    change_superblock(&mut image, |sb| sb[0x10c..0x148].copy_from_slice(&root));
+    let drive = Drive::new(image);
+
+    (open(drive.clone(), NOW, [3; 12]).map(drop), drive)
+}
+
+#[test]
+fn the_tree_of_the_journal_has_at_most_60_blocks() {
+    let original = volume("list-1k");
+    let runs = journal_runs(&Layout::read(&original));
+    for (runs_per_leaf, blocks) in [(4, 17), (1, 65)] {
+        let mut image = original.clone();
+        let shape = Shape {
+            runs: &runs,
+            runs_per_leaf,
+            free: &free_blocks(&original),
+        };
+        assert_eq!(plant_tree(&mut image, 8, &shape), blocks);
+        let (opened, drive) = open_with_journal(&image);
+        if blocks > 60 {
+            assert_eq!(opened, Err(OpenError::Refused(Refusal::Unsupported)));
+            let requests = drive.requests();
+            assert_eq!((requests.reads, requests.writes), (63, 0));
+        } else {
+            assert_eq!(opened, Ok(()));
+        }
+    }
+}
+
+#[test]
+fn a_tree_must_have_right_keys_and_lie_outside_its_file() {
+    let original = volume("list-1k");
+    let layout = Layout::read(&original);
+    let runs = journal_runs(&layout);
+    let free = free_blocks(&original);
+    let mut shape = Shape {
+        runs: &runs,
+        runs_per_leaf: 4,
+        free: &free,
+    };
+    let mut wrong_key = original.clone();
+    plant_tree(&mut wrong_key, 8, &shape);
+    change_record(&mut wrong_key, 8, |record| put32(record, 0x34, 1));
+
+    // The second leaf lies in a block of the first run.
+    let mut inside = free.clone();
+    inside[1] = layout.journal[2];
+    shape.free = &inside;
+    let mut own_block = original.clone();
+    plant_tree(&mut own_block, 8, &shape);
+
+    for image in [wrong_key, own_block] {
+        let (opened, drive) = open_with_journal(&image);
+        let refusal = Refusal::Metadata(Corruption::Inode(8));
+        assert_eq!(opened, Err(OpenError::Refused(refusal)));
+        assert_eq!(drive.requests().writes, 0);
+    }
 }
 
 /// A volume that looks larger than its image.

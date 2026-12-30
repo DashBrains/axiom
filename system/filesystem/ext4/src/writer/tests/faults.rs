@@ -1,16 +1,19 @@
 //! Every read, write, and flush of a short mix fails once.
 
-use alloc::format;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use super::super::volume::Scope;
 use super::super::{Cause, OpenError, WriteError};
-use super::cuts::Plan;
-use super::disk::Fault;
+use super::cuts::{self, Plan};
+use super::disk::{Fault, Image};
 use super::files::volume;
 use super::life::{Life, NOTHING};
 use super::recovery::{Checker, Depth};
 use super::std;
+use super::walk::Tree;
 use crate::journal::Refusal;
 
 const FAULTS: [Fault; 3] = [Fault::Fails, Fault::FailsAndLoses, Fault::SucceedsAndLoses];
@@ -161,9 +164,9 @@ fn stays_frozen(mut life: Life) -> Result<Life, String> {
     Ok(life)
 }
 
-fn volume_of(name: &str) -> super::disk::Image {
+fn volume_of(name: &str) -> Image {
     std::thread_local! {
-        static LAST: core::cell::RefCell<Option<(String, super::disk::Image)>> =
+        static LAST: core::cell::RefCell<Option<(String, Image)>> =
             const { core::cell::RefCell::new(None) };
     }
     LAST.with_borrow_mut(|last| {
@@ -220,4 +223,91 @@ fn every_request_fails_once_on_file_1k() {
 fn every_request_fails_once_on_list_4k() {
     let disks = one_fault_anywhere("list-4k").unwrap();
     std::eprintln!("faults on list-4k: {disks} disks");
+}
+
+/// Disks that need a recovery, each with the only legal state: one in use, and
+/// every torn superblock.
+fn unfinished(name: &str) -> Result<Vec<(Image, Tree)>, String> {
+    let mut life = Life::new(volume_of(name), 53);
+    life.open().unwrap();
+    for _ in 0..2 {
+        let file = life.any_file();
+        life.change(file, NOTHING).unwrap();
+        life.sync(Scope::All).unwrap();
+    }
+    let last = life.states[life.states.len() - 1].clone();
+    let mut disks = vec![(life.drive.image(), last)];
+    life.unmount().unwrap();
+
+    let trace = life.trace();
+    let mut seen = BTreeSet::new();
+    cuts::each(&trace, Plan::full(0, 54), &mut |cut| {
+        let new = cut.torn && cut.low == cut.high;
+        if new && seen.insert(cut.image.fingerprint(|_| true)) {
+            disks.push((cut.image.clone(), trace.states[cut.low].clone()));
+        }
+        Ok(())
+    })?;
+
+    Ok(disks)
+}
+
+/// One fault in each request of a mount that recovers, then every cut.
+pub(super) fn one_fault_in_a_recovery(name: &str) -> Result<[usize; 2], String> {
+    let mut runs = 0;
+    let mut disks = 0;
+    for (index, (image, tree)) in unfinished(name)?.into_iter().enumerate() {
+        let requests = {
+            let mut life = Life::with_tree(image.clone(), tree.clone(), 55);
+            life.open().map_err(|error| format!("{error:?}"))?;
+            life.drive.total()
+        };
+        for request in 0..requests {
+            for fault in FAULTS {
+                let context =
+                    |error| format!("{name}, disk {index}, {fault:?} at {request}: {error}");
+                let mut life = Life::with_tree(image.clone(), tree.clone(), 55);
+                life.drive.plan(request, fault);
+                let harmless = match life.open() {
+                    Ok(()) => fault == Fault::SucceedsAndLoses && !life.drive.lost(),
+                    Err(error) => error == OpenError::Refused(Refusal::Device),
+                };
+                if !life.drive.faulted() || !harmless {
+                    return Err(context("the mount hid the fault".into()));
+                }
+                let counts = Checker::new(&life.trace(), Depth::Flat)
+                    .all(Plan::full(0, 56))
+                    .map_err(context)?;
+                runs += 1;
+                disks += counts.disks;
+            }
+        }
+    }
+
+    Ok([runs, disks])
+}
+
+fn recovery_survives_faults(name: &str) {
+    let [runs, disks] = one_fault_in_a_recovery(name).unwrap();
+    std::eprintln!("faults in a recovery of {name}: {runs} runs, {disks} disks");
+}
+
+#[test]
+fn every_request_of_a_recovery_fails_once_on_list_1k() {
+    recovery_survives_faults("list-1k");
+}
+
+#[test]
+fn every_request_of_a_recovery_fails_once_on_file_1k() {
+    recovery_survives_faults("file-1k");
+}
+
+#[test]
+fn every_request_of_a_recovery_fails_once_on_list_4k() {
+    recovery_survives_faults("list-4k");
+}
+
+#[test]
+fn every_request_of_a_recovery_fails_once_on_file_4k() {
+    recovery_survives_faults("file-4k");
 }

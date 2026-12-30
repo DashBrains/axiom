@@ -4,6 +4,7 @@
 pub(crate) mod encode;
 mod format;
 mod locations;
+mod orphans;
 mod scan;
 mod verify;
 
@@ -20,8 +21,9 @@ use crate::{BlockRead, Corruption, MountError, SuperblockField};
 
 use self::format::Header;
 use self::locations::{
-    ExtentFile, Groups, InodeRecord, descriptor_block, inode_record, read_inode,
+    ExtentFile, Groups, InodeRecord, TreeRead, TreeWalk, descriptor_block, inode_record, read_inode,
 };
+use self::orphans::{OrphanCheck, OrphanFile};
 use self::scan::{Images, LogRead, Overlay, Replay, Scan};
 use self::verify::{AfterReplay, DescriptorPass, Outcome, RecoveryFlags};
 
@@ -31,6 +33,11 @@ pub(crate) use self::scan::{Image, MAX_IMAGES, MAX_TRANSACTION_IMAGES};
 pub(crate) use self::verify::superblock_in;
 
 pub(crate) const JOURNAL_INODE: u32 = 8;
+/// Blocks of one kind that a step reads at most.
+const VISITS: usize = 64;
+/// Blocks in the extent tree of the journal. The first step also reads the
+/// superblock, a descriptor, inode 8, and the header.
+const JOURNAL_NODES: usize = VISITS - 4;
 
 /// Why a volume cannot be opened for writing. Nothing was written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,8 +181,7 @@ impl Found {
         if home.0.get(0x10c..0x148) != Some(&inode.block_field) {
             return Err(Refusal::Metadata(inode.corrupt()));
         }
-        let locations = Locations::read(
-            device,
+        let mut walk = TreeWalk::new(
             geo,
             ExtentFile {
                 inode: &inode,
@@ -184,6 +190,14 @@ impl Found {
                 outside_profile: Refusal::Unsupported,
             },
         )?;
+        let tree = TreeRead {
+            device: &mut *device,
+            geo,
+            block: &mut block,
+        };
+        let locations = walk
+            .advance(tree, JOURNAL_NODES)?
+            .ok_or(Refusal::Unsupported)?;
         verify::outside_descriptor(&locations, geo, &group)?;
         let header_block = locations.physical(0).ok_or(Refusal::Header)?;
         read_block(device, header_block, &mut block)?;
@@ -251,6 +265,7 @@ enum Work {
     Scan(Scan),
     Replay(Replay),
     Superblock,
+    Orphans(Outcome, OrphanCheck),
     Descriptors(AfterReplay),
 }
 
@@ -278,8 +293,8 @@ impl Planner {
         })
     }
 
-    /// Reads at most 64 blocks of the log, 64 blocks of descriptors, or the
-    /// orphan file. Returns the plan after the last step.
+    /// Reads at most 64 blocks of the log, of the orphan file, or of
+    /// descriptors. Returns the plan after the last step.
     pub(crate) fn step(mut self, device: &mut impl BlockRead) -> Result<Planning, Refusal> {
         let found = &self.found;
         let geo = &found.sb.geometry;
@@ -312,15 +327,49 @@ impl Planner {
                 }
             }
             Work::Superblock => {
+                let protected = found.protected()?;
+                let (outcome, number) = protected.superblock_after_replay(&self.images)?;
+                self.work = if let Some(number) = number {
+                    let file = OrphanFile {
+                        groups: protected.groups,
+                        number,
+                    };
+                    let mut overlay = Overlay {
+                        device,
+                        images: &self.images,
+                        block_size: geo.block_bytes(),
+                    };
+                    let check = if planted(Mistake::OrphanBlockAtHome) {
+                        OrphanCheck::new(overlay.device, file, &mut self.block)?
+                    } else {
+                        OrphanCheck::new(&mut overlay, file, &mut self.block)?
+                    };
+                    Work::Orphans(outcome, check)
+                } else {
+                    Work::Descriptors(AfterReplay {
+                        outcome,
+                        orphan_file: None,
+                    })
+                };
+            }
+            Work::Orphans(outcome, check) => {
                 let mut overlay = Overlay {
                     device,
                     images: &self.images,
                     block_size: geo.block_bytes(),
                 };
-                let after = found
-                    .protected()?
-                    .after_replay(&mut overlay, &mut self.block)?;
-                self.work = Work::Descriptors(after);
+                let block = &mut *self.block;
+                let checked = if planted(Mistake::OrphanBlockAtHome) {
+                    let device = &mut *overlay.device;
+                    check.advance(TreeRead { device, geo, block })?
+                } else {
+                    let device = &mut overlay;
+                    check.advance(TreeRead { device, geo, block })?
+                };
+                if let Some(file) = checked {
+                    let after = found.protected()?.with_orphan_file(*outcome, file)?;
+                    self.work = Work::Descriptors(after);
+                }
             }
             Work::Descriptors(after) => {
                 let mut overlay = Overlay {
@@ -375,6 +424,10 @@ impl Planner {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value for each step of a mount"
+)]
 pub(crate) enum Planning {
     More(Planner),
     Done(Plan),

@@ -255,3 +255,89 @@ fn use_inodes(image: &mut Image, group: usize, used: &[u32]) {
         bytes.copy_from_slice(&raw);
     });
 }
+
+/// The free blocks of a volume.
+pub(super) fn free_blocks(image: &Image) -> Vec<usize> {
+    let owners = walk(image).unwrap().owners;
+
+    (0..owners.len())
+        .filter(|&block| owners[block].is_none())
+        .collect()
+}
+
+/// An extent tree with two levels of blocks.
+pub(super) struct Shape<'a> {
+    /// The first logical and physical block and the length of each run.
+    pub(super) runs: &'a [(usize, usize, usize)],
+    pub(super) runs_per_leaf: usize,
+    /// Blocks for the tree itself.
+    pub(super) free: &'a [usize],
+}
+
+/// Gives a file this tree. Returns the number of blocks that the tree takes.
+pub(super) fn plant_tree(image: &mut Image, number: u32, shape: &Shape<'_>) -> usize {
+    let layout = Layout::read(image);
+    let seed = layout.inode_seed(number, &layout.record(image, number));
+    let room = (layout.block - 16) / 12;
+    let mut free = shape.free.iter();
+    let mut plant = |depth: u16, entries: &[[u8; 12]]| {
+        let block = *free.next().unwrap();
+        let mut bytes = vec![0; layout.block];
+        node(&mut bytes, [entries.len(), room], depth);
+        bytes[12..12 + entries.len() * 12].copy_from_slice(entries.as_flattened());
+        let end = 12 + room * 12;
+        let sum = crc(seed, &bytes[..end]);
+        put32(&mut bytes, end, sum);
+        image.write(block * layout.block, &bytes);
+        let first = le32(&entries[0], 0);
+
+        index(first, block)
+    };
+    let leaves: Vec<_> = shape
+        .runs
+        .chunks(shape.runs_per_leaf)
+        .map(|runs| {
+            let entries: Vec<_> = runs.iter().map(|&run| extent(run)).collect();
+            plant(0, &entries)
+        })
+        .collect();
+    let nodes: Vec<_> = leaves.chunks(room).map(|leaves| plant(1, leaves)).collect();
+    let used = leaves.len() + nodes.len();
+
+    let blocks: usize = shape.runs.iter().map(|run| run.2).sum();
+    change_record(image, number, |record| {
+        put32(record, 4, u32::try_from(blocks * layout.block).unwrap());
+        let sectors = (blocks + used) * layout.block / 512;
+        put32(record, 0x1c, u32::try_from(sectors).unwrap());
+        record[0x28..0x64].fill(0);
+        node(&mut record[0x28..0x64], [nodes.len(), 4], 2);
+        record[0x34..0x34 + nodes.len() * 12].copy_from_slice(nodes.as_flattened());
+    });
+
+    used
+}
+
+/// Writes the head of a node with this number of entries and room.
+fn node(bytes: &mut [u8], counts: [usize; 2], depth: u16) {
+    put16(bytes, 0, 0xf30a);
+    put16(bytes, 2, u16::try_from(counts[0]).unwrap());
+    put16(bytes, 4, u16::try_from(counts[1]).unwrap());
+    put16(bytes, 6, depth);
+}
+
+fn extent((logical, physical, length): (usize, usize, usize)) -> [u8; 12] {
+    let mut entry = [0; 12];
+    put32(&mut entry, 0, u32::try_from(logical).unwrap());
+    put16(&mut entry, 4, u16::try_from(length).unwrap());
+    put32(&mut entry, 8, u32::try_from(physical).unwrap());
+
+    entry
+}
+
+fn index(logical: u32, block: usize) -> [u8; 12] {
+    let mut entry = [0; 12];
+    put32(&mut entry, 0, logical);
+    put32(&mut entry, 4, u32::try_from(block).unwrap());
+
+    entry
+}

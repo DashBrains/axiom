@@ -1,7 +1,5 @@
-use alloc::vec::Vec;
-
 use crate::Timestamp;
-use crate::journal::{Image, Plan, Planner, Planning, State};
+use crate::journal::{Plan, Planner, Planning, State};
 use crate::mistake::{Mistake, planted};
 
 use super::device::{BlockWrite, Io, Persistence};
@@ -9,31 +7,35 @@ use super::log::{LogId, NewLog, Start};
 use super::metadata::check_time;
 use super::{OpenError, WritableVolume};
 
-/// Images that one step writes home.
-const IMAGES_PER_STEP: usize = 64;
-
 /// A mount for writing, in steps of bounded work. It recovers what an earlier
 /// mount of Axiom left behind. Stopping between two steps is as safe as a
 /// power cut.
 pub(crate) struct Opening<D> {
-    io: Io<D>,
     now: Timestamp,
     random: [u8; 12],
-    stage: Stage,
+    stage: Stage<D>,
 }
 
-enum Stage {
-    Start,
-    Plan(Planner),
-    /// The images from this index on are not home yet.
-    Replay(Plan, usize),
-    Ready(Plan),
+enum Stage<D> {
+    Start(Io<D>),
+    Plan(Io<D>, Planner),
+    Check(Io<D>, Plan),
+    /// The images after this block are not home yet.
+    Replay(Checked<D>, Option<u64>),
+    Ready(Checked<D>),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one value for each step of a mount"
-)]
+/// A volume that passed every check. Until the replay ends, it sees the images
+/// of the log in memory.
+struct Checked<D> {
+    volume: WritableVolume<D>,
+    state: State,
+    /// The number in the header.
+    sequence: u32,
+    /// The number after the last transaction of the log.
+    next_sequence: u32,
+}
+
 pub(crate) enum OpenStep<D> {
     More(Opening<D>),
     Ready(WritableVolume<D>),
@@ -56,10 +58,9 @@ impl<D: BlockWrite> Opening<D> {
         check_time(now).map_err(|_| OpenError::InvalidTime)?;
 
         Ok(Self {
-            io: Io::new(device),
             now,
             random,
-            stage: Stage::Start,
+            stage: Stage::Start(Io::new(device)),
         })
     }
 
@@ -70,56 +71,45 @@ impl<D: BlockWrite> Opening<D> {
     /// A refused volume is unchanged. After a device failure, opening the
     /// volume again repeats the recovery.
     pub(crate) fn step(self) -> Result<OpenStep<D>, OpenError> {
-        let Self {
-            mut io,
-            now,
-            random,
-            stage,
-        } = self;
+        let Self { now, random, stage } = self;
         let stage = match stage {
-            Stage::Start => {
+            Stage::Start(mut io) => {
                 // What the checks read must be what a power cut leaves.
                 io.flush()?;
-                Stage::Plan(Planner::new(&mut io)?)
+                let planner = Planner::new(&mut io)?;
+                Stage::Plan(io, planner)
             }
-            Stage::Plan(planner) => match planner.step(&mut io)? {
-                Planning::More(planner) => Stage::Plan(planner),
-                Planning::Done(plan) => {
-                    if plan.orphans {
-                        return Err(OpenError::Orphans);
-                    }
-                    io.set_block_size(plan.sb.geometry.block_size);
-                    #[cfg(test)]
-                    if planted(Mistake::RenewBeforeReplay) {
-                        renew_before_replay(&mut io, &plan, random)?;
-                    }
-                    Stage::Replay(plan, 0)
-                }
+            Stage::Plan(mut io, planner) => match planner.step(&mut io)? {
+                Planning::More(planner) => Stage::Plan(io, planner),
+                Planning::Done(plan) => Stage::Check(io, plan),
             },
-            Stage::Replay(mut plan, first) => {
-                let end = first + IMAGES_PER_STEP;
-                for image in plan.images.iter().skip(first).take(IMAGES_PER_STEP) {
-                    io.write_block(image.block, &image.bytes)?;
+            Stage::Check(mut io, plan) => {
+                if plan.orphans {
+                    return Err(OpenError::Orphans);
                 }
-                if end < plan.images.len() {
-                    Stage::Replay(plan, end)
-                } else {
-                    io.flush()?;
-                    plan.images = Vec::<Image>::new();
-                    Stage::Ready(plan)
+                io.set_block_size(plan.sb.geometry.block_size);
+                #[cfg(test)]
+                if planted(Mistake::RenewBeforeReplay) {
+                    renew_before_replay(&mut io, &plan, random)?;
                 }
+                let checked = Checked {
+                    state: plan.state,
+                    sequence: plan.sequence,
+                    next_sequence: plan.next_sequence,
+                    volume: WritableVolume::assemble(io, plan)?,
+                };
+                Stage::Replay(checked, None)
             }
-            Stage::Ready(plan) => {
-                return finish(io, plan, Mount { now, random }).map(OpenStep::Ready);
+            Stage::Replay(mut checked, after) => match checked.volume.replay(after)? {
+                Some(last) => Stage::Replay(checked, Some(last)),
+                None => Stage::Ready(checked),
+            },
+            Stage::Ready(checked) => {
+                return finish(checked, Mount { now, random }).map(OpenStep::Ready);
             }
         };
 
-        Ok(OpenStep::More(Self {
-            io,
-            now,
-            random,
-            stage,
-        }))
+        Ok(OpenStep::More(Self { now, random, stage }))
     }
 }
 
@@ -158,15 +148,16 @@ struct Mount {
 
 /// Everything after the replay. The images are home and durable.
 fn finish<D: BlockWrite>(
-    io: Io<D>,
-    plan: Plan,
+    checked: Checked<D>,
     mount: Mount,
 ) -> Result<WritableVolume<D>, OpenError> {
+    let Checked {
+        mut volume,
+        state,
+        sequence,
+        next_sequence,
+    } = checked;
     let Mount { now, random } = mount;
-    let state = plan.state;
-    let sequence = plan.sequence;
-    let next_sequence = plan.next_sequence.wrapping_add(1);
-    let mut volume = WritableVolume::assemble(io, plan)?;
     let next = volume.log.id().next_at_mount(random);
 
     match state {
@@ -192,7 +183,7 @@ fn finish<D: BlockWrite>(
             NewLog {
                 id: next,
                 start: Start::First,
-                sequence: next_sequence,
+                sequence: next_sequence.wrapping_add(1),
             },
             now,
         )?,

@@ -1287,6 +1287,8 @@ fn orphan_magic_and_protected_locations_are_checked_independently() {
         (4, Refusal::Metadata(Corruption::Inode(12))),
     ] {
         let mut disk = Disk::fixture(RESOLUTE);
+        // The blocks have old bytes, which count as entries.
+        disk.dirty();
         let desc = disk.descriptor();
         let number = little32(disk.sb(), 0x280);
         let physical = match source {

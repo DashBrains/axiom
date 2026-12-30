@@ -14,14 +14,24 @@ use super::metadata::check_time;
 use super::superblock::{Change, InUse};
 use super::{Cause, OpenError, UnmountError, WritableVolume, WriteError};
 
+/// Images of the log that one step of a mount writes home.
+const IMAGES_PER_STEP: usize = 64;
+
 const DAMAGED_SUPERBLOCK: Cause =
     Cause::Corrupted(Corruption::Superblock(SuperblockField::Checksum));
 
 impl<D: BlockWrite> WritableVolume<D> {
-    /// Allocates the memory and checks the root directory. Writes nothing.
+    /// Allocates the memory, and checks the root directory as it will be after
+    /// the replay. Writes nothing.
     pub(super) fn assemble(io: Io<D>, plan: Plan) -> Result<Self, OpenError> {
         let geometry = &plan.sb.geometry;
-        let memory = Memory::allocate(geometry.block_bytes()).map_err(Refusal::from)?;
+        let mut memory = Memory::allocate(geometry.block_bytes()).map_err(Refusal::from)?;
+        for image in plan.images {
+            memory
+                .changed
+                .restore(image.block, &image.bytes)
+                .ok_or(Refusal::Log)?;
+        }
         let mount = next_mount().map_err(|_| Refusal::OutOfMemory)?;
         let log = Log::new(
             OnDisk {
@@ -56,6 +66,24 @@ impl<D: BlockWrite> WritableVolume<D> {
         })
     }
 
+    /// Writes the next images of the log home, after this block. Returns the
+    /// last one, or `None` once all are durable.
+    pub(super) fn replay(&mut self, after: Option<u64>) -> Result<Option<u64>, Cause> {
+        let Live { io, changed } = &mut self.reader.device;
+        let mut last = after;
+        for _ in 0..IMAGES_PER_STEP {
+            let Some((block, image)) = changed.next_waiting(last) else {
+                io.flush()?;
+                changed.clear();
+                return Ok(None);
+            };
+            io.write_block(block, image)?;
+            last = Some(block);
+        }
+
+        Ok(last)
+    }
+
     /// Mounts a clean volume. Sets the flags only while a copy of the new
     /// superblock is in the log.
     pub(super) fn start(&mut self, new: NewLog, now: Timestamp) -> Result<(), Cause> {
@@ -87,10 +115,20 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.commit(now)
     }
 
-    /// Makes the running transaction durable, if there is one. Empties the log
-    /// if the next transaction may not fit.
+    /// Makes the running transaction durable. Empties the log if the next
+    /// transaction may not fit.
     pub(super) fn commit(&mut self, now: Timestamp) -> Result<(), Cause> {
-        // No recovery accepts a commit block without images.
+        self.commit_running(now)?;
+        if self.log.has_room() {
+            return Ok(());
+        }
+
+        self.checkpoint()
+    }
+
+    /// Makes the running transaction durable, if there is one.
+    fn commit_running(&mut self, now: Timestamp) -> Result<(), Cause> {
+        // Axiom's recovery refuses a commit block without images.
         if self.reader.device.changed.running() == 0 {
             return Ok(());
         }
@@ -98,11 +136,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.log.commit(&mut self.reader.device, now)?;
         self.reader.device.changed.mark_committed();
         self.data_waits = false;
-        if self.log.has_room() {
-            return Ok(());
-        }
 
-        self.checkpoint()
+        Ok(())
     }
 
     /// Writes the blocks of the log home and empties the log. The caller has
@@ -123,12 +158,13 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Commits what was valid, together with the mark for damage. The caller
     /// gets the damage as the error of its call, unless the device fails too.
+    /// Then the log may have neither.
     pub(super) fn record_damage(&mut self, cause: Cause, now: Timestamp) -> Result<(), WriteError> {
         let saved = self
             .change_superblock(Change::Errors)
             .and_then(|()| self.commit(now));
         self.reader.device.io.freeze(cause);
-        if saved.is_err() && self.reader.device.io.frozen() == Some(Cause::Device) {
+        if saved == Err(Cause::Device) {
             return Err(WriteError::Device);
         }
 
@@ -157,7 +193,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         }
         check_time(now)?;
 
-        self.commit(now)?;
+        self.commit_running(now)?;
         self.write_home()?;
         self.log.empty(&mut self.reader.device.io, Start::Nothing)?;
         self.reader.device.changed.clear();

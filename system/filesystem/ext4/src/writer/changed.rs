@@ -89,6 +89,19 @@ impl Changed {
         Ok(image)
     }
 
+    /// Adds an image of the log before its replay. Returns `None` if there are
+    /// too many.
+    pub(super) fn restore(&mut self, block: u64, bytes: &[u8]) -> Option<()> {
+        let index = self.slots.iter().position(Option::is_none)?;
+        self.image_mut(index)?.copy_from_slice(bytes);
+        *self.slots.get_mut(index)? = Some(Slot {
+            block,
+            state: State::Committed,
+        });
+
+        Some(())
+    }
+
     /// Moves the operation's blocks to the running transaction.
     pub(super) fn join(&mut self) {
         while let Some(index) = self.position(|slot| slot.state == State::Operation) {

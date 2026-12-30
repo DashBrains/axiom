@@ -14,9 +14,10 @@ The tests cut the power at every write and flush of a mix of 200 calls on
 four volumes, with 1 KiB and 4 KiB blocks and with both forms of the orphan
 list. At each cut they lose, keep, reorder and tear the writes that no flush
 covers. They recover every disk, cut many recoveries again, and compare the
-files with a model. The mix checks 2,794 different disks, 10,205 disks whose
-recovery was cut again, and 1,710 disks with a planted older journal. A walk
-with its own parser counts every block, link and free bit.
+files with a model. The mix checks 2,794 different disks and 1,710 disks with a
+planted older journal. 388 recoveries were cut again, which gave 10,205 more
+disks. Each request of a recovery also fails once, in 2,544 runs that gave
+9,462 disks. A walk with its own parser counts every block, link and free bit.
 
 - `system/filesystem/ext4/src/writer.rs` and `src/writer/` hold the changed
   blocks, the log, the superblock, the opening of a volume, and the changes.
@@ -37,19 +38,23 @@ with its own parser counts every block, link and free bit.
 
 Decisions:
 
-- A commit without changed blocks writes nothing. No recovery accepts a commit
-  block without images, so an empty transaction would make the volume
-  unreadable for the next mount.
+- A commit without changed blocks writes nothing. Axiom's recovery refuses a
+  commit block without images, so an empty transaction would make the volume
+  unusable for the next mount.
 - `sync` without a change sends no flush, because every other write of the
   writer is already flushed.
-- A volume with an orphan of either form is refused before the first write.
+- A volume with an orphan of either form is refused. All checks and allocations
+  of a mount come before its first write. The root directory is checked as it
+  will be after the replay.
+- One step of a mount reads at most 64 blocks, also of a large orphan file. The
+  extent tree of the journal can have at most 60 blocks.
 - `e2fsck` stops at a commit block that is torn across sectors and prints that
   its transaction was corrupt. The files are right, because `sync` had not
   returned. The test accepts this line only for that kind of disk.
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 189 tests, 100 of them in the library
+- `cargo test -p ext4 -p mkext4` passed 200 tests, 111 of them in the library
   of `ext4`. The simulation takes 13 seconds in a debug build.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
@@ -60,8 +65,8 @@ Checks on arm64 macOS with the pinned Rust toolchain:
 - `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0. `e2fsck` got
   3,014 disks of the crash tests, before and after Axiom's recovery, and the
   files of each one were right.
-- Each check of the writer was removed once in a copy. A test failed for 123 of
-  126 removals. The other three change no guarantee.
+- Each check of the writer was removed once in a copy. A test failed for 141 of
+  147 removals. The other six change no guarantee.
 
 Known limits: `e2fsck` is the only other implementation that read these disks,
 and no disk went through a Linux mount. The device of the tests is a model, so

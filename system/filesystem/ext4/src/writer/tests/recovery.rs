@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::volume::Scope;
+use super::audit::audit;
 use super::cuts::{self, Cut, Kind, Plan};
 use super::disk::{Event, Image, SECTOR};
 use super::journal::{self, Header, Number, Writer};
@@ -41,6 +42,8 @@ pub(super) struct Counts {
     /// All cuts, and those that gave another disk than an earlier one.
     pub(super) cuts: usize,
     pub(super) disks: usize,
+    /// The recoveries that were cut again, and the disks that this gave.
+    pub(super) recoveries: usize,
     pub(super) again: usize,
     pub(super) old_records: usize,
     pub(super) kinds: BTreeMap<Kind, usize>,
@@ -135,9 +138,11 @@ impl<'a> Checker<'a> {
             .map_err(|error| format!("second life: {error:?}"))?;
 
         let trace = life.trace();
+        audit(&trace).map_err(|error| format!("recovery: {error}"))?;
         let counts = Checker::new(&trace, Depth::Flat)
             .all(Plan::full(4, 12))
             .map_err(|error| format!("second cut, {error}"))?;
+        self.counts.recoveries += 1;
         self.counts.again += counts.disks;
 
         Ok(())
