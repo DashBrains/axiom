@@ -144,7 +144,7 @@ areas, including directories that only appear when they gain code.
 | `runtime/` | `native/`, `libc/`, `posix/` |
 | `sdk/` | `c/`, `rust/`, `cpp/` |
 | `protocols/` | `kernel-abi/`, `filesystem/`, `device/`, `process/`, `network/`, `wire/`, `word-count/` |
-| `tools/` | `boot-image/`, `mkinitramfs/`, `mkdatadisk/`, `mkfatdisk/`, `netpeer/`, `package-manager/`, `debugger/` |
+| `tools/` | `boot-image/`, `mkinitramfs/`, `mkdatadisk/`, `mkext4/`, `mkfatdisk/`, `netpeer/`, `package-manager/`, `debugger/` |
 | `tests/` | `kernel/`, `services/`, `compatibility/`, `integration/` |
 
 `kernel/Cargo.toml` and `tools/*.sh` sit directly in their areas. Repository
@@ -177,12 +177,15 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   interrupt ABI, common modules and their test lint, and the emergency panic
   writer for each target. The ARM64 memory work removes the module gates.
 - Keep reusable components in their owning areas even when the kernel links
-  them. `system/filesystem/` owns `vfs` and `fat32`. `system/process/` owns
-  `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
-  enumeration. `drivers/` owns the VirtIO libraries and `drivers/display/boot-text`
-  owns the host-tested renderer. The x86-64 adapter owns the framebuffer
-  mapping and volatile writes. `tools/debugger` owns the host decoder and
-  uses the renderer's font. Kernel glue sits in
+  them. `system/filesystem/` owns `vfs`, `fat32`, and `ext4`. The ext4
+  library inspects and mounts ext4 volumes through a read-only device trait.
+  `tools/mkext4/` generates ext4 test images on the host.
+  `system/process/` owns `elf-check` and `initramfs`.
+  `system/device-manager/pci` owns PCI enumeration. `drivers/` owns the VirtIO
+  libraries and `drivers/display/boot-text` owns the host-tested renderer. The
+  x86-64 adapter owns the framebuffer mapping and volatile writes.
+  `tools/debugger` owns the host decoder and uses the renderer's font. Kernel
+  glue sits in
   `kernel/src/`.
 - `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
   selection and ISA overrides. Its host tests use captured firmware bytes.

@@ -1,5 +1,148 @@
 # Axiom status
 
+## M60 ext4 reader, part 3
+
+Complete. The full check set runs in the pull request's own CI, because the
+build machine had too little free disk for it.
+
+The ext4 reader now has a committed set of volumes from e2fsprogs and a
+seeded test that damages volumes in memory. Each rule in the tables of ADR
+0056 has a test that breaks only that rule. This was the last step of the
+record's plan. No service uses the library yet.
+
+- `system/filesystem/ext4/tests/images/` holds ten volumes and ten
+  superblocks from e2fsprogs 1.47.0, with lists that `debugfs` wrote.
+  They take 1.1 MB of the allowed 1.5 MiB. `tests/fixtures.rs` compares
+  the reader with the lists on every host, without Docker. The README there
+  has the command and the hash of each volume.
+- `tools/ext4-images.sh make` builds these files. Two builds gave the same
+  bytes. The recipe is in `tools/mkext4/fixtures/`, and `tools/ci.sh checks`
+  now runs ShellCheck on it.
+- `tests/fuzz.rs` with `tests/support/` runs 20,000 volumes with a fixed
+  seed, all but the first damaged. Of the damaged ones, 13,692 mounted, 11,948
+  got past a directory block, and 10,596 read file data. There was no panic, no read outside the device, and
+  no call above its budget.
+- `tests/mounted.rs` breaks single rules, repeats every device read with a
+  failure, and covers extents of several blocks.
+- The reader computes the checksum of a cached block only once for the same
+  kind and owner. An attribute position of another mount gives
+  `WrongVolume`. `Error` gives its cause as the source. A unit of work that
+  costs more than was reserved is a debug assertion.
+- `mkext4` uses a rule for the hash of attribute entries that was found from
+  the hashes that e2fsprogs stores. `tools/mkext4/fixtures/attribute-hash.md`
+  has the observations and the check with other values.
+- `tools/ext4-images.sh check` fails if a list names an inode without its
+  metadata row, or if a committed volume differs from its hash.
+- ADR 0056 has the final fixture numbers, the measured fuzz test, and the
+  error for a foreign attribute position. `docs/invariants.md` has the rules
+  V16 to V20. The README and the development guide cover the new commands.
+  No dependency was added.
+
+Verification on an Apple M2 Pro:
+
+- `tools/ci.sh ext4` exited 0. It checked 18 generated images with e2fsprogs
+  1.47.0 and the hashes of the committed volumes.
+- All tests of `ext4` and `mkext4` passed, with 20,000 fuzz cases for the
+  fixed seed and for each of the seeds 1, 2 and 3.
+- `tools/ext4-images.sh make` built all 42 committed files again byte for byte.
+- Of 249 deliberate changes to the reader's rules, 239 made a test fail. The
+  other ten do not change behavior, judged by reading the code.
+- `cargo clippy --locked -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, `cargo deny check`, and
+  `git diff --check` exited 0.
+
+The QEMU cases and Miri were skipped locally because no kernel or driver code
+changed.
+
+Known limits: the reader is not connected to a service, and no test uses a
+volume that a Linux kernel wrote. The next step, a file service that uses the
+reader, is not started.
+
+## M60 ext4 reader, part 2
+
+Complete. The ext4 library mounts clean volumes and reads files,
+directories, symbolic links, and extended attributes. It verifies the root
+inode at mount and checks allocation and metadata checksums before reading
+content. Attribute iteration preserves namespaces and reports the presence
+of access and default access lists.
+
+- `system/filesystem/ext4/` owns the checked geometry, group descriptors,
+  inode lookup, extent walks, directory scans, and attribute readers.
+  Mounts use 16 metadata cache slots and a spare block. Each call has a
+  metadata visit limit. File reads also have a logical block limit.
+- `tools/mkext4/` adds the `tree`, `names`, `attributes`, `sparse`,
+  and `groups` sets. `tools/ext4-images.sh` checks all six sets at
+  1, 2, and 4 KiB block sizes. The command removes a partial image if its
+  write or manifest output fails.
+- The host checks now cover geometry bounds independently at each size,
+  short and wide checksum fields, and debugfs subcommand failures.
+  The README, contribution guide, Atlas rules, and design and development
+  guides document the new checks and current reader scope. No dependency
+  was added.
+
+Local checks on macOS with bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 501 host tests, the release image
+  build, and the notices check. The existing kernel and TLS manifest
+  warnings also appear in the previous run.
+- `tools/ci.sh ext4` passed with e2fsprogs 1.47.0 in the pinned Ubuntu
+  24.04 container. All 18 images matched the expected features and
+  contents. The damaged superblock checksum failed the external check.
+- `cargo check --locked -p ext4 --target x86_64-unknown-none` and
+  `cargo check --locked -p ext4 --target aarch64-unknown-none-softfloat`
+  passed.
+- The reader matched four volumes made by e2fsprogs, including a directory
+  with an interior index level and a volume with a stored checksum seed.
+  A sparse in-memory device exercised inode tables, bitmaps, extent
+  blocks, attributes, and file data above block 2^32.
+- Six reader mutations and 17 additional mutations from the inspection
+  and image checks failed as expected. All mutations were restored.
+
+QEMU and Miri were skipped for this host-only change. Hosted CI and
+native Linux builds have not run. The full fixture set and fuzzing have
+not started.
+
+## M60 ext4 reader, part 1
+
+Complete. The `ext4` library inspects the primary superblock with one 4 KiB
+device read. It validates feature flags, the superblock checksum, and geometry,
+then reports volume health. The `mkext4` host tool creates sparse `empty`
+images with root, `lost+found`, and a 1,024-block internal journal.
+
+- `system/filesystem/ext4/` owns the device trait, inspection errors, checked
+  superblock, and checksum routines. Tests cover all 96 feature bits in
+  both states, the order of checks, geometry limits, device failure and
+  retry, and checksum vectors from e2fsprogs with both seed modes.
+- `tools/mkext4/` owns independent image encoders and the expected
+  manifest. `tools/ext4-images.sh`, `tools/ci.sh`, and CI compare the
+  images with e2fsprogs. The workspace manifest, lockfile, and layout
+  check include both crates. The architecture, design, and development
+  guides describe the new library and host check.
+- Both crates pin `crc` 3.4.0 for CRC32C. It uses the existing lockfile
+  version and is licensed under MIT or Apache-2.0. The reader implements
+  the legacy group descriptor CRC16 itself.
+
+Local checks on macOS with bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 470 host tests, the release image
+  build, and the notices check.
+- `tools/ci.sh ext4` passed with e2fsprogs 1.47.0 in the pinned Ubuntu
+  24.04 container. All three block sizes matched the expected features,
+  inode metadata, directory entries, and journal contents. `e2fsck -fn`
+  rejected the image with a damaged superblock checksum.
+- `cargo check --locked -p ext4 --target x86_64-unknown-none` and
+  `cargo check --locked -p ext4 --target aarch64-unknown-none-softfloat`
+  passed.
+- The focused tests failed when the superblock checksum was skipped, an
+  unknown incompatible bit was accepted, two checks were swapped, or the
+  journal length was changed to 1,023. The e2fsprogs check also rejected
+  that journal length. Each mutation was restored.
+
+Hosted CI has not run. QEMU suites were skipped because the kernel did
+not change. Mounting, file access, full-image fixtures, and fuzzing have
+not started.
+
 ## QEMU timeout in the test script
 
 Complete. When a case exceeds its time limit, `tools/test-serial.sh` sends QEMU
