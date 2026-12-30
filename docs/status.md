@@ -22,10 +22,10 @@ the release workflow and local runs covered the release builds.
 changed. ShellCheck and an unknown-target call of the script passed locally. The
 pull request's own CI run is the first run of the new job.
 
-
 ## 0.7.0 release
 
-Prepared, not published. The workspace version is 0.7.0. The release contains
+Published on 30 December 2026 from tag `v0.7.0` with the image, its checksums,
+and the third-party notices. The workspace version is 0.7.0. The release contains
 the ARM64 boot canary, the boot log and panic on the framebuffer, and the
 records for the system manifest, service lifecycle, audit, the boot path,
 x86-64 interrupts, and framebuffer output. The ACPI table parser is
@@ -45,8 +45,8 @@ Checks on arm64 macOS with QEMU 11.1.2:
 - Every change in the release passed CI, which runs the full check set, Miri,
   and the debug QEMU cases on Ubuntu 24.04.
 
-The release workflow repeats the full check set and the release cases when the
-tag is pushed. Opening the image with `-serial stdio` and a QEMU window, as the
+The release workflow passed the full check set and the release cases for the
+tag. Opening the image with `-serial stdio` and a QEMU window, as the
 notes describe, was not tried. The next work is the memory object interface and
 the x86-64 interrupt cutover.
 
