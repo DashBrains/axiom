@@ -312,6 +312,12 @@ These notes cover the implementation through 0.7.0. The
   from the kernel thread after switching away. Keep syscall scratch buffers
   within the 16 KiB kernel stack budget. Current paths use at most two
   256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
+  A resumed syscall does no release work for a different process.
+  Fault cleanup runs on the kernel thread or at a fresh syscall entry.
+  The debug stack watermark measured 7,808 bytes for `channel_send`
+  with 8,192 payload bytes, eight grants, and a queue to release.
+  The same probe measured 6,200 bytes for `channel_receive` and 6,344
+  for `channel_create`. The send copies payload bytes into heap memory.
 - A new system call with a buffer goes through `syscall::user_memory`. Name
   each buffer once as a `UserBuffer`, then do the checks, the copy, and the
   effect in one `complete` round. The closure can run several times, so it
@@ -471,6 +477,11 @@ These notes cover the implementation through 0.7.0. The
   between the readiness check and park to test that the scheduler keeps
   the wake. `shm-negative` tests a ring-3 store against the receiver's
   read-only mapping.
+- `msg` and `msg-negative` use the proxy's sixth syscall argument for the
+  receive header. They check transfers, sender labels, closure, failure
+  order, queue limits, and allocation failures. Compare both resource
+  counts and heap use after each group. A new endpoint can lose its reader
+  and drain a full queue while a writer keeps it alive.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live

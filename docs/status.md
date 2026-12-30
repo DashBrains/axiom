@@ -1,5 +1,102 @@
 # Axiom status
 
+## M35 messages, step 1
+
+Complete. ABI 1.5 adds `channel_create`, `channel_send`,
+`channel_receive`, and `handle_info` as provisional calls 74 through 77.
+New channels have four queue slots per end, up to 8,192 bytes and eight
+handles per message, and one reader per end. A move invalidates the
+source handle and keeps the same reference. A refused send retains its
+handles. A refused receive leaves the message queued and writes nothing.
+
+The kernel records the sender's process label in the message. Losing
+the reader drains its queue and wakes peer senders. Losing the last
+writer wakes peer receivers. `channel_wait` also reports reader loss.
+The old calls and the existing service paths remain available.
+
+Changed files and decisions:
+
+- `protocols/kernel-abi/` defines the records and error codes.
+  `runtime/native/` adds typed operations and owning handles whose move
+  leaves them empty. The x86-64 entry passes `r9` for the receive header.
+- `kernel/src/ipc/`, `objects/`, `process/`, `scheduler/`, and
+  `kernel/handle-table/` track channel rights in tables and queues.
+  Fault cleanup runs in task context. The release list holds 230
+  references outside the debug syscall stack. A full or detached
+  queue can release 32 references.
+- `kernel/src/syscall/` implements validation, dispatch, and readiness.
+  `kernel/src/tests/` and `tools/test-serial.sh` add `msg` and
+  `msg-negative`. ADRs 0043 and 0046 describe the new operations.
+  No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p handle-table -p user-runtime -p fat32 -p edit-core`
+  passed 123 host tests. The runtime has no host unit tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` and the same
+  command with all kernel test features and `kernel/lint-all-cases` passed.
+  `cargo clippy -p axiom-loader --target aarch64-unknown-uefi -- -D warnings`
+  and `cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings`
+  passed. ARM64 kernel Clippy also passed separately with `qemu-test`,
+  `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed `msg`,
+  `msg-negative`, `ipc`, `services`, `service`, `shm`, `shm-negative`,
+  `mem-program`, `user-copy`, `spawn`, `userland`, `abi-version`,
+  and `boot` in debug. `tools/test-serial.sh --release msg msg-negative
+  shm ipc` passed all four. The new cases count 47 positive and 93
+  negative checks, including return to the heap and frame baselines.
+- All 13 mutations failed the intended guest checks and were reverted.
+  Hosted CI has not run for these local changes.
+
+### Follow-up after review
+
+- Fault cleanup runs at syscall entry or on the kernel thread through
+  the same function used by the executor and test waits. A resumed
+  syscall does no release work for another process.
+- `channel_send` separates transfer-record decoding, the send round,
+  and queue release. Debug stack watermarks moved from 12,464 to 7,808
+  bytes for send and from 6,296 to 6,200 for receive. Create used 6,344
+  bytes before and after. The stack stays at 16 KiB.
+- `ipc` charges queued payloads at the heap's rounded allocation size.
+  The charge follows the payload through receipt or queue discard.
+  `channel_create` and `channel_receive` finish output validation before
+  committing. The runtime adopts all returned handles before reporting
+  an error and preserves raw kind and rights values for newer kernels.
+- The message cases now have 72 positive and 107 negative checks.
+  They cover the shared payload limit, writer ownership at process and
+  queue teardown, absent pages and aliased outputs, and the runtime
+  calls in a ring-3 program. No dependency was added.
+
+### Follow-up checks
+
+- `cargo test -p abi -p user-runtime -p user-memtest` passed 57 ABI
+  tests. The runtime and executable have no host unit tests.
+- Workspace and all-case Clippy passed with warnings denied. ARM64
+  loader and kernel Clippy passed, including the kernel's `qemu-test`,
+  `test-breakpoint`, and `test-panic` feature configurations.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh`, and `git diff --check` passed.
+  `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh msg msg-negative`,
+  `tools/test-serial.sh ipc shm spawn`, and `tools/test-serial.sh
+  fpu-preempt sched` passed in debug. `tools/test-serial.sh --release
+  msg msg-negative` passed both release cases.
+- All 28 follow-up mutations failed their intended checks and were
+  reverted. The clean message cases passed again. Hosted CI has not
+  run for the follow-up changes.
+
+Limits. The 1 MiB payload allowance is shared. One program can exhaust
+it for everyone, with its queued payloads using at most a quarter of
+the kernel heap. Job quotas will replace the shared allowance.
+The guarded-handle, fault-port, and job-quota rows depend on
+those mechanisms. Lent memory follows the move or copy rules and
+rejects non-memory objects and execute rights. `channel_call` and the
+service migration have not started.
+
 ## M61 ext4 writes and journal, step 1
 
 Complete. The private ext4 recovery planner checks the writable feature

@@ -83,7 +83,7 @@ and checks everything again. File calls and frame sends do their device work
 outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.4 can create memory objects and map, reserve,
+A program built for ABI version 1.5 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -146,16 +146,27 @@ documented write and sync ordering. The kernel mounts an unclean FAT32 volume
 read-only. The VFS and the raw syscall ABI both expose filesystem operations
 in this release.
 
-Channels are pairs of kernel endpoint objects with bounded queues. A message
-copies up to 256 bytes and transfers up to four handles with reduced rights.
-The sender keeps its own handles. The kernel refuses endpoint transfers that
-could create reference cycles. A send to a full queue returns `Busy`.
-`receive` blocks for a message or peer death. `wait_any` reports readiness
-without consuming data and accepts up to eight endpoints or network device
-handles. The provisional `channel_wait` checks up to eight channels for
-messages, queue space, or peer closure. A program can include a receive
-entry on a separate channel to cancel its wait. The kernel uses relative
-wait timeouts. [Handles and messages](adr/0046-handles-and-messages.md)
+Channels are pairs of kernel endpoint objects with bounded queues. The old
+operations copy up to 256 bytes and grant up to four handles per message.
+Their receive blocks for a message or peer death. The counting and network
+services use these operations.
+
+ABI 1.5 also provides `channel_create`, `channel_send`, `channel_receive`,
+and `handle_info`. The creator chooses limits up to 8,192 bytes and eight
+handles. Each end has four queue slots and one handle with the right to
+receive. A transfer can move the reader. Copies can grant a subset of the
+source rights without granting the receiving right.
+The kernel allocates payload memory on send and records the direct sender's
+process label. The new receive returns immediately if its queue is empty.
+Reader loss discards that end's queued messages. The other end can still
+receive while a writer remains. `handle_info` reports kind, rights, and, for a
+channel, limits and reader loss.
+
+`wait_any` watches up to eight read handles on channels or the network device.
+`channel_wait` watches up to eight channels for messages, room to send, or
+loss of a new channel's reader. Both use relative timeouts. A program can
+include a receive entry on a separate channel to cancel its wait.
+[Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
 Rust programs. `protocols/network` and `protocols/word-count` define the

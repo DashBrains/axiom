@@ -139,7 +139,6 @@ fn idle() {
         return;
     }
     if scheduler::run_user_threads() {
-        arch::enable_interrupts();
         return;
     }
     arch::enable_interrupts_and_wait();

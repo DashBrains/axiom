@@ -5,19 +5,26 @@ use object_arena::ObjectId;
 
 use super::{check_rights, user_handle, with_own_handles};
 use crate::objects::{self, arena_error, undo_insert};
-use crate::{process, scheduler};
+use crate::{ipc, process, scheduler};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
 /// reference. A call of the process that waits for a page checks its handles
 /// again.
 pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
-    let object = with_own_handles(process, |arena, handles| {
-        let object = handles.close(handle)?;
-        scheduler::wake_page_waiters(process::address_space(arena, process)?.root());
-        Ok(object)
+    let (id, queue) = with_own_handles(process, |arena, handles| {
+        let root = process::address_space(arena, process)?.root();
+        let slot = arena
+            .get(process)
+            .map_err(arena_error)?
+            .as_process()?
+            .kernel_stack;
+        let closed = objects::close_handle(arena, handles, handle)?;
+        scheduler::wake_page_waiters(root);
+        scheduler::wake_message_waiters(1 << slot);
+        Ok(closed)
     })?;
-    objects::release(&[object]);
+    objects::release_closed(id, queue);
     Ok(())
 }
 
@@ -33,11 +40,13 @@ pub(super) fn duplicate(process: ObjectId, handle: u64, rights: u64) -> Result<u
         check_rights(arena, process, rights)?;
         let (_, held, object) = handles.resolve(handle)?;
         let rights = process::copied_rights(process::version(arena, process)?, held, rights);
+        ipc::check_copy(arena, object, rights)?;
         let copy = handles.duplicate(handle, rights)?;
         if let Err(error) = arena.retain(object) {
             undo_insert(handles, copy);
             return Err(arena_error(error));
         }
+        ipc::add_copy(arena, object, rights);
         Ok(u64::from(copy.to_raw()))
     })
 }

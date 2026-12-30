@@ -129,8 +129,16 @@ queue a message there that the service cannot take.
 
 The first two limits can rise later as an addition, because a channel keeps
 the limits it was made with. Larger data travels in a memory object. The kernel
-allocates memory for a message before the send takes effect. Until jobs
-charge for it, the fixed limits bound it.
+allocates memory for a message before the send takes effect. The kernel
+reserves the allocator's rounded payload size before allocating. Payloads
+on new channels share a 1 MiB limit, one quarter of the kernel heap.
+A send above that limit returns `OutOfMemory` and has no effect.
+An empty message uses none of the limit. Receiving a message or
+discarding its queue returns its charge.
+
+One program can use up this allowance for all programs. The charge caps
+the heap memory that queued payloads can hold. Job quotas will replace
+the shared limit.
 
 ### Calls
 
@@ -185,7 +193,7 @@ If several rows of a table apply, the call returns the first. The rows follow th
 | The other end has no reader | `PeerClosed` |
 | Ordinary message only: the queue is full | `Busy` |
 | Ordinary message, or a reply that fits: a listed endpoint cannot be queued now, see below | `TransferBlocked`, error code 24 |
-| Ordinary message only: no room in the job of the channel, or no memory | `QuotaExceeded`, `OutOfMemory` |
+| Ordinary message only: no room in the job of the channel, in the shared payload allowance, or in memory | `QuotaExceeded`, `OutOfMemory` |
 
 After the row on the reader, and in the same hold of the lock, the kernel decides
 what the message is. [Matching a reply](#matching-a-reply) explains the terms.
@@ -291,6 +299,27 @@ same paths as a file. Each message owns its copy until receipt or queue
 destruction. The receiver can map the object, but its handle must contain
 the rights for the requested maximum, including permissions the mapping
 does not initially use.
+
+### Provisional ABI 1.5
+
+Calls 74 through 77 are `channel_create`, `channel_send`, `channel_receive`,
+and `handle_info`, in that order. Number 78 is reserved for `channel_call`.
+As in `WaitEntry`, a handle occupies eight bytes in each of the new records,
+with the 32-bit table value in the low half. The receive call passes the
+`MessageInfo` address in `r9`. `handle_info` reports the original 256-byte
+and four-handle limits for an old channel. A 1.0 dispatcher still refuses
+provisional calls.
+
+The current implementation counts native channel rights in tables and queues.
+A normal exit closes these handles before switching away. A user fault
+records the ended process with interrupts masked. The next task context
+with interrupts enabled closes its native channel handles. Existing legacy
+handles still follow the process object's lifetime.
+
+The rows for revoked handles, a fifth guard, fault-port receivers, and job
+quotas apply when their mechanisms exist. Until then, the guard flag is clear
+and lent memory is checked as specified above. Call entries, reply matching,
+and the services' use of the message calls are future work.
 
 ## Sender label
 
@@ -593,8 +622,8 @@ stay.
 
 The shared-memory and readiness checks run as `shm` and `shm-negative`
 on the old channels. See [status](../status.md) for results. Tests with
-two threads in one process need the thread work. The new message operations
-remain design here.
+two threads in one process need the thread work. The `msg` and
+`msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
 
 This record extends [ADR 0033](0033-kernel-abi-transition.md). It revisits
 [0020](../archive/adr/0020-channels-and-first-service.md) and

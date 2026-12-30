@@ -33,20 +33,20 @@ const HANDLE_SIZE: usize = 4;
 /// `channel()`: both handles in one value, the first in the low half.
 pub(super) fn channel(caller: ObjectId) -> Result<u64, AxiomError> {
     with_own_handles(caller, |arena, handles| {
-        let (first, second) = ipc::open_pair(arena, handles)?;
+        let (first, second) = ipc::open_pair(arena, handles, None)?;
         Ok(u64::from(first.to_raw()) | (u64::from(second.to_raw()) << 32))
     })
 }
 
 /// The transfers that carry an endpoint.
-fn endpoints(transfers: &[Transfer]) -> impl Iterator<Item = &Transfer> {
+pub(super) fn endpoints(transfers: &[Transfer]) -> impl Iterator<Item = &Transfer> {
     transfers
         .iter()
         .filter(|transfer| transfer.kind == ObjectKind::Channel)
 }
 
 /// How many endpoints `transfers` carry.
-fn carried_endpoints(transfers: &[Transfer]) -> Result<u16, AxiomError> {
+pub(super) fn carried_endpoints(transfers: &[Transfer]) -> Result<u16, AxiomError> {
     u16::try_from(endpoints(transfers).count()).map_err(|_| AxiomError::InvalidArgument)
 }
 
@@ -65,7 +65,11 @@ pub(super) fn send(
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
     let sender = Access::new(ObjectKind::Channel, Rights::WRITE);
-    with_own_handles(caller, |_, handles| handles.get(endpoint, sender))?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(endpoint, sender)?;
+        arena.get(id).map_err(arena_error)?.as_channel()?.queue()?;
+        Ok(())
+    })?;
     let length = usize::try_from(length)
         .ok()
         .filter(|&length| length <= MAX_BYTES)
@@ -103,7 +107,8 @@ pub(super) fn send(
         } = round;
         let id = handles.get(endpoint, sender)?;
         let message = memory.check(arena, &message)?;
-        let transfers = resolve_transfers(handles, process::version(arena, caller)?, &grants)?;
+        let transfers =
+            resolve_transfers(arena, handles, process::version(arena, caller)?, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
         check_room(arena, peer, transfers)?;
@@ -117,7 +122,12 @@ pub(super) fn send(
 
 /// The handles a `send` grants, checked against the sender's table: each
 /// must hold `DUPLICATE`, `TRANSFER`, and every granted right. Takes no reference.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "legacy grants need the source table, channel rules and caller version"
+)]
 fn resolve_transfers(
+    arena: &ObjectArena,
     handles: &ProcessHandles,
     version: Version,
     grants: &[Option<Grant>; MAX_HANDLES],
@@ -128,6 +138,7 @@ fn resolve_transfers(
         if !held.contains(Rights::DUPLICATE | Rights::TRANSFER | grant.rights) {
             return Err(AxiomError::AccessDenied);
         }
+        ipc::check_copy(arena, object, grant.rights)?;
         check_can_leave(kind)?;
         *transfer = Transfer {
             id: object,
@@ -149,7 +160,7 @@ fn check_room(
 ) -> Result<(), AxiomError> {
     let carried = carried_endpoints(transfers)?;
     let queue_owner = ipc::endpoint(arena, peer).ok_or(AxiomError::PeerClosed)?;
-    if queue_owner.queue().is_full() {
+    if queue_owner.queue()?.is_full() {
         return Err(AxiomError::Busy);
     }
     if carried > 0 && queue_owner.queued_in() > 0 {
@@ -203,12 +214,15 @@ fn enqueue(
     let carried = carried_endpoints(transfers)?;
     let peer = ipc::endpoint_mut(arena, peer).ok_or(AxiomError::PeerClosed)?;
     // Lengths and room were checked above, so this succeeds.
-    peer.queue_mut()
+    peer.queue_mut()?
         .push(bytes, transfers)
         .map_err(|_| AxiomError::Busy)?;
     peer.add_holds(carried);
     peer.wake(Interest::Message);
 
+    for transfer in transfers {
+        ipc::add_copy(arena, transfer.id, transfer.rights);
+    }
     for transfer in endpoints(transfers) {
         if let Some(sent) = ipc::endpoint_mut(arena, transfer.id) {
             sent.enter_queue();
@@ -235,7 +249,11 @@ pub(super) fn receive(
 ) -> Result<u64, AxiomError> {
     let endpoint = user_handle(endpoint)?;
     let receiver = Access::new(ObjectKind::Channel, Rights::READ);
-    with_own_handles(caller, |_, handles| handles.get(endpoint, receiver))?;
+    with_own_handles(caller, |arena, handles| {
+        let id = handles.get(endpoint, receiver)?;
+        arena.get(id).map_err(arena_error)?.as_channel()?.queue()?;
+        Ok(())
+    })?;
     let count = usize::try_from(handle_count)
         .ok()
         .filter(|&count| count <= MAX_HANDLES)
@@ -264,7 +282,7 @@ pub(super) fn receive(
         }
         let present = memory.ready()?;
 
-        let received = insert_received(handles, &message)?;
+        let received = insert_received::<MAX_HANDLES>(handles, message.handles())?;
         take_front(arena, id, &message)?;
         // The bytes come first, so the handles win where the buffers overlap.
         bytes_out.write_from(&present, message.bytes())?;
@@ -282,7 +300,7 @@ pub(super) fn receive(
 /// `PeerClosed` if no message is queued and none can come.
 fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Message>, AxiomError> {
     let endpoint = arena.get(id).map_err(arena_error)?.as_channel()?;
-    if let Some(message) = endpoint.queue().front() {
+    if let Some(message) = endpoint.queue()?.front() {
         return Ok(Some(*message));
     }
     if ipc::endpoint(arena, endpoint.peer()).is_none() {
@@ -301,7 +319,7 @@ fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Mes
 fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Result<(), AxiomError> {
     let carried = carried_endpoints(message.handles())?;
     if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-        endpoint.queue_mut().pop();
+        endpoint.queue_mut()?.pop();
         endpoint.remove_holds(carried);
         endpoint.wake(Interest::Room);
     }
@@ -314,7 +332,7 @@ fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Resul
 }
 
 /// How many more handles fit in `handles`.
-fn free_slots(handles: &ProcessHandles) -> usize {
+pub(super) fn free_slots(handles: &ProcessHandles) -> usize {
     let stats = handles.stats();
     stats.capacity - stats.in_use - stats.retired
 }
@@ -338,12 +356,15 @@ fn write_handles<'a>(
 
 /// Inserts the message's handles into the caller's table, moving the
 /// references the message owns. All or nothing.
-fn insert_received(
+pub(super) fn insert_received<const N: usize>(
     handles: &mut ProcessHandles,
-    message: &Message,
-) -> Result<[Handle; MAX_HANDLES], AxiomError> {
-    let mut received = [Handle::from_raw(0); MAX_HANDLES];
-    for (index, transfer) in message.handles().iter().enumerate() {
+    transfers: &[Transfer],
+) -> Result<[Handle; N], AxiomError> {
+    let mut received = [Handle::from_raw(0); N];
+    if transfers.len() > N {
+        return Err(AxiomError::InvalidArgument);
+    }
+    for (index, transfer) in transfers.iter().enumerate() {
         let access = Access::new(transfer.kind, transfer.rights);
         match handles.insert(access, transfer.id) {
             Ok(handle) => {
@@ -401,7 +422,7 @@ impl WaitSet<'_> {
         for (index, &id) in ids.iter().enumerate() {
             let is_ready = match arena.get(id).map_err(arena_error)? {
                 Object::Channel(endpoint) => {
-                    endpoint.has_message() || ipc::endpoint(arena, endpoint.peer()).is_none()
+                    endpoint.has_message() || !ipc::peer_has_writer(arena, endpoint)
                 }
                 // A polled device: `NET` comes after `OBJECTS`.
                 Object::NetDevice => {
@@ -535,7 +556,7 @@ impl Watch {
     fn queue(self) -> ObjectId {
         match self.interest {
             Interest::Message => self.end,
-            Interest::Room => self.peer,
+            Interest::Room | Interest::ReaderLoss => self.peer,
         }
     }
 
@@ -546,9 +567,11 @@ impl Watch {
 
         match self.interest {
             Interest::Message => {
-                ipc::endpoint(arena, self.end).is_some_and(|end| end.has_message())
+                !peer.has_writer()
+                    || ipc::endpoint(arena, self.end).is_some_and(|end| end.has_message())
             }
-            Interest::Room => !peer.queue().is_full(),
+            Interest::Room => peer.has_room(),
+            Interest::ReaderLoss => !peer.has_reader(),
         }
     }
 }
@@ -658,8 +681,11 @@ impl ChannelWatches<'_> {
                 WaitCondition::Receive => Interest::Message,
                 WaitCondition::Send => Interest::Room,
                 WaitCondition::PeerHasNoReader => {
-                    unsupported = true;
-                    continue;
+                    if !endpoint.is_native() {
+                        unsupported = true;
+                        continue;
+                    }
+                    Interest::ReaderLoss
                 }
             };
 

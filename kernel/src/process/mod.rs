@@ -12,6 +12,8 @@
 //! process handle is closed, which also removes a still-running thread from
 //! the scheduler (kill).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use abi::process::{ExitStatus, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -20,10 +22,12 @@ use handle_table::{Access, HandleTable};
 use object_arena::{Arena, ObjectId};
 
 use crate::arch::user::{UserEntry, UserFault};
-use crate::memory::Pages;
 use crate::objects::address_space::{self, AddressSpace};
-use crate::objects::{self, Delegation, Object, Process, ProcessState, Thread, arena_error};
+use crate::objects::{
+    self, Delegation, HandleRef, Object, Process, ProcessState, Thread, arena_error,
+};
 use crate::scheduler::{self, NewThread, ThreadState};
+use crate::{ipc, memory::Pages};
 use loader::LoadError;
 
 pub(crate) mod loader;
@@ -196,6 +200,18 @@ pub(crate) fn spawn_with_args(
     })
 }
 
+/// Labels share one counter. Zero is reserved for the kernel. Once the
+/// counter reaches zero again, no further label can be issued.
+static NEXT_LABEL: AtomicU64 = AtomicU64::new(1);
+
+fn new_label() -> Result<u64, AxiomError> {
+    NEXT_LABEL
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |label| {
+            (label != 0).then(|| label.wrapping_add(1))
+        })
+        .map_err(|_| AxiomError::OutOfMemory)
+}
+
 /// Builds a process and returns its id, holding one reference that the
 /// caller must store in a handle table or release. Validates the image
 /// before allocating anything (U11); every failure undoes what was built.
@@ -211,6 +227,8 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     }
 
     let image = ValidatedImage::new(image)?;
+    let process_label = new_label().map_err(LoadError::Map)?;
+    let thread_label = new_label().map_err(LoadError::Map)?;
 
     let kernel_stack = usermode::allocate_kernel_stack()?;
     let mut partial = Partial {
@@ -245,6 +263,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             args: registers,
             kernel_stack,
             building: None,
+            label: thread_label,
         }))?;
         partial.kernel_stack = None;
 
@@ -255,13 +274,16 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             kernel_stack,
             state: ProcessState::Ready,
             version: image.version(),
+            label: process_label,
         }))?;
         partial.space = None;
         Ok(process)
     });
 
     result.map_err(|error| {
-        objects::release(undo.pushed());
+        for reference in undo.refs.into_iter().rev().flatten() {
+            objects::release_handle(reference);
+        }
         LoadError::Map(error)
     })
 }
@@ -269,28 +291,24 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
 /// Ids whose references must be released if `create` fails midway: each
 /// grant, the thread, and the process.
 struct Undo {
-    ids: [ObjectId; MAX_GRANTS + 2],
+    refs: [Option<HandleRef>; MAX_GRANTS + 2],
     count: usize,
 }
 
 impl Undo {
     fn new() -> Self {
         Self {
-            ids: [ObjectId::from_raw(0); MAX_GRANTS + 2],
+            refs: [None; MAX_GRANTS + 2],
             count: 0,
         }
     }
 
-    fn push(&mut self, id: ObjectId) {
-        let Some(slot) = self.ids.get_mut(self.count) else {
-            return;
+    fn push(&mut self, reference: HandleRef) {
+        let Some(slot) = self.refs.get_mut(self.count) else {
+            panic!("process creation rollback list full");
         };
-        *slot = id;
+        *slot = Some(reference);
         self.count += 1;
-    }
-
-    fn pushed(&self) -> &[ObjectId] {
-        self.ids.get(..self.count).unwrap_or_default()
     }
 }
 
@@ -306,7 +324,7 @@ struct Registration<'a> {
 impl Registration<'_> {
     fn insert(&mut self, object: Object) -> Result<ObjectId, AxiomError> {
         let id = self.arena.insert(object).map_err(arena_error)?;
-        self.undo.push(id);
+        self.undo.push(HandleRef::new(id, Rights::NONE));
         Ok(id)
     }
 
@@ -334,8 +352,8 @@ impl Registration<'_> {
                 })?
             }
         };
-        let (_, _, id) = destination.resolve(delegated)?;
-        self.undo.push(id);
+        let (_, rights, id) = destination.resolve(delegated)?;
+        self.undo.push(HandleRef::new(id, rights));
         Ok(delegated)
     }
 }
@@ -392,6 +410,34 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
 /// The ABI version the program of the process `id` was built for.
 pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, AxiomError> {
     Ok(process_ref(arena, id)?.version)
+}
+
+/// Releases new channel handles when a process ends, even if its process
+/// object is still held elsewhere. Old channels keep their old lifetime.
+pub(crate) fn close_ended_channels(process_id: ObjectId) {
+    let mut refs = [None; objects::PROCESS_HANDLES];
+    objects::with_objects(|arena, _| {
+        let Ok(process) = process_mut(arena, process_id) else {
+            // A process destroyed before this cleanup already closed its table.
+            return;
+        };
+        let mut handles = core::mem::take(&mut process.handles);
+        let mut refs = refs.iter_mut();
+        handles.close_matching(
+            |_, id| ipc::endpoint(arena, id).is_some_and(ipc::Endpoint::is_native),
+            |access, id| {
+                if let Some(slot) = refs.next() {
+                    *slot = Some(HandleRef::new(id, access.rights));
+                }
+            },
+        );
+        if let Ok(process) = process_mut(arena, process_id) {
+            process.handles = handles;
+        }
+    });
+    for reference in refs.into_iter().flatten() {
+        objects::release_handle(reference);
+    }
 }
 
 /// The rights of a copy after the named rights have been validated. The
@@ -765,10 +811,12 @@ pub(crate) fn is_live(id: ObjectId) -> bool {
 /// Closes a handle in the process's own table (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
-    let id = with_process(process, Rights::ADMIN, |arena, _, pid| {
-        process_mut(arena, pid)?.handles.close(handle)
+    let (id, queue) = with_process(process, Rights::ADMIN, |arena, _, pid| {
+        with_handles_taken(arena, pid, |arena, handles| {
+            objects::close_handle(arena, handles, handle)
+        })
     })?;
-    objects::release(&[id]);
+    objects::release_closed(id, queue);
     Ok(())
 }
 
@@ -783,11 +831,14 @@ pub(crate) fn grant_in(
 ) -> Result<Handle, AxiomError> {
     with_process(process, Rights::ADMIN, |arena, kernel, pid| {
         let (_, _, object) = kernel.resolve(source)?;
+        ipc::check_copy(arena, object, access.rights)?;
         arena.retain(object).map_err(arena_error)?;
         let inserted =
             process_mut(arena, pid).and_then(|process| process.handles.insert(access, object));
         if inserted.is_err() {
             unretain(arena, object);
+        } else {
+            ipc::add_copy(arena, object, access.rights);
         }
         inserted
     })

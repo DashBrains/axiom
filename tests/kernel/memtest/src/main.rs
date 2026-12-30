@@ -1,6 +1,5 @@
 //! `memtest`: an ordinary program that uses the memory calls and the heap of
-//! the runtime, for the `mem-program` test case. Only that case's image
-//! contains it.
+//! the runtime. It also exercises the message wrappers in the `msg` image.
 //!
 //! Slot 0 is the console, and slot 1 one end of a channel. Each message names
 //! a job, and the reply is `ok` or what went wrong. A job that ends the
@@ -58,7 +57,55 @@ fn expect<T: PartialEq + fmt::Debug>(name: &str, found: T, wanted: T) -> Outcome
     Err(format!("{name}: {found:?} instead of {wanted:?}"))
 }
 
+/// Drives the new runtime entry points from an ordinary process.
+fn message_wrappers() -> Result<(), AxiomError> {
+    use user_runtime::abi::ObjectKind;
+    use user_runtime::{MessageTransfer, channel_create, channel_receive, channel_send};
+
+    let (send, receive) = channel_create(4, 1)?;
+    let (mut moved, _peer) = channel_create(9, 0)?;
+    let expected = moved.info()?;
+    channel_send(
+        &send,
+        b"ping",
+        &mut [MessageTransfer::Move(&mut moved, Rights::READ)],
+    )?;
+    if moved.info() != Err(AxiomError::InvalidHandle) {
+        return Err(AxiomError::InvalidHandle);
+    }
+    moved.close()?;
+
+    let mut bytes = [0; 4];
+    let mut slots = [None];
+    let message = channel_receive(&receive, &mut bytes, &mut slots)?;
+    if bytes != *b"ping" || message.bytes != 4 || message.handles != 1 || message.sender_label == 0
+    {
+        return Err(AxiomError::InvalidArgument);
+    }
+    if channel_receive(&receive, &mut bytes, &mut slots) != Err(AxiomError::Busy) {
+        return Err(AxiomError::InvalidArgument);
+    }
+    let [Some(received)] = slots else {
+        return Err(AxiomError::InvalidHandle);
+    };
+    let info = received.handle.info()?;
+    if received.kind() != Some(ObjectKind::Channel)
+        || received.rights() != Some(Rights::READ)
+        || info.kind() != received.kind()
+        || info.rights() != received.rights()
+        || info.max_bytes != expected.max_bytes
+        || info.max_handles != expected.max_handles
+    {
+        return Err(AxiomError::InvalidArgument);
+    }
+    received.handle.close()
+}
+
 fn run(start: &Start) -> u64 {
+    if start.arg_bytes() == b"messages" {
+        return if message_wrappers().is_ok() { 0 } else { 4 };
+    }
+
     let Some(channel) = start.handle(1) else {
         return 2;
     };

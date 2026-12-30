@@ -640,21 +640,25 @@ The kernel mediates the transfer of explicitly delegated handles and
 capabilities. It also tells the receiver who sent a message. That label names
 only the direct sender, and it grants nothing.
 
-The current channel operations copy granted handles. A copy into another
+The old channel operations copy granted handles. A copy into another
 process, in a message or at spawn, requires `DUPLICATE` and `TRANSFER`.
 A queued memory handle keeps its frames alive until receipt or queue
 destruction. The receiver can map them with a lower maximum permission.
 The counting service reads a shared memory grant of up to 1 MiB while
 the channel carries only the length, handle, and reply.
 
-`channel_wait` watches for messages and room on up to eight channels,
-with a relative deadline. A message on a second channel can cancel a wait.
-A ready entry is a hint, so a later send can still find the queue full.
+ABI 1.5 adds channels with one reader per end, move and copy transfers,
+and limits of up to 8,192 bytes and eight handles. A move requires
+`TRANSFER`. Only a move can pass on the receiving right. Losing that right
+discards queued messages destined for the end. The kernel records the
+sender's process label in each message and reports the kind and rights of
+the received handles.
 
-In the future channel operations, sending a handle takes it away from
-the sender, and a copy is an explicit request. Only one handle can receive from each channel end.
-[ADR 0046](adr/0046-handles-and-messages.md) defines these rules and the call
-that sends a request and waits for its reply.
+`channel_wait` watches for messages, room, or loss of a new channel's
+reader on up to eight channels with a relative deadline. A message on a
+second channel can cancel a wait. A ready entry is a hint, so a later send can
+still find the queue full. [ADR 0046](adr/0046-handles-and-messages.md) also
+defines the planned operation that sends a request and waits for a reply.
 
 ### Performance compared with Linux
 

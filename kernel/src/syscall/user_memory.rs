@@ -124,6 +124,14 @@ impl<D: Direction> UserBuffer<D> {
         }
     }
 
+    /// Whether the caller offered overlapping virtual output ranges.
+    pub(super) fn overlaps<T: Direction>(&self, other: &UserBuffer<T>) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.pointer < other.pointer.saturating_add(other.length)
+            && other.pointer < self.pointer.saturating_add(self.length)
+    }
+
     pub(super) const fn len(&self) -> usize {
         memory::to_usize(self.length)
     }
@@ -295,6 +303,13 @@ impl CheckedBuffer<'_, Read> {
 }
 
 impl CheckedBuffer<'_, Write> {
+    /// Writes an output whose size was checked before the call committed.
+    pub(super) fn write_validated(&self, present: &PagesPresent<'_>, source: &[u8]) {
+        if self.write_from(present, source).is_err() {
+            panic!("validated syscall output no longer fits");
+        }
+    }
+
     /// Copies `source` to the start of the buffer.
     ///
     /// # Errors

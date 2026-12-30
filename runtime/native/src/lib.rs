@@ -29,6 +29,8 @@
 
 pub mod heap;
 pub mod memory;
+mod messages;
+pub use messages::*;
 
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
@@ -191,11 +193,17 @@ fn entry_arguments(pointer: u64, length: u64) -> &'static [u8] {
 /// Makes a syscall with up to five arguments; returns `rdx` on success.
 fn syscall(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
     let [first, second, third, fourth, fifth] = args;
+    syscall_six(number, [first, second, third, fourth, fifth, 0])
+}
+
+/// Makes a syscall with six arguments; returns `rdx` on success.
+fn syscall_six(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
+    let [first, second, third, fourth, fifth, sixth] = args;
     let status: u64;
     let value: u64;
 
     // SAFETY: `int 0x80` is the Axiom syscall gate. By the ABI in
-    // `abi::syscall`, it reads rax, rdi, rsi, rdx, r10, and r8, writes the
+    // `abi::syscall`, it reads rax, rdi, rsi, rdx, r10, r8, and r9, writes the
     // status to rax and the value to rdx, and preserves every other register.
     // Any memory it touches was validated by the kernel as this process's.
     unsafe {
@@ -207,6 +215,7 @@ fn syscall(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
             inlateout("rdx") third => value,
             in("r10") fourth,
             in("r8") fifth,
+            in("r9") sixth,
             options(nostack),
         );
     }

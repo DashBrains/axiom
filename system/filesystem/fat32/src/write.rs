@@ -113,6 +113,8 @@ impl From<AxiomError> for CheckError {
             | AxiomError::TimedOut
             | AxiomError::Unavailable
             | AxiomError::AbiMismatch
+            | AxiomError::BufferTooSmall
+            | AxiomError::TransferBlocked
             | AxiomError::PageUnavailable => Self::Corrupted("unreadable metadata"),
         }
     }

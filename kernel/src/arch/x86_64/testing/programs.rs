@@ -389,7 +389,7 @@ core::arch::global_asm!(
     // right after the syscall. Word 12 gets what the second read found.
     // Word 13 can hold the address of a store after the syscall.
     // In the shared-memory case, word 14 starts a busy sender and counts
-    // its attempts on a full queue. The reply buffer begins at word 16.
+    // its attempts on a full queue. Word 15 supplies r9.
     // With nothing requested, it yields.
     ".global axiom_user_proxy",
     "axiom_user_proxy:",
@@ -417,6 +417,7 @@ core::arch::global_asm!(
     "mov rdx, [rbx + 40]",
     "mov r10, [rbx + 48]",
     "mov r8, [rbx + 56]",
+    "mov r9, [rbx + 120]",
     "int 0x80",
     "mov [rbx + 64], rax",
     "mov [rbx + 72], rdx",
