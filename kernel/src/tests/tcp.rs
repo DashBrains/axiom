@@ -19,8 +19,14 @@
 //!   continues.
 //! - **Limits and cancellation:** a third connection is `Busy`; a client
 //!   closing its channel aborts the connection (a RST).
-//! - **Bad channels:** an `OPEN` carrying a directory, or a channel
-//!   without READ, is refused, and the service keeps running.
+//! - **Owner:** a connection ends with the control channel whose `OPEN`
+//!   made it, however the program that is gone had wired its channels. The
+//!   connections of other clients carry on.
+//! - **Message memory:** while no memory is left for messages, a transfer
+//!   waits, and then arrives whole.
+//! - **Bad channels:** an `OPEN` carrying a directory, a channel without
+//!   READ, one too small for a stream message, or one whose other end has
+//!   no reader is refused, and the service keeps running.
 //! - **Leaks:** every count returns to its baseline once the service
 //!   stops.
 
@@ -32,19 +38,22 @@
 
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
-use net_protocol::{OpenReply, Reply, Request, Status, stream};
+use core::num::NonZeroU16;
+use net_protocol::{Hello, OpenReply, Reply, Request, RequestHeader, Status, stream};
 
+use crate::ipc::{PAYLOAD_LIMIT, Payload};
 use crate::objects;
 use crate::process::services::{self, Service};
 use crate::scheduler::clock;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::msg::{copying, moving};
+use crate::tests::msg::{copying, create_pair, moving};
 use crate::tests::netclient::{
-    Destination, PATIENCE, PEER, connected, connections, encode, idle, open, read_close, read_data,
-    reply, send_data, wait_configured,
+    Destination, PATIENCE, PEER, RW, connected, connections, encode, idle, open, read_close,
+    read_data, reply, send_data, status, wait_configured,
 };
 use crate::tests::proxy::Proxy;
+use crate::tests::service_ipc::{await_handle_count, handle_count};
 
 use super::low_byte;
 
@@ -101,6 +110,11 @@ pub(super) fn run() {
         not_channels(&mut c, &mut p, session);
         limits(&mut c, &mut p, session);
         no_write(&mut c, &mut p, session);
+        both_ends(&mut c, &mut p, session);
+        two_services(&mut c, &mut p, session);
+        crossed(&mut c, &mut p, session);
+        control_ends(&mut c, &mut p, session);
+        no_memory(&mut c, &mut p, ch);
         shutdown_order(&mut c, &mut p, ch);
         zero_window(&mut c, &mut p, ch);
 
@@ -290,6 +304,32 @@ fn not_channels(c: &mut Checks, p: &mut Proxy, session: Session) {
             (reply(p, ch).map(status), reply_closed(p, mine)),
             (refused, true),
         );
+
+    let largest = u32::try_from(net_protocol::MAX_MESSAGE).expect("a message size");
+    let (mine, theirs) = create_pair(p, largest - 1, 4).expect("small channel");
+    p.send_native(ch, &request, &[moving(theirs, RW)])
+        .expect("send a small channel");
+    c.check("an OPEN with a channel one byte too small for a stream is refused, and closed")
+        .equals(
+            (reply(p, ch).map(status), reply_closed(p, mine)),
+            (refused, true),
+        );
+
+    let (mine, theirs) = p.service_channel().expect("channel");
+    let writer = p.duplicate(mine, Rights::WRITE).expect("keep a writer");
+    p.close(mine).expect("close the only reader");
+    let opened = connections(p, ch).counters.opened;
+    p.send_native(ch, &request, &[moving(theirs, RW)])
+        .expect("send a stream nobody reads");
+    c.check("an OPEN whose stream has no reader left is refused before it connects")
+        .equals(
+            (
+                reply(p, ch).map(status),
+                connections(p, ch).counters.opened - opened,
+            ),
+            (refused, 0),
+        );
+    p.close(writer).expect("close");
 }
 
 fn limits(c: &mut Checks, p: &mut Proxy, session: Session) {
@@ -364,11 +404,238 @@ fn no_write(c: &mut Checks, p: &mut Proxy, session: Session) {
             (Status::BadRequest, true),
         );
     c.check("another client is still served after the stream refusal")
-        .equals(
-            crate::tests::netclient::status(p, session.ch).device_ok,
-            true,
-        );
+        .equals(status(p, session.ch).device_ok, true);
     p.close(control).expect("close control");
+}
+
+/// Another program with a control channel, to end while `p` watches.
+struct Visitor {
+    p: Proxy,
+    control: Handle,
+    /// The connect endpoint of the network service, and that of the
+    /// counting service if it runs.
+    entries: Vec<Handle>,
+}
+
+impl Visitor {
+    fn new() -> Self {
+        let grants: Vec<_> = [Service::Network, Service::Counting]
+            .into_iter()
+            .filter_map(services::connect)
+            .map(|connect| (connect, Rights::WRITE))
+            .collect();
+        let (mut p, entries) = Proxy::for_version(abi::version::CURRENT, &grants);
+        let control = connected(&mut p, entries[0]).expect("connect the visitor");
+
+        Self {
+            p,
+            control,
+            entries,
+        }
+    }
+}
+
+/// The id of the requests of [`send_open`]. Its low byte is the first byte
+/// of the reply, which a stream reads as the kind `DATA`.
+const STREAM_LIKE_ID: NonZeroU16 = NonZeroU16::new(0x0101).expect("a request id");
+
+/// Sends an `OPEN` that moves `end` into the service, as the stream.
+fn send_open(p: &mut Proxy, control: Handle, stream: (Handle, u16)) {
+    try_open(p, control, stream).expect("send an OPEN");
+}
+
+fn try_open(p: &mut Proxy, control: Handle, (end, port): (Handle, u16)) -> Result<(), AxiomError> {
+    let request = Request::Open {
+        to: PEER,
+        port,
+        timeout: TIMEOUT,
+    };
+    let mut bytes = [0; net_protocol::MAX_MESSAGE];
+    let length = request
+        .encode_for(STREAM_LIKE_ID, &mut bytes)
+        .expect("encode");
+    p.send_native(control, &bytes[..length], &[moving(end, RW)])
+}
+
+fn open_status(p: &mut Proxy, control: Handle) -> Status {
+    let bytes = reply(p, control).expect("an OPEN reply");
+    let header = RequestHeader::new(STREAM_LIKE_ID, OpenReply::OPERATION).expect("header");
+    OpenReply::decode_for(header, &bytes, 0)
+        .expect("decode")
+        .status
+}
+
+/// Waits until the service holds only its connect endpoint, the device,
+/// and the channel of the case's own client.
+fn await_visitor_gone() {
+    await_handle_count(services::process(Service::Network).expect("netd"), 3);
+}
+
+/// A program opens two streams with the two ends of one channel, to a
+/// server that stays quiet, and ends.
+fn both_ends(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Visitor {
+        p: mut gone,
+        control,
+        ..
+    } = Visitor::new();
+    let (one, other) = gone.service_channel().expect("channel");
+    let opened = [one, other].map(|end| {
+        send_open(&mut gone, control, (end, ECHO));
+        open_status(&mut gone, control)
+    });
+    drop(gone);
+
+    wait_idle(p, session.ch);
+    await_visitor_gone();
+    let (again, conn) = open(p, session.ch, Destination::new(PEER, ECHO, TIMEOUT));
+    c.check("both ends of one channel as streams do not outlive their client")
+        .equals((opened, again.status), ([Status::Ok; 2], Status::Ok));
+    p.close(conn).expect("close");
+    wait_idle(p, session.ch);
+}
+
+/// A program gives one end to the network service as a stream and the
+/// other to the counting service as a client's channel, and ends. The
+/// peer takes no data, so the counting service's answer to HELLO, which
+/// the stream reads as data, gets no answer that would end the pair.
+fn two_services(c: &mut Checks, p: &mut Proxy, session: Session) {
+    assert!(matches!(services::start(Service::Counting), Ok(true)));
+    let counting = services::process(Service::Counting).expect("wcd");
+    // The service holds its connect endpoint and its address space.
+    let idle_handles = 2;
+    await_handle_count(counting, idle_handles);
+
+    let Visitor {
+        p: mut gone,
+        control,
+        entries,
+    } = Visitor::new();
+    let (one, other) = gone.service_channel().expect("channel");
+    send_open(&mut gone, control, (one, ZERO_WINDOW));
+    let opened = open_status(&mut gone, control);
+    let hello = Hello::new(net_protocol::Version {
+        protocol: 2,
+        major: 2,
+        minor: 0,
+    });
+    gone.send_native(entries[1], &hello.encode(), &[moving(other, RW)])
+        .expect("HELLO");
+    await_handle_count(counting, idle_handles + 1);
+    // The reply is on its way to a server that takes nothing.
+    idle(10);
+    let held = handle_count(counting) - idle_handles;
+    drop(gone);
+
+    wait_idle(p, session.ch);
+    await_visitor_gone();
+    await_handle_count(counting, idle_handles);
+    c.check("one channel between two services does not outlive its client")
+        .equals((opened, held), (Status::Ok, 1));
+    services::stop(Service::Counting).expect("stop wcd");
+}
+
+/// A program with two clients tries to make the control end of each one a
+/// stream of the other, and ends. Neither client would end before the other.
+fn crossed(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Visitor {
+        p: mut gone,
+        control: first,
+        entries,
+    } = Visitor::new();
+    let second = connected(&mut gone, entries[0]).expect("connect a second client");
+    let writer = gone
+        .duplicate(second, Rights::WRITE)
+        .expect("keep a writer");
+    send_open(&mut gone, first, (second, ZERO_WINDOW));
+    let refused = open_status(&mut gone, first);
+    // The refusal closes the second client's end, so its channel may already
+    // be gone.
+    let sent = try_open(&mut gone, writer, (first, ZERO_WINDOW));
+    assert!(matches!(sent, Ok(()) | Err(AxiomError::PeerClosed)));
+    drop(gone);
+
+    wait_idle(p, session.ch);
+    await_visitor_gone();
+    c.check("a client's control end is no stream, so two clients cannot keep each other")
+        .equals(refused, Status::BadRequest);
+}
+
+/// A client's connection ends with its control channel, and with nobody
+/// else's, also when the place of an ended client is taken again.
+fn control_ends(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let echo = |p: &mut Proxy, conn| {
+        send_data(p, conn, b"still here");
+        read_data(p, conn, 10).0 == b"still here"
+    };
+    let target = || Destination::new(PEER, ECHO, TIMEOUT);
+    let (kept, other) = open(p, session.ch, target());
+
+    let first = connected(p, session.entry).expect("connect");
+    let (opened, conn) = open(p, first, target());
+    p.close(first).expect("close the control channel");
+    c.check("a stream ends when its client closes only the control channel")
+        .equals(
+            (kept.status, opened.status, reply_closed(p, conn)),
+            (Status::Ok, Status::Ok, true),
+        );
+
+    // This client gets the place of the one that ended.
+    let second = connected(p, session.entry).expect("connect");
+    let (opened, conn) = open(p, second, target());
+    c.check("the next client's stream and another client's carry on")
+        .equals(
+            (opened.status, echo(p, conn), echo(p, other)),
+            (Status::Ok, true, true),
+        );
+
+    p.send_native(second, &[2, 0, 130, 0], &[])
+        .expect("send a reply as a request");
+    c.check("a client that breaks the protocol loses its stream, and no one else's")
+        .equals((reply_closed(p, conn), echo(p, other)), (true, true));
+    p.close(second).expect("close");
+    p.close(other).expect("close");
+    wait_idle(p, session.ch);
+}
+
+/// Takes the whole shared allowance for messages.
+fn take_message_memory() -> Vec<Payload> {
+    let mut taken = Vec::new();
+    let mut size = PAYLOAD_LIMIT / 4;
+    while size > 0 {
+        match Payload::allocate(size) {
+            Ok(payload) => taken.push(payload),
+            Err(_) => size /= 2,
+        }
+    }
+    taken
+}
+
+/// Reads a transfer one message at a time. After each one there is room
+/// in the client's queue but, for a few ticks, no memory for a message.
+fn no_memory(c: &mut Checks, p: &mut Proxy, ch: Handle) {
+    let (opened, conn) = open(p, ch, Destination::new(PEER, BULK, TIMEOUT));
+    assert_eq!(opened.status, Status::Ok);
+    crate::tests::service_ipc::await_full_queue(p, conn);
+
+    let mut data = Vec::new();
+    let close = loop {
+        let Ok(message) = reply(p, conn) else {
+            break None;
+        };
+        let taken = take_message_memory();
+        idle(3);
+        drop(taken);
+        match stream::Message::from_service(&message, 0, stream::InputState::Open) {
+            Ok(stream::Message::Data { bytes }) => data.extend_from_slice(bytes),
+            Ok(stream::Message::Close { status }) => break Some(status),
+            _ => panic!("a bad stream message"),
+        }
+    };
+    let expected: Vec<u8> = (0..10_000).map(|i| low_byte(i % 251)).collect();
+    c.check("a transfer waits while message memory is used up, and then arrives whole")
+        .equals((data == expected, close), (true, Some(Status::Ok)));
+    p.close(conn).expect("close");
 }
 
 fn shutdown_order(c: &mut Checks, p: &mut Proxy, ch: Handle) {

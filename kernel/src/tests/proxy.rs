@@ -153,6 +153,7 @@ impl Proxy {
         feature = "test-ipc",
         feature = "test-netd",
         feature = "test-services",
+        feature = "test-tcp",
         feature = "user-page-hooks"
     ))]
     pub(super) fn process(&self) -> Handle {

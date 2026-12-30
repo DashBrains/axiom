@@ -9,6 +9,10 @@
 
 use core::num::NonZeroU16;
 
+mod tally;
+
+pub use tally::Tally;
+
 use wire::{Field, Reader, Writer, codes, handles, record};
 
 pub use wire::{
@@ -69,9 +73,12 @@ const _: () = {
     assert!(Failure::OutcomeUnknown as u8 == wire::OUTCOME_UNKNOWN);
 };
 
-/// Counts from the current file offset to EOF. Carries one file handle with
-/// READ and no byte fields. The offset advances, including in an incomplete
-/// read. Do not repeat a request with an unknown outcome on that open file.
+/// Counts from the current file offset to EOF, and at most as many bytes as
+/// the file has when the count starts. A client that moves the offset back or
+/// appends meanwhile cannot make the count longer. Carries one file handle
+/// with READ and no byte fields. The offset advances, including in an
+/// incomplete read. Do not repeat a request with an unknown outcome on that
+/// open file.
 pub struct Count;
 
 impl Count {

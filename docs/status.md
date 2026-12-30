@@ -19,8 +19,9 @@ with exit status 1 when it has no connect grant.
 - The guest fixtures check refusal, transfer ownership, full queues,
   peer loss, and continued service for other clients. The typed `wc`
   test verifies a kernel-assigned request ID and an unknown outcome
-  without a repeat. The `services` case checks 67 conditions and
-  `netd` checks 52. The 49 `ipc` and 34 `shm` checks still pass.
+  without a repeat. The `services` case checks 70 conditions, `netd`
+  checks 55, and `tcp` checks 36. The 49 `ipc` and 34 `shm` checks still
+  pass.
 - The README, security policy, design, development notes, architecture,
   invariants, and ADRs 0043 and 0046 describe the current behavior.
   The security policy now names the retained-reader fault only for 0.7.0
@@ -66,6 +67,53 @@ hook at request commit. The TCP fixture grants `TRANSFER` for its invalid
 - Each of the three service-death tests failed its `OutcomeUnknown`
   assertion when the service was allowed to answer. All mutations were
   reverted.
+
+A program that has ended keeps no TCP connection. A stream belongs to the
+client whose `OPEN` made it, and `netd` aborts it when that client's control
+channel ends. `netd` also refuses a stream that is the far end of a control
+channel, because two clients could otherwise keep each other. `fetch` now
+keeps its control channel as long as the stream. The protocol version stays
+2.0. A client built for the old channels cannot reach the service, because
+the kernel refuses its `send` on the new connect channel.
+
+- `netd`, `fetch`, and `nc` keep their data and try again when no memory is
+  left for a message. Before, `netd` aborted the connection.
+- `netd` refuses an `OPEN` whose stream has no reader left before it connects.
+- `wcd` reads at most as many bytes as the file has when the count starts.
+  `protocols/word-count/src/tally.rs` holds the loop, with host tests for an
+  offset that moves back and a file that grows.
+- `services` and `netd` test HELLO with a channel one byte below the largest
+  reply and exactly at it. `tcp` tests an `OPEN` with a 255-byte channel.
+- The `netd` check of a client that does not read waits until the service
+  has closed its end, where it waited 20 ticks before. The two checks of a
+  kept writer put a request in the queue first. The refusals of small
+  channels also check that the channel closes. No expectation was relaxed.
+- The `tcp` runner expects 9 connections to the echo port, 8 resets from the
+  guest there, 2 bulk transfers, and 4 connections to the port with a closed
+  window, for the new checks.
+
+Checks for these changes, on the same host:
+
+- `cargo test -p abi -p handle-table -p wire -p word-count -p net-protocol
+  -p user-runtime` passed 116 host tests.
+- Workspace Clippy passed with `-D warnings`, with default features and with
+  every kernel test feature together. `cargo fmt --all --check`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, and `git diff --check`
+  passed.
+- `tools/test-serial.sh` passed `services netd tcp ipc shm` and `service ping
+  net http https` in debug, and `--release services netd tcp`.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed.
+- Ten mutations failed the intended checks and were reverted. Nine change the
+  services or clients and fail a guest case. One removes the byte bound in
+  `tally.rs` and fails two host tests.
+
+A program can still take all client places, both TCP connections, or the
+message memory while it runs. `SECURITY.md` says so. A client that sends its
+requests with `channel_send` loses its connection and its streams if there is
+no memory for a reply. The shipped clients use `channel_call`, whose reply
+has its memory reserved.
 
 A parent can still use the old channel calls with a service that supports
 them. The kernel's reader move is limited to starting a boot service.

@@ -107,8 +107,24 @@ every protocol.
 
 The kernel does not prevent this. A process normally holds both ends when it
 creates a channel, and the kernel cannot tell that case from a client that
-connects both ends to one service. The message format already handles it. The
-service sees a reply where it expects a request, and closes that client.
+connects both ends to one service. The services handle it.
+
+If both ends come in a HELLO, the message format shows it. Each service sends
+its answer into the other end. There it is a reply where the service expects a
+request, and the service closes that client.
+
+A stream carries no such answer, and two ends in two `OPEN` requests can stay
+silent for good. The rule on owners in [ADR 0043](0043-service-message-format.md#streams)
+covers that. A stream ends with the control channel of the client that opened
+it. So it does not matter who holds the other end, also when that is a client
+of another service. Such a chain ends from the client that is gone.
+
+A chain could also close into a ring. Two clients of the network service make
+each other's control end a stream, and then neither ends first. The service
+therefore refuses a stream that is the far end of one of its control channels.
+It can find out with the calls above. A send that lists its own destination
+returns `InvalidArgument`, and one that asks to copy any other reader returns
+`AccessDenied`. Neither has an effect.
 
 ## Messages
 
@@ -138,7 +154,10 @@ discarding its queue returns its charge.
 
 One program can use up this allowance for all programs. The charge caps
 the heap memory that queued payloads can hold. Job quotas will replace
-the shared limit.
+the shared limit. Until then a new request can fail with `OutOfMemory`. If
+a boot service cannot send the answer to a HELLO or an ordinary reply for that
+reason, it closes that client's channel, which also ends its streams. Data
+on an open stream waits instead.
 
 ### Calls
 
@@ -596,7 +615,11 @@ stay.
 | Ask for a second reader by duplicate, copy, and `spawn` | `AccessDenied` each time |
 | A client keeps what it can of an endpoint it handed over, and tries to receive first | The service gets its message, and another client is served, for both services |
 | A client connects both ends of one channel | The service closes that client, and another client is served |
-| A client connects a channel that is too small for a reply | The service refuses or closes it, and another client is served |
+| A client gives both ends of one channel to the network service as streams, or one of them to the counting service in a HELLO, and ends | Both services have their places back, and another client can open a stream |
+| Two clients of one program try to make each other's control end a stream | `BadRequest`, and all places are free once the program has ended |
+| Message memory is used up during a transfer on a stream | All bytes and the `CLOSE` arrive once there is memory again |
+| A client connects a channel that is too small for a reply, by one byte and by more | The service refuses or closes it, and another client is served |
+| A client connects a channel that just fits the largest reply | The service accepts it, and that reply arrives |
 | Each closed state, reached by close, move, and process end, with a writer left over | The stated results, and every listed wait wakes |
 | Two threads wait on one endpoint and one message arrives | One gets it and the other gets `Busy` |
 | A message at each limit, and one over it | It arrives whole, or is refused |

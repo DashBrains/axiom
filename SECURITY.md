@@ -21,4 +21,9 @@ because a service gets the only reader of each channel
 ([ADR 0046](docs/adr/0046-handles-and-messages.md)). With those releases, run
 only programs you trust.
 
+The same advice stays for the current source. A local program can still keep
+others from being served, because it can take all client places of `netd` or
+`wcd`, both TCP connections of `netd`, or the message memory that all programs
+share. That lasts until quotas exist.
+
 `fetch` connects over HTTPS with `embedded-tls` 0.19.0, which depends on `crypto-bigint` 0.5.5. Some operations in that version that should take constant time can depend on secret values (RUSTSEC-2026-0387). In Axiom this affects the P-256 key that `fetch` creates for each connection. No released version of `embedded-tls` can use the fixed `crypto-bigint` 0.7.6. [ADR 0031](docs/archive/adr/0031-https-to-public-sites.md) has the details.

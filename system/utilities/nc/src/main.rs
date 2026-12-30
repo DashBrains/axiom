@@ -220,13 +220,16 @@ fn receive_until_close(out: &mut Out, connection: &OwnedHandle) -> Result<Status
     }
 }
 
-/// Sends a message, waiting while the service has no room for it.
+/// Sends a message, waiting while the service has no room for it or the
+/// kernel has no memory left for messages.
 fn send_patiently(connection: &OwnedHandle, message: &[u8]) -> Result<(), AxiomError> {
     let deadline = user_runtime::ticks() + SEND_PATIENCE;
 
     loop {
         match user_runtime::channel_send(connection, message, &mut []) {
-            Err(AxiomError::Busy) if user_runtime::ticks() < deadline => user_runtime::sleep(1),
+            Err(AxiomError::Busy | AxiomError::OutOfMemory) if user_runtime::ticks() < deadline => {
+                user_runtime::sleep(1);
+            }
             result => return result,
         }
     }

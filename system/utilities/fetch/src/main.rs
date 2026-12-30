@@ -16,6 +16,8 @@
 //!   synced. A failure before the rename removes `file.part` and leaves
 //!   `file` as it was. If the sync fails, `fetch` reports it, but `file`
 //!   may already hold the new body.
+//! - **Connection:** the service ends a connection with the client that
+//!   opened it, so `fetch` keeps its control channel as long as the stream.
 //! - **Limits:** the URL, the head, and the body are bounded (16 MiB);
 //!   redirects are reported, not followed.
 //! - **Time:** if nothing arrives for [`IDLE`] ticks, it gives up and
@@ -68,6 +70,14 @@ const INVALID_URL: &str = "not a valid URL";
 
 /// Where the trust anchors are, beneath the base directory.
 const ANCHORS_PATH: &str = "disk/etc/anchors";
+
+/// A TCP connection. The service aborts it once the control channel that
+/// opened it ends, so both live and end together.
+struct Connection {
+    stream: OwnedHandle,
+    #[expect(dead_code, reason = "held open for the life of the stream")]
+    control: OwnedHandle,
+}
 
 /// What to fetch, and with what.
 struct Job<'a> {
@@ -365,7 +375,7 @@ fn encode_request<'b>(url: &Url<'_>, buffer: &'b mut [u8; 512]) -> Result<&'b [u
 }
 
 /// Opens a connection to `host` through the network service.
-fn connect_to(network: Handle, host: &str, port: u16) -> Result<OwnedHandle, Failure> {
+fn connect_to(network: Handle, host: &str, port: u16) -> Result<Connection, Failure> {
     let control =
         user_runtime::connect_service(network, VERSION, SLACK).map_err(|error| match error {
             ServiceConnectError::Channel(AxiomError::PeerClosed) => {
@@ -390,7 +400,9 @@ fn connect_to(network: Handle, host: &str, port: u16) -> Result<OwnedHandle, Fai
             }
         })?;
     let address = address_of(&control, host)?;
-    open(&control, address, port)
+    let stream = open(&control, address, port)?;
+
+    Ok(Connection { stream, control })
 }
 
 /// `host` as an address: itself if it is one, else resolved by the service.
@@ -565,7 +577,7 @@ type Tls<'a> = TlsConnection<'a, Stream, Suite>;
 
 /// How the response arrives: connection messages, or TLS records on them.
 enum Transport<'a> {
-    Plain(OwnedHandle),
+    Plain(Connection),
     Tls(Box<Tls<'a>>),
 }
 
@@ -589,7 +601,7 @@ impl Transport<'_> {
                 for chunk in request.chunks(stream::MAX_DATA) {
                     let message = data_message(chunk, &mut buffer)
                         .ok_or(Failure::Service(AxiomError::InvalidArgument))?;
-                    send_patiently(connection, message).map_err(Failure::Service)?;
+                    send_patiently(&connection.stream, message).map_err(Failure::Service)?;
                 }
                 Ok(())
             }
@@ -607,7 +619,7 @@ impl Transport<'_> {
             Self::Plain(connection) => {
                 let mut received = [0u8; MAX_MESSAGE];
 
-                match receive(connection, &mut received)? {
+                match receive(&connection.stream, &mut received)? {
                     Message::Data(data) => {
                         let copy = buffer
                             .get_mut(..data.len())
@@ -704,7 +716,7 @@ fn tls_failure(error: TlsError) -> Failure {
 
 /// The connection's channel as a byte stream, for TLS.
 struct Stream {
-    connection: OwnedHandle,
+    connection: Connection,
     buffer: [u8; MAX_MESSAGE],
     start: usize,
     end: usize,
@@ -725,7 +737,7 @@ impl embedded_io::Read for Stream {
             }
 
             let mut received = [0u8; MAX_MESSAGE];
-            match receive(&self.connection, &mut received) {
+            match receive(&self.connection.stream, &mut received) {
                 Ok(Message::Data(data)) => {
                     let copy = self
                         .buffer
@@ -762,7 +774,7 @@ impl embedded_io::Write for Stream {
         let mut buffer = [0u8; MAX_MESSAGE];
         let message = data_message(chunk, &mut buffer).ok_or(ErrorKind::InvalidData)?;
 
-        send_patiently(&self.connection, message).map_err(|_| ErrorKind::BrokenPipe)?;
+        send_patiently(&self.connection.stream, message).map_err(|_| ErrorKind::BrokenPipe)?;
         Ok(n)
     }
 
@@ -914,7 +926,7 @@ fn read_whole(handle: Handle, most: usize) -> Option<Vec<u8>> {
 /// is an address).
 fn handshake(
     tls: TlsStart,
-    connection: OwnedHandle,
+    connection: Connection,
     host: &str,
 ) -> Result<Transport<'static>, Failure> {
     let TlsStart {
@@ -963,12 +975,15 @@ fn write_all(file: Handle, mut data: &[u8]) -> Result<(), AxiomError> {
     Ok(())
 }
 
-/// Sends a message, waiting while the service has no room for it.
+/// Sends a message, waiting while the service has no room for it or the
+/// kernel has no memory left for messages.
 fn send_patiently(connection: &OwnedHandle, message: &[u8]) -> Result<(), AxiomError> {
     let deadline = user_runtime::ticks() + IDLE;
     loop {
         match user_runtime::channel_send(connection, message, &mut []) {
-            Err(AxiomError::Busy) if user_runtime::ticks() < deadline => user_runtime::sleep(1),
+            Err(AxiomError::Busy | AxiomError::OutOfMemory) if user_runtime::ticks() < deadline => {
+                user_runtime::sleep(1);
+            }
             result => return result,
         }
     }

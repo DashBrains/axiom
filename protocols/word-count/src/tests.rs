@@ -240,3 +240,94 @@ fn the_service_advertises_shared_counts_to_both_versions() {
         assert_eq!(reply.encode(hello), [1, 0, 128, 0, 2, 0, 2, 1]);
     }
 }
+
+/// A file whose reader's offset the client can move while it is read.
+struct Shared {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl Shared {
+    fn read(&mut self, piece: &mut [u8]) -> Result<usize, ()> {
+        let rest = self.bytes.get(self.offset..).unwrap();
+        let length = rest.len().min(piece.len());
+        piece
+            .get_mut(..length)
+            .unwrap()
+            .copy_from_slice(rest.get(..length).unwrap());
+        self.offset += length;
+        Ok(length)
+    }
+}
+
+fn shared() -> Shared {
+    Shared {
+        bytes: b"one two\n".repeat(400),
+        offset: 0,
+    }
+}
+
+#[test]
+fn a_count_reads_the_whole_file_from_its_offset() {
+    let mut file = shared();
+    file.offset = 4;
+    let size = file.bytes.len() as u64;
+    let mut tally = Tally::new();
+    tally.read_up_to(size, |piece| file.read(piece)).unwrap();
+    assert_eq!(
+        tally.counts(),
+        Counts {
+            lines: 400,
+            words: 799,
+            bytes: size - 4,
+        }
+    );
+}
+
+#[test]
+fn moving_the_offset_back_cannot_make_a_count_longer() {
+    let mut file = shared();
+    let size = file.bytes.len() as u64;
+    let mut reads = 0;
+    let mut tally = Tally::new();
+    tally
+        .read_up_to(size, |piece| {
+            reads += 1;
+            assert!(reads < 100, "the count does not end");
+            file.offset = 0;
+            file.read(piece)
+        })
+        .unwrap();
+    assert_eq!((tally.counts().bytes, reads), (size, 4));
+}
+
+#[test]
+fn appending_cannot_make_a_count_longer() {
+    let mut file = shared();
+    let size = file.bytes.len() as u64;
+    let mut reads = 0;
+    let mut tally = Tally::new();
+    tally
+        .read_up_to(size, |piece| {
+            reads += 1;
+            assert!(reads < 100, "the count does not end");
+            file.bytes.extend_from_slice(&[b'x'; 2048]);
+            file.read(piece)
+        })
+        .unwrap();
+    assert_eq!((tally.counts().bytes, reads), (size, 4));
+}
+
+#[test]
+fn a_failed_read_keeps_what_was_counted_before_it() {
+    let mut reads = 0;
+    let mut tally = Tally::new();
+    let result = tally.read_up_to(100, |piece| {
+        reads += 1;
+        let (first, _) = piece.split_at_mut(3);
+        first.copy_from_slice(b"a b");
+        if reads == 1 { Ok(3) } else { Err("bad sector") }
+    });
+    assert_eq!(result, Err("bad sector"));
+    assert_eq!((tally.counts().words, tally.counts().bytes), (2, 3));
+}

@@ -246,7 +246,7 @@ pub(super) fn connect_reader_refs(service: crate::process::services::Service) ->
     })
 }
 
-#[cfg(any(feature = "test-netd", feature = "test-services"))]
+#[cfg(any(feature = "test-netd", feature = "test-services", feature = "test-tcp"))]
 pub(super) fn await_full_queue(proxy: &Proxy, handle: Handle) {
     let id = crate::process::object_id(proxy.process()).expect("client process");
     let deadline = crate::scheduler::clock::ticks() + 500;

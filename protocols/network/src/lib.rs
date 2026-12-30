@@ -1,8 +1,10 @@
 //! Version 2.0 of the network service protocol. Clients negotiate with
 //! [`Hello`] before sending a request. Each client has one outstanding
 //! request. Replies arrive in request order. Closing the control channel
-//! cancels work the service can still cancel. A lost reply leaves the
-//! result unknown. A full reply queue disconnects that client.
+//! cancels work the service can still cancel, and aborts the streams that
+//! the client opened. A client keeps the channel as long as its streams. A
+//! lost reply leaves the result unknown. A full reply queue disconnects
+//! that client, which ends its streams too.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
@@ -68,7 +70,9 @@ tagged! {
         name: 1, MAX_NAME
     };
     /// Opens one TCP connection. Carries the service's end of a channel
-    /// with READ and WRITE. A repeat can open a second connection.
+    /// with READ and WRITE and room for [`MAX_MESSAGE`] bytes, whose other
+    /// end has a reader and is not a control channel's. The connection ends
+    /// with the control channel. A repeat can open a second connection.
     OPEN = 6, 1 => Open {
         to: [u8; 4], port: u16 => |port| port != 0, timeout: u16 => valid_timeout
     };

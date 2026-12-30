@@ -8,8 +8,10 @@
 //!   deadline at the latest. A failed open closes the channel.
 //! - **Data:** received bytes go to the channel while its queue has room;
 //!   when it is full they stay in the receive buffer, so TCP's window
-//!   closes, and delivery is retried every tick. The client's data is read
-//!   only while the send buffer has room for a full message.
+//!   closes, and delivery is retried every tick. The same holds while the
+//!   kernel has no memory left for a message, which says nothing about the
+//!   client. The client's data is read only while the send buffer has room
+//!   for a full message.
 //! - **Ending:** once the peer has closed and everything was delivered, a
 //!   `CLOSE Ok`, our FIN, and the channel closed. The `CLOSE` waits for
 //!   room in the client's queue, so the client always gets it (except when
@@ -17,6 +19,10 @@
 //!   failed device, or a lost address sends `CLOSE` with why. A client
 //!   that closes its end aborts the connection (a RST). The slot is freed
 //!   when TCP reaches `CLOSED` (after `TIME-WAIT`).
+//! - **Owner:** a connection belongs to the client whose `OPEN` made it.
+//!   When that client's control channel ends, its connections are aborted
+//!   too. The service may hold both ends of a stream's channel, and then
+//!   nothing on the stream itself would ever show that the client is gone.
 
 use core::ops::{Index, IndexMut};
 
@@ -396,7 +402,8 @@ impl Service {
     }
 
     /// Answers the client's `OPEN` once the handshake is done, or fails it.
-    /// Returns whether the connection is open.
+    /// Returns whether the connection is open. It is not if the client
+    /// could not take the answer.
     fn finish_connecting(&mut self, id: SlotId, now: u64) -> bool {
         let connection = &self.connections[id];
         let state = connection.tcp.state();
@@ -412,7 +419,7 @@ impl Service {
             self.connections[id].phase = Phase::Open;
             self.tcp_totals.established = self.tcp_totals.established.wrapping_add(1);
             self.finish_open(owner, &reply);
-            return true;
+            return self.connections[id].active;
         }
 
         if let Some(error) = connection.tcp.error() {
@@ -468,7 +475,7 @@ impl Service {
 
             match connection.send(data) {
                 Ok(()) => connection.tcp.consume(n),
-                Err(AxiomError::Busy) => {
+                Err(AxiomError::Busy | AxiomError::OutOfMemory) => {
                     connection.blocked = true;
                     return;
                 }
@@ -541,19 +548,16 @@ impl Service {
         }
     }
 
-    /// Cancels the open in progress for client `client` (it disconnected).
-    pub(super) fn cancel_opens(&mut self, client: usize) {
+    /// Aborts the connections of client `client`, which disconnected. One
+    /// that TCP finishes alone has no channel left and stays: its last data
+    /// can still be on the way.
+    pub(super) fn abort_owned(&mut self, client: usize) {
         for id in Connections::ids() {
-            let connection = &mut self.connections[id];
-            let opening = matches!(connection.phase, Phase::Resolving | Phase::Connecting);
-            if !connection.active || connection.owner != client || !opening {
-                continue;
+            let connection = &self.connections[id];
+            if connection.active && connection.owner == client && connection.phase != Phase::Ending
+            {
+                self.abort(id);
             }
-
-            connection.tcp.abort(&mut self.segment);
-            drop(connection.channel.take());
-            self.tcp_totals.aborted = self.tcp_totals.aborted.wrapping_add(1);
-            self.free(id);
         }
     }
 
@@ -580,8 +584,9 @@ impl Service {
     }
 
     /// Sends `CLOSE status` and closes the channel; TCP finishes alone. If
-    /// the client's queue is full it waits (retrying every tick) for room
-    /// for the `CLOSE`, so the client always gets it.
+    /// the client's queue is full, or the kernel has no memory for the
+    /// message, it waits (retrying every tick), so the client always gets
+    /// the `CLOSE`.
     fn end(&mut self, id: SlotId, status: Status) {
         let connection = &mut self.connections[id];
         if connection.phase == Phase::Ending {
@@ -591,13 +596,13 @@ impl Service {
         let sent = connection.send(&stream::close(status));
         match sent {
             Ok(()) => self.close_channel(id, status),
-            Err(AxiomError::Busy) => connection.blocked = true,
+            Err(AxiomError::Busy | AxiomError::OutOfMemory) => connection.blocked = true,
             Err(_) => self.abort(id),
         }
     }
 
-    /// Like [`Service::end`], but does not wait for room: the `CLOSE` is
-    /// lost if the client's queue is full.
+    /// Like [`Service::end`], but does not wait: the `CLOSE` is lost if the
+    /// client's queue is full or the kernel has no memory for the message.
     fn end_now(&mut self, id: SlotId, status: Status) {
         let connection = &self.connections[id];
         if connection.phase == Phase::Ending {

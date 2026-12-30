@@ -128,13 +128,26 @@ Stream messages have no correlation id and carry no handles. Kind 1 is
 data with 1 to 255 bytes. Kind 2 is client shutdown with no body, sent
 once after its last data. Kind 3 is service close with one status byte,
 sent once after the service's last data. Senders retain data when the
-queue is full. A channel that ends before close leaves the reason
+queue is full, and when a send returns `OutOfMemory` because no memory is
+left for messages. That says nothing about the receiver, so they try
+again. A channel that ends before close leaves the reason
 unknown. A malformed message or one in the wrong direction ends the
 stream. The service attempts to send close with `BadRequest` before
 aborting it. A client closes its channel when it receives such a message.
 Closing the client's channel aborts the TCP connection even after
-shutdown. The kernel's `call` is unavailable on streams because stream
-messages carry no request id.
+shutdown.
+
+A stream belongs to the client whose `OPEN` made it, and a client keeps its
+control channel as long as its streams. When the control channel ends, the
+service aborts the client's streams and frees their places before another
+client can take the place of that one. This is so for a client that closes the
+channel, one that ends, and one the service disconnects because it broke
+the protocol or did not read its replies. A connection whose stream has
+already ended is finished by TCP alone. The service refuses an `OPEN` with
+`BadRequest` if the stream has room for less than 256 bytes, if its other
+end has no reader, or if it is the client's end of a control channel. The
+kernel's `call` is unavailable on streams because stream messages carry no
+request id.
 
 ### Outcomes and refusal
 
@@ -240,9 +253,12 @@ definition and no external dependency.
 
 Both services allow one outstanding request per client and try to
 reply in request order. They drop a client whose reply queue is full.
-Closing a channel cancels work the service can still cancel. Deadlines
-are relative ticks. The counting operation changes the offset of the
-shared open file and may return an unknown outcome after consuming data.
+Closing a channel cancels work the service can still cancel. An ordinary
+reply that the kernel has no memory for counts as one the client did not
+take, so the service disconnects the client. A reply to `channel_call` needs
+no new memory. Deadlines are relative ticks. The counting operation reads at
+most as many bytes as the file has when it starts. It changes the offset of
+the shared open file and may return an unknown outcome after consuming data.
 TCP has its own channel to carry its lifetime and backpressure. Bulk
 data beyond the channel envelope belongs in a memory object.
 
@@ -252,7 +268,9 @@ loops, refusals, and isolation between clients. The `netd` and `services`
 guests check that a reply sent in the request direction closes only that client.
 The `tcp` guest checks that the service rejects a read-only stream grant
 before opening a connection and that a closed stream leaves its sibling
-visible in the connection list.
+visible in the connection list. It also checks that streams end with the
+client that opened them, and that a transfer survives a time without memory
+for messages.
 
 The first v2 release image used 117 pages for `fetch`, compared with 116
 at the starting revision. It keeps three of the 120 permitted pages

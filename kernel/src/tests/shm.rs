@@ -1,4 +1,5 @@
-//! Shared memory through the old channels, and readiness on those channels.
+//! Shared memory counted by the boot service through its channels, object
+//! lifetimes and readiness on the old channels.
 
 #![expect(clippy::expect_used, reason = "a QEMU case fails by panicking")]
 

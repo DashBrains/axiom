@@ -22,8 +22,9 @@
 //! - **The device:** an injected failure is reported (`DeviceFailed`)
 //!   without the service spinning, and it recovers once the kernel
 //!   re-initializes the device.
-//! - **Leaks:** stopping the service closes its clients' channels, and
-//!   every count returns to its baseline.
+//! - **The end of the service:** a request it had not read has an unknown
+//!   outcome, a later one finds no peer, and every count returns to its
+//!   baseline.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(
@@ -31,11 +32,12 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
+use abi::channel::PEER_HAS_NO_READER;
 use abi::{AxiomError, Handle, Rights};
 use alloc::vec::Vec;
 use net_protocol::{
     ArpEntry, ArpState, DropReason, Hello, HelloStatus, MAX_MESSAGE, PING, PingReply, Reply,
-    Request, STATUS, Status, VERSION,
+    Request, STATUS, Status, StatusReply, VERSION,
 };
 
 use crate::devices::net;
@@ -44,7 +46,7 @@ use crate::process::services::{self, Service};
 use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::msg::{copying, create_pair, moving};
+use crate::tests::msg::{copying, create_pair, moving, query};
 use crate::tests::netclient::{
     ADDRESS, Echo, MAC, PATIENCE, PEER, PEER_MAC, RW, TIMEOUT, ask, connected, encode, idle, ping,
     reply, status, wait_configured,
@@ -105,6 +107,7 @@ pub(super) fn run() {
         not_channels(&mut c, &mut p, session);
         admission(&mut c, &mut p, session);
         clients(&mut c, &mut p, session);
+        largest_reply(&mut c, &mut p, session);
         device(&mut c, &mut p, ch);
 
         c.check("the peer is told to quit").equals(
@@ -511,7 +514,9 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
         );
     p.send_native(entry, &hello.encode(), &[moving(far, RW)])
         .expect("move reader");
-    c.check("neither the moved handle nor the retained writer can receive")
+    p.send_native(near, &encode(&Request::Status), &[])
+        .expect("queue a request behind HELLO");
+    c.check("neither the moved handle nor the retained writer can take the request")
         .equals(
             (p.receive_native(far, 64, 0), p.receive_native(spare, 64, 0)),
             (
@@ -524,28 +529,37 @@ fn admission(c: &mut Checks, p: &mut Proxy, session: Session) {
             .expect("HELLO")
             .accepted()
     );
-    c.check("the original client is served after a retained writer tries to read")
-        .equals(status(p, ch).device_ok, true);
+    c.check("the service got the request, and the original client is served too")
+        .equals(
+            (
+                reply(p, near).map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
+                status(p, ch).device_ok,
+            ),
+            (Ok(true), true),
+        );
     p.close(near).expect("close near");
     p.close(spare).expect("close the spare writer");
 
+    let unsupported = Ok(HelloStatus::Unsupported.into());
     for (limit, expected) in [
+        (StatusReply::MAX_SIZE - 1, unsupported),
+        (net_protocol::HelloReply::SIZE, unsupported),
         (
-            u32::try_from(net_protocol::HelloReply::SIZE).expect("HELLO reply size"),
-            Ok(HelloStatus::Unsupported.into()),
-        ),
-        (
-            u32::try_from(net_protocol::HelloReply::SIZE).expect("HELLO reply size") - 1,
+            net_protocol::HelloReply::SIZE - 1,
             Err(AxiomError::PeerClosed),
         ),
     ] {
+        let limit = u32::try_from(limit).expect("a message size");
         let (near, far) = create_pair(p, limit, 1).expect("small channel");
         p.send_native(entry, &hello.encode(), &[moving(far, RW)])
             .expect("move reader");
         c.check("netd refuses or closes a channel too small for replies")
             .equals(
-                super::netclient::receive_hello(p, near, hello).map(|reply| reply.status),
-                expected,
+                (
+                    super::netclient::receive_hello(p, near, hello).map(|reply| reply.status),
+                    reply(p, near),
+                ),
+                (expected, Err(AxiomError::PeerClosed)),
             );
         c.check("another network client is served after the refusal")
             .equals(status(p, ch).device_ok, true);
@@ -716,7 +730,7 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
     c.check("a network call gets its reply with a full ordinary queue")
         .equals(
             p.finish_service_call()
-                .map(|bytes| net_protocol::StatusReply::decode(&bytes, 0).is_ok()),
+                .map(|bytes| StatusReply::decode(&bytes, 0).is_ok()),
             Ok(true),
         );
     // A further ordinary reply has no room.
@@ -725,7 +739,16 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         .encode_for(core::num::NonZeroU16::new(6).expect("nonzero"), &mut bytes)
         .expect("encode status");
     p.send_native(deaf, &bytes[..length], &[]).expect("send");
-    idle(20);
+    // Its queue is read only once the service has closed its end, because
+    // reading makes room for the reply.
+    let deadline = scheduler::clock::ticks() + PATIENCE;
+    while query(p, deaf).expect("channel info").flags & PEER_HAS_NO_READER == 0 {
+        assert!(
+            scheduler::clock::ticks() < deadline,
+            "the client that does not read was never disconnected"
+        );
+        idle(1);
+    }
     let mut replies = 0;
     let end = loop {
         match p.receive_native(deaf, MAX_MESSAGE, 0) {
@@ -755,6 +778,38 @@ fn clients(c: &mut Checks, p: &mut Proxy, session: Session) {
         .status,
         Status::Ok,
     );
+}
+
+/// A channel with room for exactly the largest reply is accepted, and
+/// carries that reply: a status with a full ARP table.
+fn largest_reply(c: &mut Checks, p: &mut Proxy, session: Session) {
+    let Session { entry, ch, .. } = session;
+    let mut host = 20;
+    while status(p, ch).arp.iter().any(Option::is_none) {
+        assert!(host < 60, "the ARP table never filled");
+        let request = Request::Ping {
+            to: [10, 0, 2, host],
+            seq: 24,
+            timeout: 1,
+            data: b"",
+        };
+        ask(p, ch, &encode(&request)).expect("a ping that times out");
+        host += 1;
+    }
+
+    let limit = u32::try_from(StatusReply::MAX_SIZE).expect("a message size");
+    let (near, far) = create_pair(p, limit, 1).expect("exact channel");
+    let hello = Hello::new(VERSION);
+    p.send_native(entry, &hello.encode(), &[moving(far, RW)])
+        .expect("HELLO");
+    let accepted = crate::tests::netclient::receive_hello(p, near, hello);
+    let largest = ask(p, near, &encode(&Request::Status)).map(|bytes| bytes.len());
+    c.check("a channel of exactly the largest reply is accepted, and carries it")
+        .equals(
+            (accepted.map(|reply| reply.accepted()), largest),
+            (Ok(true), Ok(StatusReply::MAX_SIZE)),
+        );
+    p.close(near).expect("close");
 }
 
 fn device(c: &mut Checks, p: &mut Proxy, ch: Handle) {

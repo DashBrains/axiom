@@ -566,9 +566,8 @@ These notes cover the implementation through 0.7.0. The
   `services::start` and give a proxy its connect endpoint. For programs
   using slot 3, start both services. Check idleness using the service's
   process, `process::thread_slot`, and `scheduler::switch_ins`, compared
-  with a busy baseline. To prove a client used an existing service,
-  leave it one stack slot so starting its own would fail. In interactive
-  images the boot services count toward `objects` and `mem`.
+  with a busy baseline. In interactive images the boot services count
+  toward `objects` and `mem`.
 - `case_boots` counts boots. Each session has its own log and
   `check_case` branch. Interactive sessions can use the `disk` image.
   Kernel tests use their case image. Between boots, `host_check` checks

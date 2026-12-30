@@ -16,9 +16,9 @@
 //!   does not stall the others; a connect that sends a file or an
 //!   endpoint without `READ` is refused and stops nothing; a connection
 //!   past the limit is refused;
-//!   `wc`, started as `usermode` starts programs, reaches the service with
-//!   no thread left to start one of its own; stopping the service wakes its
-//!   blocked clients with `PeerClosed`.
+//!   `wc`, started as `usermode` starts programs, counts through the
+//!   service and fails without one; a request that the service had not read
+//!   when it ends has an unknown outcome, and a later one finds no peer.
 //! - **Leaks:** every count returns to its baseline.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
@@ -523,7 +523,15 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     edge.p
         .send_native(edge.connect, &hello.encode(), &[moving(far, RW)])
         .expect("move reader");
-    c.check("the old and retained end cannot read the service queue")
+    let file = edge
+        .p
+        .open(edge.root, "disk/notes/todo.txt", READ | TRANSFER)
+        .expect("open");
+    let header = count_header();
+    edge.p
+        .send_native(near, &header.request_bytes(), &[moving(file, Rights::READ)])
+        .expect("queue a request behind HELLO");
+    c.check("neither the old nor the retained end can take the request")
         .equals(
             (
                 edge.p.receive_native(far, 64, 0),
@@ -535,30 +543,58 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
             ),
         );
     assert_eq!(edge.hello_result(near), Ok(HelloStatus::Accepted.into()));
-    c.check("a second client is served after a retained writer tries to read")
-        .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
+    let counted = edge.p.wait_native(near, 500).map(|bytes| {
+        Counts::decode(header, &bytes, 0)
+            .expect("decode")
+            .map(|counts| counts.bytes)
+    });
+    c.check("the service got the request, and a second client is served too")
+        .equals(
+            (counted, c2.count(x2, "disk/notes/todo.txt")),
+            (Ok(Ok(todo[2])), Ok(todo)),
+        );
     drop(edge);
 
+    let unsupported = Ok(HelloStatus::Unsupported.into());
     for (limit, expected) in [
-        (
-            u32::try_from(HelloReply::SIZE).expect("HELLO reply size"),
-            Ok(HelloStatus::Unsupported.into()),
-        ),
-        (
-            u32::try_from(HelloReply::SIZE).expect("HELLO reply size") - 1,
-            Err(AxiomError::PeerClosed),
-        ),
+        (Counts::SIZE - 1, unsupported),
+        (HelloReply::SIZE, unsupported),
+        (HelloReply::SIZE - 1, Err(AxiomError::PeerClosed)),
     ] {
+        let limit = u32::try_from(limit).expect("a message size");
         let mut edge = Client::new(boot, connect);
         let (near, far) = create_pair(&mut edge.p, limit, 1).expect("small channel");
         edge.p
             .send_native(edge.connect, &hello.encode(), &[moving(far, RW)])
             .expect("move reader");
         c.check("a channel too small for counting is refused or closed")
-            .equals(edge.hello_result(near), expected);
+            .equals(
+                (
+                    edge.hello_result(near),
+                    edge.p.wait_native(near, 500).map(|_| ()),
+                ),
+                (expected, Err(AxiomError::PeerClosed)),
+            );
         c.check("the second client is served after the small channel")
             .equals(c2.count(x2, "disk/notes/todo.txt"), Ok(todo));
     }
+
+    // The reply to a count is the largest the service sends.
+    let mut edge = Client::new(boot, connect);
+    let limit = u32::try_from(Counts::SIZE).expect("a message size");
+    let (near, far) = create_pair(&mut edge.p, limit, 1).expect("exact channel");
+    edge.p
+        .send_native(edge.connect, &hello.encode(), &[moving(far, RW)])
+        .expect("HELLO");
+    c.check("a channel of exactly the largest reply is accepted, and carries it")
+        .equals(
+            (
+                edge.hello_result(near),
+                edge.count(near, "disk/notes/todo.txt"),
+            ),
+            (Ok(HelloStatus::Accepted.into()), Ok(todo)),
+        );
+    drop(edge);
 
     let header = count_header();
     c2.p.start_service_call(
@@ -655,7 +691,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     drop(c4);
 
     // `wc`, started as `usermode` starts it, with exactly one free ring-0
-    // stack: it can only succeed through the running service.
+    // stack.
     let mut fillers = Vec::new();
     let slots = u32::try_from(usermode::KERNEL_STACK_SLOTS).expect("a few stack slots");
     while usermode::kernel_stacks_in_use() < slots - 1 {
@@ -663,7 +699,7 @@ fn service(c: &mut Checks, boot: &objects::BootHandles) {
     }
 
     let status = run_wc(b"disk/notes/todo.txt");
-    c.check("wc reaches the running service with no thread to start its own")
+    c.check("wc counts through the running service on the last free ring-0 stack")
         .equals(status, UserReturn::Exited(0));
     drop(fillers);
 

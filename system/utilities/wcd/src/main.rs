@@ -13,8 +13,8 @@ use user_runtime::abi::{AxiomError, Handle, ObjectKind, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::{OwnedHandle, Received, Start, accept_service, channel_receive, channel_send};
 use word_count::{
-    ClientRoom, Count, CountMemory, Counts, Error, Failure, RequestHeader, UNSUPPORTED, VERSION,
-    Version,
+    ClientRoom, Count, CountMemory, Counts, Error, Failure, RequestHeader, Tally, UNSUPPORTED,
+    VERSION, Version,
 };
 
 user_runtime::main!(run);
@@ -251,26 +251,20 @@ fn checked_read(received: &Received, kind: ObjectKind) -> Result<Handle, Failure
     received.handle.as_handle().map_err(|_| Failure::BadRequest)
 }
 
-/// Lines, words, and bytes of the file, read from its current offset.
+/// Lines, words, and bytes of the file, read from its current offset. The
+/// size at the start bounds the count, because the client can keep a handle
+/// that shares the offset and move it back while the service reads.
 fn count_file(file: Handle) -> Result<Counts, Failure> {
-    let mut buffer = [0u8; 1024];
+    let size = user_runtime::stat(file)
+        .map_err(|_| Failure::ReadFailed)?
+        .size;
     let mut tally = Tally::new();
+    let read = tally.read_up_to(size, |piece| user_runtime::read(file, piece));
 
-    loop {
-        let length = user_runtime::read(file, &mut buffer).map_err(|_| {
-            if tally.counts.bytes == 0 {
-                Failure::ReadFailed
-            } else {
-                Failure::OutcomeUnknown
-            }
-        })?;
-        if length == 0 {
-            return Ok(tally.counts);
-        }
-
-        for &byte in buffer.get(..length).unwrap_or(&[]) {
-            tally.add(byte);
-        }
+    match read {
+        Ok(()) => Ok(tally.counts()),
+        Err(_) if tally.counts().bytes == 0 => Err(Failure::ReadFailed),
+        Err(_) => Err(Failure::OutcomeUnknown),
     }
 }
 
@@ -310,7 +304,7 @@ fn count_memory(space: &AddressSpace, object: Handle, length: u64) -> Result<Cou
         tally.add(byte);
     }
 
-    Ok(tally.counts)
+    Ok(tally.counts())
 }
 
 /// Owns the service's temporary view of a client's memory.
@@ -329,36 +323,5 @@ impl Drop for CountMapping<'_> {
             // Process teardown releases the view even if unmap fails.
             user_runtime::exit(EXIT_FAILURE);
         }
-    }
-}
-
-struct Tally {
-    counts: Counts,
-    in_word: bool,
-}
-
-impl Tally {
-    fn new() -> Self {
-        Self {
-            counts: Counts {
-                lines: 0,
-                words: 0,
-                bytes: 0,
-            },
-            in_word: false,
-        }
-    }
-
-    fn add(&mut self, byte: u8) {
-        self.counts.bytes += 1;
-        if byte == b'\n' {
-            self.counts.lines += 1;
-        }
-
-        let space = byte.is_ascii_whitespace();
-        if !space && !self.in_word {
-            self.counts.words += 1;
-        }
-        self.in_word = !space;
     }
 }

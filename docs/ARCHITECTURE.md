@@ -225,7 +225,8 @@ kernel internals.
 4. A client makes its own channel pair and transfers one end over a connect
    endpoint. The kernel shell polls service exits, reports them, and closes
    the service and connect handles. When a service's endpoint is destroyed,
-   its peers see `PeerClosed`. The shell does not restart services. Test
+   its peers see `PeerClosed`. A `channel_call` that is already queued ends
+   with `OutcomeUnknown`. The shell does not restart services. Test
    images start no services unless the case asks for one.
 
 ## Source layout
