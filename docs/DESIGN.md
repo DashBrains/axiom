@@ -130,7 +130,10 @@ operations. [Kernel architecture interface](adr/0047-kernel-architecture-interfa
 On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
 leaves the CPU and has not stopped, and loads them when one comes. It does not
 use them itself. It never waits for the first use, because a program could then
-find out that another one used them. AVX needs a larger save area and stays off. Each
+find out that another one used them. AVX needs a larger save area and stays off. The
+programs of the image use SSE and SSE2. Their target is Axiom's own, because the
+kernel's target has no vector registers, and a Linux target would make libraries issue
+Linux calls. Their cryptography stays portable code that does not depend on the CPU. Each
 thread also has a thread pointer of its own, which programs use for thread-local data.
 ARM64 gets the same rules with its user mode.
 

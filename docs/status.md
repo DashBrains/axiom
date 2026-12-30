@@ -96,6 +96,83 @@ Limits:
 
 The next step, objects and calls for devices, has not started.
 
+## M36 threads and vector state, step 5
+
+Complete. This step completes the milestone. Every program of the image and every Rust
+test program is built for `x86_64-axiom-user`, a target of its own with SSE and SSE2. The
+kernel stays soft-float, and its release binary has the same bytes as before. No system
+call was added or changed, and the ABI version stays 1.7.
+
+Changed files:
+
+- `runtime/targets/x86_64-axiom-user.json` is the target file. `.cargo/config.toml` has
+  the compiler flags for it.
+- `tools/programs.sh` is new. It has the list of programs, the target, and the cargo
+  settings. `tools/build-image.sh`, `tools/qemu-env.sh`, and the new Clippy step in
+  `tools/ci.sh` use it.
+- `tools/check-programs.sh` is new. It refuses a program with AES, carry-less multiply,
+  SHA, or AVX instructions, and one that names the checkout, the cargo home, or the
+  toolchain of the build machine. `tools/ci.sh checks` runs it on all programs, and
+  prints the SHA-256 of the boot archive.
+- `tools/rustc-stable-metadata.sh` accepts a target file. `tools/check-layout.sh` allows
+  `runtime/targets`.
+- `tools/mkinitramfs/` packs only programs with the present ABI version. `--archived NAME`
+  allows a program without a note, or with version 1.0, by name.
+- `tests/kernel/archived/` has the `hello` of release 0.7.0, its checksum, and its origin.
+- `tests/kernel/threadtest/` and the kernel cases `abi-version`, `thread-program`, and
+  `tls` have the new checks.
+- The manifests of the programs have a new comment only. The invariants, architecture,
+  design, development guide, contributing guide, README, and ADRs 0014, 0029, and 0059
+  describe the change.
+
+Decisions:
+
+- Cargo builds `core` and `alloc` for the target from the `rust-src` component, so a
+  build in a new folder takes about 10 seconds of compiler time more.
+- The red zone is on for programs. An interrupt from ring 3 changes to a kernel stack, so
+  nothing writes below the stack pointer of a program.
+- Rust assumes round to nearest. Therefore only an assembly function computes with another
+  rounding mode, and it puts the old one back before it returns. Rust code that divides
+  beside it, in the same four threads, has to round to nearest every time.
+- `--archived` also refuses a program that has the present version, so an entry that is no
+  longer needed does not stay.
+- No dependency was added.
+
+Changed expectations: `abi-version` has 21 checks instead of 18, and `hello from user mode`
+appears five times instead of three, because `hello` and the archived `hello` run side by
+side. `thread-program` has 21 checks instead of 20, for a frame that is larger than the
+guard page. `tls` has 17 checks instead of 15, for the rounding of Rust code and for two
+programs with different sums in their registers. Every other expected value is the same.
+
+The archive of the 21 programs grows from 1,011,024 to 1,014,000 bytes. `fetch` shrinks
+from 409,832 to 397,360 bytes and from 100 to 97 pages, of 120. `sync` grows most in
+proportion, from 14,152 to 18,392 bytes, because its segments take one more page.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p mkinitramfs -p elf-check` passed 69 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and the new Clippy step
+  for all programs.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `cargo deny check`, `tools/notices.sh`, `git diff --check`, `tools/check-vector-use.sh` on
+  the release kernel, and `tools/check-programs.sh` on the 21 programs passed.
+- These cases passed in debug: `tls`, `thread-program`, `threads`, `fpu-preempt`,
+  `mem-program`, `abi-version`, `elf`, `services`, `userland`, `shell`, `netd`, `http`,
+  `https`, and `route`. In release, `tls`, `thread-program`, `userland`, `shell`, and
+  `https` passed.
+- Two folders on this machine gave the same archive. The 21 programs built in an Ubuntu
+  24.04 container (amd64) have the same bytes as those built here. Hosted CI on Ubuntu
+  24.04 built the same archive, with the SHA-256 that starts with `bcbf1d9e`.
+
+Not run here: the full `tools/ci.sh` targets and the other cases, which hosted CI runs, KVM,
+and physical hardware.
+
+Known limitations: the format of the target file is not stable, so a toolchain update has
+to check it. The compiler does not check that Rust code leaves the rounding mode alone. No
+test fails if the red zone is turned off, because it only saves instructions. The programs
+use no AVX, and there is no such target for ARM64. The next milestone has not started.
+
 ## M36 threads and vector state, step 4
 
 Complete. A program can run closures as threads, and each thread has its own copy of

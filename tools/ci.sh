@@ -5,9 +5,11 @@
 # Usage: tools/ci.sh [checks|ext4|miri|qemu|qemu-release|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
-#           every kernel test feature, and all of them at once), host unit
-#           tests, release image build, no vector registers in the kernel,
-#           third-party notices (cargo-about)
+#           every kernel test feature, all of them at once, and the programs
+#           for their own target), host unit tests, release image build, no
+#           vector registers in the kernel, no crypto or AVX instructions and
+#           no paths of this machine in the programs, third-party notices
+#           (cargo-about)
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
 #           ext4 volumes with their hashes, and let e2fsck recover the disks of
 #           the ext4 crash tests
@@ -18,6 +20,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+# shellcheck source=tools/programs.sh
+source tools/programs.sh
 
 step() {
     echo "==> $*" >&2
@@ -73,6 +77,15 @@ run_checks() {
     step "cargo clippy --workspace --all-targets --features kernel/lint-all-cases,<every test feature>"
     cargo clippy --workspace --all-targets --features "$all_cases" -- -D warnings
 
+    # The steps above see the programs as the kernel's target compiles them, and
+    # this one as they ship.
+    local package program_args=()
+    for package in "${AXIOM_PROGRAMS[@]}" "${AXIOM_TEST_PACKAGES[@]}"; do
+        program_args+=(-p "$package")
+    done
+    step "cargo clippy --all-targets of every program for $AXIOM_PROGRAM_TARGET"
+    cargo clippy --all-targets "${AXIOM_PROGRAM_SETTINGS[@]}" "${program_args[@]}" -- -D warnings
+
     step "cargo clippy -p axiom-loader --target aarch64-unknown-uefi"
     cargo clippy -p axiom-loader --target aarch64-unknown-uefi -- -D warnings
 
@@ -108,8 +121,16 @@ run_checks() {
     step "tools/build-image.sh --release"
     tools/build-image.sh --release
 
+    # The same sources give the same archive on every machine, so this line can
+    # be compared with a local build.
+    step "digest of the boot archive"
+    shasum -a 256 target/initramfs.img
+
     step "tools/check-vector-use.sh"
     tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel
+
+    step "tools/check-programs.sh"
+    tools/check-programs.sh "${AXIOM_PROGRAMS[@]/#/$AXIOM_PROGRAM_DIR/}"
 
     step "tools/notices.sh"
     require "cargo install cargo-about --locked --version 0.9.3 --features cli" cargo-about

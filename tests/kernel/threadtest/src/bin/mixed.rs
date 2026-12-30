@@ -1,7 +1,7 @@
 //! `tls-mixed`: thread-local variables with data and with zeros, of sizes that
 //! are no multiple of their alignments. Those with zeros have the largest one, and
-//! the data ends at no multiple of it. The program also computes with the rounding
-//! mode of each thread.
+//! the data ends at no multiple of it. The program also computes with floats, in
+//! threads with rounding modes of their own and beside another program.
 
 #![no_std]
 #![no_main]
@@ -15,11 +15,14 @@ extern crate alloc;
 
 #[path = "../blocks.rs"]
 mod blocks;
+#[path = "../floats.rs"]
+mod floats;
 #[path = "../jobs.rs"]
 mod jobs;
 #[path = "../rounding.rs"]
 mod rounding;
 
+use alloc::string::String;
 use core::cell::Cell;
 
 use user_runtime::Start;
@@ -48,8 +51,13 @@ static WORD: Cell<u64> = Cell::new(FIRST_WORD);
 const FIRST_WORD: u64 = 0x0123_4567_89AB_CDEF;
 
 fn run(start: &Start) -> u64 {
-    if start.arg_bytes() == b"rounding" {
-        return jobs::serve(start, |_, _| rounding::four_modes());
+    if start.arg_bytes() == b"floats" {
+        return jobs::serve(start, |job, channel| match job {
+            b"rounding" => rounding::four_modes(),
+            b"first sums" => floats::until_message(1, channel),
+            b"other sums" => floats::until_message(2, channel),
+            _ => Err(String::from("an unknown job")),
+        });
     }
 
     blocks::run(

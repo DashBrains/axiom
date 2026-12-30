@@ -1,13 +1,17 @@
 //! `test-abi-version`: which programs `spawn` accepts by their ABI version
 //! note (ADR 0044), from ring 3 through the syscall proxy.
 //!
-//! Each program is the boot archive's `hello` with its note patched in a file.
+//! Most programs are the boot archive's `hello` with its note patched in a file.
+//! `hello-1.0` is the one of a release with ABI version 1.0
+//! (`tests/kernel/archived`), unchanged.
 //!
 //! - **Served:** a program for this kernel's version, one for 1.0, and one
 //!   without a note, as released programs are.
 //! - **Refused:** any other version is `AbiMismatch`, and the console names
 //!   both versions. A damaged or duplicate note is `InvalidImage`. Neither
 //!   leaves anything behind.
+//! - **Earlier kernels:** each version since 1.1 refuses `hello` as it is, which
+//!   uses SSE, and accepts `hello-1.0`.
 //! - **Calls:** the proxy is a 1.0 program, so a provisional call is
 //!   `InvalidArgument` for it.
 
@@ -21,6 +25,7 @@ use abi::process::ExitStatus;
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle, Rights, fs, syscall};
 use alloc::vec::Vec;
+use elf_check::{ElfError, Policy};
 
 use crate::objects;
 use crate::process::{self, ProgramImage, loader};
@@ -39,7 +44,10 @@ const SEGMENT_OFFSET: usize = 8;
 const NOTE_VERSION: usize = 20;
 const NOTE_FLAGS: usize = 24;
 
-/// Where the patched programs are stored, beneath the root.
+/// `hello` of a release with ABI version 1.0, in the boot archive.
+const ARCHIVED: &str = "hello-1.0";
+
+/// Where the programs are stored to start them, beneath the root.
 const PROGRAM: &str = "patched";
 
 /// `hello`, with the places a test patches.
@@ -117,6 +125,12 @@ struct Bench {
 impl Bench {
     /// Stores `image` in a file, starts it, and returns how it ended.
     fn run(&mut self, image: &[u8]) -> Result<ExitStatus, AxiomError> {
+        let child = self.start(image)?;
+        self.end(child)
+    }
+
+    /// Stores `image` in a file and starts it. The file is free again after that.
+    fn start(&mut self, image: &[u8]) -> Result<Handle, AxiomError> {
         let flags = u64::from((Rights::READ | Rights::WRITE).bits()) | fs::CREATE | fs::TRUNCATE;
         let file = self.proxy.open(self.root, PROGRAM, flags).expect("create");
         for chunk in image.chunks(crate::tests::to_usize(syscall::MAX_WRITE_LEN)) {
@@ -127,11 +141,32 @@ impl Bench {
             .proxy
             .spawn(file, &[(self.console, Rights::WRITE)], b"");
         self.proxy.close(file).expect("close");
-        let child = child?;
+        child
+    }
+
+    fn end(&mut self, child: Handle) -> Result<ExitStatus, AxiomError> {
         let status = self.proxy.wait(child);
         self.proxy.close(child).expect("close");
         status
     }
+}
+
+/// The minor versions since 1.1 and before this one whose kernels run `image`. To
+/// the others, the program has the wrong version.
+fn earlier_kernels_that_run(image: &[u8]) -> Vec<u16> {
+    let Version { major, minor } = version::CURRENT;
+    let runs = |minor: &u16| {
+        let policy = Policy {
+            kernel_abi: Version::new(major, *minor),
+            ..loader::policy()
+        };
+        match elf_check::validate(image, &policy) {
+            Ok(_) => true,
+            Err(ElfError::AbiMismatch { .. }) => false,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    (1..minor).filter(runs).collect()
 }
 
 pub(super) fn run() {
@@ -159,6 +194,16 @@ pub(super) fn run() {
         .equals(b.run(&hello.for_version(version::LEGACY)), exited);
     c.check("a program without a note runs")
         .equals(b.run(&hello.without_note()), exited);
+
+    let archived = loader::boot_program(ARCHIVED).expect("the archived program");
+    let both = [&hello.image, archived].map(|image| b.start(image).expect("start"));
+    c.check("one for this version and an archived 1.0 one run side by side")
+        .equals(both.map(|child| b.end(child)), [exited, exited]);
+    let earlier: Vec<u16> = (1..version::CURRENT.minor).collect();
+    c.check("every earlier kernel since 1.1 refuses the first")
+        .equals(earlier_kernels_that_run(&hello.image), Vec::new());
+    c.check("and runs the archived one")
+        .equals(earlier_kernels_that_run(archived), earlier);
 
     let of = |image: &[u8]| {
         let process = process::spawn(ProgramImage::Elf(image), &[]).expect("spawn");

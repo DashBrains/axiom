@@ -20,10 +20,9 @@ target of their own.
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
 
-Steps 1 to 4 of the [order of work](#order-of-work) are built: vector state on x86-64, except the
-calls that read and write it, how threads stop and wait, the calls for threads, and thread-local
-storage and threads in the runtime. The user target is planned. The calls have the numbers 79 to 84
-and are in ABI version 1.7. They are provisional under
+All steps of the [order of work](#order-of-work) are built. Only the calls that read and write vector
+state are not. The calls for threads have the numbers 79 to 84 and are in ABI version 1.7. They are
+provisional under
 [ADR 0044](0044-kernel-abi-version-and-entry-library.md). Lazy switching, AVX, and several CPUs are
 not included.
 
@@ -510,18 +509,21 @@ On `x86_64-unknown-none`, turning SSE on will become an
 [error](https://github.com/rust-lang/rust/issues/162235). Each toolchain update checks the target
 file again, because its format is not stable.
 
-- **Settings.** The image build and a new Clippy step share `-Zjson-target-spec`,
-  `-Zbuild-std=core,alloc`, `-Zbuild-std-features=compiler-builtins-mem`, the flags, and the list of
-  programs. Each package keeps `x86_64-unknown-none` as its Cargo default, because pinned Cargo
-  panics otherwise.
+- **Settings.** The image build and a Clippy step share `-Zjson-target-spec`,
+  `-Zbuild-std=core,alloc`, `-Zbuild-std-features=compiler-builtins-mem`, and the list of programs in
+  `tools/programs.sh`, and the flags in `.cargo/config.toml`. Each package keeps
+  `x86_64-unknown-none` as its Cargo default, because pinned Cargo panics otherwise. So a command
+  for the whole workspace still checks the programs for that target.
 - **Version note.** Every program for this target carries the version of its kernel, and the packer
   refuses any other note. Archived 1.0 programs are named one by one. A kernel since 1.1 refuses
   another version with `AbiMismatch`. A 1.0 kernel ignores notes, and the program faults at its
   first SSE instruction.
-- **Reproducible archives.** The build also replaces the path of the library source. Archives from
-  Linux and macOS must be equal.
+- **Reproducible archives.** The build also replaces the path of the library source with
+  `/rustc/<commit>`, as the toolchain's own builds have it. Archives from Linux and macOS must be
+  equal. `tools/check-programs.sh` refuses a program that names a path of the build machine.
 - **Portable crypto stays,** with the settings that force it. An update of a crate could change it
-  unseen.
+  unseen, so the same script refuses a program with an AES, carry-less multiply, SHA, or AVX
+  instruction.
 - **Licenses.** The release already has the notices of the rebuilt Rust libraries.
 - **ARM64** programs use `aarch64-unknown-none`.
 
@@ -691,6 +693,9 @@ the kernel has counted, on the default CPU and on `max`.
 | 4 | `tls`: variables with data, with zeros only, and with alignment 64 and 4,096, in first and later threads. Four threads compute with their own rounding modes. | A block not zeroed, or a wrong offset |
 | 4 | Host tests: each `PT_TLS` row, and the formulas with alignments 0, 1, 16, 64, and 4,096 and addresses that are no multiple | An unchecked remainder |
 | 5 | An SSE program gets `AbiMismatch` from an earlier kernel. An archived 1.0 program runs beside it. | An old note |
+| 5 | A thread with a frame larger than the guard page faults in that page, although the memory below it is mapped. | A target without stack probes |
+| 5 | Two programs with the same Rust code keep different sums across at least 50 switches each. Rust code rounds to nearest beside threads with other modes. | No save and load, or one register or `MXCSR` left out |
+| 5 | Host tests of the packer: a note that is missing, older, newer, doubled, or cut off at each byte | A packer that takes any note the kernel takes |
 
 The hook can also end one thread alone. No release kernel has it.
 

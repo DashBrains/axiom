@@ -69,6 +69,8 @@ The BSS is the record buffers. The disassembly holds no `xmm`, `ymm`, `pclmul`, 
 
 `fetch`'s disassembly holds no `xmm`, `ymm`, `pclmul`, `aesenc`, or `sha256rnds` instruction.
 
+*Amended with ADR 0059:* ring 3 now has SSE2, and `fetch` is built for `x86_64-axiom-user`, so its disassembly holds `xmm` registers. The portable backends stay, with the same switches for that target, so that what runs does not depend on the CPU. Without the two `--cfg` switches, the present versions also choose no hardware backend, because `cpufeatures` finds no feature on a target without an operating system. An update could change that. `tools/check-programs.sh` therefore refuses every AES, carry-less multiply, SHA, and AVX instruction in the programs of a release image.
+
 ### Memory
 
 TLS state lives in the program, never in the kernel. Its buffers are statics:
@@ -162,6 +164,8 @@ Each is one constant with its documentation. Raising them is the smallest change
   - **Crate metadata.** Cargo mixes the host triple into the `-C metadata` of host units (build scripts, proc macros), and from there into every crate that depends on one: every program (each has a `build.rs`), `heapless`, `portable-atomic`, `generic-array`, and the RustCrypto crates above them. rustc derives symbol hashes from it and orders generic instances by symbol name, so the order, and LLVM's code with it, differed between hosts (`fetch`'s `.text` by 192 bytes). Earlier archives matched by chance: a program needs two instances whose order depends on the hash, and `edit`'s two `write_char`s were the only pair, which is why `trim-paths`, by changing every hash, changed `edit`. The script now sets `RUSTC_WRAPPER=tools/rustc-stable-metadata.sh`, which replaces `-C metadata` for target crates with a hash of the package, version, crate name and type, and features. Host units are untouched. Within one program's graph these are unique, since features resolve per package; a clash would fail the build loudly. Cargo does not fingerprint the wrapper, so artifacts built before it existed were removed once by hand. The script's remap flag keeps its builds apart from any other build of the same crates.
 
   Checked: macOS and the container build byte-identical programs and the same archive.
+
+  *Amended with ADR 0059:* the script passes these flags for `x86_64-axiom-user`, and also remaps the library source, because `core` and `alloc` are built with the programs. The wrapper covers the two like every other crate.
 
 ### Tests
 

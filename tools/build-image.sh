@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Build the user programs and the kernel, and wrap them into a UEFI-bootable
-# disk image. The programs (static ELFs, always built with the release
-# profile to fit the RAM file system) are packed by `mkinitramfs` into the
-# initramfs archive that the bootloader delivers as the ramdisk;
-# the kernel installs them in /bin.
+# disk image. The programs (static ELFs for a target of their own, always built
+# with the release profile to fit the RAM file system) are packed by
+# `mkinitramfs` into the initramfs archive that the bootloader delivers as the
+# ramdisk; the kernel installs them in /bin.
 #
 # Usage: tools/build-image.sh [--arch ARCH] [--target TRIPLE] [--release] [--test] [--test-case NAME]
 #   --arch ARCH      x86_64 (default) or aarch64
-#   --target TRIPLE  freestanding target (default: x86_64-unknown-none)
+#   --target TRIPLE  target of the kernel (default: x86_64-unknown-none)
 #   --test            build with the `qemu-test` feature for the plain boot test
 #   --test-case NAME  build test case NAME (kernel feature `test-NAME`)
 # Prints the path of the generated image on the last line of stdout.
@@ -141,10 +141,10 @@ if [[ "$target" == "$AXIOM_ARM64_TARGET" ]]; then
     exit 0
 fi
 
-# Archive name = crate name without the `user-` prefix.
-programs=(user-hello user-sh user-ls user-cat user-write user-edit user-mkdir user-rm user-rmdir user-stat user-sync user-wc user-wcd user-netd user-ping user-net user-host user-nc user-fetch user-date user-crash)
-# Programs that only their test cases need. `threadtest` builds several.
-packages=("${programs[@]}")
+# `tools/programs.sh` has the target, the settings, and the list. A test case
+# can add programs of its own. The archive name drops the `user-` prefix.
+packages=("${AXIOM_PROGRAMS[@]}")
+programs=("${AXIOM_PROGRAMS[@]}")
 case "$suffix" in
     -test-mem-program | -test-msg)
         packages+=(user-memtest)
@@ -162,24 +162,42 @@ esac
 readonly packages programs
 program_args=()
 pack_args=()
+if [[ "$suffix" == -test-abi-version ]]; then
+    # A program as a 1.0 release shipped it, never built again.
+    (cd tests/kernel/archived && shasum -a 256 -c SHA256SUMS >&2)
+    pack_args+=(--archived hello-1.0 hello-1.0=tests/kernel/archived/hello-1.0)
+fi
 for package in "${packages[@]}"; do
     program_args+=(-p "$package")
 done
 for program in "${programs[@]}"; do
-    pack_args+=("${program#user-}=target/$target/release/$program")
+    pack_args+=("${program#user-}=$AXIOM_PROGRAM_DIR/$program")
 done
-# Panic locations in registry crates (`fetch`'s TLS stack) carry this
-# machine's cargo home. Remap it so the archive is identical across
-# hosts. The kernel gets the same flags, so the crates it shares with
-# the programs are not rebuilt between the two builds.
-# rustc gets each crate's `-C metadata` from a host-independent hash
-# (`tools/rustc-stable-metadata.sh`), for the same reason.
+
+# Panic locations carry paths of this machine: the cargo home in crates from
+# the registry, and the library source of the toolchain in `core` and `alloc`,
+# which are built here for the programs. Replace both, so that the archive is
+# the same on every host. The library gets the path that the toolchain's own
+# builds have. rustc gets each crate's `-C metadata` from a host-independent
+# hash (`tools/rustc-stable-metadata.sh`), for the same reason.
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -d "$cargo_home" ]]; then
+    # Absolute and without a slash at the end, as Cargo passes it on.
+    cargo_home="$(cd "$cargo_home" && pwd)"
+fi
+library_source="$(rustc --print sysroot)/lib/rustlib/src/rust"
+rust_commit="$(rustc -vV | sed -n 's/^commit-hash: //p')"
+remap_cargo="\"--remap-path-prefix=${cargo_home}=/cargo\""
+remap_library="\"--remap-path-prefix=${library_source}=/rustc/${rust_commit}\""
 export RUSTC_WRAPPER="$repo_root/tools/rustc-stable-metadata.sh"
+
+export AXIOM_IMAGE_TARGET="$AXIOM_PROGRAM_TARGET_FILE"
+cargo build --release "${AXIOM_PROGRAM_SETTINGS[@]}" "${program_args[@]}" \
+    --config "target.$AXIOM_PROGRAM_TARGET.rustflags=[$remap_cargo, $remap_library]"
+
 export AXIOM_IMAGE_TARGET="$target"
-remap=(--config "target.$target.rustflags=[\"--remap-path-prefix=${cargo_home}=/cargo\"]")
-cargo build --release --target "$target" "${remap[@]}" "${program_args[@]}"
-cargo build --target "$target" "${remap[@]}" -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
+cargo build --target "$target" --config "target.$target.rustflags=[$remap_cargo]" \
+    -p kernel ${cargo_args[@]+"${cargo_args[@]}"}
 
 kernel_elf="target/$target/${profile}/kernel"
 initramfs="target/initramfs.img"

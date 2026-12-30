@@ -1326,11 +1326,11 @@ check_case() {
             ;;
         abi-version)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
-            expect_lines '^test abi-version: 18 checks passed$' 1
+            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 21
+            expect_lines '^test abi-version: 21 checks passed$' 1
             expect_lines '^Axiom: program refused: built for kernel ABI 1\.8, this kernel has 1\.7$' 1
             expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.7$' 4
-            expect_lines '^hello from user mode$' 3
+            expect_lines '^hello from user mode$' 5
             expect_lines 'KERNEL PANIC' 0
             ;;
         user-copy)
@@ -1397,8 +1397,8 @@ check_case() {
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=121 ;;
                 threads-negative) stop_checks=61 ;;
-                thread-program) stop_checks=20 ;;
-                tls) stop_checks=15 ;;
+                thread-program) stop_checks=21 ;;
+                tls) stop_checks=17 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"
