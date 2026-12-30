@@ -491,9 +491,9 @@ and the block with the 64 bytes. It copies the template and zeroes the rest.
 
 **The runtime supports joining and detaching.** A failed start closes the handle and frees the range.
 A dropped join handle detaches the thread. The next spawn, join, or handle drop checks if it has
-stopped. When the closure has returned, the runtime can free the range. The range of a thread that
-leaves with `thread_exit` stays until the process ends, because values on its stack can still be in
-use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
+stopped. When the closure has returned and the worker released its result, the runtime can free the
+range. The range of a thread that leaves with `thread_exit` before then stays until the process ends,
+because values on its stack can still be in use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
 
 A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
 lets it run without a pointer.

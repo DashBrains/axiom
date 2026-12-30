@@ -1469,7 +1469,7 @@ check_case() {
                 threads-negative) stop_checks=61 ;;
                 thread-program) stop_checks=21 ;;
                 tls) stop_checks=17 ;;
-                futex) stop_checks=276 ;;
+                futex) stop_checks=282 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"

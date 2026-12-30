@@ -1,7 +1,8 @@
 //! Jobs that exercise the runtime locks. The kernel test can hold a gate until
-//! it has counted the parks, so a notification needs to wake real waiters.
+//! it has counted the blocked workers, so a notification needs to wake real waiters.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::time::Duration;
 
 use user_runtime::abi::Handle;
 use user_runtime::{Condvar, Deadline, Mutex, Once, WaitOutcome, thread, yield_now};
@@ -88,41 +89,43 @@ pub(crate) fn condition() -> Outcome {
     step("join producer", producer.join())
 }
 
-pub(crate) fn notification_gap() -> Outcome {
-    static STATE: Mutex<bool> = Mutex::new(false);
-    static CHANGED: Condvar = Condvar::new();
-    static MAY_NOTIFY: AtomicBool = AtomicBool::new(false);
-
-    let notifier = step(
-        "spawn notifier",
-        thread::spawn(|| {
-            // This flag only gates the notifier. STATE publishes the predicate.
-            wait_until(|| MAY_NOTIFY.load(Ordering::Relaxed));
-            *STATE.lock() = true;
-            CHANGED.notify_all();
-        }),
-    )?;
-
-    let mut ended = Ok(());
-    let (state, outcome) = CHANGED.wait_with_hook(
-        STATE.lock(),
-        (Deadline::PASSED, || {
-            // Permit the notifier only after the consumer released STATE.
-            MAY_NOTIFY.store(true, Ordering::Relaxed);
-            ended = step("join notifier", notifier.join());
-        }),
-    );
-    ended?;
+pub(crate) fn condition_deadline() -> Outcome {
+    let mutex = Mutex::new(5);
+    let condition = Condvar::new();
+    let deadline = Deadline::after(Duration::from_millis(30));
+    let (guard, outcome) = condition.wait_deadline(mutex.lock(), deadline);
     expect(
-        "the notification before the wait",
+        "the condition wait times out",
         outcome,
-        WaitOutcome::ChangedOrWoken,
+        WaitOutcome::TimedOut,
     )?;
-    expect("the published predicate", *state, true)?;
-    let (state, outcome) = CHANGED.wait_deadline(state, Deadline::PASSED);
-    expect("the expired deadline", outcome, WaitOutcome::TimedOut)?;
-    expect("the mutex is again held", STATE.try_lock().is_none(), true)?;
-    expect("the predicate still holds", *state, true)
+    expect("the mutex is again held", mutex.try_lock().is_none(), true)?;
+    expect("the protected value", *guard, 5)
+}
+
+pub(crate) fn notify_all(channel: Handle) -> Outcome {
+    static READY: Mutex<bool> = Mutex::new(false);
+    static CHANGED: Condvar = Condvar::new();
+
+    let workers = [(); 3].map(|()| {
+        thread::spawn(|| {
+            let mut ready = READY.lock();
+            while !*ready {
+                ready = CHANGED.wait(ready);
+            }
+        })
+    });
+
+    gate(channel)?;
+    *READY.lock() = true;
+    CHANGED.notify_all();
+    for worker in workers {
+        step(
+            "join condition waiter",
+            step("spawn condition waiter", worker)?.join(),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn once(channel: Handle) -> Outcome {

@@ -74,6 +74,11 @@ impl JobProgram {
     #[cfg(feature = "test-futex")]
     pub(super) fn ask_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
         self.give(job);
+        self.reply_without_interrupt(job)
+    }
+
+    #[cfg(feature = "test-futex")]
+    pub(super) fn reply_without_interrupt(&mut self, job: &str) -> Result<String, AxiomError> {
         self.reply_with(|| {
             crate::arch::disable_interrupts();
             let progressed = scheduler::run_user_threads();
@@ -94,6 +99,29 @@ impl JobProgram {
         let received = self.proxy.finish()?;
         let (bytes, _) = self.proxy.received(received);
         Ok(String::from_utf8(bytes).expect("a reply in UTF-8"))
+    }
+
+    /// The number of this program's live threads currently parked on a word.
+    #[cfg(feature = "test-futex")]
+    pub(super) fn word_waiters(&self) -> usize {
+        let program = self.program.as_ref().expect("a running program");
+        let id = process::object_id(program.handle()).expect("the process");
+        let live = objects::with_objects(|arena, _| process::live_threads(arena, id));
+        (0..process::usermode::KERNEL_STACK_SLOTS)
+            .filter(|&slot| {
+                live.contains(slot)
+                    && matches!(
+                        scheduler::state(slot),
+                        scheduler::ThreadState::Blocked(scheduler::Block::Word { .. })
+                    )
+            })
+            .count()
+    }
+
+    #[cfg(feature = "test-futex")]
+    pub(super) fn first_thread_state(&self) -> scheduler::ThreadState {
+        let program = self.program.as_ref().expect("a running program");
+        scheduler::state(program.slot().expect("the first thread"))
     }
 
     /// How often the scheduler has chosen the first thread of the program, which

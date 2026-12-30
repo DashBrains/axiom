@@ -201,31 +201,10 @@ impl Condvar {
         guard: MutexGuard<'a, T>,
         deadline: Deadline,
     ) -> (MutexGuard<'a, T>, WaitOutcome) {
-        self.wait_after_unlock(guard, (deadline, || {}))
-    }
-
-    /// Allows the test program to arrange a notification in the gap before
-    /// the syscall.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn wait_with_hook<'a, T: ?Sized>(
-        &self,
-        guard: MutexGuard<'a, T>,
-        options: (Deadline, impl FnOnce()),
-    ) -> (MutexGuard<'a, T>, WaitOutcome) {
-        self.wait_after_unlock(guard, options)
-    }
-
-    fn wait_after_unlock<'a, T: ?Sized>(
-        &self,
-        guard: MutexGuard<'a, T>,
-        (deadline, after_unlock): (Deadline, impl FnOnce()),
-    ) -> (MutexGuard<'a, T>, WaitOutcome) {
         let mutex = guard.mutex;
         // Only the sequence matters here. The mutex orders predicate access.
         let expected = self.sequence.load(Ordering::Relaxed);
         drop(guard);
-        after_unlock();
 
         let outcome = wait_word(&self.sequence, expected, deadline);
         (mutex.lock(), outcome)

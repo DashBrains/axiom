@@ -7,7 +7,7 @@
 #![no_main]
 #![expect(
     unsafe_code,
-    reason = "the jobs read the thread pointer, unmap ranges that they reserved, and write to a large frame"
+    reason = "the jobs read thread pointers, start raw threads, unmap their ranges, and write to large frames"
 )]
 
 extern crate alloc;
@@ -21,16 +21,20 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::arch::naked_asm;
 use core::hint::black_box;
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use user_runtime::abi::arch::x86_64::ThreadStart;
 use user_runtime::abi::memory::{MapRequest, Permissions, STATE_MAPPED, STATE_RESERVED};
 use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::thread::{self, JoinHandle, STACK_BYTES};
-use user_runtime::{Start, close_quietly, thread_exit, yield_now};
+use user_runtime::{
+    Start, Static, close_quietly, thread_create, thread_exit, thread_start, yield_now,
+};
 
 use jobs::{Outcome, check_pointer, expect, step, wait_until};
 
@@ -66,12 +70,16 @@ fn run(start: &Start) -> u64 {
         b"uncontended" => locks::uncontended(),
         b"mutex" => locks::mutex(channel),
         b"condition" => locks::condition(),
-        b"notification gap" => locks::notification_gap(),
+        b"condition deadline" => locks::condition_deadline(),
+        b"notify all" => locks::notify_all(channel),
         b"once" => locks::once(channel),
-        b"detached warm" => detached::in_turn(1),
-        b"detached many" => detached::in_turn(200),
+        b"detached warm" => detached::in_batches(8),
+        b"detached many" => detached::in_batches(200),
         b"detach itself" => detached::itself(),
-        b"detach nested" => detached::nested(),
+        b"detach nested" => detached::nested(start.console()),
+        b"detach destructor" => detached::destructor_lock(),
+        b"detach destructor exit" => detached::destructor_exit(),
+        b"detach mixed" => detached::mixed(),
         b"detach no heap" => detached::no_heap(),
         b"detach at limit" => detached::spawn_at_limit(),
         b"detach early" => detached::early(),
@@ -377,36 +385,108 @@ fn ranges() -> Outcome {
     expect("what is held", held()?, before)
 }
 
-/// The runtime reaches the handle limit while some live threads are detached.
+/// Threads that fit beside the job's first thread.
+const SIBLINGS: usize = 15;
+/// Close these threads' startup handles to fit the thread limit in a program
+/// that also needs the console, its job channel, and its address space.
+const RAW_THREADS: usize = 3;
+
+static RAW_TURN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[repr(align(16))]
+struct RawStack([u8; 4096]);
+
+fn raw_threads() -> Outcome {
+    static STACKS: Static<[RawStack; RAW_THREADS]> =
+        Static::new([const { RawStack([0; 4096]) }; RAW_THREADS]);
+
+    let stacks = STACKS.take().ok_or("the raw stacks were already used")?;
+    for (index, stack) in stacks.iter_mut().enumerate() {
+        let handle = step("create raw worker", thread_create())?;
+        let start = ThreadStart {
+            entry: raw_entry as extern "C" fn() -> ! as usize as u64,
+            stack: stack
+                .0
+                .as_mut_ptr()
+                .wrapping_add(stack.0.len())
+                .expose_provenance() as u64,
+            args: [index as u64, 0],
+            ..ThreadStart::default()
+        };
+        // SAFETY: the entry stub never returns and uses this aligned, unique,
+        // permanently mapped stack. The worker and its calls use no TLS.
+        step("start raw worker", unsafe { thread_start(&handle, &start) })?;
+        drop(handle);
+    }
+    Ok(())
+}
+
+#[unsafe(naked)]
+extern "C" fn raw_entry() -> ! {
+    naked_asm!("call {}", "ud2", sym raw_worker)
+}
+
+extern "C" fn raw_worker(index: usize) -> ! {
+    // Only the selected worker may publish an observation handle and exit.
+    wait_until(|| RAW_TURN.load(Ordering::Relaxed) == index);
+    detached::publish_observer();
+    thread_exit(0)
+}
+
+/// The runtime refuses one more thread while raw and detached threads are live.
 fn threads() -> Outcome {
     static IS_OPEN: AtomicBool = AtomicBool::new(false);
-    static ENDED: AtomicU64 = AtomicU64::new(0);
+    static DETACHED_TURN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    const DETACH: usize = 5;
 
-    // One slot must stay free while spawn maps the new stack.
-    let most = free_slots().saturating_sub(1);
+    let before = held()?;
+    raw_threads()?;
+    // One slot must stay free while spawn maps the new stack. The cap keeps
+    // this case at the thread limit even with a larger handle table.
+    let most = free_slots().saturating_sub(1).min(SIBLINGS - RAW_THREADS);
+    expect(
+        "enough handle slots to reach the thread limit",
+        most + RAW_THREADS,
+        SIBLINGS,
+    )?;
     let mut kept = Vec::new();
     for number in 0..most {
-        let thread = thread::spawn(move || {
-            // This gate keeps every worker live until spawn is refused.
-            wait_until(|| IS_OPEN.load(Ordering::Relaxed));
-            // Only counts how many workers reached the end.
-            ENDED.fetch_add(1, Ordering::Relaxed);
-            number
-        });
-        let thread = step("spawn", thread)?;
-        if number >= 5 {
+        let thread = step(
+            "spawn",
+            thread::spawn(move || {
+                if number < DETACH {
+                    // The job observes these stops one by one before its sweep.
+                    wait_until(|| DETACHED_TURN.load(Ordering::Relaxed) == number);
+                    detached::publish_observer();
+                } else {
+                    wait_until(|| IS_OPEN.load(Ordering::Relaxed));
+                }
+                number
+            }),
+        )?;
+        if number >= DETACH {
             kept.push((thread, number));
         }
     }
     let outcome = fails();
-    // Let the workers go on after the refusal.
+
+    // Release the attached workers and their slots before taking observation
+    // handles for the other workers.
     IS_OPEN.store(true, Ordering::Relaxed);
     for (thread, number) in kept {
         expect("a number", step("join", thread.join())?, number)?;
     }
-    // No data is published through this count.
-    wait_until(|| ENDED.load(Ordering::Relaxed) == most as u64);
-    outcome
+    for index in 0..RAW_THREADS {
+        RAW_TURN.store(index, Ordering::Relaxed);
+        detached::stopped(detached::take_observer()?)?;
+    }
+    for index in 0..DETACH {
+        DETACHED_TURN.store(index, Ordering::Relaxed);
+        detached::stopped(detached::take_observer()?)?;
+    }
+    detached::reap()?;
+    outcome?;
+    expect("what is held after the workers stop", held()?, before)
 }
 
 /// A thread that leaves with `thread_exit` has no value, and its memory stays.

@@ -37,7 +37,7 @@ test = false
 bench = false
 
 [dependencies]
-user-runtime = { path = "../../../runtime/native", features = ["test-hooks"] }
+user-runtime = { path = "../../../runtime/native" }
 
 [lints]
 workspace = true

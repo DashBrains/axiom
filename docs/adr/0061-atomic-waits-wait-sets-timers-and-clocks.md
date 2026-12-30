@@ -502,8 +502,10 @@ The locks in `runtime/native` use private words. A panic ends the program, so lo
 - **Parking a thread** is one more use of a word. It is not built before a program needs it. Rust's
   standard library builds all its locks and its parking on wait, wake one, and wake all, so these
   two calls are enough for a later port.
-- **The heap lock and thread results** use the mutex. The shared address-space handle uses the
-  one-time cell. Recursive acquisition of a mutex blocks. Calling `call_once` on the same cell from
+- **The heap lock and thread results** use the mutex. A contender used to yield repeatedly.
+  With priorities or several CPUs, that can keep the owner from running. The shared
+  address-space handle uses the one-time cell. These changes remove `spin` from the runtime.
+  Recursive acquisition of a mutex blocks. Calling `call_once` on the same cell from
   its initializer also blocks, while `get` returns no value until initialization finishes.
 - **Wait errors end the program**, except that a finite condition-variable wait returns a timeout
   after it reacquires the mutex. `PageUnavailable` means that the kernel cannot supply the lock's
@@ -512,22 +514,26 @@ The locks in `runtime/native` use private words. A panic ends the program, so lo
   panics. A private wake carries only an address. It is valid even after another thread frees the
   memory, and a waiter that receives it checks the state again.
 
-**Detached threads.** A dropped `JoinHandle` adds its thread to a list. Each `spawn`, `join`, or drop
-walks that list once. It polls each handle with deadline 0 and takes the stopped threads out. A
-thread that is still running keeps its handle. A thread that drops its own handle gets
-`InvalidArgument` from the poll, which counts as still running. A self-join also returns
+**Detached threads.** A dropped `JoinHandle` adds its thread to a list before releasing its
+reference to the result. Each `spawn`, `join`, or drop walks the list once and polls each handle
+with deadline 0. A detached thread keeps its handle until a poll finds it stopped. A thread that
+polls itself gets `InvalidArgument`, which counts as still running. A self-join also returns
 `InvalidArgument` and detaches the thread.
 
-- **A range is freed only after the thread has stopped and its closure has returned.** A thread
-  that left with `thread_exit` can have pinned values on its stack that others still use. The
-  runtime closes its handle after it stops, and keeps the range until the process ends.
+- **The last reference owner destroys an unused result in place.** The worker does so if the
+  join handle has released its reference. If the worker has released its reference first, the
+  thread dropping the join handle does so. The list holds no result.
+- **The range is freed only after the thread stopped, its closure returned, and the worker
+  released its result.** If the worker leaves with `thread_exit` inside the closure or while
+  destroying the result, its handle can be collected, and its range stays until process exit.
+  Values on its stack can still be in use.
 - **`spawn` allocates the list item** before the thread starts. A drop can detach a thread even
   when the heap has no space.
-- **The list lock covers only the walk and the polls.** Unmapping, closing handles, deallocating
-  entries, and destroying results happen after release. A result can hold another `JoinHandle`
-  whose destructor takes the list lock. The heap lock and the list lock are never held together.
+- **The list lock covers linking, polling and unlinking entries.** Unmapping, closing handles,
+  and freeing entries happen after release. A result can hold another `JoinHandle` whose
+  destructor takes the list lock. The heap and list locks are never held together.
 - **There is no background sweep.** If a detached thread stops and no later `spawn`, `join`, or
-  handle drop runs, its handle, range and result remain until the process ends.
+  handle drop runs, its handle and range remain until the process ends.
 
 ## Calls and records
 
@@ -699,7 +705,7 @@ Every case passes after each step, and each step is right without the later ones
 | --- | --- | --- | --- |
 | 1 | `clock_read`, `clock_info`, the offset in nanoseconds with its range. Deadlines for `channel_call`, `channel_wait`, `thread_wait`, and those calls of ADR 0060 that exist. `Deadline` in the runtime. | | `scheduler/clock.rs`, `scheduler/mod.rs`, `devices/wall_clock.rs`, `syscall/`, `protocols/kernel-abi/`, `runtime/native/`, `tests/clock.rs`, `proxy.rs`, and every caller of these calls in `system/`, `tests/kernel/`, and `kernel/src/tests/` |
 | 2 | `atomic_wait`, `atomic_wake`, the case `futex` | 1 | new `objects/word.rs`, `objects/wait.rs`, `objects/mod.rs`, `address_space.rs`, `process/mod.rs`, `scheduler/`, `memory/mod.rs`, `arch/x86_64/paging.rs`, new `syscall/atomic.rs`, `syscall/mod.rs`, `memory.rs`, `user_memory.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, new `tests/futex/`, `tools/test-serial.sh`, `tools/build-image.sh`, `tests/kernel/threadtest/` |
-| 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/`, `tests/futex/`, test-only hooks in `syscall/atomic.rs` and `scheduler/mod.rs` |
+| 3 | `Mutex`, `Condvar`, `Once`, the heap lock, detached threads, no `spin`, and their rows of the case `futex` | 2 | `runtime/native/`, `tests/kernel/threadtest/`, `tests/futex/`, test-only hooks in `syscall/atomic.rs` and `scheduler/clock.rs` |
 | 4 | 256 handles, 1,024 objects, the limit under `/disk`, the end of a process in several holds. The heap in use with 1,024 objects is measured before step 6 relies on it. | | `kernel/handle-table/`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `filesystem/`, tests that fill a table |
 | 5 | `object_wait` in place of `channel_wait`, with all callers and tests | 1 | `objects/wait.rs`, `objects/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, `syscall/ipc.rs`, `syscall/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg.rs`, `msg_negative.rs`, `shm.rs`, `shm_negative.rs`, `stop.rs`, `threads.rs`, `threads_beside.rs`, `user_copy.rs`, `docs/` |
 | 6 | Wait sets with channels, processes, threads, and the network device, and the case `waitset` | 4, 5 | new crate `kernel/wait-set/` for the lists and the heap, new `objects/wait_set.rs`, `objects/wait.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `ipc/mod.rs`, `scheduler/mod.rs`, new `syscall/wait_set.rs`, `syscall/mod.rs`, `handles.rs`, `messages.rs`, `protocols/kernel-abi/`, `runtime/native/`, `kernel/Cargo.toml`, `tools/check-layout.sh`, `tools/test-serial.sh`, a test program |
@@ -765,9 +771,10 @@ failure rows of its calls, with pairs where the first row wins.
 | `futex` | Protect to nothing ends the wait, and protect to read-only does not. An unmap elsewhere and the close of another handle leave the thread parked, and the kernel's count of its rounds stays. | A wake for every thread of the process |
 | `futex` | The page is absent. It arrives changed: 0. Unchanged: the thread waits. Refused: `PageUnavailable`. The deadline passes first: `TimedOut`. A wake on an absent page works at once. | A wake that needs the page, or a wait that skips the check after it |
 | `futex` | A read-only mapping can wait, and cannot wake. The last handle to the object closes during a wait, and the process is killed during another. All counts return to the start. | No check of the access. A waiter that is not taken out |
-| `futex` | Four threads each add 1 to a plain counter 1,000 times under one `Mutex`, and give up the CPU with `yield_now` between the load and the store. The sum is exact, and the kernel's count of parks in `atomic_wait` has grown. The several-CPU cases reuse this. | A lock that excludes nobody. An unlock that wakes only from state 1. A waiter that takes the lock with 1 |
-| `futex` | 500 items go through a `Condvar`, and a hook runs the notifier between the unlock and the wait. Four threads reach one `Once`, and the first one gives up the CPU inside: the work runs once, and all four go on. | A `Condvar` that reads its word after the unlock. A `Once` that wakes one |
-| `futex` | 200 threads are spawned and dropped without `join`, one after another. The test then empties the list, and mapped bytes and handles of the process are as at the start. One more leaves with `thread_exit`, and its stack stays mapped. One drops its own handle, one returns a `JoinHandle` that nobody takes, and one is dropped when the heap is full. | A dropped handle that is forgotten. A stack freed without a look at the closure. A result dropped under the lock. An allocation during detach |
+| `futex` | Four threads each add 1 to a plain counter 1,000 times under one `Mutex`, and give up the CPU with `yield_now` between the load and the store. The sum is exact. The kernel finds all four threads parked on a word before releasing the initial guard. The several-CPU cases reuse this. | A lock that excludes nobody. An unlock that wakes only from state 1. A waiter that takes the lock with 1 |
+| `futex` | 500 items go through a `Condvar`. One notification wakes three parked waiters. A short future wait parks and times out after the test advances the clock. Four threads reach one `Once`, and the first yields inside. The work runs once, and all four go on. | A notification that wakes one, a condition wait that ignores its deadline, or a `Once` that wakes one |
+| Runtime lock host tests | The mutex's wake stub notifies the condition variable from inside unlock. The wait sees the changed word in two successive rounds. Miri checks data publication by the mutex and `Once`. | A condition snapshot after unlock, a sequence that never advances after the first notification, or weakened publication order |
+| `futex` | 200 threads are spawned and dropped without `join`, up to eight at a time. The test empties the list and checks mapped bytes, frames, objects and handles. A live entry precedes and follows a stopped entry in separate rounds. A worker drops its own handle. A detached worker and an unused result destructor call `thread_exit`. Another result owns nested handles, and one must acquire a lock held across spawn. One handle is dropped with the heap full. | Stopping a walk at a live thread, freeing a stack too soon, destroying a result during a sweep, moving a large result to the dropping stack, or allocating during detach |
 | `clock` | Clock 1 equals `ticks`, and clock 2 equals `time`, each pair read with interrupts masked, or between two reads of `ticks` that agree. `clock_info` has the right fields. Without a date `time` and `clock_read` return `Unavailable`, and `clock_info` has the source 0. | A second counter |
 | `clock` | A made-up reading together with a tick count, as a host test too. With 0 ticks 9,223,372,036 s is a date, and one second more is none. With 15 ticks 9,223,372,037 s is a date, and one second more is none. The start of 1970 with ticks counted is none. | An offset that wraps |
 | `stop` | A process with 256 channel ends is killed. The first hold walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |

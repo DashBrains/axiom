@@ -52,16 +52,10 @@ use crate::tests::mem_client::{ALL, Client, FREE, PAGE, raw};
 use crate::tests::proxy::Sibling;
 
 static ATOMIC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ATOMIC_PARKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn record_atomic_call() {
     // Counts calls only. Test ordering comes from the job channel.
     ATOMIC_CALLS.fetch_add(1, Ordering::Relaxed);
-}
-
-pub(crate) fn record_atomic_park() {
-    // Counts parks only. Test ordering comes from the scheduler and channel.
-    ATOMIC_PARKS.fetch_add(1, Ordering::Relaxed);
 }
 
 const WAIT: u64 = syscall::ATOMIC_WAIT;
