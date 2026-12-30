@@ -825,8 +825,11 @@ process already works this way. The calls are not built yet, and `spawn` still
 loads programs inside the kernel.
 
 When a thread faults, the kernel reports the fault to a handler in user space.
-The handler can repair the cause and resume the thread. If nobody handles it,
-the process ends. Native programs have no Unix signals.
+The handler receives the report from a fault port, with a ticket for one
+answer. It can repair the cause and resume the thread. If nobody handles the
+fault, the process ends. Native programs have no Unix signals. [Exceptions and
+foreign execution](adr/0050-exceptions-and-foreign-execution.md) has the design.
+It is not built yet, and every fault ends the program.
 
 ### Jobs and quotas
 
@@ -1367,7 +1370,9 @@ The kernel forwards each Linux system call or fault to the Linux service, which
 reads the program's state, does the work, and resumes it. The service's
 handlers do not depend on how calls reach them. If measurements ask for it, a
 faster route inside the same process can replace forwarding without rewriting
-them.
+them. The reports use the fault ports and tickets of [ADR
+0050](adr/0050-exceptions-and-foreign-execution.md#foreign-execution), which
+are not built yet.
 
 Only an authorized launcher can put a process in Linux mode. Nothing written
 inside an executable file can select it.
