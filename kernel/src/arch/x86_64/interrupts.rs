@@ -145,9 +145,6 @@ extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
     _frame: InterruptStackFrame,
 ) {
     let _handler = synchronization::enter_handler();
-    #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(VECTOR);
-
     if TAKEOVER {
         if let Some(count) = TAKEOVER_COUNTS.get(usize::from(VECTOR)) {
             count.fetch_add(1, Ordering::Relaxed);
@@ -168,6 +165,9 @@ extern "x86-interrupt" fn external<const TAKEOVER: bool, const VECTOR: u8>(
         #[cfg(feature = "test-apic")]
         assert!(!local().in_service(VECTOR), "message interrupt missed EOI");
     }
+
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(VECTOR);
 }
 
 extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
@@ -176,13 +176,13 @@ extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     let _handler = synchronization::enter_handler();
-    #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(BREAKPOINT_VECTOR);
-
     console::force_write_fmt(format_args!(
         "EXCEPTION: BREAKPOINT at {:#x}\n",
         frame.instruction_pointer.as_u64()
     ));
+
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(BREAKPOINT_VECTOR);
 }
 
 fn from_user(frame: &InterruptStackFrame) -> bool {
@@ -353,8 +353,6 @@ fn count_tick() {
     let _handler = synchronization::enter_handler();
     clock::tick();
     task::wake();
-    #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(TIMER_VECTOR);
 
     let local = local();
     #[cfg(feature = "test-apic")]
@@ -365,28 +363,31 @@ fn count_tick() {
         !local.in_service(TIMER_VECTOR),
         "timer interrupt was not acknowledged before switching"
     );
+
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(TIMER_VECTOR);
 }
 
 extern "x86-interrupt" fn com1_handler(_frame: InterruptStackFrame) {
     let _handler = synchronization::enter_handler();
-    #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(COM1_VECTOR);
-
     console::receive_interrupt();
     task::wake();
     local().acknowledge();
+
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(COM1_VECTOR);
 }
 
 extern "x86-interrupt" fn error_handler(_frame: InterruptStackFrame) {
     let _handler = synchronization::enter_handler();
-    #[cfg(feature = "test-smp-lock")]
-    crate::tests::smp_lock::in_handler(ERROR_VECTOR);
-
     let local = local();
     ERROR_BITS.fetch_or(local.collect_error(), Ordering::Relaxed);
     local.acknowledge();
     #[cfg(feature = "test-apic")]
     ERROR_ENTRIES.fetch_add(1, Ordering::Relaxed);
+
+    #[cfg(feature = "test-smp-lock")]
+    crate::tests::smp_lock::in_handler(ERROR_VECTOR);
 }
 
 fn local() -> &'static LocalApic {

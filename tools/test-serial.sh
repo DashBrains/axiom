@@ -160,6 +160,7 @@ readonly x86_session_table=(
     'smp-lock-6|self|lock|-|-|-|boot 6: so does the return to a program'
     'smp-lock-7|self|lock|-|-|-|boot 7: a lock in an interrupt handler panics'
     'smp-lock-8|self|lock|-|-|-|boot 8: the same while the console is locked, with a whole report'
+    'smp-lock-9|self|lock|-|-|-|boot 9: a CPU that asks again for its own lock panics and does not wait'
     'framebuffer-panic|self|screen|-|-|-|a panic interrupts a framebuffer write and appears below the boot log'
     'framebuffer-boot|normal|screen|-|-|-|the production image shows its boot log through shell startup without a serial port'
 )
@@ -1106,6 +1107,7 @@ check_case() {
         smp-lock-6) expect_lock_panic 'lock Test held at the return to user mode \(S2\)' ;;
         smp-lock-7) expect_lock_panic 'a handler asks for lock Test \(I3\)' ;;
         smp-lock-8) expect_lock_panic 'a handler asks for lock Test while this CPU holds Console \(I3\)' ;;
+        smp-lock-9) expect_lock_panic 'lock Test asked for while this CPU holds Test \(A6\)' ;;
         breakpoint)
             expect_status "$status_success"
             expect_lines '^EXCEPTION: BREAKPOINT at 0x[0-9a-f]+$' 1

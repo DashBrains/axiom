@@ -38,6 +38,7 @@ pub(super) fn run() {
         b'6' => return_to_user(),
         b'7' => lock_in_handler(),
         b'8' => lock_in_handler_beside_another(),
+        b'9' => again(),
         other => panic!("no step {other}"),
     }
     println!("test smp-lock: went on");
@@ -136,7 +137,8 @@ fn knows_handlers() {
 /// Set for a step whose mistake is made by the next handler.
 static IS_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Called by every interrupt handler that returns.
+/// Called at the end of every interrupt handler that returns, after it has
+/// acknowledged the interrupt.
 pub(crate) fn in_handler(vector: u8) {
     #[cfg(debug_assertions)]
     if let Some(seen) = SEEN.get(usize::from(vector)) {
@@ -165,6 +167,13 @@ fn wrong_order() {
 fn same_rank() {
     let _late = LATE.lock();
     scheduler::state(0);
+}
+
+/// A kernel without a checker would wait for itself, so it does not ask.
+fn again() {
+    let _late = LATE.lock();
+    #[cfg(debug_assertions)]
+    drop(LATE.lock());
 }
 
 /// The time has come already, so the thread would not wait.

@@ -152,7 +152,9 @@ cited below.
   panic paths format straight to serial (`console::force_write_fmt`). The x86-64
   panic handler also draws to the reserved screen rows (C6). None of these paths
   takes any lock, so they cannot deadlock on state held by the code they
-  interrupted (A6). IRQ handlers are stricter still (I1).
+  interrupted (A6). IRQ handlers are stricter still (I1). An exception from ring 3
+  interrupts no kernel code. It runs in thread context and takes locks as a system
+  call does (U8).
 - **A6 — Lock order.** A CPU takes a lock only if its rank is higher than the ranks of
   all locks that it holds, so it holds at most one of each rank
   ([ADR 0062](adr/0062-several-cpus.md#lock-order)).
@@ -183,6 +185,9 @@ cited below.
     scheduler never takes `OBJECTS` itself (X3, S6). Object destruction that needs `MEMORY` runs
     after `OBJECTS` is released (O3). The list of references to release is a local value and
     has no lock (X2).
+  - Nothing is taken under the locks of rank 7, although the console has a higher rank: a
+    program on another CPU would wait for the serial port with them. The global allocator
+    takes only the heap lock. The checker does not know these two rules.
   - Every call on a device, the close of its last handle, and the end of a reset hold
     `OBJECTS` and `PCI` (D9). A step of a reset holds only `PCI`. `PCI` is held over
     `MEMORY` to map BARs, to set up messages, and to check a page range.
@@ -233,10 +238,12 @@ cited below.
   without risking a deadlock. The scheduler lock is taken by the timer only from
   ring 3, and by kernel code otherwise. It does so after it has acknowledged the
   interrupt, when the handler is over and its CPU is in thread context. In a debug
-  build every handler that returns tells the checker (A6) from its start until then,
+  build every interrupt handler that returns, and that of a breakpoint, tells the
+  checker (A6) from its start until then,
   and a lock that is asked for meanwhile is a panic with its name and that of a lock
-  that the CPU holds. Checked by the `smp-lock` case, which enters each of these
-  handlers. A future lock that an IRQ handler must take from ring 0 has to be held
+  that the CPU holds. Checked by the `smp-lock` case, which enters each of them but
+  those for spurious vectors and the start of the APIC. A page fault of a program that
+  waits also returns, but it is in thread context (U8) and does not tell the checker. A future lock that an IRQ handler must take from ring 0 has to be held
   with interrupts disabled for its whole critical section, and needs an update here
   first.
 - **I4 — The idle path cannot lose a wake.**
@@ -428,8 +435,9 @@ cited below.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The table has no lock of its own and is part of
-  `OBJECTS`, which is taken only from task context (boot, `objects::stats`),
-  never from interrupt, exception, or panic paths. `objects` copies the
+  `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
+  programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
+  kernel, and panic paths never take it. `objects` copies the
   statistics out before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
@@ -656,8 +664,8 @@ and `handles` QEMU cases check these rules.
   the caller keeps them outside the hold until then. A channel pair checks for
   two slots before it makes its queues. A new pair that gets no handle is dropped
   under the lock, which frees only the heap memory of its two empty queues (A6).
-  The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail if the
-  pages of an object ever go while the lock is held.
+  The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail in a debug
+  build if the pages of an object ever go while the lock is held.
 - **O4 — A process is reachable only through handles.** Its kernel handle
   (READ to start or wait, ADMIN to configure or delegate), a user parent's
   handle (READ only: wait; ADR 0015), and, for its live threads, the

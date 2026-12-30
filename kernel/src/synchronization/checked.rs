@@ -5,12 +5,12 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::order::{LockName, ORDER};
+use super::order::LockName;
 
 /// What the checker knows about one CPU. Only that CPU uses it, and its handlers
 /// leave `held` as it is, so no access needs an ordering.
 struct CpuLocks {
-    /// The locks that the CPU holds: a bit for each, by its index in [`ORDER`].
+    /// The locks that the CPU holds: a [`bit`] for each.
     held: AtomicU32,
     /// How many interrupt handlers the CPU is in, one inside the other.
     handlers: AtomicU32,
@@ -29,11 +29,16 @@ impl CpuLocks {
     /// A lock that the CPU holds and that has at least this rank.
     fn held_from(&self, rank: u8) -> Option<LockName> {
         let held = self.held.load(Ordering::Relaxed);
-        (0..)
-            .zip(ORDER)
-            .find(|&(index, &(_, other))| held & (1 << index) != 0 && other >= rank)
-            .map(|(_, &(name, _))| name)
+        LockName::ALL
+            .iter()
+            .copied()
+            .find(|&name| held & bit(name) != 0 && name.rank() >= rank)
     }
+}
+
+/// The bit of a lock in [`CpuLocks::held`].
+const fn bit(name: LockName) -> u32 {
+    1 << name as u32
 }
 
 /// The place of one lock in the order.
@@ -45,22 +50,12 @@ pub(super) struct Place {
 }
 
 impl Place {
-    /// Every lock is a static, so a name without a rank does not compile.
     pub(super) const fn of(name: LockName) -> Self {
-        let mut order = ORDER;
-        let mut bit = 1;
-        while let [(candidate, rank), rest @ ..] = order {
-            if *candidate as u8 == name as u8 {
-                return Self {
-                    name,
-                    rank: *rank,
-                    bit,
-                };
-            }
-            order = rest;
-            bit <<= 1;
+        Self {
+            name,
+            rank: name.rank(),
+            bit: bit(name),
         }
-        panic!("a lock without a rank");
     }
 
     /// Panics if this CPU may not take the lock now. It has not asked for it yet,
@@ -117,6 +112,7 @@ pub(crate) fn assert_no_lock(point: &str) {
 
 /// Every interrupt handler that returns has one of these from its start until
 /// it has acknowledged the interrupt. No lock can be taken meanwhile.
+#[must_use = "the handler ends for the checker when this is dropped"]
 pub(crate) struct Handler(());
 
 pub(crate) fn enter_handler() -> Handler {

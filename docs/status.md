@@ -23,7 +23,7 @@ Changed files:
 - `kernel/src/tests/hooks.rs` and `kernel/src/devices/reset.rs` ask whether this CPU holds the
   object lock, and no longer whether anyone does.
 - `kernel/src/tests/smp_lock.rs` is new and has the case `smp-lock`. `tools/test-serial.sh` boots
-  it eight times.
+  it nine times.
 - `clippy.toml`, `Cargo.toml`, and `kernel/src/main.rs` refuse the lock types of `spin` in the rest of
   the kernel. `tools/check-layout.sh` allows the new module.
 - ADR 0062 is new and accepted. The invariants, the architecture, the design, the
@@ -69,8 +69,8 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   later runs passed in 22 and 26 seconds, and three of the kernel before the change in 21 to 32.
 - `smp-lock`, `sched`, `threads`, `msg-call`, `netd`, `user-copy`, `stop`, and `udev-reset` passed in
   release.
-- 26 wrong changes were tried one at a time, among them a missing check at each point, two locks of
-  one rank allowed, each handler without its mark, a lock kept over a switch, a panic
+- 28 wrong changes were tried one at a time, among them a missing check at each point, two locks of
+  one rank allowed, each handler without its mark or with one that ends too early, a lock kept over a switch, a CPU that may ask again for its own lock, a panic
   report that takes the console lock, a checker in the release kernel, a name without a rank, and plain
   locks of `spin`. Each made a check fail. At first Clippy let the name `spin::Mutex` pass, because it is
   an alias, so `clippy.toml` now names it too.

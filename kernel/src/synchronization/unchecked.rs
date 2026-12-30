@@ -24,6 +24,7 @@ pub(super) struct Held;
 #[inline(always)]
 pub(crate) const fn assert_no_lock(_point: &str) {}
 
+#[must_use = "the handler ends for the checker when this is dropped"]
 pub(crate) struct Handler;
 
 #[inline(always)]

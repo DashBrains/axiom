@@ -378,7 +378,9 @@ These notes cover the implementation through 0.7.0. The
   a `channel_call` use heap memory. Work for a stopped thread or an ended process
   belongs in a step of the reaper, and never on top of a call of another process.
   These are the deepest stacks measured in debug on QEMU. They are measured paths
-  and no upper bounds. A timer interrupt adds 472 bytes at any depth.
+  and no upper bounds. A timer interrupt adds 472 bytes at any depth. They are from before
+  the checker of the lock order. By the frame sizes in the disassembly, it adds 16 bytes to the
+  timer and at most 480 to a path that ends in a lock.
 
   | Path | Bytes |
   | --- | --- |
@@ -632,7 +634,7 @@ These notes cover the implementation through 0.7.0. The
   if this CPU frees the pages of a memory object while it holds the object lock. Only a debug
   build has this check, because only the lock checker knows who holds a lock. `hooks::arm` drops
   the old hook after it releases its own lock, because that frees heap memory.
-- `smp-lock` boots eight times and sends the number of a step each time. The first step
+- `smp-lock` boots nine times and sends the number of a step each time. The first step
   does what is allowed, and enters every interrupt handler that returns. Each of the others
   makes one mistake with a lock, and a debug kernel has to panic with the names. The same mistakes do
   no harm in a release kernel, which has no checker, so there the case expects the boot to go on.
