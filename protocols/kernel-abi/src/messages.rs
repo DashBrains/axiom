@@ -166,6 +166,87 @@ impl HandleInfo {
     }
 }
 
+/// Arguments passed to `channel_call`. All addresses are in the caller.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CallRequest {
+    pub request_bytes: u64,
+    pub request_handles: u64,
+    pub reply_bytes: u64,
+    pub reply_handles: u64,
+    pub info: u64,
+    pub request_length: u32,
+    pub request_count: u32,
+    pub reply_capacity: u32,
+    pub reply_count: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+impl CallRequest {
+    pub const SIZE: usize = 64;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let [a, b] = split(self.request_bytes);
+        let [c, d] = split(self.request_handles);
+        let [e, f] = split(self.reply_bytes);
+        let [g, h] = split(self.reply_handles);
+        let [i, j] = split(self.info);
+        encode([
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            i,
+            j,
+            self.request_length,
+            self.request_count,
+            self.reply_capacity,
+            self.reply_count,
+            self.flags,
+            self.reserved,
+        ])
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        let [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            i,
+            j,
+            request_length,
+            request_count,
+            reply_capacity,
+            reply_count,
+            flags,
+            reserved,
+        ] = decode(bytes);
+        Self {
+            request_bytes: join(a, b),
+            request_handles: join(c, d),
+            reply_bytes: join(e, f),
+            reply_handles: join(g, h),
+            info: join(i, j),
+            request_length,
+            request_count,
+            reply_capacity,
+            reply_count,
+            flags,
+            reserved,
+        }
+    }
+}
+
 fn split(value: u64) -> [u32; 2] {
     let (low, high) = crate::channel::split(value);
     [low, high]
@@ -194,6 +275,7 @@ fn decode<const WORDS: usize, const BYTES: usize>(bytes: &[u8; BYTES]) -> [u32; 
 }
 
 const _: () = {
+    assert!(size_of::<CallRequest>() == CallRequest::SIZE);
     assert!(size_of::<ChannelPair>() == ChannelPair::SIZE);
     assert!(size_of::<HandleTransfer>() == HandleTransfer::SIZE);
     assert!(size_of::<ReceivedHandle>() == ReceivedHandle::SIZE);
@@ -206,6 +288,32 @@ mod tests {
     use core::mem::offset_of;
 
     use super::*;
+
+    #[test]
+    fn call_request_layout_is_fixed() {
+        assert_eq!(size_of::<CallRequest>(), CallRequest::SIZE);
+        assert_eq!(
+            [
+                offset_of!(CallRequest, request_bytes),
+                offset_of!(CallRequest, request_handles),
+                offset_of!(CallRequest, reply_bytes),
+                offset_of!(CallRequest, reply_handles),
+                offset_of!(CallRequest, info),
+                offset_of!(CallRequest, request_length),
+                offset_of!(CallRequest, request_count),
+                offset_of!(CallRequest, reply_capacity),
+                offset_of!(CallRequest, reply_count),
+                offset_of!(CallRequest, flags),
+                offset_of!(CallRequest, reserved),
+            ],
+            [0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60]
+        );
+        let bytes = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let request = CallRequest::decode(&bytes);
+        assert_eq!(request.reply_handles, 0x1f1e_1d1c_1b1a_1918);
+        assert_eq!(request.reply_count, 0x3736_3534);
+        assert_eq!(request.encode(), bytes);
+    }
 
     #[test]
     fn record_field_offsets_are_fixed() {

@@ -333,8 +333,7 @@ fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Resul
 
 /// How many more handles fit in `handles`.
 pub(super) fn free_slots(handles: &ProcessHandles) -> usize {
-    let stats = handles.stats();
-    stats.capacity - stats.in_use - stats.retired
+    handles.free_slots()
 }
 
 /// Writes the raw values of `handles` to the caller's handle buffer.
@@ -556,7 +555,7 @@ impl Watch {
     fn queue(self) -> ObjectId {
         match self.interest {
             Interest::Message => self.end,
-            Interest::Room | Interest::ReaderLoss => self.peer,
+            Interest::Room | Interest::ReaderLoss | Interest::CallPeer => self.peer,
         }
     }
 
@@ -572,6 +571,7 @@ impl Watch {
             }
             Interest::Room => peer.has_room(),
             Interest::ReaderLoss => !peer.has_reader(),
+            Interest::CallPeer => !peer.has_reader() || !peer.has_writer(),
         }
     }
 }

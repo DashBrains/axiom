@@ -3,8 +3,8 @@
 //!
 //! The scheduler records the running process here on every switch. Syscalls
 //! run on the thread's own kernel stack and are never preempted (S1).
-//! `read`, `sleep`, `wait`, `receive`, `wait_any`, and `channel_wait` can
-//! block. A call with a buffer can also wait for an absent page. A
+//! `read`, `sleep`, `wait`, `receive`, `wait_any`, `channel_wait`, and
+//! `channel_call` can block. A call with a buffer can also wait for an absent page. A
 //! thread releases its locks before it waits or gives up the CPU (S2).
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -23,14 +23,22 @@ mod fs;
 mod handles;
 mod ipc;
 mod memory;
+mod message_call;
 mod messages;
 mod net;
 mod process;
 mod user_memory;
 
 /// Closes a handle as another thread of `process` would (the copy tests).
-#[cfg(feature = "test-user-copy")]
+#[cfg(any(feature = "test-user-copy", feature = "test-msg-call"))]
 pub(crate) use handles::close as close_handle;
+
+/// Sends as a second thread of the specified caller in a guest fixture.
+#[cfg(feature = "test-msg-call")]
+pub(crate) fn send_as(process: ObjectId, args: [u64; 5]) -> Result<u64, AxiomError> {
+    let [end, bytes, len, grants, count] = args;
+    messages::send(process, end, bytes, len, grants, count)
+}
 
 /// The running process (raw `ObjectId`; 0 = none).
 static CURRENT_PROCESS: AtomicU32 = AtomicU32::new(0);
@@ -126,6 +134,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ax
         syscall::CHANNEL_SEND => messages::send(process, arg0, arg1, arg2, arg3, arg4),
         syscall::CHANNEL_RECEIVE => messages::receive(process, args),
         syscall::HANDLE_INFO => messages::handle_info(process, arg0, arg1),
+        syscall::CHANNEL_CALL => message_call::call(process, [arg0, arg1, arg2]),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

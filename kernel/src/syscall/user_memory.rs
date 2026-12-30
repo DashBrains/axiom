@@ -176,6 +176,12 @@ pub(super) struct UserMemory {
     page_absent: Cell<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum Presence {
+    Required,
+    Deferred,
+}
+
 impl UserMemory {
     /// Checks that `buffer` lies in the user window and that each of its
     /// pages is mapped with the access its direction needs. An absent page
@@ -192,6 +198,21 @@ impl UserMemory {
         arena: &ObjectArena,
         buffer: &UserBuffer<D>,
     ) -> Result<CheckedBuffer<'_, D>, AxiomError> {
+        self.check_pages(arena, (buffer, Presence::Required))?;
+
+        Ok(CheckedBuffer {
+            memory: self,
+            pointer: buffer.pointer,
+            length: buffer.len(),
+            direction: PhantomData,
+        })
+    }
+
+    fn check_pages<D: Direction>(
+        &self,
+        arena: &ObjectArena,
+        (buffer, presence): (&UserBuffer<D>, Presence),
+    ) -> Result<(), AxiomError> {
         let end = user::range(buffer.pointer, buffer.length)?;
         let space = arena.get(self.space).map_err(arena_error)?;
         let mappings = space.as_address_space()?.mappings();
@@ -208,18 +229,39 @@ impl UserMemory {
             let leaf = memory::user_leaf(self.address(virt))
                 .filter(|leaf| D::permits(leaf.access))
                 .ok_or(AxiomError::InvalidArgument)?;
-            if !leaf.is_present {
+            if !leaf.is_present && matches!(presence, Presence::Required) {
                 self.page_absent.set(true);
             }
             virt += user::PAGE_SIZE;
         }
 
-        Ok(CheckedBuffer {
-            memory: self,
-            pointer: buffer.pointer,
-            length: buffer.len(),
-            direction: PhantomData,
-        })
+        Ok(())
+    }
+
+    /// Reads the routing prefix even when later pages of a message are absent.
+    pub(super) fn read_prefix(
+        &self,
+        arena: &ObjectArena,
+        buffer: &UserBuffer<Read>,
+    ) -> Result<[u8; 2], Stop> {
+        let prefix = UserBuffer::<Read>::new(buffer.pointer, 2)?;
+        let absent = self.page_absent.replace(false);
+        let checked = self.check(arena, &prefix)?;
+        let ready = self.ready();
+        self.page_absent.set(absent);
+        let mut bytes = [0; 2];
+        checked.read_part(&ready?, (0, &mut bytes));
+        Ok(bytes)
+    }
+
+    /// Validates a future output. Absent pages can wait until delivery.
+    /// An unfinished mapping change still needs to finish in this round.
+    pub(super) fn validate_deferred(
+        &self,
+        arena: &ObjectArena,
+        buffer: &UserBuffer<Write>,
+    ) -> Result<(), AxiomError> {
+        self.check_pages(arena, (buffer, Presence::Deferred))
     }
 
     /// Permission to copy, if every page of the buffers checked so far is
@@ -280,6 +322,21 @@ impl<D: Direction> CheckedBuffer<'_, D> {
 }
 
 impl CheckedBuffer<'_, Read> {
+    /// Reads one part of the checked buffer.
+    pub(super) fn read_part(
+        &self,
+        _present: &PagesPresent<'_>,
+        (offset, output): (usize, &mut [u8]),
+    ) {
+        assert!(
+            offset <= self.length && output.len() <= self.length - offset,
+            "validated syscall input part is out of range"
+        );
+        if memory::read_user(self.memory.address(self.pointer + offset as u64), output).is_none() {
+            page_left();
+        }
+    }
+
     /// Fills the front of `destination` with the whole buffer and returns the
     /// filled part.
     ///

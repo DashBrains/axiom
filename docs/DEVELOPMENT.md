@@ -316,10 +316,16 @@ These notes cover the implementation through 0.7.0. The
   256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
   A resumed syscall does no release work for a different process.
   Fault cleanup runs on the kernel thread or at a fresh syscall entry.
-  The debug stack watermark measured 7,808 bytes for `channel_send`
-  with 8,192 payload bytes, eight grants, and a queue to release.
-  The same probe measured 6,200 bytes for `channel_receive` and 6,344
-  for `channel_create`. The send copies payload bytes into heap memory.
+  A debug stack probe measured 7,808 bytes for `channel_send` with 8,192
+  payload bytes, eight grants, and a queue to release. The deepest
+  measured send used 7,960 bytes to discard a reply and close the written
+  FAT32 file it carried. The repeated measurement used 7,944 bytes.
+  A `channel_call` that moves a reader and drops a queue holding a written
+  FAT32 file measured 8,376 bytes initially and 8,552 bytes in the repeated
+  probe. Failed delivery closing a written file measured 8,360 bytes in
+  the repeated probe. Earlier probes measured 6,200 bytes for
+  `channel_receive` and 6,344 for `channel_create`. Message payloads use
+  heap memory.
 - A new system call with a buffer goes through `syscall::user_memory`. Name
   each buffer once as a `UserBuffer`, then do the checks, the copy, and the
   effect in one `complete` round. The closure can run several times, so it
@@ -498,6 +504,11 @@ These notes cover the implementation through 0.7.0. The
   order, queue limits, and allocation failures. Compare both resource
   counts and heap use after each group. A new endpoint can lose its reader
   and drain a full queue while a writer keeps it alive.
+- `msg-call` drives requests, reply matching, reservations, deadlines,
+  and teardown through ring 3. Its clock hook sets the arrival tick for
+  the exact deadline cases. Its ID hook advances the next ID to 0xFFFF
+  to test wraparound with an abandoned ID. The page and handle hooks use
+  the same kernel paths that supply pages and withdraw handles.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live
