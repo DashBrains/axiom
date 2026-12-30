@@ -77,7 +77,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - With ports from 48701 up, `device-reset` (39 checks), `boot`, `shell`, `userland`,
   `block`, `net`, `apic`, `memory`, and `framebuffer-boot` passed in debug, and
   `device-reset` and `boot` in release. The ARM64 `boot` case passed.
-- The other cases and hosted CI were not run.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
 
