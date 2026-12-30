@@ -230,8 +230,10 @@ kernel internals.
    ACPI tables from firmware RAM, masks the legacy PIC, drains inherited
    interrupts, and loads the final IDT. The I/O APIC routes COM1. The local
    APIC timer starts after calibration against the ACPI power-management timer
-   or PIT channel 2. The kernel then scans PCI, binds available VirtIO devices,
-   reads CMOS, probes for RDRAND, and attempts the FAT32 mount at `/disk`.
+   or PIT channel 2. The kernel then records every PCI function in the device
+   registry, with its owner, its settings, and the lengths of its BARs. It binds
+   available VirtIO devices, reads CMOS, probes for RDRAND, and attempts the
+   FAT32 mount at `/disk`.
 3. In normal images, the kernel shell starts `wcd` and starts `netd` if a
    network device handle is available. It retains one connect endpoint for
    each service. Programs launched by the shell receive the console and base
@@ -280,7 +282,7 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
 | `process/` | Processes, program loading, and boot services. |
 | `console/` | Serial console, recovery shell, and ownership of the boot and panic display. |
 | `filesystem/` | Glue for the RAM root, FAT32 mount, and disk sync. |
-| `devices/` | PCI, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
+| `devices/` | The registry of PCI functions and their owners, function-level resets, MMIO, DMA, message interrupt setup, driver binding, wall clock, and entropy. |
 | `tests/` | Feature-gated QEMU tests. |
 
 - Use `kernel/src/<subsystem>/mod.rs` for kernel subsystems. Only `main.rs`
@@ -302,8 +304,11 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   own parser, journal reader, and model.
   `tools/mkext4/` generates ext4 test images on the host.
   `system/process/` owns `elf-check` and `initramfs`.
-  `system/device-manager/pci` owns PCI enumeration and the validation and
-  programming of message capabilities. The x86-64 adapter binds and counts
+  `system/device-manager/pci` owns PCI enumeration, the measurement of BARs,
+  the validation and programming of message capabilities, the steps of a
+  confirmed reset, and the checks before a function, its registers, or its
+  ports are given out. No program can get a device yet
+  ([ADR 0060](adr/0060-device-access-from-user-space.md)). The x86-64 adapter binds and counts
   message vectors. `drivers/` owns the VirtIO libraries and
   `drivers/display/boot-text` owns the host-tested renderer. The x86-64 adapter
   owns the framebuffer mapping and volatile writes.

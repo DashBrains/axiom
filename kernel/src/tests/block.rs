@@ -65,8 +65,7 @@ pub(super) fn run() {
 }
 
 fn binding(c: &mut Checks) {
-    let (functions, count) = devices::functions();
-    let functions: alloc::vec::Vec<_> = functions.iter().take(count).flatten().copied().collect();
+    let functions: alloc::vec::Vec<_> = devices::functions().collect();
     let ahci = functions
         .iter()
         .find(|f| (f.class, f.subclass) == (0x01, 0x06))

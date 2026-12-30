@@ -61,12 +61,8 @@ mod messages {
     const OTHER_CAUSE: u32 = 1 << 24;
 
     fn fixture(vendor: u16, device: u16, bytes: usize) -> (pci::Function, MmioRegion) {
-        let (functions, _) = devices::functions();
-        let function = functions
-            .iter()
-            .flatten()
+        let function = devices::functions()
             .find(|function| function.vendor_id == vendor && function.device_id == device)
-            .copied()
             .expect("PCI interrupt test device is present");
         let registers = messages::map_test_registers(function, bytes)
             .expect("PCI interrupt test register mapping");

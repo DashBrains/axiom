@@ -132,6 +132,16 @@ masking, pending bits, and a message that arrives after the source is
 disabled. `cargo test -p pci` checks malformed capabilities and the order of
 the configuration and table accesses.
 
+### Device reset case
+
+Run `tools/test-serial.sh device-reset` to reset two disks that no driver owns.
+The runner puts each one behind a `pcie-root-port`, because QEMU's
+`virtio-blk-pci` has a function-level reset only there. The second disk has
+`disable-legacy=off`, which gives it an I/O BAR. The other cases keep their
+machine, and the kernel still binds the first modern disk on bus 0. A hook hides
+the confirmation of one reset. `cargo test -p pci` runs the same steps against a
+made-up device and clock, and holds the tests of every check.
+
 ### ARM64 boot cases
 
 ```sh

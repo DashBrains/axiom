@@ -124,6 +124,7 @@ readonly x86_session_table=(
     'spawn|self|batch|-|fat|-|user-space spawn/wait from ring 3: grants, refusals, crashes, and kills leak nothing'
     'userland|self|userland|-|fat|-|usermode sh and its utilities, exit back to the kernel shell, a second session'
     'block|self|batch|-|fixture|-|the VirtIO block device: reads, write/flush/reread, refusals, errors, recovery'
+    'device-reset|self|batch|-|fat|-|two disks behind root ports that no driver owns: owners, checks, resets, and a failed one'
     'fat|self|batch|-|fat|-|the read-only FAT32 volume at /disk from ring 3, with counts at baseline'
     'disk|self|disk|-|fat|-|ls, cat, and stat on the FAT32 volume through sh, and the host listing it'
     'fat-write|self|batch|-|fat-full|-|boot 1: a nearly-full writable FAT32 volume from ring 3, left unsynced'
@@ -355,6 +356,27 @@ drive_guest() {
     esac
 }
 
+# Puts two empty disks behind root ports, where QEMU gives them a
+# function-level reset. The second one also has an I/O BAR. Sets
+# `device_args`.
+attach_port_disks() {
+    local number legacy disk
+    for number in 1 2; do
+        disk="target/test-port-disk-$number.img"
+        rm -f "$disk"
+        dd if=/dev/zero of="$disk" bs=1024 count=1024 2>/dev/null
+        legacy=on
+        if ((number == 2)); then
+            legacy=off
+        fi
+        device_args+=(
+            -device "pcie-root-port,id=port$number,chassis=$number,slot=$number"
+            -drive "if=none,id=spare$number,format=raw,file=$disk"
+            -device "virtio-blk-pci,drive=spare$number,bus=port$number,serial=axiom-port$number,disable-legacy=$legacy"
+        )
+    done
+}
+
 # Captures one complete frame. The status reply follows the dump and lets the
 # decoder open a finished file even when QEMU takes time to draw the screen.
 capture_screen() {
@@ -470,6 +492,8 @@ run_qemu() {
     local device_args=()
     if [[ "$session" == apic ]]; then
         device_args=(-nic none -device edu -device e1000e)
+    elif [[ "$session" == device-reset ]]; then
+        attach_port_disks
     fi
     if [[ "$session_cpu" != - ]]; then
         cpu_args=(-cpu "$session_cpu")
@@ -987,6 +1011,9 @@ check_case() {
     case "$session" in
         boot)
             expect_status "$status_success"
+            if [[ "$arch" == x86_64 ]]; then
+                expect_lines '^Axiom: devices: no IOMMU in use$' 1
+            fi
             ;;
         apic)
             expect_status "$status_success"
@@ -1685,6 +1712,11 @@ check_case() {
             expect_lines '^block: .* ok$' 46
             expect_lines '^test block: 46 checks passed, [0-9]+ requests, device healthy$' 1
             expect_lines '^Axiom: block: virtio-blk at [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], 2048 sectors, id "axiom-data", writable, flush, queue 64, 1 requests$' 1
+            ;;
+        device-reset)
+            expect_status "$status_success"
+            expect_lines '^device-reset: .* ok$' 35
+            expect_lines '^test device-reset: 35 checks passed$' 1
             ;;
         spawn)
             expect_status "$status_success"

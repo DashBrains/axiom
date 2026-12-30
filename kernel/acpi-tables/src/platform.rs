@@ -1,14 +1,21 @@
+use core::ops::Range;
+
 use crate::table::{Error, SdtHeader, SdtLayout, field};
 
 const MIN_FADT_BYTES: usize = 116;
 const HARDWARE_REDUCED_ACPI: u32 = 1 << 20;
 const MIN_MCFG_BYTES: usize = 44;
 const MAX_MCFG_ALLOCATIONS: usize = 16;
+const BUS_BYTES: u64 = 1 << 20;
+const PORTS_END: u32 = 0x1_0000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Fadt {
     /// The usable PM timer I/O port, if the table describes one.
     pub pm_timer_port: Option<u16>,
+    /// The I/O ports that the firmware keeps for itself. An odd block is an
+    /// error here and leaves the timer alone.
+    pub port_blocks: Result<PortBlocks, Error>,
 }
 
 impl Fadt {
@@ -38,8 +45,117 @@ impl Fadt {
             extended_timer_port(bytes).or_else(|| legacy_timer_port(bytes))
         };
 
-        Ok(Self { pm_timer_port })
+        Ok(Self {
+            pm_timer_port,
+            port_blocks: PortBlocks::read(bytes),
+        })
     }
+}
+
+/// The offsets of a register block in the FADT.
+struct BlockFields {
+    /// 32-bit port number.
+    legacy: usize,
+    /// 8-bit length in bytes.
+    length: usize,
+    /// Extended address of 12 bytes, which a short table does not have.
+    extended: usize,
+}
+
+/// Power management event and control blocks, the timer, and the two blocks
+/// for general events.
+const BLOCKS: [BlockFields; 8] = [
+    BlockFields::new(56, 88, 148),
+    BlockFields::new(60, 88, 160),
+    BlockFields::new(64, 89, 172),
+    BlockFields::new(68, 89, 184),
+    BlockFields::new(72, 90, 196),
+    BlockFields::new(76, 91, 208),
+    BlockFields::new(80, 92, 220),
+    BlockFields::new(84, 93, 232),
+];
+const SYSTEM_COMMAND: usize = 48;
+/// The reset register, and the control and status registers for sleep.
+const SINGLE_REGISTERS: [usize; 3] = [116, 244, 256];
+const MAX_PORT_BLOCKS: usize = 2 * BLOCKS.len() + SINGLE_REGISTERS.len() + 1;
+
+impl BlockFields {
+    const fn new(legacy: usize, length: usize, extended: usize) -> Self {
+        Self {
+            legacy,
+            length,
+            extended,
+        }
+    }
+}
+
+/// The I/O ports named by the FADT: power management, general events, the
+/// system command, the reset, and sleep. Where a block has an old and an
+/// extended address, both count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortBlocks {
+    blocks: [Option<(u32, u32)>; MAX_PORT_BLOCKS],
+}
+
+impl PortBlocks {
+    fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let mut found = Self {
+            blocks: [None; MAX_PORT_BLOCKS],
+        };
+        let mut slots = found.blocks.iter_mut();
+        let mut add = |block: Option<(u32, u32)>| {
+            if let (Some(block), Some(slot)) = (block, slots.next()) {
+                *slot = Some(block);
+            }
+        };
+
+        let command = u32::from_le_bytes(field(bytes, SYSTEM_COMMAND)?);
+        add(port_block(u64::from(command), 1)?);
+        for block in &BLOCKS {
+            let legacy = u32::from_le_bytes(field(bytes, block.legacy)?);
+            let [length] = field(bytes, block.length)?;
+            add(port_block(u64::from(legacy), u32::from(length))?);
+            add(extended_block(bytes, block.extended, u32::from(length))?);
+        }
+        for offset in SINGLE_REGISTERS {
+            add(extended_block(bytes, offset, 1)?);
+        }
+
+        Ok(found)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Range<u32>> + '_ {
+        self.blocks.iter().flatten().map(|&(start, end)| start..end)
+    }
+}
+
+/// A generic address with at least `minimum` bytes. `None` if the table ends
+/// before it, if it is empty, or if it is not in I/O space.
+fn extended_block(bytes: &[u8], offset: usize, minimum: u32) -> Result<Option<(u32, u32)>, Error> {
+    if bytes.len() <= offset {
+        return Ok(None);
+    }
+    let [space, bits, _, _, address @ ..] = field::<12>(bytes, offset)?;
+    if space != 1 {
+        return Ok(None);
+    }
+    port_block(
+        u64::from_le_bytes(address),
+        minimum.max(u32::from(bits).div_ceil(8)),
+    )
+}
+
+/// Start and end of a block. Address 0 means that there is none.
+fn port_block(address: u64, length: u32) -> Result<Option<(u32, u32)>, Error> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let start = u32::try_from(address).map_err(|_| Error::FadtPortBlock(address))?;
+    let end = start
+        .checked_add(length)
+        .filter(|&end| length != 0 && end <= PORTS_END)
+        .ok_or(Error::FadtPortBlock(address))?;
+    Ok(Some((start, end)))
 }
 
 fn extended_timer_port(bytes: &[u8]) -> Option<u16> {
@@ -71,6 +187,28 @@ pub struct McfgAllocation {
     pub segment: u16,
     pub first_bus: u8,
     pub last_bus: u8,
+}
+
+impl McfgAllocation {
+    /// The memory in which the registers of these buses appear.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a base that is 0 or not aligned to the space of one bus, and an
+    /// overflow. The real place is not known then.
+    pub fn range(&self) -> Result<Range<u64>, Error> {
+        if self.base == 0 || !self.base.is_multiple_of(BUS_BYTES) {
+            return Err(Error::McfgBase(self.base));
+        }
+        let start = u64::from(self.first_bus) * BUS_BYTES;
+        let end = (u64::from(self.last_bus) + 1) * BUS_BYTES;
+        let address = |offset| {
+            self.base
+                .checked_add(offset)
+                .ok_or(Error::McfgAddressOverflow)
+        };
+        Ok(address(start)?..address(end)?)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -116,7 +254,7 @@ impl Mcfg {
             if allocation.first_bus > allocation.last_bus {
                 return Err(Error::McfgBusOrder);
             }
-            let bytes_through_last_bus = (u64::from(allocation.last_bus) + 1) << 20;
+            let bytes_through_last_bus = (u64::from(allocation.last_bus) + 1) * BUS_BYTES;
             if allocation
                 .base
                 .checked_add(bytes_through_last_bus)

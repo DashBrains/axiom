@@ -3,9 +3,9 @@
 use core::fmt;
 
 use crate::{
-    Address, BAR_COUNT, Bar, BarError, CAPABILITIES_POINTER, COMMAND, COMMAND_BUS_MASTER,
+    Address, BAR_COUNT, Bar, BarError, Bars, CAPABILITIES_POINTER, COMMAND, COMMAND_BUS_MASTER,
     COMMAND_INTX_DISABLE, COMMAND_MEMORY, ConfigSpace, Function, Register, STATUS_CAPABILITIES,
-    bar, command, low_byte, read8, read16, set_command,
+    command, low_byte, read8, read16, set_command,
 };
 
 const CAP_MSI: u8 = 0x05;
@@ -127,7 +127,10 @@ impl MessageCapabilities {
 
     /// Walks the complete list before returning any programmable capability.
     /// Other capabilities are validated as headers only.
-    fn read(config: &mut impl ConfigSpace, address: Address) -> Result<Self, MessageError> {
+    pub(crate) fn read(
+        config: &mut impl ConfigSpace,
+        address: Address,
+    ) -> Result<Self, MessageError> {
         let mut found = Self {
             msi: None,
             msix: None,
@@ -369,20 +372,18 @@ pub struct Msix {
 }
 
 impl Msix {
-    /// Sizes the named BARs of a quiet device and checks both physical ranges.
+    /// Checks both physical ranges against the measured BARs of the function.
     ///
     /// # Errors
     ///
     /// Rejects bad BARs or ranges that overlap, including across different BARs.
-    pub fn layout(&self, config: &mut impl ConfigSpace) -> Result<MsixLayout, MessageError> {
-        let region = |config: &mut _, field, bytes| {
+    pub fn layout(&self, bars: &Bars) -> Result<MsixLayout, MessageError> {
+        let region = |field, bytes| {
             let index = low_byte(field & 7);
             if index >= BAR_COUNT {
                 return Err(MessageError::InvalidBarRegion);
             }
-            let Bar::Memory { base, size, .. } =
-                bar(config, self.location.address, index).map_err(MessageError::Bar)?
-            else {
+            let Bar::Memory { base, size, .. } = bars.get(index).map_err(MessageError::Bar)? else {
                 return Err(MessageError::InvalidBarRegion);
             };
 
@@ -396,14 +397,39 @@ impl Msix {
             })
         };
 
-        let table = region(config, self.table, self.entries * MSIX_ENTRY_BYTES)?;
-        let pending = region(config, self.pending, self.entries.div_ceil(64) * 8)?;
+        let table = region(self.table, self.entries * MSIX_ENTRY_BYTES)?;
+        let pending = region(self.pending, self.entries.div_ceil(64) * 8)?;
         let table_end = table.physical + table.bytes as u64;
         let pending_end = pending.physical + pending.bytes as u64;
         if table.physical < pending_end && pending.physical < table_end {
             return Err(MessageError::OverlappingMsixRegions);
         }
         Ok(MsixLayout { table, pending })
+    }
+
+    /// The BAR that holds the table.
+    pub(crate) fn table_bar(&self) -> u8 {
+        low_byte(self.table & 7)
+    }
+
+    /// Turns the function's messages on with all of them masked, a state that
+    /// only a reset ends by itself.
+    pub(crate) fn enable_masked(&self, config: &mut impl ConfigSpace) {
+        self.location
+            .update(config, |bits| bits | MSIX_ENABLE | MSIX_FUNCTION_MASK);
+    }
+
+    pub(crate) fn is_enabled_masked(&self, config: &mut impl ConfigSpace) -> bool {
+        let both = MSIX_ENABLE | MSIX_FUNCTION_MASK;
+        self.control(config) & both == both
+    }
+
+    pub(crate) fn is_enabled(&self, config: &mut impl ConfigSpace) -> bool {
+        self.control(config) & MSIX_ENABLE != 0
+    }
+
+    fn control(&self, config: &mut impl ConfigSpace) -> u16 {
+        read16(config, self.location.address, self.location.pointer + 2)
     }
 
     /// Programs entry zero on a quiet endpoint, after masking every entry.

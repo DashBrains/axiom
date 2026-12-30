@@ -33,7 +33,7 @@ use x86_64::instructions::tables::lidt;
 use x86_64::structures::DescriptorTablePointer;
 
 pub(crate) use calibration::TICK_HZ;
-pub(crate) use interrupts::start_interrupts;
+pub(crate) use interrupts::{firmware_ranges, start_interrupts};
 pub(crate) use vector::SaveArea;
 
 /// Installs the GDT/TSS and the IDT (exceptions and IRQ vectors), with

@@ -1,10 +1,16 @@
-//! PCI discovery: bounded enumeration, BAR decoding, and capability walking
+//! PCI discovery, the checks before a function is given out, and its reset,
 //! over a [`ConfigSpace`] that the platform provides (the kernel uses x86
 //! configuration mechanism #1).
 //!
+//! - [`enumerate`] finds the functions, and [`Survey`] keeps what is known of
+//!   one of them from the boot.
+//! - [`check_group`], [`check_pages`] and [`check_ports`] decide from surveys
+//!   alone, so an answer does not change when a device does.
+//! - [`Reset`] is a function-level reset in steps that never wait.
+//!
 //! Everything a device reports is untrusted:
-//! - enumeration visits at most 256 buses × 32 devices × 8 functions and
-//!   stops at the caller's buffer;
+//! - enumeration visits at most 256 buses × 32 devices × 8 functions. It stops
+//!   at the caller's buffer and says so;
 //! - BAR sizes come from the standard write-ones probe, done with decoding
 //!   disabled and the original values restored;
 //! - capability lists are followed for at most [`MAX_CAPABILITIES`] entries,
@@ -14,17 +20,27 @@
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+mod checks;
 mod message;
+mod reset;
+mod survey;
 
 use core::fmt;
+use core::ops::Range;
 
+pub use checks::{
+    GroupRefusal, PageRefusal, PageRequest, Platform, PortRefusal, check_group, check_pages,
+    check_ports,
+};
 pub use message::{
     BarRegion, Mask, Message, MessageCapabilities, MessageError, Msi, Msix, MsixLayout, MsixSetup,
     MsixTable,
 };
+pub use reset::{Progress, Reset, ResetError, TICKS_PER_SECOND};
+pub use survey::{Bars, Settings, Survey};
 
 /// Location of one PCI function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Address {
     pub bus: u8,
     /// 0–31.
@@ -99,7 +115,7 @@ pub const MAX_CAPABILITIES: usize = 48;
 pub const BAR_COUNT: u8 = 6;
 
 /// One present function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Function {
     pub address: Address,
     pub vendor_id: u16,
@@ -110,6 +126,9 @@ pub struct Function {
     /// The header layout (0 = endpoint, 1 = PCI-to-PCI bridge), without the
     /// multi-function bit.
     pub header_type: u8,
+    /// The multi-function bit of function 0 of this device number, so every
+    /// function of the device carries the same value.
+    pub multi_function: bool,
 }
 
 /// The lowest byte of `value`.
@@ -154,45 +173,56 @@ fn probe(config: &mut impl ConfigSpace, address: Address) -> Option<Function> {
         subclass: low_byte(class >> 16),
         prog_if: low_byte(class >> 8),
         header_type: low_byte(header >> 16) & 0x7f,
+        multi_function: header & (0x80 << 16) != 0,
     })
 }
 
-fn is_multifunction(config: &mut impl ConfigSpace, address: Address) -> bool {
-    config.read32(address.register(HEADER_TYPE)) & (0x80 << 16) != 0
+/// What a scan of the bus found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// How many functions it wrote to the buffer.
+    pub found: usize,
+    /// There was a function that did not fit. Nobody knows then which
+    /// functions share a device number or a page with those in the buffer.
+    pub cut: bool,
 }
 
-/// Fills `out` with every present function, in bus/device/function order,
-/// and returns how many it found (at most `out.len()`).
-pub fn enumerate(config: &mut impl ConfigSpace, out: &mut [Function]) -> usize {
+/// Fills `out` with every present function, in bus/device/function order.
+pub fn enumerate(config: &mut impl ConfigSpace, out: &mut [Function]) -> Scan {
     let mut found = 0;
 
     for bus in 0..=u8::MAX {
         for device in 0..32 {
+            let mut multi_function = false;
             for number in 0..8 {
                 let Some(address) = Address::new(bus, device, number) else {
                     continue;
                 };
-                let Some(function) = probe(config, address) else {
+                let Some(mut function) = probe(config, address) else {
                     if number == 0 {
                         break;
                     }
                     continue;
                 };
+                if number == 0 {
+                    multi_function = function.multi_function;
+                }
+                function.multi_function = multi_function;
 
                 let Some(slot) = out.get_mut(found) else {
-                    return found;
+                    return Scan { found, cut: true };
                 };
                 *slot = function;
                 found += 1;
 
-                if number == 0 && !is_multifunction(config, address) {
+                if !multi_function {
                     break;
                 }
             }
         }
     }
 
-    found
+    Scan { found, cut: false }
 }
 
 /// The command register.
@@ -223,15 +253,39 @@ pub enum Bar {
     },
 }
 
+impl Bar {
+    /// The memory it answers to. `None` for I/O, and for a BAR to which the
+    /// firmware gave no address.
+    pub fn memory(&self) -> Option<Range<u64>> {
+        match *self {
+            Self::Memory { base, size, .. } if base != 0 => Some(base..base.checked_add(size)?),
+            Self::Memory { .. } | Self::Io { .. } | Self::None => None,
+        }
+    }
+
+    /// The ports it answers to, in the same way.
+    pub fn ports(&self) -> Option<Range<u32>> {
+        match *self {
+            Self::Io { base, size } if base != 0 => Some(base..base.checked_add(size)?),
+            Self::Io { .. } | Self::Memory { .. } | Self::None => None,
+        }
+    }
+}
+
 /// Why a BAR could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarError {
-    /// Index 6 or more, or a 64-bit BAR starting in slot 5.
+    /// Index 6 or more, or a 64-bit BAR starting in the last slot.
     BadIndex,
     /// A memory BAR with a reserved type (1 or 3).
     ReservedType,
     /// The size probe returned an impossible mask, or base + size overflows.
     BadSize,
+    /// The header has a type whose BARs are not known.
+    UnknownHeader,
+    /// Measuring needs decoding off, and this function must not lose it or
+    /// did not turn it off.
+    NotMeasured,
 }
 
 impl fmt::Display for BarError {
@@ -240,72 +294,24 @@ impl fmt::Display for BarError {
             Self::BadIndex => f.write_str("no such BAR"),
             Self::ReservedType => f.write_str("BAR has a reserved memory type"),
             Self::BadSize => f.write_str("BAR size is impossible"),
+            Self::UnknownHeader => f.write_str("header type has unknown BARs"),
+            Self::NotMeasured => f.write_str("BAR cannot be measured"),
         }
     }
 }
 
 impl core::error::Error for BarError {}
 
-/// Decodes BAR `index` of a type-0 function, sizing it with decoding
-/// disabled and restoring the original values afterwards. The upper half of
-/// a 64-bit BAR is [`Bar::None`], and is not probed.
-///
-/// # Errors
-///
-/// Returns [`BarError`] if `index` is not a BAR (or a 64-bit BAR starts in
-/// the last slot), the BAR has a reserved memory type, or its probed size is
-/// not a power of two or runs past the end of the address space.
-pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result<Bar, BarError> {
-    if index >= BAR_COUNT {
-        return Err(BarError::BadIndex);
-    }
-    if is_upper_half(config, address, index) {
-        return Ok(Bar::None);
-    }
-
-    let saved_command = command(config, address);
-    set_command(
-        config,
-        address,
-        saved_command & !(COMMAND_IO | COMMAND_MEMORY),
-    );
-
-    let result = decode(config, address, index);
-
-    set_command(config, address, saved_command);
-    result
-}
-
-/// Whether BAR `index` is the upper dword of a 64-bit BAR. Walks the BARs
-/// from the first, because an upper half holds an address that can look like
-/// a BAR of any type. Reads only: nothing is probed or written.
-fn is_upper_half(config: &mut impl ConfigSpace, address: Address, index: u8) -> bool {
-    let mut slot = 0;
-    while slot < index {
-        let value = config.read32(address.register(BAR0 + slot * 4));
-        let is_memory = value & 1 == 0;
-        let is_64 = is_memory && (value >> 1) & 0x3 == 2;
-        if !is_64 {
-            slot += 1;
-            continue;
-        }
-
-        if slot + 1 == index {
-            return true;
-        }
-        slot += 2;
-    }
-    false
-}
-
-/// The standard sizing probe: writes all ones to the BAR dword at `register`,
-/// reads back which bits stuck, and restores `original`.
-fn probe_mask(config: &mut impl ConfigSpace, register: Register, original: u32) -> u32 {
-    config.write32(register, u32::MAX);
+/// The standard sizing probe: writes `ones` to the BAR dword at `register`,
+/// reads back which bits stuck, and restores the value from before. Returns
+/// that value and the bits.
+fn probe_mask(config: &mut impl ConfigSpace, register: Register, ones: u32) -> (u32, u32) {
+    let original = config.read32(register);
+    config.write32(register, ones);
     let mask = config.read32(register);
     config.write32(register, original);
 
-    mask
+    (original, mask)
 }
 
 /// A BAR dword as read and probed.
@@ -324,10 +330,16 @@ impl BarDword {
     }
 }
 
+/// Whether the BAR dword `value` begins a 64-bit BAR.
+fn is_wide(value: u32) -> bool {
+    value & 0b111 == 0b100
+}
+
+/// Decodes the BAR that starts in slot `index`. The caller has turned decoding
+/// off, and a 64-bit BAR has its upper half in the next slot.
 fn decode(config: &mut impl ConfigSpace, address: Address, index: u8) -> Result<Bar, BarError> {
     let register = address.register(BAR0 + index * 4);
-    let original = config.read32(register);
-    let mask = probe_mask(config, register, original);
+    let (original, mask) = probe_mask(config, register, u32::MAX);
     let low = BarDword {
         index,
         original,
@@ -380,13 +392,8 @@ fn decode_memory_64(
     address: Address,
     low: &BarDword,
 ) -> Result<Bar, BarError> {
-    if low.index + 1 >= BAR_COUNT {
-        return Err(BarError::BadIndex);
-    }
-
     let high_register = address.register(low.offset() + 4);
-    let high_original = config.read32(high_register);
-    let high_mask = probe_mask(config, high_register, high_original);
+    let (high_original, high_mask) = probe_mask(config, high_register, u32::MAX);
     let mask = (u64::from(high_mask) << 32) | u64::from(low.mask & !0xf);
     if mask == 0 {
         return Ok(Bar::None);

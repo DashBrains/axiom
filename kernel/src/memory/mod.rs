@@ -266,9 +266,9 @@ fn framebuffer_range(
     Ok(start..end)
 }
 
-#[cfg(feature = "test-memory")]
-pub(crate) fn framebuffer_start() -> Option<u64> {
-    Some(MEMORY.lock().as_ref()?.framebuffer.as_ref()?.start)
+/// The physical memory of the boot screen, if there is one.
+pub(crate) fn framebuffer() -> Option<Range<u64>> {
+    MEMORY.lock().as_ref()?.framebuffer.clone()
 }
 
 /// Current memory statistics.
@@ -341,7 +341,6 @@ pub(crate) fn translate(virt: u64) -> Option<u64> {
 }
 
 /// The bootloader memory map.
-#[cfg(any(feature = "test-memory", feature = "test-block"))]
 pub(crate) fn regions() -> Result<RegionMap, MemoryError> {
     let memory = MEMORY.lock();
     Ok(memory.as_ref().ok_or(MemoryError::NotInitialized)?.regions)

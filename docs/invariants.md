@@ -128,7 +128,7 @@ cited below.
   (`process::loader`, R2), prints the banner and memory summary, and calls
   `arch::start_interrupts`, which reads ACPI, takes over the controllers,
   calibrates the timer, and enables interrupts. Last come `devices::init`
-  (the PCI scan, the block and network devices, D4, the clock, and the
+  (the device registry, D9, the block and network devices, D4, the clock, and the
   entropy source), which needs ticks to bound its requests, then
   `objects::register_net_device` if there is a network device, and then `filesystem::mount_disk` (the
   FAT32 volume at `/disk`, V7). Nothing allocates before
@@ -170,9 +170,10 @@ cited below.
   change of a mapping holds `OBJECTS` for its record and takes `MEMORY` for its
   page tables (G4). Wakes and marks are set under `OBJECTS`, and the scheduler
   never takes `OBJECTS` itself (X3, S6). The device
-  locks come first in their own chain: `PCI` (configuration space), then
-  `MEMORY` (mapping BARs and DMA pages at probe time, and the MSI-X table and
-  pending bits during message setup). `BLOCK` (the driver) is taken alone,
+  locks come first in their own chain: `PCI` (the device registry and
+  configuration space), then `MEMORY` (mapping BARs at probe time, the MSI-X
+  table and pending bits during message setup, and the memory map for the
+  check of a page range). `BLOCK` (the driver) is taken alone,
   after the probe releases `PCI`, and requests take no other lock while it is
   held (D4); `NET` (the network driver, M19) is taken alone or after `OBJECTS`
   (D6). The boot services' `RUNNING` lock comes before `OBJECTS`
@@ -1211,9 +1212,9 @@ cases check these rules.
 ## Devices
 
 Established in M13 (ADR 0016) and extended in M19 and M24 (ADR 0022, ADR
-0028). The `pci`, `virtio-core`, `virtio-blk`, `virtio-net`, `cmos-rtc`,
-and `abi` host tests and the `block`, `shell`, `net`, and `clock` QEMU
-cases check these rules.
+0028), and by the device registry (ADR 0060). The `pci`, `virtio-core`,
+`virtio-blk`, `virtio-net`, `cmos-rtc`, and `abi` host tests and the `block`,
+`shell`, `net`, `clock`, and `device-reset` QEMU cases check these rules.
 
 - **D1 — Device memory is never RAM.** `memory::mmio::map` refuses an
   unaligned start, overflow, or any mapped page that overlaps `Usable`,
@@ -1229,6 +1230,7 @@ cases check these rules.
     named by its capabilities, and each device region must lie inside its BAR.
     MSI-X maps the table and pending bits only after verifying each physical
     range against its memory BAR and checking that the ranges do not overlap.
+    The registry keeps this mapping, so each function has at most one.
 - **D2 — DMA memory is driver-owned RAM, never the alias.**
   - A DMA page is a zeroed frame mapped into the DMA window; the driver gets
     that address and the physical one, never the physical-memory alias.
@@ -1239,7 +1241,11 @@ cases check these rules.
     heap.
 - **D3 — Device responses are untrusted.**
   - **PCI:** enumeration, BAR decoding, and capability walks are bounded and
-    validated (`pci`). Message setup rejects a loop, a duplicate capability,
+    validated (`pci`). The boot measures each BAR once, before a driver uses
+    it, and puts every register back. Decoding is off and interrupts are masked
+    meanwhile, so no write to the screen is lost. Drivers, checks, and resets
+    use these values and never probe a BAR again.
+    Message setup rejects a loop, a duplicate capability,
     or a message capability that crosses a config-space boundary or overlaps
     another listed header.
   - **Setup:** the drivers require `VIRTIO_F_VERSION_1`, power-of-two
@@ -1310,6 +1316,26 @@ cases check these rules.
   - It is all or nothing: bytes are gathered on the ring-0 stack and
     copied to the (checked, writable) user buffer only when every one
     was filled. At most 256 bytes per call.
+- **D9. Each PCI function has one owner (ADR 0060).**
+  - The registry (`devices/registry.rs`) has one entry for each function of the
+    boot scan. A driver of the kernel claims its function before it touches it,
+    and a second claim is `Busy`. The kernel keeps a function whose setup
+    failed.
+  - The function whose BAR holds the boot screen belongs to the kernel from the
+    start. If no measured BAR holds the screen, every display function does.
+  - The registry has room for 128 functions. If the scan finds more, the boot
+    log says so, and no function passes the check for being given out.
+  - The checks of groups, pages, and ports (`pci`) refuse whatever is not known:
+    a BAR of any function that could not be measured, or a firmware table that
+    is there and cannot be used.
+- **D10. A reset counts only if the device shows it (ADR 0060).**
+  - Before the reset the kernel writes the saved BARs and turns MSI-X on with
+    every entry masked, and reads both back. The reset is confirmed if both are
+    gone afterward. The command register and a time limit prove nothing.
+  - One step of a reset holds `PCI` and never waits. The kernel does not reset a
+    function that it owns.
+  - Checked by the `pci` host tests against a made-up device and by the
+    `device-reset` case.
 
 ## The network service
 

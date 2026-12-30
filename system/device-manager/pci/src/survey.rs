@@ -1,0 +1,329 @@
+//! What is known of one function from the boot: the ranges it answers to, the
+//! settings to put back after a reset, and how it can be reset.
+
+use core::ops::Range;
+
+use crate::{
+    Address, BAR_COUNT, BAR0, Bar, BarError, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY,
+    Capability, ConfigSpace, Function, HEADER_TYPE, MAX_CAPABILITIES, MessageCapabilities,
+    MessageError, Msix, MsixLayout, Register, capabilities, command, decode, is_wide, low_word,
+    probe_mask, read8, read16, set_command,
+};
+
+const DECODING: u16 = COMMAND_IO | COMMAND_MEMORY;
+
+const CLASS_BRIDGE: u8 = 0x06;
+const SUBCLASS_HOST: u8 = 0x00;
+
+const ROM_ENABLE: u32 = 1;
+const ROM_ADDRESS: u32 = !0x7ff;
+
+const CAP_POWER: u8 = 0x01;
+const CAP_EXPRESS: u8 = 0x10;
+const CAP_ADVANCED: u8 = 0x13;
+
+/// The measured base address registers of one function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bars {
+    slots: [Result<Bar, BarError>; BAR_COUNT as usize],
+    /// The expansion ROM, only if it is enabled.
+    rom: Result<Bar, BarError>,
+}
+
+impl Bars {
+    const NONE: Self = Self {
+        slots: [Ok(Bar::None); BAR_COUNT as usize],
+        rom: Ok(Bar::None),
+    };
+
+    /// Measures every BAR and an enabled expansion ROM, with decoding off
+    /// from the first write to the last, and leaves each register as it was.
+    ///
+    /// Nothing may use the function meanwhile. For a bridge that includes
+    /// everything behind it. The caller sees to that.
+    ///
+    /// Two kinds of functions get no write at all. A bridge whose registers
+    /// all read 0 has nothing to measure. A host bridge keeps its decoding,
+    /// because the memory of the machine can lie behind it.
+    pub fn measure(config: &mut impl ConfigSpace, function: &Function) -> Self {
+        let Some(header) = Header::read(config, function) else {
+            return Self::unknown(BarError::UnknownHeader);
+        };
+        if function.class == CLASS_BRIDGE {
+            if !header.is_in_use(config) {
+                return Self::NONE;
+            }
+            if function.subclass == SUBCLASS_HOST {
+                return Self::unknown(BarError::NotMeasured);
+            }
+        }
+
+        let address = function.address;
+        let saved = command(config, address);
+        if saved & DECODING != 0 {
+            set_command(config, address, saved & !DECODING);
+        }
+        let bars = if command(config, address) & DECODING == 0 {
+            header.measure(config)
+        } else {
+            Self::unknown(BarError::NotMeasured)
+        };
+        if saved & DECODING != 0 {
+            set_command(config, address, saved);
+        }
+
+        bars
+    }
+
+    fn unknown(error: BarError) -> Self {
+        Self {
+            slots: [Err(error); BAR_COUNT as usize],
+            rom: Err(error),
+        }
+    }
+
+    /// BAR `index`. The upper half of a 64-bit BAR is [`Bar::None`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`BarError`] of the measurement, or `BadIndex` if there is
+    /// no BAR with this number.
+    pub fn get(&self, index: u8) -> Result<Bar, BarError> {
+        self.slots
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or(Err(BarError::BadIndex))
+    }
+
+    /// Every BAR and the enabled ROM. An error stands for a range that the
+    /// function can answer to and that nobody knows.
+    pub(crate) fn all(&self) -> impl Iterator<Item = Result<Bar, BarError>> + '_ {
+        self.slots.iter().copied().chain(core::iter::once(self.rom))
+    }
+
+    pub(crate) fn rom(&self) -> Result<Bar, BarError> {
+        self.rom
+    }
+
+    /// Whether a memory BAR contains all of `range`.
+    pub fn contain(&self, range: &Range<u64>) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.ok()?.memory())
+            .any(|memory| memory.start <= range.start && range.end <= memory.end)
+    }
+}
+
+/// Where a header has its BARs.
+struct Header {
+    address: Address,
+    /// How many slots from the first one.
+    bars: u8,
+    /// The register of the expansion ROM, only if that is enabled.
+    rom: Option<Register>,
+}
+
+impl Header {
+    /// `None` for a header type that does not exist.
+    fn read(config: &mut impl ConfigSpace, function: &Function) -> Option<Self> {
+        let address = function.address;
+        let (bars, rom) = match function.header_type {
+            0 => (BAR_COUNT, Some(address.register(0x30))),
+            1 => (2, Some(address.register(0x38))),
+            2 => (1, None),
+            _ => return None,
+        };
+        let rom = rom.filter(|&register| config.read32(register) & ROM_ENABLE != 0);
+
+        Some(Self { address, bars, rom })
+    }
+
+    fn bar(&self, index: u8) -> Register {
+        self.address.register(BAR0 + index * 4)
+    }
+
+    fn is_in_use(&self, config: &mut impl ConfigSpace) -> bool {
+        self.rom.is_some() || (0..self.bars).any(|index| config.read32(self.bar(index)) != 0)
+    }
+
+    /// Probes every BAR and the ROM. Decoding is off.
+    fn measure(&self, config: &mut impl ConfigSpace) -> Bars {
+        let mut bars = Bars::NONE;
+
+        let mut index = 0;
+        while index < self.bars {
+            // The upper half of a 64-bit BAR holds an address that can look
+            // like any BAR, so it is skipped and never decoded by itself.
+            let is_wide = is_wide(config.read32(self.bar(index)));
+            let result = if is_wide && index + 1 >= self.bars {
+                Err(BarError::BadIndex)
+            } else {
+                decode(config, self.address, index)
+            };
+            if let Some(slot) = bars.slots.get_mut(usize::from(index)) {
+                *slot = result;
+            }
+            index += if is_wide { 2 } else { 1 };
+        }
+
+        if let Some(register) = self.rom {
+            let (value, mask) = probe_mask(config, register, ROM_ADDRESS);
+            bars.rom = decode_rom(value, mask);
+        }
+        bars
+    }
+}
+
+fn decode_rom(value: u32, mask: u32) -> Result<Bar, BarError> {
+    let mask = mask & ROM_ADDRESS;
+    if mask == 0 {
+        return Ok(Bar::None);
+    }
+
+    let base = u64::from(value & ROM_ADDRESS);
+    let size = u64::from((!mask).wrapping_add(1));
+    crate::check(Bar::Memory {
+        base,
+        size,
+        prefetchable: false,
+        is_64: false,
+    })
+}
+
+/// How a function announces a function-level reset, with the offset of the
+/// capability. Its registers lie below offset 256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResetMethod {
+    Express(u8),
+    /// The capability for conventional devices.
+    Advanced(u8),
+}
+
+/// The registers of an endpoint that the kernel puts back after a reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub(crate) bars: [u32; BAR_COUNT as usize],
+    pub(crate) command: u16,
+    /// Cache line size, and the latency timer in the same word.
+    pub(crate) line_and_latency: u16,
+    /// The offset and the value of the PCI Express device control register.
+    pub(crate) device_control: Option<(u8, u16)>,
+}
+
+impl Settings {
+    const NONE: Self = Self {
+        bars: [0; BAR_COUNT as usize],
+        command: 0,
+        line_and_latency: 0,
+        device_control: None,
+    };
+}
+
+/// One function as the boot found it. The checks and the reset use this copy
+/// and never ask the device again, so a device that failed or lies gets the
+/// same answer as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Survey {
+    pub function: Function,
+    pub bars: Bars,
+    pub settings: Settings,
+    pub(crate) messages: Result<MessageCapabilities, MessageError>,
+    pub(crate) reset: Option<ResetMethod>,
+    pub(crate) is_powered: bool,
+}
+
+impl Survey {
+    /// Reads the function's settings and capabilities and measures its BARs.
+    /// The condition of [`Bars::measure`] applies. Every register has its old
+    /// value afterwards.
+    pub fn take(config: &mut impl ConfigSpace, function: Function) -> Self {
+        let mut survey = Self {
+            function,
+            bars: Bars::NONE,
+            settings: Settings::NONE,
+            messages: Err(MessageError::UnsupportedHeader),
+            reset: None,
+            is_powered: false,
+        };
+        if function.header_type == 0 {
+            survey.read_endpoint(config);
+        }
+        survey.bars = Bars::measure(config, &function);
+
+        survey
+    }
+
+    fn read_endpoint(&mut self, config: &mut impl ConfigSpace) {
+        let address = self.function.address;
+        self.settings.command = command(config, address);
+        self.settings.line_and_latency = low_word(config.read32(address.register(HEADER_TYPE)));
+        for (index, bar) in (0..BAR_COUNT).zip(&mut self.settings.bars) {
+            *bar = config.read32(address.register(BAR0 + index * 4));
+        }
+
+        // A list that this walk refuses names no other capability either.
+        self.messages = MessageCapabilities::read(config, address);
+        if self.messages.is_err() {
+            return;
+        }
+
+        let mut list = [Capability { id: 0, offset: 0 }; MAX_CAPABILITIES];
+        let count = capabilities(config, address, &mut list);
+        let list = list.get(..count).unwrap_or(&[]);
+
+        let Ok(power) = find(list, CAP_POWER, 8) else {
+            return;
+        };
+        self.is_powered =
+            power.is_none_or(|offset| read16(config, address, offset + 4) & 0b11 == 0);
+
+        let Ok(express) = find(list, CAP_EXPRESS, 12) else {
+            return;
+        };
+        self.settings.device_control =
+            express.map(|offset| (offset + 8, read16(config, address, offset + 8)));
+
+        let has_express_reset = express
+            .filter(|offset| config.read32(address.register(offset + 4)) & (1 << 28) != 0)
+            .map(ResetMethod::Express);
+        self.reset = has_express_reset.or_else(|| {
+            // Bit 0 announces the pending bit, which the reset waits for.
+            find(list, CAP_ADVANCED, 8)
+                .ok()?
+                .filter(|offset| read8(config, address, offset + 3) & 0b11 == 0b11)
+                .map(ResetMethod::Advanced)
+        });
+    }
+
+    /// The MSI-X capability and where its table and pending bits lie, if both
+    /// lie in memory BARs that have an address.
+    pub fn msix(&self) -> Option<(Msix, MsixLayout)> {
+        let msix = self.messages.ok()?.msix?;
+        let layout = msix.layout(&self.bars).ok()?;
+        Some((msix, layout))
+    }
+
+    /// Whether the kernel can reset the function and tell that it did.
+    pub fn can_reset(&self) -> bool {
+        self.reset.is_some() && self.msix().is_some()
+    }
+}
+
+/// The offset of the one capability `id`, whose first `length` bytes lie below
+/// offset 256. An error means that there are several, or that it is cut.
+fn find(list: &[Capability], id: u8, length: u8) -> Result<Option<u8>, ()> {
+    let mut matching = list.iter().filter(|capability| capability.id == id);
+    let Some(capability) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() || capability.offset.checked_add(length - 1).is_none() {
+        return Err(());
+    }
+    Ok(Some(capability.offset))
+}
+
+/// The command register after a reset: as the boot found it, but without
+/// decoding, bus mastering and legacy interrupts.
+pub(crate) fn quiet_command(command: u16) -> u16 {
+    (command | COMMAND_INTX_DISABLE) & !(DECODING | crate::COMMAND_BUS_MASTER)
+}

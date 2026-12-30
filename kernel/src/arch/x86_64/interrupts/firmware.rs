@@ -1,10 +1,12 @@
-//! Reads the ACPI interrupt and timer tables from checked firmware copies.
+//! Reads the ACPI tables of the interrupt controllers, the timer, and
+//! configuration space from checked firmware copies.
 
 use acpi_tables::{
-    Error, Fadt, Madt, RSDP_HEADER_BYTES, RSDP_LEGACY_BYTES, RsdpLegacy, SDT_HEADER_BYTES,
+    Error, Fadt, Madt, Mcfg, RSDP_HEADER_BYTES, RSDP_LEGACY_BYTES, RsdpLegacy, SDT_HEADER_BYTES,
     SdtHeader, TableLocation, Xsdt,
 };
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::InterruptError;
 use crate::memory::{FirmwareCopyError, copy_firmware};
@@ -12,6 +14,11 @@ use crate::memory::{FirmwareCopyError, copy_firmware};
 pub(super) struct Tables {
     pub(super) madt: Madt,
     pub(super) pm_timer_port: Option<u16>,
+    /// The memory in which configuration space appears. Empty without such a
+    /// table, and `None` if there is one that cannot be used.
+    pub(super) config_space: Option<Vec<Range<u64>>>,
+    /// The I/O ports of the firmware, or `None` if they are not known.
+    pub(super) ports: Option<Vec<Range<u32>>>,
 }
 
 pub(super) fn read(root: Option<u64>) -> Result<Tables, InterruptError> {
@@ -51,26 +58,56 @@ pub(super) fn read(root: Option<u64>) -> Result<Tables, InterruptError> {
     let bytes = copy_required(location.address, length, InterruptError::BadMadt)?;
     let madt = Madt::parse(&location.header, &bytes).map_err(|_| InterruptError::BadMadt)?;
 
-    let pm_timer_port = match xsdt.find(Fadt::SIGNATURE, read_header)? {
-        Some(location) => read_pm_timer(location)?,
+    let fadt = match xsdt.find(Fadt::SIGNATURE, read_header)? {
+        Some(location) => read_fadt(location)?,
         None => None,
     };
     Ok(Tables {
         madt,
-        pm_timer_port,
+        pm_timer_port: fadt.as_ref().and_then(|table| table.pm_timer_port),
+        config_space: read_config_space(&xsdt),
+        ports: fadt.and_then(|table| Some(table.port_blocks.ok()?.iter().collect())),
     })
 }
 
-fn read_pm_timer(location: TableLocation) -> Result<Option<u16>, InterruptError> {
+fn read_fadt(location: TableLocation) -> Result<Option<Fadt>, InterruptError> {
     let Ok(length) = location.header.table_length() else {
         return Ok(None);
     };
     let Some(bytes) = copy_if_readable(location.address, length)? else {
         return Ok(None);
     };
-    Ok(Fadt::parse(&location.header, &bytes)
-        .ok()
-        .and_then(|table| table.pm_timer_port))
+    Ok(Fadt::parse(&location.header, &bytes).ok())
+}
+
+/// Reads the MCFG table. The boot goes on without it, so no failure here is
+/// an error, not even a full heap.
+fn read_config_space(xsdt: &Xsdt<'_>) -> Option<Vec<Range<u64>>> {
+    let mut has_unreadable = false;
+    let location = xsdt
+        .find(Mcfg::SIGNATURE, |address| {
+            let header = read_header(address)?;
+            has_unreadable |= header.is_none();
+            Ok::<_, InterruptError>(header)
+        })
+        .ok()?;
+    let Some(location) = location else {
+        // The table that could not be read may have been this one.
+        return (!has_unreadable).then(Vec::new);
+    };
+
+    let length = location.header.table_length().ok()?;
+    let bytes = copy_firmware(location.address, length).ok()?;
+    let mcfg = Mcfg::parse(&location.header, &bytes).ok()?;
+    // The kernel reaches only segment 0. The registers of the functions in
+    // another one could lie anywhere.
+    mcfg.allocations()
+        .map(|allocation| {
+            (allocation.segment == 0)
+                .then(|| allocation.range().ok())
+                .flatten()
+        })
+        .collect()
 }
 
 fn read_header(address: u64) -> Result<Option<SdtHeader>, InterruptError> {

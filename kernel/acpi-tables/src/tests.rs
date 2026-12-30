@@ -949,3 +949,145 @@ fn mcfg_checks_exclusive_end_using_the_last_bus_number() {
         Err(Error::McfgAddressOverflow)
     );
 }
+
+#[test]
+fn mcfg_gives_the_memory_of_its_buses() {
+    let all = mcfg(&MCFG).unwrap().allocations().next().unwrap();
+    assert_eq!(all.range(), Ok(0xe000_0000..0xf000_0000));
+
+    let part = McfgAllocation {
+        first_bus: 2,
+        last_bus: 3,
+        ..all
+    };
+    assert_eq!(part.range(), Ok(0xe020_0000..0xe040_0000));
+
+    for base in [0, 0x1000, 0xe000_0001] {
+        let odd = McfgAllocation { base, ..all };
+        assert_eq!(odd.range(), Err(Error::McfgBase(base)));
+    }
+    let overflow = McfgAllocation {
+        base: 0xffff_ffff_fff0_0000,
+        ..all
+    };
+    assert_eq!(overflow.range(), Err(Error::McfgAddressOverflow));
+}
+
+fn ports(bytes: &[u8]) -> Result<Vec<core::ops::Range<u32>>, Error> {
+    let mut bytes = bytes.to_vec();
+    repair_sdt(&mut bytes);
+    let mut ports: Vec<_> = fadt(&bytes)?.port_blocks?.iter().collect();
+    ports.sort_by_key(|range| (range.start, range.end));
+    ports.dedup();
+    Ok(ports)
+}
+
+#[test]
+fn fadt_names_the_ports_of_the_captured_machine() {
+    assert_eq!(
+        ports(&FADT).unwrap(),
+        [
+            0xb2..0xb3,
+            0x600..0x604,
+            0x604..0x606,
+            0x608..0x60c,
+            0x620..0x630,
+            0xcf9..0xcfa
+        ]
+    );
+}
+
+#[test]
+fn every_port_field_of_the_fadt_counts() {
+    // Offset of the port, of its length, and of the extended address.
+    for (legacy, length, extended) in [
+        (56, 88, 148),
+        (60, 88, 160),
+        (64, 89, 172),
+        (68, 89, 184),
+        (72, 90, 196),
+        (76, 91, 208),
+        (80, 92, 220),
+        (84, 93, 232),
+    ] {
+        let mut bytes = sdt(Fadt::SIGNATURE, 268);
+        bytes[length] = 8;
+        bytes[legacy..legacy + 4].copy_from_slice(&0x5000_u32.to_le_bytes());
+        assert_eq!(
+            ports(&bytes).unwrap(),
+            core::slice::from_ref(&(0x5000..0x5008)),
+            "offset {legacy}"
+        );
+
+        // The longer one of the two lengths holds for the extended address.
+        for (bits, end) in [(0, 0x6008), (32, 0x6008), (128, 0x6010), (129, 0x6011)] {
+            bytes[extended..extended + 2].copy_from_slice(&[1, bits]);
+            bytes[extended + 4..extended + 12].copy_from_slice(&0x6000_u64.to_le_bytes());
+            assert_eq!(
+                ports(&bytes).unwrap(),
+                [0x5000..0x5008, 0x6000..end],
+                "offset {extended}, {bits} bits"
+            );
+        }
+    }
+
+    let mut bytes = sdt(Fadt::SIGNATURE, 268);
+    bytes[48..52].copy_from_slice(&0xb2_u32.to_le_bytes());
+    assert_eq!(ports(&bytes).unwrap(), core::slice::from_ref(&(0xb2..0xb3)));
+    for offset in [116, 244, 256] {
+        let mut bytes = sdt(Fadt::SIGNATURE, 268);
+        bytes[offset] = 1;
+        bytes[offset + 4..offset + 6].copy_from_slice(&0x5000_u16.to_le_bytes());
+        assert_eq!(
+            ports(&bytes).unwrap(),
+            core::slice::from_ref(&(0x5000..0x5001)),
+            "offset {offset}"
+        );
+
+        // The same register in memory.
+        bytes[offset] = 0;
+        assert_eq!(ports(&bytes).unwrap(), []);
+    }
+}
+
+#[test]
+fn odd_port_blocks_are_an_error_and_keep_the_timer() {
+    let odd = |offset: usize, port: u32, length: u8| {
+        let mut bytes = FADT.to_vec();
+        bytes[offset..offset + 4].copy_from_slice(&port.to_le_bytes());
+        bytes[92] = length;
+        repair_sdt(&mut bytes);
+        let table = fadt(&bytes).unwrap();
+        assert_eq!(table.pm_timer_port, Some(0x608));
+        table.port_blocks.map(|_| ())
+    };
+    const GENERAL_EVENTS: usize = 80;
+
+    assert_eq!(odd(GENERAL_EVENTS, 0xfff0, 16), Ok(()));
+    for (port, length) in [(0xfff1, 16), (0x1_0000, 1), (u32::MAX, 16), (0x620, 0)] {
+        assert_eq!(
+            odd(GENERAL_EVENTS, port, length),
+            Err(Error::FadtPortBlock(u64::from(port))),
+            "{port:#x} with {length} ports"
+        );
+    }
+
+    let mut bytes = FADT.to_vec();
+    bytes[224..232].copy_from_slice(&0x1_0000_0620_u64.to_le_bytes());
+    assert_eq!(ports(&bytes), Err(Error::FadtPortBlock(0x1_0000_0620)));
+}
+
+#[test]
+fn a_fadt_may_end_between_its_extended_fields_and_not_inside_one() {
+    for length in 116..=FADT.len() {
+        let is_inside = [116, 148, 160, 172, 184, 196, 208, 220, 232]
+            .iter()
+            .any(|start| (start + 1..start + 12).contains(&length));
+        let result = ports(&FADT[..length]);
+        assert_eq!(
+            result.err(),
+            is_inside.then_some(Error::Truncated),
+            "length {length}"
+        );
+    }
+}

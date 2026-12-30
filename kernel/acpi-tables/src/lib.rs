@@ -9,7 +9,7 @@ mod root;
 mod table;
 
 pub use interrupt::{IoApic, IoApicRoute, Madt, Polarity, Trigger};
-pub use platform::{Fadt, Mcfg, McfgAllocation};
+pub use platform::{Fadt, Mcfg, McfgAllocation, PortBlocks};
 pub use root::{RSDP_HEADER_BYTES, RSDP_LEGACY_BYTES, RsdpHeader, RsdpLegacy, TableLocation, Xsdt};
 pub use table::{Error, SDT_HEADER_BYTES, SdtHeader};
 

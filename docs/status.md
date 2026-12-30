@@ -1,5 +1,76 @@
 # Axiom status
 
+## M40 device access, step 1
+
+Complete. The kernel keeps a registry of all PCI functions, and each function has one
+owner. The kernel can reset a device that it does not own and tell from the device
+whether the reset happened. No program can get a device yet, and there is no new
+system call. ADR 0060 describes the whole design and says which parts exist.
+
+The boot reads the settings of each function and measures its BARs once, before any
+driver uses one. Decoding is off for these few accesses. The picture on the screen
+stays, because the display reads its own memory. Interrupts are masked meanwhile, so no
+write to the screen is lost. The block and network drivers claim their functions, and a
+second claim fails. The function behind the boot screen belongs to the kernel.
+
+Changed files:
+
+- `system/device-manager/pci/` measures BARs, takes a survey of a function, checks groups,
+  pages, and ports, and has the steps of a reset. The scan says when it was cut. The
+  function `bar`, which probed a BAR at any time, is gone.
+- `kernel/acpi-tables/` gives the memory ranges of MCFG and the port blocks of the FADT.
+- `kernel/src/devices/registry.rs` and `reset.rs` are new. `mod.rs`, `block.rs`, `net.rs`,
+  `virtio.rs`, and `message_interrupts.rs` take functions and ranges from the registry.
+- `kernel/src/arch/` reports the ranges of the firmware tables and gives configuration
+  access a neutral name. `kernel/src/memory/mod.rs` reports the range of the screen.
+- `tools/check-layout.sh` loses the exception for `PciConfig`.
+- `kernel/src/tests/device_reset.rs` and `tools/test-serial.sh` add the case
+  `device-reset`, with two disks behind root ports. The other cases keep their machine.
+- ADR 0060 is new. ADR 0047, the invariants, the architecture, the development guide, and
+  the README describe the change.
+
+Decisions:
+
+- The registry has room for 128 functions instead of 32. The boot log says if there are
+  more.
+- The boot log says `devices: no IOMMU in use`. It says nothing about trusted drivers
+  before there are any.
+- A BAR that cannot be measured, on any function, refuses all pages and ports. A host
+  bridge with a used BAR counts as such, because turning it off could stop the machine.
+- A machine whose MCFG or FADT cannot be used boots as before. The checks then refuse all
+  pages or all ports.
+- If no measured BAR holds the boot screen, the kernel keeps every display function.
+- No dependency was added.
+
+Changed expectations: `boot` also looks for the line about the IOMMU. The `pci` tests use
+the new interface and keep their expected values.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p pci` passed 58 tests, and `cargo test -p acpi-tables` 34.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with
+  `kernel/lint-all-cases` and all kernel test features together, and with
+  `test-device-reset`, `test-apic`, `test-block`, `test-memory`, and `test-panic` alone.
+  ARM64 Clippy passed for the kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
+  `git diff --check`, `tools/build-image.sh --release`, and `tools/check-vector-use.sh` on
+  the release kernel passed.
+- With ports from 48701 up, `device-reset` (35 checks), `boot`, `shell`, `userland`,
+  `block`, `net`, `apic`, `memory`, and `framebuffer-boot` passed in debug, and
+  `device-reset` and `boot` in release. The ARM64 `boot` case passed.
+- The other cases and hosted CI were not run.
+
+Limits:
+
+- Only function-level resets exist, and only a test case starts one.
+- Nothing was run on hardware. QEMU's disk always confirms its reset, so a hook stands in
+  for a device that fails.
+- The registry is x86-64 only, because ARM64 does not use PCI yet.
+- No case boots with more than 128 functions, or with an MCFG or FADT that cannot be used.
+  Host tests cover the parsers and the checks, but not the code in the kernel between them.
+
+The next step, objects and calls for devices, has not started.
+
 ## M36 threads and vector state, step 3
 
 Complete. A program can have several threads. ABI 1.7 adds `thread_self` (79),

@@ -2,6 +2,10 @@ use std::collections::HashMap;
 
 use super::*;
 
+mod checks;
+mod reset;
+mod survey;
+
 /// A fake function: 64 config dwords, plus the size of each BAR (0 = none),
 /// so writing all-ones to a BAR reads back its size mask. The size of a
 /// 64-bit BAR sits in its lower slot.
@@ -9,6 +13,7 @@ use super::*;
 struct FakeFunction {
     regs: [u32; 64],
     bar_sizes: [u64; 6],
+    rom_size: u32,
 }
 
 impl FakeFunction {
@@ -49,6 +54,8 @@ struct FakeConfig {
     reads: usize,
     /// Command register values seen while a BAR was written all-ones.
     command_during_probe: Vec<u16>,
+    /// Every 32-bit write except those to a command register.
+    writes: Vec<(Register, u32)>,
 }
 
 impl FakeConfig {
@@ -63,6 +70,7 @@ impl FakeConfig {
             FakeFunction {
                 regs,
                 bar_sizes: [0; 6],
+                rom_size: 0,
             },
         );
         self.functions.get_mut(&key).unwrap()
@@ -98,6 +106,17 @@ impl ConfigSpace for FakeConfig {
             function.regs[index] = (function.regs[index] & 0xffff_0000) | (value & 0xffff);
             return;
         }
+        self.writes.push((register, value));
+        let rom = if function.regs[3] & (0x7f << 16) == 0 {
+            0x30
+        } else {
+            0x38
+        };
+        if register.offset == rom && value & !0x7ff == !0x7ff {
+            self.command_during_probe.push(low_word(function.regs[1]));
+            function.regs[index] = !(function.rom_size.wrapping_sub(1)) & !0x7ff;
+            return;
+        }
         let is_size_probe = (4..10).contains(&index) && value == u32::MAX;
         if !is_size_probe {
             function.regs[index] = value;
@@ -127,6 +146,12 @@ fn addr(bus: u8, device: u8, function: u8) -> Address {
     Address::new(bus, device, function).unwrap()
 }
 
+/// One BAR out of the measurement of the whole function.
+fn bar(config: &mut FakeConfig, address: Address, index: u8) -> Result<Bar, BarError> {
+    let function = probe(config, address).unwrap();
+    Bars::measure(config, &function).get(index)
+}
+
 #[test]
 fn addresses_are_range_checked() {
     assert!(Address::new(0, 31, 7).is_some());
@@ -148,16 +173,9 @@ fn enumeration_finds_functions_in_order_and_honors_multifunction() {
     config.add(addr(1, 0, 0), ident(0x1234, 0x0001, 0));
     config.add(addr(1, 0, 1), ident(0x1234, 0x0002, 0));
 
-    let mut out = [Function {
-        address: addr(0, 0, 0),
-        vendor_id: 0,
-        device_id: 0,
-        class: 0,
-        subclass: 0,
-        prog_if: 0,
-        header_type: 0,
-    }; 16];
-    let count = enumerate(&mut config, &mut out);
+    let mut out = [Function::default(); 16];
+    let Scan { found: count, cut } = enumerate(&mut config, &mut out);
+    assert!(!cut);
     let found: Vec<_> = out[..count]
         .iter()
         .map(|f| {
@@ -179,6 +197,14 @@ fn enumeration_finds_functions_in_order_and_honors_multifunction() {
             (1, 0, 0, 0x0001)
         ]
     );
+    // Every function of device 31 has the bit of its function 0.
+    assert_eq!(
+        out[..count]
+            .iter()
+            .map(|f| f.multi_function)
+            .collect::<Vec<_>>(),
+        [false, false, true, true, false]
+    );
     let sata = out[3];
     assert_eq!(
         (sata.class, sata.subclass, sata.prog_if, sata.header_type),
@@ -195,17 +221,25 @@ fn enumeration_stops_at_the_buffer() {
             ident(0x1af4, 0x1000 + u16::from(device), 0),
         );
     }
-    let mut out = [Function {
-        address: addr(0, 0, 0),
-        vendor_id: 0,
-        device_id: 0,
-        class: 0,
-        subclass: 0,
-        prog_if: 0,
-        header_type: 0,
-    }; 4];
-    assert_eq!(enumerate(&mut config, &mut out), 4);
+    let mut out = [Function::default(); 4];
+    assert_eq!(
+        enumerate(&mut config, &mut out),
+        Scan {
+            found: 4,
+            cut: true
+        }
+    );
     assert_eq!(out[3].device_id, 0x1003);
+
+    // A buffer that is exactly full holds everything.
+    let mut exact = [Function::default(); 10];
+    assert_eq!(
+        enumerate(&mut config, &mut exact),
+        Scan {
+            found: 10,
+            cut: false
+        }
+    );
 
     // The scan is bounded: one read for each of 256 buses × 32 devices.
     let mut empty = FakeConfig::default();
@@ -409,7 +443,12 @@ mod messages {
         subclass: 0,
         prog_if: 0,
         header_type: 0,
+        multi_function: false,
     };
+
+    fn layout(msix: &Msix, config: &mut FakeConfig) -> Result<MsixLayout, MessageError> {
+        msix.layout(&Bars::measure(config, &FUNCTION))
+    }
 
     fn fixture(pointer: u8) -> FakeConfig {
         let mut config = FakeConfig::default();
@@ -635,7 +674,7 @@ mod messages {
         let mut config = fixture(0x40);
         let maximum = msix_cap(&mut config, [0x8000, 0xff01], 2048);
         assert_eq!(
-            maximum.layout(&mut config),
+            layout(&maximum, &mut config),
             Ok(MsixLayout {
                 table: BarRegion {
                     physical: 0x8000_8000,
@@ -656,36 +695,36 @@ mod messages {
         ] {
             let capability = msix_cap(&mut config, [table, pending], 2048);
             assert_eq!(
-                capability.layout(&mut config),
+                layout(&capability, &mut config),
                 Err(MessageError::InvalidBarRegion)
             );
         }
 
         let overlap = msix_cap(&mut config, [0x8000, 0xff00], 2048);
         assert_eq!(
-            overlap.layout(&mut config),
+            layout(&overlap, &mut config),
             Err(MessageError::OverlappingMsixRegions)
         );
         config.write32(register(0x14), 0x8000_0000);
         assert_eq!(
-            maximum.layout(&mut config),
+            layout(&maximum, &mut config),
             Err(MessageError::OverlappingMsixRegions)
         );
 
         config.write32(register(0x14), 0);
         assert_eq!(
-            maximum.layout(&mut config),
+            layout(&maximum, &mut config),
             Err(MessageError::InvalidBarRegion)
         );
         config.functions.get_mut(&(0, 0, 0)).unwrap().bar_sizes[1] = 0x1000;
         config.write32(register(0x14), 0x1001);
         assert_eq!(
-            maximum.layout(&mut config),
+            layout(&maximum, &mut config),
             Err(MessageError::InvalidBarRegion)
         );
         config.write32(register(0x14), 0x4);
         assert_eq!(
-            maximum.layout(&mut config),
+            layout(&maximum, &mut config),
             Err(MessageError::InvalidBarRegion)
         );
     }
@@ -701,7 +740,7 @@ mod messages {
                 let mut config = fixture(0x40);
                 let msix = msix_cap(&mut config, [table, pending], entries);
                 assert_eq!(
-                    msix.layout(&mut config),
+                    layout(&msix, &mut config),
                     Ok(MsixLayout {
                         table: BarRegion {
                             physical: 0x8000_0000 + u64::from(table),
@@ -722,14 +761,14 @@ mod messages {
         let mut config = fixture(0x40);
         let msix = msix_cap(&mut config, [0x1008, 0x1000], 65);
         assert_eq!(
-            msix.layout(&mut config),
+            layout(&msix, &mut config),
             Err(MessageError::OverlappingMsixRegions)
         );
 
         let msix = msix_cap(&mut config, [0x1000, 0x2000], 1);
         config.write32(register(0x10), 0x8000_1000);
         assert_eq!(
-            msix.layout(&mut config),
+            layout(&msix, &mut config),
             Err(MessageError::InvalidBarRegion)
         );
     }
@@ -742,7 +781,7 @@ mod messages {
 
         let msix = msix_cap(&mut config, [0x1000, 0x2000], 2);
         assert_eq!(
-            msix.layout(&mut config),
+            layout(&msix, &mut config),
             Ok(MsixLayout {
                 table: BarRegion {
                     physical: 0x10_8000_1000,
@@ -756,7 +795,7 @@ mod messages {
         );
         let upper_half = msix_cap(&mut config, [1, 0x2000], 1);
         assert_eq!(
-            upper_half.layout(&mut config),
+            layout(&upper_half, &mut config),
             Err(MessageError::InvalidBarRegion)
         );
     }
