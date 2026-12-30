@@ -72,8 +72,9 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `lint-all-cases`. It also checks the ARM64 loader and the kernel in its
   normal and three test configurations, and every program for
   `x86_64-axiom-user`. It then runs `cargo test --workspace --exclude kernel` and
-  the host tests of UART polling, APIC register validation, timer calibration, and
-  the CPU features for vector state. It builds the release image, prints the SHA-256
+  the host tests of runtime locks, UART polling, APIC register validation, timer calibration,
+  and the CPU features for vector state. The standalone runtime lock fixture also has a
+  `rustfmt` check and runs through Clippy. It builds the release image, prints the SHA-256
   of its boot archive for a comparison with other machines, checks that its kernel uses
   no vector register, runs `tools/check-programs.sh` on its programs, and
   generates third-party notices against `about.toml`.
@@ -88,7 +89,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
-  `virtio-net`, and `program-heap`, the heap of the programs, under Miri. The
+  `virtio-net`, `program-heap`, and the runtime lock fixture under Miri. The
   wrap tests use fewer requests there, the simulated block disk is smaller, and
   the heap tests use fewer sizes and rounds. `program-heap` adds about half a
   minute.
@@ -453,12 +454,16 @@ These notes cover the implementation through 0.7.0. The
   that would need cleanup. A value that is large for the stack must be built in
   place: `vec![0; n]` does this, and `Box::new(value)` does not. Without `alloc`,
   a program makes no memory call.
-- `user_runtime::thread::spawn` runs a closure as a thread. Join each one. A dropped
-  `JoinHandle` leaves at least 68 KiB of memory mapped until the program ends. A
-  `JoinHandle` takes one of the 16 handles, and a start needs one more for a moment. The
-  first start takes another one for the address space, if the heap has not. The
-  program ends when `run` returns, also if threads still run. A new thread starts with
-  the default rounding modes, whatever the thread that started it uses.
+- `user_runtime::thread::spawn` runs a closure as a thread. A dropped
+  `JoinHandle` detaches it. The thread keeps its handle slot until a later
+  spawn, join, or handle drop finds it stopped. The runtime then frees the
+  stack if the closure returned and released its result. If no later operation
+  runs, or the thread leaves with `thread_exit` before releasing its result,
+  the stack stays mapped until process exit. A start temporarily needs a slot
+  for the stack's memory object. The first start also needs a handle for the
+  address space if the heap has not taken one. The program ends when `run`
+  returns, also if threads still run. A new thread starts with the default
+  rounding modes.
 - `#[thread_local]` works with the pinned toolchain on both x86-64 targets, and needs
   `#![feature(thread_local)]`. Such a static needs no `Sync`, so use `Cell` or
   `RefCell`. Never hold a reference to one across an `await`: the pinned compiler
@@ -658,6 +663,13 @@ These notes cover the implementation through 0.7.0. The
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
   clock past its deadline, and returns the result. So a lost wake is `TimedOut` and no hang.
   `Waiter::rest` has the number of times the thread ran, which shows a wake for nothing.
+  The runtime jobs count atomic syscall entries and look at the program's current
+  word waiters in the scheduler. The kernel opens the mutex, Once, and condition
+  notification gates after the expected workers park. It freezes the test clock
+  until the short condition deadline parks, then advances to that tick. The host
+  fixture sends a notification from inside the mutex wake stub before unlock
+  returns. The detached jobs use observation handles to check exact thread stops
+  and compare resource counts while the program is still live.
 - `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and

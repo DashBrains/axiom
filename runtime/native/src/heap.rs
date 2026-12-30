@@ -13,7 +13,7 @@
 //! [`PANIC_STATUS`](crate::PANIC_STATUS).
 //!
 //! All threads of a program share the heap. A lock lets one in at a time, and the
-//! others give up their turns meanwhile.
+//! others sleep until they can try again.
 
 #![expect(
     clippy::too_many_arguments,
@@ -26,11 +26,9 @@ use core::ptr::{self, NonNull};
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Rights};
 use program_heap::{Memory, ProgramHeap};
-use spin::mutex::Mutex;
 
 use crate::memory::{self, AddressSpace, Afterward};
-use crate::threads::Yield;
-use crate::{close_quietly, raw, word};
+use crate::{Mutex, close_quietly, raw, word};
 
 /// Memory objects that only their mapping keeps alive.
 struct Objects;
@@ -72,7 +70,7 @@ unsafe impl Memory for Objects {
     }
 }
 
-struct GlobalHeap(Mutex<ProgramHeap<Objects>, Yield>);
+struct GlobalHeap(Mutex<ProgramHeap<Objects>>);
 
 #[global_allocator]
 static HEAP: GlobalHeap = GlobalHeap(Mutex::new(ProgramHeap::new(Objects)));

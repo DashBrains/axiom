@@ -14,36 +14,42 @@
 //!   without memory, a stack of [`STACK_BYTES`], and its variables. A thread that
 //!   needs more stack faults at the guard page. [`JoinHandle::join`] gives the
 //!   range back.
-//! - **Without a join:** dropping a [`JoinHandle`] leaves the thread running and
-//!   closes its kernel handle. Its stack and its variables stay mapped until the
-//!   program ends, also after the thread has ended. So a program that starts
-//!   threads again and again has to join them.
+//! - **Without a join:** dropping a [`JoinHandle`] detaches the thread and leaves
+//!   it running. A subsequent spawn, join, or handle drop collects an ended
+//!   thread. It frees the stack if the closure returned and the worker finished
+//!   releasing the result. The last owner drops an unused result in place.
+//!   This is the worker if the handle has released its reference, or the
+//!   thread dropping the handle if the worker released its reference first.
+//!   If no later operation collects a stopped thread, its range stays until
+//!   the program ends. The range also stays if the worker exits inside the
+//!   closure or its result's destructor.
 //! - **Limits:** 16 threads in a program, with the first one. A [`JoinHandle`]
-//!   takes one of the program's 16 handles, and each range one of the memory
-//!   objects that all programs share. The runtime keeps one more handle, for the
-//!   address space, which the heap uses too.
+//!   takes one of the program's 16 handles. A detached thread keeps that slot
+//!   until a later spawn, join, or handle drop finds it stopped. Each range
+//!   takes one of the memory objects that all programs share. The runtime keeps
+//!   another handle for the address space, which the heap also uses.
 //!
 //! There are no destructors for thread-local variables.
 //!
 //! **Never hold a reference to a `#[thread_local]` variable across an `await`.**
 //! The pinned compiler accepts it, but the future can then leave the thread and
-//! use the variable after [`JoinHandle::join`] has freed it. Read or copy the
-//! value instead.
+//! use the variable after joining or collecting the detached thread frees it.
+//! Read or copy the value instead.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::arch::naked_asm;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::arch::x86_64::ThreadStart;
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Rights, process, user};
-use spin::Mutex;
 use thread_block::x86_64;
 
 use crate::memory::{self, Afterward};
 use crate::{
-    Deadline, OwnedHandle, best_effort, raw, thread_create, thread_exit, thread_local,
+    Deadline, Mutex, OwnedHandle, best_effort, raw, thread_create, thread_exit, thread_local,
     thread_start, thread_wait, word,
 };
 
@@ -67,12 +73,16 @@ type Work = Box<dyn FnOnce() + Send>;
 ///
 /// # Panics
 ///
-/// If the heap has no memory for the closure and its value, as for every `Box`.
+/// If the heap has no memory for the closure, result, or list item, or the
+/// kernel cannot wait for a runtime lock or wake its waiters. A captured
+/// value's destructor can also panic when a failed start drops `work`.
 pub fn spawn<F, T>(work: F) -> Result<JoinHandle<T>, AxiomError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    reap_detached();
+
     // First what fails most easily. If the last handle to a thread that never
     // started closes, the thread is gone.
     let thread = thread_create()?;
@@ -80,63 +90,93 @@ where
 
     let value = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&value);
+    let returned = Arc::new(AtomicBool::new(false));
+    let completed = Arc::clone(&returned);
     let work: Work = Box::new(move || {
         let value = work();
         *slot.lock() = Some(value);
+        drop(slot);
+        // Publish only after dropping the worker's reference. The result's
+        // destructor can call thread_exit before this point.
+        completed.store(true, Ordering::Release);
     });
-    if let Err(error) = start(&thread, (&range, work)) {
+    let entry = Box::new(Entry {
+        thread,
+        range,
+        returned,
+        next: None,
+    });
+    if let Err((error, work)) = start(&entry.thread, (&entry.range, work)) {
+        let Entry { thread, range, .. } = *entry;
         // SAFETY: the thread has not started, so nothing has ever used the
         // range.
         unsafe { range.unmap() };
+        drop(thread);
+        // Last, because a captured value's destructor can call thread_exit.
+        drop(work);
         return Err(error);
     }
 
     Ok(JoinHandle {
-        thread,
-        range,
-        value,
+        entry: Some(entry),
+        value: Some(value),
     })
 }
 
-/// A thread that [`spawn`] started. Dropping it leaves the thread running, and
-/// its stack and its variables mapped until the program ends.
+/// A thread that [`spawn`] started. Dropping the handle detaches the thread
+/// and releases its reference to the result. If the worker already released
+/// its reference, the unused result is destroyed on the dropping thread.
 pub struct JoinHandle<T> {
-    thread: OwnedHandle,
-    range: Range,
-    /// `None` until the closure has returned.
-    value: Arc<Mutex<Option<T>>>,
+    entry: List,
+    value: Option<Arc<Mutex<Option<T>>>>,
 }
 
 impl<T> JoinHandle<T> {
     /// Waits until the thread has ended, and returns the value of its closure.
-    /// The memory of the thread is then free.
+    /// The memory of a thread that returned is then free.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` in the thread itself, which would wait forever, and
-    /// `NotFound` if the thread left with [`thread_exit`] and so has no value.
-    /// After an error, the memory of the thread stays, as if this handle had been
-    /// dropped.
-    pub fn join(self) -> Result<T, AxiomError> {
-        let Self {
-            thread,
-            range,
-            value,
-        } = self;
-        thread_wait(&thread, Deadline::NEVER)?;
-        drop(thread);
+    /// `InvalidArgument` in the thread itself, which stays running and is
+    /// detached. `NotFound` if the thread left with [`thread_exit`] and so has
+    /// no value. Its stack then stays mapped until the program ends.
+    ///
+    /// # Panics
+    ///
+    /// If the runtime cannot wait for a lock or wake its waiters.
+    pub fn join(mut self) -> Result<T, AxiomError> {
+        reap_detached();
 
-        // A closure that did not return can have left values on the stack that
-        // others rely on, such as pinned ones.
-        let value = value.lock().take().ok_or(AxiomError::NotFound)?;
-        // SAFETY: `thread_wait` has returned, so the thread has stopped and never
-        // runs again. Its closure had returned before, so everything on the stack
-        // was dropped. The value is `'static`, so it borrows nothing from there.
-        // The compiler also refuses a reference to a thread-local variable in it,
-        // except for one that an `async` block holds across an `await`. The module
-        // documentation forbids that one.
-        unsafe { range.unmap() };
-        Ok(value)
+        let Some(entry) = self.entry.take() else {
+            panic!("a join handle has no thread");
+        };
+        if let Err(error) = thread_wait(&entry.thread, Deadline::NEVER) {
+            self.entry = Some(entry);
+            return Err(error);
+        }
+        // SAFETY: the wait above has seen the thread stop.
+        unsafe { entry.reclaim() };
+        self.value
+            .as_ref()
+            .and_then(|value| value.lock().take())
+            .ok_or(AxiomError::NotFound)
+    }
+}
+
+impl<T> Drop for JoinHandle<T> {
+    fn drop(&mut self) {
+        if let Some(mut entry) = self.entry.take() {
+            {
+                let mut list = DETACHED.lock();
+                entry.next = list.take();
+                *list = Some(entry);
+            }
+
+            // An unused result can run arbitrary code, including thread_exit.
+            // Its entry is already on the list, and we hold no runtime lock.
+            drop(self.value.take());
+            reap_detached();
+        }
     }
 }
 
@@ -146,9 +186,72 @@ impl<T> fmt::Debug for JoinHandle<T> {
     }
 }
 
-/// Starts the created `thread` on `range` with `work`. If it does not start,
-/// `work` is dropped here.
-fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), AxiomError> {
+type List = Option<Box<Entry>>;
+
+static DETACHED: Mutex<List> = Mutex::new(None);
+
+/// Spawn allocates the list item before the thread starts. The list owns the
+/// handle and range independently of the closure's result.
+struct Entry {
+    thread: OwnedHandle,
+    range: Range,
+    returned: Arc<AtomicBool>,
+    next: List,
+}
+
+impl Entry {
+    /// Closes the handle, and gives the range back if the closure returned.
+    ///
+    /// # Safety
+    ///
+    /// The caller has waited for the thread, and the wait has succeeded.
+    unsafe fn reclaim(self) {
+        drop(self.thread);
+
+        // Acquire sees the worker's publication after it releases the result.
+        if self.returned.load(Ordering::Acquire) {
+            // SAFETY: the caller promises that the thread stopped, and that was
+            // after the closure returned and released its result. The result is
+            // 'static and the program follows the module rule for TLS borrows.
+            unsafe { self.range.unmap() };
+        }
+    }
+}
+
+/// Walks the current list once. A running thread keeps its handle and range.
+/// Unmapping, closing handles, and freeing entries run outside the lock.
+fn reap_detached() {
+    let mut finished = None;
+    {
+        let mut list = DETACHED.lock();
+        let mut pending = list.take();
+        while let Some(mut entry) = pending {
+            pending = entry.next.take();
+            // TimedOut, InvalidArgument (our own thread), and any other
+            // unconfirmed stop keep the entry on the list.
+            let destination = if thread_wait(&entry.thread, Deadline::PASSED).is_ok() {
+                &mut finished
+            } else {
+                &mut *list
+            };
+            entry.next = destination.take();
+            *destination = Some(entry);
+        }
+    }
+
+    while let Some(mut entry) = finished {
+        finished = entry.next.take();
+        // SAFETY: only entries whose wait succeeded are on this list.
+        unsafe { entry.reclaim() };
+    }
+}
+
+/// Starts the created `thread` on `range` with `work`.
+///
+/// # Errors
+///
+/// The error of `thread_start`, with `work`, which has not run.
+fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), (AxiomError, Work)> {
     // A pointer of one word, for a register.
     let work = Box::into_raw(Box::new(work));
     let start = ThreadStart {
@@ -161,15 +264,13 @@ fn start(thread: &OwnedHandle, (range, work): (&Range, Work)) -> Result<(), Axio
 
     // SAFETY: `thread_entry` never returns. The range is mapped, belongs to this
     // thread alone, and stays until the thread has stopped: only `spawn`, if the
-    // start fails, and `join`, after its wait, unmap it. Its block fits the
+    // start fails, and a join or reap, after its wait, unmap it. Its block fits the
     // variables of this program.
-    let started = unsafe { thread_start(thread, &start) };
-    if started.is_err() {
+    unsafe { thread_start(thread, &start) }.map_err(|error| {
         // SAFETY: the pointer comes from `into_raw` above, and no thread has got
         // it.
-        drop(unsafe { Box::from_raw(work) });
-    }
-    started
+        (error, *unsafe { Box::from_raw(work) })
+    })
 }
 
 /// Where a thread begins, with the aligned end of its stack in `rsp` and its

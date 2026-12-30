@@ -103,6 +103,9 @@ pub(super) fn wait(
     flags: u64,
     deadline: u64,
 ) -> Result<u64, CallError> {
+    #[cfg(feature = "test-futex")]
+    crate::tests::futex::record_atomic_call();
+
     let word = Word::new(address, flags)?;
     let expected = u32::try_from(expected).map_err(|_| AxiomError::InvalidArgument)?;
     let buffer = UserBuffer::<Read>::new(address, WORD_BYTES)?;
@@ -143,6 +146,9 @@ pub(super) fn wake(
     count: u64,
     flags: u64,
 ) -> Result<u64, CallError> {
+    #[cfg(feature = "test-futex")]
+    crate::tests::futex::record_atomic_call();
+
     let word = Word::new(address, flags)?;
     let count = u32::try_from(count)
         .ok()

@@ -37,6 +37,7 @@ pub mod heap;
 pub mod memory;
 mod messages;
 mod service;
+mod sync;
 pub mod thread;
 mod thread_local;
 mod threads;
@@ -45,6 +46,7 @@ pub use deadline::*;
 pub use devices::*;
 pub use messages::*;
 pub use service::*;
+pub use sync::{Condvar, Mutex, MutexGuard, Once, WaitOutcome};
 pub use threads::*;
 
 use core::arch::{asm, naked_asm};

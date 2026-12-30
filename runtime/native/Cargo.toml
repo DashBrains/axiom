@@ -10,6 +10,8 @@ description = "no_std runtime for Axiom user programs: entry, syscall wrappers, 
 # Bare metal only, and x86_64 only today: it contains `int 0x80` and the
 # panic handler that every user program links.
 default-target = "x86_64-unknown-none"
+# The sync harness uses std and runs on the host through tools/ci.sh.
+autotests = false
 
 [lib]
 test = false
@@ -21,7 +23,6 @@ wire = { path = "../../protocols/wire" }
 abi = { path = "../../protocols/kernel-abi" }
 program-heap = { path = "heap" }
 thread-block = { path = "thread-block" }
-spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 
 [lints]
 workspace = true

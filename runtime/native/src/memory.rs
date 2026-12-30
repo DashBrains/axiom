@@ -10,10 +10,8 @@ use abi::memory::{
     UNMAP_TO_RESERVED,
 };
 use abi::{AxiomError, Handle, Rights};
-use spin::once::Once;
 
-use crate::threads::Yield;
-use crate::{address, address_mut, close_quietly, handle_from, raw, syscall};
+use crate::{Once, address, address_mut, close_quietly, handle_from, raw, syscall};
 
 /// Creates a memory object of `size` cleared bytes, which are whole pages.
 ///
@@ -45,7 +43,7 @@ pub fn info(object: Handle) -> Result<MemoryInfo, AxiomError> {
 
 /// The handle that the heap and the threads share. It stays open from the first
 /// use on, so that giving memory back never needs a free handle slot.
-static OWN_SPACE: Once<AddressSpace, Yield> = Once::new();
+static OWN_SPACE: Once<AddressSpace> = Once::new();
 
 /// Runs `work` with the shared handle. If the first `work` fails, the program
 /// gets the handle slot back.
