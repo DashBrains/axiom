@@ -6,18 +6,17 @@
 //! kernel context (callee-saved registers and `RFLAGS`) on the current stack,
 //! and resumes the context saved on the next one. A new user thread's stack is
 //! prepared by `prepare_user_stack`, so the first switch to it `iretq`s into
-//! ring 3. Leaving ring 3 for good (`exit`, or a fault) hands the thread's
-//! result to the scheduler, which switches away and never returns to it.
+//! ring 3. Every way back to ring 3 first asks the scheduler whether the thread
+//! has to stop, with interrupts masked until the `iretq`.
 
 use core::arch::naked_asm;
 
-use abi::AxiomError;
-use abi::user;
+use abi::memory::Permissions;
+use abi::{AxiomError, user};
 use x86_64::VirtAddr;
 
 use super::gdt;
 use crate::arch::FaultClass;
-use crate::process::UserReturn;
 
 /// User `RFLAGS`: IF=1 and the reserved bit 1; IOPL=0; AC, NT, TF, DF clear.
 const USER_RFLAGS: u64 = 0x202;
@@ -237,17 +236,34 @@ pub(super) struct FaultSite {
     pub(super) error: u64,
 }
 
-/// Terminates the running user thread after a CPU exception taken at CPL 3.
-/// No kernel code can hold a lock while ring 3 runs, so the scheduler lock is
-/// free here (invariant S2); nothing is allocated (U8).
-pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) -> ! {
-    crate::scheduler::finish_current(UserReturn::Fault(UserFault {
+/// Handles a page fault taken at CPL 3 for `access`. The address and the error
+/// bits in `site` were read with interrupts masked. The wait for a change of the
+/// range runs with interrupts enabled, and they are masked again on return, up
+/// to the `iretq` that runs the instruction again.
+pub(super) fn page_fault(site: FaultSite, access: Permissions) {
+    crate::arch::enable_interrupts();
+    crate::process::page_fault(user_fault(FaultKind::PageFault, site), access);
+    crate::arch::disable_interrupts();
+    crate::scheduler::stop_if_marked();
+}
+
+const fn user_fault(kind: FaultKind, site: FaultSite) -> UserFault {
+    UserFault {
         class: kind.class(),
         kind,
         instruction_pointer: site.rip,
         address: site.address,
         error: site.error,
-    }))
+    }
+}
+
+/// Ends the running process after a CPU exception taken at CPL 3. No kernel
+/// code can hold a lock while ring 3 runs, so every lock is free here (S2);
+/// nothing is allocated (U8).
+pub(super) fn contain_fault(kind: FaultKind, site: FaultSite) -> ! {
+    crate::process::contain_fault(user_fault(kind, site));
+    crate::scheduler::stop_if_marked();
+    panic!("a thread goes on after a fault (U8)");
 }
 
 /// Address of the `int 0x80` entry stub, for the IDT.
@@ -266,6 +282,14 @@ extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
     let (status, value) = crate::syscall::handle(frame.rax, args);
     frame.rax = status;
     frame.rdx = value;
+
+    crate::arch::disable_interrupts();
+    crate::scheduler::stop_if_marked();
+}
+
+/// The first turn of a thread, before it has been in user mode.
+extern "sysv64" fn before_first_entry() {
+    crate::scheduler::stop_if_marked();
 }
 
 /// Saves the current kernel context on the current stack and its stack
@@ -300,11 +324,16 @@ pub(crate) unsafe extern "sysv64" fn switch_context(save: *mut u64, load: u64) {
     )
 }
 
-/// First code of a new user thread, reached by `switch_context`'s `ret`:
-/// loads the argument registers, clears the rest, and `iretq`s to ring 3.
+/// First code of a new user thread, reached by `switch_context`'s `ret` with
+/// interrupts masked: checks whether the thread has to stop, loads the argument
+/// registers, clears the rest, and `iretq`s to ring 3. The 11 words above `rsp`
+/// leave it 8 bytes off the alignment that a `call` needs.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn user_start() {
     naked_asm!(
+        "sub rsp, 8",
+        "call {before_first_entry}",
+        "add rsp, 8",
         "pop rdi",
         "pop rsi",
         "pop rdx",
@@ -321,6 +350,7 @@ unsafe extern "sysv64" fn user_start() {
         "xor r14d, r14d",
         "xor r15d, r15d",
         "iretq",
+        before_first_entry = sym before_first_entry,
     )
 }
 

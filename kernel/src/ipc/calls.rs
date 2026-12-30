@@ -6,9 +6,9 @@ use alloc::{boxed::Box, vec::Vec};
 use handle_table::Access;
 use object_arena::ObjectId;
 
-use super::{Interest, Payload, Transfer, endpoint, endpoint_mut};
+use super::{Payload, Transfer, endpoint, endpoint_mut};
 use crate::objects::{HandleRef, ObjectArena, ProcessHandles};
-use crate::scheduler::{self, clock};
+use crate::scheduler::{self, ThreadSet, clock};
 
 /// Allocates one value and keeps a thin pointer to it.
 pub(crate) fn allocate_one<T>(value: T) -> Result<Box<[T; 1]>, AxiomError> {
@@ -97,7 +97,7 @@ impl Entries {
         }
     }
 
-    #[cfg(feature = "test-msg-call")]
+    #[cfg(any(feature = "test-msg-call", feature = "test-stop"))]
     pub(crate) fn count(&self) -> usize {
         self.occupied.iter().flatten().count()
     }
@@ -202,24 +202,17 @@ pub(crate) fn get_mut(arena: &mut ObjectArena, thread: ObjectId) -> &mut Call {
     call
 }
 
-fn withdraw(arena: &mut ObjectArena, (peer, slot): (ObjectId, usize)) {
-    if let Some(end) = endpoint_mut(arena, peer) {
-        end.remove_waiter(Interest::CallPeer, slot);
-    }
-}
-
-/// Takes all call ownership at normal completion or process teardown.
-/// The returned owner frees payload and references after OBJECTS is dropped.
+/// Takes the call from its thread, whether it has a reply or not. A reply that
+/// comes later finds an abandoned entry. The returned owner frees the payload,
+/// and gives the references to release, after the hold of `OBJECTS`.
 pub(crate) fn take(
     arena: &mut ObjectArena,
     thread_id: ObjectId,
     handles: &mut ProcessHandles,
 ) -> Option<Box<[Call; 1]>> {
     let thread = arena.get_mut(thread_id).ok()?.as_thread_mut().ok()?;
-    let slot = thread.kernel_stack;
     let mut owner = thread.call.take()?;
     let [call] = owner.as_mut();
-    withdraw(arena, (call.peer, slot));
 
     match &call.phase {
         Phase::Waiting => {
@@ -259,7 +252,7 @@ pub(crate) fn wake(arena: &ObjectArena, thread: ObjectId) {
     else {
         panic!("committed reply lost its thread");
     };
-    scheduler::wake_message_waiters(1 << thread.kernel_stack);
+    scheduler::wake(ThreadSet::only(thread.slot));
 }
 
 #[cfg(feature = "test-msg-call")]

@@ -15,6 +15,7 @@ use super::user_memory::{Read, UserBuffer, Write, complete};
 use super::{user_handle, with_own_handles};
 use crate::devices::net::{self, NetError};
 use crate::objects::ProcessHandles;
+use crate::objects::wait::CallError;
 
 /// Frame lengths `net_send` accepts, in bytes.
 const SEND_LENGTHS: core::ops::RangeInclusive<u64> = MIN_FRAME as u64..=FRAME_LIMIT;
@@ -64,10 +65,10 @@ pub(super) fn send(
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = device(caller, handle, Rights::WRITE)?;
     if !SEND_LENGTHS.contains(&length) {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     let source = UserBuffer::<Read>::with_limit(pointer, length, FRAME_LIMIT)?;
 
@@ -83,7 +84,8 @@ pub(super) fn send(
     let frame = buffer
         .get(..source.len())
         .ok_or(AxiomError::InvalidArgument)?;
-    net::send(frame).map_err(net_error).map(|()| 0)
+    net::send(frame).map_err(net_error)?;
+    Ok(0)
 }
 
 /// `net_receive(device, pointer, length)`.
@@ -96,7 +98,7 @@ pub(super) fn receive(
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = device(caller, handle, Rights::READ)?;
     let destination = match length {
         0 => UserBuffer::<Write>::empty(),
@@ -123,7 +125,7 @@ pub(super) fn receive(
 }
 
 /// `net_info(device, pointer)`.
-pub(super) fn info(caller: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn info(caller: ObjectId, handle: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = device(caller, handle, Rights::READ)?;
     let destination = UserBuffer::<Write>::new(pointer, Info::SIZE as u64)?;
 

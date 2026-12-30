@@ -13,8 +13,8 @@ use abi::{AxiomError, Handle, Rights, syscall};
 use object_arena::ObjectId;
 
 use crate::devices::{self, entropy};
-use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error};
-use crate::process::UserReturn;
+use crate::objects::wait::{self, CallError, Pause};
+use crate::objects::{self, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, Block, clock};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
@@ -30,12 +30,16 @@ mod process;
 mod user_memory;
 
 /// Closes a handle as another thread of `process` would (the copy tests).
-#[cfg(any(feature = "test-user-copy", feature = "test-msg-call"))]
+#[cfg(any(
+    feature = "test-user-copy",
+    feature = "test-stop",
+    feature = "test-msg-call"
+))]
 pub(crate) use handles::close as close_handle;
 
 /// Sends as a second thread of the specified caller in a guest fixture.
-#[cfg(feature = "test-msg-call")]
-pub(crate) fn send_as(process: ObjectId, args: [u64; 5]) -> Result<u64, AxiomError> {
+#[cfg(any(feature = "test-msg-call", feature = "test-stop"))]
+pub(crate) fn send_as(process: ObjectId, args: [u64; 5]) -> Result<u64, CallError> {
     let [end, bytes, len, grants, count] = args;
     messages::send(process, end, bytes, len, grants, count)
 }
@@ -49,23 +53,29 @@ pub(crate) fn set_running(process: u32) {
     CURRENT_PROCESS.store(process, Ordering::Release);
 }
 
+/// The running process. `None` on the kernel thread.
+pub(crate) fn running_process() -> Option<ObjectId> {
+    match CURRENT_PROCESS.load(Ordering::Acquire) {
+        0 => None,
+        raw => Some(ObjectId::from_raw(raw)),
+    }
+}
+
 /// Dispatches a decoded user call on the running thread's kernel stack.
 /// IRQs may run during a call. The timer leaves the call running (S1),
 /// and the call releases every lock before yielding (S2).
 pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
-    scheduler::clean_faulted_channels();
     match dispatch(number, args) {
         Ok(value) => (syscall::STATUS_OK, value),
-        Err(error) => (u64::from(error.code()), 0),
+        Err(CallError::Failed(error)) => (u64::from(error.code()), 0),
+        // The thread stops before it returns to its program.
+        Err(CallError::Ended) => (syscall::STATUS_OK, 0),
     }
 }
 
-fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
+fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
-    let process = match CURRENT_PROCESS.load(Ordering::Acquire) {
-        0 => return Err(AxiomError::Busy),
-        raw => ObjectId::from_raw(raw),
-    };
+    let process = running_process().ok_or(AxiomError::Busy)?;
     if number >= syscall::PROVISIONAL {
         return provisional(process, number, args);
     }
@@ -73,11 +83,14 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
     match number {
         syscall::WRITE => console::write(process, arg0, arg1, arg2),
         syscall::EXIT => {
-            crate::process::close_ended_channels(process);
-            scheduler::finish_current(UserReturn::Exited(arg0))
+            crate::process::exit(process, arg0);
+            Err(CallError::Ended)
         }
-        syscall::CLOSE => handles::close(process, arg0).map(|()| 0),
-        syscall::DUPLICATE => handles::duplicate(process, arg0, arg1),
+        syscall::CLOSE => {
+            handles::close(process, arg0)?;
+            Ok(0)
+        }
+        syscall::DUPLICATE => Ok(handles::duplicate(process, arg0, arg1)?),
         syscall::YIELD => {
             scheduler::yield_now();
             Ok(0)
@@ -95,8 +108,8 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         syscall::RENAME => fs::rename(process, arg0, arg1, arg2, arg3, arg4),
         syscall::SPAWN => process::spawn(process, arg0, arg1, arg2, arg3, arg4),
         syscall::WAIT => process::wait(process, arg0, arg1),
-        syscall::SYNC => fs::sync(process, arg0),
-        syscall::CHANNEL => ipc::channel(process),
+        syscall::SYNC => Ok(fs::sync(process, arg0)?),
+        syscall::CHANNEL => Ok(ipc::channel(process)?),
         syscall::SEND => ipc::send(process, arg0, arg1, arg2, arg3, arg4),
         syscall::RECEIVE => ipc::receive(process, arg0, arg1, arg2, arg3, arg4),
         syscall::WAIT_ANY => ipc::wait_any(process, arg0, arg1, arg2),
@@ -104,25 +117,25 @@ fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         syscall::NET_RECEIVE => net::receive(process, arg0, arg1, arg2),
         syscall::NET_INFO => net::info(process, arg0, arg1),
         syscall::TICKS => Ok(clock::ticks()),
-        syscall::TIME => devices::wall_clock::now().ok_or(AxiomError::Unavailable),
+        syscall::TIME => Ok(devices::wall_clock::now().ok_or(AxiomError::Unavailable)?),
         syscall::RANDOM => random(process, arg0, arg1),
-        _ => Err(AxiomError::InvalidArgument),
+        _ => Err(AxiomError::InvalidArgument.into()),
     }
 }
 
 /// The calls that only a program built for this ABI version reaches (ADR 0044).
 /// For every other program they do not exist.
-fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
+fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, CallError> {
     let version = objects::with_objects(|arena, _| crate::process::version(arena, process))?;
     if !version.has_provisional_calls() {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
 
     let [arg0, arg1, arg2, arg3, arg4, _] = args;
     match number {
         syscall::MEMORY_CREATE => memory::create(process, arg0, arg1, arg2),
         syscall::MEMORY_INFO => memory::info(process, arg0, arg1),
-        syscall::ADDRESS_SPACE_SELF => memory::own_space(process),
+        syscall::ADDRESS_SPACE_SELF => Ok(memory::own_space(process)?),
         syscall::ADDRESS_SPACE_INFO => memory::space_info(process, arg0, arg1),
         syscall::ADDRESS_SPACE_MAP => memory::map(process, arg0, arg1),
         syscall::ADDRESS_SPACE_RESERVE => memory::reserve(process, arg0, arg1, arg2),
@@ -135,7 +148,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ax
         syscall::CHANNEL_RECEIVE => messages::receive(process, args),
         syscall::HANDLE_INFO => messages::handle_info(process, arg0, arg1),
         syscall::CHANNEL_CALL => message_call::call(process, [arg0, arg1, arg2]),
-        _ => Err(AxiomError::InvalidArgument),
+        _ => Err(AxiomError::InvalidArgument.into()),
     }
 }
 
@@ -175,43 +188,35 @@ fn with_own_handles<R>(
     process: ObjectId,
     f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
-    objects::with_objects(|arena, _| {
-        let mut handles = core::mem::take(
-            &mut arena
-                .get_mut(process)
-                .map_err(arena_error)?
-                .as_process_mut()?
-                .handles,
-        );
-
-        let result = f(arena, &mut handles);
-
-        if let Ok(Object::Process(process)) = arena.get_mut(process) {
-            process.handles = handles;
-        }
-        result
-    })
+    objects::with_objects(|arena, _| crate::process::with_handles_taken(arena, process, f))
 }
 
-/// `sleep(ticks)`: blocks for at least `ticks` timer ticks; 0 yields.
-fn sleep(ticks: u64) -> Result<u64, AxiomError> {
+/// `sleep(ticks)`: blocks for at least `ticks` timer ticks; 0 yields. A wake
+/// that is not its deadline does not end it.
+fn sleep(ticks: u64) -> Result<u64, CallError> {
     if ticks == 0 {
         scheduler::yield_now();
-    } else {
-        scheduler::block_current(Block::Until(clock::ticks().saturating_add(ticks)));
+        return Ok(0);
     }
-    Ok(0)
+
+    let deadline = clock::ticks().saturating_add(ticks);
+    wait::until(|_, _| {
+        if clock::ticks() < deadline {
+            return Err(Pause::Park(Block::Until(deadline)));
+        }
+        Ok(0)
+    })
 }
 
 /// `random(pointer, length)`: checks the length, then that a source exists,
 /// then the user memory; fills a buffer on the kernel stack and copies it
 /// out only if it filled completely.
-fn random(process: ObjectId, pointer: u64, length: u64) -> Result<u64, AxiomError> {
+fn random(process: ObjectId, pointer: u64, length: u64) -> Result<u64, CallError> {
     if length > syscall::MAX_RANDOM {
-        return Err(AxiomError::InvalidArgument);
+        return Err(AxiomError::InvalidArgument.into());
     }
     if !entropy::present() {
-        return Err(AxiomError::Unavailable);
+        return Err(AxiomError::Unavailable.into());
     }
     if length == 0 {
         return Ok(0);

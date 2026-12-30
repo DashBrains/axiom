@@ -488,14 +488,18 @@ pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError
     })
 }
 
-/// Gives mapped pages the access of `mapping.kind`. They show
-/// `mapping.frames` before and after. When this returns, no CPU can use a page
-/// with its old access.
-pub(crate) fn protect_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
+/// Takes the access away that pages of `kind` do not have. When this returns,
+/// no CPU can use the pages of `range` with more.
+pub(crate) fn take_user_access(range: UserRange, kind: UserPage) -> Result<(), MemoryError> {
+    with_space(range.root, |memory| {
+        memory.page_table.take_user_access(range, kind)
+    })
+}
+
+/// Gives mapped pages the access of `mapping.kind`, which allows all that they
+/// allow now. They show `mapping.frames` before and after.
+pub(crate) fn give_user_access(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
     with_space(mapping.range.root, |memory| {
-        memory
-            .page_table
-            .take_user_access(mapping.range, mapping.kind)?;
         synchronize(&mapping);
         memory
             .page_table

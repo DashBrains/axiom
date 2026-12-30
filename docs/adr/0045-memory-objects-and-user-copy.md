@@ -232,10 +232,13 @@ counts as an unmap that is not finished, except that a call buffer in it is refu
 a thread that faults in it gets the fault, see [ADR 0049](0049-revocation-domains.md).
 The kernel never picks an address in it. The hardware does not know the mark, so another
 thread can already use pages that a map has written, and pages that an unmap has not
-reached yet.
+reached yet. A fault waits only if the permissions after the change allow the access.
+Otherwise it is real at once. [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md)
+says how a thread waits after a fault.
 
 The address space owns the change with its reserves, not the calling thread. If the
-thread is ended in between, the change still finishes.
+thread is ended in between, the change still finishes. Until other work can take over a
+change, the thread that runs it finishes it before it stops.
 
 Removal by a revocation follows the same steps, and so does a single page that the
 kernel takes away or replaces by its copy. A revocation of a guard that the range
@@ -253,13 +256,11 @@ killed, the change finishes. See [ADR 0048](0048-jobs-and-quotas.md). A running 
 of the address space can use a page before it is taken back, which is an exception to
 the no-effect rule of ADR 0044.
 
-**One CPU and several.** The present kernel does steps 2 to 4 of a protect for one
-group of at most 512 pages after another, each group in one hold of the lock. This
-is correct because the process has one thread, which is in the call, and the kernel
-has one CPU. Nothing uses the address space between two groups. With more threads or
-CPUs, step 2 must be done for the whole range before step 4 begins. Two parts of the
-range can show the same frame. If one part is already executable while the other can
-still be written, a thread can change code that the kernel has prepared.
+**One CPU and several.** The present kernel changes at most 512 pages in one hold of the
+lock, and has one CPU, so step 3 is part of the hold that takes the access away. A
+protect does step 2 for the whole range before step 4 begins. Two parts of the
+range can show the same frame. If one part were already executable while the other could
+still be written, a thread could change code that the kernel has prepared.
 
 If a CPU faults on an old translation, the kernel resolves the fault and the program
 does not see it.
@@ -356,7 +357,9 @@ These rules complete the steps.
   `InvalidArgument`.
 - **What a waiting thread owns.** Memory or a kernel record that must survive a wait
   belongs to the thread object, and ending the thread releases it. An
-  example is the pages of an object that is not created yet.
+  example is the pages of an object that is not created yet. The kernel stack of
+  a thread counts as part of it, because a thread that has to stop unwinds first
+  ([ADR 0059](0059-threads-thread-local-storage-and-vector-state.md)).
 - **Input that changes.** Other threads and processes can write to a buffer during
   a call. The kernel reads each input byte once and uses what it read. The
   content is then any mix of the old and new bytes.

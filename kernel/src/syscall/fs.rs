@@ -28,11 +28,10 @@ use handle_table::Access;
 use object_arena::ObjectId;
 use vfs::{FileSystem, Location, NodeId, OpenFile, OpenOptions, Position, Rename, Seek, Whence};
 
-use super::user_memory::{
-    MAX_COPY, NEVER, Read, Round, Stop, UserBuffer, Write, attempt, complete,
-};
+use super::user_memory::{MAX_COPY, Read, Round, Stop, UserBuffer, Write, attempt, complete};
 use super::{check_rights, user_handle, with_own_handles};
 use crate::filesystem::{self, close, with_fs};
+use crate::objects::wait::CallError;
 use crate::objects::{self, Object, ObjectArena, ProcessHandles, arena_error, drop_reference};
 use crate::process as task;
 
@@ -142,7 +141,7 @@ pub(super) fn write(
     handle: Handle,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     check_handle(process, handle, file(Rights::WRITE))?;
     let source = UserBuffer::<Read>::new(pointer, length)?;
 
@@ -176,7 +175,7 @@ pub(super) fn read(
     handle: Handle,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     check_handle(process, handle, file(Rights::READ))?;
     let destination = UserBuffer::<Write>::new(pointer, length)?;
 
@@ -197,7 +196,7 @@ pub(super) fn read(
         drop(description);
 
         let bytes = space.get(..count).ok_or(AxiomError::InvalidArgument)?;
-        let done = attempt(process, NEVER, |round| {
+        let done = attempt(process, |round| {
             let id = round.handles.get(handle, file(Rights::READ))?;
             let destination = round.memory.check(round.arena, &destination)?;
             let present = round.memory.ready()?;
@@ -250,7 +249,7 @@ pub(super) fn open(
     pointer: u64,
     length: u64,
     flags: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let base_handle = user_handle(base)?;
     let (rights, options) = parse_open_flags(flags)?;
 
@@ -323,7 +322,7 @@ pub(super) fn open(
         Ok(handle) => Ok(u64::from(handle.to_raw())),
         Err(error) => {
             close(node);
-            Err(error)
+            Err(error.into())
         }
     }
 }
@@ -339,7 +338,7 @@ pub(super) fn seek(
     handle: u64,
     offset: u64,
     whence: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
     let mut description = Held::new(take_file(process, handle, Rights::NONE)?);
     let seek = Seek {
@@ -352,12 +351,13 @@ pub(super) fn seek(
     with_own_handles(process, |arena, handles| {
         let id = handles.get(handle, file(Rights::NONE))?;
         *arena.get_mut(id).map_err(arena_error)?.as_file_mut()? = description.value;
-        Ok(offset)
-    })
+        Ok(())
+    })?;
+    Ok(offset)
 }
 
 /// `truncate(file, length)`.
-pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, AxiomError> {
+pub(super) fn truncate(process: ObjectId, handle: u64, length: u64) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
     let mut description = Held::new(take_file(process, handle, Rights::WRITE)?);
 
@@ -374,7 +374,7 @@ fn take_file(
     process: ObjectId,
     handle: Handle,
     rights: Rights,
-) -> Result<Taken<OpenFile>, AxiomError> {
+) -> Result<Taken<OpenFile>, CallError> {
     complete(process, |round| {
         let id = round.handles.get(handle, file(rights))?;
         Held::take(round.arena, id)
@@ -397,7 +397,7 @@ fn synced(result: Result<(), AxiomError>) -> Result<u64, AxiomError> {
 }
 
 /// `stat(handle, pointer)`.
-pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, AxiomError> {
+pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
     let destination = UserBuffer::<Write>::new(pointer, Stat::SIZE as u64)?;
     let find = |handles: &ProcessHandles| file_or_directory(handles, handle, Rights::READ);
@@ -413,7 +413,7 @@ pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, 
         let record = with_fs(|fs| fs.stat(node.value))?.encode();
         drop(node);
 
-        let done = attempt(process, NEVER, |round| {
+        let done = attempt(process, |round| {
             find(round.handles)?;
             deliver(round, &destination, &record)
         })?;
@@ -447,7 +447,7 @@ pub(super) fn readdir(
     index: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
     check_handle(process, handle, directory(Rights::READ))?;
     let destination = UserBuffer::<Write>::new(pointer, length)?;
@@ -475,7 +475,7 @@ pub(super) fn readdir(
         };
         let bytes = record.get(..total).ok_or(AxiomError::InvalidArgument)?;
 
-        let done = attempt(process, NEVER, |round| {
+        let done = attempt(process, |round| {
             round.handles.get(handle, directory(Rights::READ))?;
             deliver(round, &destination, bytes)
         })?;
@@ -496,7 +496,7 @@ fn base_and_path(
     handle: u64,
     source: (u64, u64),
     buffer: &mut [u8; MAX_PATH],
-) -> Result<(Held<NodeId>, &[u8]), AxiomError> {
+) -> Result<(Held<NodeId>, &[u8]), CallError> {
     let handle = user_handle(handle)?;
     let access = directory(Rights::READ | Rights::WRITE);
     check_handle(process, handle, access)?;
@@ -527,10 +527,10 @@ pub(super) fn mkdir(
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let mut buffer = [0u8; MAX_PATH];
     let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
-    synced(with_fs(|fs| vfs::mkdir(fs, base.value, path)))
+    Ok(synced(with_fs(|fs| vfs::mkdir(fs, base.value, path)))?)
 }
 
 /// `unlink(directory, path, path_length)`.
@@ -543,10 +543,10 @@ pub(super) fn unlink(
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let mut buffer = [0u8; MAX_PATH];
     let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
-    synced(with_fs(|fs| vfs::unlink(fs, base.value, path)))
+    Ok(synced(with_fs(|fs| vfs::unlink(fs, base.value, path)))?)
 }
 
 /// `rmdir(directory, path, path_length)`.
@@ -559,10 +559,10 @@ pub(super) fn rmdir(
     handle: u64,
     pointer: u64,
     length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let mut buffer = [0u8; MAX_PATH];
     let (base, path) = base_and_path(process, handle, (pointer, length), &mut buffer)?;
-    synced(with_fs(|fs| vfs::rmdir(fs, base.value, path)))
+    Ok(synced(with_fs(|fs| vfs::rmdir(fs, base.value, path)))?)
 }
 
 /// `rename(directory, from, from_length, to, to_length)`.
@@ -577,7 +577,7 @@ pub(super) fn rename(
     from_length: u64,
     to: u64,
     to_length: u64,
-) -> Result<u64, AxiomError> {
+) -> Result<u64, CallError> {
     let handle = user_handle(handle)?;
     let access = directory(Rights::READ | Rights::WRITE);
     check_handle(process, handle, access)?;
@@ -604,5 +604,7 @@ pub(super) fn rename(
         .get(..to_source.len())
         .ok_or(AxiomError::InvalidArgument)?;
     let base = base.value;
-    synced(with_fs(|fs| vfs::rename(fs, Rename { base, from, to })))
+    Ok(synced(with_fs(|fs| {
+        vfs::rename(fs, Rename { base, from, to })
+    }))?)
 }

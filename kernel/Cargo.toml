@@ -54,6 +54,9 @@ qemu-test = []
 # Hooks that change a user page or a call between its rounds, for the cases
 # below that need them.
 user-page-hooks = ["qemu-test"]
+# Hooks that end a process or a thread at a chosen point, and turns without the
+# reaper, for the cases about stops.
+thread-hooks = ["user-page-hooks"]
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
@@ -106,6 +109,9 @@ test-shm = ["user-page-hooks", "dep:word-count"]
 test-shm-negative = ["user-page-hooks"]
 test-msg = ["user-page-hooks"]
 test-msg-negative = ["user-page-hooks"]
+test-stop = ["thread-hooks"]
+test-last-close = ["thread-hooks"]
+test-fault-wait = ["thread-hooks"]
 test-msg-call = ["user-page-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
