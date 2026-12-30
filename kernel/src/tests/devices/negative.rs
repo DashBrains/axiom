@@ -19,7 +19,8 @@ use super::{
 };
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
-use crate::devices::reset::hooks::HOLD;
+use crate::devices::registry;
+use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD};
 use crate::objects;
 use crate::process::usermode::CODE_BASE;
 use crate::scheduler::clock;
@@ -245,6 +246,15 @@ fn assignment(c: &mut Checks, disks: Disks) {
             [port, ahci, shared].map(|place| try_with(list, place.number())),
             [Err(UNSUPPORTED); 3],
         );
+    let sibling = Place::find("another function of that controller", |function| {
+        (function.address.bus, function.address.device) == (ahci.address.bus, ahci.address.device)
+            && function.address != ahci.address
+    });
+    registry::claim(sibling.address).expect("claim the sibling");
+    let busy = try_with(list, ahci.number());
+    registry::release(sibling.address).expect("release the sibling");
+    c.check("a function is busy with one that shares its device number")
+        .equals(busy, Err(BUSY));
     c.check("nor can a function without a reset")
         .equals(try_with(list, fixed.number()), Err(UNSUPPORTED));
     c.check("none of them has changed its state").equals(
@@ -289,7 +299,7 @@ fn assignment(c: &mut Checks, disks: Disks) {
 fn limits(c: &mut Checks, disks: Disks) {
     let root = Root::new();
     let (mut p, list) = root.program();
-    let _held = Hooked::on(&HOLD);
+    let held = Hooked::on(&HOLD);
     let number = disks.modern.number();
     let own = block::info().expect("the kernel has a disk").address;
     let own = Place::find("the kernel's disk", |function| function.address == own);
@@ -316,8 +326,23 @@ fn limits(c: &mut Checks, disks: Disks) {
     for copy in copies {
         p.close(copy).expect("close");
     }
+    drop(held);
+    let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    let stuck = assign(&mut p, list, number);
     c.check("and can be assigned with room for it")
-        .equals(assign(&mut p, list, number).is_ok(), true);
+        .equals(stuck.is_ok(), true);
+    assert!(disks.modern.settles_as(DeviceState::Stuck), "it is stuck");
+    let fillers = Fillers::new();
+    let refused = assign(&mut p, list, number);
+    drop(fillers);
+    c.check("without a free object a stuck device stays stuck and with its handle")
+        .equals(
+            (refused, stuck.map(|device| state(&mut p, device))),
+            (Err(FULL), Ok(DeviceState::Stuck)),
+        );
+    drop(hidden);
+    let working = assign(&mut p, list, number).expect("device_assign");
+    assert_eq!(wait(&mut p, working, FOREVER), Ok(DeviceState::Ready));
 }
 
 fn waiting(c: &mut Checks, disks: Disks) {

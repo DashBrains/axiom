@@ -229,7 +229,9 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     assert_ne!(activity(place), 0, "the disk works for its last owner");
 
     let start = clock::ticks();
+    let held = Hooked::on(&HOLD);
     let device = assign(&mut p, list, place.number()).expect("device_assign");
+    drop(held);
     let mut owners = [0; 2];
     while place.state() == DeviceState::Preparing {
         owners[0] += 1;
@@ -238,7 +240,7 @@ fn first_use(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
         scheduler::kernel_yield();
     }
     c.check("nobody can claim the device in any turn of its reset")
-        .equals(owners[1], owners[0]);
+        .equals((owners[1], owners[0] > 0), (owners[0], true));
     c.check("then it is ready, and still nobody can claim it")
         .equals(
             (
@@ -286,8 +288,16 @@ fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
     let hidden = Hooked::on(&HIDE_CONFIRMATION);
     let first = assign(&mut p, list, number).expect("device_assign");
     c.check("a device without a confirmation is stuck").equals(
-        (wait(&mut p, first, FOREVER), place.state()),
-        (Ok(DeviceState::Stuck), DeviceState::Stuck),
+        (
+            wait(&mut p, first, FOREVER),
+            state(&mut p, first),
+            place.state(),
+        ),
+        (
+            Ok(DeviceState::Stuck),
+            DeviceState::Stuck,
+            DeviceState::Stuck,
+        ),
     );
     c.check("it has lost its addresses and answers to none")
         .equals(
@@ -306,6 +316,12 @@ fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
         );
     c.check("an ended device ends its wait at once")
         .equals(wait(&mut p, first, 0), Ok(DeviceState::Ended));
+    drop(held);
+    c.check("the second try is stuck too, and the first object stays ended")
+        .equals(
+            (wait(&mut p, second, FOREVER), state(&mut p, first)),
+            (Ok(DeviceState::Stuck), DeviceState::Ended),
+        );
     c.check("its record stays, and its last handle changes nothing")
         .equals(
             (
@@ -314,11 +330,8 @@ fn stuck(c: &mut Checks, disks: Disks, spare: &mut SpareDisk) {
                 state(&mut p, second),
                 device_objects(),
             ),
-            (Ok(number), Ok(()), DeviceState::Preparing, 1),
+            (Ok(number), Ok(()), DeviceState::Stuck, 1),
         );
-    drop(held);
-    c.check("the second try is stuck too")
-        .equals(wait(&mut p, second, FOREVER), Ok(DeviceState::Stuck));
     p.close(second).expect("close");
     c.check("without a handle the device stays stuck, and no object is left")
         .equals((place.state(), device_objects()), (DeviceState::Stuck, 0));
@@ -593,7 +606,8 @@ fn turns(c: &mut Checks, disks: Disks) {
     // the timer ends a halt.
     let (first_step, start) = (STEPS.load(Ordering::Relaxed), clock::ticks());
     let mut turns = 0;
-    while clock::ticks() < start + 20 {
+    // A slow host can skip ticks, but the next one always brings a step.
+    while clock::ticks() < start + 20 || STEPS.load(Ordering::Relaxed) == first_step {
         scheduler::kernel_yield();
         turns += 1;
     }

@@ -603,7 +603,9 @@ and `handles` QEMU cases check these rules.
   duplicating a holder takes a reference, and closing or destroying it drops the
   reference. A process and its live threads hold each other. Every end of a
   process marks its threads, and a stopped thread holds nothing, so that circle
-  always opens.
+  always opens. The registry entry of a device names its object without a
+  reference. Only if the last handle closes during a reset, the reference of that
+  handle moves to the entry until the reset has ended (D11).
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose

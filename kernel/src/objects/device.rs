@@ -111,6 +111,10 @@ pub(super) fn has_work() -> bool {
 
 /// Gives every device one short step. For the kernel thread, with no lock held.
 pub(super) fn run() {
+    if !has_work() {
+        return;
+    }
+
     for address in registry::due_resets() {
         registry::step_reset(address);
         if let Some(settled) = with_objects(|arena, _| settle(arena, address)) {

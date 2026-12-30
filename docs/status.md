@@ -72,7 +72,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`,
   `git diff --check`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
   release kernel, and `tools/check-programs.sh` passed.
-- `udev-reset` (61 checks), `udev-negative` (44 checks), `device-reset`, `abi-version`,
+- `udev-reset` (61 checks), `udev-negative` (46 checks), `device-reset`, `abi-version`,
   `handles`, `threads-negative`, `msg-negative`, `boot`, `shell`, and `userland` passed in
   debug. `udev-reset`, `udev-negative`, and `boot` passed in release.
 - The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
