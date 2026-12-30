@@ -367,6 +367,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4"
+version = "0.7.0"
+dependencies = [
+ "crc",
+ "mkext4",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -660,6 +668,13 @@ version = "0.7.0"
 [[package]]
 name = "mkdatadisk"
 version = "0.7.0"
+
+[[package]]
+name = "mkext4"
+version = "0.7.0"
+dependencies = [
+ "crc",
+]
 
 [[package]]
 name = "mkfatdisk"
