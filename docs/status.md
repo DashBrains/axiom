@@ -119,13 +119,14 @@ Changed files:
 
 Decisions:
 
-- The closed sets form a list that is linked through them. The hold that drops the last handle puts
-  the set there, and the thread that closes it empties the list. If that thread has to stop, the reaper
-  goes on before it takes the thread. So a thread that ends has nothing to hand over.
+- The closed sets form a list that is linked through them, in the order in which they were closed. The
+  hold that drops the last handle puts the set at its end, and the thread that closes it takes the sets
+  apart up to its own. So sets that are closed later do not hold up a `close`. If the thread has to
+  stop, the reaper goes on before it takes the thread, so a thread that ends has nothing to hand over.
 - A device in an entry returns `Unsupported`, and `object_wait` stays the wait for it. The condition
   timer, a deadline, and a period return `InvalidArgument`.
-- The runtime keeps the handle of an entry in its `WaitEntry`, so a program cannot change an entry with
-  another handle by mistake.
+- The runtime keeps the set and the handle of an entry in its `WaitEntry`. So a program cannot change an
+  entry with another handle by mistake, or use it with another set.
 - `wait_any` is unchanged, and the services still use it.
 - The set of waiting threads in an object has 32 bits instead of 64, one for each thread that can exist.
   That made room for the list of entries, and an object still has at most 96 bytes.
@@ -133,7 +134,7 @@ Decisions:
 
 Measurements:
 
-- The release kernel has 1,018,336 bytes. It had 988,000 before.
+- The release kernel has 1,021,744 bytes. It had 988,000 before.
 - A slot of a set has 64 bytes, and a set another 72. Twelve sets with all 8,192 entries took 525,232
   bytes of the heap. The table of the objects takes 96 KiB instead of 104, because the smaller set of
   waiting threads made an entry 8 bytes smaller. The heap in use after boot fell to 1,200,512 bytes in
@@ -169,16 +170,82 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   seven debug runs and one release run.
 - 84 mistakes, each made alone in a copy, all failed a check. 83 of them failed `waitset`. One, a signal
   that reaches a closed set, failed only the host tests.
+- The order of the closed sets and the checks that came with it have 19 mistakes of their own. All failed
+  `waitset`.
 - The full suites are left to the hosted CI.
 
 Limits:
 
 - Timers, interrupts, and devices cannot be in a set yet. `netd` and `wcd` do not use sets yet.
 - Without jobs, four programs can take the 8,192 entries that all programs have together.
-- The limit of 128 entries for one object follows from the limit of 32 processes.
+- The limit of 128 entries for one object follows from the limit of 32 address spaces. An ended process
+  keeps its own until its sets are taken apart.
 - That no wake is lost on several CPUs comes from reading the code. One CPU ran.
 
 The next step, timers in wait sets, has not started.
+
+## M42 exceptions and foreign execution, design
+
+Complete. ADR 0050 now has all that is needed to build fault handlers in user space and processes whose
+system calls go to a service. Only documents changed. None of the calls exists yet, and the interface
+version stays 1.11.
+
+A thread that faults will stop, and a handler will receive a report with a ticket. The first valid
+answer to the ticket decides. If nobody answers with a resume, the fault goes to the next handler
+outward, and at the end the process ends. A foreign process uses the same way for its system calls, and
+nothing that it does reaches the native interface.
+
+Changed files:
+
+- `docs/adr/0050-exceptions-and-foreign-execution.md` has its decisions from before, and now also the
+  calls and records to the byte, the order of the checks, the states of a stopped thread, the locks, the
+  rules for the x86-64 entry, the limits, the tests, and the order of work.
+- ADRs 0044, 0045, 0047, 0059, and 0061 to 0063 name what it changes or settles. Each place that
+  describes present behavior says when the change comes.
+- The architecture and the design name the record and say that it is not built.
+- The index of the records and the roadmap named the record before and are still right. The invariants did
+  not change, because they describe the code. The record lists those that change.
+
+Decisions:
+
+- A `syscall` entry of its own for each CPU finds the kernel stack. The kernel uses neither `swapgs` nor
+  data relative to `gs`, so `gs` belongs to the program.
+- `fault_stop` waits only until one CPU has confirmed that it entered the kernel. It does not sleep until
+  the report is there. A mark in the next report shows which one satisfies the request.
+- When a handler passes a fault on, or its port closes, the kernel moves the sleeping thread to the next
+  port. The thread does not run for that.
+- A service has settled only after every foreign process on its ports has settled. So a new instance never
+  meets a running program of the old one.
+- The holder of a ticket can read and write the memory of the stopped foreign process by address. This is
+  the one exception to the rule of ADR 0063.
+- `ADMIN` on a process becomes control over its code, because its holder can bind a fault port there.
+- The range of a foreign process starts at 0x10000 and ends one page below the end of the lower half.
+- Until jobs exist, only programs that the kernel starts from a fixed list can create foreign processes.
+- Later work decides on one call that answers and receives, on a port for each foreign thread, and on the
+  vector registers of a stopped thread. All three can be added.
+- No dependency was added.
+
+Changed text of the first version of the record:
+
+- The wait of `fault_stop` is short, as above. It ended with the thread or the port before.
+- A register value is refused only after the ticket was found valid.
+- The reason for a separate stack for debug traps was wrong. No program can cause such a trap inside the
+  kernel. The stack stays as a guard.
+
+Checks:
+
+- Every link and anchor in the changed documents leads to its target, and every row of a table has as
+  many cells as its head. `git diff --check` passed.
+- Nothing was built or run, because no code changed.
+
+Limits:
+
+- The rules for the entry come from Intel's manual and from reading the kernel. No test shows them yet.
+  AMD's manual was not read again.
+- The emulator does not show all of them. The record has a list for real machines and for KVM.
+- Nothing was measured. The cost of a forwarded system call is counted from the design.
+
+The first step, the library for the states of a stopped thread, has not started.
 
 ## M41 delegated process control, step 2
 

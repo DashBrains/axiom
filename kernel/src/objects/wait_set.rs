@@ -6,10 +6,12 @@
 //! - **References:** an entry has none. It goes in the hold that takes its handle
 //!   out of the table ([`super::take_handle`]), so the object outlives it. A timer
 //!   names no object, and goes with the set at the latest.
-//! - **The end:** the hold that drops the last handle closes the set and puts it on
-//!   the list here. The `close` then takes the entries out of the lists of their
-//!   objects, [`STEP`] in each hold. If its thread has to stop, the reaper goes on
-//!   before it takes that thread, so before the process has ended.
+//! - **The end:** the hold that drops the last handle closes the set and puts it at the
+//!   end of the list here. The `close` then takes entries out of the lists of their
+//!   objects, [`STEP`] in each hold and the first set first, until its own set is gone.
+//!   Each later set has a `close` of its own. If the thread of one has to stop, the
+//!   reaper goes on with the list before it takes that thread, so before the process has
+//!   ended.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,9 +37,21 @@ pub(super) const STEP: usize = 64;
 /// Room for entries that live sets have taken. Changes only in a hold of `OBJECTS`.
 static USED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
-/// The closed sets with a step to do, linked through [`WaitSet::next`]. The lock is
-/// taken only in a hold of `OBJECTS`, and nothing is taken after it.
-static CLOSED: Lock<Option<ObjectId>> = Lock::new(LockName::Reaper, None);
+/// The closed sets with a step to do, in the order in which they were closed, linked
+/// through [`WaitSet::next`]. The lock is taken only in a hold of `OBJECTS`, and nothing
+/// is taken after it.
+struct Closed {
+    first: Option<ObjectId>,
+    last: Option<ObjectId>,
+}
+
+static CLOSED: Lock<Closed> = Lock::new(
+    LockName::Reaper,
+    Closed {
+        first: None,
+        last: None,
+    },
+);
 
 pub(crate) struct WaitSet {
     pub entries: Set,
@@ -147,11 +161,32 @@ pub(super) fn drop_last_handle(arena: &mut ObjectArena, id: ObjectId) -> bool {
         return false;
     }
 
-    let next = CLOSED.lock().replace(id);
-    let set = set_at(arena, id);
-    set.entries.close();
-    set.next = next;
+    set_at(arena, id).entries.close();
+    enqueue(arena, id);
     true
+}
+
+/// Puts a set at the end of the list of closed ones.
+fn enqueue(arena: &mut ObjectArena, id: ObjectId) {
+    let last = {
+        let mut closed = CLOSED.lock();
+        if closed.first.is_none() {
+            closed.first = Some(id);
+        }
+        closed.last.replace(id)
+    };
+    if let Some(last) = last {
+        set_at(arena, last).next = Some(id);
+    }
+}
+
+/// Takes the first set off the list. `next` is the one behind it.
+fn dequeue(next: Option<ObjectId>) {
+    let mut closed = CLOSED.lock();
+    closed.first = next;
+    if next.is_none() {
+        closed.last = None;
+    }
 }
 
 /// Closes a set of a process that has ended. Its handles go later.
@@ -167,7 +202,7 @@ pub(super) fn take_apart(arena: &mut ObjectArena, id: ObjectId) -> bool {
 
 /// Whether a closed set has a step to do.
 pub(super) fn has_work() -> bool {
-    CLOSED.lock().is_some()
+    CLOSED.lock().first.is_some()
 }
 
 /// What a step has left over. Its memory is freed after the hold (O3).
@@ -175,13 +210,13 @@ pub(super) type Remains = Option<Box<[WaitSet; 1]>>;
 
 /// Does one step for the first closed set. `None` if there is none.
 pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
-    let id = (*CLOSED.lock())?;
+    let id = CLOSED.lock().first?;
     if !take_apart(arena, id) {
         return Some(None);
     }
 
     let set = set_at(arena, id);
-    *CLOSED.lock() = set.next.take();
+    dequeue(set.next);
     let (owner, capacity) = (set.entries.owner(), set.entries.capacity());
     USED_ENTRIES.fetch_sub(capacity.into(), Ordering::Relaxed);
     // The process is not settled before its sets are gone.
@@ -198,13 +233,21 @@ pub(super) fn step(arena: &mut ObjectArena) -> Option<Remains> {
     }
 }
 
-/// Takes every closed set apart, with the one that the caller has closed among them.
+/// Takes the closed sets apart, from the first one to the set `id` of the caller. So sets
+/// that are closed later do not hold it up.
 ///
 /// # Errors
 ///
 /// [`CallError::Ended`] if the thread is marked. The reaper goes on without it.
-pub(crate) fn finish_closed() -> Result<(), CallError> {
-    while let Some(remains) = wait::until(|arena, _| Ok(step(arena)))? {
+pub(crate) fn finish_closed(id: ObjectId) -> Result<(), CallError> {
+    let round = |arena: &mut ObjectArena| {
+        if arena.get(id).is_err() {
+            return None;
+        }
+        step(arena)
+    };
+
+    while let Some(remains) = wait::until(|arena, _| Ok(round(arena)))? {
         drop(remains);
     }
     Ok(())

@@ -64,7 +64,9 @@ The scheduler runs up to 32 user threads, 16 of them in one process, and a kerne
 thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
-user faults by ending the offending program.
+user faults by ending the offending program. [Exceptions and foreign
+execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
+space that can repair a fault. None of it exists yet.
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken
@@ -279,10 +281,11 @@ number, and the conditions that hold now. An entry is reported by every wait whi
 or once until the program arms it again. Channels, processes, threads, and the network device can be
 in a set. A set stays in its process.
 
-A change of an object walks through the entries that watch it, at most 128, and puts them on the ready
-lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
+A change of an object walks through the entries that watch it, 4 at most for each process, and puts them
+on the ready lists of their sets. A wait looks only at the ready list, so its cost does not grow with the set. An
 entry goes in the hold that takes its handle out of the table. The `close` of a set takes its entries
-out in groups of 64, and the reaper finishes that if the thread has to stop. The crate `wait-set` has
+out in groups of 64, after those of sets that were closed before it. The reaper finishes that if the
+thread has to stop. The crate `wait-set` has
 the lists, `objects/wait_set.rs` the object, its limits, and its end, and `syscall/wait_set.rs` the
 calls. [Wait sets](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#wait-sets)
 

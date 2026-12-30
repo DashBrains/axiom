@@ -261,6 +261,8 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
         } = round;
         let set = handles.get(set, WAIT)?;
         let events = memory.check(arena, &buffer)?;
+        // A look has an effect on the list, and this array may turn out to be a wrong one.
+        memory.settled()?;
 
         let mut sets = Sets(arena);
         // One reading for the whole round, so a timer and the deadline that pass at the
@@ -269,13 +271,15 @@ pub(super) fn wait(caller: ObjectId, args: [u64; 4]) -> Result<u64, CallError> {
         let mut scan = Scan::start(&mut sets, (set, tick_start(now)));
         let mut next = scan.find(&mut sets, look);
         if next.is_none() {
-            memory.settled()?;
             let block = nothing_ready(&mut sets, set, (now, deadline))?;
-            wait.register(arena, (set, Event::Set));
+            // A round that goes on at once waits for no wake.
+            if !sets.set(set).has_ready() {
+                wait.register(arena, (set, Event::Set));
+            }
             return Err(Stop::Event(block));
         }
 
-        // Nothing is taken off the list before every page is there.
+        // No ready event leaves the list before all pages of the event array are there.
         let present = memory.ready()?;
         let mut written = 0;
         while let Some(found) = next {

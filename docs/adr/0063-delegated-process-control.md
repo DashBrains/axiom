@@ -21,8 +21,10 @@ The end of a process becomes visible when its handles and its memory are gone.
 | The entry library in a new process | Later, with the kernel interface candidate ([ADR 0044](0044-kernel-abi-version-and-entry-library.md)) |
 | All of this on ARM64 | Later, with ARM64 user mode |
 
-Native programs have no `fork` and no `exec`. No call reads or writes the memory of another process
-by address. A creator uses a memory object that both map.
+Native programs have no `fork` and no `exec`. No call reads or writes the memory of another process by
+address, except for a foreign thread that is stopped, with its ticket ([ADR
+0050](0050-exceptions-and-foreign-execution.md#memory-of-the-stopped-process)). A creator uses a memory
+object that both map.
 
 A **creator** is the process that calls `process_create`, such as a loader or a supervisor. The
 **target** is the process or the address space that a call changes.
@@ -62,6 +64,7 @@ need no second path.
 | --- | --- | --- | --- | --- |
 | `process_install`, `thread_create` for another process | Works | `Busy` | `NotFound` | `NotFound` |
 | `thread_start` from another process, for a thread that has not started | Starts the process | `Busy` | `NotFound` | `NotFound` |
+| Later: `thread_create` and `thread_start` for a foreign process ([ADR 0050](0050-exceptions-and-foreign-execution.md#threads)) | Works | Works | `NotFound` | `NotFound` |
 | Any call on the address space | Works | Works | `NotFound` | `NotFound` |
 | `process_end` | 0, it ends | 0, it ends | 0, nothing changes | 0, nothing changes |
 | `process_exit_info` | `Busy` | `Busy` | `Busy` | The record |
@@ -81,8 +84,10 @@ that this one dropped, by a `close` or in its teardown. The links are those of
 that a teardown discards makes them too:** each process whose last handle was in it is linked to the
 process that is torn down. A queue that a `close`, a failed send, or anything else discards outside
 a teardown makes no link. A process that still has handles has no link of its own, so the walk ends
-there and the links still form a tree. The walk along the links that prevents a circle stays. `wait`
-and `object_wait` do not wait for dropped processes.
+there and the links still form a tree. The walk along the links that prevents a circle stays. `wait` and
+`object_wait` do not wait for dropped processes. With [ADR
+0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes) they will wait for the foreign
+processes that were created on its ports, dropped or not.
 
 ### How handles travel
 
@@ -106,7 +111,7 @@ process holds it until it is empty. So the bound of 63 references stays (X2).
 | Object | Right | Allows |
 | --- | --- | --- |
 | Process | `READ` | `object_wait`, wait sets, `wait`, `process_exit_info` |
-| Process | `WRITE` | Adding to a created process: `process_install`, `thread_create` |
+| Process | `WRITE` | Adding to a created process: `process_install`, `thread_create`. With ADR 0050 also a thread to a foreign process that runs. |
 | Process | `ADMIN` | `process_end`, and later `fault_bind`. Starting it, through a thread. |
 | Thread | `ADMIN` | `thread_start`, as today |
 | Address space | `READ` | `address_space_info`, `address_space_query` |
@@ -133,8 +138,12 @@ the address space with the same rights but `ADMIN`. The handle from `spawn` keep
   after the start, unless its own record says why not. The kernel does not close it, because the
   serving process of a foreign program needs it.
 
-No call ends one native thread from outside. Another thread could wait for a lock that this one
-holds. A foreign thread ends with the answer 3 of ADR 0050.
+**`ADMIN` on a process becomes control over its code with fault ports.** The holder can bind a port and
+answer each fault with any registers ([ADR 0050](0050-exceptions-and-foreign-execution.md#binding)). A
+handle that is passed on so that somebody can end the program passes this on too.
+
+No call ends one native thread from outside. Another thread could wait for a lock that this one holds. A
+foreign thread ends with the answer 3 of ADR 0050.
 
 ## The calls
 
@@ -174,11 +183,11 @@ its entry registers carry four grants.
 
 **Other calls with a target.** The six calls on an address space take any one that the handle names,
 with the limits of that one. `thread_start` checks the entry and the stack against the limits of the
-target's address space. The thread object keeps these limits, so the check does not change when the
-process is gone. `wait` also takes a process from `process_create`. `address_space_self`,
-`thread_self`, `thread_exit`, `thread_set_pointer`, and `exit` act on the caller only. Device
-registers map only into the driver's own address space
-([ADR 0060](0060-device-access-from-user-space.md)).
+target's address space. A thread of a foreign process starts without both (ADR 0050). The thread object
+keeps these limits, so the check does not change when the process is gone. `wait` also takes a process
+from `process_create`. `address_space_self`, `thread_self`, `thread_exit`, `thread_set_pointer`, and
+`exit` act on the caller only. Device registers map only into the driver's own address space ([ADR
+0060](0060-device-access-from-user-space.md)).
 
 ### Failures
 
@@ -340,7 +349,8 @@ A process and a thread have a **name** beside their numeric label (ADR 0046).
 | The last live thread leaves with `thread_exit` | 1 | 0. `thread_wait` returns the code of the thread. |
 | A fault that nobody handles | 2 | 0, with the fault |
 | `process_end`, or the last handle | 3 | 0 |
-| Its job is killed, or its serving process is gone | 4, 5 | 0 |
+| Its job is killed | 4 | 0 |
+| Its fault port has closed, or its serving process has ended | 5 | 0 |
 
 The first cause that takes effect stays. Threads that never started do not keep a process alive.
 
@@ -356,6 +366,10 @@ The first cause that takes effect stays. Threads that never started do not keep 
 5. The reaper takes the mappings and the root out of the address space in one hold and frees them
    outside it. The shell stays for whoever has a handle.
 6. **One hold makes the process settled.**
+
+With the ports of [ADR 0050](0050-exceptions-and-foreign-execution.md#when-a-port-closes), the reaper
+closes those of the process before step 3. Step 6 comes only after each foreign process that was created
+on them has settled. A count in the process says how many are left, also for a port that closed earlier.
 
 This runs for every process that has ended, also if handles to it exist. The reaper takes **one step
 for each ended process in turn**, and the signals of step 3 are such steps. So a process with many
@@ -377,7 +391,7 @@ close of a changed file.
 | Processes that are not settled | 32 | Today the 32 threads imply it. A created process has no thread. The bound of 128 watchers for one object in ADR 0061 relies on it, and so does the table of roots (P7). |
 | Threads | 32, and 16 in a process | As today |
 | Handles, objects, ranges in one address space | 256, 1,024, and 256 | ADR 0061, and as today for ranges |
-| Page tables in one address space | 515 | As today, whoever maps |
+| Page tables in one address space | 515 | As today, whoever maps. With the larger range of a foreign process it becomes a count ([ADR 0050](0050-exceptions-and-foreign-execution.md#limits-until-jobs-exist)). |
 
 **One creator can use up everything**, and more easily than with `spawn`:
 
@@ -447,7 +461,7 @@ freeze, all numbers, records, roles, and limits here are provisional. The break 
 | Handles in the request of `process_create` | The creator would need all handles before the first map, and one bad handle would cost the whole process. |
 | A bootstrap channel | See the first row on Zircon. |
 | The kernel reads the version note itself | It would need the file or its address in the target. A creator that lies gains nothing. |
-| A call that writes into another process | A second way beside mappings, with its own checks of permissions |
+| A call that writes into another process | A second way beside mappings, with its own checks of permissions. ADR 0050 has one for a stopped foreign thread, because its ticket has to be checked in the hold that copies. |
 | Finishing a change in an ended address space, or taking it back page by page | The teardown frees the same pages at once. |
 
 ## Consequences
@@ -479,7 +493,6 @@ freeze, all numbers, records, roles, and limits here are provisional. The break 
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Threads in a running foreign process, a start without entry and stack for them, the lowest address of the range, and who may create one before jobs exist | Foreign execution | With that work |
 | A call that returns the name, or a list of processes | The first tool that shows them | Can come after the freeze |
 | Random addresses for code and stack, and programs that can be moved | The process loader | Before the freeze. No call changes. |
 

@@ -9,13 +9,14 @@ use handle_table::Access;
 
 use super::{
     ALL_EVENTS, ARRAYS, CLOSED, Checks, READABLE, RECORD, SETTLED, WRITABLE, Waiter, add, change,
-    close, entry, links, new_set, once, quick, ready, remove, try_add, wait_args,
+    close, entry, links, new_set, once, paused, quick, ready, remove, try_add, wait_args,
 };
 use crate::ipc;
 use crate::objects;
 use crate::process;
+use crate::process::usermode::CODE_BASE;
 use crate::tests::mem_client::{FREE, PAGE};
-use crate::tests::msg::{READ, WRITE, current, handle, moving, send};
+use crate::tests::msg::{self, READ, WRITE, current, handle, moving, send};
 use crate::tests::processes::{Link, hold};
 use crate::tests::proxy::{DATA, Proxy, raw};
 
@@ -245,6 +246,9 @@ fn adds(c: &mut Checks, b: &mut Bench) {
     let kinds = [b.console, b.set].map(|handle| b.add(entry(handle, 0, READABLE)));
     c.check("a console and a set have no conditions")
         .equals(kinds, [WRONG_KIND; 2]);
+    let kinds = [b.console, b.set].map(|handle| b.add(paused(entry(handle, 0, READABLE))));
+    c.check("so not even a paused entry can name one")
+        .equals(kinds, [WRONG_KIND; 2]);
     let conditions = [
         (b.end, SETTLED),
         (b.end, READABLE | SETTLED),
@@ -261,11 +265,15 @@ fn adds(c: &mut Checks, b: &mut Bench) {
         rights.map(|(handle, conditions)| b.add(entry(handle, 0, conditions))),
         [DENIED; 2],
     );
+    let resting = b.add(paused(entry(b.writer, 0, READABLE)));
+    let removed = resting.and_then(|number| remove(&mut b.p, (b.set, number)));
+    c.check("and a paused entry needs none")
+        .equals(removed, Ok(0));
     let own = b.own;
-    let refused =
-        [entry(own, 0, SETTLED), once(entry(own, 0, SETTLED))].map(|record| b.add(record));
+    let itself = entry(own, 0, SETTLED);
+    let refused = [itself, once(itself), paused(itself)].map(|record| b.add(record));
     c.check("no thread watches itself")
-        .equals(refused, [INVALID; 2]);
+        .equals(refused, [INVALID; 3]);
 }
 
 fn changes(c: &mut Checks, b: &mut Bench) {
@@ -317,6 +325,11 @@ fn waits(c: &mut Checks, b: &mut Bench) {
         .equals(counts, [INVALID; 4]);
     let arrays = [0, FREE, DATA - 1 - 8 * PAGE, u64::MAX - 31].map(|at| b.wait(set, (at, 1)));
     c.check("in its own memory").equals(arrays, [INVALID; 4]);
+    c.check("which it can write")
+        .equals(b.wait(set, (CODE_BASE, 1)), INVALID);
+    let single = msg::wait_args(set, READABLE, 0);
+    c.check("a wait for one object does not take a set")
+        .equals(quick(&mut b.p, syscall::OBJECT_WAIT, single), WRONG_KIND);
     let whole = b.wait(set, (ARRAYS, ALL_EVENTS as u64));
     c.check("without an event, it ends at its deadline")
         .equals(whole, Err(AxiomError::TimedOut));

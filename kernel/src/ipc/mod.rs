@@ -519,12 +519,14 @@ fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
         endpoint.wake(Interest::CallPeer);
     }
     let peer = endpoint.peer;
-    if lost_reader {
-        changed(arena, peer, Conditions::WRITABLE | Conditions::CLOSED);
-    }
-    if lost_writer {
-        changed(arena, peer, Conditions::READABLE);
-    }
+    // One call, because each walks all entries that watch the peer.
+    let conditions = match (lost_reader, lost_writer) {
+        (true, true) => Conditions::WRITABLE | Conditions::CLOSED | Conditions::READABLE,
+        (true, false) => Conditions::WRITABLE | Conditions::CLOSED,
+        (false, true) => Conditions::READABLE,
+        (false, false) => return,
+    };
+    changed(arena, peer, conditions);
 }
 
 /// Detaches the queue of a new channel end, for [`finish_loss`].

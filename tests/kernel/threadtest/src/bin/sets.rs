@@ -233,6 +233,9 @@ fn wait_for_room(end: &OwnedHandle, cancel: &OwnedHandle) -> Result<Room, AxiomE
 
 /// A thread waits for room in a full queue, and a message on a second channel
 /// cancels the wait. The queue stays full.
+///
+/// The sleep only makes it likely that the worker waits already. The same case in the
+/// kernel, `reports::cancel` of `test-waitset`, knows that its thread has parked.
 fn cancel() -> Outcome {
     let (sender, receiver) = pair()?;
     let (cancel, cancelled) = pair()?;
@@ -334,7 +337,21 @@ fn refusals() -> Outcome {
         set.add(near.1, settled),
         Err(AxiomError::Unsupported),
     )?;
-    step("add", set.add(near.1, messages(0)))?;
+    let entry = step("add", set.add(near.1, messages(0)))?;
+    let other = step("another set", WaitSet::new(1))?;
+    let twin = step("add to it", other.add(near.1, messages(0)))?;
+    expect("the same number", twin.number(), entry.number())?;
+    expect(
+        "a remove from another set",
+        other.remove(entry),
+        Err(AxiomError::InvalidArgument),
+    )?;
+    expect(
+        "a change in another set",
+        other.change(entry, PAUSED),
+        Err(AxiomError::InvalidArgument),
+    )?;
+    step("the own entry is still there", other.remove(twin))?;
     expect(
         "a second entry in a set for one",
         set.add(near.1, messages(0)),

@@ -17,7 +17,7 @@ says what exists.
 | Part | Built by |
 | --- | --- |
 | Version constant, program note, loader check, provisional numbers | Memory objects and mappings, Mechanisms stage |
-| Routing of a foreign program's traps | First static Linux program, Mechanisms stage |
+| Routing of a foreign program's traps, see [ADR 0050](0050-exceptions-and-foreign-execution.md) | First static Linux program, Mechanisms stage |
 | Entry library, `console_write`, and the candidate | Kernel interface candidate, Service boundary stage |
 | New source for `time` | Move of the clock to a service, Service boundary stage |
 | Removal of the old calls, version 2.0, freeze | Kernel interface break, Service boundary stage |
@@ -162,7 +162,8 @@ decide what a call can do.
 
 A process bound for foreign execution has no entry library. None of its
 trap instructions reach a native call. The process decides the route, never the
-instruction. How such a trap is delivered is a separate record.
+instruction. [ADR 0050](0050-exceptions-and-foreign-execution.md) says how such a trap
+is delivered.
 
 ### Program start
 
@@ -226,7 +227,9 @@ These rules apply to every new call.
   can also use a page of an unfinished map before a revocation or a `job_kill` takes
   the page back, see ADRs 0045 and 0048. The same holds for a change that is given
   up because the process of its address space has ended, see [ADR
-  0063](0063-delegated-process-control.md).
+  0063](0063-delegated-process-control.md). And `fault_stop` can return `NotFound` after
+  another thread has received the report that it asked for, if the foreign thread or the
+  port ends in between.
 - **Architecture.** Generic records name no register, vector, or page size.
   Register state, fault detail, and thread-local setup live in
   `abi::arch::<architecture>`. A program reads the page size from the kernel.

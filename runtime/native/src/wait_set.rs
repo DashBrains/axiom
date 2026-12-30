@@ -16,17 +16,19 @@ pub struct WaitSet {
     handle: OwnedHandle,
 }
 
-/// An entry for an object: its number, and the handle that it was added with. A timer
-/// is a [`TimerEntry`], so neither can take the place of the other.
+/// An entry for an object: the set, its number there, and the handle that it was added
+/// with. It is of no use for another set. A timer is a [`TimerEntry`], so neither can
+/// take the place of the other.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaitEntry {
+    set: Handle,
     number: u64,
     object: Handle,
 }
 
 impl WaitEntry {
     /// A set never gives out the same number twice, so an old event never looks like
-    /// one of a new entry.
+    /// one of a new entry. Two sets can have the same numbers.
     pub const fn number(&self) -> u64 {
         self.number
     }
@@ -141,8 +143,14 @@ impl WaitSet {
     /// condition that the object does not have, and `InvalidArgument` for the calling
     /// thread itself.
     pub fn add(&self, object: Handle, interest: Interest) -> Result<WaitEntry, AxiomError> {
+        let set = self.handle.as_handle()?;
+
         self.add_record(record(object, interest))
-            .map(|number| WaitEntry { number, object })
+            .map(|number| WaitEntry {
+                set,
+                number,
+                object,
+            })
     }
 
     /// Adds a timer. It needs no object and no handle.
@@ -162,10 +170,14 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// The errors of [`add`](Self::add) except `OutOfMemory`, and `NotFound` if the
-    /// entry is gone.
+    /// The errors of [`add`](Self::add) except `OutOfMemory`, `InvalidArgument` for an
+    /// entry of another set, and `NotFound` if the entry is gone.
     pub fn change(&self, entry: WaitEntry, interest: Interest) -> Result<(), AxiomError> {
-        change_record(self.raw()?, entry.number, record(entry.object, interest))
+        change_record(
+            self.raw_of(entry.set)?,
+            entry.number,
+            record(entry.object, interest),
+        )
     }
 
     /// Gives a timer another key and other times. No later wait reports a time from
@@ -183,9 +195,10 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// `NotFound` if the entry is gone.
+    /// `InvalidArgument` for an entry of another set, and `NotFound` if the entry is
+    /// gone.
     pub fn remove(&self, entry: WaitEntry) -> Result<(), AxiomError> {
-        remove_number(self.raw()?, entry.number)
+        remove_number(self.raw_of(entry.set)?, entry.number)
     }
 
     /// Removes a timer. No later wait reports it, also not if it was due before.
@@ -205,8 +218,8 @@ impl WaitSet {
     ///
     /// # Errors
     ///
-    /// `TimedOut` if there is no event at the deadline, `InvalidHandle` if another
-    /// thread closes the set, and `InvalidArgument` for an array of another length.
+    /// `TimedOut` if there is no event at the deadline, and `InvalidArgument` for an array
+    /// of another length.
     pub fn wait<'a>(
         &self,
         events: &'a mut [Event],
