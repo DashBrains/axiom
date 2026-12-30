@@ -1285,8 +1285,8 @@ check_case() {
             ;;
         user-copy)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 160
-            expect_lines '^test user-copy: 160 checks passed$' 1
+            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 162
+            expect_lines '^test user-copy: 162 checks passed$' 1
             expect_lines 'user-copy: this line appears once' 1
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'quit' 1
@@ -1300,8 +1300,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 130
-            expect_lines '^test mem-negative: 130 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 133
+            expect_lines '^test mem-negative: 133 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         net)

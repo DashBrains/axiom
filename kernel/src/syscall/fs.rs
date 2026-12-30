@@ -148,7 +148,7 @@ pub(super) fn write(
     let mut buffer = [0u8; MAX_COPY];
     let mut description = Held::new(complete(process, |round| {
         let id = round.handles.get(handle, file(Rights::WRITE))?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
 
         source.read_to(&present, &mut buffer)?;
@@ -186,7 +186,7 @@ pub(super) fn read(
     loop {
         let mut description = Held::new(complete(process, |round| {
             let id = round.handles.get(handle, file(Rights::READ))?;
-            round.memory.check(&destination)?;
+            round.memory.check(round.arena, &destination)?;
             round.memory.ready()?;
             Held::take(round.arena, id)
         })?);
@@ -198,7 +198,7 @@ pub(super) fn read(
         let bytes = space.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let done = attempt(process, NEVER, |round| {
             let id = round.handles.get(handle, file(Rights::READ))?;
-            let destination = round.memory.check(&destination)?;
+            let destination = round.memory.check(round.arena, &destination)?;
             let present = round.memory.ready()?;
 
             let file = round.arena.get_mut(id).map_err(arena_error)?;
@@ -272,7 +272,7 @@ pub(super) fn open(
     let mut buffer = [0u8; MAX_PATH];
     let base = Held::new(complete(process, |round| {
         let id = round.handles.get(base_handle, directory(needed | rights))?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         if changes_volume && !(round.arena.has_free_slot() && round.handles.has_free_slot()) {
             return Err(AxiomError::OutOfMemory.into());
         }
@@ -397,7 +397,7 @@ pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, 
     loop {
         let node = Held::new(complete(process, |round| {
             let id = find(round.handles)?;
-            round.memory.check(&destination)?;
+            round.memory.check(round.arena, &destination)?;
             round.memory.ready()?;
             take_node(round.arena, id)
         })?);
@@ -418,7 +418,7 @@ pub(super) fn stat(process: ObjectId, handle: u64, pointer: u64) -> Result<u64, 
 /// The last round of a call whose only effect is its output. Output that does
 /// not fit is refused whole, before any wait.
 fn deliver(round: &Round<'_>, destination: &UserBuffer<Write>, bytes: &[u8]) -> Result<(), Stop> {
-    let destination = round.memory.check(destination)?;
+    let destination = round.memory.check(round.arena, destination)?;
     if bytes.len() > destination.len() {
         return Err(AxiomError::InvalidArgument.into());
     }
@@ -447,7 +447,7 @@ pub(super) fn readdir(
     loop {
         let node = Held::new(complete(process, |round| {
             let id = round.handles.get(handle, directory(Rights::READ))?;
-            round.memory.check(&destination)?;
+            round.memory.check(round.arena, &destination)?;
             round.memory.ready()?;
             take_node(round.arena, id)
         })?);
@@ -497,7 +497,7 @@ fn base_and_path(
 
     let base = Held::new(complete(process, |round| {
         let id = round.handles.get(handle, access)?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
 
         source.read_to(&present, buffer)?;
@@ -580,8 +580,8 @@ pub(super) fn rename(
     let mut to_buffer = [0u8; MAX_PATH];
     let base = Held::new(complete(process, |round| {
         let id = round.handles.get(handle, access)?;
-        let from = round.memory.check(&from_source)?;
-        let to = round.memory.check(&to_source)?;
+        let from = round.memory.check(round.arena, &from_source)?;
+        let to = round.memory.check(round.arena, &to_source)?;
         let present = round.memory.ready()?;
 
         from.read_to(&present, &mut from_buffer)?;

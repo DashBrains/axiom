@@ -120,6 +120,9 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
+        #[cfg(feature = "user-page-hooks")]
+        crate::tests::hooks::pages_dropped();
+
         let mut memory = MEMORY.lock();
         let Some(memory) = memory.as_mut() else {
             return;

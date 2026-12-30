@@ -11,7 +11,8 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use abi::memory::{
-    AddressSpaceInfo, MapRequest, MemoryInfo, Permissions, RegionInfo, UNMAP_TO_RESERVED,
+    AddressSpaceInfo, MAP_IN_RESERVED, MapRequest, MemoryInfo, Permissions, RegionInfo,
+    UNMAP_TO_RESERVED,
 };
 use abi::{AxiomError, Handle, Rights, user};
 
@@ -81,13 +82,47 @@ impl AddressSpace {
         Ok(AddressSpaceInfo::decode(&record))
     }
 
-    /// Maps part of a memory object and returns the address. This never
-    /// touches memory the program already has: a range in use is refused.
+    /// Maps part of a memory object into a free range and returns the address.
+    /// A range that touches a mapping or a reservation is refused, so this
+    /// changes nothing that the program already uses. To map into a
+    /// reservation, call [`map_in_reserved`](Self::map_in_reserved).
     ///
     /// # Errors
     ///
     /// As ADR 0045 lists them, `AlreadyExists` and `OutOfMemory` among them.
+    /// `InvalidArgument` also for a request with [`MAP_IN_RESERVED`], which
+    /// never reaches the kernel.
     pub fn map(&self, request: &MapRequest) -> Result<u64, AxiomError> {
+        if request.flags & MAP_IN_RESERVED != 0 {
+            return Err(AxiomError::InvalidArgument);
+        }
+
+        self.request_map(request)
+    }
+
+    /// Maps part of a memory object into a reservation, at the address in
+    /// `request`, and returns the address. Adds [`MAP_IN_RESERVED`] to the
+    /// flags.
+    ///
+    /// # Safety
+    ///
+    /// The whole range is a reservation that the caller owns, made with
+    /// [`reserve`](Self::reserve) or [`Afterward::Reserved`]. It is no guard
+    /// page of a stack and no other reservation of the runtime: a program
+    /// relies on a fault there.
+    ///
+    /// # Errors
+    ///
+    /// As ADR 0045 lists them: `AlreadyExists` if the range touches a mapping,
+    /// and `NotFound` if a page of it is not reserved, among them.
+    pub unsafe fn map_in_reserved(&self, request: &MapRequest) -> Result<u64, AxiomError> {
+        self.request_map(&MapRequest {
+            flags: request.flags | MAP_IN_RESERVED,
+            ..*request
+        })
+    }
+
+    fn request_map(&self, request: &MapRequest) -> Result<u64, AxiomError> {
         let record = request.encode();
         syscall(
             syscall::ADDRESS_SPACE_MAP,

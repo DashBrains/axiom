@@ -8,8 +8,8 @@
 //! - **Refused:** any other version is `AbiMismatch`, and the console names
 //!   both versions. A damaged or duplicate note is `InvalidImage`. Neither
 //!   leaves anything behind.
-//! - **Calls:** no provisional call exists yet, so their numbers are
-//!   `InvalidArgument`.
+//! - **Calls:** the proxy is a 1.0 program, so a provisional call is
+//!   `InvalidArgument` for it.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(

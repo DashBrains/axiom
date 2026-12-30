@@ -373,7 +373,8 @@ pub(crate) fn page_waits() -> usize {
 ///
 /// `PageUnavailable` if the page cannot be supplied, and `TimedOut` if the
 /// deadline of the registration passed first. What comes after the first of
-/// these events changes nothing.
+/// these events changes nothing. `TimedOut` also if a wake came first and the
+/// deadline has passed by now: a wake does not say which page arrived.
 pub(crate) fn wait_for_page() -> Result<(), AxiomError> {
     block_current(Block::Page);
 
@@ -383,6 +384,9 @@ pub(crate) fn wait_for_page() -> Result<(), AxiomError> {
     match outcome {
         PAGE_REFUSED => Err(AxiomError::PageUnavailable),
         PAGE_TIMED_OUT => Err(AxiomError::TimedOut),
+        _woken if clock::ticks() >= load(&PAGE_DEADLINE, current_slot()) => {
+            Err(AxiomError::TimedOut)
+        }
         _woken => Ok(()),
     }
 }

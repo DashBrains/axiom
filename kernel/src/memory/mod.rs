@@ -118,7 +118,7 @@ pub(crate) struct MemoryStats {
     pub regions: usize,
     /// Bytes in `Usable` regions.
     pub usable_bytes: u64,
-    /// Whole frames in `Usable` regions, excluding physical frame 0.
+    /// Whole frames that the allocator can hand out over its life.
     pub usable_frames: u64,
     /// Frames ever handed out, including reuse (only grows).
     pub allocated_frames: u64,
@@ -126,6 +126,18 @@ pub(crate) struct MemoryStats {
     pub frames_in_use: u64,
     /// Freed frames waiting for reuse.
     pub free_listed: u64,
+    /// Frames promised to memory objects that have not taken them yet.
+    #[cfg_attr(
+        not(feature = "qemu-test"),
+        expect(dead_code, reason = "read by the test cases")
+    )]
+    pub promised_frames: u64,
+    /// Frames that memory objects hold or were promised.
+    #[cfg_attr(
+        not(feature = "qemu-test"),
+        expect(dead_code, reason = "read by the test cases")
+    )]
+    pub object_frames: u64,
     /// User pages mapped across all address spaces.
     pub user_pages: u64,
     /// Live address spaces.
@@ -276,6 +288,8 @@ pub(crate) fn stats() -> Result<MemoryStats, MemoryError> {
         allocated_frames: memory.frames.allocated_frames(),
         frames_in_use: memory.frames.frames_in_use(),
         free_listed: memory.frames.free_listed(),
+        promised_frames: memory.frames.promised_frames(),
+        object_frames: memory.frames.object_frames(),
         user_pages: memory.user_pages,
         address_spaces: memory.space_count,
         heap_size,

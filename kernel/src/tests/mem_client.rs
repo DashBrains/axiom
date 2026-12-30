@@ -5,6 +5,7 @@
 use abi::memory::{AddressSpaceInfo, MapRequest, MemoryInfo, Permissions, RegionInfo};
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 
+use crate::scheduler;
 use crate::tests::hooks::Space;
 use crate::tests::proxy::{DATA, PATH_A, Proxy};
 
@@ -140,6 +141,16 @@ impl Client {
         let mut bytes = alloc::vec![0; length];
         self.proxy.read(at, &mut bytes);
         bytes
+    }
+
+    /// Lets the posted call run `turns` times, and checks that it is not done.
+    pub(super) fn give_turns(&self, turns: u64) {
+        let slot = self.proxy.slot();
+        let start = scheduler::switch_ins(slot);
+        while scheduler::switch_ins(slot) < start + turns {
+            scheduler::kernel_yield();
+        }
+        assert!(!self.proxy.is_done(), "the call is still running");
     }
 
     /// The 8 bytes at `address`, read from ring 3.

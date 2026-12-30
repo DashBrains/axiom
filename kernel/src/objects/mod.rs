@@ -363,6 +363,29 @@ pub(crate) fn arena_error(error: ArenaError) -> AxiomError {
     }
 }
 
+/// Stores a memory object that holds `pages`, with one reference. Without a
+/// free slot the pages stay where they are, so the caller, who keeps them
+/// outside the hold, frees them after it (O3).
+///
+/// # Errors
+///
+/// `OutOfMemory` if every slot is in use.
+pub(crate) fn insert_memory(
+    arena: &mut ObjectArena,
+    pages: &mut Option<Pages>,
+) -> Result<ObjectId, AxiomError> {
+    let pages = pages
+        .take_if(|_| arena.has_free_slot())
+        .ok_or(AxiomError::OutOfMemory)?;
+    arena.insert(Object::Memory(pages)).map_err(arena_error)
+}
+
+/// Whether anything holds the object lock (the hooks).
+#[cfg(feature = "user-page-hooks")]
+pub(crate) fn is_locked() -> bool {
+    OBJECTS.is_locked()
+}
+
 /// Registers the boot objects (the console, the shell task, the heap, and
 /// the file system's root directory). Runs once, after memory and
 /// `filesystem::init`, and before the shell.

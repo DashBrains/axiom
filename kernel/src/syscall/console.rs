@@ -50,7 +50,7 @@ pub(super) fn write(
 
     complete(process, |round| {
         check_console(round, handle, Rights::WRITE)?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
 
         let mut buffer = [0u8; MAX_COPY];
@@ -83,7 +83,7 @@ pub(super) fn read(
 
     complete(process, |round| {
         check_console(round, handle, Rights::READ)?;
-        let output = round.memory.check(&destination)?;
+        let output = round.memory.check(round.arena, &destination)?;
         if destination.is_empty() {
             return Ok(0);
         }

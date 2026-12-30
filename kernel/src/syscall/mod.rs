@@ -199,7 +199,7 @@ fn random(process: ObjectId, pointer: u64, length: u64) -> Result<u64, AxiomErro
     let destination = UserBuffer::<Write>::new(pointer, length)?;
 
     complete(process, |round| {
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let present = round.memory.ready()?;
 
         let mut buffer = [0u8; MAX_COPY];

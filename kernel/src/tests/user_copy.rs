@@ -707,8 +707,17 @@ fn late_events(b: &mut Bench) {
         (b.proxy.is_done(), true),
     );
     b.finish("which ends the call", Err(AxiomError::TimedOut));
-    b.is("no registration is left", (scheduler::page_waits(), 0));
+
+    // The waiting thread does not run between these events.
+    b.post("and a last time", wait);
+    scheduler::wake_page_waiters(b.space.root);
+    pass_deadline();
     b.change(DATA, PageChange::Arrive);
+    b.finish(
+        "a wake for another page does not let a late page win",
+        Err(AxiomError::TimedOut),
+    );
+    b.is("no registration is left", (scheduler::page_waits(), 0));
 
     b.proxy.close(from).expect("close");
     b.proxy.close(to).expect("close");

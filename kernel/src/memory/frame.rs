@@ -1,6 +1,7 @@
 //! Physical frame allocator over the bootloader memory map.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::to_usize;
 use crate::arch::RegionMap;
@@ -32,7 +33,7 @@ pub(crate) const MAX_OBJECT_FRAMES: u64 = 128 * 1024;
 /// The allocator uses no memory from this physical address on: 8 GiB. It
 /// remembers freed frames in one bit each, so this keeps that map at 256 KiB
 /// of the kernel heap.
-const TRACKED_END: u64 = 8 << 30;
+pub(crate) const TRACKED_END: u64 = 8 << 30;
 
 /// An exclusively owned 4 KiB physical frame from a `Usable` region.
 ///
@@ -75,27 +76,26 @@ pub(crate) enum FreeError {
 }
 
 /// Hands out whole frames of the `Usable` regions: first frames that were
-/// freed (lowest first), then fresh ones in memory-map order. Never returns
-/// physical frame 0 or a frame that overlaps any non-usable region, even if
-/// the map's regions overlap.
+/// freed (lowest first), then fresh ones by address. Never returns physical
+/// frame 0 or a frame that overlaps any non-usable region, even if the map's
+/// regions overlap. [`next_run`] alone decides which frames these are.
 ///
 /// A memory object is promised its frames before it takes them. Nothing else
 /// can take a promised frame.
 pub(crate) struct FrameAllocator {
     regions: RegionMap,
-    /// Index of the region currently being consumed.
-    region: usize,
-    /// Lowest address in `regions[region]` not yet considered.
-    next: u64,
-    /// Whole frames in `Usable` regions below [`TRACKED_END`], excluding
-    /// physical frame 0.
+    /// The part of the current run that was never handed out.
+    run: Range<u64>,
+    /// Frames in all runs.
     usable: u64,
-    /// Those of them not yet considered.
+    /// Those of them never handed out.
     fresh: u64,
     /// Frames ever handed out (fresh or reused).
     allocated: u64,
     /// Frames given back with `free`.
     freed: u64,
+    /// Every run, by address, to check a freed frame quickly.
+    runs: Vec<Range<u64>>,
     /// Freed frames, one bit for each frame up to the end of usable memory.
     free_map: Vec<u64>,
     /// How many bits are set in `free_map`.
@@ -117,12 +117,12 @@ impl FrameAllocator {
         let usable = usable_frames(regions);
         Self {
             regions,
-            region: 0,
-            next: 0,
+            run: 0..0,
             usable,
             fresh: usable,
             allocated: 0,
             freed: 0,
+            runs: Vec::new(),
             free_map: Vec::new(),
             free_count: 0,
             first_free: 0,
@@ -131,16 +131,15 @@ impl FrameAllocator {
         }
     }
 
-    /// Makes room to remember every frame that is freed. Runs once, when the
-    /// heap exists. A frame freed before leaks.
+    /// Lists the runs, and makes room to remember every frame that is freed.
+    /// Called once, when the heap exists. A frame freed before leaks.
     pub(crate) fn track_free_frames(&mut self) -> Result<(), alloc::collections::TryReserveError> {
-        let end = self
-            .regions
-            .iter()
-            .filter(|region| region.kind == MemoryRegionKind::Usable)
-            .map(usable_end)
-            .max()
-            .unwrap_or(0);
+        let mut end = 0;
+        while let Some(run) = next_run(self.regions, end) {
+            end = run.end;
+            self.runs.try_reserve(1)?;
+            self.runs.push(run);
+        }
         let words = to_usize((end / FRAME_SIZE).div_ceil(u64::from(u64::BITS)));
 
         self.free_map.try_reserve_exact(words)?;
@@ -187,6 +186,16 @@ impl FrameAllocator {
         self.object_frames = self.object_frames.saturating_sub(count);
     }
 
+    /// Frames promised and not yet taken.
+    pub(crate) fn promised_frames(&self) -> u64 {
+        self.promised
+    }
+
+    /// Frames that memory objects hold or were promised.
+    pub(crate) fn object_frames(&self) -> u64 {
+        self.object_frames
+    }
+
     /// Frames that are neither handed out nor promised.
     pub(crate) fn available(&self) -> u64 {
         (self.free_count + self.fresh).saturating_sub(self.promised)
@@ -202,11 +211,14 @@ impl FrameAllocator {
     /// the checks below catch a misused `Frame::reclaim`.
     pub(crate) fn free(&mut self, frame: Frame) -> Result<(), FreeError> {
         let start = frame.start;
-        if start == 0 || !start.is_multiple_of(FRAME_SIZE) || !self.is_usable(start) {
+        if self.free_map.is_empty() {
+            return Err(FreeError::NotTracked);
+        }
+        if !start.is_multiple_of(FRAME_SIZE) || !self.is_usable(start) {
             return Err(FreeError::NotUsable);
         }
         let (index, bit) = free_bit(start);
-        let word = self.free_map.get_mut(index).ok_or(FreeError::NotTracked)?;
+        let word = self.free_map.get_mut(index).ok_or(FreeError::NotUsable)?;
         if *word & bit != 0 {
             return Err(FreeError::AlreadyFree);
         }
@@ -247,36 +259,22 @@ impl FrameAllocator {
         self.free_count
     }
 
+    /// Whether the whole frame at `start` lies in a run.
     fn is_usable(&self, start: u64) -> bool {
-        let Some(end) = start.checked_add(FRAME_SIZE) else {
-            return false;
-        };
-        let inside = self.regions.iter().any(|region| {
-            region.kind == MemoryRegionKind::Usable
-                && region.start <= start
-                && end <= usable_end(region)
-        });
-        inside && !self.overlaps_reserved(start, end)
+        let index = self.runs.partition_point(|run| run.end <= start);
+        self.runs.get(index).is_some_and(|run| run.start <= start)
     }
 
+    /// The lowest frame that was never handed out.
     fn take_fresh(&mut self) -> Option<Frame> {
-        while let Some(region) = self.regions.get(self.region) {
-            if region.kind == MemoryRegionKind::Usable
-                && let Some(start) = align_up(self.next.max(region.start).max(FRAME_SIZE))
-                && let Some(end) = start.checked_add(FRAME_SIZE)
-                && end <= usable_end(region)
-            {
-                self.next = end;
-                self.fresh = self.fresh.saturating_sub(1);
-                if !self.overlaps_reserved(start, end) {
-                    return Some(Frame { start });
-                }
-                continue;
-            }
-            self.region += 1;
-            self.next = 0;
+        if self.run.is_empty() {
+            self.run = next_run(self.regions, self.run.end)?;
         }
-        None
+
+        let start = self.run.start;
+        self.run.start += FRAME_SIZE;
+        self.fresh = self.fresh.saturating_sub(1);
+        Some(Frame { start })
     }
 
     /// The whole frames this allocator can hand out over its life.
@@ -287,13 +285,6 @@ impl FrameAllocator {
     pub(crate) fn allocated_frames(&self) -> u64 {
         self.allocated
     }
-
-    /// Whether `[start, end)` touches any region that is not `Usable`.
-    fn overlaps_reserved(&self, start: u64, end: u64) -> bool {
-        self.regions.iter().any(|region| {
-            region.kind != MemoryRegionKind::Usable && region.start < end && start < region.end
-        })
-    }
 }
 
 /// The end of the part of a `Usable` region that the allocator uses.
@@ -301,18 +292,60 @@ fn usable_end(region: MemoryRegion) -> u64 {
     region.end.min(TRACKED_END)
 }
 
-/// Whole frames in `Usable` regions, excluding physical frame 0 and everything
-/// from [`TRACKED_END`] on.
+/// Whole frames that the allocator can hand out over its life.
 fn usable_frames(regions: RegionMap) -> u64 {
-    regions
+    let mut frames = 0;
+    let mut from = 0;
+    while let Some(run) = next_run(regions, from) {
+        frames += (run.end - run.start) / FRAME_SIZE;
+        from = run.end;
+    }
+    frames
+}
+
+/// The lowest run of whole frames at or above `from` that the allocator may
+/// hand out. Each frame lies in one `Usable` region, below [`TRACKED_END`],
+/// and touches no other kind of region. Frame 0 is never in a run.
+///
+/// The count of usable frames, the walk that hands them out, and the list that
+/// a freed frame is checked against all come from here, so they agree also
+/// where regions overlap.
+fn next_run(regions: RegionMap, from: u64) -> Option<Range<u64>> {
+    let reserved = regions
         .iter()
-        .filter(|region| region.kind == MemoryRegionKind::Usable)
-        .filter_map(|region| {
-            let first = align_up(region.start.max(FRAME_SIZE))?;
-            let last = usable_end(region) & !(FRAME_SIZE - 1);
-            Some(last.saturating_sub(first) / FRAME_SIZE)
-        })
-        .sum()
+        .filter(|region| region.kind != MemoryRegionKind::Usable);
+    let mut from = from.max(FRAME_SIZE);
+    loop {
+        let usable = regions
+            .iter()
+            .filter(|region| region.kind == MemoryRegionKind::Usable)
+            .filter_map(|region| {
+                let start = align_up(region.start.max(from))?;
+                let end = align_down(usable_end(region));
+                (start < end).then_some(start..end)
+            });
+        let run = usable.min_by_key(|run| run.start)?;
+
+        let first_end = run.start + FRAME_SIZE;
+        let blocked = reserved
+            .clone()
+            .filter(|region| region.start < first_end && run.start < region.end)
+            .map(|region| region.end)
+            .max();
+        if let Some(end) = blocked {
+            from = align_up(end)?;
+            continue;
+        }
+
+        // What is reserved behind the first frame ends the run.
+        let end = reserved
+            .clone()
+            .filter(|region| region.start < run.end && run.start < region.end)
+            .map(|region| align_down(region.start))
+            .min()
+            .unwrap_or(run.end);
+        return Some(run.start..end);
+    }
 }
 
 /// The word of the free map that holds the frame at `start`, and its bit.
@@ -322,6 +355,85 @@ fn free_bit(start: u64) -> (usize, u64) {
     (to_usize(number / bits), 1 << (number % bits))
 }
 
+const fn align_down(address: u64) -> u64 {
+    address & !(FRAME_SIZE - 1)
+}
+
 fn align_up(addr: u64) -> Option<u64> {
     Some(addr.checked_add(FRAME_SIZE - 1)? & !(FRAME_SIZE - 1))
+}
+
+/// Runs an allocator over regions that overlap in each way firmware could
+/// report them. It touches no memory.
+#[cfg(feature = "test-memory")]
+#[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+pub(crate) fn test_overlapping_regions() {
+    use MemoryRegionKind::{FirmwareRam, KernelReserved, OtherReserved, Usable};
+
+    const PAGES: u64 = 0x1000;
+    let region = |start, end, kind| MemoryRegion { start, end, kind };
+    let regions = RegionMap::synthetic(&[
+        // A second usable region repeats the end of the first.
+        region(0, 0x5000, Usable),
+        region(0x3000, 0x7800, Usable),
+        // Reserved memory inside a usable region, from the middle of a frame
+        // to the middle of another, and at both of its ends.
+        region(0x10_0000, 0x10_0000 + PAGES * FRAME_SIZE, Usable),
+        region(0x18_0800, 0x18_2800, FirmwareRam),
+        region(0xf_f000, 0x10_2000, KernelReserved),
+        region(0x10f_f800, 0x120_0000, OtherReserved),
+        // Reserved memory over a whole usable region.
+        region(0x200_0000, 0x200_4000, Usable),
+        region(0x1ff_0000, 0x201_0000, OtherReserved),
+        // The end of the memory that the allocator uses.
+        region(TRACKED_END - 0x2000, TRACKED_END + 0x2000, Usable),
+    ]);
+    // Frames 1 to 6. Of the large region, 2 frames at the front, 3 in the
+    // middle, and 1 at the end are reserved. Then the last 2.
+    let usable = 6 + (PAGES - 2 - 3 - 1) + 2;
+    let is_reserved = |start: u64| {
+        regions.iter().any(|region| {
+            region.kind != Usable && region.start < start + FRAME_SIZE && start < region.end
+        })
+    };
+
+    // SAFETY: nothing uses the memory of the frames, and this is the only
+    // allocator for this made-up map.
+    let mut frames = unsafe { FrameAllocator::new(regions) };
+    frames.track_free_frames().expect("a free map");
+    assert_eq!(frames.usable_frames(), usable);
+    let promised = frames.available() - FRAME_RESERVE;
+    assert!(!frames.promise(promised + 1), "the reserve stays");
+    assert!(frames.promise(promised));
+
+    // The frames that are not promised, and then the promised ones, are there.
+    let mut last = 0;
+    let mut take = |frame: Option<Frame>| {
+        let frame = frame.expect("a frame that was counted");
+        let start = frame.start_address();
+        assert!(start > last && start + FRAME_SIZE <= TRACKED_END);
+        assert!(!is_reserved(start), "frame {start:#x} is reserved");
+        last = start;
+        frame
+    };
+    for _ in 0..FRAME_RESERVE {
+        let frame = frames.allocate();
+        take(frame);
+    }
+    assert_eq!(frames.allocate(), None, "the rest is promised");
+    let mut taken = Vec::new();
+    for _ in 0..promised {
+        let frame = frames.take_promised();
+        taken.push(take(frame));
+    }
+    assert_eq!(frames.take_promised(), None);
+    assert_eq!((frames.available(), frames.promised_frames()), (0, 0));
+
+    for frame in taken {
+        assert_eq!(frames.free(frame), Ok(()));
+    }
+    for start in [0, 0x7000, 0x10_1000, 0x18_0000, 0x18_2000, 0x200_1000] {
+        let refused = frames.free(Frame { start });
+        assert_eq!(refused, Err(FreeError::NotUsable), "{start:#x}");
+    }
 }

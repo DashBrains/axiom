@@ -56,16 +56,29 @@ fn start(info: &'static mut BootInfo) -> ! {
 pub(crate) struct RegionMap(&'static [LoaderRegion]);
 
 impl RegionMap {
-    pub(crate) fn get(self, index: usize) -> Option<MemoryRegion> {
-        self.0.get(index).map(region)
-    }
-
     pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = MemoryRegion> + Clone {
         self.0.iter().map(region)
     }
 
     pub(crate) fn len(self) -> usize {
         self.0.len()
+    }
+
+    /// A made-up map, which stays allocated.
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn synthetic(regions: &[MemoryRegion]) -> Self {
+        let regions = regions.iter().map(|region| LoaderRegion {
+            start: region.start,
+            end: region.end,
+            kind: match region.kind {
+                MemoryRegionKind::Usable => LoaderKind::Usable,
+                MemoryRegionKind::KernelReserved => LoaderKind::Bootloader,
+                MemoryRegionKind::FirmwareRam => LoaderKind::UnknownUefi(5),
+                MemoryRegionKind::DeviceMemory => LoaderKind::UnknownUefi(11),
+                MemoryRegionKind::OtherReserved => LoaderKind::UnknownUefi(0),
+            },
+        });
+        Self(alloc::vec::Vec::leak(regions.collect()))
     }
 
     #[cfg(feature = "test-memory")]

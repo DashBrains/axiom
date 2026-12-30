@@ -2,9 +2,9 @@
 
 ## M33 memory objects, step 2
 
-Complete on macOS, with two checks open (see below). A ring-3 program can now
-create memory objects and map, reserve, unmap, and query ranges in its own
-address space, as [ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines.
+Complete. A ring-3 program can now create memory objects and map, reserve, unmap,
+and query ranges in its own address space, as
+[ADR 0045](adr/0045-memory-objects-and-user-copy.md) defines.
 The kernel interface version is 1.2. The new calls have the provisional numbers
 64 to 71. A program of version 1.0 gets `InvalidArgument` for all of them, and
 for the new `EXECUTE` and `TRANSFER` rights.
@@ -29,6 +29,25 @@ This step also corrects the waits of the step before it:
 - `wait` reaps the child only in the round that delivers its status. `seek` works in
   one hold of the lock. An empty buffer never waits.
 
+Corrections made before the merge:
+
+- `wait_any` returns `TimedOut` if its deadline has passed when it would check
+  again, also if another event woke it and its page is there by then.
+- A fixed address that touches a mapping is `AlreadyExists`, also with
+  `MAP_IN_RESERVED` and also if part of the range is free. It was `NotFound`.
+- A map or an unmap needs heap memory only for the ranges it adds, so the unmap of
+  whole ranges cannot fail for lack of it. The table itself refuses a range outside
+  its limits.
+- A new object that finds no free slot frees its pages after the object lock is
+  released.
+- The count of usable frames, the walk that hands them out, and the check of a
+  freed frame follow one rule, also where the ranges of the firmware overlap. With a
+  wrong count, a page table could have taken a promised frame.
+- Two changes in one address space no longer make calls wait for the pages between
+  them.
+- `AddressSpace::map` of the runtime maps only into free ranges. The unsafe
+  `map_in_reserved` maps into a reservation that the caller owns.
+
 Changed files:
 
 - `protocols/kernel-abi/` holds the records, permissions, rights, and call numbers.
@@ -36,6 +55,7 @@ Changed files:
   that is unmapped on drop.
 - `kernel/mapping-table/` is a new host-tested crate for the ranges of one address
   space. `kernel/src/objects/address_space.rs` makes every change of a mapping.
+- `kernel/object-arena/` can say whether several slots are free.
 - `kernel/src/memory/` promises, clears, and frees the frames of objects.
   `kernel/src/arch/x86_64/paging.rs` changes page-table entries and has one place
   that makes CPUs forget translations.
@@ -80,21 +100,38 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   waits of a call, the version check, the TLB flush, frames freed before their
   last mapping goes, uncleared objects, overlapping mappings, and provisional
   calls from an old program.
+- Hosted CI on `56ecb41` passed in all four jobs, on Ubuntu 24.04. That was before
+  the corrections above. The interactive smoke test on the merged release image
+  passed, with 23 objects live before and after.
+- The corrections passed the host tests of the changed crates, Clippy for the
+  workspace, for the features of the changed tests, and for ARM64,
+  `cargo fmt --all --check`, `tools/check-layout.sh`, and `shellcheck tools/*.sh`.
+  `tools/test-serial.sh` passed `user-copy`, `mem-objects`, `mem-negative`,
+  `memory`, `abi-version`, `boot`, `heap-oom`, `persist`, and `fat-write` in debug.
+  The hosted CI run on the corrected code, with every case in debug and release, is
+  pending.
+- 21 more mutations each failed a test and were reverted. They cover each of the
+  corrections in the kernel, a promise that is not given back, and the published
+  values of the interface.
 - The expected live object counts of `shell`, `userland`, `service`, and `ping`
   went up, because segments and stacks are now objects.
 
 Known limits: one process can use all 128 objects or all memory for objects until
-quotas exist. The kernel has one CPU and one thread per process, so the tests change
+quotas exist. The last release of an object frees all its frames in one hold of the
+memory lock, and no other thread runs meanwhile. The largest object that the 256 MiB
+test guest can hold has about 60,000 frames (234 MiB). Its last release took 5.4 ms
+in a release build and 70 to 150 ms in a debug build, under QEMU's TCG emulation on a
+busy Apple M2 Pro. No object holds more than 131,072 frames (512 MiB), about twice as
+many. The kernel has one CPU and one thread per process, so the tests change
 mappings between rounds from the kernel. Memory from the physical address 8 GiB on is
 not used. No program uses the new calls yet. `protect`, cache modes, a user heap,
-and the move of programs to the new calls have not started. The Ubuntu 24.04
-container check and the interactive smoke test have not run.
+and the move of programs to the new calls have not started.
 
 ## M33 memory objects, step 1
 
-Complete on macOS, with two checks open (see below). Every user program now
-records the kernel interface version it was built for, and every system call with
-a user buffer checks, copies, and takes effect in one hold of the kernel lock.
+Complete. Every user program now records the kernel interface version it was
+built for, and every system call with a user buffer checks, copies, and takes
+effect in one hold of the kernel lock.
 This is the part of [ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md)
 and [ADR 0045](adr/0045-memory-objects-and-user-copy.md) that must exist
 before a mapping can change. There is no memory object, no map call, and no heap
@@ -169,8 +206,7 @@ Known limits: the kernel has one CPU and one thread per process, so the tests
 change mappings between rounds from the kernel instead of from a second
 thread. A program that touches an absent page itself still faults. Two calls on
 one open file take turns only because device work never gives up the CPU. The
-Ubuntu 24.04 container check and the interactive smoke test have not run. The
-next step, memory objects and the mapping calls, has not started.
+Ubuntu 24.04 check and the interactive smoke test ran together with step 2.
 
 ## M60 ext4 reader, part 3
 

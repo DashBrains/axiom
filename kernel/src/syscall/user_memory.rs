@@ -27,7 +27,7 @@ use object_arena::ObjectId;
 use super::with_own_handles;
 use crate::arch::paging::{UserAccess, UserAddress};
 use crate::memory;
-use crate::objects::{ObjectArena, ProcessHandles};
+use crate::objects::{ObjectArena, ProcessHandles, arena_error};
 use crate::process;
 use crate::scheduler::{self, Block, clock};
 
@@ -160,10 +160,8 @@ pub(super) struct Round<'a> {
 
 /// The caller's address space during one round.
 pub(super) struct UserMemory {
+    space: ObjectId,
     root: u64,
-    /// The pages in an unfinished change. A call that needs one waits, as for
-    /// an absent page.
-    changing: Option<Span>,
     /// The tick count at which the call stops waiting for a page.
     deadline: u64,
     /// A checked buffer has an absent page.
@@ -174,8 +172,8 @@ impl UserMemory {
     /// Checks that `buffer` lies in the user window and that each of its
     /// pages is mapped with the access its direction needs. An absent page
     /// is no error here: [`ready`](Self::ready) reports it, after every other
-    /// check of the round. An empty buffer names no page, so only its range is
-    /// checked.
+    /// check of the round. A page in an unfinished change counts as absent. An
+    /// empty buffer names no page, so only its range is checked.
     ///
     /// # Errors
     ///
@@ -183,13 +181,17 @@ impl UserMemory {
     /// if a page is unmapped or (for [`Write`]) read-only.
     pub(super) fn check<D: Direction>(
         &self,
+        arena: &ObjectArena,
         buffer: &UserBuffer<D>,
     ) -> Result<CheckedBuffer<'_, D>, AxiomError> {
         let end = user::range(buffer.pointer, buffer.length)?;
+        let space = arena.get(self.space).map_err(arena_error)?;
+        let mappings = space.as_address_space()?.mappings();
 
         let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
         while virt < end && !buffer.is_empty() {
-            if self.is_changing(virt) {
+            let page = Span::new(virt, user::PAGE_SIZE);
+            if page.is_some_and(|page| mappings.is_changing(page)) {
                 self.page_absent.set(true);
                 virt += user::PAGE_SIZE;
                 continue;
@@ -234,12 +236,6 @@ impl UserMemory {
 
         scheduler::register_page_wait(self.root, self.deadline);
         Stop::AbsentPage
-    }
-
-    fn is_changing(&self, page: u64) -> bool {
-        self.changing
-            .zip(Span::new(page, user::PAGE_SIZE))
-            .is_some_and(|(changing, page)| changing.contains(page))
     }
 
     /// Whether [`ready`](Self::ready) would end this round.
@@ -375,8 +371,8 @@ pub(super) fn attempt<R>(
     mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
 ) -> Result<Option<R>, AxiomError> {
     let outcome = with_own_handles(caller, |arena, handles| {
-        let space = process::address_space(arena, caller)?;
-        let (root, changing) = (space.root(), space.mappings().changing());
+        let space = process::address_space_id(arena, caller)?;
+        let root = process::address_space(arena, caller)?.root();
         #[cfg(feature = "test-user-copy")]
         let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
 
@@ -384,8 +380,8 @@ pub(super) fn attempt<R>(
             arena,
             handles,
             memory: UserMemory {
+                space,
                 root,
-                changing,
                 deadline,
                 page_absent: Cell::new(false),
             },
@@ -436,7 +432,7 @@ pub(super) fn copy_in(
 
     complete_before(caller, deadline, |round| {
         check(round.handles)?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
         source.read_to(&present, destination)?;
         Ok(())

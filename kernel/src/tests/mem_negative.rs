@@ -18,7 +18,7 @@ use abi::{AxiomError, Handle, Rights, process as layout, syscall, user};
 use alloc::vec::Vec;
 
 use crate::memory::{self, frame};
-use crate::objects;
+use crate::objects::{self, Object};
 use crate::process::usermode::CODE_BASE;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
@@ -55,6 +55,7 @@ pub(super) fn run() {
     ranges_run_out(&mut c, &mut p);
     handles_run_out(&mut c, &mut p);
     objects_run_out(&mut c, &mut p);
+    object_slots_lost(&mut c, &mut p);
     frames_run_out(&mut c, &mut p);
 
     drop(p);
@@ -394,7 +395,12 @@ fn overlaps(c: &mut Checks, p: &mut Client) {
         (
             "the flag over a mapping",
             at(FREE + 2 * PAGE, PAGE, MAP_IN_RESERVED),
-            AxiomError::NotFound,
+            AxiomError::AlreadyExists,
+        ),
+        (
+            "the flag over a mapping and a free page",
+            at(FREE + 3 * PAGE, 2 * PAGE, MAP_IN_RESERVED),
+            AxiomError::AlreadyExists,
         ),
         (
             "the flag half in a reservation",
@@ -642,6 +648,30 @@ fn objects_run_out(c: &mut Checks, p: &mut Client) {
     p.unmap(FREE, mapped * PAGE).expect("unmap");
     c.check("one unmap frees all of them")
         .equals(&counts(), &before);
+}
+
+/// Others take the last object slots while a call clears its pages. The hook
+/// for dropped pages checks that they go outside the lock.
+fn object_slots_lost(c: &mut Checks, p: &mut Client) {
+    let before = counts();
+    p.proxy.post(
+        syscall::MEMORY_CREATE,
+        [1000 * PAGE, u64::from(RW.bits()), 0, 0, 0],
+    );
+    p.give_turns(3);
+    let mut others = Vec::new();
+    objects::with_objects(|arena, _| {
+        while let Ok(id) = arena.insert(Object::Heap) {
+            others.push(id);
+        }
+    });
+
+    c.check("a creation that has no object slot at its end")
+        .equals(p.proxy.finish(), Err(AxiomError::OutOfMemory));
+    for id in others {
+        objects::release(&[id]);
+    }
+    c.check("gives its pages back").equals(&counts(), &before);
 }
 
 /// Every frame but the reserve is in one object.

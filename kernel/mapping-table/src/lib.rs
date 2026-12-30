@@ -6,6 +6,7 @@
 //!
 //! - **Ranges** are sorted, never overlap, and are never merged. There are at
 //!   most [`MAX_RANGES`].
+//! - **Limits:** a new range lies inside the limits of the table.
 //! - **All or nothing:** a refused change leaves the table as it was.
 //! - **Changes** have a beginning and an end. In between, the range is marked,
 //!   and every other operation on it answers [`Refusal::Changing`]: the caller
@@ -16,7 +17,9 @@
 //!   [`MappingTable::check_unmap`] names, and [`MappingTable::take_object`]
 //!   and [`MappingTable::into_objects`] give them back.
 //!
-//! No `unsafe`. Growing the table can fail and is then refused.
+//! No `unsafe`. Growing the table can fail and is then refused. The table grows
+//! before a change begins, and only by the ranges that the change adds, so a
+//! change that adds none needs no heap memory.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
@@ -31,10 +34,6 @@ use abi::user::PAGE_SIZE;
 
 /// The most ranges in one table, reserved and mapped together.
 pub const MAX_RANGES: usize = 256;
-
-/// The entries one change can add at most: the new range, and the ends that
-/// remain of the range it lies in.
-const MOST_ADDED: usize = 3;
 
 /// A non-empty range of whole pages. It does not wrap around.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +124,8 @@ pub enum Afterward {
 /// Why the table refused an operation. The table is unchanged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
+    /// The range leaves the limits of the table.
+    OutsideLimits,
     /// The range touches a mapping or a reservation.
     AlreadyExists,
     /// A page of the range is not used as the operation needs.
@@ -138,6 +139,7 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::OutsideLimits => "the range leaves the limits of the table",
             Self::AlreadyExists => "the range touches a mapping or a reservation",
             Self::NotFound => "a page of the range is not used as the operation needs",
             Self::OutOfMemory => "no room for another range",
@@ -227,16 +229,9 @@ impl<T: Copy> MappingTable<T> {
             .sum()
     }
 
-    /// The smallest span around every range that is in an unfinished change.
-    pub fn changing(&self) -> Option<Span> {
-        let mut changing = self.entries.iter().filter(|entry| entry.is_changing);
-        let first = changing.next()?;
-        let last = changing.next_back().unwrap_or(first);
-
-        Some(Span {
-            start: first.span.start,
-            end: last.span.end,
-        })
+    /// Whether a page of `span` is in an unfinished change.
+    pub fn is_changing(&self, span: Span) -> bool {
+        self.touched(span).iter().any(|entry| entry.is_changing)
     }
 
     /// The lowest free range of `length` bytes.
@@ -258,10 +253,10 @@ impl<T: Copy> MappingTable<T> {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Changing`], and [`Refusal::NotFound`] outside the limits.
+    /// [`Refusal::OutsideLimits`] and [`Refusal::Changing`].
     pub fn region(&self, address: u64) -> Result<Region<T>, Refusal> {
         if address < self.limits.start || address >= self.limits.end {
-            return Err(Refusal::NotFound);
+            return Err(Refusal::OutsideLimits);
         }
 
         let next = self
@@ -294,8 +289,8 @@ impl<T: Copy> MappingTable<T> {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Changing`], [`Refusal::AlreadyExists`], or
-    /// [`Refusal::OutOfMemory`].
+    /// [`Refusal::OutsideLimits`], [`Refusal::Changing`],
+    /// [`Refusal::AlreadyExists`], or [`Refusal::OutOfMemory`].
     pub fn reserve(&mut self, span: Span) -> Result<(), Refusal> {
         self.check_map(span, Placement::InFree)?;
 
@@ -307,32 +302,36 @@ impl<T: Copy> MappingTable<T> {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Changing`]; [`Refusal::AlreadyExists`] or
-    /// [`Refusal::NotFound`] as `placement` says; [`Refusal::OutOfMemory`].
+    /// In this order: [`Refusal::OutsideLimits`]; [`Refusal::Changing`];
+    /// [`Refusal::AlreadyExists`] if the range touches a mapping, or a
+    /// reservation that `placement` does not ask for; [`Refusal::NotFound`] if
+    /// a page is not reserved and has to be; [`Refusal::OutOfMemory`].
     pub fn check_map(&mut self, span: Span, placement: Placement) -> Result<(), Refusal> {
-        let touched = self.touched(span);
-        if touched.iter().any(|entry| entry.is_changing) {
+        if !self.limits.contains(span) {
+            return Err(Refusal::OutsideLimits);
+        }
+        if self.is_changing(span) {
             return Err(Refusal::Changing);
+        }
+        let touched = self.touched(span);
+        if touched.iter().any(|entry| entry.mapping.is_some()) {
+            return Err(Refusal::AlreadyExists);
         }
         match placement {
             Placement::InFree if !touched.is_empty() => return Err(Refusal::AlreadyExists),
-            Placement::InReserved
-                if !covers(touched, span)
-                    || touched.iter().any(|entry| entry.mapping.is_some()) =>
-            {
-                return Err(Refusal::NotFound);
-            }
+            Placement::InReserved if !covers(touched, span) => return Err(Refusal::NotFound),
             Placement::InFree | Placement::InReserved => {}
         }
 
-        let replaced = touched
-            .iter()
-            .filter(|entry| span.contains(entry.span))
-            .count();
-        let is_inside_one = touched
-            .iter()
-            .any(|entry| entry.span.start < span.start && span.end < entry.span.end);
-        self.make_room(self.entries.len() + 1 + usize::from(is_inside_one) - replaced)
+        let split = cut_ends(touched, span).iter().flatten().count();
+        // The new range takes the place of every range it touches, or adds
+        // itself if there is none.
+        let count = self.entries.len() + split + 1 - touched.len();
+        let added = match placement {
+            Placement::InFree => 1,
+            Placement::InReserved => split,
+        };
+        self.make_room(count, added)
     }
 
     /// Maps `span` and marks it as changing until
@@ -378,23 +377,18 @@ impl<T: Copy> MappingTable<T> {
     /// [`Refusal::Changing`]; [`Refusal::NotFound`] if a page of `span` is
     /// free; [`Refusal::OutOfMemory`].
     pub fn check_unmap(&mut self, span: Span) -> Result<[Option<T>; 2], Refusal> {
-        let touched = self.touched(span);
-        if touched.iter().any(|entry| entry.is_changing) {
+        if self.is_changing(span) {
             return Err(Refusal::Changing);
         }
+        let touched = self.touched(span);
         if !covers(touched, span) {
             return Err(Refusal::NotFound);
         }
 
-        let split_at = |address: u64| {
-            touched
-                .iter()
-                .find(|entry| entry.span.start < address && address < entry.span.end)
-        };
-        let ends = [split_at(span.start), split_at(span.end)];
+        let ends = cut_ends(touched, span);
         let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
         let added = ends.iter().flatten().count();
-        self.make_room(self.entries.len() + added)?;
+        self.make_room(self.entries.len() + added, added)?;
         Ok(objects)
     }
 
@@ -466,14 +460,15 @@ impl<T: Copy> MappingTable<T> {
         (first, end)
     }
 
-    /// Makes room for one change, after which the table holds `count` ranges.
-    fn make_room(&mut self, count: usize) -> Result<(), Refusal> {
+    /// Makes room for one change. The table then holds `count` ranges, and at
+    /// most `added` more than now while the change goes on.
+    fn make_room(&mut self, count: usize, added: usize) -> Result<(), Refusal> {
         if count > MAX_RANGES {
             return Err(Refusal::OutOfMemory);
         }
 
         self.entries
-            .try_reserve(MOST_ADDED)
+            .try_reserve(added)
             .map_err(|_| Refusal::OutOfMemory)
     }
 
@@ -501,6 +496,16 @@ impl<T: Copy> MappingTable<T> {
         let (first, end) = self.touched_indexes(span);
         self.entries.splice(first..end, entry);
     }
+}
+
+/// The entries among `touched` that the start and the end of `span` lie
+/// inside. Taking `span` out of them leaves one more part for each.
+fn cut_ends<T>(touched: &[Entry<T>], span: Span) -> [Option<&Entry<T>>; 2] {
+    [span.start, span.end].map(|address| {
+        touched
+            .iter()
+            .find(|entry| entry.span.start < address && address < entry.span.end)
+    })
 }
 
 /// Whether `entries`, which are sorted, leave no page of `span` free.

@@ -172,6 +172,10 @@ pub(crate) fn endpoint_mut(
 pub(crate) fn create_pair(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
+    // The queues own heap memory, so they are made only if both ends fit.
+    if !arena.has_free_slots(2) {
+        return Err(AxiomError::OutOfMemory);
+    }
     let queue = || MessageQueue::new(QUEUE_MESSAGES).map_err(|_| AxiomError::OutOfMemory);
     let (first_queue, second_queue) = (queue()?, queue()?);
 

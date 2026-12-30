@@ -120,6 +120,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_provisional_version_reaches_provisional_calls() {
+        for minor in [1, 2, u16::MAX] {
+            assert!(Version::new(1, minor).has_provisional_calls(), "1.{minor}");
+        }
+        for refused in [(1, 0), (0, 0), (0, 2), (2, 0), (2, 2)] {
+            assert!(
+                !Version::new(refused.0, refused.1).has_provisional_calls(),
+                "{refused:?}"
+            );
+        }
+        assert!(!LEGACY.has_provisional_calls());
+    }
+
+    #[test]
     fn a_provisional_kernel_serves_1_0_and_its_own_version_only() {
         let kernel = Version::new(1, 3);
 

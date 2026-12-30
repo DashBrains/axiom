@@ -74,7 +74,7 @@ pub(super) fn send(
     let mut buffer = [0u8; MAX_FRAME];
     complete(caller, |round| {
         check_device(round.handles, handle, Rights::WRITE)?;
-        let source = round.memory.check(&source)?;
+        let source = round.memory.check(round.arena, &source)?;
         let present = round.memory.ready()?;
         source.read_to(&present, &mut buffer)?;
         Ok(())
@@ -105,7 +105,7 @@ pub(super) fn receive(
 
     complete(caller, |round| {
         check_device(round.handles, handle, Rights::READ)?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         // The driver gives a frame up only once, so the pages come first.
         let present = round.memory.ready()?;
 
@@ -129,7 +129,7 @@ pub(super) fn info(caller: ObjectId, handle: u64, pointer: u64) -> Result<u64, A
 
     complete(caller, |round| {
         check_device(round.handles, handle, Rights::READ)?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let mac = net::info().ok_or(AxiomError::NotFound)?.mac;
         let present = round.memory.ready()?;
 

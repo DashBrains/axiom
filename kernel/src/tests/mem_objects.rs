@@ -557,7 +557,7 @@ fn ended_in_a_call(c: &mut Checks) {
         syscall::MEMORY_CREATE,
         [size, u64::from(RW.bits()), 0, 0, 0],
     );
-    give_turns(&p, 3);
+    p.give_turns(3);
     let frames = memory::stats().expect("memory stats").frames_in_use;
     drop(p);
     c.check("a program killed while its object is cleared")
@@ -574,7 +574,7 @@ fn ended_in_a_call(c: &mut Checks) {
         ..read_write(object, size)
     });
     p.proxy.post(number, args);
-    give_turns(&p, 1);
+    p.give_turns(1);
     drop(p);
     c.check("nor does one killed in the middle of a map")
         .equals(&counts(), &baseline);
@@ -583,7 +583,7 @@ fn ended_in_a_call(c: &mut Checks) {
     p.map_new(FREE, size).expect("map");
     let (number, args) = p.unmap_args(FREE, size);
     p.proxy.post(number, args);
-    give_turns(&p, 1);
+    p.give_turns(1);
     drop(p);
     c.check("nor in the middle of an unmap")
         .equals(&counts(), &baseline);
@@ -599,15 +599,4 @@ fn ended_in_a_call(c: &mut Checks) {
     drop(p);
     c.check("leaves nothing either")
         .equals(&counts(), &baseline);
-}
-
-/// Lets the proxy's posted call run `turns` times, and checks that it is not
-/// done.
-fn give_turns(p: &Client, turns: u64) {
-    let slot = p.proxy.slot();
-    let start = scheduler::switch_ins(slot);
-    while scheduler::switch_ins(slot) < start + turns {
-        scheduler::kernel_yield();
-    }
-    assert!(!p.proxy.is_done(), "the call is still running");
 }

@@ -101,7 +101,7 @@ pub(super) fn send(
             memory,
         } = round;
         let id = handles.get(endpoint, sender)?;
-        let message = memory.check(&message)?;
+        let message = memory.check(arena, &message)?;
         let transfers = resolve_transfers(handles, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
@@ -249,8 +249,8 @@ pub(super) fn receive(
             memory,
         } = round;
         let id = handles.get(endpoint, receiver)?;
-        let bytes_out = memory.check(&byte_buffer)?;
-        let handles_out = memory.check(&handle_buffer)?;
+        let bytes_out = memory.check(arena, &byte_buffer)?;
+        let handles_out = memory.check(arena, &handle_buffer)?;
         let Some(message) = front_or_register(arena, id)? else {
             return Err(Stop::Event(Block::Message { deadline: u64::MAX }));
         };

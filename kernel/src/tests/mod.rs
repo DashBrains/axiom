@@ -157,6 +157,8 @@ use crate::console::println;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Counts {
     frames_in_use: u64,
+    promised_frames: u64,
+    object_frames: u64,
     user_pages: u64,
     address_spaces: usize,
     live_objects: usize,
@@ -203,6 +205,8 @@ pub(crate) fn counts() -> Counts {
     let objects = crate::objects::stats();
     Counts {
         frames_in_use: memory.frames_in_use,
+        promised_frames: memory.promised_frames,
+        object_frames: memory.object_frames,
         user_pages: memory.user_pages,
         address_spaces: memory.address_spaces,
         live_objects: objects.live_objects,

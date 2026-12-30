@@ -22,7 +22,7 @@ use super::user_memory::{
 use super::{user_handle, with_own_handles};
 use crate::memory::Pages;
 use crate::objects::address_space::{self, NewMapping, Refused, Target};
-use crate::objects::{self, Object, arena_error, undo_insert};
+use crate::objects::{self, arena_error, undo_insert};
 use crate::{process, scheduler};
 
 const fn space_with(rights: Rights) -> Access {
@@ -84,8 +84,9 @@ pub(super) fn create(
         pages = process::take_pages(caller)?;
     }
 
+    let mut pages = Some(pages);
     let (object, handle) = with_own_handles(caller, |arena, handles| {
-        let object = arena.insert(Object::Memory(pages)).map_err(arena_error)?;
+        let object = objects::insert_memory(arena, &mut pages)?;
         Ok((object, handles.insert(object_with(rights), object)))
     })?;
     if handle.is_err() {
@@ -104,7 +105,7 @@ pub(super) fn info(caller: ObjectId, object: u64, pointer: u64) -> Result<u64, A
 
     complete(caller, |round| {
         let id = round.handles.get(handle, object_with(Rights::READ))?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let object = round.arena.get(id).map_err(arena_error)?;
         let size = object.as_memory()?.size();
         let present = round.memory.ready()?;
@@ -144,7 +145,7 @@ pub(super) fn space_info(caller: ObjectId, space: u64, pointer: u64) -> Result<u
 
     complete(caller, |round| {
         let id = round.handles.get(handle, space_with(Rights::READ))?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let space = round.arena.get(id).map_err(arena_error)?;
         let mappings = space.as_address_space()?.mappings();
         let info = AddressSpaceInfo {
@@ -374,7 +375,7 @@ pub(super) fn query(
 
     complete(caller, |round| {
         let id = round.handles.get(handle, space_with(Rights::READ))?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let space = round.arena.get(id).map_err(arena_error)?;
         let region = space
             .as_address_space()?

@@ -16,9 +16,12 @@ cited below.
   returns only whole 4 KiB frames that lie inside a `Usable` region of the
   bootloader memory map. It never returns physical frame 0, and it skips any
   frame that overlaps a non-usable region, even if the firmware map has
-  overlapping entries. It uses no memory from 8 GiB on. Enforced in
-  `memory/frame.rs`; checked by the `memory` test case, which exhausts the
-  allocator.
+  overlapping entries. It uses no memory from 8 GiB on. One function,
+  `next_run`, finds these frames. The count of usable frames, the walk that
+  hands them out, and the check of a freed frame all use it, so a promise (G2)
+  never counts a frame that does not exist. Enforced in `memory/frame.rs`;
+  checked by the `memory` test case, which exhausts the allocator and also runs
+  one over a made-up map with overlaps.
 - **F2 — Each frame has at most one owner at a time.** A frame is handed
   out fresh (the cursor walks the map monotonically) or from the free map,
   lowest address first. It returns to the free map only through
@@ -47,8 +50,9 @@ cited below.
   usable region or overlapping a reserved one, a frame that is already free,
   and a frame freed before the free map exists. A refused frame is leaked,
   never reused, and counted. The free map holds one bit for each frame below
-  the end of usable memory, so it has room for every free. It lies in the
-  kernel heap, takes 256 KiB at most, and is made once in `memory::init`.
+  the end of usable memory, so it has room for every free. It takes 256 KiB at
+  most. The map and the list of usable ranges that a free is checked against lie
+  in the kernel heap and are made once in `memory::init`.
 ## Mapping lifetimes
 
 - **P1 — Physical memory is mapped at a fixed offset.** `BOOTLOADER_CONFIG`
@@ -149,10 +153,10 @@ cited below.
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
-  after `OBJECTS` and before the heap, and code holding `FS` takes no other
-  kernel lock except `BLOCK`, to read, write, and flush the disk (V5), and
-  the locks of the archive diagnostic path in C6. File
-  syscalls take `FS` without `OBJECTS`, because the disk can be slow. A round
+  after `OBJECTS`. Code holding `FS` may take the heap lock, `BLOCK` to read,
+  write, and flush the disk, and the locks of the archive diagnostic path in
+  C6, and no other kernel lock (V5). File syscalls take `FS` without `OBJECTS`,
+  because the disk can be slow. A round
   of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the console lock,
   or `NET` for one step at a time. A change of a mapping holds `OBJECTS` for
   its record and takes `MEMORY` for its page tables (G4). Channel wakeups and
@@ -401,10 +405,11 @@ the `abi`/`handle-table` host tests check these rules.
   - An empty buffer names no page, so it never waits. Its address is still
     checked, except where the call documents that it ignores it.
   - `PageUnavailable` ends a call whose page cannot be supplied. `wait_any`
-    ends with `TimedOut` if its deadline passes during a page wait. The first of
-    these outcomes stays, whatever wake comes later, and a wake never moves a
-    deadline. A deadline that has already passed ends the call without a wait,
-    but only if a page is absent.
+    ends with `TimedOut` if its deadline has passed when a round would start
+    after a page wait, whichever event ended the wait and even if the page is
+    there by then. The first of these outcomes stays, whatever wake comes later,
+    and a wake never moves a deadline. In the first round, a deadline that has
+    already passed ends the call only if a page is absent, and without a wait.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
@@ -490,6 +495,15 @@ and `handles` QEMU cases check these rules.
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
   meanwhile, that release destroys the object.
+
+  An insertion that finds no free slot destroys nothing under the lock either.
+  `objects::insert_memory` takes the pages only once it has found a slot, and
+  the caller keeps them outside the hold until then. A channel pair checks for
+  two slots before it makes its queues. A new pair that gets no handle is dropped
+  under the lock, which frees only the heap memory of its two empty queues (A6).
+  The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail if the
+  pages of an object ever go while the lock is held.
+
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
 - **O4 — A process is reachable only through handles.** Its kernel handle
@@ -521,8 +535,12 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   (512 MiB), which keeps the lists of their frames below 1 MiB of kernel heap.
 - **G3 — Each address is free, reserved, or in one mapping.** `MappingTable`
   holds the ranges of one address space, 256 at most, in order and without
-  overlap. It never merges two ranges. The kernel chooses the lowest free range
-  that is long enough, and never one that is reserved or changing. A program
+  overlap. Every range lies inside the limits of the address space, which the
+  operation that adds it checks. It never merges two ranges. The kernel chooses
+  the lowest free range that is long enough, and never one that is reserved or
+  changing. A change makes room for the ranges it adds before it begins, so a
+  change that adds none, such as the unmap of whole ranges, needs no heap memory.
+  A program
   names its own address space only through the handle of `address_space_self`,
   which has `READ` and `WRITE` alone.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
@@ -583,7 +601,9 @@ rules.
   space in the same hold of `OBJECTS`. An arriving page, a changed mapping, or
   a closed handle in that address space ends the wait, so an event between
   the check and the block is kept too (U7). The deadline of the call is part of
-  the registration. The scheduler ends the wait when it passes.
+  the registration. The scheduler ends the wait when it passes. A thread that
+  was woken in time, but runs again only after its deadline, has timed out too:
+  the wake does not say which page arrived.
   Checked by the `sched` case (a sleeper beside a spinner), the `input`
   case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
@@ -620,10 +640,11 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   the slots are still free. `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, the kernel shell, and boot, never from
-  interrupt, exception, or panic paths. While it is held, the heap lock may
-  be taken. Disk reads, writes, and flushes can take `BLOCK`. The block layer
-  never takes `FS`. Archive installation can also report rejections through
-  the boot diagnostic path (C6). File syscalls hold no other lock while they
+  interrupt, exception, or panic paths. Code that holds it may take three
+  kinds of lock and no other (A6): the heap lock, `BLOCK` for disk reads,
+  writes, and flushes, and the locks of the boot diagnostic path (C6), through
+  which archive installation reports rejections. The block layer never takes
+  `FS`. File syscalls hold no other lock while they
   use it and pass it only kernel memory (U7).
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node

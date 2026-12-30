@@ -21,7 +21,9 @@ use abi::{AxiomError, user};
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
-use super::{Object, ObjectArena, arena_error, drop_reference, release, with_objects};
+use super::{
+    Object, ObjectArena, arena_error, drop_reference, insert_memory, release, with_objects,
+};
 use crate::arch::paging::{UserMapping, UserPage, UserRange};
 use crate::memory::{self, MemoryError, Pages};
 use crate::{console, scheduler};
@@ -97,6 +99,7 @@ impl From<Refusal> for Refused {
     fn from(refusal: Refusal) -> Self {
         Self::Failed(match refusal {
             Refusal::Changing => return Self::Changing,
+            Refusal::OutsideLimits => AxiomError::InvalidArgument,
             Refusal::AlreadyExists => AxiomError::AlreadyExists,
             Refusal::NotFound => AxiomError::NotFound,
             Refusal::OutOfMemory => AxiomError::OutOfMemory,
@@ -166,8 +169,9 @@ fn place(space: &AddressSpace, target: Target, length: u64) -> Result<Span, Axio
 /// # Errors
 ///
 /// `InvalidArgument` for a range outside the object or the address space,
-/// `AlreadyExists` or `NotFound` if the range is not as the placement needs,
-/// and `OutOfMemory` for a missing frame, range, or record.
+/// `AlreadyExists` if the range touches a mapping, or a reservation that the
+/// placement does not ask for, `NotFound` if a page is not reserved and has to
+/// be, and `OutOfMemory` for a missing frame, range, or record.
 pub(crate) fn begin_map(
     arena: &mut ObjectArena,
     space: ObjectId,
@@ -413,8 +417,8 @@ pub(crate) fn map_new_object(
     pages: Pages,
 ) -> Result<(), AxiomError> {
     let length = pages.size();
-    let object =
-        with_objects(|arena, _| arena.insert(Object::Memory(pages))).map_err(arena_error)?;
+    let mut pages = Some(pages);
+    let object = with_objects(|arena, _| insert_memory(arena, &mut pages))?;
     let new = NewMapping {
         target: Target::At(start, Placement::InFree),
         length,

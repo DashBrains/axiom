@@ -428,7 +428,8 @@ These notes cover the implementation through 0.7.0. The
   can leave, arrive, or lose write access. `after_round` runs a queued change
   right after a round releases the lock, which is where a second CPU could act.
   `user-copy` also takes the user half of the page table away during each round,
-  so a copy through a user address faults.
+  so a copy through a user address faults. With the hooks, the kernel also panics
+  if the pages of a memory object go while the object lock is held.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live

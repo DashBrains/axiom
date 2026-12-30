@@ -360,6 +360,22 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_object_can_have_these_rights_and_no_other() {
+        let all =
+            Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::DUPLICATE | Rights::TRANSFER;
+
+        assert_eq!(OBJECT_RIGHTS, all);
+        assert_eq!(SPACE_RIGHTS, Rights::READ | Rights::WRITE);
+    }
+
+    #[test]
+    fn the_published_values_are_fixed() {
+        assert_eq!((MAP_IN_RESERVED, UNMAP_TO_RESERVED), (1, 1));
+        assert_eq!((STATE_FREE, STATE_RESERVED, STATE_MAPPED), (1, 2, 3));
+        assert_eq!((KIND_ANONYMOUS, CACHE_NORMAL), (1, 0));
+    }
+
+    #[test]
     fn the_map_request_layout_is_fixed() {
         assert_eq!(size_of::<MapRequest>(), MapRequest::SIZE);
         assert_eq!(

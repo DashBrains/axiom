@@ -84,7 +84,7 @@ pub(super) fn spawn(
     let mut args = [0u8; MAX_ARGS];
     let description = Held::new(complete(caller, |round| {
         let id = round.handles.get(file, program)?;
-        let source = round.memory.check(&args_source)?;
+        let source = round.memory.check(round.arena, &args_source)?;
         // `create` checks the grants when it takes them, after the image. A
         // call that would wait checks them first, so that it never waits for
         // a page with a grant that is closed or that it may not give.
@@ -135,7 +135,7 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
 
     complete(caller, |round| {
         let id = round.handles.get(handle, child)?;
-        let destination = round.memory.check(&destination)?;
+        let destination = round.memory.check(round.arena, &destination)?;
         let result = match peek(round.arena, id)? {
             Poll::Done(result) => result,
             // Woken once the child's thread has finished (S6).

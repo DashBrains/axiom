@@ -422,9 +422,11 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
 /// Gives `pages` to the thread of the running process `id`, which is about to
 /// give up the CPU and can be ended there.
 pub(crate) fn keep_pages(id: ObjectId, pages: Pages) -> Result<(), AxiomError> {
+    // Outside the hold, so a failure frees them after it (O3).
+    let mut pages = Some(pages);
     objects::with_objects(|arena, _| {
         let thread = process_ref(arena, id)?.thread;
-        thread_mut(arena, thread)?.building = Some(pages);
+        thread_mut(arena, thread)?.building = pages.take();
         Ok(())
     })
 }

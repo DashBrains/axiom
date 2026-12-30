@@ -1,6 +1,6 @@
 //! `test-memory`: heap allocation and reuse, heap pages spanning multiple
 //! frames, frames returned by refused mappings, aligned access to device
-//! memory, and frame-allocator exhaustion without handing out reserved,
+//! memory, regions that overlap, and frame-allocator exhaustion without handing out reserved,
 //! non-usable, or duplicate frames.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
@@ -17,7 +17,7 @@ use crate::arch::paging::{MapError, UserMapping, UserPage, UserRange};
 use crate::arch::{RegionMap, testing};
 use crate::boot::MemoryRegionKind;
 use crate::console::println;
-use crate::memory::frame::FRAME_SIZE;
+use crate::memory::frame::{self, FRAME_SIZE, TRACKED_END};
 use crate::memory::heap::{HEAP_SIZE, HEAP_START};
 use crate::memory::{self, FirmwareCopyError, MemoryError, Pages, mmio};
 
@@ -30,6 +30,7 @@ pub(super) fn run(acpi_root: Option<u64>) {
     refused_mappings();
     device_memory();
     firmware_memory(acpi_root);
+    frame::test_overlapping_regions();
     frames();
 }
 
@@ -270,13 +271,7 @@ fn frames() {
 
     // Frames already owned (the heap) and frames that are never allocatable
     // (kernel code, kernel data, the kernel stack, boot info).
-    let usable_end = regions
-        .iter()
-        .filter(|region| region.kind == MemoryRegionKind::Usable)
-        .map(|region| region.end)
-        .max()
-        .unwrap_or(0);
-    let mut seen = vec![0u64; to_usize(usable_end.div_ceil(FRAME_SIZE).div_ceil(64))];
+    let mut seen = vec![0u64; to_usize((TRACKED_END / FRAME_SIZE).div_ceil(64))];
     for page in 0..HEAP_SIZE as u64 / FRAME_SIZE {
         let phys = memory::translate(HEAP_START + page * FRAME_SIZE).expect("heap page mapped");
         assert!(
@@ -309,6 +304,10 @@ fn frames() {
                 assert!(
                     start != 0 && start % FRAME_SIZE == 0,
                     "bad frame {start:#x}"
+                );
+                assert!(
+                    start + FRAME_SIZE <= TRACKED_END,
+                    "frame {start:#x} is above what the allocator uses"
                 );
                 assert!(
                     in_usable_region(regions, start),
@@ -348,7 +347,7 @@ fn mark(seen: &mut [u64], frame: u64) -> bool {
     let index = to_usize(frame / FRAME_SIZE);
     let word = seen
         .get_mut(index / 64)
-        .expect("frame below the highest usable address");
+        .expect("frame below the end of what the allocator uses");
     let bit = 1 << (index % 64);
     let fresh = *word & bit == 0;
     *word |= bit;

@@ -14,7 +14,7 @@ use spin::Mutex;
 use crate::arch::paging::{PageChange, UserAddress};
 use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, Change, Refused};
-use crate::objects::with_objects;
+use crate::objects::{self, with_objects};
 use crate::scheduler::{self, Block, ThreadState};
 
 /// An action for [`after_round`] to run.
@@ -46,6 +46,12 @@ pub(crate) fn after_round() {
     if let Some(hook) = due {
         (hook.action)();
     }
+}
+
+/// Called when the pages of a memory object go. That can free many frames, so
+/// it never happens under the object lock (O3).
+pub(crate) fn pages_dropped() {
+    assert!(!objects::is_locked(), "pages freed under OBJECTS (O3)");
 }
 
 /// The address space of a proxy.
