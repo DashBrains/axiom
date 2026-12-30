@@ -457,7 +457,9 @@ bus mastering is off.
 
 **`close` does not wait for a device.** When the last handle to a process goes, `close` returns
 after threads, handles, and mappings are gone, as ADR 0059 says. Frames that a device holds follow
-later. `device_wait` tells when, unless the device is stuck.
+later. `device_wait` tells when, unless the device is stuck. With [ADR
+0063](0063-delegated-process-control.md), which is not built yet, this also holds for `wait` and for
+everyone who watches the process.
 
 ### A device that does not confirm
 
