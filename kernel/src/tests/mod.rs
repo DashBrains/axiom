@@ -273,8 +273,11 @@ pub(crate) fn run(acpi_root: Option<u64>) -> ! {
     )
 )]
 #[cfg_attr(
-    not(feature = "test-memory"),
-    expect(unused_variables, reason = "only the memory case checks the ACPI root")
+    any(not(feature = "test-memory"), feature = "lint-all-cases"),
+    expect(
+        unused_variables,
+        reason = "only the memory case reads the ACPI root, and it is unreachable with every case"
+    )
 )]
 fn run_selected_case(acpi_root: Option<u64>) {
     #[cfg(feature = "test-breakpoint")]
