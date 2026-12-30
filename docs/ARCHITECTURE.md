@@ -108,10 +108,12 @@ only its mapping keeps alive.
 
 | Property | Value |
 | --- | --- |
-| Growth | 64 KiB, or a quarter of the segments in use if that is more, or what the request needs if that is more. If the kernel refuses that size, the heap gives its empty segments back and asks for exactly what the request needs. |
+| Growth | 64 KiB, or a quarter of the segments in use if that is more, or what the request needs if that is more. If the kernel refuses that size, the heap gives its empty segments back and asks for exactly the pages that the request needs. |
 | Return | A segment with nothing in use goes back to the kernel at once. The heap keeps one empty segment that is not larger than the next growth, so a program at the edge of a segment does not make calls for each allocation. |
-| Limit | 64 segments. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
+| Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
 | Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
+| Handles | One, for the address space, from the first segment on. Growing needs one more for the time of the call. |
+| Cost | An allocation tries the free pieces of each segment in turn, and freeing looks for its place among them. The time of one operation grows with the number of free pieces. |
 
 `netd` does not use the heap. Its state is one static value, so that a client
 cannot make the network service run out of memory.

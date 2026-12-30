@@ -21,6 +21,20 @@ nothing in it is in use, except one small spare. An allocation that the kernel c
 serve makes `try_reserve` return an error. Other allocations then end the program with
 status 101.
 
+Corrections made before the merge:
+
+- When memory is short, the heap asks for exactly the pages that a request needs. It
+  asked for one more page than necessary for requests of whole pages.
+- A first allocation that fails gives its handle slot back.
+- A panic in the message of a panic ends the program at once with status 101. It could
+  run in circles until the stack was full.
+- The heap never asks for more than `isize::MAX` bytes.
+- `fetch` checks the size of the trust anchors file before it stores another part.
+- The heap crate states what it needs from its memory, that 64 segments are a limit of
+  its own, and what a search costs.
+- ADR 0045 says why a protect may work group by group on one CPU, and what several
+  CPUs need. The memory and user mode invariants now agree with it.
+
 Changed files:
 
 - `protocols/kernel-abi/` holds the version, the call number, and the two reserved
@@ -58,25 +72,33 @@ Decisions:
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
-- `cargo test --workspace --exclude kernel` passed 671 tests. The 12 tests of
-  `program-heap` also passed under Miri, by hand. CI does not run Miri on that crate.
+- `cargo test --workspace --exclude kernel` passed 671 tests before the corrections.
+  Afterward the tests of `program-heap` (16), `mapping-table` (25), and `abi` (36)
+  passed. `tools/ci.sh miri` now covers `program-heap` too, and its command
+  for that crate passed.
 - Clippy passed with `-D warnings` for the workspace, with `kernel/lint-all-cases` and
   every test feature, for the features of the three `mem-*` cases, and for the loader
   and the kernel on ARM64. `cargo fmt --all --check`, `tools/check-layout.sh`,
   `cargo deny check`, and `shellcheck tools/*.sh` passed.
-- `tools/test-serial.sh` passed 26 cases in debug: `mem-program` (18 checks),
-  `mem-objects` (114), `mem-negative` (165), `user-copy`, `abi-version`, `boot`,
+- `tools/test-serial.sh` passed 26 cases in debug: `mem-program` (20 checks),
+  `mem-objects` (118), `mem-negative` (165), `user-copy`, `abi-version`, `boot`,
   `userland`, `spawn`, `services`, `service`, `edit`, `editor`, `heap-oom`, `process`,
   `elf`, `memory`, `http`, `https`, `netd`, `dns`, `tcp`, `net`, `ping`, `route`,
   `clock`, and `shell`.
 - `tools/test-serial.sh --release` passed `mem-program`, `mem-objects`, `mem-negative`,
   `abi-version`, `https`, `editor`, and `userland`.
+- After the corrections, `mem-program`, `mem-objects`, `mem-negative`, `edit`, `editor`,
+  `http`, `https`, `ping`, and `userland` passed again in debug, and the three `mem-*`
+  cases in release.
 - Seven mutations each failed a test and were reverted: no TLB flush after a protect,
   the maximum not checked, the permission sets not checked, only write with execute
   allowed, the wrong half of a split changed, a heap that never gives memory back, and
   an allocation that ignores its alignment.
-- The interactive smoke test passed on the release image. It used the network, `fetch`
-  over HTTPS, and the files, and all kernel objects came back.
+- Eight more mutations each failed a test and were reverted. They cover the exact size
+  of a segment in three ways, the largest length, empty segments that count in the
+  growth, the handle slot, the second panic, and a map that does not wait for a protect.
+- The interactive smoke test passed on the release image after the corrections. It used
+  the network, `fetch` over HTTPS, and the files, and all kernel objects came back.
 - Not run here: the other QEMU cases, ARM64 in QEMU, and the Ubuntu container. CI on
   Ubuntu 24.04 runs every case in debug and release.
 

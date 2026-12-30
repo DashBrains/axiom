@@ -253,6 +253,14 @@ killed, the change finishes. See [ADR 0048](0048-jobs-and-quotas.md). A running 
 of the address space can use a page before it is taken back, which is an exception to
 the no-effect rule of ADR 0044.
 
+**One CPU and several.** The present kernel does steps 2 to 4 of a protect for one
+group of at most 512 pages after another, each group in one hold of the lock. This
+is correct because the process has one thread, which is in the call, and the kernel
+has one CPU. Nothing uses the address space between two groups. With more threads or
+CPUs, step 2 must be done for the whole range before step 4 begins. Two parts of the
+range can show the same frame. If one part is already executable while the other can
+still be written, a thread can change code that the kernel has prepared.
+
 If a CPU faults on an old translation, the kernel resolves the fault and the program
 does not see it.
 

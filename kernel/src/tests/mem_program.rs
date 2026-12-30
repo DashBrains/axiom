@@ -116,6 +116,11 @@ fn counts_without_spare(own_pages: u64) -> Counts {
 fn jobs(c: &mut Checks) {
     let done = || Ok(String::from("ok"));
     let mut memtest = Memtest::start();
+    c.check("a failed first allocation keeps no handle")
+        .equals(memtest.ask("slots"), done());
+    memtest.end();
+
+    let mut memtest = Memtest::start();
     let own_pages = counts().user_pages;
     for (name, job) in [
         ("map and map_in_reserved work from a program", "map"),
@@ -170,8 +175,13 @@ fn last_jobs(c: &mut Checks) {
         c.check(name).equals(found, Some(address));
     }
 
-    let mut memtest = Memtest::start();
-    memtest.ask("panic").expect("a reply");
-    c.check("an allocation that cannot fail ends the program")
-        .equals(memtest.end(), UserReturn::Exited(PANICKED));
+    for (name, job) in [
+        ("an allocation that cannot fail ends the program", "panic"),
+        ("a panic in the message of a panic does too", "panic twice"),
+    ] {
+        let mut memtest = Memtest::start();
+        memtest.ask(job).expect("a reply");
+        c.check(name)
+            .equals(memtest.end(), UserReturn::Exited(PANICKED));
+    }
 }

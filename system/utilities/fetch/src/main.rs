@@ -906,12 +906,8 @@ fn read_whole(handle: Handle, most: usize) -> Option<Vec<u8>> {
     loop {
         match user_runtime::read(handle, &mut piece) {
             Ok(0) => return Some(bytes),
-            Ok(n) => bytes.extend_from_slice(piece.get(..n)?),
-            Err(_) => return None,
-        }
-
-        if bytes.len() > most {
-            return None;
+            Ok(n) if n <= most - bytes.len() => bytes.extend_from_slice(piece.get(..n)?),
+            Ok(_) | Err(_) => return None,
         }
     }
 }

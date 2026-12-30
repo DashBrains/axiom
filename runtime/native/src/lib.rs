@@ -1073,8 +1073,17 @@ impl fmt::Write for PanicBuffer {
     }
 }
 
+/// Whether the program is ending with a panic.
+static IS_PANICKING: AtomicBool = AtomicBool::new(false);
+
+/// Prints the message and ends the program. The message can run code of the
+/// program, which can panic again. The program then ends without a message.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    if IS_PANICKING.swap(true, Ordering::Relaxed) {
+        exit(PANIC_STATUS);
+    }
+
     let console = CONSOLE.load(Ordering::Relaxed);
     if console != 0 {
         let mut buffer = PanicBuffer {

@@ -6,7 +6,8 @@
 //! program that never allocates makes none of the calls.
 //!
 //! An allocation fails if the kernel has no memory, no object, or no
-//! addresses left, or if the program has no free handle slot. Then
+//! addresses left, or if the program has too few free handle slots: two for the
+//! first memory, one of which the heap keeps, and one while it grows later. Then
 //! `Vec::try_reserve` and the like report it, and the program can go on. The
 //! other allocating functions panic, which ends the program with
 //! [`PANIC_STATUS`](crate::PANIC_STATUS).
@@ -29,35 +30,46 @@ use crate::{close_quietly, raw, word};
 
 /// Memory objects that only their mapping keeps alive.
 struct Objects {
-    /// Opened with the first segment, and kept until the program ends.
+    /// Opened for the first segment, and kept from then on, so that giving a
+    /// segment back never needs a free handle slot.
     space: Option<AddressSpace>,
 }
 
 impl Objects {
     fn map_new(&mut self, length: usize) -> Result<NonNull<u8>, AxiomError> {
-        let space = match &mut self.space {
-            Some(space) => space,
-            none => none.insert(AddressSpace::own()?),
-        };
+        if let Some(space) = &self.space {
+            return map_object(space, length);
+        }
 
-        let object = memory::create(word(length), Rights::READ.union(Rights::WRITE))?;
-        let mapped = space.map(&MapRequest {
-            object: raw(object),
-            length: word(length),
-            permissions: Permissions::READ_WRITE.bits(),
-            maximum: Permissions::READ_WRITE.bits(),
-            ..MapRequest::default()
-        });
-        close_quietly(object);
-
-        let start = usize::try_from(mapped?).map_err(|_| AxiomError::OutOfMemory)?;
-        NonNull::new(ptr::with_exposed_provenance_mut(start)).ok_or(AxiomError::OutOfMemory)
+        // Without a segment, the program gets its handle slot back.
+        let space = AddressSpace::own()?;
+        let start = map_object(&space, length)?;
+        self.space = Some(space);
+        Ok(start)
     }
+}
+
+/// Maps a new object of `length` bytes. This needs a free handle slot for the
+/// time of the call.
+fn map_object(space: &AddressSpace, length: usize) -> Result<NonNull<u8>, AxiomError> {
+    let object = memory::create(word(length), Rights::READ.union(Rights::WRITE))?;
+    let mapped = space.map(&MapRequest {
+        object: raw(object),
+        length: word(length),
+        permissions: Permissions::READ_WRITE.bits(),
+        maximum: Permissions::READ_WRITE.bits(),
+        ..MapRequest::default()
+    });
+    close_quietly(object);
+
+    let start = usize::try_from(mapped?).map_err(|_| AxiomError::OutOfMemory)?;
+    NonNull::new(ptr::with_exposed_provenance_mut(start)).ok_or(AxiomError::OutOfMemory)
 }
 
 // SAFETY: the kernel maps the pages of a new object, readable and writable,
 // at addresses that nothing else in the program uses, and only `unmap` removes
-// them.
+// them. The pointer comes from the address that the kernel chose for all of
+// them, and the compiler knows no other object there.
 unsafe impl Memory for Objects {
     fn map(&mut self, length: usize) -> Option<NonNull<u8>> {
         self.map_new(length).ok()

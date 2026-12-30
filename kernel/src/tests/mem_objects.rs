@@ -554,7 +554,24 @@ fn protects_many_pages(c: &mut Checks, p: &mut Client) {
 
 /// Another thread of the process is between two steps of a protect.
 fn unfinished_protects(c: &mut Checks, p: &mut Client) {
-    let calls: [(&str, MakeCall, &str, Result<u64, AxiomError>); 4] = [
+    let calls: [(&str, MakeCall, &str, Result<u64, AxiomError>); 6] = [
+        (
+            "a map at a fixed address waits for the protect",
+            |p, object| {
+                p.map_args(MapRequest {
+                    address: FREE + PAGE,
+                    ..read_write(object, PAGE)
+                })
+            },
+            "and then finds a mapping there",
+            Err(AxiomError::AlreadyExists),
+        ),
+        (
+            "a reserve waits for the protect",
+            |p, _| p.reserve_args(FREE + PAGE, PAGE),
+            "and then finds one too",
+            Err(AxiomError::AlreadyExists),
+        ),
         (
             "a protect waits for an unfinished protect",
             |p, _| p.protect_args((FREE, 2 * PAGE), WRITE),

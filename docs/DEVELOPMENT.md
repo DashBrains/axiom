@@ -82,11 +82,11 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
   which read the committed volumes, without these tools.
-- `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
-  `virtio-net` under Miri. The wrap tests use fewer requests there, and the
-  simulated block disk is smaller.
-  It does not cover the heap of the programs. After a change there, run
-  `MIRIFLAGS=-Zmiri-permissive-provenance cargo miri test -p program-heap`.
+- `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`,
+  `virtio-net`, and `program-heap`, the heap of the programs, under Miri. The
+  wrap tests use fewer requests there, the simulated block disk is smaller, and
+  the heap tests use fewer sizes and rounds. `program-heap` adds about half a
+  minute.
 - `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
   Cases have guest success and failure criteria and a host timeout.
 - `tools/ci.sh qemu-release` runs the same cases against release builds.

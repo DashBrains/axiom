@@ -7,8 +7,8 @@ use super::*;
 
 /// What a [`Pages`] has handed out, and what it still can.
 struct Account {
-    /// The length of each mapping, by address.
-    mapped: BTreeMap<usize, usize>,
+    /// The length of each mapping.
+    mapped: BTreeMap<NonNull<u8>, usize>,
     left: usize,
     /// The most bytes in one mapping.
     largest: usize,
@@ -22,16 +22,33 @@ impl Account {
     }
 }
 
-/// Pages from the host's allocator, filled with bytes that are not zero.
+/// Pages from the host's allocator, filled with bytes that are not zero. Each
+/// mapping starts one page after a multiple of [`LARGEST_ALIGNMENT`], which is
+/// the worst place for every alignment above a page.
 struct Pages(Rc<RefCell<Account>>);
 
-fn page_layout(length: usize) -> Layout {
+const LARGEST_ALIGNMENT: usize = 1 << 16;
+
+/// The page before a mapping, and the mapping.
+fn host_layout(length: usize) -> Layout {
     assert!(length > 0 && length.is_multiple_of(PAGE), "{length} bytes");
-    Layout::from_size_align(length, PAGE).expect("a small layout")
+    Layout::from_size_align(PAGE + length, LARGEST_ALIGNMENT).expect("a small layout")
 }
 
-// SAFETY: the host's allocator returns memory for the caller alone, aligned to
-// a page, which stays until `dealloc`.
+/// Gives a mapping back to the host.
+///
+/// # Safety
+///
+/// `Pages::map` returned `start` for `length`, and nothing uses the memory.
+unsafe fn give_to_host(start: NonNull<u8>, length: usize) {
+    // SAFETY: `map` put the page before `start` in the same allocation.
+    let host = unsafe { start.sub(PAGE) };
+    // SAFETY: `map` made this memory with the same layout.
+    unsafe { dealloc(host.as_ptr(), host_layout(length)) };
+}
+
+// SAFETY: the host's allocator returns memory for the caller alone, which stays
+// until `dealloc`. A page after its aligned start is a page boundary.
 unsafe impl Memory for Pages {
     fn map(&mut self, length: usize) -> Option<NonNull<u8>> {
         let mut account = self.0.borrow_mut();
@@ -41,13 +58,13 @@ unsafe impl Memory for Pages {
         }
         account.left = account.left.checked_sub(length)?;
 
-        // SAFETY: `page_layout` checks that the size is not zero.
-        let start = NonNull::new(unsafe { alloc(page_layout(length)) }).expect("host memory");
+        // SAFETY: `host_layout` never has a size of zero.
+        let host = NonNull::new(unsafe { alloc(host_layout(length)) }).expect("host memory");
+        // SAFETY: the layout has a page before the mapping.
+        let start = unsafe { host.add(PAGE) };
         // SAFETY: the memory has `length` bytes and is new.
         unsafe { start.write_bytes(0xA5, length) };
-        account
-            .mapped
-            .insert(start.expose_provenance().get(), length);
+        account.mapped.insert(start, length);
         Some(start)
     }
 
@@ -58,12 +75,12 @@ unsafe impl Memory for Pages {
             return false;
         }
 
-        let mapped = account.mapped.remove(&start.addr().get());
+        let mapped = account.mapped.remove(&start);
         assert_eq!(mapped, Some(length), "a whole mapping goes back");
         account.left += length;
-        // SAFETY: `map` made this memory with the same layout, and the caller
-        // promises that nothing uses it.
-        unsafe { dealloc(start.as_ptr(), page_layout(length)) };
+        // SAFETY: this was a mapping, and the caller promises that nothing uses
+        // it.
+        unsafe { give_to_host(start, length) };
         true
     }
 }
@@ -72,14 +89,8 @@ unsafe impl Memory for Pages {
 impl Drop for Pages {
     fn drop(&mut self) {
         for (&start, &length) in &self.0.borrow().mapped {
-            // SAFETY: `map` made this memory with the same layout, and the
-            // heap that used it is gone.
-            unsafe {
-                dealloc(
-                    core::ptr::with_exposed_provenance_mut(start),
-                    page_layout(length),
-                )
-            };
+            // SAFETY: this is a mapping, and the heap that used it is gone.
+            unsafe { give_to_host(start, length) };
         }
     }
 }
@@ -191,6 +202,103 @@ fn every_size_and_alignment_fits_its_own_segment() {
             give_back(&mut heap, block);
         }
     }
+}
+
+/// Whether the allocator finds room for `wanted` in a new segment of `length`
+/// bytes at `start`.
+///
+/// # Safety
+///
+/// `length` bytes at `start` are valid for writes, and nothing uses them.
+unsafe fn fits(start: NonNull<u8>, length: usize, wanted: Layout) -> bool {
+    // SAFETY: the memory is free, and the `Heap` is gone when this returns.
+    let mut segment = unsafe { Heap::new(start.as_ptr(), length) };
+    segment.allocate_first_fit(wanted).is_ok()
+}
+
+#[test]
+fn a_segment_has_the_pages_it_needs_and_no_more() {
+    const MOST: usize = 6 * PAGE;
+    let host = host_layout(MOST);
+    // SAFETY: the size is not zero.
+    let aligned = NonNull::new(unsafe { alloc(host) }).expect("host memory");
+    // SAFETY: the layout has a page before the mapping.
+    let worst = unsafe { aligned.add(PAGE) };
+
+    let near_a_page = |size: usize| (size + 24) % PAGE < 48;
+    let sizes = (1..=3 * PAGE).filter(|&size| !cfg!(miri) || size == 1 || near_a_page(size));
+    for size in sizes.step_by(if cfg!(miri) { 7 } else { 1 }) {
+        for shift in 0..=13 {
+            let wanted = layout(size, 1 << shift);
+            let needed = segment_size(wanted).expect("a small size");
+            assert!(needed <= MOST, "{wanted:?}: {needed} bytes");
+
+            for start in [worst, aligned] {
+                // SAFETY: the test owns `MOST` bytes from both places on.
+                let has_room = unsafe { fits(start, needed, wanted) };
+                assert!(has_room, "{wanted:?} in {needed} bytes at {start:?}");
+            }
+            if let Some(less @ 1..) = needed.checked_sub(PAGE) {
+                // SAFETY: as above.
+                let still_fits = unsafe { fits(worst, less, wanted) };
+                assert!(!still_fits, "{wanted:?}: a page too many in {needed}");
+            }
+        }
+    }
+
+    // SAFETY: `alloc` returned the memory for this layout.
+    unsafe { dealloc(aligned.as_ptr(), host) };
+}
+
+#[test]
+fn a_page_is_enough_for_a_page() {
+    for pages in 1..=3 {
+        let (mut heap, account) = heap(pages * PAGE);
+        let block = take(&mut heap, layout(pages * PAGE, PAGE), 5).expect("exactly the pages");
+        assert_eq!(account.borrow().left, 0);
+        give_back(&mut heap, block);
+    }
+}
+
+#[test]
+fn a_length_that_no_allocation_may_have_is_never_asked_for() {
+    let (mut heap, account) = heap(PLENTY);
+
+    // The layout is valid, but its whole pages have more than `isize::MAX`.
+    let most = usize::MAX / 2 - 7;
+    assert!(heap.allocate(layout(most, 8)).is_none());
+    assert_eq!(account.borrow().calls, 0);
+
+    // This leaves room for a hole in the last page that there can be.
+    assert!(heap.allocate(layout(most - PAGE - 8, 8)).is_none());
+    assert_eq!(account.borrow().calls, 2, "the largest length is tried");
+}
+
+/// The quarter is one of the segments in use, not of those that wait to go.
+#[test]
+fn empty_segments_do_not_count_in_the_growth() {
+    let (mut heap, account) = heap(PLENTY);
+    account.borrow_mut().can_unmap = false;
+    // The heap gets no larger segments than the requests need.
+    account.borrow_mut().largest = 8 * STEP;
+    let blocks: Vec<Block> = (0..8)
+        .map(|_| take(&mut heap, layout(8 * STEP, 8), 1).expect("room"))
+        .collect();
+    for block in blocks {
+        give_back(&mut heap, block);
+    }
+
+    account.borrow_mut().largest = usize::MAX;
+
+    // Too large for an empty segment, and less than a quarter of them all.
+    let before = heap.size();
+    let wanted = layout(10 * STEP, 8);
+    let block = take(&mut heap, wanted, 2).expect("room");
+    assert!(before / 4 > 10 * STEP + PAGE);
+    assert_eq!(Some(heap.size() - before), segment_size(wanted));
+
+    give_back(&mut heap, block);
+    account.borrow_mut().can_unmap = true;
 }
 
 #[test]

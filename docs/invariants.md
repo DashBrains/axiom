@@ -77,8 +77,10 @@ cited below.
   User mappings live only in address spaces. They are removed by an unmap (G4)
   or with their address space (U9). A protect changes only what ring 3 may do
   with a page, never its frame. It removes the entries of pages that lose every
-  permission, and writes them again when the pages get one. The page tables of a marked range always
-  agree with its record. If they do not, the kernel panics. A user page can be
+  permission, and writes them again when the pages get one. Outside a marked
+  range the page tables agree with the record. In one, each page has either its
+  old or its new state, and the change knows which (G4). If a change finds an
+  entry in neither state, the kernel panics. A user page can be
   absent. Its entry keeps the frame and the permissions, a software bit marks
   it, and the hardware sees no page. An unmap and the teardown handle absent
   pages like present ones. No production path makes a page absent yet. The
@@ -362,8 +364,10 @@ the `abi`/`handle-table` host tests check these rules.
   executable, but not writable. Read-only pages (ELF rodata) are neither
   writable nor executable. User data and stack pages are writable and
   no-execute. No user page is both writable and executable. `address_space_map`
-  refuses write with execute, and no call changes the permissions of a mapping
-  yet. Two mappings of one object can differ, so a program with `EXECUTE` and
+  and `address_space_protect` refuse write with execute. A protect that turns a
+  writable page into code takes the write access away before it gives execute
+  (G4), and never goes above the maximum of the mapping, so a program cannot
+  write its loaded code or run its loaded data (U12). Two mappings of one object can differ, so a program with `EXECUTE` and
   `WRITE` on an object can write a page through one and run it through the
   other. The page below every user stack is reserved, so nothing is ever mapped
   there unless the program asks for that page.
@@ -576,7 +580,9 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   `memory_create` refuses any flag, which covers the reserved modes too.
 - **G7 — The heap of a program gives back what is free.** A segment with nothing in
   use goes back at once, except one spare that is not larger than the next growth.
-  An allocation that fails leaves the heap usable. Checked by the `program-heap` host
+  An allocation that fails leaves the heap usable, and if it was the first one, it
+  leaves no handle behind. The heap uses no memory of a segment after its unmap.
+  Checked by the `program-heap` host
   tests and the `mem-program` case.
 
 ## Scheduling

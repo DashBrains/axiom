@@ -20,6 +20,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::hint::black_box;
 
 use user_runtime::abi::memory::{
@@ -38,6 +39,8 @@ const PAGE_BYTES: usize = 4096;
 const EVERYTHING: u32 = 7;
 const ALL_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::EXECUTE);
 const RW: Permissions = Permissions::READ_WRITE;
+/// More handles than a program can have.
+const HANDLES: usize = 32;
 /// More pages than a change makes the CPU forget one by one.
 const LARGE: u64 = 100;
 
@@ -48,7 +51,7 @@ fn step<T>(name: &str, result: Result<T, AxiomError>) -> Result<T, String> {
     result.map_err(|error| format!("{name}: {error:?}"))
 }
 
-fn expect<T: PartialEq + core::fmt::Debug>(name: &str, found: T, wanted: T) -> Outcome {
+fn expect<T: PartialEq + fmt::Debug>(name: &str, found: T, wanted: T) -> Outcome {
     if found == wanted {
         return Ok(());
     }
@@ -77,6 +80,7 @@ fn run(start: &Start) -> u64 {
             b"cycles" => cycles(),
             b"exhaust" => exhaust(),
             b"objects" => objects(),
+            b"slots" => slots(),
             _ => last_job(job, channel),
         };
         let reply = outcome.err().unwrap_or_else(|| String::from("ok"));
@@ -406,12 +410,54 @@ fn objects() -> Outcome {
     expect("a segment again", large.try_reserve(1 << 20).is_ok(), true)
 }
 
+/// The heap's first allocation finds one free handle slot, which is too few,
+/// and leaves it free. The heap must not have been used before.
+fn slots() -> Outcome {
+    let mut held = [None; HANDLES];
+    for slot in &mut held {
+        *slot = memory::create(PAGE, ALL_RIGHTS).ok();
+    }
+    let is_full = held.last() == Some(&None);
+    if let Some(handle) = held.first_mut().and_then(Option::take) {
+        close_quietly(handle);
+    }
+
+    let mut bytes: Vec<u8> = Vec::new();
+    let is_refused = bytes.try_reserve(1).is_err();
+    let last = memory::create(PAGE, ALL_RIGHTS);
+    let is_still_free = last.is_ok();
+
+    // A message for a check needs the heap, and that needs the slots.
+    for handle in held.into_iter().flatten().chain(last.ok()) {
+        close_quietly(handle);
+    }
+    expect("a full handle table", is_full, true)?;
+    expect("an allocation without a second slot", is_refused, true)?;
+    expect("the slot after it", is_still_free, true)?;
+    let has_room = bytes.try_reserve(1).is_ok();
+    expect("an allocation with free slots", has_room, true)
+}
+
+/// A value whose text cannot be made.
+struct Unprintable;
+
+impl fmt::Display for Unprintable {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("{Unprintable}")
+    }
+}
+
 /// The jobs that end the program. Each does something that must not work.
 fn last_job(job: &[u8], channel: Handle) -> Outcome {
     if job == b"panic" {
         arm(channel, 0);
         let huge = black_box(alloc::vec![1u8; 1 << 40]);
         return expect("the allocation failed", huge.is_empty(), true);
+    }
+
+    if job == b"panic twice" {
+        arm(channel, 0);
+        panic!("{Unprintable}");
     }
 
     let space = own_space()?;

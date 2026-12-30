@@ -1298,8 +1298,8 @@ check_case() {
             ;;
         mem-objects)
             expect_status "$status_success"
-            expect_lines '^mem-objects: .* ok$' 114
-            expect_lines '^test mem-objects: 114 checks passed$' 1
+            expect_lines '^mem-objects: .* ok$' 118
+            expect_lines '^test mem-objects: 118 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-negative)
@@ -1310,8 +1310,8 @@ check_case() {
             ;;
         mem-program)
             expect_status "$status_success"
-            expect_lines '^mem-program: .* ok$' 18
-            expect_lines '^test mem-program: 18 checks passed$' 1
+            expect_lines '^mem-program: .* ok$' 20
+            expect_lines '^test mem-program: 20 checks passed$' 1
             expect_lines 'memory allocation of 1099511627776 bytes failed' 1
             expect_lines 'KERNEL PANIC' 0
             ;;

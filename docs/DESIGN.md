@@ -862,11 +862,13 @@ allows it.
 A system call that reads or writes user memory takes effect at once or not at
 all. It holds no page while it waits for one, so a pager that never answers
 cannot delay a revocation. The kernel's system calls follow this rule today.
-A program can create anonymous objects and map them in its own address space.
-Sharing them, changing the permissions of a mapping, and copy-on-write are not
+A program can create anonymous objects, map them in its own address space, and
+change the permissions of its mappings. Sharing them and copy-on-write are not
 implemented yet.
 [ADR 0045](adr/0045-memory-objects-and-user-copy.md)
-defines memory objects, mappings, and these rules.
+defines memory objects, mappings, and these rules. It also says
+[in what order a mapping changes](adr/0045-memory-objects-and-user-copy.md#changing-a-mapping),
+on the present single CPU and on several.
 
 ### Application allocators
 

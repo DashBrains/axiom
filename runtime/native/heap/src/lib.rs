@@ -4,15 +4,21 @@
 //! `linked_list_allocator`, which the kernel's own heap uses too, hands out
 //! the bytes of a segment. This crate decides when a segment comes and goes.
 //!
-//! - **Growth:** a new segment has [`STEP`] bytes, a quarter of the present
-//!   heap, or what the request needs, whichever is most. If there is no
-//!   memory for that, it has only what the request needs.
+//! - **Growth:** a new segment has [`STEP`] bytes, a quarter of the segments
+//!   in use, or what the request needs, whichever is most. If there is no
+//!   memory for that, it has only what the request needs, to the page.
 //! - **Release:** a segment goes back as soon as it is empty. One empty
 //!   segment stays, so that a program that frees and allocates at a
 //!   segment's edge does not make calls each time. It is never larger than
 //!   the present growth.
-//! - **Limits:** [`MAX_SEGMENTS`], and what [`Memory`] provides. The quarter
-//!   keeps a heap of any size below that number of segments.
+//! - **Limits:** [`MAX_SEGMENTS`], and what [`Memory`] provides. While there
+//!   is memory for the quarter, a heap needs few segments. When memory is
+//!   short, it can reach the limit with small ones and then grows no more.
+//! - **Cost:** an allocation tries each segment in turn, and in it each free
+//!   piece, until one fits. Freeing looks for the segment, and then for the
+//!   place among its free pieces. Both take time in proportion to the number of
+//!   free pieces, so many operations on a heap in many pieces can take
+//!   quadratic time together.
 //! - **Failure:** [`ProgramHeap::allocate`] returns `None` and changes
 //!   nothing that is in use.
 //!
@@ -29,6 +35,7 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 
 use linked_list_allocator::Heap;
+use linked_list_allocator::hole::HoleList;
 
 /// The size of a page, and the alignment of every segment.
 #[expect(
@@ -38,27 +45,26 @@ use linked_list_allocator::Heap;
 const PAGE: usize = abi::user::PAGE_SIZE as usize;
 /// The smallest segment.
 pub const STEP: usize = 16 * PAGE;
-/// The most segments at a time. Each one is a memory object, and all
-/// programs share the kernel's 128 objects.
+/// The most segments at a time. This is a limit of the heap's own, so that one
+/// program does not take all of the 128 memory objects that the kernel has for
+/// everyone.
 pub const MAX_SEGMENTS: usize = 64;
-/// The allocator refuses a place that leaves fewer bytes than this behind an
-/// allocation, or before one.
-const SMALLEST_HOLE: usize = 2 * size_of::<usize>();
 
 /// Where the pages of the segments come from.
 ///
 /// # Safety
 ///
-/// Memory that [`map`](Self::map) returns is readable and writable, starts at
-/// a page boundary, belongs to the caller alone, and stays until
-/// [`unmap`](Self::unmap) gets it back.
+/// Memory that [`map`](Self::map) returns is readable and writable and starts
+/// at a page boundary. The pointer may be used for all of its bytes. The memory
+/// belongs to the caller alone, and stays until [`unmap`](Self::unmap) returns
+/// `true` for it.
 pub unsafe trait Memory {
-    /// `length` bytes, a number of whole pages. `None` if there are not that
-    /// many.
+    /// `length` bytes, a number of whole pages, at least one, and at most
+    /// `isize::MAX` bytes. `None` if there are not that many.
     fn map(&mut self, length: usize) -> Option<NonNull<u8>>;
 
     /// Takes memory back. Returns whether it is gone. If not, it stays as it
-    /// was.
+    /// was and still belongs to the caller.
     ///
     /// # Safety
     ///
@@ -151,8 +157,14 @@ impl<M: Memory> ProgramHeap<M> {
         };
 
         let slot = self.segments.iter_mut().find(|slot| slot.is_none())?;
-        // SAFETY: the memory is mapped, and it belongs to this segment alone
-        // until `release_empty` takes the segment out of the table.
+        // SAFETY: the memory is mapped, and it belongs to this segment alone.
+        //
+        // The allocator's documentation wants memory that stays forever, and
+        // this memory can go. Version 0.10.6, which the manifest pins, keeps
+        // raw pointers and uses them only in calls on the `Heap`, which has no
+        // destructor. `release_empty` takes the `Heap` out of the table before
+        // the memory goes, so there is no such call afterward. Another version
+        // needs the same check.
         Some(slot.insert(unsafe { Heap::new(start.as_ptr(), length) }))
     }
 
@@ -188,20 +200,24 @@ impl<M: Memory> ProgramHeap<M> {
     }
 }
 
-/// Bytes of a new segment that surely has room for `layout`: the allocation,
-/// the holes the allocator may leave around it, and the way to its alignment.
-/// `None` for more bytes than there are.
+/// Bytes of the smallest segment that has room for `layout` at any page
+/// boundary. `None` if they do not fit an `isize`, as no allocation may exceed
+/// that.
 fn segment_size(layout: Layout) -> Option<usize> {
-    let to_alignment = if layout.align() > PAGE {
-        layout.align()
+    let size = HoleList::align_layout(layout).ok()?.size();
+    // The longest way from a page boundary to an aligned address.
+    let to_alignment = layout.align().saturating_sub(PAGE);
+    let end = to_alignment.checked_add(size)?;
+
+    // The allocator refuses a place with a rest that is too small for a hole.
+    let whole = end.checked_next_multiple_of(PAGE)?;
+    let rest = whole - end;
+    let length = if rest == 0 || rest >= HoleList::min_size() {
+        whole
     } else {
-        0
+        whole.checked_add(PAGE)?
     };
-    layout
-        .size()
-        .checked_add(3 * SMALLEST_HOLE)?
-        .checked_add(to_alignment)?
-        .checked_next_multiple_of(PAGE)
+    isize::try_from(length).is_ok().then_some(length)
 }
 
 #[cfg(test)]
