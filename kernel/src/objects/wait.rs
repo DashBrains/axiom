@@ -15,6 +15,11 @@
 //! A registration names the object and not a handle, because the handle can be
 //! closed during the wait.
 //!
+//! A wait for a page can end without the page: it was refused, or the deadline
+//! has passed. The next round gets this outcome ([`Wait::outcome`]) and settles
+//! it after its checks, before it takes effect or waits again. So a handle or a
+//! buffer that is no longer good is reported first (ADR 0045).
+//!
 //! A wake says only that something changed. For a mark, the loop returns
 //! [`CallError::Ended`], and each caller passes that up after it has given
 //! back what it holds.
@@ -77,6 +82,8 @@ pub(crate) struct Wait {
     registrations: [Option<(ObjectId, Event)>; MAX_WAIT],
     /// How the thread parked last.
     parked: Option<Block>,
+    /// How the last wait for a page ended, if that ends the call.
+    outcome: Option<AxiomError>,
 }
 
 impl Wait {
@@ -85,7 +92,14 @@ impl Wait {
             slot: scheduler::current_slot(),
             registrations: [None; MAX_WAIT],
             parked: None,
+            outcome: None,
         }
+    }
+
+    /// The error with which the last wait for a page ended, if it did. The round
+    /// returns it after its checks, and has no effect.
+    pub(crate) const fn outcome(&self) -> Option<AxiomError> {
+        self.outcome
     }
 
     /// Registers the thread at `object`, which the round found live.
@@ -125,20 +139,21 @@ impl Wait {
         })
     }
 
-    /// Ends the last park: removes the registrations, and then looks for a
-    /// reason to leave the call.
+    /// Ends the last park: removes the registrations, looks for the mark, and
+    /// notes how a wait for a page ended.
     fn resume(&mut self, arena: &mut ObjectArena) -> Result<(), CallError> {
         self.withdraw(arena);
         if scheduler::is_marked() {
             return Err(CallError::Ended);
         }
 
-        match self.parked.take() {
-            Some(Block::Page) => Ok(after_page_wait(NEVER)?),
-            Some(Block::PageUntil(deadline)) => Ok(after_page_wait(deadline)?),
+        self.outcome = match self.parked.take() {
+            Some(Block::Page) => after_page_wait(NEVER),
+            Some(Block::PageUntil(deadline)) => after_page_wait(deadline),
             Some(Block::Input | Block::Until(_) | Block::Message { .. } | Block::Process)
-            | None => Ok(()),
-        }
+            | None => None,
+        };
+        Ok(())
     }
 
     fn park(&mut self, block: Block) {
@@ -160,14 +175,12 @@ fn waiters(arena: &mut ObjectArena, object: ObjectId, event: Event) -> Option<&m
 
 /// The outcome of a wait for a page. A wake does not say which page arrived,
 /// so a wait whose deadline has passed by now has timed out.
-fn after_page_wait(deadline: u64) -> Result<(), AxiomError> {
-    if scheduler::take_page_refusal() {
-        return Err(AxiomError::PageUnavailable);
+fn after_page_wait(deadline: u64) -> Option<AxiomError> {
+    if scheduler::is_page_refused() {
+        return Some(AxiomError::PageUnavailable);
     }
-    if deadline != NEVER && clock::ticks() >= deadline {
-        return Err(AxiomError::TimedOut);
-    }
-    Ok(())
+
+    (deadline != NEVER && clock::ticks() >= deadline).then_some(AxiomError::TimedOut)
 }
 
 /// Waits until the process `id`, which has lost its last handle, is gone, and
@@ -191,8 +204,7 @@ pub(crate) fn until_gone(id: ObjectId) -> Result<(), CallError> {
 ///
 /// # Errors
 ///
-/// The error of the round, [`CallError::Ended`] if the thread is marked, and
-/// for a wait for a page `PageUnavailable` and `TimedOut`.
+/// The error of the round, and [`CallError::Ended`] if the thread is marked.
 pub(crate) fn until<R>(
     mut round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
 ) -> Result<R, CallError> {
@@ -212,26 +224,23 @@ pub(crate) fn until<R>(
 }
 
 /// Runs `round` once. `None` means that it had no effect, and that the wait it
-/// asked for is over.
+/// asked for is over. If that wait ended without the page, `round` runs again to
+/// settle the outcome after its checks.
 ///
 /// # Errors
 ///
 /// As for [`until`].
 pub(crate) fn once<R>(
-    round: impl FnOnce(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
+    mut round: impl FnMut(&mut ObjectArena, &mut Wait) -> Result<R, Pause>,
 ) -> Result<Option<R>, CallError> {
-    let mut wait = Wait::new();
-    let outcome = wait.hold(round)?;
-    #[cfg(feature = "user-page-hooks")]
-    crate::tests::hooks::after_round();
-
-    match outcome {
-        Ok(result) => Ok(Some(result)),
-        Err(Pause::Failed(error)) => Err(error.into()),
-        Err(Pause::Park(block)) => {
-            wait.park(block);
-            with_objects(|arena, _| wait.resume(arena))?;
-            Ok(None)
+    let mut has_parked = false;
+    until(|arena, wait| {
+        if has_parked && wait.outcome.is_none() {
+            return Ok(None);
         }
-    }
+
+        let outcome = round(arena, wait);
+        has_parked = matches!(outcome, Err(Pause::Park(_)));
+        outcome.map(Some)
+    })
 }

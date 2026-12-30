@@ -110,6 +110,14 @@ the console `read`, and the wait inside `close` use one loop. Each thread has on
 
 Registrations are removed by object identity, because a sibling can close the handle.
 
+**A wait for a page can end without the page.** The page was refused, or the deadline has passed.
+The first of these stays the outcome of that wait: a refusal after the deadline is `TimedOut`. The
+next round first checks what can have changed, which is the handles and the buffers. If they are
+still good, the outcome ends the call before the round takes effect or waits again. So a call whose
+buffer was unmapped at the deadline reports the buffer, and a page that arrives after the deadline
+does not save the call. A refused page does not end a wait for a change of a mapping. After a page
+fault such a wait has no deadline either.
+
 **Input and time stay conditions.** They set no wake flag. The park and the scheduler check them
 with interrupts masked, as today: whether a console reader has input, and whether the deadline has
 passed. A wait for the network device also leaves the park at the next poll time. That time is
@@ -194,17 +202,19 @@ stops it early.
    drops the thread's reference to the process, and wakes those who wait for the thread.
 5. If no live thread is left, the same hold ends the process, unless it had ended before, stops its
    created threads, and wakes those who wait with the old `wait`. New channels lose the reader and
-   the writers that the process had, as ADR 0046 asks, and the reaper empties their queues.
+   the writers that the process had, as ADR 0046 asks, and the reaper empties their queues. So
+   `wait`, the peers, and all who wait see the end in one hold. A send before that hold is a send to
+   a process that is about to end: it succeeds, and the message is dropped with the queue.
 6. If no reference to the process is left, the same hold gives it to the reaper for the teardown
    below.
-7. After the hold, the reaper drops the references to the stopped threads, which hold nothing.
+7. The process's reference to the stopped thread is dropped in the same hold. The object holds
+   nothing, so nothing else goes with it.
 
-Steps 4 to 6 are one hold. So outside it, the references to a process are always its handles and its
+Steps 4 to 7 are one hold. So outside it, the references to a process are always its handles and its
 live threads, and neither is taken for the other.
 
 **A created thread** is never in the scheduler. The hold that stops it writes its record, frees its
-slot and stack, takes it off the list, and wakes its waiters. The reference is dropped after the
-hold.
+slot and stack, takes it off the list, wakes its waiters, and drops the reference.
 
 Nothing here allocates or needs a free slot of any table, so a stop works when all are full.
 
@@ -224,10 +234,10 @@ ended process with a handle left in its parent keeps its table and memory, as to
 **The release list cannot overflow.** Every release starts with one reference: a step of the reaper
 takes one, and a failed `process::create` gives its parts back one after another. An endpoint adds
 the handles of its queue, which are up to 32: 4 messages with 8 handles each. An endpoint in that
-queue has none in its own. A reference leaves the list before those it held join. So at most
-31 + 32 = 63 wait, and the list has room for 63. A process adds nothing, even if a message could
-carry one, because its last reference goes to the reaper. A created thread adds nothing either,
-because it holds nothing.
+queue can have handles in its own, but no endpoint among them. A reference leaves the list before
+those it held join. So at most 31 + 32 = 63 wait, and the list has room for 63. A process adds
+nothing, even if a message could carry one, because its last reference goes to the reaper. A created
+thread adds nothing either, because it holds nothing.
 
 ### Closing the last handle
 
@@ -599,7 +609,19 @@ Every case passes after each step, and each step is right without the next one.
 | --- | --- | --- |
 | Which right ends a process, and whether a call ends one thread | Delegated process control | Before the freeze |
 | The unit of timeouts, and whether `thread_wait` stays | Atomic waits | Before the freeze |
-| `gs`, faults on old translations, turns at a file | Work on several CPUs | With that work |
+| `gs`, faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
+
+These points are right on one CPU, because kernel code is not preempted. Several CPUs change them:
+
+- **The mark after an interrupt.** Only an interrupt that switched threads looks for the mark today.
+  Another CPU can mark a thread that runs in user mode, so then every return to user mode has to
+  look, and the mark has to interrupt that CPU.
+- **The start of a fault.** A change of a mapping can end between the fault and the first hold of
+  its handler. The handler then finds no change and takes the fault for a real one. It has to look
+  again whether the page now allows the access.
+- **Endpoints in a queue that is released.** An endpoint leaves the queue of another one in one
+  hold, and its own reference is dropped in a later one. Another CPU can put handles into its queue
+  in between. The bound of 63 has to hold for that order too.
 
 ## Tests and evidence
 

@@ -1303,8 +1303,8 @@ check_case() {
             ;;
         user-copy)
             expect_status "$status_success"
-            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 165
-            expect_lines '^test user-copy: 165 checks passed$' 1
+            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 185
+            expect_lines '^test user-copy: 185 checks passed$' 1
             expect_lines 'user-copy: this line appears once' 1
             expect_lines 'KERNEL PANIC' 0
             expect_peer_lines 'quit' 1
@@ -1354,9 +1354,9 @@ check_case() {
         stop | last-close | fault-wait)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=78 ;;
-                last-close) stop_checks=19 ;;
-                fault-wait) stop_checks=25 ;;
+                stop) stop_checks=81 ;;
+                last-close) stop_checks=22 ;;
+                fault-wait) stop_checks=31 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"

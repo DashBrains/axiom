@@ -48,9 +48,10 @@ pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 
 /// References that wait at once while one is released. It starts with one. An
-/// endpoint adds a queue of 32, and an endpoint in that queue has none in its
-/// own (X5). A reference leaves the list before those it held join, so 31 of
-/// the first queue wait beside 32 of a second one.
+/// endpoint adds the handles of its queue, 32 at most. An endpoint among them
+/// can add its own queue, but no endpoint is in that one (X5). A reference
+/// leaves the list before those it held join, so 31 of the first queue wait
+/// beside 32 of a second one.
 const RELEASE_REFERENCES: usize = (QUEUE_REFERENCES - 1) + QUEUE_REFERENCES;
 
 /// An owning reference, including the rights to withdraw if it is a handle.

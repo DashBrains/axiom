@@ -29,7 +29,7 @@ use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
 use crate::ipc;
 use crate::objects::address_space::{self, AddressSpace, Fault};
-use crate::objects::reaper::Teardown;
+use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, Delegation, HandleRef, Object, PROCESS_THREADS, Process, ProcessState, Thread,
     ThreadLife, arena_error, drop_reference,
@@ -186,6 +186,7 @@ pub(crate) fn spawn(
 }
 
 /// `spawn`, with argument bytes for the program (entry arguments five and six).
+/// If there is no room for the handle, the process is gone when this returns.
 pub(crate) fn spawn_with_args(
     image: ProgramImage<'_>,
     grants: &[(Handle, Rights)],
@@ -203,6 +204,7 @@ pub(crate) fn spawn_with_args(
     });
     inserted.map_err(|error| {
         drop_unstarted(id, None);
+        reaper::drive_until_gone(id);
         LoadError::Map(error)
     })
 }
@@ -378,6 +380,9 @@ impl Registration<'_> {
 /// is taken out of the arena while `f` runs so `f` can borrow the arena for
 /// new references, and put back afterwards.
 ///
+/// It must not nest for one process. The inner call would see an empty table, and
+/// the outer one would put its own table over what the inner one stored.
+///
 /// # Errors
 ///
 /// `InvalidHandle` if the process is gone, and the error of `f`.
@@ -514,7 +519,7 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
 
 /// Takes a thread that has stopped, or never started, off the process `id`, and
 /// stores how it ended. Its slot is free already. It holds nothing, so its
-/// reference can go in this hold.
+/// reference goes in this hold.
 pub(crate) fn forget_thread(
     arena: &mut ObjectArena,
     id: ObjectId,

@@ -103,6 +103,17 @@ pub(crate) enum ThreadEnd {
     WithProcess,
 }
 
+/// What a thread has to know about the page that its call waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageWait {
+    /// It waits for no page. The change of a mapping is none.
+    None,
+    /// It waits until this tick count (`u64::MAX`: without end).
+    Until(u64),
+    /// The page cannot be supplied. That was known before the deadline.
+    Refused,
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     state: ThreadState,
@@ -114,8 +125,7 @@ struct Slot {
     root: u64,
     /// Something changed for the thread since [`clear_wake`].
     is_woken: bool,
-    /// The page the thread waits for cannot be supplied.
-    is_page_refused: bool,
+    page_wait: PageWait,
     /// Set once the thread has to stop. Never cleared.
     mark: Option<ThreadEnd>,
 }
@@ -126,7 +136,7 @@ const FREE: Slot = Slot {
     thread: 0,
     root: 0,
     is_woken: false,
-    is_page_refused: false,
+    page_wait: PageWait::None,
     mark: None,
 };
 
@@ -340,9 +350,19 @@ fn with_current<R>(f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
 }
 
 /// Clears the running thread's wake flag, in the hold of `OBJECTS` in which it
-/// checks what it waits for. A wake after that is kept (S6).
+/// checks what it waits for. A wake after that is kept (S6). It waits for no page
+/// until [`expect_page`].
 pub(crate) fn clear_wake() {
-    with_current(|slot| slot.is_woken = false);
+    with_current(|slot| {
+        slot.is_woken = false;
+        slot.page_wait = PageWait::None;
+    });
+}
+
+/// The running thread is about to wait for an absent page until the tick count
+/// `deadline`. Called in the hold in which it registers.
+pub(crate) fn expect_page(deadline: u64) {
+    with_current(|slot| slot.page_wait = PageWait::Until(deadline));
 }
 
 /// Wakes `threads`: something changed that they wait for. Each checks its call
@@ -356,23 +376,26 @@ pub(crate) fn wake(threads: ThreadSet) {
     }
 }
 
-/// Wakes `threads`, because the page each waits for cannot be supplied. A wait
-/// whose deadline has passed times out instead.
+/// Wakes `threads`, because no page can be supplied. This ends the call of a
+/// thread that waits for a page, unless its deadline has passed, whether it has
+/// parked, has not parked yet, or can run again. A thread that waits for the
+/// change of a mapping looks again.
 #[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
 pub(crate) fn refuse_page(threads: ThreadSet) {
     let mut scheduler = SCHEDULER.lock();
     for (index, slot) in scheduler.slots.iter_mut().enumerate() {
         if threads.contains(index) {
-            slot.is_page_refused =
-                !matches!(slot.state, ThreadState::Blocked(block) if block.holds());
+            if matches!(slot.page_wait, PageWait::Until(deadline) if clock::ticks() < deadline) {
+                slot.page_wait = PageWait::Refused;
+            }
             slot.is_woken = true;
         }
     }
 }
 
 /// Whether the page the running thread waited for was refused.
-pub(crate) fn take_page_refusal() -> bool {
-    with_current(|slot| core::mem::take(&mut slot.is_page_refused)).unwrap_or(false)
+pub(crate) fn is_page_refused() -> bool {
+    with_current(|slot| slot.page_wait == PageWait::Refused).unwrap_or(false)
 }
 
 /// Tells the live thread in `slot` to stop. The first reason stays. A thread

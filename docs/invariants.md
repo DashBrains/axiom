@@ -470,12 +470,17 @@ the `abi`/`handle-table` host tests check these rules.
     arguments again, as every other round does.
   - An empty buffer names no page, so it never waits. Its address is still
     checked, except where the call documents that it ignores it.
-  - `PageUnavailable` ends a call whose page cannot be supplied. `wait_any`
-    ends with `TimedOut` if its deadline has passed when a round would start
-    after a page wait, whichever event ended the wait and even if the page is
-    there by then. The first of these outcomes stays, whatever wake comes later,
-    and a wake never moves a deadline. In the first round, a deadline that has
-    already passed ends the call only if a page is absent, and without a wait.
+  - A wait for a page ends without the page if the page cannot be supplied
+    (`PageUnavailable`) or if the deadline has passed (`TimedOut`), even if the
+    page is there by then. The first of these outcomes stays, whatever wake comes
+    later, and a refusal after the deadline is `TimedOut`. A wake never moves a
+    deadline.
+  - The next round settles that outcome directly after it has checked the handles
+    and the buffers again, and before it takes effect or waits. So a closed
+    handle or a buffer that is no longer mapped is reported first. A refusal does
+    not end a wait for a range that is changing.
+  - In the first round, a deadline that has already passed ends the call only if a
+    page is absent, and without a wait.
   - The copy goes through the physical mapping (P1), one page at a time, and
     marks a written page as accessed and modified. A checked page that is gone
     before its round ends is a broken kernel invariant and panics.
@@ -597,15 +602,23 @@ and `handles` QEMU cases check these rules.
   gone.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads, and allocates nothing, so it works with
-  every table full. The end is visible to `wait` when the last thread has
-  stopped. The first reason to stop stays with each thread.
+  every table full. The end is visible when the last thread has stopped: to
+  `wait`, to the peers of its new channels, and to all who wait, in one hold. A send
+  before that is a send to a process that is about to end. It succeeds, and the
+  message is dropped with the queue. The first reason to stop stays with each
+  thread.
 - **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
   off their processes and destroys processes without threads and handles
   (`objects::reaper`).
-  - It releases at most one reference in each step and lets user threads run
-    after each tick. It allocates nothing and needs no free slot of any table.
-  - No handle of a process closes before its last thread has stopped, except the
-    channel rights that ADR 0046 withdraws in the hold that stops it.
+  - It releases at most one reference in each step. It allocates nothing and
+    needs no free slot of any table.
+  - It looks at the tick between two steps, and lets user threads run after each
+    tick. These steps can take longer than a tick: the last close of a file that
+    has to be written, and the release of an address space or of a large memory
+    object, which frees every page.
+  - No handle of a process closes before its last thread has stopped. Its channel
+    rights are withdrawn in the hold that takes this thread off the process
+    (ADR 0046).
   - A `close` of the last handle to a process returns when that process is gone,
     with each process whose last handle went with it. Then their slots, objects,
     frames, pins, and channel ends are free. A failed `spawn` waits in the same
@@ -703,7 +716,8 @@ rules.
   not running, so every round-robin cycle reaches it: it waits at most one
   tick per ready user thread. It runs user
   threads only from its idle step and kernel waits. The reaper runs in the same
-  turn, after the user threads, and gives them the CPU again after a tick.
+  turn, after the user threads. It gives them the CPU again after the step in
+  which a tick has come. O7 names the steps that can take longer.
 - **S4 — A thread stops in one place, and never frees its own stack.** Whatever
   ends a thread only sets its mark. `scheduler::stop_if_marked` runs with
   interrupts masked before each entry to user mode: the first one, the end of
@@ -720,7 +734,7 @@ rules.
   address space. Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline) and by the `stop` case.
 - **S6 — Every wait has one form, and blocked threads are not scheduled.**
-  A thread waits only in the loop of `objects::wait`, or for a tick in `sleep`.
+  A thread waits only in the loop of `objects::wait`.
   - A round runs in one hold of `OBJECTS`. It removes the thread's earlier
     registrations. Then it checks the mark, the handles, whether the call can
     finish, and the deadline, in this order. If the call has to wait, the same
@@ -737,7 +751,8 @@ rules.
     does not end `sleep`, and `wait_any` with a network device looks at the
     device each tick without a deadline of its own.
   - After a wait for a page, a passed deadline ends the call, even if the wake
-    came in time, because the wake does not say which page arrived (U7).
+    came in time, because the wake does not say which page arrived. The round
+    after the wait checks the handles and buffers before that (U7).
   - Checked by the `sched` case (a sleeper beside a spinner), the `input`
     case (0 switch-ins over 20 quiet ticks), the `ipc` case (0 over 10), and the
     `stop` case (registrations, early wakes, and events just before the park).
@@ -952,11 +967,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
   - The list of a release holds 63 references. It starts with one. An endpoint
-    adds the handles of its queue, 32 at most, and an endpoint in that queue
-    has none in its own (X5). A reference leaves the list before those it held
-    join. So 31 of the first queue can wait beside 32 of a second one. A process
-    is never on this list, because only handle tables name it, and its teardown
-    releases one handle in each step (O7).
+    adds the handles of its queue, 32 at most. An endpoint in that queue can have
+    handles in its own, but no endpoint among them (X5). A reference leaves the
+    list before those it held join. So 31 of the first queue can wait beside 32 of
+    a second one. A process is never on this list, because only handle tables name
+    it, and its teardown releases one handle in each step (O7).
   - Queued payloads on new channels share a 1 MiB allowance. Send reserves
     the allocator's rounded size before allocating. Empty messages have
     no charge. Receipt and queue discard return the charge exactly once.
@@ -1046,7 +1061,8 @@ cases check these rules.
   on, and no process can hold a handle to itself or its ancestors. Closing
   it ends the child, and `close` returns when the child is gone (O7).
   Destroying the parent closes the parent's table, which ends the child in the
-  same way. The end releases any console claim.
+  same way. A console claim goes when `wait` has reported the end, when the
+  process is destroyed, or with its last console handle that has `READ`.
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use

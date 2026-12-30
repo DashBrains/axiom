@@ -27,14 +27,15 @@ use object_arena::ObjectId;
 use crate::arch::testing::programs::Program;
 use crate::console;
 use crate::objects::address_space::CHANGE_GROUP;
-use crate::objects::{self, reaper};
+use crate::objects::{self, Object, reaper, with_objects};
 use crate::process::usermode::{KERNEL_STACK_SLOTS, UserContext, kernel_stacks_in_use};
 use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::hooks::{
-    arm, drop_handle, exit_beside, has_stopped, registrations, resources, turns_until, warm_up,
+    PATIENCE_TICKS, arm, drop_handle, drop_kernel_handle, exit_beside, has_stopped, hold_changes,
+    registrations, release_changes, resources, turns_until, warm_up,
 };
 use crate::tests::mem_client::{ALL, Client, FREE, PAGE, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -180,7 +181,7 @@ fn hold(holder: &Proxy, target: &Proxy) -> Handle {
 
 /// Lets everything run until the processes are gone. `false` if one stays.
 fn all_go(ids: &[ObjectId]) -> bool {
-    let end = clock::ticks() + 300;
+    let end = clock::ticks() + PATIENCE_TICKS;
     while ids.iter().any(|&id| process::is_live(id)) {
         if clock::ticks() > end {
             return false;
@@ -229,8 +230,8 @@ fn drops_itself(c: &mut Checks) {
         .equals(all_go(&[own]), true);
 }
 
-/// A program in the middle of a map of `groups` groups, so that it needs that
-/// many turns to stop.
+/// A program in the middle of a map of `groups` groups. It stops only after the
+/// last one.
 fn slow(groups: u64) -> Client {
     let (mut p, _) = Client::new(&[]);
     let size = groups * CHANGE_GROUP * PAGE;
@@ -245,13 +246,11 @@ fn slow(groups: u64) -> Client {
     p
 }
 
-/// Groups of a map that is still unfinished after its closer has ended.
-const CLOSER_GROUPS: u64 = 12;
-
 /// A closer that ends while the process it closed is still going away.
 fn closers_that_end(c: &mut Checks) {
     for is_waiting in [false, true] {
-        let dropped = slow(CLOSER_GROUPS);
+        hold_changes();
+        let dropped = slow(2);
         let dropped_id = id(&dropped.proxy);
         let (mut closer, _) = Proxy::new(&[]);
         let (closer_id, slot) = (id(&closer), closer.slot());
@@ -278,14 +277,23 @@ fn closers_that_end(c: &mut Checks) {
         );
         c.check("with its own code")
             .equals(closer.end(), UserReturn::Exited(ENDED));
-        assert!(process::is_live(dropped_id), "the map outlasts the closer");
 
-        // Two closes of the last handle: this one waits for both processes.
+        // The reaper does all that it can while the other process still lives.
+        let access = Access::new(ObjectKind::Process, Rights::READ | Rights::ADMIN);
+        let last = with_objects(|_, kernel| kernel.insert(access, closer_id)).expect("a handle");
+        with_objects(|arena, _| arena.retain(closer_id)).expect("a reference");
         drop(closer);
+        drop_kernel_handle(last);
+        while reaper::has_work() {
+            scheduler::kernel_yield();
+        }
         c.check("and is not gone before that process").equals(
             (process::is_live(closer_id), process::is_live(dropped_id)),
-            (false, false),
+            (true, true),
         );
+        release_changes();
+        c.check("but goes with it")
+            .equals(all_go(&[closer_id, dropped_id]), true);
     }
 }
 
@@ -327,4 +335,25 @@ fn failed_starts(c: &mut Checks) {
         );
     c.check("and nothing for the reaper")
         .equals(reaper::has_work(), false);
+    drop(p);
+
+    // The kernel makes a process as a user program does.
+    let mut fillers = Vec::with_capacity(objects::CAPACITY);
+    with_objects(|arena, kernel| {
+        let access = Access::new(ObjectKind::Task, Rights::NONE);
+        while kernel.has_free_slot() {
+            let id = arena.insert(Object::KernelTask).expect("a free object");
+            fillers.push(kernel.insert(access, id).expect("a free handle"));
+        }
+    });
+    let before = resources();
+    let made = UserContext::new().err();
+    c.check("nor does one of the kernel with a full handle table")
+        .equals(
+            (made, resources(), reaper::has_work()),
+            (Some(AxiomError::OutOfMemory), before, false),
+        );
+    for filler in fillers {
+        process::close(filler).expect("close");
+    }
 }

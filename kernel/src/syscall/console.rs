@@ -93,6 +93,9 @@ pub(super) fn read(
         // the scheduler wakes an input waiter whenever input is available
         // (S6).
         if !console::input_available() {
+            if round.wait.outcome().is_some() {
+                return Err(round.memory.wait());
+            }
             process::claim_console_input(round.arena, caller)?;
             return Err(Stop::Event(Block::Input));
         }

@@ -5,6 +5,9 @@
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
 #[cfg(feature = "thread-hooks")]
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(feature = "thread-hooks")]
 use abi::Rights;
 use abi::memory::Permissions;
 use abi::user;
@@ -29,7 +32,7 @@ use crate::tests::proxy::Proxy;
 
 /// Ticks to give the user threads before a check fails.
 #[cfg(feature = "thread-hooks")]
-const PATIENCE_TICKS: u64 = 500;
+pub(super) const PATIENCE_TICKS: u64 = 2_000;
 
 /// An action for [`after_round`] to run.
 struct Hook {
@@ -59,6 +62,30 @@ pub(crate) fn after_round() {
     };
     if let Some(hook) = due {
         (hook.action)();
+    }
+}
+
+/// Whether a change of a mapping stays between two of its groups.
+#[cfg(feature = "thread-hooks")]
+static ARE_CHANGES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Holds the changes that system calls make after their next group.
+#[cfg(feature = "test-last-close")]
+pub(super) fn hold_changes() {
+    ARE_CHANGES_HELD.store(true, Ordering::Relaxed);
+}
+
+/// Lets the held changes go on.
+#[cfg(feature = "test-last-close")]
+pub(super) fn release_changes() {
+    ARE_CHANGES_HELD.store(false, Ordering::Relaxed);
+}
+
+/// Called by a system call between two groups of a change, with no lock held.
+#[cfg(feature = "thread-hooks")]
+pub(crate) fn between_groups() {
+    while ARE_CHANGES_HELD.load(Ordering::Relaxed) {
+        scheduler::yield_now();
     }
 }
 
@@ -218,6 +245,14 @@ pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
             objects::close_handle(arena, handles, handle, Some(id))
         })
     });
+    released.expect("a live handle").finish();
+}
+
+/// Drops a handle of the kernel, without the wait for a process that goes with
+/// it.
+#[cfg(feature = "test-last-close")]
+pub(super) fn drop_kernel_handle(handle: abi::Handle) {
+    let released = with_objects(|arena, kernel| objects::close_handle(arena, kernel, handle, None));
     released.expect("a live handle").finish();
 }
 

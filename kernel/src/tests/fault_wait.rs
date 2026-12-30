@@ -21,9 +21,9 @@ use core::cell::Cell;
 use mapping_table::{Mapping, Placement};
 use object_arena::ObjectId;
 
+use crate::arch::paging::UserAccess;
 use crate::arch::testing::programs::{self, Program};
-use crate::memory;
-use crate::memory::Pages;
+use crate::memory::{self, Pages};
 use crate::objects::address_space::{self, CHANGE_GROUP, Change, NewMapping, Target};
 use crate::objects::{self, with_objects};
 use crate::process::usermode::{CODE_BASE, UserContext};
@@ -60,8 +60,10 @@ pub(super) fn run() {
 
     for (name, group) in [
         ("one change leaves nothing", one_change as fn(&mut Checks)),
-        ("nor do two", two_changes),
+        ("nor do later ones", later_changes),
         ("nor do changes that repeat", repeated_changes),
+        ("nor do mixed permissions", mixed_permissions),
+        ("nor a frame that is shown twice", shown_twice),
         ("nor does a stop", stops),
     ] {
         group(&mut c);
@@ -291,8 +293,10 @@ fn in_one_change(c: &mut Checks, case: Case) {
     let look = || {
         if seen.get().is_none() {
             victim.start();
+            assert!(turns_until(|| during(&victim).is_some()), "{name}");
+        } else {
+            turn();
         }
-        turn();
         let now = during(&victim);
         // Waiting is the same thing to the end, and an end stays one.
         assert!(
@@ -328,35 +332,47 @@ fn during(victim: &Victim) -> Option<During> {
     }
 }
 
-/// Runs the program from the first pause of `first`, and starts `then` without
-/// a turn in between. Returns what the program did during `then`.
-fn in_two_changes(victim: &Victim, first: Change, then: Permissions) -> Option<During> {
+/// Lets the program wait for `first` or end, and then makes the `later` changes
+/// without a turn in between. Returns what the program does during the last one.
+fn in_changes(victim: &Victim, first: Change, later: &[Permissions]) -> Option<During> {
+    let slot = victim.slot;
     let has_started = Cell::new(false);
     first
         .complete(|| {
             if !has_started.replace(true) {
                 victim.start();
+                assert!(turns_until(|| during(victim).is_some()), "the first access");
             }
-            turn();
         })
         .expect("the first change");
 
+    let runs = scheduler::switch_ins(slot);
+    let (&last, between) = later.split_last().expect("a later change");
+    for &permissions in between {
+        victim
+            .begin_protect(permissions)
+            .complete(|| ())
+            .expect("a change in between");
+    }
     let seen = Cell::new(None);
     victim
-        .begin_protect(then)
+        .begin_protect(last)
         .complete(|| {
-            turn();
-            seen.set(seen.get().or_else(|| during(victim)));
+            if seen.get().is_none() {
+                let has_run = || has_stopped(slot) || scheduler::switch_ins(slot) > runs;
+                turns_until(|| has_run() && during(victim).is_some());
+                seen.set(during(victim));
+            }
         })
-        .expect("the second change");
+        .expect("the last change");
     seen.get()
 }
 
-fn two_changes(c: &mut Checks) {
+fn later_changes(c: &mut Checks) {
     let victim = Victim::new((Program::Store, FREE));
     victim.map(RW);
     let first = victim.begin_protect(R);
-    let seen = in_two_changes(&victim, first, RW);
+    let seen = in_changes(&victim, first, &[RW]);
     c.check("a later change that allows the store does not hide the fault")
         .equals(
             (seen, matches!(victim.end(), UserReturn::Fault(_))),
@@ -366,15 +382,22 @@ fn two_changes(c: &mut Checks) {
 
     let victim = Victim::new((Program::Load, LAST));
     let first = victim.begin_map(RW);
-    let seen = in_two_changes(&victim, first, R);
+    let seen = in_changes(&victim, first, &[R]);
     c.check("a program does not wait for a change after the one it waited for")
+        .equals((seen, victim.end()), (Some(During::Ends), PASSED));
+    drop(victim);
+
+    let victim = Victim::new((Program::Load, LAST));
+    let first = victim.begin_map(RW);
+    let seen = in_changes(&victim, first, &[R, RW]);
+    c.check("nor for a third one, if the second came and went before it ran")
         .equals((seen, victim.end()), (Some(During::Ends), PASSED));
     drop(victim);
 
     let victim = Victim::new((Program::Jump, FREE));
     victim.map(RW);
     let first = victim.begin_protect(RX);
-    let seen = in_two_changes(&victim, first, NONE);
+    let seen = in_changes(&victim, first, &[NONE]);
     c.check("a later change that takes the access away makes the fault real")
         .equals(
             (seen, matches!(victim.end(), UserReturn::Fault(_))),
@@ -390,7 +413,8 @@ fn repeated_changes(c: &mut Checks) {
     address_space::map_new_object(space.id, FREE, RW, pages).expect("map");
     p.read_around(FREE, LAST);
 
-    let calls = Cell::new(0_u32);
+    let pauses = Cell::new(0);
+    let calls = Cell::new(0);
     let proxy = core::cell::RefCell::new(&mut p);
     for round in 0..REPEATS {
         let permissions = if round % 2 == 0 { R } else { RW };
@@ -398,44 +422,158 @@ fn repeated_changes(c: &mut Checks) {
             .begin_protect((FREE, SIZE), permissions)
             .complete(|| {
                 let mut p = proxy.borrow_mut();
-                if p.is_done() {
-                    calls.set(calls.get() + 1);
-                    p.post(syscall::TICKS, [0; 5]);
-                }
-                turn();
+                p.post(syscall::TICKS, [0; 5]);
+                pauses.set(pauses.get() + 1);
+                calls.set(calls.get() + usize::from(turns_until(|| p.is_done())));
             })
             .expect("protect");
     }
     c.check("a program that may read all the time goes on while changes repeat")
-        .equals(calls.get() >= u32::try_from(REPEATS).expect("small"), true);
-    c.check("and finishes its last call")
-        .equals(turns_until(|| p.is_done()), true);
+        .equals((calls.get(), pauses.get() >= REPEATS), (pauses.get(), true));
+}
+
+/// What a program can do with a page that has `permissions`.
+fn access(permissions: Permissions) -> Option<UserAccess> {
+    permissions.contains(Permissions::READ).then(|| UserAccess {
+        writable: permissions.contains(Permissions::WRITE),
+        executable: permissions.contains(Permissions::EXECUTE),
+    })
+}
+
+/// One protect over parts that had no access, read, and read and write.
+fn mixed_permissions(c: &mut Checks) {
+    const PART: u64 = CHANGE_GROUP * PAGE;
+
+    let context = UserContext::new().expect("context");
+    let space = Space {
+        id: context.space().expect("address space"),
+        root: context.root().expect("address space"),
+    };
+    let mut pages = Pages::new(SIZE / PAGE).expect("pages");
+    for page in 0..SIZE / PAGE {
+        pages
+            .write(page * PAGE, &page.to_le_bytes())
+            .expect("the start of a page");
+    }
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+        .expect("a memory object");
+    show(space, (FREE, SIZE), (object, RW));
+
+    for after in [RX, R, NONE, RW] {
+        for (part, permissions) in [NONE, R, RW].into_iter().enumerate() {
+            let start = FREE + u64::try_from(part).expect("small") * PART;
+            space
+                .begin_protect((start, PART), permissions)
+                .complete(|| ())
+                .expect("prepare a part");
+        }
+        let is_safe = Cell::new(true);
+        let at = |page: u64| memory::user_access(space.root, FREE + page * PAGE);
+        space
+            .begin_protect((FREE, SIZE), after)
+            .complete(|| {
+                let found = || (0..SIZE / PAGE).step_by(64).filter_map(at);
+                let (writes, runs) = (
+                    found().any(|access| access.writable),
+                    found().any(|access| access.executable),
+                );
+                is_safe.set(is_safe.get() && !(writes && runs));
+            })
+            .expect("protect");
+
+        let good = (0..SIZE / PAGE).filter(|&page| {
+            let mut bytes = [0; 8];
+            let shown = memory::read_user(space.address(FREE + page * PAGE), &mut bytes);
+            let is_right = shown.is_some() && u64::from_le_bytes(bytes) == page;
+            at(page) == access(after) && is_right == (after != NONE)
+        });
+        c.check("a protect over mixed permissions gives all pages the same ones")
+            .equals((good.count() as u64, is_safe.get()), (SIZE / PAGE, true));
+    }
+    objects::release(&[object]);
+}
+
+/// Maps the start of `object` at `start`.
+fn show(space: Space, (start, length): (u64, u64), (object, permissions): (ObjectId, Permissions)) {
+    let new = NewMapping {
+        target: Target::At(start, Placement::InFree),
+        length,
+        mapping: Mapping {
+            object,
+            offset: 0,
+            permissions,
+            maximum: ANY,
+        },
+    };
+    with_objects(|arena, _| address_space::begin_map(arena, space.id, new))
+        .ok()
+        .expect("a free range")
+        .complete(|| ())
+        .expect("map");
+}
+
+/// One protect over two mappings of the same frames.
+fn shown_twice(c: &mut Checks) {
+    const PART: u64 = CHANGE_GROUP * PAGE;
+
+    let context = UserContext::new().expect("context");
+    let space = Space {
+        id: context.space().expect("address space"),
+        root: context.root().expect("address space"),
+    };
+    let pages = Pages::new(CHANGE_GROUP).expect("pages");
+    let object = with_objects(|arena, _| objects::insert_memory(arena, &mut Some(pages)))
+        .expect("a memory object");
+    show(space, (FREE, PART), (object, RW));
+    show(space, (FREE + PART, PART), (object, RW));
+
+    let views = |page: u64| {
+        [FREE, FREE + PART].map(|start| memory::user_access(space.root, start + page * PAGE))
+    };
+    let pauses = Cell::new(0);
+    let is_safe = Cell::new(true);
+    space
+        .begin_protect((FREE, 2 * PART), RX)
+        .complete(|| {
+            pauses.set(pauses.get() + 1);
+            let is_split = (0..CHANGE_GROUP).step_by(64).any(|page| {
+                let [first, second] = views(page);
+                let writes = |view: Option<UserAccess>| view.is_some_and(|view| view.writable);
+                let runs = |view: Option<UserAccess>| view.is_some_and(|view| view.executable);
+                (writes(first) && runs(second)) || (writes(second) && runs(first))
+            });
+            is_safe.set(is_safe.get() && !is_split);
+        })
+        .expect("protect");
+    c.check("no frame is writable in one place and executable in the other")
+        .equals(
+            (pauses.get(), is_safe.get(), views(0)),
+            (3, true, [access(RX); 2]),
+        );
+    objects::release(&[object]);
 }
 
 /// Ends a process whose program waits for a change.
 fn stops(c: &mut Checks) {
     let victim = Victim::new((Program::Load, LAST));
     let id = process::object_id(victim.context.handle()).expect("id");
-    let step = Cell::new(0);
-    let seen = Cell::new((false, false, 0));
+    let seen = Cell::new(None);
     victim
         .begin_map(R)
         .complete(|| {
-            step.set(step.get() + 1);
-            if step.get() == 1 {
+            if seen.get().is_none() {
                 victim.start();
-                turn();
-                let waits = is_waiting(victim.slot);
+                let waits = turns_until(|| is_waiting(victim.slot));
+                let runs = scheduler::switch_ins(victim.slot);
                 exit_beside(id, ENDED);
-                turn();
-                seen.set((waits, has_stopped(victim.slot), registrations()));
+                let stops = turns_until(|| has_stopped(victim.slot));
+                let runs = scheduler::switch_ins(victim.slot) - runs;
+                seen.set(Some((waits, stops, registrations(), runs)));
             }
         })
         .expect("map");
     c.check("a marked thread stops before the change it waits for is complete")
-        .equals(seen.get(), (true, true, 0));
+        .equals(seen.get(), Some((true, true, 0, 1)));
     c.check("without a fault")
         .equals(victim.end(), UserReturn::Exited(ENDED));
-    c.check("and never ran its load again")
-        .equals(scheduler::switch_ins(victim.slot) <= 2, true);
 }

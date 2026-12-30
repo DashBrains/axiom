@@ -598,6 +598,7 @@ fn a_mark_tells_what_the_range_allows_after_the_change() {
     let unmap = table.change_at(at(3)).expect("the unmap");
     assert_eq!(unmap.permissions, Permissions::NONE);
     assert!(map.id != protect.id && protect.id != unmap.id);
+    assert_ne!(map.id, unmap.id, "a change between them hides nothing");
 }
 
 #[test]

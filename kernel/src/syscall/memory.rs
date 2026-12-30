@@ -42,6 +42,13 @@ fn refused(refused: Refused, memory: &UserMemory) -> Stop {
     }
 }
 
+/// Gives up the CPU between two groups of a change, with no lock held.
+fn between_groups() {
+    scheduler::yield_now();
+    #[cfg(feature = "thread-hooks")]
+    crate::tests::hooks::between_groups();
+}
+
 /// `memory_create(size, rights, flags)`: a new object of cleared pages, all of
 /// them committed.
 ///
@@ -295,7 +302,7 @@ pub(super) fn map(caller: ObjectId, space: u64, pointer: u64) -> Result<u64, Cal
     })?;
 
     let start = change.span().start();
-    change.complete(scheduler::yield_now)?;
+    change.complete(between_groups)?;
     Ok(start)
 }
 
@@ -353,7 +360,7 @@ pub(super) fn unmap(
             .map_err(|error| refused(error, &round.memory))
     })?;
 
-    change.complete(scheduler::yield_now)?;
+    change.complete(between_groups)?;
     Ok(0)
 }
 
@@ -386,7 +393,7 @@ pub(super) fn protect(
             .map_err(|error| refused(error, &round.memory))
     })?;
 
-    change.complete(scheduler::yield_now)?;
+    change.complete(between_groups)?;
     Ok(0)
 }
 

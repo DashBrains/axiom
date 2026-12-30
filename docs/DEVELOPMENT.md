@@ -316,18 +316,29 @@ These notes cover the implementation through 0.7.0. The
   most two 256-byte paths, a 1,024-byte I/O buffer, or one 1,514-byte frame.
   Work for a stopped thread or an ended process belongs in a step of the reaper,
   and never on top of a call of another process.
-  Debug stack watermarks, with interrupts included:
+  These are the deepest stacks measured in debug on QEMU. They are measured
+  paths and no upper bounds. A timer interrupt adds 472 bytes at any depth.
 
   | Path | Bytes |
   | --- | --- |
-  | `spawn`, the deepest system call | 11,864 |
+  | `rename` on the FAT32 volume, into a directory that has to grow | 13,960 |
+  | `open` that creates a file there | 13,048 |
+  | `spawn` | 11,864 |
+  | `mkdir` there | 9,848 |
   | `read` | 9,792 |
-  | `map` | 8,096 |
-  | `close`, with its wait | 7,880 |
-  | `channel_send`, with 8,192 bytes, eight grants, and a queue to release | 7,448 |
-  | `channel_receive` | 6,632 |
-  | A page fault that waits | 1,960 |
-  | The reaper on the kernel thread, whose stack has 80 KiB | 16,072 |
+  | `write` | 9,632 |
+  | `close` that writes a changed file to the FAT32 volume | 9,144 |
+  | `channel_wait` | 8,992 |
+  | `map` | 8,192 |
+  | `close` of the last handle to a process | 7,880 |
+  | `channel_send`, with 8,192 bytes, eight grants, and a queue to release | 7,640 |
+  | `channel_receive` | 6,728 |
+  | `sync` of the FAT32 volume | 3,024 |
+  | A page fault that waits | 1,864 |
+  | The reaper on the kernel thread, whose stack has 80 KiB | 19,992 |
+
+  With a timer interrupt, that `rename` leaves 1,952 bytes of the 16 KiB in debug.
+  In release it needs 5,648. So measure again after a change on this path.
 - The end of a process does not remove its thread. It sets a mark, and the
   thread unwinds and stops at the return to user mode (S4, U9). A call that
   waits uses `objects::wait::until`, or `complete` if it has buffers. The round

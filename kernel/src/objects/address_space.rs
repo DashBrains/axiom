@@ -26,7 +26,7 @@ use abi::{AxiomError, user};
 use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region, Span, Usage};
 use object_arena::ObjectId;
 
-use super::wait::{self, Event, Pause};
+use super::wait::{self, CallError, Event, Pause};
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
@@ -587,6 +587,10 @@ pub(crate) enum Fault {
 /// change decide at once. If they allow the access, the thread waits for the
 /// end of that change, and of no later one, and then tries again. So a later
 /// change can hide no fault.
+///
+/// On one CPU no change can end between the fault and the first hold, because
+/// kernel code is not preempted (S1). With several CPUs it can, and then the
+/// absence of a change does not make the fault real (ADR 0059).
 pub(crate) fn wait_for_change(process: ObjectId, (address, access): (u64, Permissions)) -> Fault {
     let mut awaited = None;
     let outcome = wait::until(|arena, wait| {
@@ -605,9 +609,16 @@ pub(crate) fn wait_for_change(process: ObjectId, (address, access): (u64, Permis
         wait.register(arena, (id, Event::Page));
         Err(Pause::Park(Block::Page))
     });
-    // A marked thread stops on its way back. A page that another call waited
-    // for and that cannot be supplied says nothing about this one.
-    outcome.unwrap_or(Fault::Retry)
+    match outcome {
+        Ok(fault) => fault,
+        // The thread stops on its way back, before it touches the page again.
+        Err(CallError::Ended) => Fault::Retry,
+        // A live thread keeps its process and address space, and a wait for a
+        // change is never refused and has no deadline.
+        Err(CallError::Failed(error)) => {
+            panic!("a running thread has no address space to look at (O1): {error:?}")
+        }
+    }
 }
 
 /// Maps a new object that shows `pages`, and that only the mapping keeps

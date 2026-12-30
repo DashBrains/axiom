@@ -19,6 +19,8 @@ Changed files:
   `kernel/src/syscall/` use it.
 - `kernel/src/objects/reaper.rs` frees the slots of stopped threads and destroys
   ended processes on the kernel thread, one reference in each step.
+- `kernel/src/syscall/user_memory.rs` settles how a wait for a page ended after
+  the checks of the next round.
 - `kernel/src/scheduler/` has the mark, the single place where a thread stops,
   and `ThreadSet`. `kernel/src/process/mod.rs` has the one way a process ends,
   the console claim, and the decision about a page fault.
@@ -40,13 +42,19 @@ Decisions:
   has the new count for queues of 32 handles.
 - New channels of a process that ended by itself lose their rights when its last
   thread stops. The cleanup at the start of system calls is gone.
-- `spawn` inserts the handle before it starts the child.
+- `spawn` inserts the handle before it starts the child. If the kernel's own
+  `spawn` finds no room for the handle, it also returns after the child is gone.
+- A refused page or a passed deadline ends a call only after the handles and
+  buffers were checked again. So a buffer that was unmapped at the deadline is
+  `InvalidArgument`, and a closed handle is `InvalidHandle`. A refusal after the
+  deadline is `TimedOut`, and a refusal does not end a wait for a mapping change.
 - No dependency was added.
 
 Changed expectations: `sched` waits until the slot of the ended reader is free,
 because the reaper frees it in the same turn. `msg` gives the kernel thread one
 turn before it looks for the loss of a faulted reader, because system calls clean
-up no more. All other expectations are the same.
+up no more. All other expectations are the same. The new cases and `user-copy` no
+longer depend on how far a program gets in one turn, or on the speed of the host.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -62,12 +70,20 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `fault-wait`, `sched`, `fpu-preempt`, `spawn`, `process`, `user-copy`, `ipc`,
   `services`, `service`, `shm`, `shm-negative`, `msg`, `msg-negative`,
   `mem-objects`, `mem-negative`, `mem-program`, `abi-version`, `boot`, `input`,
-  `userland`, `shell`, `https`, `user-negative`, and `handles`.
-- `tools/test-serial.sh --release stop last-close fault-wait sched spawn msg shm`
-  passed.
-- 24 deliberate mistakes each failed their case and were reverted.
-- `spawn` needs 11,864 bytes of kernel stack in debug, against 13,128 before. In
-  release one cycle of `bin/hello` takes 198, 27, and 59 microseconds for
+  `userland`, `shell`, `https`, `user-negative`, and `handles`. In release,
+  `stop`, `last-close`, `fault-wait`, `sched`, `spawn`, `msg`, and `shm` passed.
+- After the last corrections, these passed again: the 64 host tests, Clippy with
+  all kernel test features and for the ARM64 kernel, format, layout, `shellcheck`,
+  and in debug `stop` (81 checks), `last-close` (22), `fault-wait` (31),
+  `user-copy` (185), `msg`, `msg-negative`, `spawn`, `input`, and `fat-write`. The
+  other cases and the release cases did not run again.
+- 37 deliberate mistakes each failed their case and were reverted.
+- The deepest measured call is a `rename` on the FAT32 volume into a directory
+  that has to grow. It needs 13,960 bytes of kernel stack in debug, against 13,848
+  before this step, and a timer interrupt adds 472. That leaves 1,952 of 16,384
+  bytes. In release it needs 5,648, against 5,296 before. `spawn` needs 11,864 in
+  debug, against 13,128 before. DEVELOPMENT.md has the other paths.
+- In release one cycle of `bin/hello` takes 198, 27, and 59 microseconds for
   `spawn`, `wait`, and `close`, against 185, 25, and 38 before (medians on QEMU).
 
 Limits:

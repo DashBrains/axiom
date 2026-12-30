@@ -73,9 +73,11 @@ pub(crate) fn has_work() -> bool {
     has_teardown || scheduler::has_stopped_thread()
 }
 
-/// Runs steps until none is left, or until the tick count has changed, so that
-/// a long teardown lets the user threads run. For the kernel thread, with no
-/// lock held.
+/// Runs steps until none is left, or until the tick count has changed between
+/// two of them, so that a long teardown lets the user threads run. One step can
+/// take longer than a tick: the last release of a changed file writes it to the
+/// disk, and an address space frees its page tables and all its mappings. For the
+/// kernel thread, with no lock held.
 pub(crate) fn run() {
     let start = clock::ticks();
     while step() && clock::ticks() == start {}
@@ -83,7 +85,7 @@ pub(crate) fn run() {
 
 /// Runs the reaper and the user threads until the process `id`, which has lost
 /// its last handle, is gone. The marked threads need their turn to stop.
-pub(super) fn drive_until_gone(id: ObjectId) {
+pub(crate) fn drive_until_gone(id: ObjectId) {
     // A test hook closes handles of the kernel on the stack of a user thread.
     // The kernel thread does the rest when its turn comes.
     if !scheduler::is_kernel_thread() {
@@ -181,10 +183,7 @@ fn withdraw_channels(arena: &mut ObjectArena, id: ObjectId) {
 fn tear_down(arena: &mut ObjectArena) -> Option<Released> {
     let id = WORK.lock().first?;
 
-    let mut handles = core::mem::take(&mut process(arena, id).handles);
-    let next = handles.close_first();
-    process(arena, id).handles = handles;
-    if let Some((access, object)) = next {
+    if let Some((access, object)) = process(arena, id).handles.close_first() {
         let reference = HandleRef::new(object, access.rights);
         return Some(release_in(arena, reference, Some(id)));
     }

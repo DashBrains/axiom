@@ -29,7 +29,7 @@ use crate::memory;
 use crate::objects::wait::{self, CallError, Event, NEVER, Pause, Wait};
 use crate::objects::{ObjectArena, ProcessHandles, arena_error};
 use crate::process;
-use crate::scheduler::{Block, clock};
+use crate::scheduler::{self, Block, clock};
 
 /// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
@@ -142,8 +142,10 @@ impl<D: Direction> UserBuffer<D> {
 pub(super) enum Stop {
     /// The call fails.
     Failed(AxiomError),
-    /// A page is absent. The caller waits for a change of its address space.
+    /// A page is absent. The caller waits until it arrives or is refused.
     AbsentPage,
+    /// A range is in an unfinished change. The caller waits for its end.
+    ChangingRange,
     /// The call waits for an event. The round has registered for it with
     /// [`Wait::register`], unless it is input or a time.
     Event(Block),
@@ -172,8 +174,12 @@ pub(super) struct UserMemory {
     root: u64,
     /// The tick count at which the call stops waiting for a page.
     deadline: u64,
+    /// How the call's last wait for a page ended, if that ends the call.
+    outcome: Option<AxiomError>,
     /// A checked buffer has an absent page.
     page_absent: Cell<bool>,
+    /// A checked buffer has a page in an unfinished change.
+    range_changing: Cell<bool>,
 }
 
 impl UserMemory {
@@ -200,7 +206,7 @@ impl UserMemory {
         while virt < end && !buffer.is_empty() {
             let page = Span::new(virt, user::PAGE_SIZE);
             if page.is_some_and(|page| mappings.is_changing(page)) {
-                self.page_absent.set(true);
+                self.range_changing.set(true);
                 virt += user::PAGE_SIZE;
                 continue;
             }
@@ -223,10 +229,14 @@ impl UserMemory {
     }
 
     /// Permission to copy, if every page of the buffers checked so far is
-    /// present. Otherwise the thread waits for a page and registers in the same
+    /// present. A round asks for it after all its checks and before its effect.
+    ///
+    /// If the last wait for a page ended without it, the call fails here with
+    /// `PageUnavailable` or `TimedOut`, even if the page is present by now.
+    /// Otherwise a missing page makes the thread wait. It registers in the same
     /// hold as the check, so no event is lost (S6). If the deadline has passed,
-    /// the call fails with `TimedOut` instead and never sleeps. A call whose
-    /// pages are present takes effect at any time.
+    /// the call fails with `TimedOut` instead and never sleeps. A call that did
+    /// not wait and whose pages are present takes effect at any time.
     pub(super) fn ready(&self) -> Result<PagesPresent<'_>, Stop> {
         if self.must_wait() {
             return Err(self.wait());
@@ -235,19 +245,26 @@ impl UserMemory {
         Ok(PagesPresent { _round: self })
     }
 
-    /// Ends the round, because a page is absent or a range is in an unfinished
-    /// change.
+    /// Ends the round, because the call waited in vain, because a page is
+    /// absent, or because a range is in an unfinished change.
     pub(super) fn wait(&self) -> Stop {
+        if let Some(outcome) = self.outcome {
+            return outcome.into();
+        }
         if clock::ticks() >= self.deadline {
             return AxiomError::TimedOut.into();
         }
 
-        Stop::AbsentPage
+        if self.page_absent.get() {
+            Stop::AbsentPage
+        } else {
+            Stop::ChangingRange
+        }
     }
 
     /// Whether [`ready`](Self::ready) would end this round.
     pub(super) const fn must_wait(&self) -> bool {
-        self.page_absent.get()
+        self.outcome.is_some() || self.page_absent.get() || self.range_changing.get()
     }
 
     const fn address(&self, virt: u64) -> UserAddress {
@@ -393,6 +410,7 @@ fn run<R>(
     #[cfg(feature = "test-user-copy")]
     let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
 
+    let outcome = wait.outcome();
     let stop = process::with_handles_taken(arena, caller, |arena, handles| {
         Ok::<_, AxiomError>(round(&mut Round {
             arena,
@@ -402,7 +420,9 @@ fn run<R>(
                 space,
                 root,
                 deadline,
+                outcome,
                 page_absent: Cell::new(false),
+                range_changing: Cell::new(false),
             },
         }))
     })?;
@@ -410,10 +430,18 @@ fn run<R>(
         Ok(result) => Ok(result),
         Err(Stop::Failed(error)) => Err(error.into()),
         Err(Stop::AbsentPage) => {
+            scheduler::expect_page(deadline);
             wait.register(arena, (space, Event::Page));
             Err(Pause::Park(Block::page(deadline)))
         }
-        Err(Stop::Event(block)) => Err(Pause::Park(block)),
+        Err(Stop::ChangingRange) => {
+            wait.register(arena, (space, Event::Page));
+            Err(Pause::Park(Block::page(deadline)))
+        }
+        Err(Stop::Event(block)) => match outcome {
+            Some(error) => Err(error.into()),
+            None => Err(Pause::Park(block)),
+        },
     }
 }
 

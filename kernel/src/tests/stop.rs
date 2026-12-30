@@ -45,7 +45,8 @@ use crate::process::{self, UserReturn};
 use crate::scheduler::{self, Block, ThreadEnd, ThreadSet, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::hooks::{
-    arm, exit_beside, has_stopped, registrations, resources, turn, turns_until, warm_up,
+    PATIENCE_TICKS, arm, exit_beside, has_stopped, registrations, resources, turn, turns_until,
+    warm_up,
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
@@ -75,6 +76,7 @@ pub(super) fn run() {
         ("nor those outside a call", ends_outside_calls),
         ("nor those for each reason", reasons),
         ("nor do waits that end by a condition", conditions),
+        ("nor the claims to the console", console_claims),
         ("nor calls whose handle is closed", closed_handles),
         ("nor does a stop with full tables", full_tables),
     ] {
@@ -434,9 +436,7 @@ fn ended_in_create(c: &mut Checks) {
         syscall::MEMORY_CREATE,
         [SIZE, u64::from(RW.bits()), 0, 0, 0],
     );
-    turn();
-    turn();
-    let has_pages = resources() != before;
+    let has_pages = turns_until(|| resources() != before);
 
     exit_beside(id, ENDED);
     turn();
@@ -477,8 +477,7 @@ fn ends_outside_calls(c: &mut Checks) {
         .start(Program::Spin, [u64::MAX, 0, 0, 0])
         .expect("start");
     let slot = victim.slot().expect("slot");
-    turn();
-    turn();
+    turns_until(|| scheduler::ticks_charged(slot) > 0);
     let ran = scheduler::ticks_charged(slot);
     exit_beside(process::object_id(victim.handle()).expect("id"), ENDED);
     turn();
@@ -495,8 +494,10 @@ fn reasons(c: &mut Checks) {
     let (mut p, _) = Proxy::new(&[]);
     let (_, to) = p.channel().expect("channel");
     p.post(syscall::RECEIVE, Proxy::receive_args(to, 64, 0));
-    turn();
-    scheduler::mark(p.slot(), ThreadEnd::Exited(ENDED));
+    let slot = p.slot();
+    let waits = || matches!(scheduler::state(slot), ThreadState::Blocked(_));
+    assert!(turns_until(waits), "receive waits");
+    scheduler::mark(slot, ThreadEnd::Exited(ENDED));
     c.check("a last thread that leaves alone ends its process with code 0")
         .equals(p.end(), UserReturn::Exited(0));
     drop(p);
@@ -524,7 +525,6 @@ fn conditions(c: &mut Checks) {
     let device = objects::net_device().expect("a network device is bound");
     let (mut p, handles) = Proxy::new(&[(boot.console, READ), (device, READ | WRITE)]);
     let (console, device) = (handles[0], handles[1]);
-    let slot = p.slot();
 
     p.post(syscall::READ, [raw(console), DATA, 8, 0, 0]);
     arm(1, || console::inject_input(b"k"));
@@ -532,27 +532,27 @@ fn conditions(c: &mut Checks) {
     c.check("input that arrives directly before the park ends the read")
         .equals(done.then(|| p.finish()), Some(Ok(1)));
 
-    p.post(syscall::SLEEP, [30, 0, 0, 0, 0]);
-    let mut until = 0;
-    let sleeps = turns_until(|| {
-        let ThreadState::Blocked(Block::Until(deadline)) = scheduler::state(slot) else {
-            return false;
-        };
-        until = deadline;
-        true
-    });
+    // The thread runs again inside its call, so one turn is enough.
+    let (mut sleeper, _) = Proxy::new(&[]);
+    sleeper.post(syscall::SLEEP, [1 << 20, 0, 0, 0, 0]);
+    let bed = sleeper.slot();
+    let sleeps = || matches!(scheduler::state(bed), ThreadState::Blocked(Block::Until(_)));
+    assert!(turns_until(sleeps), "sleep parks");
+    let asleep = scheduler::state(bed);
+    let runs = scheduler::switch_ins(bed);
     let mut parks = 0;
     for _ in 0..3 {
-        scheduler::wake(ThreadSet::only(slot));
+        scheduler::wake(ThreadSet::only(bed));
         turn();
-        let still = ThreadState::Blocked(Block::Until(until));
-        parks += u32::from(scheduler::state(slot) == still);
+        parks += u32::from(scheduler::state(bed) == asleep);
     }
     c.check("a wake does not end sleep")
-        .equals((sleeps, parks), (true, 3));
-    let slept = p.finish();
+        .equals((scheduler::switch_ins(bed) - runs, parks), (3, 3));
+    drop(sleeper);
+    let started = clock::ticks();
+    let slept = p.call(syscall::SLEEP, [3, 0, 0, 0, 0]);
     c.check("its deadline does")
-        .equals((slept, clock::ticks() >= until), (Ok(0), true));
+        .equals((slept, clock::ticks() >= started + 3), (Ok(0), true));
 
     // The echo comes without a wake, because the device is only polled.
     post_wait_any(&mut p, (&[device], FOREVER));
@@ -571,7 +571,7 @@ fn conditions(c: &mut Checks) {
     post_wait_any(&mut p, (&[device], FOREVER));
     arm(2, || {
         net::send(&frame(b"E-stop")).expect("send");
-        let end = clock::ticks() + 100;
+        let end = clock::ticks() + PATIENCE_TICKS;
         while !net::ready() && clock::ticks() < end {}
     });
     let done = turns_until(|| p.is_done());
@@ -579,6 +579,44 @@ fn conditions(c: &mut Checks) {
         .equals(done.then(|| p.finish()), Some(Ok(0)));
     net::receive(&mut received).expect("receive");
     net::send(&frame(b"Q")).expect("quit");
+}
+
+/// A process that has read the console owns the input until its last handle to
+/// read with is gone.
+fn console_claims(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let copy = Rights::DUPLICATE | Rights::TRANSFER;
+    let reader = || {
+        let (mut p, handles) = current(&[(boot.console, READ | WRITE | copy)]);
+        p.post(syscall::READ, [raw(handles[0]), DATA, 8, 0, 0]);
+        arm(1, || console::inject_input(b"k"));
+        p.finish().expect("read");
+        (p, handles[0])
+    };
+
+    let (mut p, console) = reader();
+    let second = p.duplicate(console, READ).expect("duplicate");
+    p.duplicate(console, WRITE).expect("duplicate");
+    let mut claims = [process::console_input_claimed(); 3];
+    p.close(console).expect("close");
+    claims[1] = process::console_input_claimed();
+    p.close(second).expect("close");
+    claims[2] = process::console_input_claimed();
+    c.check("a close of the last handle with READ gives up the input")
+        .equals(claims, [true, true, false]);
+    drop(p);
+
+    let (mut p, console) = reader();
+    p.duplicate(console, WRITE).expect("duplicate");
+    let (writer, _) = channel(&mut p);
+    let record = HandleTransfer::new(console, TransferOperation::Move, READ).encode();
+    p.write(PATH_A, &record);
+    let before = process::console_input_claimed();
+    let sent = p.call(syscall::CHANNEL_SEND, [raw(writer), DATA, 1, PATH_A, 1]);
+    c.check("so does a message that takes it away").equals(
+        (before, sent, process::console_input_claimed()),
+        (true, Ok(0), false),
+    );
 }
 
 /// A frame to the peer, which sends one that starts with `E` back, and ends
