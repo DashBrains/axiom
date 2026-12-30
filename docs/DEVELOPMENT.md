@@ -82,7 +82,7 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
   `e2fsck`, `dumpe2fs`, and `debugfs`. It also checks that `e2fsck`
   rejects an image with a damaged superblock checksum and that the committed
   volumes of the ext4 tests still have their recorded hashes. It gives about
-  10,000 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
+  12,800 disks of the ext4 crash tests to `e2fsck`, before and after Axiom's
   recovery, and compares the files with the model. Linux requires
   e2fsprogs 1.47.0 or later. On macOS the check uses Docker and a pinned
   Ubuntu 24.04 image. `tools/ci.sh checks` runs the ext4 Rust tests,
@@ -501,8 +501,13 @@ These notes cover the implementation through 0.7.0. The
   a given tree in `lost+found`. After each step the model writes new bytes to
   freed blocks that the writer calls usable. A block that is used too early
   then shows as damage after a cut.
+- `writes.rs` has the traces of writes and growing files, and `history.rs`
+  keeps every version of their bytes. `allocation.rs` damages what an allocation
+  reads. `limits.rs` has the dearest writes, full trees, and calls that must
+  change nothing.
 - `random.rs` plants files with random extents and shortens them to random
-  sizes. For a longer run, raise `ROUNDS` there.
+  sizes. Its other test writes at random places. For a longer run, raise
+  `ROUNDS` there.
 - A new operation of the ext4 writer needs its calls in `simulation.rs` and
   `faults.rs` and its effect in the model. A rule whose loss can damage a volume
   also needs a variant of `Mistake` in `src/mistake.rs`, with the scenario in

@@ -1045,13 +1045,15 @@ plant.
 - **V26. Changes use fixed memory.** One operation changes at most 48 blocks
   and frees at most 256 ranges. One transaction has at most 128 blocks. At most
   256 changed blocks and 1,024 freed ranges wait in memory. The mount allocates
-  the buffers for all of them. A change allocates nothing. One step that frees
-  blocks makes at most 192 metadata visits, in at most 16 groups and 16 leaves.
+  the buffers for all of them. A change allocates nothing. One change makes at
+  most 192 metadata visits. A step that frees blocks ends after 16 groups or 16
+  leaves, and one write takes or changes at most 64 blocks in a row.
 - **V27. A freed block waits.** A block of file data can be used again when the
   transaction that freed it is durable. A block that can have an image in the
   log waits until a checkpoint empties the log. These are tree nodes, attribute
   blocks, and blocks of a directory. The bitmap marks both as free at once, so
-  an allocation must also ask `Space::waits`.
+  an allocation also leaves out what `Space::waiting_in` names. If no other
+  block is left, the call commits, and then empties the log, before it takes one.
 - **V28. A file that waits has one entry on the disk.** The entry comes in the
   operation that takes the last name or sets the smaller size. It goes with the
   last block behind the end, or with the inode of a file without a name. A
@@ -1064,7 +1066,19 @@ plant.
   bitmaps and tables of its flexible group. A block that is already free, a
   group without a valid bitmap, or a count above the size of its group is
   damage too. So is a block that the same operation frees and writes. The whole
-  operation is dropped then.
+  operation is dropped then. A block that a file gets passes the same
+  comparison, and so does one that is written in place. The bitmap must show a
+  new one as free, and its group must count it. None of them has an image in
+  memory. All these checks come before the first write of file data.
+- **V30. Old bytes stay hidden.** A new block of a file is written whole before
+  the commit that names it. When a file grows, the bytes from its old end to
+  the end of that block become zeros or new data before the commit. If a
+  shortening that is not durable yet ended inside a block, a commit comes
+  before anything is written there. A file can also have one written block that
+  starts exactly at its end. All of it becomes zeros or new data then. It is
+  freed before a write in front of the end adds an extent. A file does not grow
+  while blocks behind its end still have to be freed. Once an earlier write may
+  be lost, reads of file data fail.
 
 ## Channels
 

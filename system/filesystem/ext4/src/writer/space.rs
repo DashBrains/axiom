@@ -1,4 +1,5 @@
-//! What is free: the numbers of each group, and freed blocks that wait.
+//! What is free: the numbers of each group, freed blocks that wait, and what the
+//! running operation takes.
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -15,6 +16,11 @@ use super::superblock::Totals;
 pub(super) const FREED: usize = 256;
 /// Ranges that can wait at one time.
 const WAITING: usize = 1024;
+/// Groups that one operation may take blocks from. An extent and a new node on
+/// each level take six at most.
+const TAKEN: usize = 8;
+/// Groups that a new directory chooses from first.
+const DIRECTORY_GROUPS: u32 = 16;
 
 /// What a freed block held. This decides how long the block waits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,8 +47,15 @@ impl Freed {
     }
 }
 
+/// Blocks that the running operation takes from one group.
+#[derive(Clone, Copy)]
+struct Taken {
+    group: u32,
+    blocks: u32,
+}
+
 /// An allocation may take a block that its bitmap marks as free only if
-/// [`Self::waits`] does not name it. [`Self::usable`] chooses the group.
+/// [`Self::waits`] does not name it.
 pub(super) struct Space {
     /// The free inodes of each group, and its free blocks less those that wait.
     groups: Vec<GroupNumbers>,
@@ -52,6 +65,9 @@ pub(super) struct Space {
     operation: Vec<Freed>,
     /// The group of the inode that the running operation frees.
     operation_inode: Option<u32>,
+    taken: Vec<Taken>,
+    /// The group of the inode that the running operation takes.
+    taken_inode: Option<u32>,
     waiting: Vec<Freed>,
 }
 
@@ -64,6 +80,8 @@ impl Space {
         operation.try_reserve_exact(FREED)?;
         let mut waiting = Vec::new();
         waiting.try_reserve_exact(WAITING)?;
+        let mut taken = Vec::new();
+        taken.try_reserve_exact(TAKEN)?;
 
         Ok(Self {
             groups,
@@ -71,6 +89,8 @@ impl Space {
             blocks_per_group: geometry.blocks_per_group,
             operation,
             operation_inode: None,
+            taken,
+            taken_inode: None,
             waiting,
         })
     }
@@ -88,21 +108,125 @@ impl Space {
 
     /// Free blocks of a group that an allocation may take now.
     pub(super) fn usable(&self, group: u32) -> u32 {
+        let taken: u32 = self
+            .taken
+            .iter()
+            .filter(|taken| taken.group == group)
+            .map(|taken| taken.blocks)
+            .sum();
+
         self.groups
             .get(group as usize)
-            .map_or(0, |numbers| numbers.free_blocks)
+            .map_or(0, |numbers| numbers.free_blocks.saturating_sub(taken))
     }
 
-    /// The first part of these blocks that no allocation may take yet,
-    /// although their bitmap marks them as free.
-    pub(super) fn waits(&self, blocks: &Range<u64>) -> Option<Range<u64>> {
+    /// All blocks that an allocation may take now.
+    pub(super) fn all_usable(&self) -> u64 {
+        let usable: u64 = self
+            .groups
+            .iter()
+            .map(|numbers| u64::from(numbers.free_blocks))
+            .sum();
+
+        usable.saturating_sub(self.taken_blocks())
+    }
+
+    /// The first group from `near` on, going round, with this many usable
+    /// blocks. Else the one with the most, or `None` if no block is usable.
+    pub(super) fn group_with_blocks(&self, near: u32, wanted: u32) -> Option<u32> {
+        let mut most = None;
+        for group in self.groups_from(near) {
+            let usable = self.usable(group);
+            if usable >= wanted {
+                return Some(group);
+            }
+            if usable > most.map_or(0, |(_, usable)| usable) {
+                most = Some((group, usable));
+            }
+        }
+
+        most.map(|(group, _)| group)
+    }
+
+    /// The group for a new file in a directory of the group `near`.
+    pub(super) fn group_for_file(&self, near: u32) -> Option<u32> {
+        self.groups_from(near)
+            .find(|&group| self.free_inodes(group) > 0)
+    }
+
+    /// The group for a new directory in a directory of the group `near`: the one
+    /// with the most free inodes of the next 16, else the first one after them.
+    pub(super) fn group_for_directory(&self, near: u32) -> Option<u32> {
+        let mut most = None;
+        for group in self
+            .groups_from(near.saturating_add(1))
+            .take(DIRECTORY_GROUPS as usize)
+        {
+            let free = self.free_inodes(group);
+            if free > most.map_or(0, |(_, free)| free) {
+                most = Some((group, free));
+            }
+        }
+
+        most.map(|(group, _)| group)
+            .or_else(|| self.group_for_file(near.saturating_add(1 + DIRECTORY_GROUPS)))
+    }
+
+    pub(super) fn free_inodes(&self, group: u32) -> u32 {
+        let free = self
+            .groups
+            .get(group as usize)
+            .map_or(0, |numbers| numbers.free_inodes);
+
+        free.saturating_sub(u32::from(self.taken_inode == Some(group)))
+    }
+
+    /// Every group once, from this one on.
+    fn groups_from(&self, first: u32) -> impl Iterator<Item = u32> + use<> {
+        // The number of groups fits 32 bits.
+        let count = u32::try_from(self.groups.len()).unwrap_or(u32::MAX);
+        let first = first.checked_rem(count).unwrap_or(0);
+
+        (first..count).chain(0..first)
+    }
+
+    fn taken_blocks(&self) -> u64 {
+        self.taken.iter().map(|taken| u64::from(taken.blocks)).sum()
+    }
+
+    /// The parts of these blocks that no allocation may take yet, although their
+    /// bitmap marks them as free.
+    pub(super) fn waiting_in(&self, blocks: &Range<u64>) -> impl Iterator<Item = Range<u64>> {
         self.operation
             .iter()
             .chain(&self.waiting)
             .map(Freed::range)
             .filter(|range| range.start < blocks.end && blocks.start < range.end)
             .map(|range| range.start.max(blocks.start)..range.end.min(blocks.end))
-            .min_by_key(|range| range.start)
+    }
+
+    /// The first part of these blocks that waits.
+    pub(super) fn waits(&self, blocks: &Range<u64>) -> Option<Range<u64>> {
+        self.waiting_in(blocks).min_by_key(|range| range.start)
+    }
+
+    /// Adds blocks to what the operation takes. The caller marks them in the
+    /// bitmap.
+    pub(super) fn take(&mut self, group: u32, blocks: u32) -> Result<(), WriteError> {
+        if let Some(taken) = self.taken.iter_mut().find(|taken| taken.group == group) {
+            taken.blocks += blocks;
+            return Ok(());
+        }
+        if self.taken.len() == TAKEN {
+            return Err(WriteError::TooLarge);
+        }
+        self.taken.push(Taken { group, blocks });
+
+        Ok(())
+    }
+
+    pub(super) fn take_inode(&mut self, group: u32) {
+        self.taken_inode = Some(group);
     }
 
     /// The free counts of the volume with the running operation. A block that
@@ -122,8 +246,9 @@ impl Space {
         let inodes: u32 = self.groups.iter().map(|numbers| numbers.free_inodes).sum();
 
         Totals {
-            free_blocks: usable + waiting,
-            free_inodes: inodes + u32::from(self.operation_inode.is_some()),
+            free_blocks: (usable + waiting).saturating_sub(self.taken_blocks()),
+            free_inodes: (inodes + u32::from(self.operation_inode.is_some()))
+                .saturating_sub(u32::from(self.taken_inode.is_some())),
         }
     }
 
@@ -192,11 +317,23 @@ impl Space {
         {
             numbers.free_inodes += 1;
         }
+        while let Some(taken) = self.taken.pop() {
+            if let Some(numbers) = self.groups.get_mut(taken.group as usize) {
+                numbers.free_blocks -= taken.blocks;
+            }
+        }
+        if let Some(group) = self.taken_inode.take()
+            && let Some(numbers) = self.groups.get_mut(group as usize)
+        {
+            numbers.free_inodes -= 1;
+        }
     }
 
     pub(super) fn drop_operation(&mut self) {
         self.operation.clear();
         self.operation_inode = None;
+        self.taken.clear();
+        self.taken_inode = None;
     }
 
     /// The running transaction is durable, so no recovery needs the old data.

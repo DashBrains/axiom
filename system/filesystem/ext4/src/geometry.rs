@@ -147,6 +147,24 @@ impl Geometry {
         start..(start + self.blocks_per_group).min(self.block_count)
     }
 
+    /// The blocks of the inode table of each group.
+    pub(crate) fn table_blocks(&self) -> u64 {
+        u64::from(self.inodes_per_group) * u64::from(self.inode_size) / u64::from(self.block_size)
+    }
+
+    /// The group's own copies of the superblock and the descriptors, with the
+    /// blocks that let the descriptors grow. Empty in a group without them.
+    pub(crate) fn copies_in(&self, group: u32) -> Range<u64> {
+        let start = self.group_range(group).start;
+        let blocks = if self.backups.contains(group) {
+            self.fixed_blocks
+        } else {
+            0
+        };
+
+        start..start + blocks
+    }
+
     pub(crate) fn data_range(&self, range: &Range<u64>) -> bool {
         if range.start < self.first_data_block || range.end > self.block_count || range.is_empty() {
             return false;
@@ -159,8 +177,8 @@ impl Geometry {
             let Ok(group) = u32::try_from(group) else {
                 return false;
             };
-            let start = self.group_range(group).start;
-            if self.backups.contains(group) && range.start < start + self.fixed_blocks {
+            let copies = self.copies_in(group);
+            if !copies.is_empty() && range.start < copies.end {
                 return false;
             }
         }

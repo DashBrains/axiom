@@ -9,13 +9,14 @@ use super::directed::{
     the_counter_is_renewed_at_any_cut, the_last_counter_ends_a_mount,
     wrong_totals_are_corrected_at_any_cut,
 };
-use super::faults::one_fault_anywhere;
+use super::faults::{one_fault_anywhere, one_fault_in_writes};
 use super::foreign::dirty_disks_are_refused;
 use super::orphans::{cleanup_at_start_zero, short_orphans};
 use super::recovery::{Checker, Depth};
 use super::simulation::short_mix;
 use super::std::panic::{AssertUnwindSafe, catch_unwind};
 use super::std::{eprintln, thread};
+use super::writes::{Part, part};
 use crate::mistake::{Mistake, with};
 
 type Scenario = fn() -> Result<(), String>;
@@ -26,6 +27,10 @@ fn mix() -> Result<(), String> {
 
 fn faults() -> Result<(), String> {
     one_fault_anywhere("list-4k").map(drop)
+}
+
+fn write_faults() -> Result<(), String> {
+    one_fault_in_writes("list-4k").map(drop)
 }
 
 fn foreign() -> Result<(), String> {
@@ -40,6 +45,34 @@ fn orphan_list() -> Result<(), String> {
     short_orphans("list-1k")
 }
 
+fn edges() -> Result<(), String> {
+    part(Part::Edges)
+}
+
+fn holes() -> Result<(), String> {
+    part(Part::Holes)
+}
+
+fn data_syncs() -> Result<(), String> {
+    part(Part::DataSyncs)
+}
+
+fn rewriting() -> Result<(), String> {
+    part(Part::Rewriting)
+}
+
+fn full() -> Result<(), String> {
+    part(Part::Full)
+}
+
+fn groups() -> Result<(), String> {
+    part(Part::Groups)
+}
+
+fn hidden() -> Result<(), String> {
+    part(Part::Hidden)
+}
+
 fn start_zero() -> Result<(), String> {
     let trace = cleanup_at_start_zero("file-1k");
 
@@ -49,7 +82,7 @@ fn start_zero() -> Result<(), String> {
 }
 
 /// Each mistake, with the scenario that must find it.
-const MISTAKES: [(Mistake, Scenario); 48] = [
+const MISTAKES: [(Mistake, Scenario); 74] = [
     (Mistake::NoFlushBeforeCommit, mix),
     (Mistake::NoFlushAfterCommit, mix),
     (Mistake::NoFlushAfterHomes, mix),
@@ -102,6 +135,32 @@ const MISTAKES: [(Mistake, Scenario); 48] = [
     (Mistake::KeepExtentLength, orphans),
     (Mistake::ForgetUnwritten, orphans),
     (Mistake::RoundSizeDown, orphans),
+    (Mistake::KeepGroupCountOfTaken, holes),
+    (Mistake::ConvertWholeExtent, holes),
+    (Mistake::NoNewNodeChecksum, holes),
+    (Mistake::DirtyNewBlock, holes),
+    (Mistake::KeepBlocksOfNew, holes),
+    (Mistake::DataAfterCommit, holes),
+    (Mistake::KeepOldTail, edges),
+    (Mistake::KeepBlockAtEnd, hidden),
+    (Mistake::KeepBlockForNode, hidden),
+    (Mistake::ForgetShortTail, edges),
+    (Mistake::ZeroTailEarly, edges),
+    (Mistake::WriteTailEarly, edges),
+    (Mistake::FillTailEarly, edges),
+    (Mistake::GrowWhileShortening, edges),
+    (Mistake::DataSyncForgetsGrowth, data_syncs),
+    (Mistake::DataSyncForgetsHole, data_syncs),
+    (Mistake::DataSyncForgetsConversion, data_syncs),
+    (Mistake::SyncWithoutFlush, data_syncs),
+    (Mistake::UseDataBeforeCommit, rewriting),
+    (Mistake::UseMetadataBeforeCheckpoint, full),
+    (Mistake::ReadLostData, write_faults),
+    (Mistake::KeepHighKey, full),
+    (Mistake::NoSpaceAtOnce, full),
+    (Mistake::KeepUninitialized, groups),
+    (Mistake::KeepUnusedInodes, groups),
+    (Mistake::ForgetFlexibleGroup, groups),
 ];
 
 /// What the scenario says with the mistake, or `None` if it passes.
@@ -147,7 +206,20 @@ fn every_planted_mistake_is_found() {
 
 #[test]
 fn the_scenarios_pass_without_a_mistake() {
-    for scenario in [mix as Scenario, foreign, orphans, orphan_list, start_zero] {
+    for scenario in [
+        mix as Scenario,
+        foreign,
+        orphans,
+        orphan_list,
+        start_zero,
+        edges,
+        holes,
+        data_syncs,
+        rewriting,
+        full,
+        groups,
+        hidden,
+    ] {
         scenario().unwrap();
     }
 }

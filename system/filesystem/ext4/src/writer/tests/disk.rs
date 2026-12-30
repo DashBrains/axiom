@@ -175,8 +175,12 @@ pub(super) enum Note {
     /// The call that leads to this state of the model has started.
     Started(usize),
     Completed(usize),
-    /// A call promised that this state is durable.
-    Durable(usize),
+    /// A call promised that this state is durable, and all data up to another
+    /// one. A sync of data can leave new times behind.
+    Durable {
+        state: usize,
+        data: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -365,7 +369,8 @@ impl BlockWrite for Drive {
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DeviceError> {
         let disk = &mut *self.0.borrow_mut();
         let offset = usize::try_from(offset).unwrap();
-        assert!(offset.is_multiple_of(disk.block) && data.len() == disk.block);
+        assert!(offset.is_multiple_of(disk.block) && data.len().is_multiple_of(disk.block));
+        assert!((1..=32 * 1024).contains(&data.len()));
         disk.requests.writes += 1;
         let fault = disk.next_fault();
         if matches!(fault, Some(Fault::FailsAndLoses | Fault::SucceedsAndLoses)) {

@@ -115,7 +115,7 @@ fn fills(name: &str, capacity: usize) {
 
 /// Gives an empty file one byte in a hole, so that it can be shortened.
 fn grow_size(life: &mut Life, id: InodeId) {
-    life.set_size(id, 1);
+    life.grow(id, 1).unwrap();
 }
 
 #[test]

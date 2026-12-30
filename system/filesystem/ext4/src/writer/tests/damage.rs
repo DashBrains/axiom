@@ -13,6 +13,7 @@ use super::super::orphans::Usage;
 use super::super::space::{Contents, Freed};
 use super::super::superblock::Change;
 use super::super::volume::{Progress, Scope, Sync};
+use super::super::write::SetSize;
 use super::super::{Cause, OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
 use super::disk::{Drive, Fault, Image, span};
@@ -202,7 +203,7 @@ fn damages(image: &Image) -> Vec<Damage> {
 
 /// Everything but the journal, the superblock, and what the steps before the
 /// damage may change.
-fn outside(before: &Image, after: &Image, layout: &Layout) -> Vec<usize> {
+pub(super) fn outside(before: &Image, after: &Image, layout: &Layout) -> Vec<usize> {
     after
         .changes()
         .filter(|&(offset, bytes)| {
@@ -712,11 +713,35 @@ fn a_leaf_outside_the_range_of_its_node_is_refused() {
         let sum = crc(seed, &bytes[..end]);
         put32(bytes, end, sum);
     });
-    let mut life = Life::with_tree(image, walk(&whole).unwrap().tree, 118);
+    let mut life = Life::with_tree(image.clone(), walk(&whole).unwrap().tree, 118);
     life.open().unwrap();
     let id = life.unlink("three", Usage::InUse).unwrap();
     let damage = Corruption::Extent(node as u64);
     assert_eq!(life.release(id), Err(WriteError::Corrupted(damage)));
+
+    // A write into that node, and into its last leaf with the same damage.
+    let start = u64::from(le32(&upper, last)) * layout.block as u64;
+    let bytes = whole.bytes(node * layout.block, layout.block);
+    let leaf = le32(&bytes, 12 + (usize::from(le16(&bytes, 2)) - 1) * 12 + 4) as usize;
+    for (block, stream) in [(node, 119), (leaf, 120)] {
+        let mut image = whole.clone();
+        image.edit(span(block * layout.block, layout.block), |bytes| {
+            put32(bytes, 12, 0);
+            let end = 12 + usize::from(le16(bytes, 4)) * 12;
+            let sum = crc(seed, &bytes[..end]);
+            put32(bytes, end, sum);
+        });
+        let mut life = Life::damaged(&image, &walk(&whole).unwrap(), stream);
+        life.open().unwrap();
+        let id = life.planted("three");
+        let end = life.tree().nodes[&id.number.0].size;
+        let offset = if block == node { start } else { end - 1 };
+        let damage = Corruption::Extent(block as u64);
+        assert_eq!(
+            life.write(id, (offset, 10)),
+            Err(WriteError::Corrupted(damage))
+        );
+    }
 }
 
 /// An attribute block with a wrong count, with a wrong checksum, and a right one
@@ -901,7 +926,12 @@ fn only_a_file_without_a_name_is_released() {
     let handle = life.handle(named);
     let volume = life.volume.as_mut().unwrap();
     assert_eq!(volume.release(handle, bad), Err(WriteError::InvalidTime));
-    let error = volume.go_on_shortening(handle, bad);
+    let change = SetSize {
+        file: handle,
+        size: 0,
+        now: bad,
+    };
+    let error = volume.set_size(change);
     assert_eq!(error, Err(WriteError::InvalidTime));
     life.sync(Scope::All).unwrap();
     assert_eq!(life.go_on(named), Ok(Progress::More));

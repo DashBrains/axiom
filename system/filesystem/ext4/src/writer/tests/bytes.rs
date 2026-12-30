@@ -1,28 +1,52 @@
 //! Fields and checksums, written again for the tests.
 
-const TABLE: [u32; 256] = {
-    let mut table = [0; 256];
-    let mut index: u32 = 0;
+/// What each value of a byte adds to a checksum, with 0 to 7 bytes behind it.
+static TABLE: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
+    let mut index = 0;
+    let mut byte: u32 = 0;
     while index < 256 {
-        let mut value = index;
+        let mut value = byte;
         let mut bit = 0;
         while bit < 8 {
             value = (value >> 1) ^ if value & 1 == 0 { 0 } else { 0x82f6_3b78 };
             bit += 1;
         }
-        table[index as usize] = value;
+        tables[0][index] = value;
         index += 1;
+        byte += 1;
     }
-    table
+    let mut behind = 1;
+    while behind < 8 {
+        let mut index = 0;
+        while index < 256 {
+            let value: u32 = tables[behind - 1][index];
+            tables[behind][index] = (value >> 8) ^ tables[0][(value & 0xff) as usize];
+            index += 1;
+        }
+        behind += 1;
+    }
+    tables
 };
 
-#[expect(
-    clippy::cast_lossless,
-    reason = "a call for each byte takes most of the time of a debug build"
-)]
+/// Takes 8 bytes at a time, because checksums need most of the time of the
+/// tests.
 pub(super) fn crc(mut state: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        state = (state >> 8) ^ TABLE[((state ^ byte as u32) & 0xff) as usize];
+    let (words, rest) = bytes.as_chunks::<8>();
+    for word in words {
+        let [a, b, c, d] = state.to_le_bytes();
+        state = TABLE[7][usize::from(word[0] ^ a)]
+            ^ TABLE[6][usize::from(word[1] ^ b)]
+            ^ TABLE[5][usize::from(word[2] ^ c)]
+            ^ TABLE[4][usize::from(word[3] ^ d)]
+            ^ TABLE[3][usize::from(word[4])]
+            ^ TABLE[2][usize::from(word[5])]
+            ^ TABLE[1][usize::from(word[6])]
+            ^ TABLE[0][usize::from(word[7])];
+    }
+    for &byte in rest {
+        let [low, ..] = state.to_le_bytes();
+        state = (state >> 8) ^ TABLE[0][usize::from(low ^ byte)];
     }
 
     state

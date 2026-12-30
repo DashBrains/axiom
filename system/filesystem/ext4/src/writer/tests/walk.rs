@@ -11,6 +11,7 @@ use core::ops::Range;
 
 use super::bytes::{crc, le16, le32, split16};
 use super::disk::{Image, span};
+use super::history::{Key, visible};
 
 pub(super) const RECORD: usize = 256;
 const ROOT: u32 = 2;
@@ -38,6 +39,8 @@ pub(super) struct Layout {
     pub(super) inodes_per_group: u32,
     pub(super) groups: usize,
     pub(super) first_inode: u32,
+    /// The extra size of a new inode.
+    pub(super) new_extra: u16,
     pub(super) inode_tables: Vec<usize>,
     pub(super) seed: u32,
     pub(super) orphan_file: Option<u32>,
@@ -68,6 +71,7 @@ impl Layout {
             inodes_per_group: le32(&sb, 0x28),
             groups: (blocks - first).div_ceil(per_group),
             first_inode: le32(&sb, 0x54),
+            new_extra: le16(&sb, 0x15c).max(le16(&sb, 0x15e)).max(32),
             inode_tables: Vec::new(),
             seed,
             orphan_file: (le32(&sb, 0x5c) & 0x1000 != 0).then(|| le32(&sb, 0x280)),
@@ -244,6 +248,7 @@ impl ExtentReader<'_> {
         let bytes = node.bytes;
         ensure!(le16(bytes, 0) == 0xf30a, "extent magic");
         let count = usize::from(le16(bytes, 2));
+        ensure!(count <= usize::from(le16(bytes, 4)), "extent count");
         let depth = le16(bytes, 6);
         ensure!(node.depth.is_none_or(|want| want == depth), "extent depth");
         self.found.untidy |= count == 0 && (node.depth.is_some() || depth > 0);
@@ -251,6 +256,8 @@ impl ExtentReader<'_> {
         for (index, entry) in entries.iter().enumerate() {
             let logical = le32(entry, 0) as usize;
             self.found.untidy |= !node.keys.contains(&logical);
+            // The key in the parent is the first one of its child.
+            self.found.untidy |= node.depth.is_some() && index == 0 && logical != node.keys.start;
             if depth == 0 {
                 let raw = le16(entry, 4);
                 let unwritten = raw > 32768;
@@ -324,6 +331,50 @@ pub(super) struct Node {
     rest: u32,
 }
 
+impl Node {
+    /// The record of an inode, with its blocks and the checksum of its attributes.
+    pub(super) fn new(
+        record: &[u8],
+        (content, attributes): (Vec<(usize, Option<u32>)>, u32),
+    ) -> Self {
+        let mode = le16(record, 0);
+        let mut rest = record.to_vec();
+        for field in [0..0x14, 0x18..0x20, 0x6c..0x70, 0x78..0x7e, 0x82..0x90] {
+            rest[field].fill(0);
+        }
+        if le32(record, 0x20) & 0x80000 != 0 && [4, 8, 10].contains(&(mode >> 12)) {
+            rest[0x28..0x64].fill(0);
+        }
+
+        Self {
+            mode,
+            uid: split16(record, 0x02, 0x78),
+            gid: split16(record, 0x18, 0x7a),
+            accessed: time(record, 0x08, 0x8c),
+            changed: time(record, 0x0c, 0x84),
+            modified: time(record, 0x10, 0x88),
+            links: le16(record, 0x1a),
+            size: u64::from(le32(record, 4)) | u64::from(le32(record, 0x6c)) << 32,
+            content,
+            attributes,
+            rest: crc(0, &rest),
+        }
+    }
+
+    /// True if both are the same but for the bytes of their blocks.
+    pub(super) fn same_metadata(&self, other: &Self) -> bool {
+        let fields = |node: &Self| {
+            (
+                (node.mode, node.uid, node.gid, node.links, node.size),
+                [node.accessed, node.changed, node.modified],
+                [node.attributes, node.rest],
+            )
+        };
+
+        fields(self) == fields(other)
+    }
+}
+
 /// The names and files of a volume.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Tree {
@@ -339,6 +390,8 @@ pub(super) struct Walked {
     /// Blocks that an operation can change in place, apart from inode tables,
     /// descriptors, and the superblock.
     pub(super) metadata: BTreeSet<usize>,
+    /// The place of each written block of a file.
+    pub(super) places: BTreeMap<Key, usize>,
     /// The number of directories in each group.
     pub(super) directories: Vec<u32>,
     /// The recovery flag is set.
@@ -377,6 +430,7 @@ fn walk_with(image: &Image, state: State) -> Outcome<Walked> {
         directories: BTreeSet::new(),
         links: BTreeMap::new(),
         metadata: BTreeSet::new(),
+        places: BTreeMap::new(),
         attributes: BTreeMap::new(),
     };
     let in_use = walk.superblock()?;
@@ -394,6 +448,7 @@ fn walk_with(image: &Image, state: State) -> Outcome<Walked> {
         tree: walk.tree,
         owners: walk.owners,
         metadata: walk.metadata,
+        places: walk.places,
         in_use,
     })
 }
@@ -409,6 +464,7 @@ struct Walk<'a> {
     /// The names that lead to each inode.
     links: BTreeMap<u32, u16>,
     metadata: BTreeSet<usize>,
+    places: BTreeMap<Key, usize>,
     /// The number of inodes that use each attribute block.
     attributes: BTreeMap<usize, u32>,
 }
@@ -529,10 +585,17 @@ impl Walk<'_> {
             crc(seed, &plain) == split16(&record, 0x7c, 0x82),
             "inode {number} checksum"
         );
+        let extra = usize::from(le16(&record, 0x80));
+        ensure!(
+            extra.is_multiple_of(4) && 128 + extra <= RECORD,
+            "inode {number} has {extra} extra bytes"
+        );
 
         let kind = le16(&record, 0) >> 12;
         let flags = le32(&record, 0x20);
         let mut blocks = 0;
+        let size = u64::from(le32(&record, 4)) | u64::from(le32(&record, 0x6c)) << 32;
+        let size = usize::try_from(size).unwrap();
         let mut content = Vec::new();
         let mut runs = Vec::new();
         if flags & 0x80000 != 0 {
@@ -550,11 +613,25 @@ impl Walk<'_> {
                         self.metadata.insert(block);
                     }
                     blocks += 1;
+                    let place = logical + block - physical;
+                    // Other tools refuse a written block behind the end. If the
+                    // tree has no node, they accept one that starts exactly
+                    // there. The model knows of each.
+                    let start = place * layout.block;
+                    let accepted = start < size || start == size && extents.nodes.is_empty();
+                    ensure!(
+                        unwritten || accepted || !self.finished,
+                        "inode {number} has block {place} behind its end"
+                    );
+                    let shown = visible(start, size, layout.block);
                     let sum = (!unwritten).then(|| match number {
                         JOURNAL => 0,
-                        _ => self.image.crc(0, span(block * layout.block, layout.block)),
+                        _ => self.image.crc(0, span(block * layout.block, shown)),
                     });
-                    content.push((logical + block - physical, sum));
+                    if kind == 8 && !unwritten {
+                        self.places.insert((number, place), block);
+                    }
+                    content.push((place, sum));
                 }
             }
             runs = extents.runs;
@@ -640,26 +717,7 @@ impl Walk<'_> {
                     }
                 }
             }
-            let mut rest = record.clone();
-            for field in [0..0x14, 0x18..0x20, 0x6c..0x70, 0x78..0x7e, 0x82..0x90] {
-                rest[field].fill(0);
-            }
-            if le32(&record, 0x20) & 0x80000 != 0 && [4, 8, 10].contains(&(mode >> 12)) {
-                rest[0x28..0x64].fill(0);
-            }
-            let node = Node {
-                mode,
-                uid: split16(&record, 0x02, 0x78),
-                gid: split16(&record, 0x18, 0x7a),
-                accessed: time(&record, 0x08, 0x8c),
-                changed: time(&record, 0x0c, 0x84),
-                modified: time(&record, 0x10, 0x88),
-                links: le16(&record, 0x1a),
-                size: u64::from(le32(&record, 4)) | u64::from(le32(&record, 0x6c)) << 32,
-                content: content.blocks,
-                attributes: content.attributes,
-                rest: crc(0, &rest),
-            };
+            let node = Node::new(&record, (content.blocks, content.attributes));
             self.tree.nodes.insert(number, Rc::new(node));
         }
         for (number, node) in &self.tree.nodes {
@@ -775,6 +833,11 @@ impl Walk<'_> {
         let mut free = 0;
         for (index, owner) in self.owners[first..first + length].iter().enumerate() {
             free += u32::from(owner.is_none());
+            ensure!(
+                !uninitialized || matches!(owner, None | Some(FIXED)),
+                "a file has block {} in a group without a bitmap",
+                first + index
+            );
             let bit = bitmap[index / 8] & (1 << (index % 8)) != 0;
             ensure!(
                 uninitialized || bit == owner.is_some(),
@@ -823,12 +886,22 @@ impl Walk<'_> {
                 uninitialized || bit == used,
                 "inode {number} is marked as {bit}"
             );
+            ensure!(
+                !uninitialized || !used || number < layout.first_inode,
+                "inode {number} is in a group without a bitmap"
+            );
             ensure!(!used || index < count - unused, "inode {number} is unused");
         }
         if !uninitialized {
             ensure!(
                 crc(layout.seed, &bitmap[..count as usize / 8]) == split16(raw, 0x1a, 0x3a),
                 "inode bitmap {group} checksum"
+            );
+            ensure!(
+                bitmap[count as usize / 8..]
+                    .iter()
+                    .all(|&byte| byte == 0xff),
+                "the end of inode bitmap {group}"
             );
         }
         let stored = split16(raw, 0x0e, 0x2e);
