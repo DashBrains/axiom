@@ -61,8 +61,8 @@ milestone completes a release horizon.
 
 ## Regression checks
 
-Run `tools/ci.sh all` for each milestone. CI runs the same checks in three
-Ubuntu 24.04 jobs:
+Run `tools/ci.sh all` for each milestone. CI runs the same checks in
+Ubuntu 24.04 jobs, and a fourth job for the release cases:
 
 - `tools/ci.sh checks` runs the layout and rule 8 check, `cargo fmt --all --check`,
   `shellcheck tools/*.sh`, `cargo metadata --no-deps`, and `cargo deny check`.
@@ -78,10 +78,12 @@ Ubuntu 24.04 jobs:
   simulated block disk is smaller.
 - `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
   Cases have guest success and failure criteria and a host timeout.
+- `tools/ci.sh qemu-release` runs the same cases against release builds.
+  `tools/ci.sh all` leaves it out.
 
-Also run `tools/test-serial.sh --release` and repeat `tools/ci.sh all` in an
+Also run `tools/ci.sh qemu-release` and repeat `tools/ci.sh all` in an
 Ubuntu 24.04 container with the CI packages `qemu-system-x86`, `ovmf`,
-`qemu-system-arm`, and `qemu-efi-aarch64`. Also run the ARM64 release cases.
+`qemu-system-arm`, and `qemu-efi-aarch64`.
 On a Mac, exercise changed scripts through their normal entry points under
 bash 3.2 because CI covers Linux. Boot the normal image with
 `tools/run-qemu.sh`, drive the shell through stdin, and end with `reboot`.
@@ -172,7 +174,7 @@ the monitor log, last PPM and decoded grid under `target/`.
    `git tag -a vX.Y.Z -m "Axiom X.Y.Z"` and push it with
    `git push origin vX.Y.Z`.
 3. The tag triggers `.github/workflows/release.yml`. It checks the tag, version,
-   and notes, runs `tools/ci.sh all` and `tools/test-serial.sh --release`, and
+   and notes, runs `tools/ci.sh all` and `tools/ci.sh qemu-release`, and
    publishes the UEFI image, `SHA256SUMS`, `THIRD-PARTY-NOTICES.txt`, and
    `RUST-LIBRARY-NOTICES.html`. Check that the workflow completed and published
    all four assets. The shell banner prints the workspace version.

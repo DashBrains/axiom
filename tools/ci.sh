@@ -2,13 +2,14 @@
 # Run the checks that docs/DEVELOPMENT.md requires before declaring work
 # complete. CI runs this script; it runs the same way locally.
 #
-# Usage: tools/ci.sh [checks|miri|qemu|all]   (default: all)
+# Usage: tools/ci.sh [checks|miri|qemu|qemu-release|all]   (default: all)
 #   checks  source layout, formatting, shell scripts (shellcheck), workspace
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, and all of them at once), host unit
 #           tests, release image build, third-party notices (cargo-about)
 #   miri    the VirtIO drivers' host tests under Miri
 #   qemu    every QEMU test case (tools/test-serial.sh)
+#   qemu-release  the same cases against release builds; not part of `all`
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -129,17 +130,26 @@ run_qemu() {
     tools/test-serial.sh --arch aarch64 boot breakpoint panic
 }
 
+run_qemu_release() {
+    step "tools/test-serial.sh --release"
+    tools/test-serial.sh --release
+
+    step "tools/test-serial.sh --arch aarch64 --release boot breakpoint panic"
+    tools/test-serial.sh --arch aarch64 --release boot breakpoint panic
+}
+
 case "${1:-all}" in
     checks) run_checks ;;
     miri) run_miri ;;
     qemu) run_qemu ;;
+    qemu-release) run_qemu_release ;;
     all)
         run_checks
         run_miri
         run_qemu
         ;;
     *)
-        echo "usage: $0 [checks|miri|qemu|all]" >&2
+        echo "usage: $0 [checks|miri|qemu|qemu-release|all]" >&2
         exit 2
         ;;
 esac

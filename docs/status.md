@@ -2,11 +2,10 @@
 
 ## M38 x86-64 platform, part 2
 
-The x86-64 kernel copies ACPI tables from firmware RAM, permanently masks
+Complete. The x86-64 kernel copies ACPI tables from firmware RAM, permanently masks
 the legacy PIC, and routes COM1 through the I/O APIC. It calibrates the local
 APIC timer against the ACPI power-management timer or PIT channel 2 and
-keeps the nominal 100 Hz tick. Guest verification of the latest changes
-is blocked by the disk limit. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
+keeps the nominal 100 Hz tick. [x86-64 interrupt design](adr/0055-x86-64-interrupts-and-acpi.md)
 
 - `kernel/src/boot/`, `kernel/src/arch/x86_64/boot.rs`, and
   `kernel/src/memory/` own the ACPI root handoff, firmware memory
@@ -31,18 +30,32 @@ cutover, `apic`, `apic-pit`, `apic-no-reference`, `apic-no-acpi`,
 four pending vectors with one `nop` after `sti`. Ten temporary
 regressions each caused the guest to fail and were reverted.
 
-Before the latest changes, local `tools/ci.sh checks` and all 47 x86-64
-debug cases passed. The local release suite passed its first nine cases
-before the disk limit stopped it during the `apic` image build.
-Hosted CI for `3a001ec` passed checks, Miri, and all 47 x86-64 and three
-ARM64 debug cases on Ubuntu 24.04 with QEMU 8.2.2. [GitHub Actions run](https://github.com/DashBrains/axiom/actions/runs/52658666928)
+Hosted CI passed checks, Miri, and all 47 x86-64 and three ARM64 debug cases
+on Ubuntu 24.04 with QEMU 8.2.2.
+[GitHub Actions run](https://github.com/DashBrains/axiom/actions/runs/52661864467)
+The release cases run in the pull request's own CI. The interactive smoke test
+passed locally on the release image: files, name lookup, ping, HTTP and HTTPS
+downloads, refused connections, and exit.
 
-The latest changes passed formatting, layout and shell lint, plus 15
-calibration, four local APIC, and two UART host tests. The remaining release
-cases and guest verification of the latest changes are pending.
-Physical hardware has yet to verify that firmware memory
+The calibration code has 17 host tests, local APIC register validation has
+four, and the UART transmit policy has two. Eighteen deliberate faults in the
+calibration code each make a host test fail.
+
+Known limitations: no physical hardware has verified that firmware memory
 types make the controller pages uncacheable through the loader's physical
-alias. Message interrupts have not started.
+alias. Message interrupts (MSI and MSI-X) are the next step and have not
+started.
+
+## Release cases in CI
+
+Complete. `tools/ci.sh qemu-release` runs the x86-64 cases and the three ARM64
+cases against release builds. CI runs it as a fourth job next to `checks`,
+`miri`, and `qemu`, and the release workflow calls the same target. Before, only
+the release workflow and local runs covered the release builds.
+
+`.github/workflows/`, `tools/ci.sh`, and the documents that list the targets
+changed. ShellCheck and an unknown-target call of the script passed locally. The
+pull request's own CI run is the first run of the new job.
 
 ## 0.7.0 release
 
