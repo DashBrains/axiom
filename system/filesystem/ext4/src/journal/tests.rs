@@ -121,7 +121,22 @@ impl Disk {
     }
 
     fn log(&mut self, logical: usize) -> &mut [u8] {
-        self.block_mut(self.journal_start() + logical)
+        let first = self.inode(8) + 0x28;
+        let root = &self.bytes[first..first + 60];
+        assert_eq!(little16(root, 6), 0);
+        let physical = root[12..12 + 12 * usize::from(little16(root, 2))]
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .find_map(|entry| {
+                let start = little32(entry, 0) as usize;
+                let len = usize::from(little16(entry, 4));
+                (start..start + len)
+                    .contains(&logical)
+                    .then(|| little32(entry, 8) as usize + logical - start)
+            })
+            .unwrap();
+        self.block_mut(physical)
     }
 
     fn ours(&mut self, start: u32, sequence: u32) {
@@ -203,7 +218,20 @@ impl Disk {
     }
 
     fn reseal(&mut self, logical: usize, field: usize) {
-        seal(self.log(logical), field, crc(u32::MAX, [&UUID]));
+        let seed = crc(u32::MAX, [&self.log(0)[0x30..0x40]]);
+        seal(self.log(logical), field, seed);
+    }
+
+    fn seal_descriptor(&self, raw: &mut [u8], group: u32) {
+        raw[0x1e..0x20].fill(0);
+        let sum = crc(self.volume_seed(), [&group.to_le_bytes(), &raw[..64]]).to_le_bytes();
+        raw[0x1e..0x20].copy_from_slice(&sum[..2]);
+    }
+
+    fn sync_journal_backup(&mut self) {
+        let start = self.inode(8) + 0x28;
+        let root: [u8; 60] = self.bytes[start..start + 60].try_into().unwrap();
+        self.change_super(|sb| sb[0x10c..0x148].copy_from_slice(&root));
     }
 }
 
@@ -364,10 +392,7 @@ fn feature_masks_and_writable_inode_limits_are_checked() {
                 let flags = little32(sb, offset) & !bit;
                 put_le(sb, offset, flags);
             });
-            assert!(matches!(
-                prepare(&mut disk),
-                Err(Refusal::Unsupported | Refusal::Superblock(_))
-            ));
+            refuse(&mut disk, Refusal::Unsupported);
         }
     }
 
@@ -377,10 +402,7 @@ fn feature_masks_and_writable_inode_limits_are_checked() {
             let flags = little32(sb, offset) | mask;
             put_le(sb, offset, flags);
         });
-        assert!(matches!(
-            prepare(&mut disk),
-            Err(Refusal::Unsupported | Refusal::Superblock(_))
-        ));
+        refuse(&mut disk, Refusal::Unsupported);
     }
 
     let mut disk = Disk::fixture(NOBLE);
@@ -388,19 +410,19 @@ fn feature_masks_and_writable_inode_limits_are_checked() {
     refuse(&mut disk, Refusal::Unsupported);
     let mut disk = Disk::fixture(NOBLE);
     disk.change_super(|sb| sb[0x15e..0x160].copy_from_slice(&129_u16.to_le_bytes()));
-    refuse(&mut disk, Refusal::Corrupted);
+    refuse(&mut disk, Refusal::Unsupported);
 }
 
 #[test]
 fn journal_header_checks_fields_and_mark_halves() {
     for (offset, value, expected) in [
         (0, 0, Refusal::Header),
-        (4, 3, Refusal::Header),
-        (0x0c, 1024, Refusal::Header),
-        (0x10, 1023, Refusal::Header),
-        (0x10, 1025, Refusal::Header),
-        (0x14, 2, Refusal::Header),
-        (0x1c, 1024, Refusal::Header),
+        (4, 3, Refusal::Unsupported),
+        (0x0c, 1024, Refusal::Unsupported),
+        (0x10, 1023, Refusal::Unsupported),
+        (0x10, 1025, Refusal::Unsupported),
+        (0x14, 2, Refusal::Unsupported),
+        (0x1c, 2, Refusal::Header),
         (0x20, 1, Refusal::HasErrors),
         (0x24, 1, Refusal::Unsupported),
         (0x28, 0x32, Refusal::Unsupported),
@@ -413,12 +435,23 @@ fn journal_header_checks_fields_and_mark_halves() {
         refuse(&mut disk, expected);
     }
 
-    for (offset, value) in [(0x50, 1), (0xfc, 0)] {
-        let mut disk = Disk::fixture(NOBLE);
-        disk.dirty();
-        disk.log(0)[offset] ^= value | 1;
-        refuse(&mut disk, Refusal::Header);
-    }
+    let mut disk = Disk::fixture(NOBLE);
+    disk.dirty();
+    disk.log(0)[0x50] = 1;
+    disk.mark();
+    refuse(&mut disk, Refusal::Unsupported);
+    disk.log(0)[0xfc] ^= 1;
+    refuse(&mut disk, Refusal::Header);
+
+    let mut disk = Disk::fixture(NOBLE);
+    put_be(disk.log(0), 0x1c, 1024);
+    refuse(&mut disk, Refusal::Header);
+
+    let mut disk = Disk::fixture(NOBLE);
+    disk.ours(0, SEQUENCE);
+    put_be(disk.log(0), 0x28, 2);
+    disk.mark();
+    refuse(&mut disk, Refusal::Header);
 
     for offset in [0xf4, 0xf8] {
         let mut disk = Disk::fixture(NOBLE);
@@ -450,21 +483,18 @@ fn checks_journal_inode_and_its_backup_before_scanning() {
     for offset in [0xe0, 0xe4] {
         let mut disk = Disk::fixture(NOBLE);
         disk.change_super(|sb| put_le(sb, offset, 7));
-        refuse(&mut disk, Refusal::Corrupted);
+        refuse(&mut disk, Refusal::Unsupported);
     }
 
     for (offset, value) in [
         (0x28, 0),
-        (0x28 + 12, 1),
         (0x28 + 20, 1),
         (0x28 + 20, 20),
         (0x28 + 20, u32::MAX),
     ] {
         let mut disk = Disk::fixture(NOBLE);
         disk.change_inode(8, |inode| put_le(inode, offset, value));
-        let inode = disk.inode(8);
-        let root: [u8; 60] = disk.bytes[inode + 0x28..inode + 0x64].try_into().unwrap();
-        disk.change_super(|sb| sb[0x10c..0x148].copy_from_slice(&root));
+        disk.sync_journal_backup();
         refuse(&mut disk, Refusal::Metadata(Corruption::Inode(8)));
     }
 
@@ -575,7 +605,8 @@ fn refuses_an_image_that_changes_journal_inode_or_table_address() {
 
     let desc = disk.descriptor() / disk.block_size;
     let mut image = disk.block(desc).to_vec();
-    image[8] ^= 1;
+    put_le(&mut image, 8, 2500);
+    disk.seal_descriptor(&mut image, 0);
     disk.tx((1, SEQUENCE), &[(desc as u64, &image)]);
     refuse(
         &mut disk,
@@ -852,16 +883,22 @@ fn recovery_keeps_up_to_256_distinct_images_and_checks_every_tag() {
 }
 
 #[test]
-fn torn_orphan_file_superblocks_require_paired_feature_flags() {
-    let mut disk = Disk::fixture(RESOLUTE);
-    disk.dirty();
-    let mut image = disk.block(0).to_vec();
-    let flags = little32(&image, SUPER + 0x64) & !0x10000;
-    put_le(&mut image, SUPER + 0x64, flags);
-    fix_super(&mut image[SUPER..SUPER + 1024]);
-    disk.sb_mut()[0x3fc] ^= 1;
-    disk.tx((1, SEQUENCE), &[(0, &image)]);
-    refuse(&mut disk, Refusal::Corrupted);
+fn orphan_file_superblocks_require_paired_feature_flags() {
+    for torn in [false, true] {
+        for (field, mask) in [(0x60, 4), (0x64, 0x10000)] {
+            let mut disk = Disk::fixture(RESOLUTE);
+            disk.dirty();
+            let mut image = disk.block(0).to_vec();
+            let flags = little32(&image, SUPER + field) & !mask;
+            put_le(&mut image, SUPER + field, flags);
+            fix_super(&mut image[SUPER..SUPER + 1024]);
+            if torn {
+                disk.sb_mut()[0x3fc] ^= 1;
+            }
+            disk.tx((1, SEQUENCE), &[(0, &image)]);
+            refuse(&mut disk, Refusal::Corrupted);
+        }
+    }
 }
 
 #[test]
@@ -886,7 +923,7 @@ fn the_last_log_block_can_commit_but_a_descriptor_cannot_wrap() {
     let tail = descriptor.len() - 4;
     seal(&mut descriptor, tail, crc(u32::MAX, [&UUID]));
     disk.log(next - 1).copy_from_slice(&descriptor);
-    refuse(&mut disk, Refusal::Log);
+    refuse(&mut disk, Refusal::NeedsRecovery);
 }
 
 #[test]
@@ -920,4 +957,454 @@ fn torn_flag_transaction_selects_what_follows_repair() {
             refuse(&mut disk, Refusal::Corrupted);
         }
     }
+}
+
+#[test]
+fn replays_debugfs_transaction_after_adding_ownership() {
+    let mut disk = Disk::fixture(FOREIGN_V3);
+    put_be(disk.log(0), 0xf4, WORD);
+    disk.mark();
+    assert_eq!(&disk.log(3)[4..8], &2_u32.to_be_bytes());
+    put_be(disk.log(3), 0x2c, WORD);
+    disk.reseal(3, 0x10);
+
+    let plan = prepare(&mut disk).unwrap();
+    assert_eq!(plan.state, State::Ours);
+    assert_eq!(plan.images.len(), 1);
+    assert_eq!(plan.images[0].block, 1618);
+    let mut expected = vec![0; 1024];
+    let text = b"updated by debugfs journal\n";
+    expected[..text.len()].copy_from_slice(text);
+    assert_eq!(plan.images[0].bytes, expected);
+}
+
+#[test]
+fn errors_follow_identity_profile_and_header_validation() {
+    for (field, value, failure) in [
+        (
+            0x14,
+            1,
+            Refusal::Superblock(SuperblockField::FirstDataBlock.into()),
+        ),
+        (0x5c, 0x200, Refusal::Unsupported),
+    ] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.change_super(|sb| {
+            sb[0x3a] = 2;
+            let word = little32(sb, field) | value;
+            put_le(sb, field, word);
+        });
+        refuse(&mut disk, failure);
+    }
+
+    let mut disk = Disk::fixture(NOBLE);
+    disk.change_super(|sb| {
+        let word = little32(sb, 0x5c) | 0x200;
+        put_le(sb, 0x5c, word);
+    });
+    disk.sb_mut()[0x3fc] ^= 1;
+    refuse(
+        &mut disk,
+        Refusal::Superblock(SuperblockField::Checksum.into()),
+    );
+
+    for (at, value, reseal) in [(0, 0, true), (4, 1, true), (0xfc, 0, false)] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.dirty();
+        put_be(disk.log(0), 0x20, 1);
+        put_be(disk.log(0), at, value);
+        if reseal {
+            disk.mark();
+        }
+        refuse(&mut disk, Refusal::Header);
+    }
+
+    let mut disk = Disk::fixture(NOBLE);
+    disk.dirty();
+    put_be(disk.log(0), 0x20, 1);
+    put_be(disk.log(0), 0x14, 2);
+    disk.mark();
+    refuse(&mut disk, Refusal::HasErrors);
+}
+
+#[test]
+fn foreign_journal_and_orphan_fields_rule_out_a_clean_mount() {
+    for (field, value) in [(0x64, 0x10000), (0xe8, 20), (0, 1)] {
+        let mut disk = Disk::fixture(RESOLUTE);
+        if field == 0 {
+            put_be(disk.log(0), 0x1c, value);
+        } else {
+            disk.change_super(|sb| {
+                let word = little32(sb, field) | value;
+                put_le(sb, field, word);
+            });
+        }
+        refuse(&mut disk, Refusal::NeedsRecovery);
+    }
+}
+
+#[test]
+fn owned_tag_rules_apply_only_after_a_valid_own_commit() {
+    for (flag_offset, flags, narrow, escape) in [
+        (16, 2, false, 0), // First tag must supply the UUID field.
+        (48, 8, false, 0), // Next tag must omit it.
+        (16, 0, true, 0),  // The narrow format requires a zero high word.
+        (16, 0, false, 1), // A payload with the magic must be escaped.
+        (16, 1, false, 2), // An escaped payload must begin with zero.
+    ] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.dirty();
+        let data = vec![5; disk.block_size];
+        disk.tx((1, SEQUENCE), &[(4000, &data), (4001, &data)]);
+        if narrow {
+            put_be(disk.log(0), 0x28, 0x10);
+            disk.mark();
+            put_be(disk.log(1), 20, 1);
+        }
+        put_be(disk.log(1), flag_offset, flags);
+        if escape != 0 {
+            put_be(disk.log(2), 0, if escape == 1 { MAGIC } else { 5 });
+            let sum = crc(
+                crc(u32::MAX, [&UUID]),
+                [&SEQUENCE.to_be_bytes(), disk.log(2)],
+            );
+            put_be(disk.log(1), 24, sum);
+        }
+        if flag_offset == 16 && flags == 2 {
+            let second: [u8; 16] = disk.log(1)[44..60].try_into().unwrap();
+            disk.log(1)[28..44].copy_from_slice(&second);
+        }
+        disk.reseal(1, 4092);
+        refuse(&mut disk, Refusal::Log);
+
+        if escape == 0 {
+            disk.log(4)[0] = 0;
+            refuse(&mut disk, Refusal::NeedsRecovery);
+        }
+    }
+}
+
+#[test]
+fn an_unterminated_descriptor_requires_foreign_recovery() {
+    let mut disk = Disk::fixture(NOBLE);
+    disk.dirty();
+    record(disk.log(1), 1, SEQUENCE);
+    disk.reseal(1, 4092);
+    refuse(&mut disk, Refusal::NeedsRecovery);
+}
+
+#[test]
+fn owned_commit_has_at_least_one_image_and_at_most_three_descriptors() {
+    for descriptors in [0, 4] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.dirty();
+        let data = vec![5; disk.block_size];
+        let mut at = 1;
+        for _ in 0..descriptors {
+            at = disk.tx((at, SEQUENCE), &[(4000, &data)]) - 1;
+        }
+        if descriptors == 0 {
+            disk.tx((at, SEQUENCE), &[]);
+        }
+        refuse(&mut disk, Refusal::Log);
+    }
+}
+
+#[test]
+fn only_the_superblock_can_be_replayed_when_start_is_zero() {
+    let mut disk = Disk::fixture(NOBLE);
+    disk.dirty();
+    disk.ours(0, SEQUENCE);
+    let superblock = disk.block(0).to_vec();
+    let data = vec![7; disk.block_size];
+    disk.sb_mut()[0x3fc] ^= 1;
+    disk.tx((1, SEQUENCE - 1), &[(0, &superblock), (4000, &data)]);
+    refuse(&mut disk, Refusal::Log);
+}
+
+#[test]
+fn replayed_superblock_requires_a_checksum_and_usable_state() {
+    for (fixture, torn, at, value, expected) in [
+        (NOBLE, false, 0x3fc, 1, Refusal::Corrupted),
+        (NOBLE, false, 0x3a, 4, Refusal::NeedsRecovery),
+        (RESOLUTE, false, 0xe8, 1, Refusal::Corrupted),
+        (NOBLE, true, 0x3a, 1, Refusal::Corrupted),
+        (NOBLE, true, 0xe8, 1, Refusal::Corrupted),
+    ] {
+        let mut disk = Disk::fixture(fixture);
+        if torn {
+            disk.ours(0, SEQUENCE);
+        } else {
+            disk.dirty();
+        }
+        let mut image = disk.block(0).to_vec();
+        image[SUPER + at] ^= value;
+        if at != 0x3fc {
+            fix_super(&mut image[SUPER..SUPER + 1024]);
+        }
+        let sequence = if torn {
+            disk.sb_mut()[0x3fc] ^= 1;
+            SEQUENCE - 1
+        } else {
+            SEQUENCE
+        };
+        disk.tx((1, sequence), &[(0, &image)]);
+        refuse(&mut disk, expected);
+    }
+}
+
+#[test]
+fn each_protected_superblock_field_is_checked_with_a_valid_checksum() {
+    let mut disk = Disk::fixture(RESOLUTE);
+    disk.dirty();
+    move_orphan(&mut disk, 13, 3300);
+    disk.change_super(|sb| put_le(sb, 0x280, 12));
+    for field in [
+        0x00, 0x14, 0x2c, 0x38, 0x40, 0x48, 0x5c, 0x60, 0x64, 0x68, 0xce, 0xfd, 0x10c, 0x15c,
+        0x174, 0x270, 0x280,
+    ] {
+        let mut image = disk.block(0).to_vec();
+        image[SUPER + field] ^= 1;
+        fix_super(&mut image[SUPER..SUPER + 1024]);
+        disk.tx((1, SEQUENCE), &[(0, &image)]);
+        refuse(&mut disk, Refusal::Corrupted);
+    }
+}
+
+#[test]
+fn replayed_descriptor_cannot_hide_the_journal_inode() {
+    for (offset, value) in [(0x12, 1), (0x1c, 4096)] {
+        let mut disk = Disk::fixture(NOBLE);
+        disk.dirty();
+        let desc = disk.descriptor() / disk.block_size;
+        let mut image = disk.block(desc).to_vec();
+        image[offset..offset + 2].copy_from_slice(&u16::try_from(value).unwrap().to_le_bytes());
+        disk.seal_descriptor(&mut image, 0);
+        disk.tx((1, SEQUENCE), &[(desc as u64, &image)]);
+        refuse(
+            &mut disk,
+            Refusal::Metadata(Corruption::Descriptor(desc as u64)),
+        );
+    }
+}
+
+#[test]
+fn unsupported_volume_layouts_have_valid_metadata_checksums() {
+    for (fixture, at, mask) in [(NOBLE, 0x64, 0x100), (NOBLE, 0x174, 0), (INDEX, 0x174, 0)] {
+        let mut disk = Disk::fixture(fixture);
+        disk.change_super(|sb| {
+            if at == 0x174 {
+                sb[at] = 0;
+            } else {
+                let value = little32(sb, at) | mask;
+                put_le(sb, at, value);
+            }
+        });
+        if at == 0x174 && fixture == NOBLE {
+            disk.change_super(|sb| {
+                sb[0x58..0x5a].copy_from_slice(&128_u16.to_le_bytes());
+                sb[0x15c..0x160].fill(0);
+            });
+        }
+        refuse(&mut disk, Refusal::Unsupported);
+    }
+}
+
+fn move_orphan(disk: &mut Disk, number: u32, block: usize) {
+    let original = little32(disk.sb(), 0x280);
+    let old = disk.inode(original);
+    let new = disk.inode(number);
+    disk.bytes.copy_within(old..old + 256, new);
+    disk.change_inode(number, |inode| {
+        put_le(inode, 4, 4096);
+        put_le(inode, 0x28 + 16, 1);
+        put_le(inode, 0x28 + 20, u32::try_from(block).unwrap());
+    });
+    disk.change_super(|sb| put_le(sb, 0x280, number));
+    let generation = little32(&disk.bytes, new + 0x64);
+    let seed = crc(
+        disk.volume_seed(),
+        [&number.to_le_bytes(), &generation.to_le_bytes()],
+    );
+    let payload = disk.block_mut(block);
+    // Preserve any bitmap bits in this block. The tail is outside them.
+    put_le(payload, 4088, 0x0b10_ca04);
+    let sum = crc(seed, [&(block as u64).to_le_bytes(), &payload[..4088]]);
+    put_le(payload, 4092, sum);
+}
+
+#[test]
+fn orphan_inode_requires_a_visible_allocated_number() {
+    let mut disk = Disk::fixture(RESOLUTE);
+    move_orphan(&mut disk, 10, 3300);
+    refuse(&mut disk, Refusal::Metadata(Corruption::Inode(10)));
+
+    let mut disk = Disk::fixture(RESOLUTE);
+    let number = little32(disk.sb(), 0x280);
+    let desc = disk.descriptor();
+    let bitmap = little32(&disk.bytes, desc + 4) as usize;
+    let index = (number - 1) as usize;
+    disk.block_mut(bitmap)[index / 8] &= !(1 << (index % 8));
+    let used = little32(disk.sb(), 0x28) as usize / 8;
+    let sum = crc(disk.volume_seed(), [&disk.block(bitmap)[..used]]).to_le_bytes();
+    let desc_block = desc / disk.block_size;
+    let mut data = disk.block(desc_block).to_vec();
+    data[0x1a..0x1c].copy_from_slice(&sum[..2]);
+    data[0x3a..0x3c].copy_from_slice(&sum[2..]);
+    disk.seal_descriptor(&mut data, 0);
+    disk.block_mut(desc_block).copy_from_slice(&data);
+    refuse(&mut disk, Refusal::Metadata(Corruption::Inode(number)));
+}
+
+#[test]
+fn orphan_magic_and_protected_locations_are_checked_independently() {
+    for (source, expected) in [
+        (0, Refusal::Corrupted),
+        (1, Refusal::Metadata(Corruption::Descriptor(1))),
+        (2, Refusal::Metadata(Corruption::Descriptor(1))),
+        (3, Refusal::Metadata(Corruption::Descriptor(1))),
+        (4, Refusal::Metadata(Corruption::Inode(12))),
+    ] {
+        let mut disk = Disk::fixture(RESOLUTE);
+        let desc = disk.descriptor();
+        let number = little32(disk.sb(), 0x280);
+        let physical = match source {
+            0 => disk.journal_start() + 4,
+            1 => little32(&disk.bytes, desc) as usize,
+            2 => little32(&disk.bytes, desc + 4) as usize,
+            3 => little32(&disk.bytes, desc + 8) as usize + 10,
+            _ => 3300,
+        };
+        move_orphan(&mut disk, number, physical);
+        if source == 4 {
+            disk.block_mut(physical)[4088] ^= 1;
+        }
+        refuse(&mut disk, expected);
+    }
+}
+
+#[test]
+fn replayed_group_metadata_cannot_overlap_the_journal() {
+    for (fixture, group, field) in [(NOBLE, 0, 0), (NOBLE, 0, 4), (INDEX, 1, 8)] {
+        let mut disk = Disk::fixture(fixture);
+        disk.dirty();
+        let desc = disk.descriptor() / disk.block_size;
+        let mut image = disk.block(desc).to_vec();
+        let start = group as usize * 64;
+        let row = &mut image[start..start + 64];
+        let journal = u32::try_from(disk.journal_start()).unwrap();
+        put_le(row, field, journal);
+        disk.seal_descriptor(row, group);
+        disk.tx((1, SEQUENCE), &[(desc as u64, &image)]);
+        refuse(
+            &mut disk,
+            Refusal::Metadata(Corruption::Descriptor(desc as u64)),
+        );
+    }
+}
+
+#[test]
+fn journal_requires_written_extents_covering_its_full_size() {
+    for (offset, value) in [(4, 1025 * 1024), (0x38, 1024 + 32768), (0x20, 0)] {
+        let mut disk = Disk::fixture(INDEX);
+        disk.change_inode(8, |inode| put_le(inode, offset, value));
+        disk.sync_journal_backup();
+        refuse(&mut disk, Refusal::Unsupported);
+    }
+}
+
+#[test]
+fn journal_extent_count_is_bounded_even_for_a_valid_external_leaf() {
+    for entries in [64_u16, 65] {
+        let mut disk = Disk::fixture(INDEX);
+        let first = u32::try_from(disk.journal_start()).unwrap();
+        let leaf = 6000;
+        disk.change_inode(8, |inode| {
+            let root = &mut inode[0x28..0x64];
+            root[6..8].copy_from_slice(&1_u16.to_le_bytes());
+            root[12..].fill(0);
+            put_le(root, 16, leaf);
+        });
+        disk.sync_journal_backup();
+        let seed = crc(disk.volume_seed(), [&8_u32.to_le_bytes(), &[0; 4]]);
+        let block = disk.block_mut(leaf as usize);
+        block[..2].copy_from_slice(&0xf30a_u16.to_le_bytes());
+        block[2..4].copy_from_slice(&entries.to_le_bytes());
+        block[4..6].copy_from_slice(&entries.to_le_bytes());
+        for entry in 0..entries {
+            let start = 12 + usize::from(entry) * 12;
+            let length = if entry + 1 == entries {
+                1024 - entry
+            } else {
+                1
+            };
+            put_le(block, start, u32::from(entry));
+            put_le(block, start + 4, u32::from(length));
+            put_le(block, start + 8, first + u32::from(entry));
+        }
+        let tail = 12 + usize::from(entries) * 12;
+        let sum = crc(seed, [&block[..tail]]);
+        put_le(block, tail, sum);
+
+        if entries == 64 {
+            assert_eq!(
+                prepare(&mut disk).unwrap().state,
+                State::Clean { owned: false }
+            );
+        } else {
+            refuse(&mut disk, Refusal::Unsupported);
+        }
+    }
+}
+
+#[test]
+fn each_group_metadata_address_fits_its_flexible_group() {
+    let mut disk = Disk::fixture(INDEX);
+    disk.change_super(|sb| {
+        sb[0x174] = 0;
+        put_le(sb, 0, 8192);
+        put_le(sb, 4, 32769);
+    });
+    let sb = Superblock(disk.sb().try_into().unwrap())
+        .inspect(32769 * 1024)
+        .unwrap();
+    let groups = Groups {
+        sb: &sb,
+        per_flex: 1,
+    };
+    let desc = disk.descriptor() / disk.block_size;
+    for (group, field, address) in [
+        (1, 0, 7500),
+        (1, 4, 7500),
+        (1, 8, 7500),
+        (1, 8, 16000),
+        (2, 8, 16000),
+    ] {
+        let mut image = disk.block(desc).to_vec();
+        let start = group as usize * 64;
+        let row = &mut image[start..start + 64];
+        let inside = if group == 1 { 9600 } else { 17000 };
+        put_le(row, 0, inside);
+        put_le(row, 4, inside + 1);
+        put_le(row, 8, inside + 400);
+        put_le(row, field, address);
+        disk.seal_descriptor(row, group);
+        assert!(matches!(
+            groups.descriptor_at(group, &image),
+            Err(Refusal::Unsupported)
+        ));
+    }
+}
+
+#[test]
+fn a_torn_one_kib_superblock_is_recovered_from_block_one() {
+    let mut disk = Disk::fixture(INDEX);
+    disk.ours(0, SEQUENCE);
+    let image = disk.block(1).to_vec();
+    disk.sb_mut()[0x3fc] ^= 1;
+    disk.tx((1, SEQUENCE - 1), &[(1, &image)]);
+    let plan = prepare(&mut disk).unwrap();
+    assert_eq!(plan.state, State::RepairThenMount);
+    assert_eq!(plan.images[0].block, 1);
+    assert_eq!(plan.images[0].bytes, image);
 }

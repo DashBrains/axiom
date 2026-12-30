@@ -8,10 +8,10 @@ use crate::{BlockRead, Corruption};
 
 use super::locations::{
     ExtentFile, GroupDescriptor, Groups, InodeRecord, Locations, descriptor_block, inode_record,
-    read_inode,
+    inode_visible, read_inode,
 };
 use super::scan::Overlay;
-use super::{Refusal, SuperblockState, read_block};
+use super::{JOURNAL_INODE, Refusal, SuperblockState, read_block};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum RecoveryFlags {
@@ -87,7 +87,7 @@ impl Protected<'_> {
             return Err(Refusal::NeedsRecovery);
         }
         if !image.checksum_matches()
-            || (torn && has_orphan_file && orphan_present != needs_recovery)
+            || (has_orphan_file && orphan_present != needs_recovery)
             || (has_orphan_file && image.le32::<0xe8>() != 0)
         {
             return Err(Refusal::Corrupted);
@@ -119,6 +119,9 @@ impl Protected<'_> {
             }
             let descriptor = self.groups.descriptor_at(group, block)?;
             descriptor.check_counts(group, geo)?;
+            if group == 0 && !inode_visible(&descriptor.descriptor, geo, JOURNAL_INODE - 1) {
+                return Err(Refusal::Metadata(Corruption::Descriptor(physical)));
+            }
             outside_descriptor(self.locations, geo, &descriptor)?;
             if let Some(orphan) = &orphan {
                 outside_descriptor(orphan, geo, &descriptor)?;
@@ -212,6 +215,7 @@ fn orphan_file(
             inode: &inode,
             max_runs: 512,
             max_blocks: 512,
+            outside_profile: invalid,
         },
     )?;
     let seed = inode.seed.ok_or(invalid)?;

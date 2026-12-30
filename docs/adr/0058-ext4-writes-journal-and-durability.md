@@ -123,8 +123,10 @@ and error value are 0. It is *ours* if the mark in the header is right.
 - One that is not clean but ours is recovered if the recovery flag is set or the superblock is torn,
   else `Corrupted`.
 - One that is neither gives `NeedsRecovery`, and nothing is written.
-- State bit `0x2` or an error value in the header gives `HasErrors`, before all others. State bit `0x4`
-  gives `NeedsRecovery`, also if the mark is right. Axiom never sets it.
+- Check the superblock's identity, geometry, and writable profile before state bit `0x2`.
+  In the journal header, check the magic, block type, and any checksum before its error value.
+  State bit `0x2` or a header error gives `HasErrors` before classifying the volume.
+  State bit `0x4` gives `NeedsRecovery`, also if the mark is right. Axiom never sets it.
 
 The text of `NeedsRecovery` is: "This ext4 volume has unfinished changes from another system. Mount and
 unmount it there, or run e2fsck, and try again." The read-only mount keeps the rules of ADR 0056.
@@ -310,8 +312,8 @@ place of the inode table. So a torn write cannot hide the log.
 | Step | Rule |
 | --- | --- |
 | 1. Check the journal | The conditions above, and the mark. Inode 8 has a right checksum. Its extents lie inside the volume, outside fixed metadata, and do not overlap. The first 15 words of `s_jnl_blocks` equal its extent root. |
-| 2. Scan | From block 1 with number S, never round the end, up to the first block without the magic, the number, or a right descriptor or commit checksum. Only transactions with a commit block count. One without Axiom's word is `NeedsRecovery`. A revoke record with a right checksum is `Corrupted`. |
-| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, and the blocks of the orphan file are checked **as they will be after the replay**. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
+| 2. Scan | From block 1 with number S, never round the end, up to the first block without the magic, the number, or a right descriptor or commit checksum. Only transactions with a commit block count. One without Axiom's word is `NeedsRecovery`. A descriptor that runs past the log or has malformed tags without a verified Axiom commit also gives `NeedsRecovery`. A revoke record with a right checksum is `Corrupted`. |
+| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, and the blocks of the orphan file are checked **as they will be after the replay**. The group descriptor must still show inode 8 in its initialized, used part. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
 | 4. Write | The last image of each block, with the magic put back where it was escaped. Flush. |
 | 5. Empty the log | Header with a new UUID, start 1, and a number two above the last transaction, or one above S if there was none. Flush. |
 | 6. Totals | Blocks read before step 4 leave the cache. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |

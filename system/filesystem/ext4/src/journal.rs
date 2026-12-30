@@ -12,9 +12,9 @@ use core::fmt;
 use crate::disk_bytes::Bytes;
 use crate::features::{FLEX_BG, NEEDS_RECOVERY, ORPHAN_PRESENT, writable};
 use crate::superblock::{CheckedSuperblock, FIRST_READ_BYTES, Superblock};
-use crate::{BlockRead, Corruption, MountError};
+use crate::{BlockRead, Corruption, MountError, SuperblockField};
 
-use self::format::{Header, be32};
+use self::format::Header;
 use self::locations::{
     ExtentFile, Groups, InodeRecord, Locations, descriptor_block, inode_record, read_inode,
 };
@@ -91,22 +91,33 @@ fn prepare(device: &mut impl BlockRead) -> Result<CheckedImages, Refusal> {
     if device_size < FIRST_READ_BYTES as u64 {
         return Err(Refusal::Superblock(MountError::TooSmall));
     }
-    let mut first = [0; FIRST_READ_BYTES];
-    device.read(0, &mut first).map_err(|_| Refusal::Device)?;
-    let home = Superblock::from_first_read(&first).map_err(Refusal::Superblock)?;
-    let features = home.identify().map_err(Refusal::Superblock)?;
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(3 * FIRST_READ_BYTES)?;
+    scratch.resize(3 * FIRST_READ_BYTES, 0);
+    let (first, scratch) = scratch.split_at_mut(FIRST_READ_BYTES);
+    let (page, record) = scratch.split_at_mut(FIRST_READ_BYTES);
+
+    device.read(0, first).map_err(|_| Refusal::Device)?;
+    let home = Superblock::from_first_read(first).map_err(Refusal::Superblock)?;
+    let features = home.identify().map_err(volume_refusal)?;
+    let checksum = if home.checksum_matches() {
+        SuperblockState::Whole
+    } else {
+        SuperblockState::Torn
+    };
+    let sb = home
+        .check_geometry(features, device_size)
+        .map_err(|cause| profile_failure(volume_refusal(cause), features, checksum))?;
+    let groups = Groups {
+        sb: &sb,
+        per_flex: check_profile(&home, &sb)
+            .map_err(|cause| profile_failure(cause, features, checksum))?,
+    };
     if home.le16::<0x3a>() & 2 != 0 {
         return Err(Refusal::HasErrors);
     }
-    let sb = home
-        .check_geometry(features, device_size)
-        .map_err(Refusal::Superblock)?;
-    let groups = Groups {
-        sb: &sb,
-        per_flex: check_profile(&home, &sb)?,
-    };
+
     let geo = &sb.geometry;
-    let mut page = [0; FIRST_READ_BYTES];
     let block = page
         .get_mut(..geo.block_bytes())
         .ok_or(Refusal::Corrupted)?;
@@ -123,7 +134,6 @@ fn prepare(device: &mut impl BlockRead) -> Result<CheckedImages, Refusal> {
         },
         block,
     )?;
-    let mut record = [0; FIRST_READ_BYTES];
     let home_inode = record
         .get_mut(..usize::from(geo.inode_size))
         .ok_or(Refusal::Corrupted)?;
@@ -138,24 +148,17 @@ fn prepare(device: &mut impl BlockRead) -> Result<CheckedImages, Refusal> {
             inode: &inode,
             max_runs: 64,
             max_blocks: crate::extent::LOGICAL_END,
+            outside_profile: Refusal::Unsupported,
         },
     )?;
     verify::outside_descriptor(&locations, geo, &group)?;
     let header_block = locations.physical(0).ok_or(Refusal::Header)?;
     read_block(device, header_block, block)?;
 
-    if be32(block, 0x20).is_some_and(|error| error != 0) {
-        return Err(Refusal::HasErrors);
-    }
+    let header = Header::parse(block, &home, locations.blocks())?;
     if home.le16::<0x3a>() & 4 != 0 {
         return Err(Refusal::NeedsRecovery);
     }
-    let header = Header::parse(block, &home, locations.blocks())?;
-    let checksum = if home.checksum_matches() {
-        SuperblockState::Whole
-    } else {
-        SuperblockState::Torn
-    };
     let state = classify(&home, &header, checksum)?;
     let protected = verify::Protected {
         groups,
@@ -227,17 +230,14 @@ fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<u32, R
     if !writable(features)
         || geo.inode_size < 256
         || (features.incompatible & FLEX_BG != 0 && flex_log > 6)
+        || home.le16::<0x15e>() > geo.inode_size - 128
+        || home.le32::<0xe0>() != JOURNAL_INODE
+        || home.le32::<0xe4>() != 0
     {
         return Err(Refusal::Unsupported);
     }
 
     home.check_checksum_type().map_err(Refusal::Superblock)?;
-    if home.le16::<0x15e>() > geo.inode_size - 128
-        || home.le32::<0xe0>() != JOURNAL_INODE
-        || home.le32::<0xe4>() != 0
-    {
-        return Err(Refusal::Corrupted);
-    }
     let flex = if features.incompatible & FLEX_BG == 0 {
         1
     } else {
@@ -245,6 +245,29 @@ fn check_profile(home: &Superblock<'_>, sb: &CheckedSuperblock) -> Result<u32, R
     };
 
     Ok(flex)
+}
+
+fn volume_refusal(cause: MountError) -> Refusal {
+    if matches!(cause, MountError::Unsupported(_)) {
+        return Refusal::Unsupported;
+    }
+
+    Refusal::Superblock(cause)
+}
+
+fn profile_failure(
+    cause: Refusal,
+    features: crate::FeatureWords,
+    checksum: SuperblockState,
+) -> Refusal {
+    if cause == Refusal::Unsupported
+        && features.metadata_checksummed()
+        && checksum == SuperblockState::Torn
+    {
+        return Refusal::Superblock(SuperblockField::Checksum.into());
+    }
+
+    cause
 }
 
 fn classify(

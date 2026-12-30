@@ -28,6 +28,7 @@ impl Locations {
             inode,
             max_runs,
             max_blocks,
+            outside_profile,
         } = file;
         let invalid = Refusal::Metadata(inode.corrupt());
         let size = u64::from(geo.block_size);
@@ -39,7 +40,10 @@ impl Locations {
             return Err(invalid);
         }
 
-        inode.contents().map_err(|_| invalid)?;
+        inode.contents().map_err(|_| outside_profile)?;
+        if !inode.has_extents() {
+            return Err(outside_profile);
+        }
         let depth = inode.extent_depth().map_err(|_| invalid)?;
         let mut locations = Self {
             blocks,
@@ -60,6 +64,7 @@ impl Locations {
             locations: &mut locations,
             max_runs,
             max_nodes,
+            outside_profile,
         };
         walk.node(
             Node {
@@ -71,7 +76,7 @@ impl Locations {
             &mut scratch,
         )?;
         if locations.runs.last().map(|run| run.logical.end) != Some(blocks) {
-            return Err(invalid);
+            return Err(outside_profile);
         }
 
         Ok(locations)
@@ -112,6 +117,7 @@ pub(super) struct ExtentFile<'a> {
     pub(super) inode: &'a Inode,
     pub(super) max_runs: usize,
     pub(super) max_blocks: u64,
+    pub(super) outside_profile: Refusal,
 }
 
 struct Node<'a> {
@@ -128,6 +134,7 @@ struct Walk<'a, D> {
     locations: &'a mut Locations,
     max_runs: usize,
     max_nodes: usize,
+    outside_profile: Refusal,
 }
 
 impl<D: BlockRead> Walk<'_, D> {
@@ -145,14 +152,18 @@ impl<D: BlockRead> Walk<'_, D> {
             for entry in entries {
                 let run = ExtentRun::parse(Bytes(entry), self.geo).ok_or(invalid)?;
                 let next = self.locations.runs.last().map_or(0, |run| run.logical.end);
-                if run.logical.start != next
+                if run.logical.start < next
                     || run.logical.start < range.start
                     || run.logical.end > range.end
-                    || run.unwritten
-                    || self.locations.runs.len() == self.max_runs
                     || self.locations.intersects(&run.physical)
                 {
                     return Err(invalid);
+                }
+                if run.logical.start > next
+                    || run.unwritten
+                    || self.locations.runs.len() == self.max_runs
+                {
+                    return Err(self.outside_profile);
                 }
                 self.locations.runs.push(run);
             }
@@ -219,7 +230,7 @@ pub(super) fn read_inode(
     let invalid = Refusal::Metadata(Corruption::Inode(number));
     let geo = &sb.geometry;
     let index = (number - 1) % geo.inodes_per_group;
-    if descriptor.inode_uninitialized || index >= geo.inodes_per_group - descriptor.unused {
+    if !inode_visible(descriptor, geo, index) {
         return Err(invalid);
     }
 
@@ -241,6 +252,10 @@ pub(super) fn read_inode(
         },
     )
     .map_err(|_| invalid)
+}
+
+pub(super) fn inode_visible(descriptor: &Descriptor, geo: &Geometry, index: u32) -> bool {
+    !descriptor.inode_uninitialized && index < geo.inodes_per_group - descriptor.unused
 }
 
 pub(super) fn inode_record<'a>(
@@ -319,7 +334,7 @@ impl Groups<'_> {
             || !flex.contains(&descriptor.inode_table)
             || !flex.contains(&(descriptor.inode_table + table_blocks - 1))
         {
-            return Err(invalid);
+            return Err(Refusal::Unsupported);
         }
 
         let fields = Bytes(raw);

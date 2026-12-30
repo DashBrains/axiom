@@ -23,6 +23,7 @@ pub(super) struct Scan {
     images: u32,
     descriptors: u32,
     committed_end: u32,
+    bad_tags: bool,
 }
 
 impl Scan {
@@ -33,6 +34,7 @@ impl Scan {
             images: 0,
             descriptors: 0,
             committed_end: 1,
+            bad_tags: false,
         }
     }
 
@@ -46,41 +48,43 @@ impl Scan {
         let seed = header.seed.ok_or(Refusal::Header)?;
         for _ in 0..LOG_VISITS {
             if self.position >= header.length {
-                return Ok(Some(self.committed_end));
+                return self.finish();
             }
             let block = log.read(self.position)?;
             if be32(block, 0) != Some(MAGIC) || be32(block, 8) != Some(self.sequence) {
-                return Ok(Some(self.committed_end));
+                return self.finish();
             }
 
             let tail = block.len() - 4;
             match be32(block, 4) {
                 Some(DESCRIPTOR) => {
                     if block_checksum(seed, block, tail) != be32(block, tail) {
-                        return Ok(Some(self.committed_end));
+                        return self.finish();
                     }
 
-                    let mut tags = Tags::new(block, header).ok_or(Refusal::Log)?;
+                    let mut tags = Tags::new(block, header).ok_or(Refusal::NeedsRecovery)?;
                     let mut count = 0;
-                    while tags.next()?.is_some() {
+                    while let Some(tag) = tags.next().map_err(|_| Refusal::NeedsRecovery)? {
+                        self.bad_tags |= !tag.valid;
                         count += 1;
                     }
                     self.position = self
                         .position
                         .checked_add(1 + count)
                         .filter(|&next| next <= header.length)
-                        .ok_or(Refusal::Log)?;
+                        .ok_or(Refusal::NeedsRecovery)?;
                     self.images += count;
                     self.descriptors += 1;
                 }
                 Some(COMMIT) => {
                     if block_checksum(seed, block, 0x10) != be32(block, 0x10) {
-                        return Ok(Some(self.committed_end));
+                        return self.finish();
                     }
                     if !has_commit_word(block) {
                         return Err(Refusal::NeedsRecovery);
                     }
-                    if !(1..=MAX_TRANSACTION_IMAGES).contains(&self.images)
+                    if self.bad_tags
+                        || !(1..=MAX_TRANSACTION_IMAGES).contains(&self.images)
                         || self.descriptors > MAX_TRANSACTION_DESCRIPTORS
                         || Bytes(block).array::<2>(0x0c) != Some([0; 2])
                         || be32(block, 0x38).is_none_or(|ns| ns >= 1_000_000_000)
@@ -98,13 +102,21 @@ impl Scan {
                     if block_checksum(seed, block, tail) == be32(block, tail) {
                         return Err(Refusal::Log);
                     }
-                    return Ok(Some(self.committed_end));
+                    return self.finish();
                 }
-                _ => return Ok(Some(self.committed_end)),
+                _ => return self.finish(),
             }
         }
 
         Ok(None)
+    }
+
+    fn finish(&self) -> Result<Option<u32>, Refusal> {
+        if self.bad_tags {
+            return Err(Refusal::NeedsRecovery);
+        }
+
+        Ok(Some(self.committed_end))
     }
 }
 
@@ -162,8 +174,7 @@ impl Replay {
             let block = log.read(self.position)?;
             self.position += 1;
             if let Some(tag) = self.tags.pop() {
-                if !tag.valid
-                    || crc32c(seed, [&self.sequence.to_be_bytes(), &*block]) != tag.checksum
+                if crc32c(seed, [&self.sequence.to_be_bytes(), &*block]) != tag.checksum
                     || (tag.escaped && be32(block, 0) != Some(0))
                     || (!tag.escaped && be32(block, 0) == Some(MAGIC))
                 {

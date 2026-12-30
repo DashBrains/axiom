@@ -15,9 +15,10 @@ clears the recovery flags, the result calls for a clean mount after repair.
 State bit `0x4` requests foreign recovery, even when the ownership mark
 matches. The read-only mount keeps its existing checks and error order.
 
-- `system/filesystem/ext4/src/journal/` holds the format checks, extent walk,
-  scan, overlay, and recovery tests. The planner shares the reader's extent,
-  descriptor, superblock, and checksum logic.
+- `system/filesystem/ext4/src/journal.rs` prepares recovery with one fallible
+  heap buffer for the superblock read, block reads, and the copy of inode 8.
+  The `journal/` submodules hold the format checks, extent walk, scan,
+  overlay, and recovery tests. They share the reader's parsers and checksums.
 - `tools/ext4-images.sh` and `tools/mkext4/fixtures/` build and check a
   checksum-v3 transaction from `debugfs`. The sparse fixture and its manifest
   add 3,076 bytes. The fixture recipe uses `e2fsck` to replay a copy.
@@ -31,8 +32,9 @@ matches. The read-only mount keeps its existing checks and error order.
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 118 tests, including 24 journal tests.
-  The journal fuzz test changed 2,048 header and log fields with a fixed seed.
+- `cargo test -p ext4 -p mkext4` passed 136 tests, including 42 journal tests.
+  The journal fuzz test flips one bit at a random position on each of 2,048
+  trials with a fixed seed.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo deny check` passed.
@@ -44,6 +46,12 @@ Checks on arm64 macOS with the pinned Rust toolchain:
 - Eight mutations failed their targeted tests and were reverted. They cover
   the mark and each of its two parts, the commit word, tag and commit
   checksums, the journal inode, and reading the orphan file at home.
+
+Another 63 individual mutations each failed a targeted test. The tests
+replay the checksum-v3 fixture after adding Axiom's ownership fields and
+check that the returned block matches the fixture's file bytes. The deepest
+measured read on the 4 KiB orphan-file fixture was 13,104 bytes below the
+caller in a debug build and 3,176 bytes in release, on arm64 macOS.
 
 Replay tests use 1 KiB and 4 KiB blocks. The recovery planner requires the
 device contents to stay stable while the caller holds the plan. Hosted CI

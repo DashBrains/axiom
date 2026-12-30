@@ -46,17 +46,29 @@ impl Header {
         let length = be32(block, 0x10).ok_or(Refusal::Header)?;
         let start = be32(block, 0x1c).ok_or(Refusal::Header)?;
         let features = be32(block, 0x28).ok_or(Refusal::Header)?;
-        if be32(block, 0) != Some(MAGIC)
-            || be32(block, 4) != Some(4)
-            || be32(block, 0x0c) != u32::try_from(bytes.len()).ok()
+        if be32(block, 0) != Some(MAGIC) {
+            return Err(Refusal::Header);
+        }
+        match be32(block, 4) {
+            Some(4) => {}
+            Some(3) => return Err(Refusal::Unsupported),
+            _ => return Err(Refusal::Header),
+        }
+
+        if features & CSUM_V3 != 0 && block_checksum(u32::MAX, block, 0xfc) != be32(block, 0xfc) {
+            return Err(Refusal::Header);
+        }
+        if be32(block, 0x20).is_some_and(|error| error != 0) {
+            return Err(Refusal::HasErrors);
+        }
+        if length != 0 && start >= length {
+            return Err(Refusal::Header);
+        }
+        if be32(block, 0x0c) != u32::try_from(bytes.len()).ok()
             || be32(block, 0x14) != Some(1)
             || length < MIN_LOG_LENGTH
             || u64::from(length) > inode_blocks
-            || start >= length
-        {
-            return Err(Refusal::Header);
-        }
-        if be32(block, 0x24) != Some(0)
+            || be32(block, 0x24) != Some(0)
             || be32(block, 0x2c) != Some(0)
             || features & !(REVOKE | WIDE | CSUM_V3) != 0
         {
@@ -64,10 +76,8 @@ impl Header {
         }
 
         let seed = if features & CSUM_V3 != 0 {
-            if Bytes(block).byte(0x50) != Some(4)
-                || block_checksum(u32::MAX, block, 0xfc) != be32(block, 0xfc)
-            {
-                return Err(Refusal::Header);
+            if Bytes(block).byte(0x50) != Some(4) {
+                return Err(Refusal::Unsupported);
             }
             let uuid = Bytes(block).array::<16>(0x30).ok_or(Refusal::Header)?;
             Some(crc32c(u32::MAX, [&uuid]))
@@ -153,7 +163,7 @@ impl<'a> Tags<'a> {
         self.ended = flags & 8 != 0;
 
         Ok(Some(Tag {
-            target: u64::from(lo) | (u64::from(hi) << 32),
+            target: u64::from(lo) | (u64::from(if self.wide { hi } else { 0 }) << 32),
             checksum,
             escaped: flags & 1 != 0,
             valid,
