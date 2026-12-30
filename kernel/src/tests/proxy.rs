@@ -121,14 +121,22 @@ impl Proxy {
     }
 
     /// Makes a syscall whose sixth argument is passed in r9.
-    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    #[cfg(any(
+        feature = "test-msg",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
     pub(super) fn call_six(&mut self, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
         self.post_six(number, args);
         self.finish()
     }
 
     /// Posts a syscall whose sixth argument is passed in r9.
-    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    #[cfg(any(
+        feature = "test-msg",
+        feature = "test-msg-negative",
+        feature = "test-msg-call"
+    ))]
     pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
         let [a, b, c, d, e, f] = args;
         self.set_word(15, f);
@@ -194,6 +202,19 @@ impl Proxy {
     #[cfg(feature = "user-page-hooks")]
     pub(super) fn is_done(&self) -> bool {
         self.word(DONE) == self.sequence
+    }
+
+    /// Waits for the posted syscall's result, and looks for it before each turn
+    /// of the reaper. So the kernel is as the call has left it.
+    #[cfg(feature = "test-last-close")]
+    pub(super) fn returned(&mut self) -> Result<u64, AxiomError> {
+        loop {
+            scheduler::yield_now();
+            if self.is_done() {
+                return self.finish();
+            }
+            crate::objects::reaper::run();
+        }
     }
 
     /// Waits for the posted syscall's result.

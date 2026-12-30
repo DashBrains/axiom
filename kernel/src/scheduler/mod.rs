@@ -12,11 +12,13 @@
 //! - **The kernel thread:** it is always runnable, so every round-robin cycle
 //!   reaches it. When it has nothing to do, it runs user threads before
 //!   halting (S3).
-//! - **Blocked threads:** they are never switched in until their condition
-//!   holds (input available, a deadline reached, a child's thread
-//!   finished, a channel wake, or the end of a page wait) (S6).
+//! - **Blocked threads:** they are never switched in until something wakes them,
+//!   they are marked, or their condition holds: input or a time (S6).
+//! - **Stops:** a mark tells a thread to stop, and is never cleared. The switch
+//!   does not look at it. A thread stops only in [`stop_if_marked`], on its way
+//!   to user mode, when its kernel stack is unwound (S4, S5).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
@@ -24,12 +26,15 @@ use spin::Mutex;
 
 use crate::arch::SaveArea;
 use crate::arch::user::{self, UserEntry};
-use crate::process::UserReturn;
+use crate::objects::reaper;
 use crate::process::usermode;
 use crate::{arch, console};
 
 pub(crate) mod clock;
 pub(crate) mod task;
+mod thread_set;
+
+pub(crate) use thread_set::ThreadSet;
 
 const USER_THREADS: usize = usermode::KERNEL_STACK_SLOTS;
 const KERNEL_THREAD: usize = USER_THREADS;
@@ -42,16 +47,39 @@ pub(crate) enum Block {
     Input,
     /// Until the tick count reaches this value.
     Until(u64),
-    /// Until the user thread in this slot has finished (`wait`).
-    Child(usize),
-    /// Until a watched queue gets a message, gains room, or loses its
-    /// peer (`receive`, `wait_any`, `channel_wait`), or the tick count
-    /// reaches `deadline` (`u64::MAX` means no deadline). The channel sets
-    /// the slot's wake flag.
+    /// Until a watched channel changes (`receive`, `wait_any`,
+    /// `channel_wait`), or the tick count reaches `deadline` (`u64::MAX`:
+    /// never).
     Message { deadline: u64 },
-    /// Until the page wait that the thread registered is over
-    /// ([`wait_for_page`]).
+    /// Until something changes in the thread's address space.
     Page,
+    /// As [`Page`](Self::Page), or until the tick count reaches this value.
+    PageUntil(u64),
+    /// Until a process ends or is gone.
+    Process,
+}
+
+impl Block {
+    /// A wait for a page until the tick count `deadline` (`u64::MAX`: never).
+    pub(crate) const fn page(deadline: u64) -> Self {
+        if deadline == u64::MAX {
+            Self::Page
+        } else {
+            Self::PageUntil(deadline)
+        }
+    }
+
+    /// Whether the condition of the wait holds. Input and time set no wake
+    /// flag, so they are looked at here.
+    fn holds(self) -> bool {
+        match self {
+            Self::Input => console::input_available(),
+            Self::Until(deadline) | Self::Message { deadline } | Self::PageUntil(deadline) => {
+                clock::ticks() >= deadline
+            }
+            Self::Page | Self::Process => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +88,30 @@ pub(crate) enum ThreadState {
     Runnable,
     Running,
     Blocked(Block),
-    /// Exited or faulted; waits for `reap` and never runs again (S4).
-    Finished(UserReturn),
+    /// Has left its kernel stack for good. The reaper frees the slot (S4).
+    Stopped(ThreadEnd),
+}
+
+/// How a thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadEnd {
+    /// It called `exit` with this code.
+    Exited(u64),
+    /// It faulted, and nobody handled the fault.
+    Faulted,
+    /// Its process ended for another reason.
+    WithProcess,
+}
+
+/// What a thread has to know about the page that its call waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageWait {
+    /// It waits for no page. The change of a mapping is none.
+    None,
+    /// It waits until this tick count (`u64::MAX`: without end).
+    Until(u64),
+    /// The page cannot be supplied. That was known before the deadline.
+    Refused,
 }
 
 #[derive(Clone, Copy)]
@@ -69,19 +119,34 @@ struct Slot {
     state: ThreadState,
     /// Raw `ObjectId` of the owning process (0 for the kernel thread).
     process: u32,
+    /// Raw `ObjectId` of the thread (0 for the kernel thread).
+    thread: u32,
     /// Address-space root to activate for this thread.
     root: u64,
-    /// Has blocked in a console `read`: the console input belongs to this
-    /// thread until its slot is freed (reaped or killed).
-    console_reader: bool,
+    /// Something changed for the thread since [`clear_wake`].
+    is_woken: bool,
+    page_wait: PageWait,
+    /// Set once the thread has to stop. Never cleared.
+    mark: Option<ThreadEnd>,
 }
 
 const FREE: Slot = Slot {
     state: ThreadState::Free,
     process: 0,
+    thread: 0,
     root: 0,
-    console_reader: false,
+    is_woken: false,
+    page_wait: PageWait::None,
+    mark: None,
 };
+
+impl Slot {
+    /// Whether the thread goes on after a wait: something woke it, it has to
+    /// stop, or its condition holds.
+    fn is_over(&self, block: Block) -> bool {
+        self.is_woken || self.mark.is_some() || block.holds()
+    }
+}
 
 struct Scheduler {
     slots: [Slot; THREADS],
@@ -104,51 +169,14 @@ static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
-/// A fault can end a process with interrupts masked. Remember its id here
-/// so task context can close the channel handles with interrupts enabled.
-static CHANNEL_CLEANUP: [AtomicU32; USER_THREADS] = [const { AtomicU32::new(0) }; USER_THREADS];
-
-pub(crate) fn clean_faulted_channels() {
-    for pending in &CHANNEL_CLEANUP {
-        let raw = pending.swap(0, Ordering::AcqRel);
-        if raw != 0 {
-            crate::process::close_ended_channels(ObjectId::from_raw(raw));
-        }
-    }
-}
-
-/// Per thread: a channel woke it. Set by senders and by a peer's
-/// destruction, under the `OBJECTS` lock; read and cleared here. The flag,
-/// not the scheduler lock, carries the wakeup, so the scheduler never needs
-/// `OBJECTS` (A6), and a wake that comes before the thread blocks is kept
-/// (S6).
-static MESSAGE_WAKE: [AtomicBool; THREADS] = [const { AtomicBool::new(false) }; THREADS];
-
-/// Per thread: the root of the address space in which it waits for a page,
-/// [`NO_PAGE_WAIT`] if it does not wait or was woken, [`PAGE_REFUSED`], or
-/// [`PAGE_TIMED_OUT`]. A system call registers here in the hold in which it
-/// finds the page absent, so an event between that and the sleep is not lost
-/// (S6). Only a root is ever replaced by an outcome, so the first one stays.
-static PAGE_WAIT: [AtomicU64; THREADS] = [const { AtomicU64::new(NO_PAGE_WAIT) }; THREADS];
-/// No page wait. Physical frame 0 is never handed out, so it is no root.
-const NO_PAGE_WAIT: u64 = 0;
-/// The page a thread waited for cannot be supplied. Roots are page-aligned,
-/// so this is none of them.
-const PAGE_REFUSED: u64 = u64::MAX;
-/// The deadline passed before the page arrived.
-const PAGE_TIMED_OUT: u64 = u64::MAX - 1;
-/// Per thread: the tick count at which its page wait times out.
-static PAGE_DEADLINE: [AtomicU64; THREADS] = [const { AtomicU64::new(u64::MAX) }; THREADS];
-
 /// Registers the running boot context as the kernel thread.
 pub(crate) fn init(kernel_root: u64) {
     let mut scheduler = SCHEDULER.lock();
     if let Some(slot) = scheduler.slots.get_mut(KERNEL_THREAD) {
         *slot = Slot {
             state: ThreadState::Running,
-            process: 0,
             root: kernel_root,
-            console_reader: false,
+            ..FREE
         };
     }
 }
@@ -158,6 +186,7 @@ pub(crate) struct NewThread<'a> {
     /// The thread's kernel stack slot, which is also its scheduler slot.
     pub slot: usize,
     pub process: ObjectId,
+    pub thread: ObjectId,
     /// Root of the process's address space.
     pub root: u64,
     /// Where the thread enters user mode on its first switch-in.
@@ -169,6 +198,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     let NewThread {
         slot,
         process,
+        thread,
         root,
         entry,
     } = thread;
@@ -195,15 +225,12 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     }
     store(&TICKS_CHARGED, slot, 0);
     store(&SWITCH_INS, slot, 0);
-    if let Some(flag) = MESSAGE_WAKE.get(slot) {
-        flag.store(false, Ordering::Release);
-    }
-    store(&PAGE_WAIT, slot, NO_PAGE_WAIT);
     *target = Slot {
         state: ThreadState::Runnable,
         process: process.to_raw(),
+        thread: thread.to_raw(),
         root,
-        console_reader: false,
+        ..FREE
     };
     Ok(())
 }
@@ -221,6 +248,7 @@ fn load(cells: &[AtomicU64; THREADS], index: usize) -> u64 {
 }
 
 /// State of a user thread slot.
+#[cfg(feature = "qemu-test")]
 pub(crate) fn state(slot: usize) -> ThreadState {
     SCHEDULER
         .lock()
@@ -229,42 +257,44 @@ pub(crate) fn state(slot: usize) -> ThreadState {
         .map_or(ThreadState::Free, |slot| slot.state)
 }
 
-/// Takes a finished thread's result and frees its scheduler slot.
-pub(crate) fn reap(slot: usize) -> Option<UserReturn> {
-    let mut scheduler = SCHEDULER.lock();
-    let target = scheduler.slots.get_mut(slot)?;
-    let ThreadState::Finished(result) = target.state else {
-        return None;
-    };
-
-    *target = FREE;
-    Some(result)
+/// A thread that has left its slot.
+pub(crate) struct StoppedThread {
+    pub slot: usize,
+    pub thread: ObjectId,
+    pub process: ObjectId,
+    pub end: ThreadEnd,
 }
 
-/// Removes a thread that is not running (its process is being destroyed),
-/// so it is never switched in again (S5).
-pub(crate) fn remove(slot: usize) {
+/// Takes a stopped thread out of the scheduler and frees its slot.
+pub(crate) fn take_stopped() -> Option<StoppedThread> {
     let mut scheduler = SCHEDULER.lock();
-    let current = scheduler.current;
-    if slot < USER_THREADS
-        && slot != current
-        && let Some(target) = scheduler.slots.get_mut(slot)
-    {
-        *target = FREE;
-        store(&PAGE_WAIT, slot, NO_PAGE_WAIT);
-    }
+    scheduler
+        .slots
+        .iter_mut()
+        .enumerate()
+        .find_map(|(slot, entry)| {
+            let ThreadState::Stopped(end) = entry.state else {
+                return None;
+            };
+            let Slot {
+                thread, process, ..
+            } = core::mem::replace(entry, FREE);
+            Some(StoppedThread {
+                slot,
+                thread: ObjectId::from_raw(thread),
+                process: ObjectId::from_raw(process),
+                end,
+            })
+        })
 }
 
-/// Whether a user thread has claimed console input: it has blocked in a
-/// console `read` and has not been reaped or killed yet. Between its reads
-/// it may be runnable, running, or blocked on something else, and the input
-/// is still its own, so the kernel shell leaves input alone throughout.
-pub(crate) fn console_input_claimed() -> bool {
+/// Whether [`take_stopped`] would find a thread.
+pub(crate) fn has_stopped_thread() -> bool {
     SCHEDULER
         .lock()
         .slots
         .iter()
-        .any(|slot| slot.console_reader)
+        .any(|slot| matches!(slot.state, ThreadState::Stopped(_)))
 }
 
 /// Counts a timer tick against the running user thread. Lock-free; called by
@@ -307,114 +337,109 @@ pub(crate) fn current_slot() -> usize {
     CURRENT.load(Ordering::Acquire)
 }
 
-/// Clears the running thread's channel wake flag before it registers as a
-/// waiter and blocks (`Block::Message`); a wake after this is kept.
-pub(crate) fn prepare_message_wait() {
-    if let Some(flag) = MESSAGE_WAKE.get(current_slot()) {
-        flag.store(false, Ordering::Release);
-    }
+/// The object of the running user thread.
+pub(crate) fn current_thread() -> ObjectId {
+    ObjectId::from_raw(with_current(|slot| slot.thread).unwrap_or(0))
 }
 
-/// Wakes the threads whose slots are set in `waiters` from a channel wait.
-/// A slot that is not waiting just keeps the flag, which its next wait
-/// clears first.
-pub(crate) fn wake_message_waiters(waiters: u16) {
-    for (index, flag) in MESSAGE_WAKE.iter().enumerate().take(USER_THREADS) {
-        if waiters & (1 << index) != 0 {
-            flag.store(true, Ordering::Release);
-        }
-    }
+/// Whether the kernel thread runs, and not a user thread.
+pub(crate) fn is_kernel_thread() -> bool {
+    current_slot() == KERNEL_THREAD
 }
 
-/// Registers the running thread as waiting for a page of the address space
-/// `root` until the tick count `deadline`, which has not passed (`u64::MAX`:
-/// never). The caller found the page absent in this same hold, and calls
-/// [`wait_for_page`] next, once it holds no lock.
-pub(crate) fn register_page_wait(root: u64, deadline: u64) {
-    store(&PAGE_DEADLINE, current_slot(), deadline);
-    store(&PAGE_WAIT, current_slot(), root);
+/// Runs `f` on the running thread's slot.
+fn with_current<R>(f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
+    let mut scheduler = SCHEDULER.lock();
+    let current = scheduler.current;
+    scheduler.slots.get_mut(current).map(f)
 }
 
-/// Ends the page wait of every thread that waits in the address space
-/// `root`: a page arrived, a mapping changed, or a handle was closed. Each
-/// thread then checks its call again, so one wake too many does no harm.
-pub(crate) fn wake_page_waiters(root: u64) {
-    end_page_waits(root, NO_PAGE_WAIT);
-}
-
-/// Ends the page wait of every thread that waits in the address space
-/// `root`, because its page cannot be supplied (the copy tests).
-#[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
-pub(crate) fn refuse_page_waiters(root: u64) {
-    end_page_waits(root, PAGE_REFUSED);
-}
-
-/// Gives `outcome` to every page wait in the address space `root` that has
-/// none yet. A wait whose deadline has passed times out instead.
-fn end_page_waits(root: u64, outcome: u64) {
-    for index in 0..THREADS {
-        if load(&PAGE_WAIT, index) == root {
-            settle_page_wait(index, outcome);
-        }
-    }
-}
-
-/// Stores a timeout for the thread in `index`, whose page wait has no outcome
-/// yet, if its deadline has passed, and otherwise `outcome`.
-fn settle_page_wait(index: usize, outcome: u64) {
-    let outcome = if clock::ticks() >= load(&PAGE_DEADLINE, index) {
-        PAGE_TIMED_OUT
-    } else {
-        outcome
-    };
-    store(&PAGE_WAIT, index, outcome);
-}
-
-/// Whether the page wait of the thread in `index` is over. Times it out if its
-/// deadline has passed.
-fn page_wait_is_over(index: usize) -> bool {
-    let root = match load(&PAGE_WAIT, index) {
-        NO_PAGE_WAIT | PAGE_REFUSED | PAGE_TIMED_OUT => return true,
-        root => root,
-    };
-
-    settle_page_wait(index, root);
-    load(&PAGE_WAIT, index) == PAGE_TIMED_OUT
-}
-
-/// How many threads are registered as waiting for a page (the copy tests).
-#[cfg(feature = "test-user-copy")]
-pub(crate) fn page_waits() -> usize {
-    PAGE_WAIT
-        .iter()
-        .filter(|cell| cell.load(Ordering::Acquire) != NO_PAGE_WAIT)
-        .count()
-}
-
-/// Blocks the running thread until the page wait it registered is over, and
-/// removes the registration. Holds no lock (S2). `Ok` says only that the
-/// caller must check again.
-///
-/// # Errors
-///
-/// `PageUnavailable` if the page cannot be supplied, and `TimedOut` if the
-/// deadline of the registration passed first. What comes after the first of
-/// these events changes nothing. `TimedOut` also if a wake came first and the
-/// deadline has passed by now: a wake does not say which page arrived.
-pub(crate) fn wait_for_page() -> Result<(), AxiomError> {
-    block_current(Block::Page);
-
-    let outcome = PAGE_WAIT.get(current_slot()).map_or(NO_PAGE_WAIT, |cell| {
-        cell.swap(NO_PAGE_WAIT, Ordering::AcqRel)
+/// Clears the running thread's wake flag, in the hold of `OBJECTS` in which it
+/// checks what it waits for. A wake after that is kept (S6). It waits for no page
+/// until [`expect_page`].
+pub(crate) fn clear_wake() {
+    with_current(|slot| {
+        slot.is_woken = false;
+        slot.page_wait = PageWait::None;
     });
-    match outcome {
-        PAGE_REFUSED => Err(AxiomError::PageUnavailable),
-        PAGE_TIMED_OUT => Err(AxiomError::TimedOut),
-        _woken if clock::ticks() >= load(&PAGE_DEADLINE, current_slot()) => {
-            Err(AxiomError::TimedOut)
+}
+
+/// The running thread is about to wait for an absent page until the tick count
+/// `deadline`. Called in the hold in which it registers.
+pub(crate) fn expect_page(deadline: u64) {
+    with_current(|slot| slot.page_wait = PageWait::Until(deadline));
+}
+
+/// Wakes `threads`: something changed that they wait for. Each checks its call
+/// again, so one wake too many does no harm.
+pub(crate) fn wake(threads: ThreadSet) {
+    let mut scheduler = SCHEDULER.lock();
+    for (index, slot) in scheduler.slots.iter_mut().enumerate() {
+        if threads.contains(index) {
+            slot.is_woken = true;
         }
-        _woken => Ok(()),
     }
+}
+
+/// Wakes `threads`, because no page can be supplied. This ends the call of a
+/// thread that waits for a page, unless its deadline has passed, whether it has
+/// parked, has not parked yet, or can run again. A thread that waits for the
+/// change of a mapping looks again.
+#[cfg(any(
+    feature = "test-user-copy",
+    feature = "test-msg-negative",
+    feature = "test-msg-call"
+))]
+pub(crate) fn refuse_page(threads: ThreadSet) {
+    let mut scheduler = SCHEDULER.lock();
+    for (index, slot) in scheduler.slots.iter_mut().enumerate() {
+        if threads.contains(index) {
+            if matches!(slot.page_wait, PageWait::Until(deadline) if clock::ticks() < deadline) {
+                slot.page_wait = PageWait::Refused;
+            }
+            slot.is_woken = true;
+        }
+    }
+}
+
+/// Whether the page the running thread waited for was refused.
+pub(crate) fn is_page_refused() -> bool {
+    with_current(|slot| slot.page_wait == PageWait::Refused).unwrap_or(false)
+}
+
+/// Tells the live thread in `slot` to stop. The first reason stays. A thread
+/// that is parked goes on, so that it can unwind.
+pub(crate) fn mark(slot: usize, end: ThreadEnd) {
+    let mut scheduler = SCHEDULER.lock();
+    if let Some(slot) = scheduler.slots.get_mut(slot) {
+        slot.mark.get_or_insert(end);
+    }
+}
+
+/// Whether the running thread has to stop.
+pub(crate) fn is_marked() -> bool {
+    with_current(|slot| slot.mark.is_some()).unwrap_or(false)
+}
+
+/// The only place where a thread stops. The backend calls it, with interrupts
+/// masked, directly before every entry to user mode: the first one, and each
+/// return from a call, an interrupt, or a fault. The thread's calls have
+/// unwound by then, so it holds nothing but its stack, which the reaper frees
+/// from the kernel thread (S4).
+pub(crate) fn stop_if_marked() {
+    let has_stopped = with_current(|slot| {
+        let Some(end) = slot.mark else {
+            return false;
+        };
+        slot.state = ThreadState::Stopped(end);
+        true
+    });
+    if has_stopped != Some(true) {
+        return;
+    }
+
+    switch_to_next();
+    panic!("a stopped thread was resumed (S4)");
 }
 
 /// Timer preemption of a user thread that was interrupted in user mode (S1).
@@ -431,13 +456,22 @@ pub(crate) fn yield_now() {
     });
 }
 
-/// Blocks the running user thread until `block` is satisfied; returns when
-/// it has been switched back in, with interrupts as they were (I8). Holds no
-/// lock (S2).
-pub(crate) fn block_current(block: Block) {
+/// Gives up the CPU until something wakes the running thread or the condition
+/// of `block` holds. Returns at once if that is so already. With interrupts
+/// masked, no input and no tick can come between this check and the switch.
+/// Interrupts are as they were on return (I8). The caller holds no lock (S2).
+pub(crate) fn park(block: Block) {
     with_interrupts_masked(|| {
-        set_current_state(ThreadState::Blocked(block));
-        switch_to_next();
+        let parks = with_current(|slot| {
+            if slot.is_over(block) {
+                return false;
+            }
+            slot.state = ThreadState::Blocked(block);
+            true
+        });
+        if parks == Some(true) {
+            switch_to_next();
+        }
     });
 }
 
@@ -455,37 +489,24 @@ fn with_interrupts_masked(switch: impl FnOnce()) {
     }
 }
 
-/// Ends the running user thread with `result` and switches away for good.
-/// Its stack is reclaimed later, from another thread (S4).
-pub(crate) fn finish_current(result: UserReturn) -> ! {
-    arch::disable_interrupts();
-    if CURRENT.load(Ordering::Acquire) >= USER_THREADS {
-        panic!("the kernel thread cannot finish");
-    }
-    set_current_state(ThreadState::Finished(result));
-    switch_to_next();
-    panic!("a finished thread was resumed");
-}
-
-/// Runs user threads from the kernel thread with interrupts disabled.
-/// On return from a switch, enables interrupts and releases faulted
-/// channels on the kernel thread's stack.
+/// Lets the kernel thread's turn go round: runs the user threads, and then the
+/// reaper. Returns `false`, with interrupts still disabled, if there was
+/// nothing to do. Called with interrupts disabled and no lock held.
 pub(crate) fn run_user_threads() -> bool {
-    if CURRENT.load(Ordering::Acquire) != KERNEL_THREAD {
+    if !is_kernel_thread() {
         return false;
     }
-    if !switch_to_next() {
+    if !switch_to_next() && !reaper::has_work() {
         return false;
     }
 
     arch::enable_interrupts();
-    clean_faulted_channels();
+    reaper::run();
     true
 }
 
 /// For the kernel thread: lets user threads run, or halts until the next
-/// interrupt if none can. Used by blocking kernel waits (test kernels).
-#[cfg(feature = "qemu-test")]
+/// interrupt if none can. A kernel call that waits for a process uses it.
 pub(crate) fn kernel_yield() {
     arch::disable_interrupts();
     if !run_user_threads() {
@@ -493,56 +514,21 @@ pub(crate) fn kernel_yield() {
     }
 }
 
-fn set_current_state(state: ThreadState) {
-    let mut scheduler = SCHEDULER.lock();
-    let current = scheduler.current;
-    if let Some(slot) = scheduler.slots.get_mut(current) {
-        slot.state = state;
-        if matches!(state, ThreadState::Finished(UserReturn::Fault(_)))
-            && let Some(pending) = CHANNEL_CLEANUP.get(current)
-        {
-            pending.store(slot.process, Ordering::Release);
-        }
-        if state == ThreadState::Blocked(Block::Input) {
-            slot.console_reader = true;
-        }
-    }
-}
-
 /// Whether the thread in `index` can run now; wakes a blocked thread whose
-/// condition holds. `ended[i]` says whether slot `i` has finished (or was
-/// freed, which a waiter rechecks).
-fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
+/// wait is over.
+fn ready(slot: &mut Slot, index: usize) -> bool {
     match slot.state {
         ThreadState::Runnable => true,
-        ThreadState::Blocked(Block::Input) if console::input_available() => {
-            slot.state = ThreadState::Runnable;
-            true
-        }
-        ThreadState::Blocked(Block::Until(deadline)) if clock::ticks() >= deadline => {
-            slot.state = ThreadState::Runnable;
-            true
-        }
-        ThreadState::Blocked(Block::Child(child)) if ended.get(child).copied().unwrap_or(true) => {
-            slot.state = ThreadState::Runnable;
-            true
-        }
-        ThreadState::Blocked(Block::Message { deadline })
-            if MESSAGE_WAKE
-                .get(index)
-                .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
-                || clock::ticks() >= deadline =>
-        {
-            slot.state = ThreadState::Runnable;
-            true
-        }
-        ThreadState::Blocked(Block::Page) if page_wait_is_over(index) => {
-            slot.state = ThreadState::Runnable;
-            true
+        ThreadState::Blocked(block) => {
+            let is_over = slot.is_over(block);
+            if is_over {
+                slot.state = ThreadState::Runnable;
+            }
+            is_over
         }
         // The kernel thread is always runnable when it is not running.
         ThreadState::Running => index == KERNEL_THREAD,
-        ThreadState::Free | ThreadState::Blocked(_) | ThreadState::Finished(_) => false,
+        ThreadState::Free | ThreadState::Stopped(_) => false,
     }
 }
 
@@ -552,28 +538,23 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
 /// choice takes the scheduler lock, and it is released before the switch
 /// (S2). The order of the steps is part of I7.
 fn switch_to_next() -> bool {
-    let (from, to, has_ended, process, root) = {
+    let (from, to, has_stopped, process, root) = {
         let mut scheduler = SCHEDULER.lock();
         let from = scheduler.current;
-        let ended: [bool; THREADS] = core::array::from_fn(|index| {
-            scheduler.slots.get(index).is_none_or(|slot| {
-                matches!(slot.state, ThreadState::Finished(_) | ThreadState::Free)
-            })
-        });
         let next = (1..THREADS)
             .map(|step| (from + step) % THREADS)
             .find(|&index| {
                 scheduler
                     .slots
                     .get_mut(index)
-                    .is_some_and(|slot| ready(slot, index, &ended))
+                    .is_some_and(|slot| ready(slot, index))
             });
         let Some(to) = next else {
             return false;
         };
-        let mut has_ended = false;
+        let mut has_stopped = false;
         if let Some(slot) = scheduler.slots.get_mut(from) {
-            has_ended = matches!(slot.state, ThreadState::Finished(_));
+            has_stopped = matches!(slot.state, ThreadState::Stopped(_));
             if slot.state == ThreadState::Running {
                 slot.state = ThreadState::Runnable;
             }
@@ -584,10 +565,10 @@ fn switch_to_next() -> bool {
         target.state = ThreadState::Running;
         let (process, root) = (target.process, target.root);
         scheduler.current = to;
-        (from, to, has_ended, process, root)
+        (from, to, has_stopped, process, root)
     };
 
-    if !has_ended && let Some(area) = SAVE_AREAS.get(from) {
+    if !has_stopped && let Some(area) = SAVE_AREAS.get(from) {
         // SAFETY: interrupts are disabled. The area belongs to the thread
         // that is switched out, which cannot run before the save is complete.
         unsafe { area.save() };
@@ -602,8 +583,8 @@ fn switch_to_next() -> bool {
         unsafe { arch::set_kernel_entry_stack(usermode::kernel_stack_top(to)) };
     }
     // SAFETY: `root` is the kernel's table or the live address space of the
-    // thread's process: a process is removed from the scheduler before its
-    // address space is destroyed (S5), and every address space shares the
+    // thread's process: a live thread keeps its process, and with it the
+    // address space (S5), and every address space shares the
     // kernel half (P6), so this code stays mapped.
     unsafe { arch::switch_address_space(root) };
 

@@ -6,14 +6,18 @@
 //! this through the `spawn` and `wait` syscalls (`syscall::process`); the
 //! handle it gets back holds only READ and cannot be passed on, so closing
 //! it (or the parent's destruction) kills the child. `start` hands its thread
-//! to the scheduler. `try_wait` reaps a finished thread without blocking,
-//! for kernel tasks that must stay responsive; `wait` lets user threads run
-//! until the child finishes. The exit status stays available until the
-//! process handle is closed, which also removes a still-running thread from
-//! the scheduler (kill).
+//! to the scheduler. `try_wait` looks for the end without blocking, for kernel
+//! tasks that must stay responsive; `wait` lets user threads run until the
+//! child ends.
+//!
+//! [`end`] is the only way in which a process ends: it stores the reason and
+//! marks the threads. The process has ended for those who wait once its last
+//! thread has stopped. The exit status stays available until the last process
+//! handle is closed. The cleanup is in `objects::reaper`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::memory::Permissions;
 use abi::process::{ExitStatus, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::version::{self, Version};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -22,12 +26,15 @@ use handle_table::{Access, HandleTable};
 use object_arena::{Arena, ObjectId};
 
 use crate::arch::user::{UserEntry, UserFault};
-use crate::objects::address_space::{self, AddressSpace};
+#[cfg(feature = "qemu-test")]
+use crate::ipc;
+use crate::objects::address_space::{self, AddressSpace, Fault};
+use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
-    self, Delegation, HandleRef, Object, Process, ProcessState, Thread, arena_error,
+    self, Delegation, HandleRef, Object, PROCESS_THREADS, Process, ProcessState, Thread,
+    ThreadLife, arena_error, drop_reference,
 };
-use crate::scheduler::{self, NewThread, ThreadState};
-use crate::{ipc, memory::Pages};
+use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
 
 pub(crate) mod loader;
@@ -179,6 +186,7 @@ pub(crate) fn spawn(
 }
 
 /// `spawn`, with argument bytes for the program (entry arguments five and six).
+/// If there is no room for the handle, the process is gone when this returns.
 pub(crate) fn spawn_with_args(
     image: ProgramImage<'_>,
     grants: &[(Handle, Rights)],
@@ -195,7 +203,8 @@ pub(crate) fn spawn_with_args(
         kernel.insert(Access::new(ObjectKind::Process, KERNEL_PROCESS_RIGHTS), id)
     });
     inserted.map_err(|error| {
-        objects::release(&[id]);
+        drop_unstarted(id, None);
+        reaper::drive_until_gone(id);
         LoadError::Map(error)
     })
 }
@@ -230,10 +239,10 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     let process_label = new_label().map_err(LoadError::Map)?;
     let thread_label = new_label().map_err(LoadError::Map)?;
 
-    let kernel_stack = usermode::allocate_kernel_stack()?;
+    let slot = usermode::allocate_kernel_stack()?;
     let mut partial = Partial {
         space: None,
-        kernel_stack: Some(kernel_stack),
+        kernel_stack: Some(slot),
     };
     let space = address_space::create()?;
     partial.space = Some(space);
@@ -261,22 +270,32 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             entry,
             stack_top: args_address,
             args: registers,
-            kernel_stack,
-            building: None,
+            slot,
+            state: ThreadLife::Created,
             label: thread_label,
+            call: None,
         }))?;
-        partial.kernel_stack = None;
 
-        let process = registration.insert(Object::Process(Process {
+        let process = Object::Process(Process {
             handles,
-            address_space: space,
-            thread,
-            kernel_stack,
+            address_space: Some(space),
+            threads: [Some(thread); PROCESS_THREADS],
             state: ProcessState::Ready,
             version: image.version(),
             label: process_label,
-        }))?;
+            waiters: ThreadSet::EMPTY,
+            reads_console: false,
+            end_reported: false,
+            teardown: Teardown::default(),
+        });
+        let process = registration.arena.insert(process).map_err(arena_error)?;
+        // The process owns them now. Nothing after this can fail.
         partial.space = None;
+        partial.kernel_stack = None;
+        #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+        {
+            *LAST_CREATED.lock() = Some((process, registers));
+        }
         Ok(process)
     });
 
@@ -289,16 +308,16 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
 }
 
 /// Ids whose references must be released if `create` fails midway: each
-/// grant, the thread, and the process.
+/// grant, and the thread.
 struct Undo {
-    refs: [Option<HandleRef>; MAX_GRANTS + 2],
+    refs: [Option<HandleRef>; MAX_GRANTS + 1],
     count: usize,
 }
 
 impl Undo {
     fn new() -> Self {
         Self {
-            refs: [None; MAX_GRANTS + 2],
+            refs: [None; MAX_GRANTS + 1],
             count: 0,
         }
     }
@@ -361,11 +380,18 @@ impl Registration<'_> {
 /// Runs `f` with the arena and the handle table of the process `id`, which
 /// is taken out of the arena while `f` runs so `f` can borrow the arena for
 /// new references, and put back afterwards.
-fn with_handles_taken<R>(
+///
+/// It must not nest for one process. The inner call would see an empty table, and
+/// the outer one would put its own table over what the inner one stored.
+///
+/// # Errors
+///
+/// `InvalidHandle` if the process is gone, and the error of `f`.
+pub(crate) fn with_handles_taken<R, E: From<AxiomError>>(
     arena: &mut ObjectArena,
     id: ObjectId,
-    f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, AxiomError>,
-) -> Result<R, AxiomError> {
+    f: impl FnOnce(&mut ObjectArena, &mut ProcessHandles) -> Result<R, E>,
+) -> Result<R, E> {
     let mut handles = core::mem::take(&mut process_mut(arena, id)?.handles);
     let result = f(arena, &mut handles);
     if let Ok(process) = process_mut(arena, id) {
@@ -404,7 +430,60 @@ pub(crate) fn address_space(
 
 /// The address space object of the process `id`, which holds the reference.
 pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
-    Ok(process_ref(arena, id)?.address_space)
+    process_ref(arena, id)?
+        .address_space
+        .ok_or(AxiomError::InvalidHandle)
+}
+
+/// The slots of the live threads of the process `id`.
+pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
+    let mut live = ThreadSet::EMPTY;
+    let threads = process_ref(arena, id).map(|process| process.threads);
+    for thread in threads.into_iter().flatten().flatten() {
+        if let Ok(thread) = thread_ref(arena, thread)
+            && thread.state == ThreadLife::Live
+        {
+            live.insert(thread.slot);
+        }
+    }
+    live
+}
+
+/// Tells the process `id` that a handle has left its table `handles`, or lost
+/// rights. Each of its threads may wait on that handle, so all of them check
+/// again (S6). Without a handle to read the console with, the process gives up
+/// its claim to the input.
+pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &ProcessHandles) {
+    let reads_console = handles.iter().any(|(access, _)| {
+        access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
+    });
+    if let Ok(process) = process_mut(arena, id) {
+        process.reads_console &= reads_console;
+    }
+
+    scheduler::wake(live_threads(arena, id));
+}
+
+/// Whether a process has claimed the console input: one of its threads has
+/// waited in a console `read`. Between two reads the input is still its own, so
+/// the kernel shell leaves it alone. The claim ends when the end of the process
+/// has been reported, when the process is gone, or when it loses its last
+/// handle to read the console with.
+pub(crate) fn console_input_claimed() -> bool {
+    objects::with_objects(|arena, _| {
+        arena.iter().any(|(_, object)| {
+            object
+                .as_process()
+                .is_ok_and(|process| process.reads_console && !process.end_reported)
+        })
+    })
+}
+
+/// Claims the console input for the process `id`, whose thread is about to wait
+/// for it.
+pub(crate) fn claim_console_input(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+    process_mut(arena, id)?.reads_console = true;
+    Ok(())
 }
 
 /// The ABI version the program of the process `id` was built for.
@@ -412,31 +491,89 @@ pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, Axio
     Ok(process_ref(arena, id)?.version)
 }
 
-/// Releases new channel handles when a process ends, even if its process
-/// object is still held elsewhere. Old channels keep their old lifetime.
-pub(crate) fn close_ended_channels(process_id: ObjectId) {
-    let mut refs = [None; objects::PROCESS_HANDLES];
-    objects::with_objects(|arena, _| {
-        let Ok(process) = process_mut(arena, process_id) else {
-            // A process destroyed before this cleanup already closed its table.
-            return;
+/// Ends the process `id`: stores the first reason, stops its created threads,
+/// and marks the live ones, all in this hold. The threads stop before they
+/// return to their program, and the reaper does the rest.
+pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
+    let Ok(process) = process_mut(arena, id) else {
+        return;
+    };
+    if matches!(process.state, ProcessState::Ready | ProcessState::Running) {
+        process.state = reason;
+    }
+
+    for thread in process.threads.into_iter().flatten() {
+        let Ok(Thread { state, slot, .. }) = thread_ref(arena, thread) else {
+            continue;
         };
-        let mut handles = core::mem::take(&mut process.handles);
-        let mut refs = refs.iter_mut();
-        handles.close_matching(
-            |_, id| ipc::endpoint(arena, id).is_some_and(ipc::Endpoint::is_native),
-            |access, id| {
-                if let Some(slot) = refs.next() {
-                    *slot = Some(HandleRef::new(id, access.rights));
-                }
-            },
-        );
-        if let Ok(process) = process_mut(arena, process_id) {
-            process.handles = handles;
+        let slot = *slot;
+        match state {
+            ThreadLife::Created => {
+                usermode::free_kernel_stack(slot);
+                forget_thread(arena, id, (thread, ThreadEnd::WithProcess));
+            }
+            ThreadLife::Live => scheduler::mark(slot, ThreadEnd::WithProcess),
+            ThreadLife::Stopped(_) => {}
         }
+    }
+}
+
+/// Takes a thread that has stopped, or never started, off the process `id`, and
+/// stores how it ended. Its slot is free already. It holds nothing, so its
+/// reference goes in this hold.
+pub(crate) fn forget_thread(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    (thread, end): (ObjectId, ThreadEnd),
+) {
+    if let Ok(thread) = thread_mut(arena, thread) {
+        assert!(thread.call.is_none(), "a thread stopped inside a call");
+        thread.state = ThreadLife::Stopped(end);
+    }
+    if let Ok(process) = process_mut(arena, id)
+        && let Some(entry) = process
+            .threads
+            .iter_mut()
+            .find(|entry| **entry == Some(thread))
+    {
+        *entry = None;
+        drop_reference(arena, thread);
+    }
+}
+
+/// `exit`: ends the running process with `code`. Its threads, the caller too,
+/// stop on their way back to user mode.
+pub(crate) fn exit(id: ObjectId, code: u64) {
+    objects::with_objects(|arena, _| {
+        scheduler::mark(scheduler::current_slot(), ThreadEnd::Exited(code));
+        end(arena, id, ProcessState::Finished(UserReturn::Exited(code)));
     });
-    for reference in refs.into_iter().flatten() {
-        objects::release_handle(reference);
+}
+
+/// Ends the running process for a fault that nobody handles. The thread was in
+/// user mode, so it holds no lock. The whole process ends, because the thread
+/// could hold a lock of its program.
+pub(crate) fn contain_fault(fault: UserFault) {
+    let Some(id) = crate::syscall::running_process() else {
+        panic!("a user fault without a process");
+    };
+    objects::with_objects(|arena, _| {
+        scheduler::mark(scheduler::current_slot(), ThreadEnd::Faulted);
+        end(arena, id, ProcessState::Finished(UserReturn::Fault(fault)));
+    });
+}
+
+/// A page fault of the running thread. If the page is in a range that changes,
+/// it can wait as a call does, on its own kernel stack, with interrupts enabled.
+/// Returns if the program goes on at the same instruction. Otherwise the fault
+/// has ended the process.
+pub(crate) fn page_fault(fault: UserFault, access: Permissions) {
+    let decision = match (crate::syscall::running_process(), fault.address) {
+        (Some(id), Some(address)) => address_space::wait_for_change(id, (address, access)),
+        _ => Fault::Real,
+    };
+    if decision == Fault::Real {
+        contain_fault(fault);
     }
 }
 
@@ -490,29 +627,6 @@ pub(crate) const fn check_can_leave(kind: ObjectKind) -> Result<(), AxiomError> 
     }
 }
 
-/// Gives `pages` to the thread of the running process `id`, which is about to
-/// give up the CPU and can be ended there.
-pub(crate) fn keep_pages(id: ObjectId, pages: Pages) -> Result<(), AxiomError> {
-    // Outside the hold, so a failure frees them after it (O3).
-    let mut pages = Some(pages);
-    objects::with_objects(|arena, _| {
-        let thread = process_ref(arena, id)?.thread;
-        thread_mut(arena, thread)?.building = pages.take();
-        Ok(())
-    })
-}
-
-/// Takes back what [`keep_pages`] stored.
-pub(crate) fn take_pages(id: ObjectId) -> Result<Pages, AxiomError> {
-    objects::with_objects(|arena, _| {
-        let thread = process_ref(arena, id)?.thread;
-        thread_mut(arena, thread)?
-            .building
-            .take()
-            .ok_or(AxiomError::Busy)
-    })
-}
-
 /// Gives back a reference taken a moment ago, so it is not the last and
 /// destroys nothing.
 #[cfg(feature = "qemu-test")]
@@ -544,75 +658,75 @@ pub(crate) fn start_owned(process: Handle) -> Result<Handle, LoadError> {
 }
 
 /// `start` under the `OBJECTS` lock; the scheduler lock is taken inside it
-/// and never switches (S2).
+/// and never switches (S2). From here on the thread holds a reference to its
+/// process.
 pub(crate) fn start_locked(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     let process = process_ref(arena, id)?;
-    let (space, thread, state) = (process.address_space, process.thread, process.state);
-    if state != ProcessState::Ready {
+    if process.state != ProcessState::Ready {
         return Err(AxiomError::Busy);
     }
+    let [Some(first)] = process.threads else {
+        return Err(AxiomError::Busy);
+    };
 
-    let root = space_ref(arena, space)?.root();
-    let thread = thread_ref(arena, thread)?;
+    let root = address_space(arena, id)?.root();
+    let thread = thread_ref(arena, first)?;
     let entry = UserEntry {
         instruction_pointer: thread.entry,
         stack_pointer: thread.stack_top,
         args: thread.args,
     };
-    let kernel_stack = thread.kernel_stack;
+    let slot = thread.slot;
 
-    scheduler::start(NewThread {
-        slot: kernel_stack,
+    arena.retain(id).map_err(arena_error)?;
+    let started = scheduler::start(NewThread {
+        slot,
         process: id,
+        thread: first,
         root,
         entry: &entry,
-    })?;
-    set_state(arena, id, ProcessState::Running)
+    });
+    if let Err(error) = started {
+        drop_reference(arena, id);
+        return Err(error);
+    }
+
+    thread_mut(arena, first)?.state = ThreadLife::Live;
+    process_mut(arena, id)?.state = ProcessState::Running;
+    Ok(())
 }
 
-/// Whether a child has finished, or the scheduler slot to wait on.
-pub(crate) enum Poll {
-    Done(UserReturn),
-    Pending(usize),
+/// Drops the only reference to a process that never ran and has no handle, as
+/// the last handle would be. The reaper destroys it, and `dropper` is not gone
+/// before that.
+pub(crate) fn drop_unstarted(id: ObjectId, dropper: Option<ObjectId>) {
+    let released = objects::with_objects(|arena, _| {
+        objects::release_in(arena, HandleRef::new(id, Rights::NONE), dropper)
+    });
+    // It names the process itself.
+    released.finish();
 }
 
-/// What [`poll`] would find, without reaping the thread. For a process that
-/// has been started, as every child of a user process is.
+/// How the process `id` ended, once its last thread has stopped. `None` before.
 ///
 /// # Errors
 ///
 /// `Busy` if the process has not been started.
-pub(crate) fn peek(arena: &ObjectArena, id: ObjectId) -> Result<Poll, AxiomError> {
+pub(crate) fn ended(arena: &ObjectArena, id: ObjectId) -> Result<Option<UserReturn>, AxiomError> {
     let process = process_ref(arena, id)?;
     match process.state {
-        ProcessState::Finished(result) => Ok(Poll::Done(result)),
         ProcessState::Ready => Err(AxiomError::Busy),
-        ProcessState::Running => Ok(match scheduler::state(process.kernel_stack) {
-            ThreadState::Finished(result) => Poll::Done(result),
-            ThreadState::Free
-            | ThreadState::Runnable
-            | ThreadState::Running
-            | ThreadState::Blocked(_) => Poll::Pending(process.kernel_stack),
-        }),
+        ProcessState::Finished(result) if process.threads.iter().all(Option::is_none) => {
+            Ok(Some(result))
+        }
+        ProcessState::Running | ProcessState::Finished(_) | ProcessState::Killed => Ok(None),
     }
 }
 
-/// Reaps the process's thread if it has finished (starting it first if it
-/// has not run yet). Runs under the `OBJECTS` lock; never switches (S2).
-pub(crate) fn poll(arena: &mut ObjectArena, id: ObjectId) -> Result<Poll, AxiomError> {
-    let process = process_ref(arena, id)?;
-    let (state, kernel_stack) = (process.state, process.kernel_stack);
-    match state {
-        ProcessState::Finished(result) => Ok(Poll::Done(result)),
-        ProcessState::Ready => start_locked(arena, id).map(|()| Poll::Pending(kernel_stack)),
-        ProcessState::Running => match scheduler::reap(kernel_stack) {
-            Some(result) => {
-                set_state(arena, id, ProcessState::Finished(result))?;
-                Ok(Poll::Done(result))
-            }
-            None => Ok(Poll::Pending(kernel_stack)),
-        },
-    }
+/// Records that a `wait` reports the end of the process `id`.
+pub(crate) fn report_end(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
+    process_mut(arena, id)?.end_reported = true;
+    Ok(())
 }
 
 /// The exit status if the process has finished, without blocking; starts
@@ -620,10 +734,15 @@ pub(crate) fn poll(arena: &mut ObjectArena, id: ObjectId) -> Result<Poll, AxiomE
 pub(crate) fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, Access::new(ObjectKind::Process, Rights::READ))?;
-        Ok(match poll(arena, id)? {
-            Poll::Done(result) => Some(result),
-            Poll::Pending(_) => None,
-        })
+        if process_ref(arena, id)?.state == ProcessState::Ready {
+            start_locked(arena, id)?;
+        }
+
+        let ended = ended(arena, id)?;
+        if ended.is_some() {
+            report_end(arena, id)?;
+        }
+        Ok(ended)
     })
 }
 
@@ -646,13 +765,34 @@ pub(crate) fn wait(process: Handle) -> Result<UserReturn, AxiomError> {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn thread_slot(process: Handle) -> Result<usize, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
-        Ok(process_ref(arena, id)?.kernel_stack)
+        Ok(thread_ref(arena, first_thread(arena, id)?)?.slot)
     })
 }
 
-fn set_state(arena: &mut ObjectArena, id: ObjectId, state: ProcessState) -> Result<(), AxiomError> {
-    process_mut(arena, id)?.state = state;
-    Ok(())
+/// The thread of a process that has not ended (test kernels).
+#[cfg(feature = "qemu-test")]
+fn first_thread(arena: &ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
+    process_ref(arena, id)?
+        .threads
+        .iter()
+        .flatten()
+        .next()
+        .copied()
+        .ok_or(AxiomError::NotFound)
+}
+
+/// Processes whose end no `wait` has reported (test kernels).
+#[cfg(feature = "test-user-copy")]
+pub(crate) fn unreported_ends() -> usize {
+    objects::with_objects(|arena, _| {
+        arena
+            .iter()
+            .filter_map(|(id, object)| Some((id, object.as_process().ok()?)))
+            .filter(|(id, process)| {
+                !process.end_reported && matches!(ended(arena, *id), Ok(Some(_)))
+            })
+            .count()
+    })
 }
 
 /// Closes the kernel's handle to a process; the last reference destroys it
@@ -694,11 +834,11 @@ pub(crate) fn configure(process: Handle, entry: u64, args: [u64; 4]) -> Result<(
     let [a0, a1, a2, a3] = args;
     with_process(process, Rights::ADMIN, |arena, _, id| {
         let process = process_ref(arena, id)?;
-        let (thread, state) = (process.thread, process.state);
-        if state != ProcessState::Ready {
+        if process.state != ProcessState::Ready {
             return Err(AxiomError::Busy);
         }
 
+        let thread = first_thread(arena, id)?;
         let thread = thread_mut(arena, thread)?;
         thread.entry = entry;
         thread.args = [a0, a1, a2, a3, 0, 0];
@@ -725,9 +865,15 @@ pub(crate) fn delegate_into(
     })
 }
 
+/// The process created last and its entry registers. The thread that held them
+/// is gone when a case looks at them.
+#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+static LAST_CREATED: spin::Mutex<Option<(ObjectId, [u64; 6])>> = spin::Mutex::new(None);
+
 /// The kind and rights of each handle a child was started with, read from
 /// its entry registers, and how many handles its table holds (test
-/// kernels). `child` is a handle in `parent`'s own table.
+/// kernels). `child` is a handle in `parent`'s own table, and the process
+/// created last.
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
 pub(crate) fn child_grants(
     parent: Handle,
@@ -738,10 +884,13 @@ pub(crate) fn child_grants(
             .handles
             .get(child, Access::new(ObjectKind::Process, Rights::READ))?;
         let process = process_ref(arena, child)?;
-        let thread = thread_ref(arena, process.thread)?;
+        let (_, registers) = LAST_CREATED
+            .lock()
+            .filter(|&(created, _)| created == child)
+            .ok_or(AxiomError::NotFound)?;
 
         let mut grants = alloc::vec::Vec::new();
-        for &raw in thread.args.iter().take(MAX_GRANTS) {
+        for &raw in registers.iter().take(MAX_GRANTS) {
             if raw != 0 {
                 let handle =
                     Handle::from_raw(u32::try_from(raw).map_err(|_| AxiomError::InvalidHandle)?);
@@ -788,7 +937,7 @@ pub(crate) fn program_version(process: Handle) -> Result<Version, AxiomError> {
 #[cfg(feature = "qemu-test")]
 pub(crate) fn thread_handle(process: Handle) -> Result<Handle, AxiomError> {
     with_process(process, Rights::READ, |arena, kernel, id| {
-        let thread = process_ref(arena, id)?.thread;
+        let thread = first_thread(arena, id)?;
         arena.retain(thread).map_err(arena_error)?;
         kernel
             .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
@@ -811,12 +960,12 @@ pub(crate) fn is_live(id: ObjectId) -> bool {
 /// Closes a handle in the process's own table (test kernels).
 #[cfg(feature = "qemu-test")]
 pub(crate) fn close_in(process: Handle, handle: Handle) -> Result<(), AxiomError> {
-    let (id, queue) = with_process(process, Rights::ADMIN, |arena, _, pid| {
+    let released = with_process(process, Rights::ADMIN, |arena, _, pid| {
         with_handles_taken(arena, pid, |arena, handles| {
-            objects::close_handle(arena, handles, handle)
+            objects::close_handle(arena, handles, handle, None)
         })
     })?;
-    objects::release_closed(id, queue);
+    released.finish();
     Ok(())
 }
 

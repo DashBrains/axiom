@@ -128,7 +128,7 @@ validates its arguments. The architecture supplies the corresponding machine
 operations. [Kernel architecture interface](adr/0047-kernel-architecture-interface.md)
 
 On x86-64 the kernel saves the x87, SSE, and SSE2 registers when a user thread
-leaves the CPU and has not finished, and loads them when one comes. It does not
+leaves the CPU and has not stopped, and loads them when one comes. It does not
 use them itself. It never waits for the first use, because a program could then
 find out that another one used them. AVX needs a larger save area and stays off. ARM64 gets the same rule with
 its user mode.
@@ -657,8 +657,15 @@ the received handles.
 `channel_wait` watches for messages, room, or loss of a new channel's
 reader on up to eight channels with a relative deadline. A message on a
 second channel can cancel a wait. A ready entry is a hint, so a later send can
-still find the queue full. [ADR 0046](adr/0046-handles-and-messages.md) also
-defines the planned operation that sends a request and waits for a reply.
+still find the queue full.
+
+ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
+reserves reply memory and handle slots before it queues the request.
+It assigns a request ID and restores the caller's ID on delivery. The
+matching reply can arrive while the caller's ordinary queue is full.
+After the request enters the queue, a failure returns `OutcomeUnknown`.
+A timeout never establishes whether the service acted.
+[Handles and messages](adr/0046-handles-and-messages.md)
 
 ### Performance compared with Linux
 

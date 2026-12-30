@@ -11,7 +11,9 @@
 //! - **Changes** have a beginning and an end. In between, the range is marked,
 //!   and every other operation on it answers [`Refusal::Changing`]: the caller
 //!   waits and asks again. [`MappingTable::find_free`] never picks a marked
-//!   range.
+//!   range. The mark says which permissions the range has after the change, so
+//!   that a page fault can tell whether it has to wait
+//!   ([`MappingTable::change_at`]).
 //! - **Objects** (`T`) are the caller's references. Each mapped range owns
 //!   one. Splitting a mapping needs another, which
 //!   [`MappingTable::check_unmap`] and [`MappingTable::check_protect`] name,
@@ -163,13 +165,22 @@ impl fmt::Display for Refusal {
 
 impl core::error::Error for Refusal {}
 
+/// The mark on a range in an unfinished change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Change {
+    /// A number that no other change of the table has.
+    pub id: u64,
+    /// What the range allows after the change: nothing if it is unmapped.
+    pub permissions: Permissions,
+}
+
 /// A range in use.
 #[derive(Clone, Copy, Debug)]
 struct Entry<T> {
     span: Span,
     /// `None` for a reservation.
     mapping: Option<Mapping<T>>,
-    is_changing: bool,
+    change: Option<Change>,
 }
 
 impl<T: Copy> Entry<T> {
@@ -177,7 +188,7 @@ impl<T: Copy> Entry<T> {
         Self {
             span,
             mapping: None,
-            is_changing: false,
+            change: None,
         }
     }
 
@@ -211,6 +222,8 @@ pub struct MappingTable<T> {
     limits: Span,
     /// The ranges in use, by address.
     entries: Vec<Entry<T>>,
+    /// How many changes have begun.
+    changes: u64,
 }
 
 impl<T: Copy> MappingTable<T> {
@@ -219,6 +232,7 @@ impl<T: Copy> MappingTable<T> {
         Self {
             limits,
             entries: Vec::new(),
+            changes: 0,
         }
     }
 
@@ -242,7 +256,23 @@ impl<T: Copy> MappingTable<T> {
 
     /// Whether a page of `span` is in an unfinished change.
     pub fn is_changing(&self, span: Span) -> bool {
-        self.touched(span).iter().any(|entry| entry.is_changing)
+        self.touched(span)
+            .iter()
+            .any(|entry| entry.change.is_some())
+    }
+
+    /// The unfinished change of the range around `address`.
+    pub fn change_at(&self, address: u64) -> Option<Change> {
+        self.entry_at(address)?.change
+    }
+
+    fn entry_at(&self, address: u64) -> Option<&Entry<T>> {
+        let next = self
+            .entries
+            .partition_point(|entry| entry.span.end <= address);
+        self.entries
+            .get(next)
+            .filter(|entry| entry.span.start <= address)
     }
 
     /// The lowest free range of `length` bytes.
@@ -277,7 +307,7 @@ impl<T: Copy> MappingTable<T> {
         if let Some(entry) = entry
             && entry.span.start <= address
         {
-            if entry.is_changing {
+            if entry.change.is_some() {
                 return Err(Refusal::Changing);
             }
             return Ok(Region {
@@ -360,12 +390,13 @@ impl<T: Copy> MappingTable<T> {
         };
         self.check_map(span, placement)?;
 
+        let change = Some(self.next_change(mapping.permissions));
         self.replace(
             span,
             Some(Entry {
                 span,
                 mapping: Some(mapping),
-                is_changing: true,
+                change,
             }),
         );
         Ok(())
@@ -374,7 +405,7 @@ impl<T: Copy> MappingTable<T> {
     /// Ends the change that [`begin_map`](Self::begin_map) began for `span`.
     pub fn finish_map(&mut self, span: Span) {
         for entry in self.touched_mut(span) {
-            entry.is_changing = false;
+            entry.change = None;
         }
     }
 
@@ -408,7 +439,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_unmap(&mut self, span: Span) -> Result<(), Refusal> {
         self.check_unmap(span)?;
 
-        self.split_and_mark(span);
+        self.split_and_mark(span, Permissions::NONE);
         Ok(())
     }
 
@@ -418,7 +449,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn take_object(&mut self, span: Span) -> Option<T> {
         self.touched_mut(span)
             .iter_mut()
-            .filter(|entry| entry.is_changing)
+            .filter(|entry| entry.change.is_some())
             .find_map(|entry| entry.mapping.take())
             .map(|mapping| mapping.object)
     }
@@ -474,7 +505,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_protect(&mut self, span: Span, permissions: Permissions) -> Result<(), Refusal> {
         self.check_protect(span, permissions)?;
 
-        self.split_and_mark(span);
+        self.split_and_mark(span, permissions);
         Ok(())
     }
 
@@ -483,7 +514,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn changing_mappings(&self, span: Span) -> impl Iterator<Item = (Span, Mapping<T>)> {
         self.touched(span)
             .iter()
-            .filter(|entry| entry.is_changing)
+            .filter(|entry| entry.change.is_some())
             .filter_map(move |entry| {
                 let part = entry.span.common(span)?;
                 let mapping = entry.mapping?;
@@ -496,7 +527,7 @@ impl<T: Copy> MappingTable<T> {
     /// `span` with the same `permissions`.
     pub fn finish_protect(&mut self, span: Span, permissions: Permissions) {
         for entry in self.touched_mut(span) {
-            entry.is_changing = false;
+            entry.change = None;
             if let Some(mapping) = &mut entry.mapping {
                 mapping.permissions = permissions;
             }
@@ -555,12 +586,21 @@ impl<T: Copy> MappingTable<T> {
         Ok(objects)
     }
 
-    /// Marks exactly the pages of `span` as changing.
-    fn split_and_mark(&mut self, span: Span) {
+    fn next_change(&mut self, permissions: Permissions) -> Change {
+        self.changes += 1;
+        Change {
+            id: self.changes,
+            permissions,
+        }
+    }
+
+    /// Marks exactly the pages of `span` as changing to `permissions`.
+    fn split_and_mark(&mut self, span: Span, permissions: Permissions) {
+        let change = self.next_change(permissions);
         self.split_at(span.start);
         self.split_at(span.end);
         for entry in self.touched_mut(span) {
-            entry.is_changing = true;
+            entry.change = Some(change);
         }
     }
 
