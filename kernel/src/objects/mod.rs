@@ -184,19 +184,6 @@ impl Object {
         Ok(file)
     }
 
-    /// The node of an open directory.
-    ///
-    /// # Errors
-    ///
-    /// `WrongKind` for any other object.
-    pub(crate) fn as_directory(&self) -> Result<vfs::NodeId, AxiomError> {
-        let Self::Directory(node) = self else {
-            return Err(AxiomError::WrongKind);
-        };
-
-        Ok(*node)
-    }
-
     /// The node behind an open file or directory.
     ///
     /// # Errors

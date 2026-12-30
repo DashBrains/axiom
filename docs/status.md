@@ -1,5 +1,84 @@
 # Axiom status
 
+## M33 memory objects, step 1
+
+Complete on macOS, with two checks open (see below). Every user program now
+records the kernel interface version it was built for, and every system call with
+a user buffer checks, copies, and takes effect in one hold of the kernel lock.
+This is the part of [ADR 0044](adr/0044-kernel-abi-version-and-entry-library.md)
+and [ADR 0045](adr/0045-memory-objects-and-user-copy.md) that must exist
+before a mapping can change. There is no memory object, no map call, and no heap
+yet.
+
+The kernel interface version is 1.1. A program's version note is read by one
+parser in `elf-check`. The image packer refuses a program without a note, and
+`spawn` returns `AbiMismatch` (21) for a version the kernel does not serve. The
+kernel prints both versions. A program without a note is version 1.0 and still
+runs. Provisional calls will start at 64. None exists yet.
+
+A call now works in rounds. Each round checks the handles, buffers, objects, and
+resources, and either takes effect or has none. If a page is absent, the call
+releases the lock, waits, and starts again. A page that cannot be supplied is
+`PageUnavailable` (22). The kernel copies through its own mapping of physical
+memory. File calls, `spawn`, and `net_send` do their device work outside
+the lock. No production path makes a page absent yet, so only the tests
+exercise the wait.
+
+- `protocols/kernel-abi/` holds the version rules, the two error codes, and the
+  first provisional number. `runtime/native/` emits the note, and the linker
+  scripts of all 21 programs keep it.
+- `system/process/elf-check/` parses the note, `tools/mkinitramfs/` refuses
+  programs without one, and `kernel/src/process/` checks the version before it
+  maps anything. `system/shell/sh/`, `edit-core`, and `fat32` name the new
+  errors.
+- `kernel/src/syscall/` holds the copy rule in `user_memory.rs`, and every
+  call with a buffer uses it. `kernel/src/arch/x86_64/`,
+  `kernel/src/memory/`, and `kernel/src/scheduler/` provide absent pages, the
+  copy through the physical mapping, and the page wait. The old copy through user
+  addresses is gone.
+- `kernel/src/tests/` and `tools/test-serial.sh` gain the `abi-version` and
+  `user-copy` cases. The invariants, architecture, design, development, and
+  README documents describe the new rules.
+
+Decisions:
+
+- `.data.rel.ro` moved from `.rodata` to `.data` in the linker scripts. It
+  made the read-only segment writable, and the note could not share a page with
+  it. The read-only data of those programs is now mapped read-only.
+- `mkinitramfs --archived NAME` accepts one named program without a note.
+- `rename` checks both path lengths before either buffer. A call with a
+  bad first pointer and a too-long second path now returns `InvalidPath`.
+- The `EXECUTE` and `TRANSFER` rights wait for the calls that use them.
+- `elf-check` now depends on the workspace crate `abi`. No registry dependency
+  was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 477 host tests and third-party notices.
+  `tools/ci.sh miri` passed all 29 driver tests.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` each passed all 43
+  x86-64 cases. The 41 older cases passed with unchanged expectations.
+  `tools/test-serial.sh --arch aarch64 boot breakpoint panic` passed all three
+  ARM64 cases. The runs used `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_DEV_DEBUG=0` to limit disk use.
+- `tools/build-image.sh --release` produced the same 901,648-byte boot archive
+  here and from a fresh copy of the source at another path, with SHA-256
+  `19c6ea64bbb4c09882b6a30db2abea9003d466f81446c0e4a39b69d076cd5c03`. The archive
+  differs from the last entry because the programs now carry the note, and the
+  linker scripts and the runtime changed.
+- Before the change, `user-copy` failed at its first check with a kernel page
+  fault on a user address. Six mutations each failed a test and were reverted:
+  no check after the wait, a copy from the user address, any minor version
+  accepted, a missing note accepted, the wait registered after the lock was
+  released, and written pages not marked as modified.
+
+Known limits: the kernel has one CPU and one thread per process, so the tests
+change mappings between rounds from the kernel instead of from a second
+thread. A program that touches an absent page itself still faults. Two calls on
+one open file take turns only because device work never gives up the CPU. The
+Ubuntu 24.04 container check and the interactive smoke test have not run. The
+next step, memory objects and the mapping calls, has not started.
+
 ## M31 ARM64 boot canary
 
 Complete. Axiom's UEFI loader boots the

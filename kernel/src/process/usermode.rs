@@ -190,7 +190,8 @@ impl UserContext {
     #[cfg(any(
         feature = "test-spawn",
         feature = "test-ipc",
-        feature = "test-services"
+        feature = "test-services",
+        feature = "test-user-copy"
     ))]
     pub(crate) fn handle(&self) -> Handle {
         self.process

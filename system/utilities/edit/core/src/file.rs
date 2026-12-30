@@ -390,7 +390,9 @@ pub fn describe(error: AxiomError) -> &'static str {
         | AxiomError::InvalidImage
         | AxiomError::PeerClosed
         | AxiomError::TimedOut
-        | AxiomError::Unavailable => "unexpected error",
+        | AxiomError::Unavailable
+        | AxiomError::AbiMismatch
+        | AxiomError::PageUnavailable => "unexpected error",
     }
 }
 

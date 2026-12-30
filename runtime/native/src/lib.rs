@@ -38,6 +38,12 @@ use abi::fs::{DirEntry, MAX_NAME, NodeKind, Stat};
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS};
 use abi::{AxiomError, Handle, Rights, syscall};
 
+/// The ABI version this program was built for. The program's linker script
+/// keeps the section, and the loader and the image packer read it.
+#[used]
+#[unsafe(link_section = ".note.axiom")]
+static ABI_NOTE: abi::version::Note = abi::version::NOTE;
+
 /// Exit status after a panic.
 pub const PANIC_STATUS: u64 = 101;
 

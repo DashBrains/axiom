@@ -15,9 +15,10 @@
 
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::MapToError;
+use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::structures::paging::{
     FrameAllocator as TableFrameSource, Mapper, OffsetPageTable, Page, PageSize, PageTable,
-    PageTableFlags, PhysFrame, Size4KiB,
+    PageTableFlags, PageTableIndex, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -29,6 +30,10 @@ use crate::memory::{Frame, FrameAllocator};
 const KERNEL_HALF: usize = 256;
 const ENTRIES: usize = 512;
 const USER_WINDOW_INDEX: u16 = 1;
+/// Marks a leaf entry in the user window whose page is mapped but absent: no
+/// access can use it now. The CPU ignores the bit, because `PRESENT` is
+/// clear. The entry keeps the page's frame and permissions.
+const ABSENT: PageTableFlags = PageTableFlags::BIT_9;
 
 /// Base page geometry used by the frame allocator and user ABI.
 pub(crate) const PAGE_SIZE: u64 = Size4KiB::SIZE;
@@ -52,6 +57,46 @@ pub(crate) enum UserPage {
 pub(crate) struct UserAccess {
     pub writable: bool,
     pub executable: bool,
+}
+
+/// An address in the user half of the address space `root`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UserAddress {
+    pub(crate) root: u64,
+    pub(crate) virt: u64,
+}
+
+/// A page mapped in the user window, as a page-table walk finds it.
+pub(crate) struct UserLeaf {
+    pub(crate) access: UserAccess,
+    /// Whether an access can use the page now. If not, a system call that
+    /// needs the page waits for it (U7).
+    pub(crate) is_present: bool,
+    /// Physical address of the level-1 table that maps the page, and the
+    /// page's entry in it.
+    table: u64,
+    index: PageTableIndex,
+    /// Physical address of the page's frame.
+    frame: u64,
+    /// Offset in the page of the address that was looked up.
+    within: u64,
+}
+
+/// What a test does to a mapped user page, as if another thread or the
+/// memory manager had done it.
+#[cfg(feature = "test-user-copy")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PageChange {
+    /// The page becomes absent. Its frame keeps the content.
+    Leave,
+    /// An absent page becomes present.
+    Arrive,
+    /// The page becomes read-only.
+    Protect,
+    /// The page's modified bit is cleared.
+    Clean,
+    /// The mapping goes away, and its frame is freed.
+    Unmap,
 }
 
 /// A page of RAM to map into the kernel half, and the frame that backs it.
@@ -105,6 +150,20 @@ pub enum MapError {
     KernelMappingsFrozen,
     /// The address space is the active one, or the kernel's own.
     InUse,
+}
+
+/// `access`, reduced to what an entry with `flags` also grants. `None` for an
+/// entry that is not user-accessible or maps a huge page.
+fn narrow(access: UserAccess, flags: PageTableFlags) -> Option<UserAccess> {
+    if !flags.contains(PageTableFlags::USER_ACCESSIBLE) || flags.contains(PageTableFlags::HUGE_PAGE)
+    {
+        return None;
+    }
+
+    Some(UserAccess {
+        writable: access.writable && flags.contains(PageTableFlags::WRITABLE),
+        executable: access.executable && !flags.contains(PageTableFlags::NO_EXECUTE),
+    })
 }
 
 fn map_to_error(error: MapToError<Size4KiB>) -> MapError {
@@ -411,71 +470,177 @@ impl KernelPageTable {
         Ok(())
     }
 
-    /// Effective user access to the page containing `virt` in the address
-    /// space `root`. `None` unless every level of the walk is present and
-    /// user-accessible and the leaf is a 4 KiB page (U6).
-    pub(crate) fn user_access(&self, root: u64, virt: u64) -> Option<UserAccess> {
-        let virt = VirtAddr::try_new(virt).ok()?;
+    /// The page mapped at `address`. `None` unless every table of the walk is present and user-accessible and the leaf is
+    /// a user-accessible 4 KiB page, present or absent (U6).
+    pub(crate) fn user_leaf(&self, address: UserAddress) -> Option<UserLeaf> {
+        let virt = VirtAddr::try_new(address.virt).ok()?;
         let offset = self.mapper.phys_offset();
-        let indices = [
-            virt.p4_index(),
-            virt.p3_index(),
-            virt.p2_index(),
-            virt.p1_index(),
-        ];
-        let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let mut access = UserAccess {
             writable: true,
             executable: true,
         };
-        let mut table_phys = root;
+        let mut table = address.root;
 
-        for (level, index) in indices.into_iter().enumerate() {
-            // SAFETY: `table_phys` is `root` or a present, non-huge entry's
+        for index in [virt.p4_index(), virt.p3_index(), virt.p2_index()] {
+            // SAFETY: `table` is `root` or a present, non-huge entry's
             // next-level table, which the physical alias maps; the shared
             // borrow of `self` keeps the tables from changing meanwhile.
-            let table = unsafe { &*(offset + table_phys).as_ptr::<PageTable>() };
-            let entry = &table[index];
-            let flags = entry.flags();
-            if !flags.contains(required) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            let entries = unsafe { &*(offset + table).as_ptr::<PageTable>() };
+            let entry = &entries[index];
+            if !entry.flags().contains(PageTableFlags::PRESENT) {
                 return None;
             }
-            access.writable &= flags.contains(PageTableFlags::WRITABLE);
-            access.executable &= !flags.contains(PageTableFlags::NO_EXECUTE);
-            if level == indices.len() - 1 {
-                return Some(access);
-            }
-            table_phys = entry.addr().as_u64();
+            access = narrow(access, entry.flags())?;
+            table = entry.addr().as_u64();
         }
-        None
+
+        let index = virt.p1_index();
+        // SAFETY: as above; `table` is the level-1 table of the walk.
+        let entries = unsafe { &*(offset + table).as_ptr::<PageTable>() };
+        let entry = &entries[index];
+        let is_present = entry.flags().contains(PageTableFlags::PRESENT);
+        if !is_present && !entry.flags().contains(ABSENT) {
+            return None;
+        }
+
+        Some(UserLeaf {
+            access: narrow(access, entry.flags())?,
+            is_present,
+            table,
+            index,
+            frame: entry.addr().as_u64(),
+            within: u64::from(virt.page_offset()),
+        })
     }
 
-    /// Physical frame backing the user page at `virt` in `root`, if mapped
-    /// user-accessible (test kernels: shows address spaces don't share
-    /// user frames).
+    /// Copies the user memory at `address` into `destination`, through the physical alias. Reads nothing and returns
+    /// `None` if the bytes cross a page boundary, or if the page is unmapped
+    /// or absent.
+    pub(crate) fn read_user_page(
+        &self,
+        address: UserAddress,
+        destination: &mut [u8],
+    ) -> Option<()> {
+        let leaf = self.user_leaf(address)?;
+        let alias = self.present_bytes(&leaf, destination.len())?;
+
+        // SAFETY: `present_bytes` returned the physical alias of this many
+        // bytes of one frame, which a user mapping owns; no Rust reference to
+        // user frames exists, and the destination is a kernel buffer. On one
+        // CPU no user code runs during the copy.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                alias.as_ptr::<u8>(),
+                destination.as_mut_ptr(),
+                destination.len(),
+            );
+        }
+        Some(())
+    }
+
+    /// Copies `source` to the user memory at `address`, through the physical alias, and marks the page as modified, as
+    /// a write by the program would. Writes nothing and returns `None` if the
+    /// bytes cross a page boundary, or if the page is unmapped, absent, or
+    /// read-only.
+    pub(crate) fn write_user_page(&mut self, address: UserAddress, source: &[u8]) -> Option<()> {
+        let leaf = self.user_leaf(address)?;
+        if !leaf.access.writable {
+            return None;
+        }
+        let alias = self.present_bytes(&leaf, source.len())?;
+
+        // SAFETY: as in `read_user_page`, with the source a kernel buffer;
+        // `&mut self` excludes concurrent page-table changes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr(), alias.as_mut_ptr::<u8>(), source.len());
+        }
+
+        let entry = self.user_leaf_entry(&leaf);
+        let flags = entry.flags() | PageTableFlags::ACCESSED | PageTableFlags::DIRTY;
+        entry.set_flags(flags);
+        Some(())
+    }
+
+    /// The physical alias of `length` bytes from the address that `leaf` was
+    /// found for.
+    /// `None` if the page is absent or the bytes do not fit in it.
+    fn present_bytes(&self, leaf: &UserLeaf, length: usize) -> Option<VirtAddr> {
+        let end = leaf.within.checked_add(u64::try_from(length).ok()?)?;
+        if !leaf.is_present || end > PAGE_SIZE {
+            return None;
+        }
+
+        Some(self.mapper.phys_offset() + leaf.frame + leaf.within)
+    }
+
+    /// The page-table entry that `leaf` was read from.
+    fn user_leaf_entry(&mut self, leaf: &UserLeaf) -> &mut PageTableEntry {
+        let table = self.mapper.phys_offset() + leaf.table;
+
+        // SAFETY: `leaf.table` is a live level-1 table of an address space
+        // (see `user_leaf`), reached through the physical alias; `&mut self`
+        // excludes any other page-table access while the entry is borrowed.
+        let entries = unsafe { &mut *table.as_mut_ptr::<PageTable>() };
+        &mut entries[leaf.index]
+    }
+
+    /// Applies `change` to the page mapped at `address`, in an active address
+    /// space or not. `None` if no page
+    /// is mapped there, otherwise the frame of a page it unmapped.
+    #[cfg(feature = "test-user-copy")]
+    pub(crate) fn change_user_page(
+        &mut self,
+        address: UserAddress,
+        change: PageChange,
+    ) -> Option<Option<Frame>> {
+        let leaf = self.user_leaf(address)?;
+        let entry = self.user_leaf_entry(&leaf);
+        let mut flags = entry.flags();
+        match change {
+            PageChange::Leave => {
+                flags.remove(PageTableFlags::PRESENT);
+                flags.insert(ABSENT);
+            }
+            PageChange::Arrive => {
+                flags.remove(ABSENT);
+                flags.insert(PageTableFlags::PRESENT);
+            }
+            PageChange::Protect => flags.remove(PageTableFlags::WRITABLE),
+            PageChange::Clean => flags.remove(PageTableFlags::DIRTY),
+            PageChange::Unmap => {}
+        }
+        entry.set_flags(flags);
+        let is_unmapped = matches!(change, PageChange::Unmap);
+        if is_unmapped {
+            entry.set_unused();
+        }
+        x86_64::instructions::tlb::flush(VirtAddr::try_new(address.virt).ok()?);
+
+        // SAFETY: the frame was handed out for this mapping, whose entry and
+        // TLB entry were just cleared, and no token for it exists (F4).
+        Some(is_unmapped.then(|| unsafe { Frame::reclaim(leaf.frame) }))
+    }
+
+    /// Whether the user page at `address` is marked as modified.
+    #[cfg(feature = "test-user-copy")]
+    pub(crate) fn user_page_modified(&mut self, address: UserAddress) -> Option<bool> {
+        let leaf = self.user_leaf(address)?;
+        let flags = self.user_leaf_entry(&leaf).flags();
+        Some(flags.contains(PageTableFlags::DIRTY))
+    }
+
+    /// Physical frame of the user page mapped at `virt` in `root`, present or
+    /// absent (test kernels: shows address spaces don't share user frames).
     #[cfg(feature = "qemu-test")]
     pub(crate) fn user_frame(&self, root: u64, virt: u64) -> Option<u64> {
-        self.user_access(root, virt)?;
-        let offset = self.mapper.phys_offset();
-        let virt = VirtAddr::try_new(virt).ok()?;
-        let mut table_phys = root;
-        for index in [
-            virt.p4_index(),
-            virt.p3_index(),
-            virt.p2_index(),
-            virt.p1_index(),
-        ] {
-            // SAFETY: `user_access` just proved every level present and
-            // non-huge; the tables are reached through the physical alias.
-            let table = unsafe { &*(offset + table_phys).as_ptr::<PageTable>() };
-            table_phys = table[index].addr().as_u64();
-        }
-        Some(table_phys)
+        self.user_leaf(UserAddress { root, virt })
+            .map(|leaf| leaf.frame)
     }
 
     /// The bytes of the user page at `virt` in `root`, through the physical
-    /// alias (test kernels: the syscall proxy's mailbox). `None` if the page
-    /// is not mapped user-accessible.
+    /// alias (test kernels: the syscall proxy's mailbox). An absent page's
+    /// bytes are the content it arrives with. `None` if the page is not
+    /// mapped user-accessible.
     #[cfg(feature = "qemu-test")]
     pub(crate) fn user_page_mut(&mut self, root: u64, virt: u64) -> Option<&mut [u8; FRAME_BYTES]> {
         let frame = self.user_frame(root, virt)?;
@@ -593,7 +758,10 @@ impl Teardown<'_> {
         let table = unsafe { &mut *(self.offset + table_phys).as_mut_ptr::<PageTable>() };
         for entry in table.iter_mut().take(ENTRIES) {
             let flags = entry.flags();
-            if !flags.contains(PageTableFlags::PRESENT) {
+            // An absent user page still owns its frame.
+            let is_mapped =
+                flags.contains(PageTableFlags::PRESENT) || (level == 1 && flags.contains(ABSENT));
+            if !is_mapped {
                 continue;
             }
 

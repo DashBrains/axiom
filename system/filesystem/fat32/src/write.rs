@@ -111,7 +111,9 @@ impl From<AxiomError> for CheckError {
             | AxiomError::Corrupted
             | AxiomError::PeerClosed
             | AxiomError::TimedOut
-            | AxiomError::Unavailable => Self::Corrupted("unreadable metadata"),
+            | AxiomError::Unavailable
+            | AxiomError::AbiMismatch
+            | AxiomError::PageUnavailable => Self::Corrupted("unreadable metadata"),
         }
     }
 }

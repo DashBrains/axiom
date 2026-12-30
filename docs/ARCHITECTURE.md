@@ -50,14 +50,26 @@ classes. The x86-64 adapter supplies the vector carried by the current wait reco
 The kernel owns physical frames and page tables. Each process has a separate
 user address space and shares the supervisor-only kernel half. The loader
 validates static ELF segment ranges and permissions and maps a guarded user
-stack. It rejects writable executable segments. The scheduler runs one thread
+stack. It rejects writable executable segments. A note in the program file
+names the kernel interface version the program was built for. The image packer
+and the loader read it with the same parser and refuse a version they do not
+serve. [Kernel ABI version](adr/0044-kernel-abi-version-and-entry-library.md)
+
+The scheduler runs one thread
 per process and a kernel thread that runs the cooperative executor and idle
 loop. The 100 Hz PIT preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
 user faults by ending the offending program.
 
-User programs enter the kernel through `int 0x80`. The kernel validates
-pointers against the calling address space before copying data. It resolves
+User programs enter the kernel through `int 0x80`. A system call checks its
+handles, buffers, and objects and takes effect in one hold of the object lock.
+It copies through the kernel's own mapping of physical memory and never uses a
+user address. If a page of a buffer is absent, the call releases the lock, waits,
+and checks everything again. File calls and frame sends do their device work
+outside the lock, on kernel buffers.
+[Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
+
+The kernel resolves
 opaque handles in the caller's table and checks slot, generation, object
 kind, and rights. Handles are identifiers and never encode kernel pointers.
 Duplication, transfer, and process creation can reduce rights. The object arena

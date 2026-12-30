@@ -5,12 +5,18 @@ use object_arena::ObjectId;
 
 use super::{user_handle, with_own_handles};
 use crate::objects::{self, arena_error, undo_insert};
+use crate::{process, scheduler};
 
 /// `close(handle)`: closes a handle in the caller's table and drops its
-/// reference.
-pub(super) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
+/// reference. A call of the process that waits for a page checks its handles
+/// again.
+pub(crate) fn close(process: ObjectId, handle: u64) -> Result<(), AxiomError> {
     let handle = user_handle(handle)?;
-    let object = with_own_handles(process, |_, handles| handles.close(handle))?;
+    let object = with_own_handles(process, |arena, handles| {
+        let object = handles.close(handle)?;
+        scheduler::wake_page_waiters(process::address_space(arena, process)?);
+        Ok(object)
+    })?;
     objects::release(&[object]);
     Ok(())
 }

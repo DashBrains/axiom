@@ -187,6 +187,9 @@ fn run_program(inv: &mut Invocation<'_, Sh>, name: &str) -> bool {
         Err(AxiomError::InvalidImage) => {
             inv.print(format_args!("sh: {name}: not a valid program\n"));
         }
+        Err(AxiomError::AbiMismatch) => {
+            inv.print(format_args!("sh: {name}: built for another kernel ABI\n"));
+        }
         Err(error) => inv.print(format_args!("sh: {name}: {error:?}\n")),
     }
 

@@ -2,9 +2,12 @@
 //! and run by `tools/test-serial.sh`. With no case selected, the image is the
 //! plain boot test.
 
+#[cfg(feature = "test-abi-version")]
+mod abi_version;
 #[cfg(feature = "test-block")]
 mod block;
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-block",
     feature = "test-clock",
     feature = "test-dns",
@@ -22,6 +25,7 @@ mod block;
     feature = "test-services",
     feature = "test-spawn",
     feature = "test-tcp",
+    feature = "test-user-copy",
     feature = "test-user-negative"
 ))]
 mod checks;
@@ -72,6 +76,7 @@ mod netd;
 #[cfg(feature = "test-process")]
 mod process;
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
@@ -87,7 +92,8 @@ mod process;
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "test-user-copy"
 ))]
 mod proxy;
 #[cfg(feature = "test-route")]
@@ -104,6 +110,8 @@ mod tcp;
 mod timer;
 #[cfg(feature = "test-user")]
 mod user;
+#[cfg(feature = "test-user-copy")]
+pub(crate) mod user_copy;
 #[cfg(feature = "test-user-negative")]
 mod user_negative;
 
@@ -113,6 +121,7 @@ use crate::console::println;
 
 /// Everything a process can hold, for leak checks.
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
@@ -130,7 +139,8 @@ use crate::console::println;
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "test-user-copy"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -151,6 +161,7 @@ pub(crate) struct Counts {
 }
 
 #[cfg(any(
+    feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
     feature = "test-fs",
@@ -168,7 +179,8 @@ pub(crate) struct Counts {
     feature = "test-http",
     feature = "test-clock",
     feature = "test-https",
-    feature = "test-route"
+    feature = "test-route",
+    feature = "test-user-copy"
 ))]
 #[expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 pub(crate) fn counts() -> Counts {
@@ -207,6 +219,7 @@ fn low_byte(value: usize) -> u8 {
 }
 
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
+    + cfg!(feature = "test-abi-version") as usize
     + cfg!(feature = "test-panic") as usize
     + cfg!(feature = "test-page-fault") as usize
     + cfg!(feature = "test-double-fault") as usize
@@ -241,7 +254,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-http") as usize
     + cfg!(feature = "test-clock") as usize
     + cfg!(feature = "test-https") as usize
-    + cfg!(feature = "test-route") as usize;
+    + cfg!(feature = "test-route") as usize
+    + cfg!(feature = "test-user-copy") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -287,6 +301,8 @@ fn run_selected_case() {
     user::run();
     #[cfg(feature = "test-user-negative")]
     user_negative::run();
+    #[cfg(feature = "test-abi-version")]
+    abi_version::run();
     #[cfg(feature = "test-elf")]
     elf::run();
     #[cfg(feature = "test-elf-malformed")]
@@ -331,6 +347,8 @@ fn run_selected_case() {
     https::run();
     #[cfg(feature = "test-route")]
     route::run();
+    #[cfg(feature = "test-user-copy")]
+    user_copy::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

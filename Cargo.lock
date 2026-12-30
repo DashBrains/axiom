@@ -289,6 +289,9 @@ dependencies = [
 [[package]]
 name = "elf-check"
 version = "0.6.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "elliptic-curve"

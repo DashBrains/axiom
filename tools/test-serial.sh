@@ -92,8 +92,10 @@ readonly x86_session_table=(
     'shell|self|shell|-|fixture|-|a scripted session of the kernel shell, ending with reboot'
     'user|self|batch|-|fat|-|a ring-3 program writes via int 0x80 and exits; the kernel stays responsive'
     'user-negative|self|batch|-|fat|-|bad syscall arguments and handles are rejected, ring-3 faults contained'
+    'user-copy|self|batch|peer|fat|-|calls whose pages are absent, leave, or change wait, retry, or fail without effect'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
+    'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
     'process|self|batch|-|fat|-|50 spawn/wait/destroy cycles leak nothing; address-space and handle checks'
     'handles|self|batch|-|fat|-|duplicate, close, and yield syscalls from ring 3'
     'sched|self|batch|-|fat|-|spinners never freeze the kernel, sleepers are not polled, kills leak nothing'
@@ -1131,6 +1133,24 @@ check_case() {
             expect_lines '^(axiom[$>] )*ipc: .* ok$' 49
             expect_lines '^test ipc: 49 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
+            ;;
+        abi-version)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*abi-version: .* ok$' 15
+            expect_lines '^test abi-version: 15 checks passed$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.2, this kernel has 1\.1$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.1$' 4
+            expect_lines '^hello from user mode$' 3
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        user-copy)
+            expect_status "$status_success"
+            expect_lines '^(axiom[$>] )*user-copy: .* ok$' 127
+            expect_lines '^test user-copy: 127 checks passed$' 1
+            expect_lines 'user-copy: this line appears once' 1
+            expect_lines 'KERNEL PANIC' 0
+            expect_peer_lines 'quit' 1
+            expect_clean_peer
             ;;
         net)
             expect_status "$status_success"

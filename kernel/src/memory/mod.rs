@@ -11,8 +11,13 @@ pub(crate) mod mmio;
 use spin::Mutex;
 
 use crate::arch::RegionMap;
+#[cfg(feature = "test-user-copy")]
+use crate::arch::paging::PageChange;
+#[cfg(feature = "qemu-test")]
+use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
-    KernelPage, KernelPageTable, MapError, Reclaimed, UserAccess, UserFrameMapping, UserPage,
+    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserFrameMapping, UserLeaf,
+    UserPage,
 };
 use crate::boot::{BootData, MemoryRegionKind};
 use frame::{FRAME_BYTES, FRAME_SIZE};
@@ -397,13 +402,86 @@ pub(crate) fn map_user_page(
     Ok(())
 }
 
-/// Effective user access to the page containing `virt` in the address
-/// space (or kernel table) `root`.
-pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
+/// The page mapped at `address`, present or absent. The root is a live address
+/// space or the kernel's own table.
+pub(crate) fn user_leaf(address: UserAddress) -> Option<UserLeaf> {
     let memory = MEMORY.lock();
     let memory = memory.as_ref()?;
-    if root != memory.page_table.kernel_root() && !memory.is_space(root) {
+    if address.root != memory.page_table.kernel_root() && !memory.is_space(address.root) {
         return None;
     }
-    memory.page_table.user_access(root, virt)
+    memory.page_table.user_leaf(address)
+}
+
+/// Effective user access to the page containing `virt` in `root` (test
+/// kernels).
+#[cfg(feature = "qemu-test")]
+pub(crate) fn user_access(root: u64, virt: u64) -> Option<UserAccess> {
+    user_leaf(UserAddress { root, virt }).map(|leaf| leaf.access)
+}
+
+/// Copies the user memory at `from`, in a live address space, into
+/// `destination`, through the physical alias (U7). `None` if a page of the
+/// range is unmapped or absent.
+pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Option<()> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.is_space(from.root).then_some(())?;
+
+    while !destination.is_empty() {
+        let count = left_in_page(from.virt).min(destination.len());
+        let (now, rest) = core::mem::take(&mut destination).split_at_mut_checked(count)?;
+        memory.page_table.read_user_page(from, now)?;
+        from.virt = from.virt.checked_add(u64::try_from(count).ok()?)?;
+        destination = rest;
+    }
+    Some(())
+}
+
+/// Copies `source` to the user memory at `to`, in a live address space,
+/// through the physical alias, and marks each page as modified (U7). `None` if
+/// a page of the range is unmapped, absent, or read-only.
+pub(crate) fn write_user(mut to: UserAddress, mut source: &[u8]) -> Option<()> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    memory.is_space(to.root).then_some(())?;
+
+    while !source.is_empty() {
+        let count = left_in_page(to.virt).min(source.len());
+        let (now, rest) = source.split_at_checked(count)?;
+        memory.page_table.write_user_page(to, now)?;
+        to.virt = to.virt.checked_add(u64::try_from(count).ok()?)?;
+        source = rest;
+    }
+    Some(())
+}
+
+/// Bytes from `virt` to the end of its page.
+const fn left_in_page(virt: u64) -> usize {
+    FRAME_BYTES - to_usize(virt & (FRAME_SIZE - 1))
+}
+
+/// Applies `change` to the user page at `address`, in a live address space
+/// (the copy tests).
+#[cfg(feature = "test-user-copy")]
+pub(crate) fn change_user_page(address: UserAddress, change: PageChange) -> Option<()> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    memory.is_space(address.root).then_some(())?;
+
+    if let Some(frame) = memory.page_table.change_user_page(address, change)? {
+        memory.frames.free(frame).ok()?;
+        memory.user_pages -= 1;
+    }
+    Some(())
+}
+
+/// Whether the user page at `address`, in a live address space, is marked as
+/// modified (the copy tests).
+#[cfg(feature = "test-user-copy")]
+pub(crate) fn user_page_modified(address: UserAddress) -> Option<bool> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut()?;
+    memory.is_space(address.root).then_some(())?;
+    memory.page_table.user_page_modified(address)
 }

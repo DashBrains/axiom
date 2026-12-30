@@ -59,13 +59,13 @@ pub(crate) use self::machine::{TICK_HZ, start_timer};
 
 /// Entry and context switch use mapped per-thread stacks. The scheduler
 /// selects the entry stack and a live address space with IRQs off and no
-/// locks held. `user` also copies between kernel and user memory, for
-/// ranges that common code has validated in the running address space.
+/// locks held.
 #[cfg(target_arch = "x86_64")]
 pub(crate) use self::machine::{set_kernel_entry_stack, switch_address_space, user};
 
 /// Memory serializes page-table updates and supplies owned frames. Only
-/// task or boot code updates mappings. The backend keeps 4 GiB from
+/// task or boot code updates mappings. `paging` also copies between kernel
+/// memory and present user pages, through its mapping of physical memory. The backend keeps 4 GiB from
 /// `paging::KERNEL_MANAGED_START` free for the heap, kernel stacks, device
 /// registers, and DMA memory. Pointer conversion needs a validated kernel
 /// mapping before dereference.

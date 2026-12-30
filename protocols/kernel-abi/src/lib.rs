@@ -12,6 +12,8 @@
 use core::fmt;
 use core::ops::BitOr;
 
+pub mod version;
+
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
 /// generation. Generation 0 is never issued, so the raw value 0 is never a
 /// valid handle. A handle is a token, never a pointer; holding one grants
@@ -233,6 +235,12 @@ pub enum AxiomError {
     /// This machine has no such facility: no valid wall-clock reading, or
     /// no entropy source.
     Unavailable = 20,
+    /// The program was built for a version of this ABI that the kernel does
+    /// not serve (see [`version`]).
+    AbiMismatch = 21,
+    /// A page of the caller's memory that the call needs could not be
+    /// supplied. The call had no effect.
+    PageUnavailable = 22,
 }
 
 impl AxiomError {
@@ -262,6 +270,8 @@ impl AxiomError {
             18 => Some(Self::PeerClosed),
             19 => Some(Self::TimedOut),
             20 => Some(Self::Unavailable),
+            21 => Some(Self::AbiMismatch),
+            22 => Some(Self::PageUnavailable),
             _ => None,
         }
     }
@@ -290,6 +300,8 @@ impl fmt::Display for AxiomError {
             Self::PeerClosed => "peer closed",
             Self::TimedOut => "timed out",
             Self::Unavailable => "unavailable",
+            Self::AbiMismatch => "built for another kernel interface version",
+            Self::PageUnavailable => "memory page unavailable",
         };
 
         f.write_str(description)
@@ -304,6 +316,10 @@ impl core::error::Error for AxiomError {}
 /// - Arguments go in `rdi`, `rsi`, `rdx`, then `r10`, `r8`, `r9`.
 /// - On return, `rax` holds the status ([`syscall::STATUS_OK`], or an
 ///   [`AxiomError`] code) and `rdx` holds the value.
+///
+/// A call with a buffer whose page is not in memory waits for the page.
+/// It returns `PageUnavailable`, with no effect, if the page cannot be
+/// supplied.
 pub mod syscall {
     /// Software-interrupt vector of the syscall gate.
     pub const VECTOR: u8 = 0x80;
@@ -374,7 +390,8 @@ pub mod syscall {
     /// and every requested right) into the child. `args` is at most
     /// [`crate::process::MAX_ARGS`] bytes, copied to the child. Returns a
     /// `Process` handle with `READ` in `rdx`; closing its last handle kills
-    /// the child.
+    /// the child. `AbiMismatch` if the program was built for a version of
+    /// this ABI that the kernel does not serve (see [`crate::version`]).
     pub const SPAWN: u64 = 17;
     /// `wait(process, pointer)`: blocks until the process has exited or
     /// faulted (the handle needs `READ`), then writes a
@@ -451,6 +468,11 @@ pub mod syscall {
     /// source failed every bounded retry (try again later). There is no
     /// fallback.
     pub const RANDOM: u64 = 29;
+    /// Provisional calls have numbers from here up. Only a program built for
+    /// a provisional version of the ABI (1.n with n above 0) reaches them;
+    /// any other gets `InvalidArgument`, as for every unknown number. No
+    /// such call exists yet.
+    pub const PROVISIONAL: u64 = 64;
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -1024,6 +1046,7 @@ mod tests {
         );
         assert_eq!(syscall::TICKS, 27);
         assert_eq!([syscall::TIME, syscall::RANDOM], [28, 29]);
+        assert_eq!(syscall::PROVISIONAL, 64);
 
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
@@ -1078,7 +1101,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=20 {
+        for code in 1..=22 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
@@ -1086,10 +1109,12 @@ mod tests {
         }
 
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(21), None);
+        assert_eq!(AxiomError::from_code(23), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
         assert_eq!(AxiomError::Unavailable.code(), 20);
+        assert_eq!(AxiomError::AbiMismatch.code(), 21);
+        assert_eq!(AxiomError::PageUnavailable.code(), 22);
     }
 
     #[test]
@@ -1097,7 +1122,7 @@ mod tests {
         fn is_error<E: core::error::Error>(_: &E) {}
 
         let mut seen = Vec::new();
-        for code in 1..=20 {
+        for code in 1..=22 {
             let error = AxiomError::from_code(code).unwrap();
             is_error(&error);
 

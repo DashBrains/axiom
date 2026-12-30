@@ -93,8 +93,7 @@ impl<'a> ValidatedImage<'a> {
     fn new(image: ProgramImage<'a>) -> Result<Self, LoadError> {
         match image {
             ProgramImage::Elf(bytes) => {
-                let plan =
-                    elf_check::validate(bytes, &loader::policy()).map_err(LoadError::Invalid)?;
+                let plan = loader::check(bytes)?;
                 Ok(Self::Elf { bytes, plan })
             }
             #[cfg(feature = "qemu-test")]
@@ -375,6 +374,11 @@ fn space_root(arena: &ObjectArena, id: ObjectId) -> Result<u64, AxiomError> {
     Ok(arena.get(id).map_err(arena_error)?.as_address_space()?.root)
 }
 
+/// Physical root of the address space of the process `id`.
+pub(crate) fn address_space(arena: &ObjectArena, id: ObjectId) -> Result<u64, AxiomError> {
+    space_root(arena, process_ref(arena, id)?.address_space)
+}
+
 /// Gives back a reference taken a moment ago, so it is not the last and
 /// destroys nothing.
 #[cfg(feature = "qemu-test")]
@@ -598,8 +602,7 @@ pub(crate) fn child_grants(
 #[cfg(feature = "qemu-test")]
 pub(crate) fn address_space_root(process: Handle) -> Result<u64, AxiomError> {
     with_process(process, Rights::READ, |arena, _, id| {
-        let space = process_ref(arena, id)?.address_space;
-        space_root(arena, space)
+        address_space(arena, id)
     })
 }
 

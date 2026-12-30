@@ -1,38 +1,55 @@
-//! Validated user memory: the only way a syscall touches the caller's
+//! User memory in system calls: the only way a call touches the caller's
 //! address space (U6, U7).
 //!
-//! A [`UserSlice`] is built once from the register values and proves that
-//! its range lies in the user window and is mapped, with the access its
-//! direction needs, in the running process's address space. It cannot be
-//! built any other way, so every copy through it is safe.
+//! A mapping can change whenever a call gives up the CPU, and a page can be
+//! absent. A call therefore names its buffers once, as [`UserBuffer`]s, and
+//! does its work in rounds ([`complete`]). A round runs under the `OBJECTS`
+//! lock and never gives up the CPU. It has three steps.
+//!
+//! 1. **Check** the caller's handles, every buffer ([`UserMemory::check`]),
+//!    the objects, and the resources.
+//! 2. **Ask** for the pages ([`UserMemory::ready`]). If one is absent, the
+//!    round ends without effect, the thread waits, and the next round starts
+//!    at step 1. Nothing a round found counts in the next one.
+//! 3. **Take effect:** copy and change kernel state. No page can leave
+//!    before the round ends, so a copy cannot fail.
+//!
+//! The kernel copies through its own mapping of physical memory and never
+//! uses a user address (P1).
 
+use core::cell::Cell;
 use core::marker::PhantomData;
-use core::sync::atomic::Ordering;
 
 use abi::{AxiomError, syscall, user};
+use object_arena::ObjectId;
 
-use super::CURRENT_ROOT;
-use crate::arch;
-use crate::arch::paging::UserAccess;
+use super::with_own_handles;
+use crate::arch::paging::{UserAccess, UserAddress};
 use crate::memory;
+use crate::objects::{ObjectArena, ProcessHandles};
+use crate::process;
+use crate::scheduler::{self, Block};
 
-/// The longest slice [`UserSlice::new`] accepts, as a kernel buffer size.
+/// The longest buffer [`UserBuffer::new`] accepts, as a kernel buffer size.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the bound is 1024 bytes, which fits any usize"
 )]
 pub(super) const MAX_COPY: usize = syscall::MAX_WRITE_LEN as usize;
 
-/// What a [`UserSlice`] may do with the memory it names.
+/// No deadline for a wait.
+pub(super) const NEVER: u64 = u64::MAX;
+
+/// What a call may do with the memory a [`UserBuffer`] names.
 pub(super) trait Direction {
     /// Whether a page with `access` may be used in this direction.
     fn permits(access: UserAccess) -> bool;
 }
 
-/// A slice the kernel reads: user pages need only be mapped.
+/// A buffer the kernel reads: its pages need only be mapped.
 pub(super) enum Read {}
 
-/// A slice the kernel writes: user pages must also be writable.
+/// A buffer the kernel writes: its pages must also be writable.
 pub(super) enum Write {}
 
 impl Direction for Read {
@@ -47,32 +64,26 @@ impl Direction for Write {
     }
 }
 
-/// A user range checked against the running process's address space.
-///
-/// User pages are removed only when their address space is destroyed, which
-/// cannot happen while the process's thread runs, so a slice stays valid
-/// until the syscall returns, even across a block (U7). A slice must not
-/// outlive its syscall.
-pub(super) struct UserSlice<D: Direction> {
+/// A range of user memory, as the caller's registers name it. Only its length
+/// is checked. Each round checks the memory itself.
+pub(super) struct UserBuffer<D: Direction> {
     pointer: u64,
-    length: usize,
+    length: u64,
     direction: PhantomData<D>,
 }
 
-impl<D: Direction> UserSlice<D> {
-    /// Checks `[pointer, pointer + length)`, at most
+impl<D: Direction> UserBuffer<D> {
+    /// Names `[pointer, pointer + length)`, at most
     /// [`syscall::MAX_WRITE_LEN`] bytes.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` if `length` is over the bound, the range leaves the
-    /// user window or overflows, or a page is unmapped or (for [`Write`])
-    /// read-only.
+    /// `InvalidArgument` if `length` is over the bound.
     pub(super) fn new(pointer: u64, length: u64) -> Result<Self, AxiomError> {
         Self::with_limit(pointer, length, syscall::MAX_WRITE_LEN)
     }
 
-    /// Like [`new`](Self::new), but an empty slice names no memory, so its
+    /// Like [`new`](Self::new), but an empty buffer names no memory, so its
     /// pointer is ignored.
     ///
     /// # Errors
@@ -95,19 +106,7 @@ impl<D: Direction> UserSlice<D> {
         if length > limit {
             return Err(AxiomError::InvalidArgument);
         }
-        let end = user::range(pointer, length)?;
 
-        let root = CURRENT_ROOT.load(Ordering::Acquire);
-        let mut page = pointer & !(user::PAGE_SIZE - 1);
-        while page < end {
-            let access = memory::user_access(root, page).ok_or(AxiomError::InvalidArgument)?;
-            if !D::permits(access) {
-                return Err(AxiomError::InvalidArgument);
-            }
-            page += user::PAGE_SIZE;
-        }
-
-        let length = usize::try_from(length).map_err(|_| AxiomError::InvalidArgument)?;
         Ok(Self {
             pointer,
             length,
@@ -115,7 +114,7 @@ impl<D: Direction> UserSlice<D> {
         })
     }
 
-    /// The slice that names no memory.
+    /// The buffer that names no memory.
     pub(super) const fn empty() -> Self {
         Self {
             pointer: user::WINDOW_START,
@@ -125,92 +124,266 @@ impl<D: Direction> UserSlice<D> {
     }
 
     pub(super) const fn len(&self) -> usize {
-        self.length
+        memory::to_usize(self.length)
     }
 
     pub(super) const fn is_empty(&self) -> bool {
         self.length == 0
     }
+}
 
-    /// The address `offset` bytes in, if `count` bytes from there stay in
-    /// the slice.
-    fn address(&self, offset: usize, count: usize) -> Result<u64, AxiomError> {
-        let end = offset
-            .checked_add(count)
-            .ok_or(AxiomError::InvalidArgument)?;
-        if end > self.length {
-            return Err(AxiomError::InvalidArgument);
-        }
+/// Why a round ended without its effect.
+pub(super) enum Stop {
+    /// The call fails.
+    Failed(AxiomError),
+    /// A page is absent. The wait for it is registered.
+    AbsentPage,
+    /// The call waits for an event before it goes on.
+    Event(Block),
+}
 
-        u64::try_from(offset)
-            .ok()
-            .and_then(|offset| self.pointer.checked_add(offset))
-            .ok_or(AxiomError::InvalidArgument)
+impl From<AxiomError> for Stop {
+    fn from(error: AxiomError) -> Self {
+        Self::Failed(error)
     }
 }
 
-impl UserSlice<Read> {
-    /// Fills `destination` from the start of the slice.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidArgument` if `destination` is longer than the slice.
-    pub(super) fn read_into(&self, destination: &mut [u8]) -> Result<(), AxiomError> {
-        self.read_at(0, destination)
-    }
+/// What a round works on. All of it is as it is now, and stays so until the
+/// round ends.
+pub(super) struct Round<'a> {
+    pub(super) arena: &'a mut ObjectArena,
+    /// The caller's own handle table.
+    pub(super) handles: &'a mut ProcessHandles,
+    pub(super) memory: UserMemory,
+}
 
-    /// Fills `destination` from `offset` bytes into the slice.
+/// The caller's address space during one round.
+pub(super) struct UserMemory {
+    root: u64,
+    /// A checked buffer has an absent page.
+    page_absent: Cell<bool>,
+}
+
+impl UserMemory {
+    /// Checks that `buffer` lies in the user window and that each of its
+    /// pages is mapped with the access its direction needs. An absent page
+    /// is no error here: [`ready`](Self::ready) reports it, after every other
+    /// check of the round.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` if the bytes would pass the end of the slice.
-    pub(super) fn read_at(&self, offset: usize, destination: &mut [u8]) -> Result<(), AxiomError> {
-        let source = self.address(offset, destination.len())?;
-        if destination.is_empty() {
-            return Ok(());
+    /// `InvalidArgument` if the range leaves the user window or overflows, or
+    /// if a page is unmapped or (for [`Write`]) read-only.
+    pub(super) fn check<D: Direction>(
+        &self,
+        buffer: &UserBuffer<D>,
+    ) -> Result<CheckedBuffer<'_, D>, AxiomError> {
+        let end = user::range(buffer.pointer, buffer.length)?;
+
+        let mut virt = buffer.pointer & !(user::PAGE_SIZE - 1);
+        while virt < end {
+            let leaf = memory::user_leaf(self.address(virt))
+                .filter(|leaf| D::permits(leaf.access))
+                .ok_or(AxiomError::InvalidArgument)?;
+            if !leaf.is_present {
+                self.page_absent.set(true);
+            }
+            virt += user::PAGE_SIZE;
         }
 
-        // SAFETY: the constructor checked that the slice lies in the user
-        // window and is mapped user-readable in the running process's
-        // address space, `address` that the copy stays inside it, and the
-        // pages stay mapped until the syscall returns (U6, U7).
-        unsafe { arch::user::copy_from_user(source, destination) };
-        Ok(())
+        Ok(CheckedBuffer {
+            memory: self,
+            pointer: buffer.pointer,
+            length: buffer.len(),
+            direction: PhantomData,
+        })
     }
 
-    /// Fills the front of `buffer` with the whole slice and returns the
+    /// Permission to copy, if every page of the buffers checked so far is
+    /// present. Otherwise registers the running thread as waiting for a page,
+    /// in the same hold as the check, so no event is lost (S6).
+    pub(super) fn ready(&self) -> Result<PagesPresent<'_>, Stop> {
+        if self.page_absent.get() {
+            scheduler::register_page_wait(self.root);
+            return Err(Stop::AbsentPage);
+        }
+
+        Ok(PagesPresent { _round: self })
+    }
+
+    const fn address(&self, virt: u64) -> UserAddress {
+        UserAddress {
+            root: self.root,
+            virt,
+        }
+    }
+}
+
+/// Proof that the pages of the round's buffers are present. It cannot leave
+/// its round.
+pub(super) struct PagesPresent<'a> {
+    _round: &'a UserMemory,
+}
+
+/// A buffer that passed the checks of this round.
+pub(super) struct CheckedBuffer<'a, D: Direction> {
+    memory: &'a UserMemory,
+    pointer: u64,
+    length: usize,
+    direction: PhantomData<D>,
+}
+
+impl<D: Direction> CheckedBuffer<'_, D> {
+    pub(super) const fn len(&self) -> usize {
+        self.length
+    }
+}
+
+impl CheckedBuffer<'_, Read> {
+    /// Fills the front of `destination` with the whole buffer and returns the
     /// filled part.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` if `buffer` is shorter than the slice.
-    pub(super) fn read_to<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a [u8], AxiomError> {
-        let filled = buffer
+    /// `InvalidArgument` if `destination` is shorter than the buffer.
+    pub(super) fn read_to<'a>(
+        &self,
+        _present: &PagesPresent<'_>,
+        destination: &'a mut [u8],
+    ) -> Result<&'a [u8], AxiomError> {
+        let filled = destination
             .get_mut(..self.length)
             .ok_or(AxiomError::InvalidArgument)?;
-        self.read_into(filled)?;
 
+        if memory::read_user(self.memory.address(self.pointer), filled).is_none() {
+            page_left();
+        }
         Ok(filled)
     }
 }
 
-impl UserSlice<Write> {
-    /// Copies `source` to the start of the slice.
+impl CheckedBuffer<'_, Write> {
+    /// Copies `source` to the start of the buffer.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` if `source` is longer than the slice.
-    pub(super) fn write_from(&self, source: &[u8]) -> Result<(), AxiomError> {
-        let destination = self.address(0, source.len())?;
-        if source.is_empty() {
-            return Ok(());
+    /// `InvalidArgument` if `source` is longer than the buffer.
+    pub(super) fn write_from(
+        &self,
+        _present: &PagesPresent<'_>,
+        source: &[u8],
+    ) -> Result<(), AxiomError> {
+        if source.len() > self.length {
+            return Err(AxiomError::InvalidArgument);
         }
 
-        // SAFETY: the constructor checked that the slice lies in the user
-        // window and is mapped user-writable in the running process's
-        // address space, `address` that the copy stays inside it, and the
-        // pages stay mapped until the syscall returns (U6, U7).
-        unsafe { arch::user::copy_to_user(destination, source) };
+        if memory::write_user(self.memory.address(self.pointer), source).is_none() {
+            page_left();
+        }
         Ok(())
     }
+}
+
+/// A page that a round found present is gone. The call may have taken effect
+/// in part, so there is no error to return.
+fn page_left() -> ! {
+    panic!("a checked user page left before its round ended (U7)");
+}
+
+/// Runs `round` until it takes effect or the call fails, waiting between
+/// rounds as the last one asked.
+///
+/// # Errors
+///
+/// The error of the round, or `PageUnavailable` if an absent page cannot be
+/// supplied.
+pub(super) fn complete<R>(
+    caller: ObjectId,
+    round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
+) -> Result<R, AxiomError> {
+    complete_before(caller, NEVER, round)
+}
+
+/// [`complete`], for a call that waits for a page only until the tick count
+/// `deadline`.
+///
+/// # Errors
+///
+/// As for [`complete`], and `TimedOut` if a wait for a page passes `deadline`.
+pub(super) fn complete_before<R>(
+    caller: ObjectId,
+    deadline: u64,
+    mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
+) -> Result<R, AxiomError> {
+    loop {
+        if let Some(result) = attempt(caller, deadline, &mut round)? {
+            return Ok(result);
+        }
+    }
+}
+
+/// Runs one round. `None` means that the round had no effect and that the
+/// wait it asked for is over.
+///
+/// # Errors
+///
+/// As for [`complete_before`].
+pub(super) fn attempt<R>(
+    caller: ObjectId,
+    deadline: u64,
+    mut round: impl FnMut(&mut Round<'_>) -> Result<R, Stop>,
+) -> Result<Option<R>, AxiomError> {
+    let outcome = with_own_handles(caller, |arena, handles| {
+        let root = process::address_space(arena, caller)?;
+        #[cfg(feature = "test-user-copy")]
+        let _hidden = crate::tests::user_copy::HiddenUserHalf::new(root);
+
+        Ok(round(&mut Round {
+            arena,
+            handles,
+            memory: UserMemory {
+                root,
+                page_absent: Cell::new(false),
+            },
+        }))
+    })?;
+    #[cfg(feature = "test-user-copy")]
+    crate::tests::user_copy::after_round();
+
+    // The lock is free here, so the thread can sleep (S2).
+    match outcome {
+        Ok(result) => return Ok(Some(result)),
+        Err(Stop::Failed(error)) => return Err(error),
+        Err(Stop::AbsentPage) => scheduler::wait_for_page(deadline)?,
+        Err(Stop::Event(block)) => scheduler::block_current(block),
+    }
+    Ok(None)
+}
+
+/// Copies the whole of `buffer` to the front of `destination`, for a record or
+/// an array that a call checks before it goes on.
+///
+/// # Errors
+///
+/// As for [`complete_before`] and [`UserMemory::check`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller, its deadline, and both ends of the copy"
+)]
+pub(super) fn copy_in(
+    caller: ObjectId,
+    deadline: u64,
+    buffer: &UserBuffer<Read>,
+    destination: &mut [u8],
+) -> Result<(), AxiomError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+
+    complete_before(caller, deadline, |round| {
+        let source = round.memory.check(buffer)?;
+        let present = round.memory.ready()?;
+        source.read_to(&present, destination)?;
+        Ok(())
+    })
 }

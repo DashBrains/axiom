@@ -51,7 +51,9 @@ cited below.
   offset in the upper half (ADR 0009). That mapping is permanent,
   supervisor-only, and never changed by the kernel. It aliases all RAM, and
   a normal build uses it (inside `arch::paging`) only to reach page-table
-  frames and to initialize a freshly allocated frame before it is mapped (U3).
+  frames, to initialize a freshly allocated frame before it is mapped (U3),
+  and to copy between user pages and kernel buffers (U7). The kernel never
+  reads or writes user memory through a user address.
   Test images also use it to reach the syscall proxy's mailbox.
 - **P2 — Bootloader mappings are never modified.** The kernel image, stack
   (including its guard page), boot info, framebuffer, GDT, and physical-memory
@@ -61,7 +63,10 @@ cited below.
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
   User mappings live only in address spaces and are removed only when their
-  address space is destroyed (U9).
+  address space is destroyed (U9). A user page can be absent: its entry keeps
+  the frame and the permissions, a software bit marks it, and the hardware
+  sees no page. Destroying the address space frees absent pages too. No
+  production path makes a page absent yet. The `user-copy` test does.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
   HEAP_SIZE)` (`0xffff_ff00_0000_0000`, the start of the kernel-managed
   level-4 entry 510, 4 MiB) is mapped once in `memory::init` to 1,024 fresh
@@ -130,11 +135,13 @@ cited below.
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
   runs after `OBJECTS` is released (O3). The file system's `FS` lock comes
-  after `OBJECTS` and before the heap: file syscalls may take it while holding
-  `OBJECTS`, and code holding `FS` takes no other kernel lock except
-  `BLOCK`, to read, write, and flush the disk (V5). Channel wakeups are
-  atomic flags set under `OBJECTS`, so the scheduler lock never needs
-  `OBJECTS` (X3). The
+  after `OBJECTS` and before the heap, and code holding `FS` takes no other
+  kernel lock except `BLOCK`, to read, write, and flush the disk (V5). File
+  syscalls take `FS` without `OBJECTS`, because the disk can be slow. A round
+  of a system call (U7) holds `OBJECTS` and takes `MEMORY`, the console lock,
+  or `NET` for one step at a time. Channel wakeups and page wakeups are
+  atomics set under `OBJECTS`, so the scheduler lock never needs
+  `OBJECTS` (X3, S6). The
   device locks come first in their own chain: `PCI` (configuration space),
   then `MEMORY` (mapping BARs and DMA pages at probe time). `BLOCK` (the
   driver) is taken alone, after the probe releases `PCI`, and requests take
@@ -321,19 +328,37 @@ the `abi`/`handle-table` host tests check these rules.
 - **U5 — No kernel locks are held in ring 3.** A thread enters or resumes
   ring 3 only by returning from an interrupt or syscall frame, or through
   its first `iretq`, and no kernel path suspends holding a lock (S2).
-- **U6 — Syscalls validate everything before acting.** For `write`, that
-  means the handle (through the caller's own table), the length bound, the
-  window range, and user-present mappings at all four levels. Only then is
-  anything copied. File syscalls follow the same order: the handle (slot,
-  generation, kind, rights), then flags and lengths, then user memory, and
-  only then the file system (ADR 0013). Unknown syscall numbers return `InvalidArgument`.
-- **U7 — Validated user pages cannot fault mid-copy.** Syscalls validate
-  against the running process's address space (the active CR3). User pages
-  are removed only when the address space is destroyed, which requires its
-  process to be destroyed, and a process is destroyed only by the kernel
-  thread after its thread has left the scheduler (S5). So a page validated
-  in a syscall stays mapped until the syscall returns, even if it blocks in
-  between (`read`). This is why copies need no exception fix-ups.
+- **U6 — Syscalls validate everything before acting.** The order is the
+  handles among the arguments (slot, generation, kind, rights, through the
+  caller's own table), then the numbers with every length bound, then the
+  records and arrays that an argument points to. Each record is copied once,
+  and every later check uses that copy. The call itself then checks the
+  handles, the window range, mapping, and access of every buffer, the handles
+  in the records, the objects, and the resources, in that order. Only then is
+  anything copied or changed (ADR 0045). Unknown syscall numbers return
+  `InvalidArgument`.
+- **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
+  cannot fail.** A system call touches user memory only in rounds
+  (`syscall::user_memory`).
+  - A round takes `OBJECTS`, checks everything again, and never gives up the
+    CPU. If every page of its buffers is present, it copies and changes kernel
+    state before it releases the lock. Removing a page or a permission needs
+    the lock, so no page can leave in between.
+  - If a page is absent, the round has no effect. It registers the wait in the
+    same hold, releases the lock, and sleeps (S6). The next round starts with
+    the first check. The thread pins no page, and nothing it found before the
+    wait counts afterward.
+  - `PageUnavailable` ends a call whose page cannot be supplied. `wait_any`
+    ends with `TimedOut` if its deadline passes during a page wait.
+  - The copy goes through the physical mapping (P1), one page at a time, and
+    marks a written page as accessed and modified. A checked page that is gone
+    before its round ends is a broken kernel invariant and panics.
+  - File calls and `net_send` keep their device work outside the lock and on
+    kernel memory (V5). A call whose effect is output checks its handle and
+    buffer again in the round that delivers it. A call that has already
+    changed the volume reports what it did.
+  - Checked by the `user-copy` case, which makes pages absent, removes them,
+    and changes their access between the rounds of each kind of call.
 - **U8 — User faults are contained.** Every exception taken with CPL 3 in the
   saved frame ends the running thread through `scheduler::finish_current`
   with the fault as its result (no allocation; no lock is held, S2), and
@@ -352,13 +377,18 @@ the `abi`/`handle-table` host tests check these rules.
   once in `loader::init` and only ever reads it. Every byte of an image, and
   of every program file in `/bin` (which is writable), is treated as hostile
   until `elf_check::validate` accepts it; each spawn validates again.
+  The ELF notes are part of that input: `elf-check` holds the one parser, and
+  a malformed or second Axiom note is an invalid image.
 - **U11 — Validation precedes mapping.** `process::create` allocates and maps
   nothing until the whole image passes validation: header, program header
   table, and every `PT_LOAD` segment against the window, the stack
   reservation, alignment, W^X, page-level overlap, the entry point, and the
-  page budget. A rejected image leaves every count unchanged, and a failure
-  after validation releases what was created. Checked by the `elf-check` host
-  tests and the `elf-malformed` and `process` cases.
+  page budget. The version in its Axiom note is decided first (ADR 0044). An
+  image without a note is version 1.0, and a version this kernel does not
+  serve is `AbiMismatch`, with both versions on the console. A rejected image
+  leaves every count unchanged, and a failure after validation releases what
+  was created. Checked by the `elf-check` host tests and the `abi-version`,
+  `elf-malformed`, and `process` cases.
 - **U12 — Loaded segments keep W^X and zero-fill.**
   - Each page's kind comes from the validated segment permissions: R+X →
     code, R → read-only, R+W → data.
@@ -389,6 +419,9 @@ and `handles` QEMU cases check these rules.
   - a thread returns its stack slot;
   - an open-file description or directory unpins its node (V3).
 
+  A file call holds its own reference to the object it works on and releases
+  it after the call, also outside the lock. If the handle was closed
+  meanwhile, that release destroys the object.
   A bounded worklist follows the chain; overflow leaks (reported), and it
   never recurses.
 - **O4 — A process is reachable only through handles.** Its kernel handle
@@ -411,7 +444,8 @@ rules.
   frame it interrupted is at CPL 3. Kernel code, including every syscall and
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
-  `yield`, `read` and `sleep` (while blocking), `exit`, a contained fault,
+  `yield`, `sleep`, a syscall that waits for an event or for an absent page,
+  `exit`, a contained fault,
   timer preemption of ring 3, and the kernel thread's idle step or kernel
   waits. None of these holds a spin lock; the scheduler's own lock is
   released before the stack switch, and switches run with interrupts
@@ -438,6 +472,10 @@ rules.
   A channel receiver (`Block::Message`, M17) waits for its slot's wake
   flag, which it clears before registering on its endpoint, so a wake
   between its check and its block is kept (X3).
+  A system call that finds a page absent (`Block::Page`) registers its address
+  space in the same hold of `OBJECTS`. An arriving page, a changed mapping, or
+  a closed handle in that address space ends the wait, so an event between
+  the check and the block is kept too (U7).
   Checked by the `sched` case (a sleeper beside a spinner), the `input`
   case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
 - **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
@@ -458,7 +496,8 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   rights, and never `ADMIN`. File reads and writes need `READ` and `WRITE`
   on the file handle.
 - **V3 — Pins keep nodes alive.** Each `File` or `Directory` object pins
-  its node. A node is freed only when it has neither a name nor a pin. So
+  its node, and a file call keeps the object alive while it works without
+  the lock (O3). A node is freed only when it has neither a name nor a pin. So
   an unlinked or replaced file stays readable through open handles, and no
   object ever refers to a freed node. Closing the last handle to a
   description destroys it and releases its pin. On `/disk`, where a file
@@ -467,13 +506,16 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   data, file-size, and per-directory limits, and every allocation is
   fallible and made before any change. Writes are all or nothing. A failed
   create, write, truncate, rename, or open leaves the tree and its usage
-  exactly as they were, including pins. `RamFs::check` verifies the whole
-  structure.
+  exactly as they were, including pins. An `open` that creates or truncates
+  finds a free object slot and a free handle slot before it changes the
+  volume. Nothing gives up the CPU between that check and the insertion, so
+  the slots are still free. `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, the kernel shell, and boot, never from
   interrupt, exception, or panic paths. While it is held, only the heap
   lock and (for disk reads, writes, and flushes; M14, M15) the `BLOCK`
-  lock may be taken; the block layer never takes `FS`.
+  lock may be taken; the block layer never takes `FS`. File syscalls hold no
+  other lock while they use it and pass it only kernel memory (U7).
 - **V6 — Directories stay a tree.** A directory cannot be renamed beneath
   itself, and only an empty directory can be removed. Every linked node
   except the root is named by exactly one entry.
@@ -594,7 +636,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     before it takes a reference or queues anything.
   - `send` never blocks: a full queue is `Busy`.
   - A message that does not fit the receiver's buffers or table stays
-    queued.
+    queued. So does a message while a page of the receiver's buffers is
+    absent (U7).
   - Queues are allocated when the pair is created; `send`, `receive`, and
     `wait_any` never allocate.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
@@ -608,7 +651,8 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   thread blocks. The thread registers on every endpoint, wakes on any
   one's flag or its deadline (at most one tick away when the device is in
   the set, which has no wake flag and is polled), and is removed from
-  every endpoint when it returns. It takes nothing from any queue.
+  every endpoint when it returns. It takes nothing from any queue. The
+  deadline also bounds a wait for an absent page of its own buffers (U7).
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
@@ -639,7 +683,9 @@ cases check these rules.
   installer parses the whole archive before creating anything, so a
   malformed archive leaves the file system as it was. Inside a valid
   archive, a program that fails `elf-check` is reported and skipped. The host
-  packer refuses both, so neither reaches a built image.
+  packer refuses both, so neither reaches a built image. The packer also
+  refuses a program without a version note, unless `--archived` names it, so a
+  note that a linker script drops stops the build.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
@@ -737,8 +783,10 @@ cases check these rules.
     service (`READ` and `WRITE`, without `DUPLICATE`, so it goes no
     further; M20); never through `usermode` or `sh`.
   - `net_send` needs `WRITE` and a 14–1,514-byte frame; `net_receive` and
-    `net_info` need `READ`; neither blocks. A frame that does not fit the
-    reader's buffer stays.
+    `net_info` need `READ`. None of them waits for the device. They can wait
+    only for an absent page of the caller's buffer (U7). A frame that does not
+    fit the reader's buffer stays, and so does every frame while that page is
+    absent.
   - A receive buffer holding an unread frame is never re-posted, so no
     frame is overwritten; while all 16 hold frames the device keeps or
     drops new ones. A send with all 16 transmit buffers in flight is

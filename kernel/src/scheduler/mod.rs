@@ -14,7 +14,7 @@
 //!   halting (S3).
 //! - **Blocked threads:** they are never switched in until their condition
 //!   holds (input available, a deadline reached, a child's thread
-//!   finished, or a channel wake) (S6).
+//!   finished, a channel wake, or the end of a page wait) (S6).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -48,6 +48,10 @@ pub(crate) enum Block {
     /// `deadline` (`u64::MAX`: never). The channel sets the slot's wake
     /// flag.
     Message { deadline: u64 },
+    /// Until the page wait that the thread registered is over
+    /// ([`wait_for_page`]), or the tick count reaches `deadline`
+    /// (`u64::MAX`: never).
+    Page { deadline: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,17 @@ static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS]
 /// (S6).
 static MESSAGE_WAKE: [AtomicBool; THREADS] = [const { AtomicBool::new(false) }; THREADS];
 
+/// Per thread: the root of the address space in which it waits for a page,
+/// [`NO_PAGE_WAIT`] if it does not wait or was woken, or [`PAGE_REFUSED`].
+/// A system call registers here in the hold in which it finds the page
+/// absent, so an event between that and the sleep is not lost (S6).
+static PAGE_WAIT: [AtomicU64; THREADS] = [const { AtomicU64::new(NO_PAGE_WAIT) }; THREADS];
+/// No page wait. Physical frame 0 is never handed out, so it is no root.
+const NO_PAGE_WAIT: u64 = 0;
+/// The page a thread waited for cannot be supplied. Roots are page-aligned,
+/// so this is none of them.
+const PAGE_REFUSED: u64 = u64::MAX;
+
 /// Registers the running boot context as the kernel thread.
 pub(crate) fn init(kernel_root: u64) {
     let mut scheduler = SCHEDULER.lock();
@@ -159,6 +174,7 @@ pub(crate) fn start(thread: NewThread<'_>) -> Result<(), AxiomError> {
     if let Some(flag) = MESSAGE_WAKE.get(slot) {
         flag.store(false, Ordering::Release);
     }
+    store(&PAGE_WAIT, slot, NO_PAGE_WAIT);
     *target = Slot {
         state: ThreadState::Runnable,
         process: process.to_raw(),
@@ -215,6 +231,7 @@ pub(crate) fn remove(slot: usize) {
         && let Some(target) = scheduler.slots.get_mut(slot)
     {
         *target = FREE;
+        store(&PAGE_WAIT, slot, NO_PAGE_WAIT);
     }
 }
 
@@ -280,6 +297,65 @@ pub(crate) fn wake_message_waiters(waiters: u16) {
         if waiters & (1 << index) != 0 {
             flag.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Registers the running thread as waiting for a page of the address space
+/// `root`. The caller found the page absent in this same hold, and calls
+/// [`wait_for_page`] next, once it holds no lock.
+pub(crate) fn register_page_wait(root: u64) {
+    store(&PAGE_WAIT, current_slot(), root);
+}
+
+/// Ends the page wait of every thread that waits in the address space
+/// `root`: a page arrived, a mapping changed, or a handle was closed. Each
+/// thread then checks its call again, so one wake too many does no harm.
+pub(crate) fn wake_page_waiters(root: u64) {
+    end_page_waits(root, NO_PAGE_WAIT);
+}
+
+/// Ends the page wait of every thread that waits in the address space
+/// `root`, because its page cannot be supplied (the copy tests).
+#[cfg(feature = "test-user-copy")]
+pub(crate) fn refuse_page_waiters(root: u64) {
+    end_page_waits(root, PAGE_REFUSED);
+}
+
+fn end_page_waits(root: u64, outcome: u64) {
+    for cell in &PAGE_WAIT {
+        if cell.load(Ordering::Acquire) == root {
+            cell.store(outcome, Ordering::Release);
+        }
+    }
+}
+
+/// How many threads are registered as waiting for a page (the copy tests).
+#[cfg(feature = "test-user-copy")]
+pub(crate) fn page_waits() -> usize {
+    PAGE_WAIT
+        .iter()
+        .filter(|cell| cell.load(Ordering::Acquire) != NO_PAGE_WAIT)
+        .count()
+}
+
+/// Blocks the running thread until the page wait it registered is over, and
+/// removes the registration. Holds no lock (S2). `Ok` says only that the
+/// caller must check again.
+///
+/// # Errors
+///
+/// `PageUnavailable` if the page cannot be supplied, and `TimedOut` if the
+/// tick count reached `deadline` first.
+pub(crate) fn wait_for_page(deadline: u64) -> Result<(), AxiomError> {
+    block_current(Block::Page { deadline });
+
+    let outcome = PAGE_WAIT.get(current_slot()).map_or(NO_PAGE_WAIT, |cell| {
+        cell.swap(NO_PAGE_WAIT, Ordering::AcqRel)
+    });
+    match outcome {
+        NO_PAGE_WAIT => Ok(()),
+        PAGE_REFUSED => Err(AxiomError::PageUnavailable),
+        _still_waiting => Err(AxiomError::TimedOut),
     }
 }
 
@@ -375,6 +451,13 @@ fn ready(slot: &mut Slot, index: usize, ended: &[bool; THREADS]) -> bool {
             slot.state = ThreadState::Runnable;
             true
         }
+        ThreadState::Blocked(Block::Page { deadline })
+            if matches!(load(&PAGE_WAIT, index), NO_PAGE_WAIT | PAGE_REFUSED)
+                || clock::ticks() >= deadline =>
+        {
+            slot.state = ThreadState::Runnable;
+            true
+        }
         // The kernel thread is always runnable when it is not running.
         ThreadState::Running => index == KERNEL_THREAD,
         ThreadState::Free | ThreadState::Blocked(_) | ThreadState::Finished(_) => false,
@@ -431,7 +514,7 @@ fn switch_to_next() -> bool {
     // address space is destroyed (S5), and every address space shares the
     // kernel half (P6), so this code stays mapped.
     unsafe { arch::switch_address_space(root) };
-    crate::syscall::set_running(process, if to < USER_THREADS { root } else { 0 });
+    crate::syscall::set_running(process);
     let (Some(save), Some(next)) = (CONTEXTS.get(from), CONTEXTS.get(to)) else {
         return false;
     };

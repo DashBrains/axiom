@@ -112,9 +112,19 @@ impl Proxy {
     }
 
     /// The kernel's handle to the proxy process.
-    #[cfg(any(feature = "test-ipc", feature = "test-services"))]
+    #[cfg(any(
+        feature = "test-ipc",
+        feature = "test-services",
+        feature = "test-user-copy"
+    ))]
     pub(super) fn process(&self) -> Handle {
         self.context.handle()
+    }
+
+    /// Root of the proxy's address space.
+    #[cfg(feature = "test-user-copy")]
+    pub(super) fn address_space(&self) -> u64 {
+        self.root
     }
 
     /// Waits for the posted syscall's result.

@@ -16,7 +16,7 @@
 use alloc::vec::Vec;
 
 use abi::process::{MAX_PROGRAM_BYTES, NETWORK_SLOT, SERVICES_SLOT};
-use abi::{AxiomError, Handle, Rights, user};
+use abi::{AxiomError, Handle, Rights, user, version};
 use elf_check::{ElfError, LoadPlan, Permissions, Policy, Segment};
 use initramfs::{Archive, ArchiveError};
 use spin::Once;
@@ -37,6 +37,18 @@ use crate::process::{self, ProgramImage};
 
 /// Largest number of pages a program's segments may use.
 pub(crate) const MAX_PROGRAM_PAGES: u64 = abi::process::MAX_PROGRAM_PAGES;
+
+/// Validates a program against [`policy`]. A program built for another ABI
+/// version is reported on the console with both versions, because the caller
+/// gets only an error code.
+pub(super) fn check(image: &[u8]) -> Result<LoadPlan, LoadError> {
+    elf_check::validate(image, &policy()).map_err(|error| {
+        if matches!(error, ElfError::AbiMismatch { .. }) {
+            println!("Axiom: program refused: {error}");
+        }
+        LoadError::Invalid(error)
+    })
+}
 
 /// Why a program could not be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +89,12 @@ pub(crate) fn boot_program(name: &str) -> Option<&'static [u8]> {
     Archive::parse(ramdisk()?).ok()?.get(name)
 }
 
-/// Where programs may be loaded: the user window, except the stack and its
-/// guard page. The host packer (`mkinitramfs`) applies the same policy.
+/// Where programs may be loaded (the user window, except the stack and its
+/// guard page), and the ABI version this kernel serves. The host packer (`mkinitramfs`) applies the same policy.
 pub(crate) fn policy() -> Policy<'static> {
     static RESERVED: [(u64, u64); 1] = [usermode::STACK_REGION];
     Policy {
+        kernel_abi: version::CURRENT,
         window_start: user::WINDOW_START,
         window_end: user::WINDOW_END,
         reserved: &RESERVED,
