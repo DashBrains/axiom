@@ -132,7 +132,7 @@ areas, including directories that only appear when they gain code.
 
 | Area | Allowed directories |
 | --- | --- |
-| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `boot-handoff/`, `loader/` with `loader/core/` |
+| `kernel/` | `src/`, `handle-table/`, `object-arena/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
 | `runtime/` | `native/`, `libc/`, `posix/` |
@@ -175,6 +175,9 @@ configuration, CI, and documentation live in `.atlas/`, `.cargo/`, `.github/`,
   `elf-check` and `initramfs`. `system/device-manager/pci` owns PCI
   enumeration. `drivers/` owns the VirtIO libraries. Kernel glue sits in
   `kernel/src/`.
+- `kernel/acpi-tables/` validates copies of ACPI tables and resolves table
+  selection and ISA overrides. Its host tests use captured firmware bytes.
+  The x86-64 boot path has yet to call the parser.
 - Keep package names stable when moving directories. User program directories
   carry the program name and their packages keep the `user-<name>` prefix.
   A program can contain its own host-tested library, as in
