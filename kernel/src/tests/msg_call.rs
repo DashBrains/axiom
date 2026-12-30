@@ -362,16 +362,17 @@ fn request_precedence(c: &mut Checks) {
     receive(&mut b, inbox, 0, 1).expect("take destination out of the queue");
 
     while a.duplicate(left, WRITE).is_ok() {}
-    c.check("full call table takes precedence over no reply slots")
+    let passed = args(&mut a, left, (record, 0));
+    c.check("full call table takes precedence over no reply slots and a passed deadline")
         .equals(
-            a.call(syscall::CHANNEL_CALL, input),
-            Err(AxiomError::TooManyCalls),
+            [input, passed].map(|input| a.call(syscall::CHANNEL_CALL, input)),
+            [Err(AxiomError::TooManyCalls); 2],
         );
     send(&mut b, right, &oldest, &[]).expect("retire one abandoned ID");
-    c.check("a moved source slot cannot be used for a reply reservation")
+    c.check("a moved source slot cannot be used for a reply, also after the deadline")
         .equals(
-            a.call(syscall::CHANNEL_CALL, input),
-            Err(AxiomError::OutOfMemory),
+            [input, passed].map(|input| a.call(syscall::CHANNEL_CALL, input)),
+            [Err(AxiomError::OutOfMemory); 2],
         );
     c.check("a refusal retains the moved source and queues no request")
         .equals(
@@ -888,6 +889,20 @@ fn passed_deadline(c: &mut Checks) {
             ),
             (Err(BUSY), true, 0, before),
         );
+
+    let live = objects::stats().live_objects;
+    let (copied, reader) = pair(&mut a, 1, 0);
+    a.write(TRANSFERS, &copying(copied, WRITE).encode());
+    let result = a.call(syscall::CHANNEL_CALL, input);
+    for end in [copied, reader] {
+        a.close(end).expect("close the pair");
+    }
+    c.check("nor does a handle to copy keep a reference")
+        .equals(
+            (result, objects::stats().live_objects),
+            (Err(TIMED_OUT), live),
+        );
+    a.write(TRANSFERS, &moving(moved, ALL).encode());
 
     let flagged = CallRequest { flags: 1, ..record };
     let input = args(&mut a, left, (flagged, 0));

@@ -51,9 +51,9 @@ Changed expectations:
   effect.
 - `shm` gives `channel_wait` the last finite deadline and expects the tick that it rounds up to.
   With ticks from now the sum was the highest tick.
-- `clock` has 22 checks instead of 11, and 18 instead of 7 without RDRAND. `msg` has 81 instead of
-  72, `msg-call` 147 instead of 139, `threads` 128 instead of 121, `user-copy` 187 instead of
-  185, and `udev-reset` 67 instead of 61, with one more assignment in the log.
+- `clock` has 23 checks instead of 11, and 19 instead of 7 without RDRAND. `msg` has 82 instead of
+  72, `msg-call` 149 instead of 139, `threads` 129 instead of 121, `user-copy` 187 instead of
+  185, and `udev-reset` 68 instead of 61, with one more assignment in the log.
 
 Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 
@@ -72,9 +72,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   passed in debug. `clock`, `msg-call`, `threads`, and `netd` passed in release.
 - 48 wrong changes were tried one at a time, among them a second counter, rounding down,
   deadlines in ticks or from now, all ones rounded to a tick, a wake that moves a deadline, and
-  an offset that wraps. 47 made a check fail. The other one compares with "above" instead of "at
-  or above" in `thread_wait`. The result is the same up to one tick later, and only a check that
-  depends on the speed of the host could see it.
+  an offset that wraps. Each made a check fail.
 - The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:

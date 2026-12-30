@@ -49,6 +49,7 @@ mod calls {
     use super::FAR;
     use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
     use crate::tests::checks::Checks;
+    use crate::tests::hooks;
     use crate::tests::proxy::Proxy;
 
     /// Ticks to give a thread before a check fails.
@@ -78,6 +79,14 @@ mod calls {
                     passed.map(|deadline| self.at_once(deadline)),
                     [Some(Err(AxiomError::TimedOut)); 3],
                 );
+            // A wait that is over as soon as it starts gives the same result.
+            let [long_ago, now] = [0, tick_start(clock::ticks())].map(|deadline| {
+                let before = hooks::rounds();
+                self.at_once(deadline);
+                hooks::rounds() - before
+            });
+            c.check("a deadline of now takes no more looks than one of long ago")
+                .equals(now, long_ago);
 
             c.check("a deadline passes at the first tick that is not before it")
                 .equals(
