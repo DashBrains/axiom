@@ -19,13 +19,14 @@
 use core::sync::atomic::Ordering;
 
 use abi::channel::FOREVER;
+use abi::conditions::Conditions;
 use abi::device::{
     BAR_COUNT, BAR_IO, BAR_MEMORY, BAR_PREFETCHABLE, BarInfo, DeviceInfo, DeviceState,
     FLAG_COHERENT, RIGHTS,
 };
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 
-use super::{Disks, Hooked, Place, Root, assign, info, state, wait, wait_args};
+use super::{Disks, Hooked, Place, Root, assign, info, settled_args, state, wait, wait_args};
 use crate::devices::block::{self, SpareDisk};
 use crate::devices::registry::{self, OwnerError};
 use crate::devices::reset::hooks::{HIDE_CONFIRMATION, HOLD, KEEP_PENDING, STARTS, STEPS};
@@ -38,7 +39,7 @@ use crate::tests::hooks::{
     arm, exit_beside, registrations, resources, settles, turns_until, waits_in, warm_up,
 };
 use crate::tests::low_byte;
-use crate::tests::proxy::{Proxy, raw};
+use crate::tests::proxy::{Proxy, Sibling, raw};
 
 const READ: Rights = Rights::READ;
 const SECTOR: u64 = 5;
@@ -542,6 +543,8 @@ fn waits(c: &mut Checks, disks: Disks) {
     drop(hidden);
     p.close(device).expect("close");
 
+    object_waits(c, (&mut p, &mut sibling), (list, disks.modern.number()));
+
     // The reset ends after the check of the state and before the park.
     let held = Hooked::on(&HOLD);
     let device = assign(&mut p, list, disks.modern.number()).expect("device_assign");
@@ -557,6 +560,58 @@ fn waits(c: &mut Checks, disks: Disks) {
     c.check("a device that is ready before the park ends the wait")
         .equals((returns, p.finish()), (true, Ok(DeviceState::Ready as u64)));
     drop(held);
+}
+
+/// `object_wait` for the end of a reset. It says only that `device_wait` has a
+/// result now, whatever that is.
+fn object_waits(
+    c: &mut Checks,
+    (p, sibling): (&mut Proxy, &mut Sibling),
+    (list, number): (Handle, u64),
+) {
+    let settled = Ok(u64::from(Conditions::SETTLED.bits()));
+    let held = Hooked::on(&HOLD);
+    let device = assign(p, list, number).expect("device_assign");
+    TimedCall {
+        caller: p,
+        number: syscall::OBJECT_WAIT,
+        args: settled_args(device, 0),
+        deadline: 2,
+        late: AxiomError::TimedOut,
+        undo: &mut || {},
+    }
+    .check(c);
+    sibling.post(syscall::DEVICE_WAIT, wait_args(device, FOREVER));
+    assert!(waits_in(sibling.slot, is_device_wait), "device_wait waits");
+    drop(held);
+    assert!(settles(|| p.is_done() && sibling.is_done()), "both wake");
+    c.check("the end of a reset ends object_wait and device_wait beside it")
+        .equals(
+            [p.finish(), sibling.finish()],
+            [settled, Ok(DeviceState::Ready as u64)],
+        );
+    c.check("a device that is ready stays settled").equals(
+        p.call(syscall::OBJECT_WAIT, settled_args(device, 0)),
+        settled,
+    );
+    p.close(device).expect("close");
+
+    let hidden = Hooked::on(&HIDE_CONFIRMATION);
+    let held = Hooked::on(&HOLD);
+    let device = assign(p, list, number).expect("device_assign");
+    sibling.post(syscall::OBJECT_WAIT, settled_args(device, FOREVER));
+    assert!(waits_in(sibling.slot, is_device_wait), "object_wait waits");
+    drop(held);
+    assert!(settles(|| sibling.is_done()), "it wakes");
+    c.check("a device that gets stuck ends object_wait")
+        .equals(sibling.finish(), settled);
+    let stuck = wait(p, device, FOREVER);
+    c.check("a device that is stuck has settled too").equals(
+        (stuck, p.call(syscall::OBJECT_WAIT, settled_args(device, 0))),
+        (Ok(DeviceState::Stuck), settled),
+    );
+    drop(hidden);
+    p.close(device).expect("close");
 }
 
 fn ended_waits(c: &mut Checks, disks: Disks) {

@@ -111,7 +111,7 @@ close a handle meanwhile, and the call sees it. File calls and frame sends do th
 device work outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.9 can create memory objects and map, reserve,
+A program built for ABI version 1.11 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -139,12 +139,13 @@ program names every right. The object arena tracks references and releases
 resources on last close. Closing one handle
 leaves other valid references intact.
 
-A child receives only its listed grants. Its read-only process handle lets
-the parent wait for it. Closing the last handle or destroying
-the parent ends the child and releases its resources. When `close` returns, the
-child is gone, and so is every process that only the child kept alive. Programs have one
-argument byte string and up to four positional grants. The ABI fixes the stack
-size and program page budget.
+A child receives only its listed grants. Its read-only process handle lets the parent wait for it.
+Closing the last handle or destroying the parent ends the child and releases its resources. When
+`close` returns, the child is gone, and so is every process that only the child kept alive.
+Programs have one argument byte string and up to four positional grants. The ABI fixes the stack
+size and program page budget. Only the kernel loads programs. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design of calls with which a program builds
+another one. None of them exists yet.
 
 A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
 starts empty and gets its memory in segments. Each segment is a memory object that
@@ -156,18 +157,20 @@ only its mapping keeps alive.
 | Return | A segment with nothing in use goes back to the kernel at once. The heap keeps one empty segment that is not larger than the next growth, so a program at the edge of a segment does not make calls for each allocation. |
 | Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
 | Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
-| Threads | One lock guards the heap. A thread that finds it taken yields until it is free. |
+| Threads | One mutex guards the heap. A contender parks on a private atomic word. |
 | Handles | One, for the address space, from the first segment on. The threads of the runtime use the same one. Growing needs one more for the time of the call. |
 | Cost | An allocation tries the free pieces of each segment in turn, and freeing looks for its place among them. The time of one operation grows with the number of free pieces. |
 
 `thread::spawn` in `runtime/native` runs a closure as a thread, and `join` waits for it and
-returns its value.
+returns its value. The runtime offers `Mutex`, `Condvar`, and `Once` on private atomic words.
+An uncontended mutex uses only user-space atomics. A condition wait releases and reacquires its
+mutex, and callers check their predicate again after every return.
 
 | Property | Value |
 | --- | --- |
 | Memory | One reservation for each thread, which takes two of the 256 ranges: a guard page without memory, a stack of 64 KiB, the block of its thread-local variables, and 64 bytes at its thread pointer. One memory object backs all of it but the guard page. |
-| Return | `join` unmaps the range when `thread_wait` has returned, because the thread never runs again after that. |
-| Without a join | A dropped handle closes the kernel handle, and the thread goes on. Its range stays mapped until the program ends. So does that of a thread that left with `thread_exit`, because its closure did not return and others can rely on values on its stack. |
+| Return | After the thread stops, `join` takes its result and unmaps its range if its closure returned and the worker released its reference to the result. |
+| Without a join | A dropped handle detaches the thread. The thread keeps its handle slot until a later spawn, join, or handle drop finds it stopped. The last reference owner destroys its unused result in place. A stack stays mapped if cleanup never runs or the worker exits before releasing its result. |
 | Failure | A start fails with `OutOfMemory` without a free thread, handle slot, object, range, or address. The closure is dropped, and nothing of the thread stays. If only the heap has no memory for the closure or its value, the program ends as for every other allocation. |
 | End of the program | A panic, an `exit`, and a fault in one thread end the program, and so does the return of its first function. Nothing of the other threads is dropped. |
 
@@ -236,16 +239,34 @@ the root. [Device access from user space](adr/0060-device-access-from-user-space
 ABI 1.9 adds `clock_read` and `clock_info`, which need no handle. The monotonic clock is the
 tick count in nanoseconds. The wall clock is the monotonic clock plus one offset, which
 `devices/` computes from the hardware clock at boot. `ticks` and `time` read the same two
-clocks. The deadline of `channel_call`, `channel_wait`, `thread_wait`, and `device_wait` is a
+clocks. The deadline of `channel_call`, `object_wait`, `thread_wait`, and `device_wait` is a
 time of the monotonic clock. A program that has to call again after a wake uses the same
 deadline again. The kernel counts deadlines in ticks and rounds each one up once.
 [Clocks and deadlines](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#clocks)
 
-`wait_any` watches up to eight read handles on channels or the network device.
-`channel_wait` watches up to eight channels for messages, room to send, or
-loss of a new channel's reader. The first takes ticks from now and the second a
-deadline. A program can include a receive entry on a separate channel to cancel
-its wait.
+ABI 1.10 adds `atomic_wait` and `atomic_wake`, which need no handle. A thread sleeps while a word of
+four bytes in its memory holds a value that it names, until another thread wakes it. The kernel
+compares the word and registers the thread in one hold of the object lock, so no wake after a store
+is lost. A private wait meets the wakes of its own program by the address. Any other wait meets those
+of every program that has mapped the same memory object, by the place in the object. A wake chooses
+its threads and returns their number. A chosen thread returns 1, even if its deadline passes or its
+mapping goes before it runs. If it has to stop, it passes the wake on.
+The end of the mapping ends the wait. An address space and a memory object each have a set of the
+threads that wait for a word there, and the record of the wait is in the thread object, so the calls
+allocate nothing. `objects/word.rs` works on these sets, and `syscall/atomic.rs` has the calls. The
+locks of the runtime use private waits.
+[Waiting for a word](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#waiting-for-a-word)
+
+ABI 1.11 adds `object_wait`, which waits for conditions of one object until a deadline. A
+channel can be readable, writable, or closed. A process, a thread, and a device can be
+settled. The call returns the conditions that hold, takes nothing, and only says that
+another call is worth trying. It replaces `channel_wait`, whose number stays unused.
+`syscall/object_wait.rs` has one table that says when each condition holds, which right it
+needs, and where the changes that make it true wake the thread.
+[Conditions](adr/0061-atomic-waits-wait-sets-timers-and-clocks.md#conditions)
+
+`wait_any` watches up to eight read handles on channels or the network device. It takes
+ticks from now.
 [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for

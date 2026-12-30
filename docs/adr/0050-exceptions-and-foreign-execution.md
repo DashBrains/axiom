@@ -229,9 +229,9 @@ so a wait does not miss it.
 
 ### Creating the process
 
-Delegated process control creates a process for foreign execution with a port handle
-that has `WRITE`. The choice is fixed for the life of the process. No mark in a program
-file makes it.
+`process_create` of [ADR 0063](0063-delegated-process-control.md) creates a process for
+foreign execution with a port handle that has `WRITE`. The choice is fixed for the life
+of the process. No mark in a program file makes it.
 
 - The process never has a handle, an entry library, or start data.
 - Its addresses start at 0x10000 or lower and end at the lower half, as ADR 0045 says.
@@ -361,6 +361,10 @@ as somebody has a handle to the process.
 Other fields are 0. A process is ended when its threads have stopped and its handle
 table and address space are gone, whatever others or a device still hold.
 
+[ADR 0063](0063-delegated-process-control.md) brings `process_exit_info`, before the
+fault ports. Reason 3 is `process_end` and the end of the last handle. None of this is
+built yet.
+
 The old `wait`, which only x86-64 has, keeps its record with the vector until the break.
 A breakpoint keeps 13 there, as today. It has no value for reasons 3 to 5 and reports
 them as faulted with vector 255, which no x86 exception uses.
@@ -430,11 +434,14 @@ queue is full.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Arguments of the calls that create a process and a thread, the right that ends one, and what the end of the last thread does | Delegated process control record | With that work |
+| A start of a foreign thread without entry and stack, and threads in a foreign process that runs | Kernel work before the first static Linux program | With that work |
 | Floating-point and vector registers of a stopped thread, for `fork`, signal handlers, and debuggers | Threads work for the format, first static Linux program for the call | Before the candidate |
 | One port for each foreign thread, and a call that answers and receives | Linux routing record, from measurements | Before the candidate |
 | Bits of `pstate` that ARM64 programs own beyond the four | ARM64 user mode | Before the freeze |
 | `syscall` for native programs | Kernel interface candidate, see ADR 0044 | In the candidate |
+
+ADR 0063 has settled the calls that create a process and a thread, the right that ends a
+process, and the end of the last thread.
 
 ## Invariants, tests, and evidence
 

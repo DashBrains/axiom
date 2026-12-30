@@ -15,8 +15,8 @@ target of their own.
 | Part | Built by |
 | --- | --- |
 | Everything below, unless a row names other work | Threads, Mechanisms stage |
-| Locks for programs and detached threads | Atomic waits, Mechanisms stage |
-| Threads in other processes, and a call that ends one thread | Delegated process control, Mechanisms stage |
+| Locks for programs and detached threads | Built with private atomic waits in [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md) |
+| Threads in other processes, decided in [ADR 0063](0063-delegated-process-control.md) | Delegated process control, Mechanisms stage |
 | The calls that read and write stored vector state | First static Linux program, Mechanisms stage |
 | All of this on ARM64 | ARM64 user mode, Service boundary stage |
 
@@ -70,22 +70,25 @@ The kernel checks only the number. When `thread_wait` returns 0, the caller can 
 | The last handle to the process goes | The process is killed. |
 | The last handle to a created thread goes | That thread stops, because nobody can start it. |
 
+[ADR 0063](0063-delegated-process-control.md) adds processes that outlive their handles, and a call
+that ends a process. Neither is built yet.
+
 The hold that ends a process stores the first reason, marks every live thread, and stops every
 created one. A fault ends the whole process, because the faulting thread could hold a lock. Closing
 the last handle to a live thread does not end it.
 
 **No call ends one thread from outside.** The victim could hold the lock of the program's heap,
 which would stay held for good. Fuchsia [does not
-support](https://fuchsia.dev/reference/syscalls/task_kill) this either. Delegated process control
-can add a call.
+support](https://fuchsia.dev/reference/syscalls/task_kill) this either. [ADR
+0063](0063-delegated-process-control.md) adds no such call.
 
 ## Stops and waits
 
 ### A stop is a result
 
-A wake says only that something changed. For a mark, every kernel function that waits returns the
-result *ended*, and every caller passes that up after it has given back what it holds. No program
-sees this result.
+A wake says only that something changed, except one [for a word](#one-form-for-every-wait). For a
+mark, every kernel function that waits returns the result *ended*, and every caller passes that up
+after it has given back what it holds. No program sees this result.
 
 The mark is checked before a wait is registered, before the thread parks, after it wakes, and at the
 start of each round of a call. These checks only return *ended*.
@@ -97,8 +100,9 @@ saved place.
 
 ### One form for every wait
 
-Page waits, `receive`, `wait_any`, `channel_wait`, `channel_call`, `wait`, `thread_wait`, `sleep`,
-the console `read`, and the wait inside `close` use one loop. Each thread has one wake flag.
+Page waits, `receive`, `wait_any`, `object_wait`, `channel_call`, `wait`, `thread_wait`,
+`device_wait`, `atomic_wait`, `sleep`, the console `read`, and the wait inside `close` use one loop.
+Each thread has one wake flag.
 
 1. In a hold of `OBJECTS`, check the mark, the handles, whether the call can finish, and the
    deadline, in this order. If one of them ends the call, go to step 5.
@@ -132,8 +136,13 @@ with interrupts masked, as today: whether a console reader has input, and whethe
 passed. A wait for the network device also leaves the park at the next poll time. That time is
 separate from the caller's deadline and never ends the call.
 
+**A wake for a word is more than a hint.** `atomic_wake` chooses the thread, takes it out of its
+registrations, and notes that in its record. The next round returns 1, or passes the wake on if the
+thread has a mark ([ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#no-wake-is-lost)).
+
 `sleep` returns only at its deadline or for a mark. Any other wake parks it again. `close`, and any
-other call that removes or narrows a handle, wakes every waiting thread of the process. An endpoint
+other call that removes or narrows a handle, wakes every waiting thread of the process, except those
+that wait for a word. Such a wait depends on no handle. An endpoint
 that is destroyed also wakes the threads registered at itself, not only at its peer.
 
 ### How long a stop can take
@@ -158,6 +167,9 @@ gives the new access. ADR 0045 asks for this once siblings can run.
 Once the range is marked, the thread only yields, and it stops after the last group. Until then the
 live thread holds the process, and with it the address space. ADR 0045 gets the sentence "Until
 other work can take over a change, the thread that runs it finishes it before it stops."
+
+This changes with [ADR 0063](0063-delegated-process-control.md), which is not built yet. A change in
+the address space of an ended process will be given up, and its thread stops at the next hold.
 
 ### A page fault in a changing range
 
@@ -231,7 +243,10 @@ Nothing here allocates or needs a free slot of any table, so a stop works when a
 
 The teardown starts when all threads have stopped and no handle is left. So no handle of the process
 closes before its last thread has stopped, as [ADR 0052](0052-service-lifecycle.md) requires. An
-ended process with a handle left in its parent keeps its table and memory, as today.
+ended process with a handle left in its parent keeps its table and memory, as today. [ADR
+0063](0063-delegated-process-control.md#the-end-of-a-process) changes this: the teardown will start
+when the last thread has stopped, also if a handle exists, and `wait` returns after it. That is not
+built yet.
 
 1. The last reference is not dropped. It moves to the reaper, which links the process into its list
    through a field of the object.
@@ -266,6 +281,10 @@ has a part in it.
 its slots, objects, frames, file pins, and channel ends are free. This includes every process whose
 last handle went with it. Nobody waits when the last handle goes in another way, such as with a
 dropped message or the end of a parent, because no program can observe that return.
+
+With the messages of [ADR 0063](0063-delegated-process-control.md) a queue can hold the last handle
+to a process. If the teardown of a process discards such a queue, the dropped process will get a
+link too.
 
 | Record | Owner | Made | Removed |
 | --- | --- | --- | --- |
@@ -319,16 +338,17 @@ between two calls. Beyond the sections above, these places change:
 | A call knows only its process. Pages of a new object (`building`) are found through it. | Two threads overwrite each other's pages. | A call knows its thread. The pages stay on the kernel stack, which is part of the thread, and unwinding frees them. |
 | `wait` sleeps on the slot of the child. | The slot can get another thread. | It registers at the process object. |
 | Two threads wait at one endpoint. | One message arrives. | Both wake, and one gets it. A new call returns `Busy` to the other. An old one waits again. |
-| `wait_any` and `channel_wait` report an entry. | A sibling is faster. | The result is a hint. |
+| `wait_any` reports an entry, and `object_wait` conditions. | A sibling is faster. | The result is a hint. |
 | `spawn` starts the child, then inserts its handle. | The insert can fail while the child is live. | It inserts first. The start cannot fail, because the slot is reserved. |
-| The holder of the runtime's heap lock keeps it across system calls. | A sibling spins for whole ticks. | The lock yields while it waits. |
+| The holder of the runtime's heap lock keeps it across system calls. | A sibling can occupy the CPU while the owner needs it. | A contender parks on the lock's private atomic word. |
 
 **File calls and `spawn` do not give up the CPU** between their last check and their effect. This is
 the rule until several CPUs run. The turns of ADR 0045 come with that work.
 
 **The console claim** belongs to the process, no longer to a slot. It begins when a thread parks in
 a console `read`. It ends when `wait` has reported the end of the process, when the process is
-destroyed, or when it loses its last console handle with `READ`.
+destroyed, or when it loses its last console handle with `READ`. [ADR
+0063](0063-delegated-process-control.md) will end it with the process, also if nobody calls `wait`.
 
 ## Vector state
 
@@ -483,11 +503,11 @@ code copies `p_filesz` bytes and sets the pointer before other Rust code runs.
 **For later threads,** the runtime reserves one range: a guard page that stays unmapped, the stack,
 and the block with the 64 bytes. It copies the template and zeroes the rest.
 
-**The first version of the runtime has join and no detach.** A failed start closes the handle and
-frees the range. A dropped join handle closes the kernel handle, but the stack and the block stay
-mapped until the process ends, and the documentation says so. The same holds for a thread that
-leaves with `thread_exit` inside its closure, because values on its stack can still be in use.
-Detaching comes with atomic waits.
+**The runtime supports joining and detaching.** A failed start closes the handle and frees the range.
+A dropped join handle detaches the thread. The next spawn, join, or handle drop checks if it has
+stopped. When the closure has returned and the worker released its result, the runtime can free the
+range. The range of a thread that leaves with `thread_exit` before then stays until the process ends,
+because values on its stack can still be in use. See [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#the-runtime).
 
 A program of version 1.0 has no call to set the pointer and no thread-local variables. The runtime
 lets it run without a pointer.
@@ -598,6 +618,11 @@ Several threads can wait for one, and each gets the record. If the process ends 
 effect, the call never returns. If `exit` comes before the last `thread_exit` has taken effect, the
 process ends with the code of `exit`.
 
+[ADR 0063](0063-delegated-process-control.md) changes two calls, which is not built yet.
+`thread_create` will take a process handle and a name, and its thread handle has no more rights than
+the process handle. `thread_start` will check addresses against the limits of the target, and return
+`Busy` for a native process of somebody else that runs already.
+
 ## The architecture interface
 
 These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
@@ -639,8 +664,9 @@ Every case passes after each step, and each step is right without the next one.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Which right ends a process, and whether a call ends one thread | Delegated process control | Before the freeze |
 | `gs`, faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
+
+ADR 0063 has settled which right ends a process, and that no call ends one thread.
 
 These points are right on one CPU, because kernel code is not preempted. Several CPUs change them:
 

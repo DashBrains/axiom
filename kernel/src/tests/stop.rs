@@ -27,8 +27,9 @@
 
 use abi::channel::{
     ChannelPair, FOREVER, HandleTransfer, MESSAGE_BYTES, MESSAGE_HANDLES, QUEUE_MESSAGES,
-    TransferOperation, WaitCondition, WaitEntry,
+    TransferOperation,
 };
+use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions};
 use abi::process::PROCESS_RIGHTS;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
@@ -109,7 +110,7 @@ fn kills_in_waits(c: &mut Checks) {
     let boot = objects::boot_handles().expect("boot handles");
     let device = objects::net_device().expect("a network device is bound");
 
-    let builders: [fn() -> Waiting; 7] = [
+    let builders: [fn() -> Waiting; 9] = [
         || {
             let (mut proxy, _) = current(&[]);
             let (from, _) = proxy.channel().expect("channel");
@@ -157,19 +158,39 @@ fn kills_in_waits(c: &mut Checks) {
         },
         || {
             let (mut proxy, _) = current(&[]);
-            let (from, to) = channel(&mut proxy);
-            post_channel_wait(
-                &mut proxy,
-                &[
-                    (to, WaitCondition::Receive),
-                    (from, WaitCondition::PeerHasNoReader),
-                ],
-            );
+            let (_from, to) = channel(&mut proxy);
+            for _ in 0..QUEUE_MESSAGES {
+                let message = [raw(to), DATA, 1, 0, 0];
+                proxy.call(syscall::CHANNEL_SEND, message).expect("send");
+            }
+            let every = Conditions::READABLE | Conditions::WRITABLE | Conditions::CLOSED;
+            post_object_wait(&mut proxy, (to, every));
             Waiting {
-                name: "in channel_wait",
+                name: "in object_wait at a channel",
                 proxy,
                 is_wait: |block| block == Block::Message { deadline: FOREVER },
-                registered: 2,
+                registered: 3,
+            }
+        },
+        || {
+            let (mut proxy, child) = with_child();
+            post_object_wait(&mut proxy, (child, Conditions::SETTLED));
+            Waiting {
+                name: "in object_wait for a process",
+                proxy,
+                is_wait: |block| block == Block::Process { deadline: FOREVER },
+                registered: 1,
+            }
+        },
+        || {
+            let (mut proxy, _) = current(&[]);
+            let created = proxy.create_thread().expect("thread_create");
+            post_object_wait(&mut proxy, (created, Conditions::SETTLED));
+            Waiting {
+                name: "in object_wait for a thread",
+                proxy,
+                is_wait: |block| block == Block::Thread { deadline: FOREVER },
+                registered: 1,
             }
         },
         || {
@@ -183,24 +204,12 @@ fn kills_in_waits(c: &mut Checks) {
             }
         },
         || {
-            let boot = objects::boot_handles().expect("boot handles");
-            let copy = Rights::DUPLICATE | Rights::TRANSFER;
-            let (mut proxy, handles) = current(&[
-                (boot.console, READ | WRITE | copy),
-                (boot.root, READ | copy),
-            ]);
-            let (console, root) = (handles[0], handles[1]);
-            let file = proxy
-                .open(root, "bin/sh", u64::from(READ.bits()))
-                .expect("open");
-            // It waits for input that never comes.
-            let grants = [(console, READ | WRITE), (root, READ)];
-            let child = proxy.spawn(file, &grants, b"").expect("spawn");
+            let (mut proxy, child) = with_child();
             proxy.post(syscall::WAIT, [raw(child), DATA, 0, 0, 0]);
             Waiting {
                 name: "in wait",
                 proxy,
-                is_wait: |block| block == Block::Process,
+                is_wait: |block| matches!(block, Block::Process { .. }),
                 registered: 1,
             }
         },
@@ -235,6 +244,26 @@ fn kills_in_waits(c: &mut Checks) {
         },
     );
 
+    // Both ends outlive the process, so a registration that stays is found.
+    let (far, near) = ipc::kernel_pair().expect("channel");
+    let (mut proxy, handles) = current(&[(near, READ | WRITE)]);
+    for _ in 0..QUEUE_MESSAGES {
+        proxy.send(handles[0], b"x", &[]).expect("send");
+    }
+    let both = Conditions::READABLE | Conditions::WRITABLE;
+    post_object_wait(&mut proxy, (handles[0], both));
+    killed(
+        c,
+        Waiting {
+            name: "in object_wait at a channel that stays",
+            proxy,
+            is_wait: |block| block == Block::Message { deadline: FOREVER },
+            registered: 2,
+        },
+    );
+    process::close(far).expect("close");
+    process::close(near).expect("close");
+
     // Its child stops only after it has finished a map.
     let slow = changing();
     let proxy = {
@@ -250,10 +279,27 @@ fn kills_in_waits(c: &mut Checks) {
         Waiting {
             name: "in close",
             proxy,
-            is_wait: |block| block == Block::Process,
+            is_wait: |block| matches!(block, Block::Process { .. }),
             registered: 1,
         },
     );
+}
+
+/// A program whose child waits for input that never comes.
+fn with_child() -> (Proxy, Handle) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let copy = Rights::DUPLICATE | Rights::TRANSFER;
+    let (mut proxy, handles) = current(&[
+        (boot.console, READ | WRITE | copy),
+        (boot.root, READ | copy),
+    ]);
+    let (console, root) = (handles[0], handles[1]);
+    let file = proxy
+        .open(root, "bin/sh", u64::from(READ.bits()))
+        .expect("open");
+    let grants = [(console, READ | WRITE), (root, READ)];
+    let child = proxy.spawn(file, &grants, b"").expect("spawn");
+    (proxy, child)
 }
 
 /// A program that can make every call.
@@ -307,14 +353,9 @@ fn post_wait_any(p: &mut Proxy, (ends, timeout): (&[Handle], u64)) {
     );
 }
 
-fn post_channel_wait(p: &mut Proxy, entries: &[(Handle, WaitCondition)]) {
-    let records: Vec<u8> = entries
-        .iter()
-        .flat_map(|&(end, condition)| WaitEntry::new(end, condition).encode())
-        .collect();
-    p.write(PATH_A, &records);
-    let count = entries.len() as u64;
-    p.post(syscall::CHANNEL_WAIT, [PATH_A, count, FOREVER, 0, 0]);
+fn post_object_wait(p: &mut Proxy, (object, conditions): (Handle, Conditions)) {
+    let args = [raw(object), conditions.bits().into(), FOREVER, 0, 0];
+    p.post(syscall::OBJECT_WAIT, args);
 }
 
 /// A program in the middle of a map of three groups.
@@ -662,8 +703,8 @@ fn closed_handles(c: &mut Checks) {
         ("wait_any", 2, |p, end| {
             post_wait_any(p, (&[end], FOREVER));
         }),
-        ("channel_wait", 2, |p, end| {
-            post_channel_wait(p, &[(end, WaitCondition::Receive)]);
+        ("object_wait", 1, |p, end| {
+            post_object_wait(p, (end, Conditions::READABLE));
         }),
     ];
 

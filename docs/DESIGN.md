@@ -659,10 +659,11 @@ discards queued messages destined for the end. The kernel records the
 sender's process label in each message and reports the kind and rights of
 the received handles.
 
-`channel_wait` watches for messages, room, or loss of a new channel's
-reader on up to eight channels until a deadline. A message on a
-second channel can cancel a wait. A ready entry is a hint, so a later send can
-still find the queue full.
+`object_wait` waits for conditions of one object until a deadline: a message,
+room, or the loss of a new channel's reader, and the end of a process, of a
+thread, or of the reset of a device. It returns the watched conditions that
+hold. They are hints, so a later send can still find the queue full. No call
+waits for room on one channel and for a message on another one yet.
 
 ABI 1.6 adds `channel_call` for request and reply protocols. The kernel
 reserves reply memory and handle slots before it queues the request.
@@ -751,8 +752,12 @@ its own process. No thread has a special role: the first one can leave while oth
 go on, and the process ends when the last one has left. No call ends one thread from
 outside, because it could hold a lock that the others need. A fault in one thread ends
 the process for the same reason. The runtime of the programs builds threads that run a
-closure on these calls. A thread is joined, or its stack stays until the program ends.
-Detached threads that give their stack back need a wait on an address, which comes later.
+closure on these calls. Join can take the value and free the stack after the thread stops. A
+later spawn, join, or handle drop can free the stack of a stopped detached thread if its closure
+returned and the worker released its result. The last owner destroys the result in place. In
+other cases the range stays until the program ends.
+ABI 1.10 lets a thread wait for a word in memory, also in memory that two programs share. The
+runtime's mutex, condition variable, and one-time cell wait on private words.
 [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 An address space is a memory-mapping environment.
@@ -801,6 +806,15 @@ Scheduler starts execution
 The application-facing `ProcessBuilder` is a library abstraction. The process
 loader performs the orchestration, while the kernel handles protected objects
 and execution primitives. The memory limit becomes a quota on the job.
+
+The kernel will have a few calls for this. One creates a stopped process and its
+address space as two objects. The creator maps memory there, installs handles,
+creates a thread, and starts it. The kernel reads no file for it. The program
+finds its handles and arguments in a start record. A process ends with its last
+handle, unless its creator asked that it outlive them. Its end becomes visible
+when its handles and its memory are gone. [Delegated process
+control](adr/0063-delegated-process-control.md) has the design. None of it is
+built yet, and `spawn` still loads programs inside the kernel.
 
 When a thread faults, the kernel reports the fault to a handler in user space.
 The handler can repair the cause and resume the thread. If nobody handles it,

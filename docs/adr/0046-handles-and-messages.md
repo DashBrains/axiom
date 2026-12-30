@@ -12,6 +12,13 @@ received handle arrives with its kind and rights. Every message names the
 process that sent it. A new operation, `channel_call`, sends a request and
 waits for its reply.
 
+**Changed by [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#conditions).** `object_wait`
+has replaced `channel_wait` and `WaitEntry` in ABI version 1.11. It waits for conditions of one object
+and returns those that hold. What this record says about the two is history, except the times at which
+an end is ready to receive, ready to send, or without a reader. Those are now readable, writable, and
+closed. A wait for room can no longer be cancelled by a message on a second endpoint. A wait set will
+do that.
+
 | Part | Built by |
 | --- | --- |
 | `channel_wait`, memory objects in messages, and `TRANSFER` on every old path, on the old channels | Shared memory and IPC readiness, Mechanisms stage |
@@ -63,10 +70,13 @@ endpoint loses its reader at once. The message is not lost. A moved memory objec
 does not remove the sender's mapping, so a receiver must not assume that the content is
 stable.
 
-A kind can travel in a message only when a record states that its queued
-references cannot form a cycle. Channel endpoints, memory objects, and the
-console can travel. So can files, directories, and the network device until
-the break. Process and address space handles cannot.
+A kind can travel in a message only when a record states that its queued references
+cannot form a cycle. Channel endpoints, memory objects, and the console can travel. So
+can files, directories, and the network device until the break. Process and address
+space handles cannot yet. [ADR
+0063](0063-delegated-process-control.md#how-handles-travel) will let a process that has
+started, and the address space of a process that somebody created, travel in new
+messages, and says why no cycle forms.
 
 ### One reader for each endpoint
 
@@ -507,12 +517,12 @@ outcome inside a reply is separate from the result of the call.
 | New operations | `Unsupported` | As above |
 | `wait_any`, `channel_wait`, `close`, `duplicate`, `handle_info` | Work | Work |
 
-The two sets stay apart so that an endpoint with several readers can never
-arrive in a new message, and an old program never meets a message it cannot
-receive. An old `send` or a `spawn` grant can still carry a new endpoint with
-`WRITE` alone. It cannot carry a reader. A parent that starts its own service
-therefore uses an old channel until delegated process control can move a handle
-into a new process.
+The two sets stay apart so that an endpoint with several readers can never arrive in a
+new message, and an old program never meets a message it cannot receive. An old `send`
+or a `spawn` grant can still carry a new endpoint with `WRITE` alone. It cannot carry a
+reader. A parent that starts its own service therefore uses an old channel until
+`process_install` of [ADR 0063](0063-delegated-process-control.md#the-calls) can move a
+handle into a new process.
 
 `TRANSFER` starts to count in the release that lets memory objects travel. From
 then on, the kernel names it itself in two places where no program chooses the
@@ -594,9 +604,8 @@ single-use reply capabilities, see the
 
 ## Open decisions
 
-| Decision | Owner | Deadline |
-| --- | --- | --- |
-| How process and address space handles travel | Delegated process control record | With that work |
+None. [ADR 0063](0063-delegated-process-control.md) has settled how process and address
+space handles travel.
 
 ## Invariants, tests, and evidence
 

@@ -106,7 +106,7 @@ A CPU that waits for the kernel lock also waits for whatever its holder waits fo
 | Release of an address space, under `MEMORY` | Up to 515 tables with 262,144 entries |
 | A round of `wait_set_wait` | 128 looks, and 64 events with 2 KiB to copy |
 | A change of one object with sets, such as a send | A walk of 128 entries, and one wake of up to 32 threads |
-| The end of a process | First 256 handles and 15 threads that never started, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. |
+| The end of a process | First 256 handles and 15 threads that never started, without a walk. Then in each hold 64 entries of a set, or one end with 128 entries. With ADR 0063 also for a process that never had a live thread. |
 
 The last three rows are from
 [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#together-with-several-cpus), which also lists
@@ -392,7 +392,8 @@ builds the wait panics if it starts with interrupts off or with a lock.
 | Question | Answer |
 | --- | --- |
 | Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
-| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. |
+| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. With [ADR 0063](0063-delegated-process-control.md), which is not built yet, it gives up a change in the address space of an ended process. |
+| The change is in the address space of another process | Later, with ADR 0063. The request names the root of the changed address space. |
 | Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. |
 | Kernel mappings | They are only added (P3), and a CPU never keeps an entry that is not present. So on x86-64 there is nothing to drop and no fault. The kernel publishes an address only after its entry is written, through a lock or an atomic. |
 | PCID | Not used. A CPU that leaves an address space forgets it, which keeps the list of CPUs short. |

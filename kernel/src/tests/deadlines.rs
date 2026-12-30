@@ -11,6 +11,7 @@ use crate::scheduler::clock;
 /// Ticks to a deadline that no preparation reaches, however slow the host is. A
 /// case moves the clock on to it.
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-stop",
@@ -27,6 +28,7 @@ pub(super) fn deadline_in(ticks: u64) -> u64 {
 }
 
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
@@ -35,6 +37,7 @@ pub(super) fn deadline_in(ticks: u64) -> u64 {
 pub(super) use calls::TimedCall;
 
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-threads",
@@ -178,8 +181,10 @@ mod calls {
         fn deadline_of_wait(&self) -> Option<u64> {
             let ThreadState::Blocked(
                 Block::Message { deadline }
+                | Block::Process { deadline }
                 | Block::Thread { deadline }
-                | Block::Device { deadline },
+                | Block::Device { deadline }
+                | Block::Word { deadline },
             ) = scheduler::state(self.caller.slot())
             else {
                 return None;

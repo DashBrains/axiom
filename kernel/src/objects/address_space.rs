@@ -12,7 +12,8 @@
 //!    gives the new one, so no part of the range is writable while another is
 //!    executable.
 //! 3. **Finish**: give back the objects of an unmapped range, remove the mark,
-//!    and wake the calls that wait for the range.
+//!    wake the calls that wait for the range, and end the waits for its words if
+//!    the program can not read them any more.
 //!
 //! The caller may give up the CPU between two holds. Until the mark is gone,
 //! every other call that touches the range waits. A change that has begun is
@@ -27,6 +28,7 @@ use mapping_table::{Afterward, Mapping, MappingTable, Placement, Refusal, Region
 use object_arena::ObjectId;
 
 use super::wait::{self, CallError, Event, Pause};
+use super::word;
 use super::{
     Object, ObjectArena, arena_error, drop_reference, insert_memory, release, release_mapped,
     with_objects,
@@ -51,6 +53,9 @@ pub(crate) struct AddressSpace {
     mappings: MappingTable<ObjectId>,
     /// Threads that wait for a page, or for the end of a change.
     waiters: ThreadSet,
+    /// Threads that wait for a word, whoever can wake them. They are apart from
+    /// the others, so a change elsewhere does not wake them.
+    word_waiters: ThreadSet,
 }
 
 impl AddressSpace {
@@ -66,14 +71,22 @@ impl AddressSpace {
         &mut self.waiters
     }
 
+    pub(crate) const fn word_waiters(&self) -> ThreadSet {
+        self.word_waiters
+    }
+
+    pub(super) const fn word_waiters_mut(&mut self) -> &mut ThreadSet {
+        &mut self.word_waiters
+    }
+
     /// How many threads are registered here.
     #[cfg(any(feature = "test-user-copy", feature = "thread-hooks"))]
     pub(crate) const fn waiting(&self) -> u32 {
-        self.waiters.len()
+        self.waiters.len() + self.word_waiters.len()
     }
 
-    /// Wakes every thread that waits in this address space: a page arrived, or
-    /// a mapping changed.
+    /// Wakes every thread that waits for a page or a change in this address
+    /// space: a page arrived, or a mapping changed.
     pub(crate) fn wake(&mut self) {
         scheduler::wake(core::mem::take(&mut self.waiters));
     }
@@ -157,6 +170,7 @@ pub(crate) fn create() -> Result<ObjectId, AxiomError> {
         root,
         mappings: MappingTable::new(WINDOW),
         waiters: ThreadSet::EMPTY,
+        word_waiters: ThreadSet::EMPTY,
     };
 
     with_objects(|arena, _| arena.insert(Object::AddressSpace(space)))
@@ -431,8 +445,21 @@ impl Change {
                 ChangeKind::Unmap(afterward) => space.mappings.finish_unmap(self.span, afterward),
             }
             space.wake();
+
+            if self.takes_reading() {
+                word::end_in(arena, self.space, self.span);
+            }
             Ok(())
         })
+    }
+
+    /// Whether the program can read nothing in the range afterward.
+    const fn takes_reading(&self) -> bool {
+        match self.kind {
+            ChangeKind::Map { .. } => false,
+            ChangeKind::Protect { permissions, .. } => !permissions.contains(Permissions::READ),
+            ChangeKind::Unmap(_) => true,
+        }
     }
 
     /// The pages whose entries change in the next hold.

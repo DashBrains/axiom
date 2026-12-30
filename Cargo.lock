@@ -1333,7 +1333,6 @@ version = "0.7.0"
 dependencies = [
  "abi",
  "program-heap",
- "spin",
  "thread-block",
  "wire",
 ]

@@ -735,10 +735,7 @@ pub(super) fn handle_info(caller: ObjectId, raw: u64, pointer: u64) -> Result<u6
                 });
                 info.max_bytes = limits.bytes;
                 info.max_handles = limits.handles;
-                if end.is_native()
-                    && !ipc::endpoint(round.arena, end.peer())
-                        .is_some_and(ipc::Endpoint::has_reader)
-                {
+                if end.is_native() && !ipc::peer_has_reader(round.arena, end) {
                     info.flags = PEER_HAS_NO_READER;
                 }
             }

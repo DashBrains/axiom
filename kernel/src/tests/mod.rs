@@ -47,6 +47,7 @@ mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-ipc",
     feature = "test-services",
     feature = "test-shm",
@@ -90,6 +91,8 @@ mod fpu_preempt;
 mod fs;
 #[cfg(feature = "test-fs-negative")]
 mod fs_negative;
+#[cfg(feature = "test-futex")]
+pub(crate) mod futex;
 #[cfg(feature = "test-handles")]
 mod handles;
 #[cfg(feature = "user-page-hooks")]
@@ -103,6 +106,7 @@ mod input;
 #[cfg(feature = "test-ipc")]
 mod ipc;
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-mem-program",
     feature = "test-thread-program",
     feature = "test-tls"
@@ -125,6 +129,7 @@ mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-ipc",
     feature = "test-services",
     feature = "test-shm",
@@ -138,6 +143,7 @@ mod memory;
     feature = "test-msg",
     feature = "test-msg-negative",
     feature = "test-msg-call",
+    feature = "test-shm-negative",
     feature = "test-threads"
 ))]
 mod msg;
@@ -409,6 +415,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-threads-negative") as usize
     + cfg!(feature = "test-thread-program") as usize
     + cfg!(feature = "test-tls") as usize
+    + cfg!(feature = "test-futex") as usize
     + cfg!(feature = "test-smp-lock") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
@@ -552,6 +559,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     thread_program::run();
     #[cfg(feature = "test-tls")]
     tls::run();
+    #[cfg(feature = "test-futex")]
+    futex::run();
     #[cfg(feature = "test-smp-lock")]
     smp_lock::run();
 

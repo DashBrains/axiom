@@ -24,9 +24,28 @@ const _: () = assert!(
 /// for every reader to see a non-decreasing sequence.
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "test-futex")]
+static PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the clock fixed while the test arranges a short deadline. Timer
+/// interrupts still run, so user threads can be preempted.
+#[cfg(feature = "test-futex")]
+pub(crate) fn with_ticks_paused<R>(work: impl FnOnce() -> R) -> R {
+    // Only the test kernel thread changes this flag on the single test CPU.
+    PAUSED.store(true, Ordering::Relaxed);
+    let result = work();
+    PAUSED.store(false, Ordering::Relaxed);
+    result
+}
+
 /// Advances the clock by one tick. Called only by the timer interrupt
 /// handler; interrupt-safe (one atomic add).
 pub(crate) fn tick() {
+    #[cfg(feature = "test-futex")]
+    // The flag controls this increment only, and carries no other data.
+    if PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -44,6 +63,7 @@ pub(crate) fn nanos() -> u64 {
 /// Moves the clock on to `tick`, unless it is past that already. So a case can
 /// reach a far deadline at once, and its preparation has room on a slow host.
 #[cfg(any(
+    feature = "test-futex",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-stop",

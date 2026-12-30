@@ -141,7 +141,7 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
         let Some(result) = process::ended(round.arena, id)? else {
             round.memory.settled()?;
             round.wait.register(round.arena, (id, Event::Process));
-            return Err(Stop::Event(Block::Process));
+            return Err(Stop::Event(Block::Process { deadline: NEVER }));
         };
         let present = round.memory.ready()?;
 

@@ -559,6 +559,17 @@ pub(crate) fn read_user(mut from: UserAddress, mut destination: &mut [u8]) -> Op
     Some(())
 }
 
+/// Loads the word at `from`, in a live address space, in one atomic access through
+/// the physical alias (U7). `None` if its page is unmapped or absent, or if the
+/// address is no multiple of 4.
+pub(crate) fn load_user_word(from: UserAddress) -> Option<u32> {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref()?;
+    memory.is_space(from.root).then_some(())?;
+
+    memory.page_table.load_user_word(from)
+}
+
 /// Copies `source` to the user memory at `to`, in a live address space,
 /// through the physical alias, and marks each page as modified (U7). `None` if
 /// a page of the range is unmapped, absent, or read-only.

@@ -12,13 +12,16 @@
 //! - **In turn:** 200 threads without a handle, started and only created.
 //! - **Created threads:** the last handle stops one, and no other handle does.
 //! - **Waits:** several threads wait for one, and each gets the record.
+//! - **Settled:** `object_wait` tells the end of a thread and of a process, and
+//!   takes nothing from the calls that report how they ended.
 //! - **Thread pointer:** each thread keeps its own across switches, and sees a
 //!   new one directly after the call.
 //! - **Beside each other:** see [`threads_beside`](super::threads_beside).
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
-use abi::channel::{CallRequest, FOREVER, WaitCondition};
+use abi::channel::{CallRequest, FOREVER};
+use abi::conditions::Conditions;
 use abi::memory::MapRequest;
 use abi::thread::ThreadExit;
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
@@ -65,6 +68,8 @@ pub(super) fn run() {
         ("nor do created threads", created_threads),
         ("nor do waits for a thread", waits_for_threads),
         ("nor do deadlines", deadlines),
+        ("nor do waits until a thread settles", settled_threads),
+        ("nor do waits until a process settles", settled_processes),
         ("nor do thread pointers", thread_pointers),
         ("nor do changes", threads_beside::changes),
         (
@@ -123,6 +128,10 @@ pub(super) fn start(p: &mut Proxy, start: &ThreadStart) -> Handle {
 
 pub(super) fn waits_for_thread(block: Block) -> bool {
     matches!(block, Block::Thread { .. })
+}
+
+pub(super) fn waits_for_process(block: Block) -> bool {
+    matches!(block, Block::Process { .. })
 }
 
 /// Whether the process of `p` goes on.
@@ -328,7 +337,7 @@ fn exit_beside_waits(c: &mut Checks) {
     };
     p.write(PATH_B, &record.encode());
     p.write(PATH_A + 256, &raw(old).to_le_bytes());
-    let calls: [WaitingCall; 9] = [
+    let calls: [WaitingCall; 11] = [
         (syscall::RANDOM, [absent, 8, 0, 0, 0], |block| {
             block == Block::Page
         }),
@@ -339,9 +348,19 @@ fn exit_beside_waits(c: &mut Checks) {
             is_message,
         ),
         (
-            syscall::CHANNEL_WAIT,
-            msg::wait_args(&mut p, near, WaitCondition::Receive, FOREVER),
+            syscall::OBJECT_WAIT,
+            msg::wait_args(near, Conditions::READABLE, FOREVER),
             is_message,
+        ),
+        (
+            syscall::OBJECT_WAIT,
+            msg::wait_args(child, Conditions::SETTLED, FOREVER),
+            waits_for_process,
+        ),
+        (
+            syscall::OBJECT_WAIT,
+            msg::wait_args(created, Conditions::SETTLED, FOREVER),
+            waits_for_thread,
         ),
         (
             syscall::CHANNEL_CALL,
@@ -351,9 +370,11 @@ fn exit_beside_waits(c: &mut Checks) {
         (syscall::SLEEP, [1 << 20, 0, 0, 0, 0], |block| {
             matches!(block, Block::Until(_))
         }),
-        (syscall::WAIT, [raw(child), DATA, 0, 0, 0], |block| {
-            block == Block::Process
-        }),
+        (
+            syscall::WAIT,
+            [raw(child), DATA, 0, 0, 0],
+            waits_for_process,
+        ),
         (
             syscall::THREAD_WAIT,
             wait_args(created, (FOREVER, DATA)),
@@ -381,7 +402,7 @@ fn exit_beside_waits(c: &mut Checks) {
     c.check("a thread waits in every kind of wait")
         .equals(parked, siblings.len() + 1);
     let found = registrations();
-    c.check("each at its objects").equals(found, 8);
+    c.check("each at its objects").equals(found, 10);
 
     p.post(syscall::EXIT, [9, 0, 0, 0, 0]);
     let end = p.end();
@@ -603,6 +624,158 @@ fn deadlines(c: &mut Checks) {
         (p.finish(), end_at(&p, DATA)),
         (Ok(0), Some(ThreadExit::Exited(7))),
     );
+}
+
+/// Asks whether the object has settled. The deadline has passed.
+fn settled(p: &mut Proxy, object: Handle) -> Result<u64, AxiomError> {
+    msg::poll(p, object, Conditions::SETTLED)
+}
+
+/// `object_wait` for the end of a thread.
+fn settled_threads(c: &mut Checks) {
+    const SETTLED: Conditions = Conditions::SETTLED;
+
+    let mut p = current();
+    let [mut target, mut other] = [p.sibling(), p.sibling()];
+    TimedCall {
+        caller: &mut p,
+        number: syscall::OBJECT_WAIT,
+        args: msg::wait_args(target.thread, SETTLED, 0),
+        deadline: 2,
+        late: AxiomError::TimedOut,
+        undo: &mut || {},
+    }
+    .check(c);
+
+    other.post(
+        syscall::THREAD_WAIT,
+        wait_args(target.thread, (FOREVER, DATA)),
+    );
+    assert!(waits_in(other.slot, waits_for_thread), "thread_wait waits");
+    target.post(syscall::THREAD_EXIT, [7, 0, 0, 0, 0]);
+    assert!(settles(|| p.is_done() && other.is_done()), "both wake");
+    c.check("the end of a thread ends object_wait and thread_wait beside it")
+        .equals(
+            (p.finish(), other.finish(), end_at(&p, DATA)),
+            (msg::holds(SETTLED), Ok(0), Some(ThreadExit::Exited(7))),
+        );
+    c.check("a thread that has ended stays settled").equals(
+        [(); 2].map(|()| settled(&mut p, target.thread)),
+        [msg::holds(SETTLED); 2],
+    );
+
+    let created = p.create_thread().expect("thread_create");
+    c.check("a thread that has not started is not settled")
+        .equals(settled(&mut p, created), Err(AxiomError::TimedOut));
+
+    let own = handle(p.call(syscall::THREAD_SELF, [0; 5]).expect("thread_self"));
+    let blind = p.duplicate(own, Rights::DUPLICATE).expect("duplicate");
+    for deadline in [0, FOREVER] {
+        c.check("a thread cannot wait for itself, whatever the deadline is")
+            .equals(
+                p.call(syscall::OBJECT_WAIT, msg::wait_args(own, SETTLED, deadline)),
+                Err(AxiomError::InvalidArgument),
+            );
+    }
+    c.check("a condition of another kind and a missing right come before that")
+        .equals(
+            [
+                msg::poll(&mut p, own, SETTLED | Conditions::READABLE),
+                settled(&mut p, blind),
+            ],
+            [Err(AxiomError::Unsupported), Err(AxiomError::AccessDenied)],
+        );
+    other.post(syscall::OBJECT_WAIT, msg::wait_args(own, SETTLED, FOREVER));
+    assert!(waits_in(other.slot, waits_for_thread), "object_wait waits");
+    p.post(syscall::THREAD_EXIT, [0; 5]);
+    assert!(settles(|| other.is_done()), "it wakes");
+    c.check("another thread of the process can wait for it")
+        .equals(other.finish(), msg::holds(SETTLED));
+}
+
+/// `object_wait` for the end of a process.
+fn settled_processes(c: &mut Checks) {
+    const SETTLED: Conditions = Conditions::SETTLED;
+    let access = handle_table::Access::new(abi::ObjectKind::Process, READ);
+    let watch = |p: &Proxy, target: &Proxy| {
+        process::grant_in(p.process(), access, target.process()).expect("grant")
+    };
+
+    let mut p = current();
+    let mut other = p.sibling();
+    let mut target = current();
+    let process = watch(&p, &target);
+    TimedCall {
+        caller: &mut p,
+        number: syscall::OBJECT_WAIT,
+        args: msg::wait_args(process, SETTLED, 0),
+        deadline: 2,
+        late: AxiomError::TimedOut,
+        undo: &mut || {},
+    }
+    .check(c);
+    other.post(syscall::WAIT, [raw(process), DATA, 0, 0, 0]);
+    assert!(waits_in(other.slot, waits_for_process), "wait waits");
+    target.post(syscall::EXIT, [7, 0, 0, 0, 0]);
+    assert!(settles(|| p.is_done() && other.is_done()), "both wake");
+    c.check("the end of a process ends object_wait and wait beside it")
+        .equals((p.finish(), other.finish()), (msg::holds(SETTLED), Ok(0)));
+    c.check("a process that has ended stays settled, and wait still gives its status")
+        .equals(
+            (settled(&mut p, process), p.wait(process)),
+            (msg::holds(SETTLED), Ok(abi::process::ExitStatus::Exited(7))),
+        );
+
+    let mut target = current();
+    let process = watch(&p, &target);
+    p.post(
+        syscall::OBJECT_WAIT,
+        msg::wait_args(process, SETTLED, FOREVER),
+    );
+    assert!(waits_in(p.slot(), waits_for_process), "object_wait waits");
+    target.read_around(0, user::WINDOW_START);
+    target.post(syscall::TICKS, [0; 5]);
+    let is_fault = matches!(target.end(), UserReturn::Fault(_));
+    assert!(settles(|| p.is_done()), "it wakes");
+    c.check("a process that faults settles too, during the wait and before it")
+        .equals(
+            (is_fault, [p.finish(), settled(&mut p, process)]),
+            (true, [msg::holds(SETTLED); 2]),
+        );
+
+    // The first thread of the other process ends it, and the second one is in
+    // a change that it has to finish.
+    let size = 3 * CHANGE_GROUP * PAGE;
+    let (mut target, _) = Client::new(&[]);
+    let mut slow = target.proxy.sibling();
+    let object = target.create(size, ALL).expect("create");
+    let (map, args) = target.map_args(MapRequest {
+        address: FREE,
+        ..read_write(object, size)
+    });
+    let process = watch(&p, &target.proxy);
+    p.post(
+        syscall::OBJECT_WAIT,
+        msg::wait_args(process, SETTLED, FOREVER),
+    );
+    assert!(waits_in(p.slot(), waits_for_process), "object_wait waits");
+    hold_changes();
+    slow.post(map, args);
+    let space = target.hooks();
+    assert!(turns_until(|| space.is_changing(FREE)), "a map has begun");
+    let first = target.proxy.slot();
+    target.proxy.post(syscall::EXIT, [3, 0, 0, 0, 0]);
+    let stops = settles(|| scheduler::state(first) == ThreadState::Free);
+    let beside = other.call(syscall::OBJECT_WAIT, msg::wait_args(process, SETTLED, 0));
+    c.check("a process is not settled before its last thread has stopped")
+        .equals(
+            (stops, beside, p.is_done()),
+            (true, Err(AxiomError::TimedOut), false),
+        );
+    release_changes();
+    assert!(settles(|| p.is_done()), "it wakes");
+    c.check("and is after that")
+        .equals(p.finish(), msg::holds(SETTLED));
 }
 
 /// Words of the record that [`Program::Pointer`] uses.

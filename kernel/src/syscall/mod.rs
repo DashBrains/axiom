@@ -3,9 +3,10 @@
 //!
 //! The scheduler records the running process here on every switch. Syscalls run
 //! on the thread's own kernel stack and are never preempted (S1). `read`,
-//! `sleep`, `wait`, `receive`, `wait_any`, `channel_wait`, `channel_call`, and
-//! `thread_wait` can block. A call with a buffer can also wait for an absent
-//! page. A thread releases its locks before it waits or gives up the CPU (S2).
+//! `sleep`, `wait`, `receive`, `wait_any`, `object_wait`, `channel_call`,
+//! `thread_wait`, `device_wait`, and `atomic_wait` can block. A call with a
+//! buffer can also wait for an absent page. A thread releases its locks before it
+//! waits or gives up the CPU (S2).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -19,6 +20,7 @@ use crate::objects::{self, ObjectArena, ProcessHandles};
 use crate::scheduler::{self, Block, clock::ticks};
 use user_memory::{MAX_COPY, UserBuffer, Write, complete};
 
+mod atomic;
 mod clock;
 mod console;
 mod device;
@@ -29,6 +31,7 @@ mod memory;
 mod message_call;
 mod messages;
 mod net;
+mod object_wait;
 mod process;
 mod threads;
 mod user_memory;
@@ -46,6 +49,13 @@ pub(crate) use handles::close as close_handle;
 pub(crate) fn send_as(process: ObjectId, args: [u64; 5]) -> Result<u64, CallError> {
     let [end, bytes, len, grants, count] = args;
     messages::send(process, end, bytes, len, grants, count)
+}
+
+/// Wakes as a thread of `process` would, while no program runs.
+#[cfg(feature = "test-futex")]
+pub(crate) fn wake_as(process: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
+    let [address, count, flags] = args;
+    atomic::wake(process, address, count, flags)
 }
 
 /// The running process (raw `ObjectId`; 0 = none).
@@ -149,7 +159,6 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::ADDRESS_SPACE_UNMAP => memory::unmap(process, arg0, arg1, arg2, arg3),
         syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
         syscall::ADDRESS_SPACE_PROTECT => memory::protect(process, arg0, arg1, arg2, arg3),
-        syscall::CHANNEL_WAIT => ipc::channel_wait(process, arg0, arg1, arg2),
         syscall::CHANNEL_CREATE => messages::create(process, arg0, arg1, arg2),
         syscall::CHANNEL_SEND => messages::send(process, arg0, arg1, arg2, arg3, arg4),
         syscall::CHANNEL_RECEIVE => messages::receive(process, args),
@@ -172,6 +181,9 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, Ca
         syscall::DEVICE_WAIT => device::wait(process, arg0, arg1),
         syscall::CLOCK_READ => Ok(clock::read(arg0)?),
         syscall::CLOCK_INFO => clock::info(process, arg0, arg1),
+        syscall::ATOMIC_WAIT => atomic::wait(process, arg0, arg1, arg2, arg3),
+        syscall::ATOMIC_WAKE => atomic::wake(process, arg0, arg1, arg2),
+        syscall::OBJECT_WAIT => object_wait::wait(process, [arg0, arg1, arg2]),
         _ => Err(AxiomError::InvalidArgument.into()),
     }
 }

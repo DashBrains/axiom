@@ -7,27 +7,34 @@
 #![no_main]
 #![expect(
     unsafe_code,
-    reason = "the jobs read the thread pointer, unmap ranges that they reserved, and write to a large frame"
+    reason = "the jobs read thread pointers, start raw threads, unmap their ranges, and write to large frames"
 )]
 
 extern crate alloc;
 
+mod detached;
 mod jobs;
+mod locks;
+mod words;
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::arch::naked_asm;
 use core::hint::black_box;
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use user_runtime::abi::arch::x86_64::ThreadStart;
 use user_runtime::abi::memory::{MapRequest, Permissions, STATE_MAPPED, STATE_RESERVED};
 use user_runtime::abi::{AxiomError, Handle, Rights, user};
 use user_runtime::memory::{self, AddressSpace, Afterward};
 use user_runtime::thread::{self, JoinHandle, STACK_BYTES};
-use user_runtime::{Start, close_quietly, thread_exit, yield_now};
+use user_runtime::{
+    Start, Static, close_quietly, thread_create, thread_exit, thread_start, yield_now,
+};
 
 use jobs::{Outcome, check_pointer, expect, step, wait_until};
 
@@ -36,8 +43,6 @@ user_runtime::main!(run);
 const PAGE: u64 = user::PAGE_SIZE;
 /// More handles than a program can have.
 const HANDLES: usize = 32;
-/// Threads that a program can have beside the first one.
-const MOST_THREADS: usize = 15;
 /// Bytes that a thread of this program has mapped: its stack, and one page for
 /// the 64 bytes at its thread pointer.
 const THREAD_BYTES: u64 = STACK_BYTES + PAGE;
@@ -55,10 +60,30 @@ fn run(start: &Start) -> u64 {
         b"addresses" => addresses(),
         b"ranges" => ranges(),
         b"threads" => threads(),
-        b"dropped" => dropped(),
+        b"dropped" => detached::dropped(),
         b"left" => left(),
         b"itself" => itself(),
         b"running" => running(),
+        b"turns" => words::turns(),
+        b"everyone" => words::everyone(),
+        b"scopes" => words::scopes(),
+        b"conditions" => words::conditions(),
+        b"uncontended" => locks::uncontended(),
+        b"mutex" => locks::mutex(channel),
+        b"condition" => locks::condition(),
+        b"condition deadline" => locks::condition_deadline(),
+        b"notify all" => locks::notify_all(channel),
+        b"once" => locks::once(channel),
+        b"detached warm" => detached::in_batches(8),
+        b"detached many" => detached::in_batches(200),
+        b"detach itself" => detached::itself(),
+        b"detach nested" => detached::nested(start.console()),
+        b"detach destructor" => detached::destructor_lock(),
+        b"detach destructor exit" => detached::destructor_exit(),
+        b"detach mixed" => detached::mixed(),
+        b"detach no heap" => detached::no_heap(),
+        b"detach at limit" => detached::spawn_at_limit(),
+        b"detach early" => detached::early(),
         _ => last_job(job, channel),
     })
 }
@@ -361,73 +386,107 @@ fn ranges() -> Outcome {
     expect("what is held", held()?, before)
 }
 
-/// All the threads that a program can have, and one more. Not all of the handles
-/// fit into the table, so the first five are dropped, and their memory stays.
+/// Threads that fit beside the job's first thread.
+const SIBLINGS: usize = 15;
+/// Threads whose handles the job closes. The program also needs the console, its
+/// job channel, and its address space, and two slots stay free. A start takes no
+/// more than that, so only the thread limit can refuse the next one.
+const RAW_THREADS: usize = 4;
+
+static RAW_TURN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[repr(align(16))]
+struct RawStack([u8; 4096]);
+
+fn raw_threads() -> Outcome {
+    static STACKS: Static<[RawStack; RAW_THREADS]> =
+        Static::new([const { RawStack([0; 4096]) }; RAW_THREADS]);
+
+    let stacks = STACKS.take().ok_or("the raw stacks were already used")?;
+    for (index, stack) in stacks.iter_mut().enumerate() {
+        let handle = step("create raw worker", thread_create())?;
+        let start = ThreadStart {
+            entry: raw_entry as extern "C" fn() -> ! as usize as u64,
+            stack: stack
+                .0
+                .as_mut_ptr()
+                .wrapping_add(stack.0.len())
+                .expose_provenance() as u64,
+            args: [index as u64, 0],
+            ..ThreadStart::default()
+        };
+        // SAFETY: the entry stub never returns and uses this aligned, unique,
+        // permanently mapped stack. The worker and its calls use no TLS.
+        step("start raw worker", unsafe { thread_start(&handle, &start) })?;
+        drop(handle);
+    }
+    Ok(())
+}
+
+#[unsafe(naked)]
+extern "C" fn raw_entry() -> ! {
+    naked_asm!("call {}", "ud2", sym raw_worker)
+}
+
+extern "C" fn raw_worker(index: usize) -> ! {
+    // Only the selected worker may publish an observation handle and exit.
+    wait_until(|| RAW_TURN.load(Ordering::Relaxed) == index);
+    detached::publish_observer();
+    thread_exit(0)
+}
+
+/// The runtime refuses one more thread while raw and detached threads are live.
 fn threads() -> Outcome {
     static IS_OPEN: AtomicBool = AtomicBool::new(false);
-    static ENDED: AtomicU64 = AtomicU64::new(0);
+    static DETACHED_TURN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    const DETACH: usize = 5;
 
+    let before = held()?;
+    raw_threads()?;
+    let most = free_slots().saturating_sub(2).min(SIBLINGS - RAW_THREADS);
+    expect(
+        "enough handle slots to reach the thread limit",
+        most + RAW_THREADS,
+        SIBLINGS,
+    )?;
     let mut kept = Vec::new();
-    for number in 0..MOST_THREADS {
-        let thread = thread::spawn(move || {
-            wait_until(|| IS_OPEN.load(Ordering::SeqCst));
-            ENDED.fetch_add(1, Ordering::SeqCst);
-            number
-        });
-        let thread = step("spawn", thread)?;
-        if number >= 5 {
+    for number in 0..most {
+        let thread = step(
+            "spawn",
+            thread::spawn(move || {
+                if number < DETACH {
+                    // The job observes these stops one by one before its sweep.
+                    wait_until(|| DETACHED_TURN.load(Ordering::Relaxed) == number);
+                    detached::publish_observer();
+                } else {
+                    wait_until(|| IS_OPEN.load(Ordering::Relaxed));
+                }
+                number
+            }),
+        )?;
+        if number >= DETACH {
             kept.push((thread, number));
         }
     }
     let outcome = fails();
-    IS_OPEN.store(true, Ordering::SeqCst);
+
+    // Release the attached workers and their slots before taking observation
+    // handles for the other workers.
+    IS_OPEN.store(true, Ordering::Relaxed);
     for (thread, number) in kept {
         expect("a number", step("join", thread.join())?, number)?;
     }
-    wait_until(|| ENDED.load(Ordering::SeqCst) == MOST_THREADS as u64);
-    outcome
-}
-
-/// A handle that is dropped while the thread runs, and one after its end. Only
-/// the memory of the threads stays, and their values are dropped.
-fn dropped() -> Outcome {
-    static DROPS: AtomicU64 = AtomicU64::new(0);
-    static IS_OPEN: AtomicBool = AtomicBool::new(false);
-    static HAS_RUN: AtomicBool = AtomicBool::new(false);
-
-    IS_OPEN.store(false, Ordering::SeqCst);
-    HAS_RUN.store(false, Ordering::SeqCst);
-    let (mapped, slots) = held()?;
-    let value = Witness::new(&DROPS, 10);
-    let thread = thread::spawn(move || {
-        wait_until(|| IS_OPEN.load(Ordering::SeqCst));
-        value
-    });
-    drop(step("spawn", thread)?);
-    let while_it_runs = held()?;
-    let drops = DROPS.load(Ordering::SeqCst);
-    IS_OPEN.store(true, Ordering::SeqCst);
-    wait_until(|| DROPS.load(Ordering::SeqCst) == 1);
-    expect("drops while it runs", drops, 0)?;
-    let one_more = (mapped + THREAD_BYTES, slots);
-    expect("what is held while it runs", while_it_runs, one_more)?;
-    expect("what is held after it", held()?, one_more)?;
-
-    let value = Witness::new(&DROPS, 10);
-    let thread = thread::spawn(move || {
-        HAS_RUN.store(true, Ordering::SeqCst);
-        value
-    });
-    let thread = step("spawn", thread)?;
-    wait_until(|| HAS_RUN.load(Ordering::SeqCst));
-    // Long enough for the thread to end too. The result is the same if not.
-    for _ in 0..100 {
-        yield_now();
+    for index in 0..RAW_THREADS {
+        RAW_TURN.store(index, Ordering::Relaxed);
+        detached::stopped(detached::take_observer()?)?;
     }
-    drop(thread);
-    wait_until(|| DROPS.load(Ordering::SeqCst) == 1);
-    let two_more = (mapped + 2 * THREAD_BYTES, slots);
-    expect("what is held after both", held()?, two_more)
+    for index in 0..DETACH {
+        DETACHED_TURN.store(index, Ordering::Relaxed);
+        detached::stopped(detached::take_observer()?)?;
+    }
+    detached::reap()?;
+    outcome?;
+    expect("what is held after the workers stop", held()?, before)
 }
 
 /// A thread that leaves with `thread_exit` has no value, and its memory stays.
@@ -439,30 +498,39 @@ fn left() -> Outcome {
     expect("what is held", held()?, (mapped + THREAD_BYTES, slots))
 }
 
-/// A thread that joins itself is refused and goes on.
+/// A thread that joins itself is refused and goes on, detached.
 fn itself() -> Outcome {
     type Own = JoinHandle<u64>;
     static OWN: AtomicPtr<Own> = AtomicPtr::new(ptr::null_mut());
     static RESULT: AtomicU64 = AtomicU64::new(0);
 
-    let (mapped, slots) = held()?;
-    let thread = thread::spawn(|| {
-        wait_until(|| !OWN.load(Ordering::SeqCst).is_null());
-        let own = OWN.swap(ptr::null_mut(), Ordering::SeqCst);
+    let before = held()?;
+    let (thread, observer) = detached::observed(|| {
+        // Acquire sees the Box written by the publisher.
+        wait_until(|| !OWN.load(Ordering::Acquire).is_null());
+        // The only receiver takes the pointer after acquiring it.
+        let own = OWN.swap(ptr::null_mut(), Ordering::Relaxed);
         // SAFETY: the pointer comes from `into_raw` below, and the swap takes it
         // out for good.
         let own = unsafe { Box::from_raw(own) };
         let result = own.join().err().map_or(1, |error| u64::from(error.code()));
-        RESULT.store(result + 1000, Ordering::SeqCst);
+        // Counts the result only. The test waits for the thread separately.
+        RESULT.store(result + 1000, Ordering::Relaxed);
         0
-    });
-    let own = Box::into_raw(Box::new(step("spawn", thread)?));
-    OWN.store(own, Ordering::SeqCst);
-    wait_until(|| RESULT.load(Ordering::SeqCst) != 0);
+    })?;
+    let own = Box::into_raw(Box::new(thread));
+    // Release publishes the initialized Box to the joining thread.
+    OWN.store(own, Ordering::Release);
+    detached::stopped(observer)?;
+    step(
+        "join a collector",
+        step("spawn a collector", thread::spawn(|| ()))?.join(),
+    )?;
 
     let refused = u64::from(AxiomError::InvalidArgument.code()) + 1000;
-    expect("the join", RESULT.load(Ordering::SeqCst), refused)?;
-    expect("what is held", held()?, (mapped + THREAD_BYTES, slots))
+    // The observer has already waited for the thread to stop.
+    expect("the join", RESULT.load(Ordering::Relaxed), refused)?;
+    expect("what is held", held()?, before)
 }
 
 /// Leaves a thread that never ends.

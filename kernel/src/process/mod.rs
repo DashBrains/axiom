@@ -296,6 +296,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             label: thread_label,
             waiters: ThreadSet::EMPTY,
             call: None,
+            word: None,
         }))?;
         let mut threads = [None; PROCESS_THREADS];
         if let Some(first) = threads.first_mut() {
@@ -504,6 +505,7 @@ pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<Obj
             label,
             waiters: ThreadSet::EMPTY,
             call: None,
+            word: None,
         });
         arena.insert(thread).map_err(arena_error)
     });
@@ -562,8 +564,8 @@ pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
 
 /// Tells the process `id` that a handle has left its table `handles`, or lost
 /// rights. Each of its threads may wait on that handle, so all of them check
-/// again (S6). Without a handle to read the console with, the process gives up
-/// its claim to the input.
+/// again (S6), except those that wait for a word, which needs no handle. Without a
+/// handle to read the console with, the process gives up its claim to the input.
 pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &ProcessHandles) {
     let reads_console = handles.iter().any(|(access, _)| {
         access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
@@ -572,7 +574,8 @@ pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &P
         process.reads_console &= reads_console;
     }
 
-    scheduler::wake(live_threads(arena, id));
+    let for_words = address_space(arena, id).map_or(ThreadSet::EMPTY, AddressSpace::word_waiters);
+    scheduler::wake(live_threads(arena, id).without(for_words));
 }
 
 /// Whether a process has claimed the console input: one of its threads has
@@ -645,7 +648,10 @@ pub(crate) fn forget_thread(
     (thread, end): (ObjectId, ThreadEnd),
 ) {
     if let Ok(thread) = thread_mut(arena, thread) {
-        assert!(thread.call.is_none(), "a thread stopped inside a call");
+        assert!(
+            thread.call.is_none() && thread.word.is_none(),
+            "a thread stopped inside a call"
+        );
         thread.state = ThreadLife::Stopped(end);
         scheduler::wake(core::mem::take(&mut thread.waiters));
     }
@@ -868,6 +874,12 @@ pub(crate) fn ended(arena: &ObjectArena, id: ObjectId) -> Result<Option<UserRetu
         }
         ProcessState::Running | ProcessState::Finished(_) | ProcessState::Killed => Ok(None),
     }
+}
+
+/// Whether the process `id` is settled: it has ended, and its exit can be read.
+/// [`ended`] decides it, so `wait` and `object_wait` never disagree.
+pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> bool {
+    matches!(ended(arena, id), Ok(Some(_)))
 }
 
 /// Records that a `wait` reports the end of the process `id`.

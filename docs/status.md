@@ -97,6 +97,296 @@ with blocks of 2 KiB and volumes with more than 2^32 blocks are not tested. A
 damaged inode bitmap that calls a used inode free lets a new file take its record.
 The filesystem service that uses the writer is the next milestone and not started.
 
+## M37 waits and clocks, step 5
+
+Complete. `object_wait(handle, conditions, deadline)` waits for conditions of one object and returns
+those that hold. A channel can be readable, writable, or closed. A process, a thread, and a device
+can be settled. The call has the provisional number 101 in ABI version 1.11. It replaces
+`channel_wait`, which is gone. No later call gets its number 73. A test in `protocols/kernel-abi`
+reads every constant beside the calls. It fails if a number is used twice, if this one comes back, or
+if it cannot read a number.
+
+The kernel checks the conditions and registers the thread in one hold of the object lock, so no
+change between the check and the park is lost. A condition that holds wins over a deadline that has
+passed. The call takes nothing, so a message, an exit, and a state still have to be read with their
+own calls.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the number, version 1.11, and the new `conditions.rs`. `WaitEntry` and
+  its conditions are gone.
+- `kernel/src/syscall/object_wait.rs` is new and has the call. `ipc.rs` there no longer has
+  `channel_wait`. `mod.rs`, `device.rs`, `messages.rs`, and `process.rs` there follow it.
+- `kernel/src/process/mod.rs` and `kernel/src/objects/device.rs` say when a process and a device have
+  settled, each in one function. `kernel/src/ipc/mod.rs` says whether the other end has a reader.
+- `kernel/src/scheduler/mod.rs` and `kernel/src/objects/wait.rs` give a wait for a process a deadline.
+- `runtime/native/` has `object_wait` in the new `objects.rs`. `wait_service` uses it.
+  `tests/kernel/threadtest/` has a job that checks what it returns.
+- `kernel/src/tests/` moves every check of `channel_wait` and has new ones in `msg.rs`,
+  `msg_negative.rs`, `threads.rs`, `threads_beside.rs`, `stop.rs`, `futex/`, and `devices/`.
+  `tools/test-serial.sh` has the new counts and versions.
+- ADR 0044, ADR 0046, ADR 0052, ADR 0059, ADR 0061, the invariants, the architecture, the design, the
+  development guide, and the README follow it.
+
+Decisions:
+
+- The condition settled of a device is built now, because the device object already has its state and
+  its waiting threads. Interrupts, and devices and interrupts in wait sets, come later.
+- An object kind without any condition returns `WrongKind`. A kind that has conditions, but not all
+  of those asked for, returns `Unsupported`, also beside one that holds. ADR 0061 now says it in these
+  words.
+- `Conditions::EACH` lists the conditions. The kernel has its rights and its registrations in arrays
+  of that length, so a new condition does not build until the kernel has a right for it.
+- No dependency was added.
+
+Changed expectations:
+
+- `object_wait` on an old channel for closed returns `Unsupported` also without `WRITE`.
+  `channel_wait` returned `AccessDenied` there. The order of the failures in ADR 0061 asks for it.
+- `msg` has 101 checks (82 before), `msg-negative` 134 (107), `shm-negative` 52 (60), `stop` 121
+  (115), `threads` 159 (129), `udev-reset` 78 (68), `udev-negative` 50 (46), and `futex` 283 (282).
+  `shm-negative` has lost the checks of the array that `channel_wait` read. `abi-version` expects 1.11
+  as the version of the kernel, and 1.12 as the later one that is refused.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 78 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the kernel with each of these features
+  alone, for the programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `msg`, `msg-negative`, `msg-call`, `shm`, `shm-negative`, `stop`,
+  `threads`, `user-copy`, `futex`, `udev-reset`, `udev-negative`, `last-close`, `abi-version`,
+  `thread-program`, `services`, `netd`, and `shell`. `msg`, `stop`, and `threads` passed in release.
+- 41 mistakes in the kernel and one in the runtime, each made alone in a copy, all failed a case.
+  Among them are a lost signal for each condition, a check and a registration in two holds, five
+  pairs of results in the wrong order, and a missing right for each condition. A new call with the
+  number of `channel_wait` or with that of another call failed the test in `abi`, however the number
+  was written.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- Nothing cancels a wait for room on one channel with a message on another one. `channel_wait` could
+  do that with two entries. No program in the tree used it, and wait sets will do it.
+- `wait_any` is unchanged, and the network device has no condition here.
+- The call was not run on several CPUs or on hardware.
+
+Step 4, which raises the limits of handles and objects, is not built. This step does not need it.
+Step 6, the wait sets, needs both and has not started.
+
+## M37 waits and clocks, step 3
+
+Complete. The runtime has `Mutex`, `Condvar`, and `Once` on private atomic words.
+An uncontended mutex makes no syscall. The heap and thread results use the mutex.
+The shared address-space handle uses the one-time cell.
+
+Dropping a join handle detaches the worker and releases its reference to the result.
+The last owner destroys an unused result in place. Spawn, join, and handle drop
+collect stopped entries separately. They close the handle and free the range if
+the closure returned and the worker released its reference to the result.
+
+### Changed files
+
+- `runtime/native/src/sync.rs` implements the locks. `heap.rs`, `memory.rs`, `thread.rs`,
+  and `lib.rs` use and expose them. `threads.rs` drops its yield-based wait.
+- `runtime/native/src/thread.rs` gives each thread a list entry and a completion flag.
+  The list keeps no closure result. `runtime/native/Cargo.toml` and `Cargo.lock` remove
+  the runtime's `spin` dependency.
+- `runtime/native/tests/sync.rs` checks guard traits, publication order, and notifications
+  during unlock. `tools/ci.sh` formats the host fixture and runs it through Clippy and Miri.
+- `tests/kernel/threadtest/`, `kernel/src/tests/futex/`, `job_program.rs`, and
+  `thread_program.rs` exercise the locks and detached resources. The atomic syscall counter
+  and short deadline clock hook are test-only. `tools/test-serial.sh` checks the new total.
+- ADR 0059, ADR 0061, G7, G8, the architecture, the design, the development guide, and the
+  README describe the runtime behavior.
+
+### Decisions
+
+- A finite condition wait reports a timeout after reacquiring its mutex. Other wait errors,
+  including a page the kernel cannot supply, end the program. A private wake passes only an
+  address. A waiter checks the state again before entering.
+- Calling `Once::call_once` from the same cell's initializer blocks. Calling `get` while
+  initialization runs returns no value.
+- Detaching needs no allocation. The runtime links the entry before releasing the result
+  reference. Polls have zero deadlines, and the heap and detached list locks are never
+  held together.
+- The `futex` case expects 282 checks. The `thread-program` case keeps 21. Three raw workers
+  close their startup handles so that the test can reach 16 live threads while some
+  runtime workers are detached. The job collects its detached workers before returning.
+
+### Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57
+
+- The lock steps of `tools/ci.sh checks` and `tools/ci.sh miri` each passed ten host tests.
+  The Miri test execution took about two seconds.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed. It also passed with
+  `kernel/lint-all-cases` and every kernel test feature. The program Clippy command
+  from `tools/ci.sh checks` passed for `x86_64-axiom-user`.
+- `cargo fmt --all --check`, `rustfmt --edition 2024 --check runtime/native/tests/sync.rs`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, and `git diff --check` passed.
+- With `AXIOM_NET_PORT=48801`, debug `tools/test-serial.sh` passed `futex`,
+  `thread-program`, `tls`, and `mem-program`. Release passed `futex` and
+  `thread-program`. Eight nested results used 288 bytes of stack per level
+  in the release-built user program.
+- Ten isolated behavior changes failed their QEMU cases. A compile check caught a
+  join handle that lacked `Sync`. Nine isolated changes failed the host checks.
+  The corrected tests passed with forced heap contention and with a wider handle table.
+  The restored QEMU case passed all 282 checks.
+- Earlier checks for this step also passed the release image and program artifact
+  checks, `cargo deny check`, third-party notices, and the named shell and network cases.
+
+### Limits
+
+- Without a later spawn, join, or handle drop, a stopped detached thread keeps its range
+  and handle until process exit. A worker that exits before releasing its result keeps
+  its range even when the runtime has collected the handle.
+- The condition sequence can wrap between snapshot and wait. A gap of exactly 2^32
+  notifications can hide the change from the waiter.
+- The runtime races ran in single-CPU QEMU. The full suites remain for hosted CI.
+
+The next step, raising the object and handle limits, has not started.
+
+## M41 delegated process control, design
+
+Complete. ADR 0063 decides how one program builds, starts, watches, and ends another one. Only
+documents changed. None of the calls exists yet, and the interface version stays 1.10.
+
+A program will create a stopped process, map memory into it, install handles, create its first
+thread, and start it. The kernel reads no file for it. The end of a process will become visible when
+its handles and its memory are gone.
+
+Changed files:
+
+- `docs/adr/0063-delegated-process-control.md` is new and accepted. It has the calls, the rights, the
+  start record, the order at the end of a process, the limits, the tests, and the order of work.
+- ADRs 0034, 0035, 0044 to 0046, 0048 to 0053, and 0059 to 0062 name what it changes or settles. Each
+  place that describes present behavior says that the change is not built yet.
+- The index of the records, the architecture, the design, and the roadmap name the record.
+- The invariants did not change, because they describe the code. The record lists those that each part
+  will change.
+
+Decisions:
+
+- A process and its address space are two objects. A process ends with its last handle, as a child of
+  `spawn` does. A flag at its creation lets it outlive its handles. Until jobs exist, nothing can end
+  such a process without a handle, so no service of the system uses the flag before.
+- An ended process gives back its handles and memory while somebody still has a handle to it. After
+  that it counts as settled, and `wait` returns. ADR 0061 had settled first.
+- `close` of the last handle still returns only when the process is gone, with every process that it
+  dropped. This includes processes whose last handle was in a queue that its teardown discards.
+- A change of a mapping is given up when the process of its address space has ended.
+- Handles are installed and threads are created from outside only before the start.
+- One start record replaces the provisional `StartData` for all programs after version 1.0.
+- Step 4 of ADR 0061 brings only the larger tables and the limit under `/disk`. The end of a process
+  in several holds is built once, with this work.
+- No dependency was added.
+
+Changed expectations for programs of version 1.0, once this is built:
+
+- If a child has ended, its own children end too. Today they run until the parent closes the handle to
+  the child.
+- The peer of an old channel sees `PeerClosed` when the program at the other end has ended. Today it
+  sees it when the parent of that program closes its handle.
+
+Checks:
+
+- Every link and anchor in the changed documents leads to its target, and every row of a table has as
+  many cells as its head. `git diff --check` passed.
+- Nothing was built or run, because no code changed.
+
+Limits:
+
+- Three points come from reading the code and the records, and no test shows them yet: that a change
+  can be given up without a loss, that a process can settle after its teardown, and that the bound of
+  63 references holds with process handles in queues.
+- Until jobs exist, one program can take all 32 places for processes.
+
+The first step, the writer and the parser of the start record, has not started.
+
+## M37 waits and clocks, step 2
+
+Complete. A thread can sleep until another thread changes a word in memory and wakes it. The two
+threads can be in one program, or in two that share a memory object. ABI version 1.10 has the two
+new calls, `atomic_wait` and `atomic_wake`, and they are provisional.
+
+The kernel compares the word and registers the thread in one hold of the object lock. So a wake that
+follows a store finds the thread, or the thread finds the store. A wake chooses its threads itself
+and returns their number. A chosen thread returns 1, whatever happens before it runs. A chosen thread
+that has to stop passes the wake on. The end of the mapping ends the wait.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the calls 99 and 100, version 1.10, and the new `atomic.rs` with the
+  flag, the count for all, and the two results.
+- `kernel/src/syscall/atomic.rs` is new and has both calls. `memory.rs`, `mod.rs`, and
+  `user_memory.rs` there let it look at a mapping and load the word.
+- `kernel/src/objects/word.rs` is new. It has the key of a wait, its record, the wake, and the end of
+  the waits in a range. `wait.rs`, `mod.rs`, and `address_space.rs` there keep the record in the
+  thread, and a set of waiting threads in each address space and each memory object.
+- `kernel/src/process/mod.rs` leaves these threads asleep when a handle goes.
+  `kernel/src/scheduler/` has the new reason to park and tells which threads have a mark.
+  `kernel/src/memory/mod.rs` and `kernel/src/arch/x86_64/paging.rs` load a word in one atomic access.
+- `runtime/native/` has `atomic_wait` and `atomic_wake` in the new `atomic.rs`.
+- `kernel/src/tests/futex/` is new and has the case `futex`. `deadlines.rs`, `hooks.rs`, `mod.rs`,
+  and `msg_call.rs` there know the new wait. `tests/kernel/threadtest` has three new jobs.
+- `kernel/Cargo.toml`, `tools/build-image.sh`, and `tools/test-serial.sh` have the case.
+- ADR 0044, ADR 0059, ADR 0061, the invariants, the architecture, the design, the development
+  guide, and the README follow it.
+
+Decisions:
+
+- A page that comes only with the deadline still counts. The call then returns 0 for another value,
+  and `TimedOut` for the same one. The other calls return `TimedOut` in both cases.
+- A wake searches for the longest wait once for each thread that it takes. A sorted list of all of
+  them took 13 KiB of the 16 KiB kernel stack in debug. Now the call takes 4,920 bytes.
+- A wake through the object looks at the mapping and not at the page, so it works while the page is
+  absent. A private wake looks at neither.
+- The sets are walked, and nothing is allocated. There are at most 32 threads.
+- No dependency was added.
+
+Changed expectations:
+
+- The tests of `abi` expect version 1.10. `abi-version` expects 1.10 as the version of the kernel in
+  its log lines, and 1.11 as the later one that is refused. No other case has a new number.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test --workspace --exclude kernel` passed 1,062 tests, 75 of them in `abi`.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together, and with each of these features alone: `futex`, `msg`, `msg-call`,
+  `threads`, `threads-negative`, `stop`, `user-copy`, `udev-reset`, `udev-negative`, `mem-program`,
+  and `tls`. Clippy passed for the programs on their own target, and for the ARM64 kernel with and
+  without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `futex`, `abi-version`, `mem-objects`, `mem-negative`, `mem-program`,
+  `shm`, `shm-negative`, `user-copy`, `threads`, `threads-negative`, `msg-call`, `stop`, `udev-reset`,
+  `clock`, `sched`, `msg`, `msg-negative`, `last-close`, `fault-wait`, `thread-program`, `tls`,
+  `udev-negative`, `smp-lock`, `device-reset`, `process`, `spawn`, and `boot`.
+- `futex`, `threads`, `shm`, and `msg-call` passed in release.
+- 67 wrong changes were tried one at a time, and `futex` failed for each. Among them are a load in an
+  earlier hold than the registration, a park that ignores the wake, a wake that is remembered, one
+  key for both forms, a count of threads that were only woken, a wake for a thread that has to stop,
+  one that is not passed on, waits that stay after an unmap, a wake for every thread of the process,
+  a wake that needs the page, a look at only a part of the word, and a wake that is passed on to
+  everyone.
+- The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
+
+Limits:
+
+- No program can map device memory yet, so nothing refuses a word there, and no check shows it.
+- The case shows on one CPU that no wake is lost. For several it follows from the lock, and has not
+  run.
+- The record of a wait makes each entry of the object table 40 bytes larger, 184 in all. Of the stack depths in
+  the development guide, only `spawn` and the two new calls were measured with it.
+- The runtime has no `Mutex`, `Condvar`, or `Once`, and its heap lock still yields until it is free.
+- Nothing was run on hardware.
+
+The next step, the locks of the runtime and detached threads, has not started.
+
 ## M39 several CPUs, step 1
 
 Complete. Every kernel lock is a ticket lock with a rank, and a debug kernel checks the lock

@@ -37,7 +37,7 @@ change with measurements.
 | Control connection | The channel on which the starter asks an instance |
 | Service directory | The channel on which an instance asks its starter for grants |
 | Ready | The instance has answered HELLO on its control connection |
-| Gone | A client is gone when the service's own handle to its channel is revoked, or when the other end has no reader left. `handle_info` shows both without taking a message, and `channel_wait` can wait for it. |
+| Gone | A client is gone when the service's own handle to its channel is revoked, or when the other end has no reader left. `handle_info` shows both without taking a message, and `object_wait` can wait for the second with the condition closed. |
 
 ## Start
 
@@ -48,7 +48,8 @@ change with measurements.
    each instance.
 3. It creates the process with three handles: the reader of the control connect channel,
    a connect endpoint for the directory with `WRITE` only, and the domain with `WRITE`
-   only.
+   only. They have the roles 1 to 3 in the start record of [ADR
+   0063](0063-delegated-process-control.md#the-start-record).
 4. It sends HELLO of the control protocol. The instance takes its grants, hands in its
    endpoints with `SERVE`, reads its settings, and answers when clients can use it.
    **The answer is the sign that it is ready.**
@@ -350,8 +351,10 @@ Its tables have fixed sizes.
 
 - ADR 0043: protocols 3 and 4 in the registry. Giving up the reader cancels, and a
   service closes its end only after it has finished.
-- ADR 0046: flag 2 of `HandleInfo` and condition 3 of `WaitEntry` say that the other end
-  of a new channel has no reader left.
+- ADR 0046: flag 2 of `HandleInfo` says that the other end of a new channel has no reader
+  left. So does the condition closed of `object_wait`, which
+  [ADR 0061](0061-atomic-waits-wait-sets-timers-and-clocks.md#conditions) has put in the
+  place of condition 3 of `WaitEntry`.
 - ADR 0049: a domain is reported as stuck only after the withdrawal is finished.
 - [Axiom design](../DESIGN.md), sections 12 and 16: restarts are limited in number, the
   console can open at any time, and a logout can end as not confirmed.

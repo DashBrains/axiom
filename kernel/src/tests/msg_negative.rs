@@ -3,7 +3,8 @@
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(clippy::indexing_slicing, reason = "fixed offsets in ABI fixtures")]
 
-use abi::channel::{HandleTransfer, MessageInfo, QUEUE_MESSAGES, TransferOperation, WaitCondition};
+use abi::channel::{FOREVER, HandleTransfer, MessageInfo, QUEUE_MESSAGES, TransferOperation};
+use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
@@ -11,8 +12,8 @@ use handle_table::Access;
 
 use super::checks::Checks;
 use super::msg::{
-    ALL, COPY, INFO, READ, WRITE, copying, current, handle, moving, pair, query, receive,
-    resources, send, wait_args,
+    ALL, COPY, INFO, READ, WRITE, copying, current, handle, holds, moving, pair, poll, query,
+    receive, resources, send,
 };
 use super::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 use crate::arch::paging::PageChange;
@@ -35,6 +36,9 @@ pub(super) fn run() {
     let baseline = resources();
     arguments(&mut c);
     c.check("arguments return frames, objects and heap")
+        .equals(resources(), baseline.clone());
+    waits(&mut c);
+    c.check("refused waits return frames, objects and heap")
         .equals(resources(), baseline.clone());
     absent_pages(&mut c);
     aliased_outputs(&mut c);
@@ -214,35 +218,6 @@ fn arguments(c: &mut Checks) {
     c.check("failed receive leaves its output untouched")
         .equals(after, sentinel);
 
-    let args = wait_args(&mut p, legacy, WaitCondition::PeerHasNoReader, 0);
-    c.check("condition three is unsupported on old channels")
-        .equals(p.call(syscall::CHANNEL_WAIT, args), Err(UNSUPPORTED));
-    let args = wait_args(&mut p, left, WaitCondition::PeerHasNoReader, 0);
-    c.check("condition three times out with the reader alive")
-        .equals(
-            p.call(syscall::CHANNEL_WAIT, args),
-            Err(AxiomError::TimedOut),
-        );
-    c.check("wait refuses a bad count before a bad pointer")
-        .equals(
-            p.call(syscall::CHANNEL_WAIT, [BAD, 9, 0, 0, 0]),
-            Err(INVALID),
-        );
-    c.check("wait refuses a bad entry pointer").equals(
-        p.call(syscall::CHANNEL_WAIT, [BAD, 1, 0, 0, 0]),
-        Err(INVALID),
-    );
-    for (condition, reserved) in [(4_u32, 0_u32), (1, 1)] {
-        let mut entry = abi::channel::WaitEntry::new(left, WaitCondition::Receive);
-        entry.condition = condition;
-        entry.reserved = reserved;
-        p.write(PATH_A, &entry.encode());
-        c.check("wait refuses unknown condition or nonzero reserved word")
-            .equals(
-                p.call(syscall::CHANNEL_WAIT, [PATH_A, 1, 0, 0, 0]),
-                Err(INVALID),
-            );
-    }
     let (transit, inbox) = pair(&mut p, 1, 1);
     send(&mut p, transit, b"", &[moving(left, READ)]).expect("create a read-only endpoint");
     let (_, received, _) = receive(&mut p, inbox, 0, 1).expect("take read-only endpoint");
@@ -252,35 +227,214 @@ fn arguments(c: &mut Checks) {
             p.call(syscall::CHANNEL_SEND, [raw(just_reader), BAD, 1, 0, 0]),
             Err(DENIED),
         );
-    for (entry, expected) in [
-        (
-            abi::channel::WaitEntry::new(stale_handle(), WaitCondition::Receive),
-            STALE,
-        ),
-        (
-            abi::channel::WaitEntry::new(grants[0], WaitCondition::Receive),
-            AxiomError::WrongKind,
-        ),
-        (
-            abi::channel::WaitEntry::new(just_reader, WaitCondition::PeerHasNoReader),
-            DENIED,
-        ),
-        (
-            abi::channel::WaitEntry::new(write_only, WaitCondition::Receive),
-            DENIED,
-        ),
-    ] {
-        p.write(PATH_A, &entry.encode());
-        c.check("wait checks slot, kind and required right").equals(
-            p.call(syscall::CHANNEL_WAIT, [PATH_A, 1, 0, 0, 0]),
-            Err(expected),
-        );
-    }
     let (mut legacy, _) = Proxy::for_version(version::LEGACY, &[]);
     c.check("1.0 cannot call channel_create").equals(
         legacy.call(syscall::CHANNEL_CREATE, [1, 0, INFO, 0, 0]),
         Err(INVALID),
     );
+}
+
+/// Every failure of `object_wait`, each also where a later one applies too. A
+/// refused call does not wait, whatever its deadline is.
+fn waits(c: &mut Checks) {
+    const READABLE: Conditions = Conditions::READABLE;
+    const WRITABLE: Conditions = Conditions::WRITABLE;
+    const GONE: Conditions = Conditions::CLOSED;
+    const SETTLED: Conditions = Conditions::SETTLED;
+    /// The timer of a wait set.
+    const TIMER: u64 = 16;
+    const KIND: AxiomError = AxiomError::WrongKind;
+
+    let boot = objects::boot_handles().expect("boot handles");
+    let net = objects::with_objects(|arena, handles| {
+        let id = arena.insert(Object::NetDevice).expect("an object");
+        handles
+            .insert(Access::new(ObjectKind::NetDevice, READ | COPY), id)
+            .expect("a handle")
+    });
+    let (mut p, grants) =
+        current(&[boot.console, net, boot.root].map(|handle| (handle, READ | COPY)));
+    process::close(net).expect("close the kernel's handle");
+    let (console, net, directory) = (grants[0], grants[1], grants[2]);
+    let file = p
+        .open(directory, "bin/hello", READ.bits().into())
+        .expect("a file");
+    let space = p
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .map(handle)
+        .expect("an address space");
+    let (left, right) = pair(&mut p, 4, 2);
+    let (legacy, _) = p.channel().expect("old pair");
+    let (other, _) = current(&[]);
+    let access = Access::new(ObjectKind::Process, READ | COPY);
+    let other = process::grant_in(p.process(), access, other.process()).expect("a process");
+    let thread = p
+        .call(syscall::THREAD_CREATE, [0; 5])
+        .map(handle)
+        .expect("a thread that never starts");
+    let writer = p.duplicate(right, WRITE | COPY).expect("a writer");
+    let blind_thread = p.duplicate(thread, Rights::DUPLICATE).expect("no READ");
+    let blind_process = p.duplicate(other, COPY).expect("no READ");
+    let blind_console = p.duplicate(console, COPY).expect("no READ");
+    let stale = p.duplicate(console, READ).expect("duplicate");
+    p.close(stale).expect("close");
+    send(&mut p, left, b"x", &[]).expect("a message that nobody takes");
+
+    let ask = |p: &mut Proxy, [object, conditions, deadline]: [u64; 3]| {
+        p.call(syscall::OBJECT_WAIT, [object, conditions, deadline, 0, 0])
+    };
+    let bits = |conditions: Conditions| u64::from(conditions.bits());
+    for (name, (object, conditions), expected) in [
+        ("a stale handle", (raw(stale), bits(READABLE)), STALE),
+        (
+            "a handle wider than 32 bits",
+            (raw(right) | (1 << 32), bits(READABLE)),
+            STALE,
+        ),
+        (
+            "a stale handle comes before no condition",
+            (raw(stale), 0),
+            STALE,
+        ),
+        ("no condition", (raw(right), 0), INVALID),
+        ("a timer", (raw(right), TIMER), INVALID),
+        ("an unknown bit", (raw(right), 32), INVALID),
+        (
+            "a timer beside a condition that holds",
+            (raw(right), bits(READABLE) | TIMER),
+            INVALID,
+        ),
+        (
+            "conditions wider than 32 bits",
+            (raw(right), bits(READABLE) | (1 << 32)),
+            INVALID,
+        ),
+        (
+            "a bad condition comes before the kind",
+            (raw(console), 0),
+            INVALID,
+        ),
+        ("a console", (raw(console), bits(READABLE)), KIND),
+        ("a network device", (raw(net), bits(READABLE)), KIND),
+        ("a file", (raw(file), bits(READABLE)), KIND),
+        ("a directory", (raw(directory), bits(READABLE)), KIND),
+        ("an address space", (raw(space), bits(SETTLED)), KIND),
+        (
+            "the kind comes before the right",
+            (raw(blind_console), bits(SETTLED)),
+            KIND,
+        ),
+        (
+            "a channel does not settle",
+            (raw(right), bits(SETTLED)),
+            UNSUPPORTED,
+        ),
+        (
+            "also beside a condition that holds",
+            (raw(right), bits(READABLE | SETTLED)),
+            UNSUPPORTED,
+        ),
+        (
+            "an old channel cannot lose its reader",
+            (raw(legacy), bits(GONE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a process is not readable",
+            (raw(other), bits(READABLE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a process is not writable",
+            (raw(other), bits(WRITABLE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a process does not close",
+            (raw(other), bits(GONE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a thread is not readable",
+            (raw(thread), bits(READABLE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a thread is not writable",
+            (raw(thread), bits(WRITABLE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a thread does not close",
+            (raw(thread), bits(GONE)),
+            UNSUPPORTED,
+        ),
+        (
+            "a condition of another kind comes before the right",
+            (raw(blind_thread), bits(SETTLED | GONE)),
+            UNSUPPORTED,
+        ),
+        ("readable needs READ", (raw(writer), bits(READABLE)), DENIED),
+        (
+            "also beside a condition that needs only WRITE",
+            (raw(writer), bits(READABLE | WRITABLE)),
+            DENIED,
+        ),
+        (
+            "a process settles for READ",
+            (raw(blind_process), bits(SETTLED)),
+            DENIED,
+        ),
+        (
+            "so does a thread",
+            (raw(blind_thread), bits(SETTLED)),
+            DENIED,
+        ),
+    ] {
+        c.check(name)
+            .equals(ask(&mut p, [object, conditions, 0]), Err(expected));
+        assert_eq!(ask(&mut p, [object, conditions, FOREVER]), Err(expected));
+    }
+    for done in [file, directory, space] {
+        p.close(done).expect("make room in the table");
+    }
+    c.check("a condition that holds comes before a passed deadline")
+        .equals(poll(&mut p, right, READABLE | GONE), holds(READABLE));
+    c.check("a deadline that has passed is the last failure")
+        .equals(poll(&mut p, right, GONE), Err(AxiomError::TimedOut));
+
+    let (transit, inbox) = pair(&mut p, 1, 1);
+    send(&mut p, transit, b"", &[moving(right, READ)]).expect("move without WRITE");
+    let (_, received, _) = receive(&mut p, inbox, 0, 1).expect("take it");
+    let reader = received[0].handle;
+    for (name, conditions) in [
+        ("writable needs WRITE", WRITABLE),
+        ("closed needs WRITE", GONE),
+        ("also beside a condition that holds", READABLE | GONE),
+    ] {
+        c.check(name)
+            .equals(ask(&mut p, [reader, bits(conditions), 0]), Err(DENIED));
+        assert_eq!(
+            ask(&mut p, [reader, bits(conditions), FOREVER]),
+            Err(DENIED)
+        );
+    }
+    c.check("the right that a condition needs is enough")
+        .equals(
+            [
+                poll(&mut p, writer, WRITABLE | GONE),
+                poll(&mut p, handle(reader), READABLE),
+            ],
+            [holds(WRITABLE), holds(READABLE)],
+        );
+
+    // What `channel_wait` had: one record for an end that has room.
+    let mut record = [0; 16];
+    record[..8].copy_from_slice(&raw(left).to_le_bytes());
+    record[8] = 2;
+    p.write(PATH_A, &record);
+    c.check("the number of channel_wait is unknown")
+        .equals(p.call(73, [PATH_A, 1, 0, 0, 0]), Err(INVALID));
 }
 
 fn refuse_page(proxy: &Proxy) {

@@ -2,7 +2,7 @@
 //! built for this ABI version reaches them.
 
 use abi::clock::tick_of_deadline;
-use abi::device::{DeviceInfo, DeviceState};
+use abi::device::DeviceInfo;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -92,9 +92,8 @@ pub(super) fn wait(caller: ObjectId, device: u64, deadline: u64) -> Result<u64, 
         let id = round
             .handles
             .get(handle, Access::new(ObjectKind::Device, Rights::READ))?;
-        let state = device::state(round.arena, id)?;
-        if !matches!(state, DeviceState::Preparing | DeviceState::Stopping) {
-            return Ok(state as u64);
+        if device::is_settled(round.arena, id)? {
+            return Ok(device::state(round.arena, id)? as u64);
         }
 
         if deadline != NEVER && clock::ticks() >= deadline {
