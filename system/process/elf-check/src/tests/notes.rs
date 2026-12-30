@@ -120,6 +120,11 @@ fn abi_note() -> RawNote {
     RawNote::abi(KERNEL_ABI)
 }
 
+/// The bytes of the version note of a program for `program`.
+pub(super) fn abi_note_bytes(program: Version) -> Vec<u8> {
+    RawNote::abi(program).bytes()
+}
+
 #[test]
 fn the_note_the_abi_crate_defines_is_the_note_this_parser_reads() {
     let note = version::NOTE;

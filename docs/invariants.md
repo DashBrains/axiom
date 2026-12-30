@@ -262,7 +262,8 @@ cited below.
     `scheduler::start` writes the initial state into it, over all that an
     earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80,
     every register is empty or 0, and the thread pointer is the one that the
-    start of the thread names. That is 0 for the first thread of a process.
+    start of the thread names. That is 0 for the first thread of a process, until
+    its runtime sets it.
   - A switch has a fixed order, with interrupts masked from its start until the
     new thread is back in its own code. The scheduler lock covers the first
     step only.
@@ -293,10 +294,14 @@ cited below.
     execution state, and #UD, also for AVX, `xgetbv`, and `rdfsbase`, is an
     invalid instruction. From ring 3 they are contained (U8). From the kernel
     they are fatal.
+  - The runtime owns `fs`. In every thread that it starts and in the first one,
+    the pointer names 64 bytes: the pointer itself, a 0, and 48 bytes for the
+    runtime. The thread-local variables lie below them. The first thread of a
+    1.0 program has no pointer and no such variables.
   - Checked by the `fpu-preempt` case, on the default CPU and on `max`, and by
     the `sched` case. The first covers a timer tick in ring 3, a yield, and a
     call that blocks, and switches from one program directly to another. The `threads` case covers the
-    thread pointer. Emulation does not raise #XM and does not keep the x87
+    thread pointer, and `tls` the rounding modes of four threads in one program. Emulation does not raise #XM and does not keep the x87
     pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
@@ -551,7 +556,10 @@ the `abi`/`handle-table` host tests check these rules.
   reservation, alignment, W^X, page-level overlap, the entry point, and the
   page budget. The version in its Axiom note is decided first (ADR 0044). An
   image without a note is version 1.0, and a version this kernel does not
-  serve is `AbiMismatch`, with both versions on the console. A rejected image
+  serve is `AbiMismatch`, with both versions on the console. One thread-local
+  segment is allowed, except in a program of version 1.0. It maps nothing. Its
+  flags, alignment, size, and place in the window are checked, and its bytes in
+  the file must lie in one readable `PT_LOAD` (ADR 0059). A rejected image
   leaves every count unchanged, and a failure after validation releases what
   was created. Checked by the `elf-check` host tests and the `abi-version`,
   `elf-malformed`, and `process` cases.
@@ -743,6 +751,16 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   One lock guards it, also across the calls that map and unmap a segment. A thread
   that finds it taken yields until it is free. Checked by the `program-heap` host
   tests and the `mem-program` case, in which four threads share the heap.
+- **G8 — The stack of a thread outlives the thread.** The runtime maps one range for
+  each thread that it starts: a page without memory, the stack, and the block with
+  its thread-local variables. Only two places unmap it. `spawn` does so if the thread
+  did not start, and `join` after `thread_wait` has returned and the closure has
+  returned a value. So no thread runs on the range, and no value on its stack is
+  still in use. In every other case the range stays until the process ends. One rule
+  is left to the program, because the pinned compiler does not check it: no `async`
+  block holds a reference to a thread-local variable across an `await`. Checked
+  by the `thread-program` case. The layout of the block is checked by the
+  `thread-block` host tests and the `tls` case.
 
 ## Scheduling
 

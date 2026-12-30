@@ -146,10 +146,12 @@ reply until a deadline. Both boot services use these operations. Run
 the message operations through ring 3.
 
 A program can have up to 16 threads, and all programs together 32. They share the
-memory and the handles of the program. The program supplies the stack of each thread.
-Each thread has its own x87 and SSE registers and its own thread pointer. The programs
-in the image still use one thread each. Run
-`tools/test-serial.sh threads threads-negative` to exercise the calls through ring 3.
+memory and the handles of the program. Each thread has its own x87 and SSE registers
+and its own thread pointer. `user_runtime::thread::spawn` runs a closure as a thread,
+with a stack of 64 KiB and its own copy of the thread-local variables, and `join`
+returns its value. The programs in the image still use one thread each. Run
+`tools/test-serial.sh threads threads-negative` to exercise the calls through ring 3,
+and `tools/test-serial.sh thread-program tls` for the threads of the runtime.
 
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
@@ -354,8 +356,10 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `stop` | 115 checks on the end of a process at each point of a call, with hooks at the exact place: a kill in every kind of wait, before the first entry, and in ring 3; an end in each phase of a `channel_call`, and a timed one whose handle is closed at its deadline; a map, protect, and unmap that has begun is finished; the first reason stays; early wakes, and input or a frame just before the park; the console claim ends with the last handle to read; a stop with full tables and 64 queued handles; frames, objects, handles, stacks, and heap memory back at the start | 33 |
 | `last-close` | 22 checks on closing the last handle to a process, from a version 1.0 parent: 50 closes of a shell with a running child, each followed at once by a `spawn` that needs every slot; processes that drop each other or themselves; a closer that ends before and during its wait; a chain; a `spawn` without room for its handle, from a program and from the kernel | 33 |
 | `fault-wait` | 31 checks on page faults in a range that is changing: loads, stores, and jumps during a map, protect, and unmap wait if the finished change allows them, and end the program at once if not; no page is writable while another view is executable; a later change hides no fault; a protect over mixed permissions and over two views of the same frames | 33 |
-| `threads` | 111 checks on programs with several threads: the registers, stack, and thread pointer of a new thread; the first thread leaves first, and the last one ends the process with 0; one of three threads faults; `exit` beside a created thread and beside threads in each kind of wait; 200 threads in turn without a handle; the last handle to a created thread; several threads wait for one; each thread keeps its thread pointer over 50 switches; loads, stores, and jumps beside a map, protect, and unmap, also while the changes repeat; two threads that change one range, create memory objects, use one endpoint, read one file, or wait for one child; a handle that another thread closes during a wait; a `spawn` beside the end of its process; counts at baseline after each group | 33 |
+| `threads` | 121 checks on programs with several threads: the registers, stack, and thread pointer of a new thread; the first thread leaves first, and the last one ends the process with 0; one of three threads faults; `exit` beside a created thread and beside threads in each kind of wait; 200 threads in turn without a handle; the last handle to a created thread; several threads wait for one; each thread keeps its thread pointer over 50 switches; loads, stores, and jumps beside a map, protect, and unmap, also while the changes repeat; a call whose output lies in a changing range; two threads that change one range, create memory objects, use one endpoint, read one file, or wait for one child; a handle that another thread closes during a wait; a `spawn` beside the end of its process; counts at baseline after each group | 33 |
 | `threads-negative` | 61 checks on refusals of the thread calls: a version 1.0 program has none of them; each row of the failure tables and pairs of rows, where the first one wins; 16 threads in a process, 32 in the system, no free object, and no free handle; missing rights; no message and no grant carries a thread; a refused call changes nothing | 33 |
+| `thread-program` | 20 checks with `threadtest`, an ordinary program that only this image contains: closures as threads take values and return them; 200 threads in turn; threads that start and join threads at once; the size of a stack and the guard page below it; a start without handle slots, addresses, ranges, or threads left, which drops the closure and leaves nothing; a dropped handle, which leaves the thread and its memory; a thread that leaves with `thread_exit`; a thread that joins itself; a stack overflow, a panic, and an `exit` in one thread end the program | 33 |
+| `tls` | 15 checks on thread-local variables in three programs that only this image contains: variables with data and with zeros and an alignment of 64, variables with zeros only, and variables with an alignment of 4,096; the initial values and the thread pointer in the first thread and in four others at once, each with its own copy; the same counts afterward; four threads that divide with rounding modes of their own | 33 |
 | `shm` | Counting 1 MiB through a shared memory grant to `wcd`, both orders of process teardown while memory is shared, blocked senders woken by queue space, a cancelled wait, a deadline, and peer closure | 33 |
 | `shm-negative` | Version 1.0 and current transfer rights, receive with a full table or arena, queued-handle cleanup, a read-only mapping that faults on a write, and refused readiness requests | 33 |
 
@@ -497,15 +501,17 @@ system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and
 system/networking/http/     no_std HTTP/1.1 client: URLs, the request, an incremental bounded response parser (host-tested)
 system/networking/tls/      no_std TLS 1.3 client: embedded-tls, certificates checked by rustls-webpki, P-256, P-384, and RSA, trust anchors (host-tested)
 system/networking/netd/     the network service (package user-netd)
-system/process/elf-check/   no_std validation of static ELF64 x86_64 executables and their ABI version note (host-tested)
+system/process/elf-check/   no_std validation of static ELF64 x86_64 executables, their thread-local segment, and their ABI version note (host-tested)
 system/process/initramfs/   no_std canonical boot-archive format: parser and builder (host-tested)
 system/shell/core/          no_std line editor, command dispatch, shell session (host-tested)
 system/shell/sh/            the user shell (package user-sh)
 system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, wc, wcd, ping, net, host, nc, fetch, date, hello, crash (packages user-<name>)
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
-runtime/native/             no_std user runtime: entry, syscall wrappers, heap, panic handler
+runtime/native/             no_std user runtime: entry, syscall wrappers, heap, threads, panic handler
 runtime/native/heap/        no_std heap that grows by memory objects and gives them back (host-tested)
+runtime/native/thread-block/ no_std layout of the thread-local variables around a thread pointer (host-tested)
 tests/kernel/memtest/       the program of the mem-program case (package user-memtest)
+tests/kernel/threadtest/    the programs of the thread-program and tls cases (package user-threadtest)
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
 tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
