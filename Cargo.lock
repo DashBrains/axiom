@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "acpi-tables"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "aead"
@@ -53,7 +53,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "axiom-loader"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boot-handoff",
  "loader-core",
@@ -95,11 +95,11 @@ dependencies = [
 
 [[package]]
 name = "boot-handoff"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "boot-image"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bootloader",
  "fatfs",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "boot-text"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "bootloader"
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "cmos-rtc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
 ]
@@ -289,14 +289,14 @@ dependencies = [
 
 [[package]]
 name = "edit-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "elf-check"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "elliptic-curve"
@@ -374,7 +374,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fat32"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "fatfs",
@@ -410,7 +410,7 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
 name = "framebuffer-dump"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boot-text",
 ]
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "handle-table"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
 ]
@@ -551,11 +551,11 @@ dependencies = [
 
 [[package]]
 name = "http-client"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "initramfs"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "inout"
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "boot-handoff",
@@ -638,7 +638,7 @@ checksum = "955be5d0ca0465caf127165acb47964f911e2bc26073e865deb8be7189302faf"
 
 [[package]]
 name = "loader-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "log"
@@ -654,15 +654,15 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "message-queue"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "mkdatadisk"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "mkfatdisk"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "fat32",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "mkinitramfs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "elf-check",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "net-protocol"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "wire",
@@ -690,14 +690,14 @@ dependencies = [
 
 [[package]]
 name = "net-stack"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
 ]
 
 [[package]]
 name = "netpeer"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto-bigint",
  "http-client",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "object-arena"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "once_cell"
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "pci"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "pin-project-lite"
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "shell-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "shlex"
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "tls-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto-bigint",
  "embedded-io",
@@ -1167,28 +1167,28 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "user-cat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-crash"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-date"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-edit"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "edit-core",
  "user-runtime",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "user-fetch"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "http-client",
  "net-protocol",
@@ -1207,14 +1207,14 @@ dependencies = [
 
 [[package]]
 name = "user-hello"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-host"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1222,21 +1222,21 @@ dependencies = [
 
 [[package]]
 name = "user-ls"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-mkdir"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-nc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "user-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "user-netd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
  "net-stack",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "user-ping"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "net-protocol",
  "user-runtime",
@@ -1269,21 +1269,21 @@ dependencies = [
 
 [[package]]
 name = "user-rm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-rmdir"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-runtime"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "wire",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "user-sh"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "shell-core",
  "user-runtime",
@@ -1299,21 +1299,21 @@ dependencies = [
 
 [[package]]
 name = "user-stat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-sync"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
 
 [[package]]
 name = "user-wc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
  "word-count",
@@ -1321,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "user-wcd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
  "word-count",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "user-write"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "user-runtime",
 ]
@@ -1353,25 +1353,25 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "virtio-blk"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "virtio-core",
 ]
 
 [[package]]
 name = "virtio-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "virtio-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "virtio-core",
 ]
@@ -1532,11 +1532,11 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wire"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "word-count"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "abi",
  "wire",
