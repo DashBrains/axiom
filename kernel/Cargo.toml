@@ -117,6 +117,8 @@ test-fault-wait = ["thread-hooks"]
 test-msg-call = ["proxy-siblings"]
 test-threads = ["thread-hooks", "proxy-siblings"]
 test-threads-negative = ["thread-hooks", "proxy-siblings"]
+test-thread-program = ["user-page-hooks"]
+test-tls = ["user-page-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

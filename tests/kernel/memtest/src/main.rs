@@ -570,7 +570,8 @@ fn grow_beside() -> u64 {
     TAKEN.load(Ordering::SeqCst)
 }
 
-/// The word that the thread pointer names.
+/// The word that the thread pointer names. Before [`threads`] changes it, that is
+/// the thread pointer itself.
 fn own_number() -> u64 {
     let number;
     // SAFETY: every caller has a thread pointer that names a word of its
@@ -610,14 +611,17 @@ fn threads() -> Outcome {
     let Some(first) = words.first() else {
         return Err(String::from("no word"));
     };
-    // SAFETY: only `own_number` uses the thread pointer in this thread.
+    let before = own_number();
+    // SAFETY: only `own_number` uses the thread pointer in this thread, until the
+    // old one is back.
     let set = unsafe { thread_set_pointer(pointer(first)) };
     step("thread_set_pointer", set)?;
     let is_good = fills_stay(0xEE);
     let taken = grow_beside();
     let own = own_number();
-    // SAFETY: as above.
-    let reset = unsafe { thread_set_pointer(0) };
+    // SAFETY: this is the pointer of the runtime. Its first word is the pointer
+    // itself.
+    let reset = unsafe { thread_set_pointer(before) };
 
     for (thread, number) in &siblings {
         let end = step("thread_wait", thread_wait(thread, FOREVER))?;

@@ -110,6 +110,8 @@ readonly x86_session_table=(
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
     'threads-negative|self|batch|-|fat|-|the thread calls refuse bad arguments, wrong states, and exhausted limits in order'
+    'thread-program|self|batch|-|fat|-|an ordinary program runs closures as threads, joins them, and fails to start them'
+    'tls|self|batch|-|fat|-|programs have thread-local variables in each thread, with alignments up to a page'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
     'abi-version|self|batch|-|fat|-|spawn accepts and refuses programs by their ABI version note'
@@ -1360,7 +1362,7 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | fault-wait | threads | threads-negative)
+        stop | last-close | fault-wait | threads | threads-negative | thread-program | tls)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=115 ;;
@@ -1368,6 +1370,8 @@ check_case() {
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=121 ;;
                 threads-negative) stop_checks=61 ;;
+                thread-program) stop_checks=20 ;;
+                tls) stop_checks=15 ;;
             esac
             expect_status "$status_success"
             expect_lines "^(axiom[\$>] )*$session: .* ok\$" "$stop_checks"

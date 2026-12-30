@@ -221,7 +221,12 @@ These notes cover the implementation through 0.7.0. The
   emits the ABI version note as `.note.axiom`. Each `link.ld` keeps that
   section beside `.rodata` and discards other notes. It places `.data.rel.ro`
   in `.data`, because that section makes its segment writable, and the
-  read-only note cannot share a page with it. Unstripped
+  read-only note cannot share a page with it. It also reserves the block of
+  thread-local variables of the first thread at the start of `.bss`, and describes
+  their template in `axiom_thread_local` at the end of `.rodata`. A program whose
+  script lacks that symbol does not link. The part is the same in every script, so
+  copy a whole script for a new program. Keep symbols out of `.tdata` and `.tbss`,
+  because a symbol keeps an empty section in the file. Unstripped
   symbol names hash the checkout path. Bare-metal-only crates set
   `default-target` and `test = false` so mixed workspace commands can
   build host tools on ARM64 hosts. Use Cargo `--target` to override the
@@ -388,6 +393,18 @@ These notes cover the implementation through 0.7.0. The
   that would need cleanup. A value that is large for the stack must be built in
   place: `vec![0; n]` does this, and `Box::new(value)` does not. Without `alloc`,
   a program makes no memory call.
+- `user_runtime::thread::spawn` runs a closure as a thread. Join each one. A dropped
+  `JoinHandle` leaves at least 68 KiB of memory mapped until the program ends. A
+  `JoinHandle` takes one of the 16 handles, and a start needs one more for a moment. The
+  first start takes another one for the address space, if the heap has not. The
+  program ends when `run` returns, also if threads still run. A new thread starts with
+  the default rounding modes, whatever the thread that started it uses.
+- `#[thread_local]` works with the pinned toolchain on `x86_64-unknown-none`, and needs
+  `#![feature(thread_local)]`. Such a static needs no `Sync`, so use `Cell` or
+  `RefCell`. Never hold a reference to one across an `await`: the pinned compiler
+  accepts that, and the future could use the variable after its thread is gone. The
+  block of the first thread counts toward the 120 pages. No destructor runs at the end
+  of a thread.
 - Large state of a service that must not run out of memory belongs in a constant static initialized in place.
   `Option::insert(value)` and `*self = Self::new()` first build the value
   on the stack. `netd` uses `Static::new(Service::EMPTY)` and resets a
@@ -549,6 +566,14 @@ These notes cover the implementation through 0.7.0. The
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
   a call has left when it returns. Compare `resources` before and after each
   group, and check that `registrations` is 0.
+- `mem-program`, `thread-program`, and `tls` drive ordinary programs through
+  `kernel/src/tests/job_program.rs`. The program does one job for each message and
+  replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
+  `tools/build-image.sh` packs each one only into the image of its case. An ended
+  process keeps its 1.0 channel ends until its last handle closes, so the harness
+  closes that handle when the program ends without a reply. The variables of
+  `tls-pages` have a size that is no multiple of their alignment. Keep it so, because
+  the other two programs also pass with a block that starts at the wrong offset.
 - `shm` sends one counted length and a read-only memory grant to the real
   `wcd` program. The test fills the object through the writer's mapping.
   It also parks two senders on one full queue and drains one slot, which
