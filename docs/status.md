@@ -66,10 +66,11 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `https`, and `route`. In release, `tls`, `thread-program`, `userland`, `shell`, and
   `https` passed.
 - Two folders on this machine gave the same archive. The 21 programs built in an Ubuntu
-  24.04 container (amd64) have the same bytes as those built here.
+  24.04 container (amd64) have the same bytes as those built here. Hosted CI on Ubuntu
+  24.04 built the same archive, with the SHA-256 that starts with `bcbf1d9e`.
 
-Not run: the full `tools/ci.sh` targets, the other cases, KVM, and physical hardware.
-Hosted CI is pending.
+Not run here: the full `tools/ci.sh` targets and the other cases, which hosted CI runs, KVM,
+and physical hardware.
 
 Known limitations: the format of the target file is not stable, so a toolchain update has
 to check it. The compiler does not check that Rust code leaves the rounding mode alone. No

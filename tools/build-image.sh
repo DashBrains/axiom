@@ -181,6 +181,10 @@ done
 # builds have. rustc gets each crate's `-C metadata` from a host-independent
 # hash (`tools/rustc-stable-metadata.sh`), for the same reason.
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -d "$cargo_home" ]]; then
+    # Absolute and without a slash at the end, as Cargo passes it on.
+    cargo_home="$(cd "$cargo_home" && pwd)"
+fi
 library_source="$(rustc --print sysroot)/lib/rustlib/src/rust"
 rust_commit="$(rustc -vV | sed -n 's/^commit-hash: //p')"
 remap_cargo="\"--remap-path-prefix=${cargo_home}=/cargo\""

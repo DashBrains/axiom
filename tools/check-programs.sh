@@ -4,7 +4,8 @@
 # - No instruction is one of AES, carry-less multiplication, or SHA. Crypto
 #   crates choose these at run time, so an update of one could bring them in
 #   unseen (ADR 0029).
-# - No instruction needs AVX, which ring 3 cannot use (invariant I7).
+# - No instruction needs AVX or its state, which ring 3 cannot use (invariant
+#   I7), and the disassembler knows every one.
 # - No file names a path of this machine: the checkout, the cargo home, or the
 #   toolchain. Such a path makes the boot archive differ between hosts
 #   (ADR 0014).
@@ -32,9 +33,12 @@ check_listing() {
             bad = 1
         }
         BEGIN {
-            crypto = "^v?(aes.*|pclmul.*|sha(1|256|512).*|gf2p8.*)$"
-            # Every instruction that starts with v needs AVX, but for these.
-            other = "^(verr|verw|vm.*)$"
+            crypto = "^v?(aes.*|pclmul.*|sha(1|256|512).*|gf2p8.*|encodekey.*|loadiwkey)$"
+            # Every other instruction that starts with v needs AVX, or is for
+            # virtual machines, which a program cannot use.
+            other = "^(verr|verw)$"
+            # These fault while the kernel keeps AVX off.
+            extended = "^(xgetbv|xsetbv|xsave.*|xrstor.*)$"
         }
         /\tfile format / { next }
         /^[^ \t].*>:$/ { place = $0; next }
@@ -52,6 +56,10 @@ check_listing() {
                     report("a crypto instruction is in " place " " text)
                 else if (words[i] ~ /^v[a-z]/ && words[i] !~ other)
                     report("an AVX instruction is in " place " " text)
+                else if (words[i] ~ extended)
+                    report("an instruction for extended state is in " place " " text)
+                else if (words[i] == "<unknown>")
+                    report("an unknown instruction is in " place)
             }
             if (text ~ /%([yz]mm[0-9]|k[0-7]|tmm)/)
                 report("an AVX register is in " place " " text)
@@ -78,7 +86,11 @@ self_test() {
         "$good\tsha256rnds2\t%xmm0, %xmm2, %xmm1\n"
         "$good\taddr32\t\tsha1msg1\t(%eax), %xmm1\n"
         "$good\tvaddps\t%xmm2, %xmm1, %xmm0\n"
+        "$good\tvmovups\t(%rdi), %xmm0\n"
         "$good\tvzeroupper\n"
+        "$good\txgetbv\n"
+        "$good\txsave64\t(%rdi)\n"
+        "$good\t<unknown>\n"
         "$good\tkmovq\t%rax, %k1\n"
         ''
     )
@@ -106,6 +118,12 @@ if [[ ! -x "$objdump" ]]; then
     exit 1
 fi
 
+# Without a slash at the end, and absolute, as Cargo passes it on.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -d "$cargo_home" ]]; then
+    cargo_home="$(cd "$cargo_home" && pwd)"
+fi
+
 listing="$(mktemp "${TMPDIR:-/tmp}/axiom-disassembly.XXXXXX")"
 trap 'rm -f "$listing"' EXIT
 
@@ -120,7 +138,9 @@ for program in "$@"; do
     "$objdump" --disassemble --no-show-raw-insn --no-leading-addr "$program" >"$listing"
     check_listing "$program" 100 <"$listing" >&2 || failed=1
 
-    for path in "$repo_root" "${CARGO_HOME:-$HOME/.cargo}" "$sysroot"; do
+    for path in "$repo_root" "$cargo_home" "$sysroot"; do
+        # The path that the image build puts in place of every cargo home.
+        [[ "$path" == /cargo ]] && continue
         if LC_ALL=C grep -aqF -- "$path/" "$program"; then
             echo "$program: names the path $path of this machine" >&2
             failed=1

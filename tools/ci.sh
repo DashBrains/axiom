@@ -7,9 +7,9 @@
 #           metadata, dependency policy (cargo-deny), clippy (normal image,
 #           every kernel test feature, all of them at once, and the programs
 #           for their own target), host unit tests, release image build, no
-#           vector registers in the kernel, no instructions that the CPU may
-#           lack and no paths of this machine in the programs, third-party
-#           notices (cargo-about)
+#           vector registers in the kernel, no crypto or AVX instructions and
+#           no paths of this machine in the programs, third-party notices
+#           (cargo-about)
 #   ext4    compare generated ext4 images with e2fsprogs, and the committed
 #           ext4 volumes with their hashes, and let e2fsck recover the disks of
 #           the ext4 crash tests
