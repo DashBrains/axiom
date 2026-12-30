@@ -7,6 +7,7 @@ mod allocation;
 mod audit;
 mod bounds;
 mod bytes;
+mod costs;
 mod cuts;
 mod damage;
 mod directed;

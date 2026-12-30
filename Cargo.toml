@@ -118,13 +118,14 @@ large_stack_arrays = "warn"
 # crate root, because its own lock has a rank.
 disallowed_types = "allow"
 
-# The crash tests of ext4 recover many thousand volumes. This makes them about
-# five times as fast. Overflow checks and debug assertions stay on.
+# The crash tests of ext4 recover many thousand volumes. Level 1 makes them about
+# five times as fast, and level 3 takes 15 percent less time than that. Overflow
+# checks and debug assertions stay on.
 [profile.dev.package.ext4]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package.crc]
-opt-level = 1
+opt-level = 3
 
 # Arithmetic overflow panics in release builds too: the user programs
 # (always release) and the `--release` kernel.

@@ -211,6 +211,20 @@ pub(super) struct Requests {
     pub(super) reads: usize,
     pub(super) writes: usize,
     pub(super) flushes: usize,
+    /// The bytes of all writes.
+    pub(super) written: usize,
+}
+
+impl Requests {
+    /// What came after `earlier`.
+    pub(super) fn since(self, earlier: Self) -> Self {
+        Self {
+            reads: self.reads - earlier.reads,
+            writes: self.writes - earlier.writes,
+            flushes: self.flushes - earlier.flushes,
+            written: self.written - earlier.written,
+        }
+    }
 }
 
 struct Shared {
@@ -287,6 +301,10 @@ impl Drive {
 
     pub(super) fn requests(&self) -> Requests {
         self.0.borrow().requests
+    }
+
+    pub(super) fn block(&self) -> usize {
+        self.0.borrow().block
     }
 
     pub(super) fn total(&self) -> usize {
@@ -372,6 +390,7 @@ impl BlockWrite for Drive {
         assert!(offset.is_multiple_of(disk.block) && data.len().is_multiple_of(disk.block));
         assert!((1..=32 * 1024).contains(&data.len()));
         disk.requests.writes += 1;
+        disk.requests.written += data.len();
         let fault = disk.next_fault();
         if matches!(fault, Some(Fault::FailsAndLoses | Fault::SucceedsAndLoses)) {
             disk.reset();

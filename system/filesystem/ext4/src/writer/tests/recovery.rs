@@ -53,6 +53,19 @@ pub(super) struct Counts {
     pub(super) kinds: BTreeMap<Kind, usize>,
 }
 
+impl Counts {
+    pub(super) fn add(&mut self, other: &Self) {
+        self.cuts += other.cuts;
+        self.disks += other.disks;
+        self.recoveries += other.recoveries;
+        self.again += other.again;
+        self.old_records += other.old_records;
+        for (&kind, count) in &other.kinds {
+            *self.kinds.entry(kind).or_default() += count;
+        }
+    }
+}
+
 impl<'a> Checker<'a> {
     pub(super) fn new(trace: &'a Trace, depth: Depth) -> Self {
         let layout = Layout::read(&trace.base);

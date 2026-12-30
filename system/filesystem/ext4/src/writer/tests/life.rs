@@ -62,6 +62,8 @@ pub(super) struct Area {
     pub(super) files: BTreeSet<usize>,
     /// The trace writes bytes of files.
     pub(super) writes: bool,
+    /// The file with an access list, also after a rename. Its mode stays.
+    listed: Option<u32>,
 }
 
 impl Area {
@@ -79,6 +81,7 @@ impl Area {
                 .collect(),
             metadata: walked.metadata,
             writes: false,
+            listed: listed(&walked.tree),
         }
     }
 }
@@ -185,6 +188,7 @@ impl Life {
             data: 0,
             area: Rc::new(Area {
                 inodes: tree.nodes.keys().copied().collect(),
+                listed: listed(&tree),
                 ..Area::default()
             }),
             generations,
@@ -787,7 +791,7 @@ impl Life {
 
     /// Random fields. A mode never goes to a file with an access list.
     pub(super) fn any_fields(&mut self, id: InodeId) -> Fields {
-        let listed = self.states[0].names.get(&(2, b"listed".to_vec())) == Some(&id.number.0);
+        let listed = self.area.listed == Some(id.number.0);
         let bits = self.random.next();
         let owner = u32::try_from(self.random.next() & 0xffff_ffff).unwrap();
         let time = self.any_time();
@@ -831,6 +835,10 @@ impl Life {
             names: self.names.clone(),
         }
     }
+}
+
+fn listed(tree: &Tree) -> Option<u32> {
+    tree.names.get(&(2, b"listed".to_vec())).copied()
 }
 
 /// The files of a tree that can change.

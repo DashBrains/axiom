@@ -1123,7 +1123,7 @@ the state that replay would leave them.
 Established with ADR 0058, for a writer that no service uses yet. The crash
 tests of the `ext4` crate cut the power at every write and flush of a mix of
 calls. They fail when one of these rules is broken in the way that the tests
-plant.
+plant. Another test changes 5,000 damaged volumes and checks each write.
 
 - **V21. Metadata goes home only from the log.** A block outside the journal
   is written only while a mount would find the same bytes in a durable
@@ -1147,12 +1147,14 @@ plant.
 - **V25. A refused volume is unchanged.** All checks and allocations come
   before the first write, and they see the volume as it will be after the
   replay. The entries and inodes of all files that wait are among them, with
-  what the root of each tree shows alone. After the first write only the device
-  can fail, or damage appears in a file that waits: in a node of its tree, a
-  bitmap, its attributes, its count of blocks, or a block of its root that lies
-  in fixed metadata. Then the finished steps stay, the volume gets the mark for
-  errors, and the next mount for writing refuses it. A mount can stop between
-  any two writes and be repeated.
+  what the root of each tree shows alone. So are the places of the bitmaps and
+  tables, which no two groups share, and the state bit for a clean volume,
+  which Axiom never clears. After the first write only the device can fail, or
+  damage appears in a file that waits: in a node of its tree, a bitmap, its
+  attributes, its count of blocks, or a block of its root that lies in fixed
+  metadata. Then the finished steps stay, the volume gets the mark for errors,
+  and the next mount for writing refuses it. A mount can stop between any two
+  writes and be repeated.
 - **V26. Changes use fixed memory.** One operation changes at most 48 blocks
   and frees at most 256 ranges. One transaction has at most 128 blocks. At most
   256 changed blocks and 1,024 freed ranges wait in memory. The mount allocates
@@ -1183,7 +1185,12 @@ plant.
   operation is dropped then. A block that a file gets passes the same
   comparison, and so does one that is written in place. The bitmap must show a
   new one as free, and its group must count it. None of them has an image in
-  memory. All these checks come before the first write of file data.
+  memory, and the running operation has read none of them as metadata. So a
+  bitmap that calls a node free cannot make it a block of the file whose change
+  reads it, or a second node. A new block is also never the old last block of
+  the file. All these checks come before the first write of file data. The
+  cache forgets a block that gets bytes of a file. Metadata without an image that
+  the operation has not read is not protected from a damaged bitmap.
 - **V30. Old bytes stay hidden.** A new block of a file is written whole before
   the commit that names it. When a file grows, the bytes from its old end to
   the end of that block become zeros or new data before the commit. If a

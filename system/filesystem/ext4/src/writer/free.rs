@@ -86,16 +86,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         let descriptor = self.reader.outside_metadata(&target, work.budget)?;
         self.reader.has_bitmap(group, &descriptor)?;
-        // Bytes of a file never have an image. The file names one of its own
-        // blocks twice, or a block of another one.
-        let has_image = |freed: &Freed| {
-            freed.contents == Contents::Data
-                && self.space.group_of(freed.start) == group
-                && self.reader.device.changed.holds(&freed.range())
-        };
-        if self.space.operation().iter().any(has_image) {
-            return Err(WriteError::Corrupted(work.inode.corrupt()));
-        }
+        self.check_freed(work.inode.corrupt())?;
         let geometry = &self.reader.sb.geometry;
         let first = geometry.group_range(group);
         let damage = Corruption::BlockBitmap(descriptor.block_bitmap);
@@ -146,6 +137,19 @@ impl<D: BlockWrite> WritableVolume<D> {
         })
     }
 
+    /// Checks that no freed block with bytes of a file is metadata. Else the file
+    /// names one of its own blocks twice, or a block of another one. Metadata that
+    /// the operation reads later needs another check.
+    pub(super) fn check_freed(&self, owner: Corruption) -> Result<(), WriteError> {
+        for freed in self.space.operation() {
+            if freed.contents == Contents::Data {
+                self.check_no_metadata(&freed.range(), owner)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Checks one block that the operation writes in its place. A block that is
     /// free, also in this operation, has a second owner in the file.
     pub(super) fn check_written(
@@ -156,16 +160,27 @@ impl<D: BlockWrite> WritableVolume<D> {
         self.check_owned(&(block..block.saturating_add(1)), work)
     }
 
-    /// Checks blocks of a file whose bytes change in place. None can have an
-    /// image, because a later replay or checkpoint would put it over them.
+    /// Checks blocks of a file whose bytes change in place. None can be metadata.
     pub(super) fn check_data(
         &mut self,
         blocks: &Range<u64>,
         work: &mut Work<'_>,
     ) -> Result<(), WriteError> {
         self.check_owned(blocks, work)?;
-        if self.reader.device.changed.holds(blocks) {
-            return Err(WriteError::Corrupted(work.inode.corrupt()));
+
+        self.check_no_metadata(blocks, work.inode.corrupt())
+    }
+
+    /// The last check before bytes of a file go to the disk. The operation can
+    /// have read or changed a node or a directory in one of these blocks, if a
+    /// bitmap or the file is wrong.
+    pub(super) fn check_no_metadata(
+        &self,
+        blocks: &Range<u64>,
+        owner: Corruption,
+    ) -> Result<(), WriteError> {
+        if self.reader.is_known_metadata(blocks) {
+            return Err(WriteError::Corrupted(owner));
         }
 
         Ok(())

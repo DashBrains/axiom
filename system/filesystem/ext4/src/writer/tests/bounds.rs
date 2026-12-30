@@ -29,7 +29,7 @@ use crate::{Corruption, Unsupported};
 const PER_BLOCK: usize = 3;
 
 /// A volume with 64 groups and an empty directory `deep` in the root.
-fn volume_with_directory() -> Image {
+pub(super) fn volume_with_directory() -> Image {
     let mut life = Life::new(wide_volume("file-1k", 64), 501);
     life.open().unwrap();
     let root = life.root();
@@ -83,10 +83,22 @@ fn put_records(bytes: &mut [u8], records: &[(&[u8], u32, u8)]) {
 /// name.
 fn full_directory(whole: &Image, depth: u16) -> Image {
     let mut image = whole.clone();
-    let layout = Layout::read(&image);
-    let [number, file] = ["deep", "empty"].map(|name| number_of(&image, name));
-    let seed = layout.inode_seed(number, &layout.record(&image, number));
-    let blocks = plant_full_end(&mut image, number, depth);
+    plant_names(&mut image, |image, number| {
+        plant_full_end(image, number, depth);
+    });
+    keep_far_blocks(&mut image);
+
+    image.flatten()
+}
+
+/// Gives the directory `deep` a tree, and names in all its blocks. None has room
+/// for one more long name.
+pub(super) fn plant_names(image: &mut Image, plant: impl FnOnce(&mut Image, u32)) {
+    let layout = Layout::read(image);
+    let [number, file] = ["deep", "empty"].map(|name| number_of(image, name));
+    let seed = layout.inode_seed(number, &layout.record(image, number));
+    plant(image, number);
+    let blocks = layout.blocks_of(image, number);
     for (logical, &block) in blocks.iter().enumerate() {
         let names: Vec<_> = (0..PER_BLOCK)
             .map(|index| long_name(logical * PER_BLOCK + index))
@@ -100,14 +112,11 @@ fn full_directory(whole: &Image, depth: u16) -> Image {
             put_tail(bytes, seed);
         });
     }
-    change_record(&mut image, file, |record| {
+    change_record(image, file, |record| {
         let links = 1 + blocks.len() * PER_BLOCK;
         put16(record, 0x1a, u16::try_from(links).unwrap());
     });
-    settle(&mut image);
-    keep_far_blocks(&mut image);
-
-    image.flatten()
+    settle(image);
 }
 
 /// Changes that give the directory `deep` one more name.

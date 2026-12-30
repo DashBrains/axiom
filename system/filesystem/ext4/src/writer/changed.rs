@@ -92,13 +92,10 @@ impl Changed {
         Ok(image)
     }
 
-    /// Adds a block to the operation that has no content yet. It starts with
-    /// zeros.
+    /// Adds a block to the operation that has no content yet, and no image. It
+    /// starts with zeros.
     pub(super) fn create(&mut self, block: u64) -> Result<&mut [u8], Full> {
-        let image = match self.find(block, |state| state == State::Operation) {
-            Some(index) => self.image_mut(index).ok_or(Full)?,
-            None => self.add(block)?,
-        };
+        let image = self.add(block)?;
         image.fill(0);
 
         Ok(image)

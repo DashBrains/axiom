@@ -1,7 +1,7 @@
 //! Plants each known mistake. A test that lets one pass is worth nothing.
 
 use alloc::string::String;
-use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::cuts::Plan;
 use super::directed::{
@@ -212,37 +212,33 @@ fn found(mistake: Mistake, scenario: Scenario) -> Option<String> {
     })
 }
 
+/// Runs the work for each item, on four threads.
+fn at_the_same_time<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    work(item);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn every_planted_mistake_is_found() {
-    let missed: Vec<_> = thread::scope(|scope| {
-        let threads: Vec<_> = MISTAKES
-            .chunks(MISTAKES.len().div_ceil(4))
-            .map(|part| {
-                scope.spawn(move || {
-                    let mut missed = Vec::new();
-                    for &(mistake, scenario) in part {
-                        match found(mistake, scenario) {
-                            Some(error) => eprintln!("{mistake:?}: {error}"),
-                            None => missed.push(mistake),
-                        }
-                    }
-                    missed
-                })
-            })
-            .collect();
-
-        threads
-            .into_iter()
-            .flat_map(|thread| thread.join().unwrap())
-            .collect()
+    at_the_same_time(&MISTAKES, |&(mistake, scenario)| {
+        let error = found(mistake, scenario);
+        let error = error.unwrap_or_else(|| panic!("no test finds {mistake:?}"));
+        eprintln!("{mistake:?}: {error}");
     });
-    assert_eq!(missed, []);
 }
 
 #[test]
 fn the_scenarios_pass_without_a_mistake() {
-    for scenario in [
-        mix as Scenario,
+    let scenarios: [Scenario; 18] = [
+        mix,
         foreign,
         orphans,
         orphan_list,
@@ -260,7 +256,6 @@ fn the_scenarios_pass_without_a_mistake() {
         indexed,
         scans_end_in_time,
         no_directory_goes_below_itself,
-    ] {
-        scenario().unwrap();
-    }
+    ];
+    at_the_same_time(&scenarios, |scenario| scenario().unwrap());
 }
