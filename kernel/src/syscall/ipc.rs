@@ -1,14 +1,15 @@
-//! Channel syscalls: `channel`, `send`, `receive`, and `wait_any`.
+//! Channel syscalls and readiness waits.
 //!
 //! Each validates in the usual order (U6): handles through the caller's own
 //! table (slot, generation, kind, rights), then counts and lengths, then
 //! user memory, and only then changes anything. A refused `send` queues
 //! nothing and takes no reference; a refused `receive` leaves the message
-//! queued and the caller's table as it was. Grant records and the handles of
-//! `wait_any` are copied once, and every later check uses that copy.
+//! queued and the caller's table as it was. Grant and wait records are
+//! copied once, and every later check uses that copy.
 
-use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
+use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT, WaitCondition, WaitEntry};
 use abi::process::Grant;
+use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::Access;
 use object_arena::ObjectId;
@@ -19,11 +20,11 @@ use super::user_memory::{
 };
 use super::{check_granted_rights, user_handle, with_own_handles};
 use crate::devices;
-use crate::ipc::{self, Message, Transfer};
+use crate::ipc::{self, Interest, Message, Transfer};
 use crate::objects::{
     Object, ObjectArena, ProcessHandles, arena_error, drop_reference, undo_insert,
 };
-use crate::process::check_can_leave;
+use crate::process::{self, check_can_leave, copied_rights};
 use crate::scheduler::{self, Block, clock};
 
 /// Bytes a handle takes in user memory.
@@ -102,7 +103,7 @@ pub(super) fn send(
         } = round;
         let id = handles.get(endpoint, sender)?;
         let message = memory.check(arena, &message)?;
-        let transfers = resolve_transfers(handles, &grants)?;
+        let transfers = resolve_transfers(handles, process::version(arena, caller)?, &grants)?;
         let transfers = transfers.get(..count).ok_or(AxiomError::InvalidArgument)?;
         let peer = arena.get(id).map_err(arena_error)?.as_channel()?.peer();
         check_room(arena, peer, transfers)?;
@@ -115,22 +116,23 @@ pub(super) fn send(
 }
 
 /// The handles a `send` grants, checked against the sender's table: each
-/// must hold `DUPLICATE` and every granted right. Takes no reference.
+/// must hold `DUPLICATE`, `TRANSFER`, and every granted right. Takes no reference.
 fn resolve_transfers(
     handles: &ProcessHandles,
+    version: Version,
     grants: &[Option<Grant>; MAX_HANDLES],
 ) -> Result<[Transfer; MAX_HANDLES], AxiomError> {
     let mut transfers = [Transfer::default(); MAX_HANDLES];
     for (grant, transfer) in grants.iter().flatten().zip(transfers.iter_mut()) {
         let (kind, held, object) = handles.resolve(grant.handle)?;
-        if !held.contains(Rights::DUPLICATE) || !held.contains(grant.rights) {
+        if !held.contains(Rights::DUPLICATE | Rights::TRANSFER | grant.rights) {
             return Err(AxiomError::AccessDenied);
         }
         check_can_leave(kind)?;
         *transfer = Transfer {
             id: object,
             kind,
-            rights: grant.rights,
+            rights: copied_rights(version, held, grant.rights),
         };
     }
 
@@ -205,7 +207,7 @@ fn enqueue(
         .push(bytes, transfers)
         .map_err(|_| AxiomError::Busy)?;
     peer.add_holds(carried);
-    peer.wake();
+    peer.wake(Interest::Message);
 
     for transfer in endpoints(transfers) {
         if let Some(sent) = ipc::endpoint_mut(arena, transfer.id) {
@@ -289,7 +291,7 @@ fn front_or_register(arena: &mut ObjectArena, id: ObjectId) -> Result<Option<Mes
 
     scheduler::prepare_message_wait();
     if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-        endpoint.add_waiter(scheduler::current_slot());
+        endpoint.add_waiter(Interest::Message, scheduler::current_slot());
     }
     Ok(None)
 }
@@ -301,6 +303,7 @@ fn take_front(arena: &mut ObjectArena, id: ObjectId, message: &Message) -> Resul
     if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
         endpoint.queue_mut().pop();
         endpoint.remove_holds(carried);
+        endpoint.wake(Interest::Room);
     }
     for transfer in endpoints(message.handles()) {
         if let Some(moved) = ipc::endpoint_mut(arena, transfer.id) {
@@ -429,8 +432,8 @@ impl WaitSet<'_> {
                 continue;
             };
             match ready {
-                Some(_) => endpoint.remove_waiter(self.slot),
-                None => endpoint.add_waiter(self.slot),
+                Some(_) => endpoint.remove_waiter(Interest::Message, self.slot),
+                None => endpoint.add_waiter(Interest::Message, self.slot),
             }
         }
 
@@ -447,7 +450,7 @@ impl WaitSet<'_> {
                 continue;
             };
             if let Some(endpoint) = ipc::endpoint_mut(arena, id) {
-                endpoint.remove_waiter(self.slot);
+                endpoint.remove_waiter(Interest::Message, self.slot);
             }
         }
     }
@@ -516,5 +519,187 @@ pub(super) fn wait_any(
             deadline
         };
         scheduler::block_current(Block::Message { deadline: wake });
+    }
+}
+
+/// A channel and the condition to check. The queue checked for room belongs
+/// to its peer, while the queue checked for a message belongs to this end.
+#[derive(Clone, Copy)]
+struct Watch {
+    end: ObjectId,
+    peer: ObjectId,
+    interest: Interest,
+}
+
+impl Watch {
+    fn queue(self) -> ObjectId {
+        match self.interest {
+            Interest::Message => self.end,
+            Interest::Room => self.peer,
+        }
+    }
+
+    fn ready(self, arena: &ObjectArena) -> bool {
+        let Some(peer) = ipc::endpoint(arena, self.peer) else {
+            return true;
+        };
+
+        match self.interest {
+            Interest::Message => {
+                ipc::endpoint(arena, self.end).is_some_and(|end| end.has_message())
+            }
+            Interest::Room => !peer.queue().is_full(),
+        }
+    }
+}
+
+/// `channel_wait(entries, count, timeout)`. Input is copied once. Every
+/// pass validates all entries, even when the first entry is ready.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the syscall's register arguments and the caller"
+)]
+pub(super) fn channel_wait(
+    caller: ObjectId,
+    pointer: u64,
+    count: u64,
+    timeout: u64,
+) -> Result<u64, AxiomError> {
+    let deadline = if timeout == FOREVER {
+        FOREVER
+    } else {
+        clock::ticks().saturating_add(timeout)
+    };
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| (1..=MAX_WAIT).contains(count))
+        .ok_or(AxiomError::InvalidArgument)?;
+    let source = UserBuffer::<Read>::new(pointer, (count * WaitEntry::SIZE) as u64)?;
+
+    let mut raw = [0u8; MAX_WAIT * WaitEntry::SIZE];
+    copy_in(
+        caller,
+        Record {
+            source,
+            destination: &mut raw,
+            deadline,
+        },
+        |_| Ok(()),
+    )?;
+
+    let mut entries = [(0, WaitCondition::Receive); MAX_WAIT];
+    let entries = entries
+        .get_mut(..count)
+        .ok_or(AxiomError::InvalidArgument)?;
+    let (records, _) = raw.as_chunks::<{ WaitEntry::SIZE }>();
+    for (slot, record) in entries.iter_mut().zip(records) {
+        let entry = WaitEntry::decode(record);
+        let condition = entry.readiness().ok_or(AxiomError::InvalidArgument)?;
+        *slot = (entry.endpoint, condition);
+    }
+    let mut registrations = ChannelWatches {
+        watches: [None; MAX_WAIT],
+        slot: scheduler::current_slot(),
+        entries,
+        deadline,
+    };
+
+    loop {
+        let ready = with_own_handles(caller, |arena, handles| {
+            registrations.withdraw(arena);
+            registrations.poll(arena, handles)
+        })?;
+        if let Some(index) = ready {
+            return Ok(index as u64);
+        }
+
+        #[cfg(feature = "test-shm")]
+        crate::tests::hooks::after_round();
+        scheduler::block_current(Block::Message { deadline });
+    }
+}
+
+/// Old registrations are tracked by object id so a closed handle cannot
+/// prevent their removal. Nothing in a watch keeps an endpoint alive.
+struct ChannelWatches<'a> {
+    watches: [Option<Watch>; MAX_WAIT],
+    slot: usize,
+    entries: &'a [(u64, WaitCondition)],
+    deadline: u64,
+}
+
+impl ChannelWatches<'_> {
+    /// Avoids waking a slot for a wait that already ended. Killing the
+    /// thread can leave its bits here until a queue wakes and clears them.
+    /// A new thread using the slot rechecks its own conditions on that wake.
+    fn withdraw(&mut self, arena: &mut ObjectArena) {
+        for watch in self.watches.iter_mut().filter_map(Option::take) {
+            if let Some(queue) = ipc::endpoint_mut(arena, watch.queue()) {
+                queue.remove_waiter(watch.interest, self.slot);
+            }
+        }
+    }
+
+    fn poll(
+        &mut self,
+        arena: &mut ObjectArena,
+        handles: &ProcessHandles,
+    ) -> Result<Option<usize>, AxiomError> {
+        let mut watches = [None; MAX_WAIT];
+        let mut unsupported = false;
+        for (&(raw, condition), watch) in self.entries.iter().zip(watches.iter_mut()) {
+            let right = match condition {
+                WaitCondition::Receive => Rights::READ,
+                WaitCondition::Send | WaitCondition::PeerHasNoReader => Rights::WRITE,
+            };
+            let end = handles.get(user_handle(raw)?, Access::new(ObjectKind::Channel, right))?;
+            let endpoint = arena.get(end).map_err(arena_error)?.as_channel()?;
+            let interest = match condition {
+                WaitCondition::Receive => Interest::Message,
+                WaitCondition::Send => Interest::Room,
+                WaitCondition::PeerHasNoReader => {
+                    unsupported = true;
+                    continue;
+                }
+            };
+
+            *watch = Some(Watch {
+                end,
+                peer: endpoint.peer(),
+                interest,
+            });
+        }
+        if unsupported {
+            return Err(AxiomError::Unsupported);
+        }
+
+        self.watches = watches;
+        self.register(arena);
+
+        let ready = self
+            .watches
+            .iter()
+            .position(|watch| watch.is_some_and(|watch| watch.ready(arena)));
+        if ready.is_some() {
+            self.withdraw(arena);
+            return Ok(ready);
+        }
+        if self.deadline != FOREVER && clock::ticks() >= self.deadline {
+            self.withdraw(arena);
+            return Err(AxiomError::TimedOut);
+        }
+
+        Ok(None)
+    }
+
+    fn register(&self, arena: &mut ObjectArena) {
+        // A change after registration sets the wake flag even if the
+        // scheduler has not parked us yet. The check shares this lock.
+        scheduler::prepare_message_wait();
+        for watch in self.watches.iter().flatten() {
+            if let Some(queue) = ipc::endpoint_mut(arena, watch.queue()) {
+                queue.add_waiter(watch.interest, self.slot);
+            }
+        }
     }
 }

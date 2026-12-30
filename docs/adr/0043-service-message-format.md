@@ -98,6 +98,27 @@ only that connection. A kernel query for handle kind and rights belongs
 to the ABI work. [ADR 0046](0046-handles-and-messages.md) defines it, and it
 is not built yet.
 
+### Counting shared memory
+
+Counting protocol 2.1 adds `COUNT_MEMORY`, operation 3. The
+request body is the little-endian `u64` length of the prefix to read,
+from one byte through 1 MiB. The request carries one anonymous memory
+object with `READ`. The service rejects a length outside the object or a
+handle it cannot read. It maps the prefix, rounded up to whole pages,
+with read-only current and maximum permissions. The reply uses the same
+three count fields and correlates with operation 3. A client that needs
+this operation proposes 2.1. The service answers `Unsupported` for
+operation 3 on a connection that proposed 2.0. File-only clients still
+propose 2.0 and send operation 1.
+
+The client keeps the bytes stable until the reply. The service can count
+bytes that change if the client breaks that rule. The mapping uses no
+kernel message payload for the counted bytes. The service unmaps before
+replying and closes its copy of the handle. A client can end its own wait
+or close its endpoint, and the service may finish counting up to the cap.
+It disconnects when the result cannot be sent to a closed peer or full
+reply queue. The service applies no separate processing timeout.
+
 ### Streams
 
 Stream messages have no correlation id and carry no handles. Kind 1 is

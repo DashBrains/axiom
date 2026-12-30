@@ -11,7 +11,7 @@ use user_runtime::abi::fs::NodeKind;
 use user_runtime::abi::process::{self, ExitStatus, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
 use user_runtime::{Out, ServiceConnectError, Start, println};
-use word_count::{Count, Counts, Failure as CountFailure, VERSION};
+use word_count::{Count, Counts, FILE_VERSION, Failure as CountFailure};
 
 user_runtime::main!(run);
 
@@ -28,7 +28,7 @@ fn run(start: &Start) -> u64 {
         return 2;
     };
 
-    let rights = Rights::READ | Rights::DUPLICATE;
+    let rights = Rights::READ | Rights::DUPLICATE | Rights::TRANSFER;
     let file = match user_runtime::open(directory, path, u64::from(rights.bits())) {
         Ok(file) => file,
         Err(error) => {
@@ -123,7 +123,7 @@ fn reject_directory(file: Handle) -> Result<(), Failure> {
 /// Asks the service behind the `services` endpoint; `None` if no service
 /// is behind it.
 fn ask_running_service(services: Handle, file: Handle) -> Result<Option<Counts>, Failure> {
-    let client = match user_runtime::connect_service(services, VERSION, FOREVER) {
+    let client = match user_runtime::connect_service(services, FILE_VERSION, FOREVER) {
         Ok(client) => client,
         Err(ServiceConnectError::Channel(AxiomError::PeerClosed)) => return Ok(None),
         Err(error) => return Err(Failure::Connect(error)),
@@ -147,7 +147,7 @@ fn ask_own_service(directory: Handle, file: Handle) -> Result<Counts, Failure> {
         }
     };
 
-    let connection = user_runtime::connect_service(client, VERSION, FOREVER);
+    let connection = user_runtime::connect_service(client, FILE_VERSION, FOREVER);
     // The private service has no more potential clients.
     user_runtime::close_quietly(client);
     let answer = connection.map_err(Failure::Connect).and_then(|channel| {

@@ -1,5 +1,99 @@
 # Axiom status
 
+## M34 shared memory and IPC readiness
+
+Complete. Memory object handles can travel in old channel messages and at
+spawn. Both calls require `DUPLICATE` and `TRANSFER` on the source. A 1.0
+caller naming `DUPLICATE` preserves `TRANSFER` if the source holds it. A
+current caller names the rights it grants. The receiver can map the same
+frames with a lower maximum permission. A message holds its object reference
+until it is received or the queue is destroyed. The existing rules for
+channel cycles still apply.
+
+The kernel ABI is 1.4. Provisional call 73, `channel_wait`, returns the first
+ready entry in a set of up to eight channels. It checks for a message or
+room to send and treats a closed peer as ready. It uses a relative deadline.
+A client can wait for a cancellation message on a second channel. The
+counting service counted 1 MiB through a read-only mapping. Its file request
+still works.
+
+Changed files and decisions:
+
+- `protocols/kernel-abi/`, `runtime/native/src/lib.rs`, and
+  `kernel/src/syscall/` define and dispatch `channel_wait`. Reader loss as a
+  separate condition returns `Unsupported` on old channels.
+- `kernel/src/ipc/` wakes every reader or writer of a queue when the
+  relevant state changes. The object and process code checks grants and
+  manages references. `sh` and `wc` name `TRANSFER` where their handles
+  must travel.
+- `protocols/word-count/` and `system/utilities/wcd/` add the
+  `COUNT_MEMORY` request and leave file counting available.
+- `kernel/src/tests/` and `tools/test-serial.sh` exercise the transfer,
+  mapping, lifetime, and wait rules. The memory refusal case checks that a
+  memory object without `TRANSFER` stays local. The ABI version case checks
+  1.4 in its log.
+- ADRs 0043 and 0046 record the protocol addition and call number. The
+  architecture, design, invariants, development guide, and README
+  describe the new behavior. No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi -p user-runtime -p word-count -p user-sh -p user-wc -p user-wcd`
+  passed 41 host tests. The executable crates have no host test targets.
+- `cargo clippy --workspace --all-targets -- -D warnings` and the same
+  command with `--features kernel/lint-all-cases,<every kernel test feature>`
+  passed. ARM64 loader and kernel Clippy passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed `shm`,
+  `shm-negative`, `ipc`, `services`, `service`, `mem-objects`,
+  `mem-negative`, `spawn`, `userland`, and `boot` in debug.
+  `tools/test-serial.sh --release shm shm-negative` passed both cases.
+- Ten mutations each failed a guest check and were reverted. They
+  cover grant authority, rights narrowing, both sides of queued memory
+  ownership, registration before readiness, waking both writers, and
+  deadline handling.
+- The interactive smoke test passed on the release image, together with step 3
+  of the memory objects. Full suites run in the pull request's own CI.
+
+Follow-up changes:
+
+- Counting protocol 2.1 adds shared counts. File-only clients still propose
+  2.0, and those connections reject operation 3 with `Unsupported`.
+  `wcd` rotates through ready clients and keeps one address space handle.
+  A temporary mapping is released before the reply. If that unmap fails,
+  `wcd` exits so process teardown releases the mapping.
+- `shm` now checks that a client can get a reply during a stream of 1 MiB
+  requests, that resources return while the service still runs, and that a
+  wrong-kind grant or one without `READ` returns `BadRequest`. It also checks
+  a wake from the eighth wait entry and reuse of a killed waiter's slot.
+- `shm-negative` covers non-transferable object kinds and the readiness
+  call's validation order. `user-copy` checks the deadline on an absent
+  wait entry page and refuses a non-transferable spawn grant before waiting
+  for an absent argument page.
+- W^X applies to each mapping. A program executing from a received object
+  executes what a process with a writable mapping writes to the same frames.
+
+Follow-up checks:
+
+- Hosted CI passed on `d636f04`, before these fixes. The fixes passed
+  42 host tests in `abi` and `word-count`, workspace and all-case Clippy,
+  ARM64 loader and kernel Clippy, formatting, layout, and ShellCheck.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh shm shm-negative user-copy`
+  and `tools/test-serial.sh spawn ipc services service` passed in debug.
+  Both groups passed with `--release` too. The test counts are 34 for
+  `shm`, 60 for `shm-negative`, and 165 for `user-copy`.
+- All 23 follow-up mutations failed the intended guest check and were
+  reverted. The existing `spawn` check caught transfer rights that grew
+  when a 1.0 caller omitted `DUPLICATE`.
+
+Limits. Readiness reserves no queue space or message. The counting client
+must keep the shared bytes stable until the reply. The service maps at most
+1 MiB per request. `netd` still looks at its clients in a fixed order, so a
+client that always has a request ready can delay those after it.
+
+The next milestone, new message operations, has not started.
+
 ## M33 memory objects, step 3
 
 Complete. This finishes the milestone. A ring-3 program can now change the

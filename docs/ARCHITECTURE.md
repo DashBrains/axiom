@@ -74,12 +74,14 @@ and checks everything again. File calls and frame sends do their device work
 outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.3 can create memory objects and map, reserve,
+A program built for ABI version 1.4 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
 The range stays marked until the change is complete, and any other call that touches
-it waits. A memory object cannot leave its process yet.
+it waits. A memory object can be granted in a message or at spawn. Both processes
+can map the same frames. The mapping's maximum permissions derive from the
+receiver's handle.
 
 `address_space_protect` changes the permissions of any mapped range, up to the
 maximum that each mapping was made with. No page is ever writable and executable at
@@ -92,8 +94,11 @@ serializes the CPU.
 The kernel resolves
 opaque handles in the caller's table and checks slot, generation, object
 kind, and rights. Handles are identifiers and never encode kernel pointers.
-Duplication, transfer, and process creation can reduce rights. The object arena
-tracks references and releases resources on last close. Closing one handle
+Duplication, transfer, and process creation can reduce rights. A grant in an
+old message or at spawn requires both `DUPLICATE` and `TRANSFER`. A 1.0 program
+that asks for `DUPLICATE` also grants any `TRANSFER` the source holds. A current
+program names every right. The object arena tracks references and releases
+resources on last close. Closing one handle
 leaves other valid references intact.
 
 A child receives only its listed grants. Its read-only process handle lets
@@ -138,13 +143,20 @@ The sender keeps its own handles. The kernel refuses endpoint transfers that
 could create reference cycles. A send to a full queue returns `Busy`.
 `receive` blocks for a message or peer death. `wait_any` reports readiness
 without consuming data and accepts up to eight endpoints or network device
-handles. The kernel uses relative wait timeouts.
+handles. The provisional `channel_wait` checks up to eight channels for
+messages, queue space, or peer closure. A program can include a receive
+entry on a separate channel to cancel its wait. The kernel uses relative
+wait timeouts. [Handles and messages](adr/0046-handles-and-messages.md)
 
 `protocols/kernel-abi` defines the raw ABI. `runtime/native` wraps it for
 Rust programs. `protocols/network` and `protocols/word-count` define the
-network and counting service protocols. They negotiate version 2.0 with
-HELLO, correlate replies to requests, and share allocation-free encoders
-and decoders from `protocols/wire`. See [ADR 0043](adr/0043-service-message-format.md).
+network and counting service protocols. They negotiate with HELLO,
+correlate replies to requests, and share allocation-free encoders and
+decoders from `protocols/wire`. The network protocol is 2.0. File-only
+counting clients propose 2.0. A counting client that proposes 2.1 can
+send a read-only grant of up to 1 MiB of shared memory in a single request.
+The counting service rotates among ready client channels.
+See [ADR 0043](adr/0043-service-message-format.md).
 Shared ABI and protocol types have an explicit representation where callers
 consume their layouts. They stay independent of private kernel structures.
 User-space services talk over channel protocols and cannot link to privileged

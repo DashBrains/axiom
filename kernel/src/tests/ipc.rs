@@ -33,7 +33,7 @@ use abi::process::ExitStatus;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall};
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
-use word_count::{Count, Counts, Hello, HelloReply, HelloStatus, UNSUPPORTED, VERSION};
+use word_count::{Count, Counts, FILE_VERSION, Hello, HelloReply, HelloStatus, UNSUPPORTED};
 
 use crate::ipc;
 use crate::objects::{self, Object};
@@ -319,7 +319,7 @@ fn service(c: &mut Checks, p: &mut Proxy, handles: Handles) {
         p.close(program).expect("close");
         p.close(service).expect("close");
         let (mine, theirs) = p.channel().expect("client channel");
-        let hello = Hello::new(VERSION);
+        let hello = Hello::new(FILE_VERSION);
         p.send(
             client,
             &hello.encode(),

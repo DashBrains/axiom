@@ -445,6 +445,13 @@ These notes cover the implementation through 0.7.0. The
   `user-copy` also takes the user half of the page table away during each round,
   so a copy through a user address faults. With the hooks, the kernel also panics
   if the pages of a memory object go while the object lock is held.
+- `shm` sends one counted length and a read-only memory grant to the real
+  `wcd` program. The test fills the object through the writer's mapping.
+  It also parks two senders on one full queue and drains one slot, which
+  must wake both before either claims the slot. A hook closes a peer
+  between the readiness check and park to test that the scheduler keeps
+  the wake. `shm-negative` tests a ring-3 store against the receiver's
+  read-only mapping.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live

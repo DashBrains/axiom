@@ -2,10 +2,10 @@
 //! shares (U6, U7).
 //!
 //! The scheduler records the running process here on every switch. Syscalls
-//! run on the thread's own kernel stack and are never preempted (S1);
-//! `read`, `sleep`, `wait`, `receive`, and `wait_any` block, `yield` gives up
-//! the CPU, and every call with a buffer waits for an absent page, each
-//! holding no lock (S2).
+//! run on the thread's own kernel stack and are never preempted (S1).
+//! `read`, `sleep`, `wait`, `receive`, `wait_any`, and `channel_wait` can
+//! block. A call with a buffer can also wait for an absent page. A
+//! thread releases its locks before it waits or gives up the CPU (S2).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -116,6 +116,7 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, Ax
         syscall::ADDRESS_SPACE_UNMAP => memory::unmap(process, arg0, arg1, arg2, arg3),
         syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
         syscall::ADDRESS_SPACE_PROTECT => memory::protect(process, arg0, arg1, arg2, arg3),
+        syscall::CHANNEL_WAIT => ipc::channel_wait(process, arg0, arg1, arg2),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

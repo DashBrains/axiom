@@ -43,10 +43,10 @@ pub(crate) enum Block {
     Until(u64),
     /// Until the user thread in this slot has finished (`wait`).
     Child(usize),
-    /// Until a channel endpoint it waits on gets a message or loses its
-    /// peer (`receive`, `wait_any`), or the tick count reaches
-    /// `deadline` (`u64::MAX`: never). The channel sets the slot's wake
-    /// flag.
+    /// Until a watched queue gets a message, gains room, or loses its
+    /// peer (`receive`, `wait_any`, `channel_wait`), or the tick count
+    /// reaches `deadline` (`u64::MAX` means no deadline). The channel sets
+    /// the slot's wake flag.
     Message { deadline: u64 },
     /// Until the page wait that the thread registered is over
     /// ([`wait_for_page`]).

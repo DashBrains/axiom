@@ -29,6 +29,8 @@ mod block;
     feature = "test-route",
     feature = "test-services",
     feature = "test-spawn",
+    feature = "test-shm",
+    feature = "test-shm-negative",
     feature = "test-tcp",
     feature = "test-user-copy",
     feature = "test-user-negative"
@@ -117,6 +119,10 @@ mod route;
 mod sched;
 #[cfg(feature = "test-services")]
 mod services;
+#[cfg(any(feature = "test-shm", feature = "test-shm-negative"))]
+mod shm;
+#[cfg(feature = "test-shm-negative")]
+mod shm_negative;
 #[cfg(feature = "test-spawn")]
 mod spawn;
 #[cfg(feature = "test-tcp")]
@@ -284,7 +290,9 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-user-copy") as usize
     + cfg!(feature = "test-mem-objects") as usize
     + cfg!(feature = "test-mem-negative") as usize
-    + cfg!(feature = "test-mem-program") as usize;
+    + cfg!(feature = "test-mem-program") as usize
+    + cfg!(feature = "test-shm") as usize
+    + cfg!(feature = "test-shm-negative") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -395,6 +403,10 @@ fn run_selected_case(acpi_root: Option<u64>) {
     mem_negative::run();
     #[cfg(feature = "test-mem-program")]
     mem_program::run();
+    #[cfg(feature = "test-shm")]
+    shm::run();
+    #[cfg(feature = "test-shm-negative")]
+    shm_negative::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]
