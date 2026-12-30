@@ -107,6 +107,7 @@ readonly x86_session_table=(
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
+    'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
     'threads-negative|self|batch|-|fat|-|the thread calls refuse bad arguments, wrong states, and exhausted limits in order'
@@ -1326,8 +1327,8 @@ check_case() {
         fat-write)
             expect_status "$status_success"
             expect_lines '^Axiom: /disk: FAT32, [0-9]+ clusters of 512 bytes, read-write$' 1
-            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 67
-            expect_lines '^test fat-write: 67 checks passed$' 1
+            expect_lines '^(axiom[$>] )*fat-write: .* ok$' 82
+            expect_lines '^test fat-write: 82 checks passed$' 1
             # The one close whose sync met the degraded volume.
             expect_lines '^objects: sync on close failed: Io$' 1
             expect_lines 'KERNEL PANIC' 0
@@ -1420,8 +1421,8 @@ check_case() {
             ;;
         mem-negative)
             expect_status "$status_success"
-            expect_lines '^mem-negative: .* ok$' 165
-            expect_lines '^test mem-negative: 165 checks passed$' 1
+            expect_lines '^mem-negative: .* ok$' 170
+            expect_lines '^test mem-negative: 170 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         mem-program)
@@ -1459,11 +1460,12 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | fault-wait | threads | threads-negative | thread-program | tls | futex)
+        stop | last-close | limits | fault-wait | threads | threads-negative | thread-program | tls | futex)
             local stop_checks=0
             case "$session" in
                 stop) stop_checks=121 ;;
                 last-close) stop_checks=22 ;;
+                limits) stop_checks=33 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=158 ;;
                 threads-negative) stop_checks=61 ;;

@@ -43,13 +43,19 @@ enum Volume {
 pub struct Mounted<A, B> {
     first: A,
     second: Option<(B, NodeId)>,
+    /// How many nodes of `second` may be open at once. The volume itself counts
+    /// them ([`FileSystem::open_count`]), so there is no second count to keep.
+    second_limit: usize,
 }
 
 impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
-    pub const fn new(first: A) -> Self {
+    /// `first` alone. At most `second_limit` nodes of a file system that is
+    /// mounted later can be open at once.
+    pub const fn new(first: A, second_limit: usize) -> Self {
         Self {
             first,
             second: None,
+            second_limit,
         }
     }
 
@@ -101,14 +107,14 @@ impl<A: FileSystem, B: FileSystem> Mounted<A, B> {
     }
 
     /// Takes the second file system out again. Refused (`Busy`) while
-    /// anything still has a node of it pinned (`pins` says how many).
+    /// anything still has a node of it pinned.
     ///
     /// # Errors
     ///
     /// `NotFound` if nothing is mounted, and `Busy` while nodes are pinned.
-    pub fn unmount(&mut self, pins: impl FnOnce(&B) -> usize) -> Result<B, AxiomError> {
+    pub fn unmount(&mut self) -> Result<B, AxiomError> {
         let (second, point) = self.second.take().ok_or(AxiomError::NotFound)?;
-        if pins(&second) != 0 {
+        if second.open_count() != 0 {
             self.second = Some((second, point));
             return Err(AxiomError::Busy);
         }
@@ -159,7 +165,28 @@ impl<A: FileSystem, B: FileSystem> FileSystem for Mounted<A, B> {
     fn open(&mut self, node: NodeId) -> Result<(), AxiomError> {
         match self.volume(node)? {
             Volume::First(node) => self.first.open(node),
-            Volume::Second(node) => self.second_mut()?.open(node),
+            Volume::Second(inner) => {
+                self.check_room(node)?;
+                self.second_mut()?.open(inner)
+            }
+        }
+    }
+
+    fn open_count(&self) -> usize {
+        let second = self.second().map_or(0, B::open_count);
+        self.first.open_count() + second
+    }
+
+    fn check_room(&self, node: NodeId) -> Result<(), AxiomError> {
+        match self.volume(node)? {
+            Volume::First(node) => self.first.check_room(node),
+            Volume::Second(node) => {
+                let second = self.second_ref()?;
+                if second.open_count() >= self.second_limit {
+                    return Err(AxiomError::OutOfMemory);
+                }
+                second.check_room(node)
+            }
         }
     }
 
@@ -295,6 +322,8 @@ mod tests {
         file_size: 4 * BLOCK_SIZE as u64,
         entries_per_directory: 16,
     };
+    /// Nodes of the second volume that can be open.
+    const OPEN: usize = 3;
 
     fn volume_with(file: &str, contents: &[u8]) -> RamFs {
         let mut fs = RamFs::new(LIMITS).unwrap();
@@ -316,7 +345,7 @@ mod tests {
         let mut second = volume_with("remote.txt", b"second");
         let root = second.root();
         mkdir(&mut second, root, b"sub").unwrap();
-        let mut ns = Mounted::new(first);
+        let mut ns = Mounted::new(first, OPEN);
         ns.mount(second, "mnt").unwrap();
         ns
     }
@@ -494,7 +523,7 @@ mod tests {
         mkdir(&mut first, root, b"full").unwrap();
         let full = first.lookup(root, "full").unwrap();
         first.create(full, "inside").unwrap();
-        let mut ns: Mounted<RamFs, RamFs> = Mounted::new(first);
+        let mut ns: Mounted<RamFs, RamFs> = Mounted::new(first, OPEN);
         let second = || RamFs::new(LIMITS).unwrap();
         assert_eq!(ns.mount(second(), "missing"), Err(AxiomError::NotFound));
         assert_eq!(ns.mount(second(), "file"), Err(AxiomError::NotDirectory));
@@ -516,10 +545,10 @@ mod tests {
             OpenOptions::default(),
         )
         .unwrap();
-        assert_eq!(ns.unmount(|b| b.usage().pins).err(), Some(AxiomError::Busy));
+        assert_eq!(ns.unmount().err(), Some(AxiomError::Busy));
         assert!(ns.second().is_some(), "still mounted");
         ns.close(remote);
-        let second = ns.unmount(|b| b.usage().pins).unwrap();
+        let second = ns.unmount().unwrap();
         assert_eq!(second.usage().pins, 0);
         assert_eq!(ns.first().usage().pins, 0, "the mount point is released");
         assert_eq!(
@@ -532,8 +561,58 @@ mod tests {
     }
 
     #[test]
+    fn a_full_second_volume_refuses_before_it_creates() {
+        let mut ns = mounted();
+        let root = ns.root();
+        let create = OpenOptions {
+            create: true,
+            ..OpenOptions::default()
+        };
+        let mut open_at = |path: &str, options| {
+            open(&mut ns, Location::new(root, path.as_bytes()), options).map(|(node, _)| node)
+        };
+
+        // The same file twice, and a directory.
+        let file = open_at("mnt/remote.txt", OpenOptions::default()).unwrap();
+        open_at("mnt/remote.txt", OpenOptions::default()).unwrap();
+        open_at("mnt/sub", OpenOptions::default()).unwrap();
+
+        let full = Err(AxiomError::OutOfMemory);
+        assert_eq!(open_at("mnt/new.txt", create), full);
+        let truncate = OpenOptions {
+            truncate: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(open_at("mnt/remote.txt", truncate), full);
+        assert_eq!(open_at("mnt/sub", OpenOptions::default()), full);
+        assert_eq!(
+            open_at("mnt/missing", OpenOptions::default()),
+            Err(AxiomError::NotFound)
+        );
+        let local: Vec<_> = (0..=OPEN)
+            .map(|_| open_at("local.txt", OpenOptions::default()).unwrap())
+            .collect();
+        let second = ns.second().unwrap();
+        assert_eq!(
+            second.lookup(second.root(), "new.txt").err(),
+            Some(AxiomError::NotFound)
+        );
+        assert_eq!(second.usage().pins, OPEN);
+        assert_eq!(
+            ns.open_count(),
+            OPEN + local.len() + 1,
+            "and the mount point"
+        );
+        assert_eq!(ns.stat(file).unwrap().size, 6, "nothing was truncated");
+
+        ns.close(file);
+        let new = open(&mut ns, Location::new(root, b"mnt/new.txt"), create);
+        assert!(new.is_ok(), "one close makes room for one");
+    }
+
+    #[test]
     fn without_a_mount_the_first_volume_is_unchanged() {
-        let mut ns: Mounted<RamFs, RamFs> = Mounted::new(volume_with("a", b"1"));
+        let mut ns: Mounted<RamFs, RamFs> = Mounted::new(volume_with("a", b"1"), OPEN);
         assert_eq!(read_path(&mut ns, "a").unwrap(), b"1");
         assert!(ns.second().is_none());
         assert_eq!(

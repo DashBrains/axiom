@@ -547,6 +547,10 @@ impl FileSystem for RamFs {
         }
     }
 
+    fn open_count(&self) -> usize {
+        self.usage.pins
+    }
+
     fn stat(&self, node: NodeId) -> Result<Stat, AxiomError> {
         let node = self.node(node)?;
         let size = match &node.body {

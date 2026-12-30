@@ -46,7 +46,7 @@ const EVERYTHING: u32 = 7;
 const ALL_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::EXECUTE);
 const RW: Permissions = Permissions::READ_WRITE;
 /// More handles than a program can have.
-const HANDLES: usize = 32;
+const HANDLES: usize = 300;
 /// More pages than a change makes the CPU forget one by one.
 const LARGE: u64 = 100;
 

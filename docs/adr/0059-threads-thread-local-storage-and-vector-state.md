@@ -321,9 +321,9 @@ At most 32 threads exist in the system and 16 in one process. Created and live t
 those that the reaper has not reached, but not the kernel thread. The stacks of 16 KiB are mapped at
 boot (P6), which takes 512 KiB for all 32. `ThreadSet`, a `u64`, replaces the smaller sets of slots.
 
-A stopped thread takes no slot, but while a handle names it, it takes one of the 128 objects and one
-of the 16 handles. So a program that keeps a handle to each thread reaches the 16 handles first.
-Many small processes, with up to 12 objects each, reach the 128 objects first.
+A stopped thread takes no slot, but while a handle names it, it takes one of the 1,024 objects and
+one of the 256 handles. So a program that keeps a handle to each thread reaches the 256 handles
+first.
 
 The kernel thread waits up to 320 ms for its turn beside 32 busy threads (S3), until the shares of
 ADR 0048 exist.
@@ -373,7 +373,7 @@ size and a header to check, and QEMU's default CPU lacks it.
 Each user slot has a save area of 512 bytes, aligned to 16, in one array beside the scheduler. The
 thread pointer lies next to it. With the padding that is 528 bytes for each slot, and 16.5 KiB for
 the 32 slots. In the thread object it would enlarge
-each of the 128 objects. Preparing a new thread writes the initial state into its area. Saving and
+the record of each thread, which is on the heap. Preparing a new thread writes the initial state into its area. Saving and
 loading follow the table below and are never lazy.
 
 Interrupts are masked from before step 1 until the new thread is back in its own code. Only step 1

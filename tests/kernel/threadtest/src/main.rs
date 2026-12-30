@@ -42,7 +42,9 @@ user_runtime::main!(run);
 
 const PAGE: u64 = user::PAGE_SIZE;
 /// More handles than a program can have.
-const HANDLES: usize = 32;
+const HANDLES: usize = 300;
+/// More ranges than an address space can have.
+const RANGES: usize = 300;
 /// Bytes that a thread of this program has mapped: its stack, and one page for
 /// the 64 bytes at its thread pointer.
 const THREAD_BYTES: u64 = STACK_BYTES + PAGE;
@@ -359,7 +361,7 @@ fn addresses() -> Outcome {
 fn ranges() -> Outcome {
     let before = held()?;
     let space = own_space()?;
-    let mut starts = Vec::with_capacity(HANDLES * HANDLES);
+    let mut starts = Vec::with_capacity(RANGES);
     reserve_all(&space, PAGE, &mut starts);
     let is_full = starts.len() < starts.capacity();
     let last = starts.pop().ok_or("no range at all")?;

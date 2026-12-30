@@ -130,7 +130,7 @@ fn create(c: &mut Checks) {
     c.check("thread_create with a process, or a flag")
         .equals(bad.map(&mut call), [Err(INVALID); 3]);
 
-    // 15 created threads take 15 of the 16 handles.
+    // With the first thread, 15 created ones are all that a process can have.
     let created: Vec<_> = (1..PROCESS_THREADS)
         .map(|_| p.create_thread().expect("thread_create"))
         .collect();

@@ -1,5 +1,7 @@
-//! A bounded, allocation-free, reference-counted object arena.
+//! A bounded, reference-counted object arena.
 //!
+//! - The slots lie on the heap. [`Arena::with_slots`] makes all of them, in
+//!   place, and nothing later allocates or moves them.
 //! - An [`ObjectId`] is a copyable token: a 16-bit slot index and a 16-bit
 //!   generation. Generations start at 1, so the raw value 0 is never valid.
 //! - Every id held anywhere (a handle-table entry, a process's reference to
@@ -10,11 +12,15 @@
 //!   slot's generation is bumped, so every outstanding id to it goes stale.
 //!   A slot whose generation would wrap is retired forever.
 //!
-//! No `unsafe`, no allocation.
+//! No `unsafe`.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::indexing_slicing, clippy::string_slice)]
 
+extern crate alloc;
+
+use alloc::collections::TryReserveError;
+use alloc::vec::Vec;
 use core::fmt;
 
 /// A reference to an arena object. Copyable, never a pointer.
@@ -112,30 +118,40 @@ impl<T> Slot<T> {
     }
 }
 
-/// Up to `N` live objects.
-pub struct Arena<T, const N: usize> {
-    slots: [Slot<T>; N],
+/// Live objects in a fixed number of slots.
+pub struct Arena<T> {
+    /// As many as [`Arena::with_slots`] made. None is added or removed.
+    slots: Vec<Slot<T>>,
 }
 
-impl<T, const N: usize> Default for Arena<T, N> {
+impl<T> Default for Arena<T> {
     fn default() -> Self {
-        Self::new()
+        Self::empty()
     }
 }
 
-impl<T, const N: usize> Arena<T, N> {
-    const VALID_CAPACITY: () = assert!(N > 0 && N <= 1 << 16, "arena capacity must be 1..=65536");
+impl<T> Arena<T> {
+    /// An arena without slots, which is full. It needs no memory.
+    pub const fn empty() -> Self {
+        Self { slots: Vec::new() }
+    }
 
-    pub const fn new() -> Self {
-        let () = Self::VALID_CAPACITY;
-
-        Self {
-            slots: [const {
-                Slot::Free {
-                    generation: FIRST_GENERATION,
-                }
-            }; N],
+    /// An arena with `N` free slots.
+    ///
+    /// # Errors
+    ///
+    /// Without room for them on the heap.
+    pub fn with_slots<const N: usize>() -> Result<Self, TryReserveError> {
+        const {
+            assert!(N > 0 && N <= 1 << 16, "arena capacity must be 1..=65536");
         }
+
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(N)?;
+        slots.resize_with(N, || Slot::Free {
+            generation: FIRST_GENERATION,
+        });
+        Ok(Self { slots })
     }
 
     /// Whether [`Arena::insert`] would find a slot: one that is neither live
@@ -159,8 +175,8 @@ impl<T, const N: usize> Arena<T, N> {
     ///
     /// [`ArenaError::Full`] if every slot is live or retired.
     pub fn insert(&mut self, value: T) -> Result<ObjectId, ArenaError> {
-        // `VALID_CAPACITY` keeps `N` within the 16 index bits, so the zip
-        // never cuts the slots short.
+        // `with_slots` keeps the slots within the 16 index bits, so the zip never
+        // cuts them short.
         for (index, slot) in (0..=u16::MAX).zip(self.slots.iter_mut()) {
             if let Slot::Free { generation } = *slot {
                 *slot = Slot::Live {
@@ -300,9 +316,23 @@ impl<T, const N: usize> Arena<T, N> {
 mod tests {
     use super::*;
 
+    fn arena<const N: usize>() -> Arena<u32> {
+        Arena::with_slots::<N>().unwrap()
+    }
+
+    #[test]
+    fn an_arena_without_slots_is_full() {
+        let mut arena = Arena::empty();
+
+        assert!(!arena.has_free_slot());
+        assert_eq!(arena.insert(7), Err(ArenaError::Full));
+        assert_eq!(arena.get(ObjectId::new(0, 1)), Err(ArenaError::Stale));
+        assert_eq!(arena.live(), 0);
+    }
+
     #[test]
     fn insert_get_and_mutate() {
-        let mut arena = Arena::<u32, 4>::new();
+        let mut arena = arena::<4>();
         let id = arena.insert(7).unwrap();
 
         assert_ne!(id.generation(), 0);
@@ -317,7 +347,7 @@ mod tests {
 
     #[test]
     fn last_release_returns_the_object_and_stales_the_id() {
-        let mut arena = Arena::<u32, 4>::new();
+        let mut arena = arena::<4>();
         let id = arena.insert(7).unwrap();
 
         arena.retain(id).unwrap();
@@ -342,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_reused_slot_does_not_revive_old_ids() {
-        let mut arena = Arena::<u32, 1>::new();
+        let mut arena = arena::<1>();
         let old = arena.insert(1).unwrap();
         arena.release(old).unwrap();
 
@@ -356,7 +386,7 @@ mod tests {
 
     #[test]
     fn invalid_ids_are_stale() {
-        let mut arena = Arena::<u32, 2>::new();
+        let mut arena = arena::<2>();
         arena.insert(1).unwrap();
 
         for id in [
@@ -373,7 +403,7 @@ mod tests {
 
     #[test]
     fn full_arena_rejects_inserts() {
-        let mut arena = Arena::<u32, 2>::new();
+        let mut arena = arena::<2>();
         let first = arena.insert(1).unwrap();
         arena.insert(2).unwrap();
         assert_eq!(arena.insert(3), Err(ArenaError::Full));
@@ -385,7 +415,7 @@ mod tests {
 
     #[test]
     fn has_free_slot_matches_what_insert_can_do() {
-        let mut arena = Arena::<u32, 2>::new();
+        let mut arena = arena::<2>();
         assert!(arena.has_free_slot());
         let first = arena.insert(1).unwrap();
         assert!(arena.has_free_slot());
@@ -397,7 +427,7 @@ mod tests {
 
     #[test]
     fn has_free_slots_counts_no_live_slot() {
-        let mut arena = Arena::<u32, 3>::new();
+        let mut arena = arena::<3>();
         assert!(arena.has_free_slots(3) && !arena.has_free_slots(4));
         let first = arena.insert(1).unwrap();
         arena.insert(2).unwrap();
@@ -409,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_retired_slot_is_not_free() {
-        let mut arena = Arena::<u32, 1>::new();
+        let mut arena = arena::<1>();
         while let Ok(id) = arena.insert(0) {
             arena.release(id).unwrap();
         }
@@ -418,7 +448,7 @@ mod tests {
 
     #[test]
     fn reference_count_cannot_overflow() {
-        let mut arena = Arena::<u32, 1>::new();
+        let mut arena = arena::<1>();
         let id = arena.insert(1).unwrap();
 
         if let Some(Slot::Live { references, .. }) = arena.slots.get_mut(0) {
@@ -430,7 +460,7 @@ mod tests {
 
     #[test]
     fn slot_retires_when_generations_run_out() {
-        let mut arena = Arena::<u32, 1>::new();
+        let mut arena = arena::<1>();
         let mut cycles = 0u32;
         while let Ok(id) = arena.insert(0) {
             arena.release(id).unwrap();
@@ -443,7 +473,7 @@ mod tests {
 
     #[test]
     fn iter_lists_live_objects_with_their_ids() {
-        let mut arena = Arena::<u32, 4>::new();
+        let mut arena = arena::<4>();
         let a = arena.insert(10).unwrap();
         let b = arena.insert(20).unwrap();
         let c = arena.insert(30).unwrap();

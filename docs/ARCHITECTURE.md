@@ -72,7 +72,8 @@ out of order or in an interrupt handler, or held at a switch or at the return to
 kernel uses one CPU. [Several CPUs behind one kernel lock](adr/0062-several-cpus.md) has the
 order and the design for more. [Invariant A6](invariants.md) has the present locks.
 
-The threads of a process share its address space and its handle table. A program
+The threads of a process share its address space and its handle table, which has 256
+slots on the kernel heap. All programs together have 1,024 objects. A program
 creates a thread, starts it with an entry address, a stack, a thread pointer, and two
 arguments, and waits for its end. The program supplies the stack, and its runtime does that
 for threads that run a closure. When the last thread
@@ -155,7 +156,7 @@ only its mapping keeps alive.
 | --- | --- |
 | Growth | 64 KiB, or a quarter of the segments in use if that is more, or what the request needs if that is more. If the kernel refuses that size, the heap gives its empty segments back and asks for exactly the pages that the request needs. |
 | Return | A segment with nothing in use goes back to the kernel at once. The heap keeps one empty segment that is not larger than the next growth, so a program at the edge of a segment does not make calls for each allocation. |
-| Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
+| Limit | 64 segments, so that one program does not take all objects. A heap of large segments never gets there. One that could only get small segments can. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 1,024 objects that all programs share also limit it. |
 | Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
 | Threads | One mutex guards the heap. A contender parks on a private atomic word. |
 | Handles | One, for the address space, from the first segment on. The threads of the runtime use the same one. Growing needs one more for the time of the call. |
@@ -194,7 +195,8 @@ and resolves the path beneath that base, then calls the backend through
 pins its node and holds the offset and append mode shared by duplicated
 handles. Reads and writes on that object need no fresh pathname lookup.
 
-The kernel mounts the data disk's FAT32 volume at `/disk` under its RAM root.
+The kernel mounts the data disk's FAT32 volume at `/disk` under its RAM root. At most 128
+files and directories are open there at once, for all programs together.
 The RAM and FAT32 backends share the node interface. On-disk updates use
 documented write and sync ordering. The kernel mounts an unclean FAT32 volume
 read-only. The VFS and the raw syscall ABI both expose filesystem operations

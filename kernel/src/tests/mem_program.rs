@@ -19,7 +19,11 @@ use alloc::string::String;
 use crate::process::UserReturn;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
+use crate::tests::hooks::Fillers;
 use crate::tests::job_program::{JobProgram, PANICKED, counts_without_spare};
+
+/// Objects that a program can take before it has no range left.
+const OBJECTS_LEFT: usize = mapping_table::MAX_RANGES / 2;
 
 pub(super) fn run() {
     let baseline = counts();
@@ -73,8 +77,13 @@ fn jobs(c: &mut Checks) {
     assert_eq!(memtest.ask("exhaust"), done(), "once more");
     c.check("and keeps none of it")
         .equals(&counts_without_spare(own_pages), &held);
+
+    // One program has fewer ranges than the kernel has objects, so others take
+    // most of the objects first.
+    let others = Fillers::leaving(OBJECTS_LEFT);
     c.check("so does a heap without a free object")
         .equals(memtest.ask("objects"), done());
+    drop(others);
     c.check("and it keeps none either").equals(
         counts_without_spare(own_pages).live_objects,
         held.live_objects,

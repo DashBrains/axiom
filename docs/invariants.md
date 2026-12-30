@@ -405,7 +405,8 @@ cited below.
 ## Handles and objects
 
 - **H1 — Handles are opaque tokens.** An `abi::Handle` is a 32-bit value
-  (bits 0–15 slot index, bits 16–31 generation), never a pointer. The
+  (bits 0–15 slot index, bits 16–31 generation), never a pointer. A table can
+  have up to 65,536 slots in this format. The
   `KernelObject` reference it resolves to never leaves the kernel, and the
   `objects` command prints only counts: no indices, generations, or
   addresses.
@@ -434,8 +435,13 @@ cited below.
   stale at send commit. A delegated handle is valid only in its destination
   table. Checked by the `handle-table` host tests and the `user-negative`,
   `process`, `handles`, `mem-negative`, `shm-negative`, and `msg-negative` cases.
-- **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
-  static array. When it is full, insert and duplicate return `OutOfMemory`.
+- **H5. Bounded, and allocated once.** The kernel table has 64 slots and the
+  table of a process 256. Each is one allocation on the kernel heap, made when the
+  table is made, and never grows. So insert, duplicate, and close allocate
+  nothing. A full table returns `OutOfMemory`. If the heap has no room for the table
+  of a new process, the creation returns `OutOfMemory` and leaves nothing. Only the
+  address of a table moves over a kernel stack, and no kernel stack has an array with
+  one entry for each handle. Checked by the `limits` case.
 - **H6 — Task context only.** The table has no lock of its own and is part of
   `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
   programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
@@ -646,7 +652,9 @@ and `handles` QEMU cases check these rules.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose
-  generation would wrap is retired.
+  generation would wrap is retired. The arena has 1,024 slots in one allocation of
+  104 KiB, made at boot. A full arena returns `OutOfMemory`, and the refused call
+  leaves nothing (`limits`, `mem-negative`).
 - **O3 — Destruction happens outside the lock.** Destroyed objects leave the
   arena under `OBJECTS`, and are finalized after it is released:
   - an address space frees its page tables, and then releases the object of
@@ -658,8 +666,10 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its record of 416
-  bytes lies on the kernel heap, and the last step frees it under the lock (A6).
+  each step ends with at most one release outside the lock (O7). Its record of 248
+  bytes and its handle table of 3 KiB lie on the kernel heap, and the last step frees
+  them under the lock (A6). The record of a thread is there too. It goes with the
+  thread object.
 
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
@@ -702,7 +712,8 @@ and `handles` QEMU cases check these rules.
   off their processes and destroys processes without threads and handles
   (`objects::reaper`).
   - It releases at most one reference in each step. It allocates nothing and
-    needs no free slot of any table.
+    needs no free slot of any table. Its lists are the tables themselves and a link
+    in each process, so it needs no array that grows with them.
   - It looks at the tick between two steps, and lets user threads run after each
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space or of a large memory
@@ -976,7 +987,11 @@ Established in M11 (ADR 0013). The `vfs` host tests and the `fs` and
   exactly as they were, including pins. An `open` that creates or truncates
   finds a free object slot and a free handle slot before it changes the
   volume. Nothing gives up the CPU between that check and the insertion, so
-  the slots are still free. `RamFs::check` verifies the whole structure.
+  the slots are still free. At most 128 files and directories together are open
+  under `/disk`. `vfs::open` finds a place there before it creates or truncates, and
+  returns `OutOfMemory` if there is none. The volume counts its own pins, so the count
+  is that of the open `File` and `Directory` objects. Other volumes have no such limit
+  (`fat-write`). `RamFs::check` verifies the whole structure.
 - **V5 — The file system is task-context only.** `FS` is taken only from
   syscalls, object destruction, the kernel shell, and boot, never from
   interrupt, exception, or panic paths. Code that holds it may take three
@@ -1052,8 +1067,8 @@ randomized model check), `mkfatdisk --check`, and the `fat-write` and
   - Every FAT copy is updated, and FSInfo's counts are marked unknown.
 - **V13 — Open nodes on the disk are not removed or moved.** `unlink`,
   `rmdir`, and `rename` (as source or target) of a pinned node on `/disk`
-  are `Busy`. At most 128 distinct nodes can be open on the volume; opening
-  another is `Busy` too. Directories stay a tree (V6): a directory is never moved
+  are `Busy`. The table of the volume has room for 128 distinct open nodes, which
+  is never less than V4 allows. Directories stay a tree (V6): a directory is never moved
   beneath itself, and `..` follows a move.
 - **V14 — Failures are refusals, never guesses.**
   - Space is checked before the first change, so `NoSpace` changes

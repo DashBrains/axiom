@@ -7,6 +7,8 @@
 //!   truncate down and up; mkdir and rmdir; unlink; rename within and
 //!   across directories, replacing a file.
 //! - **Open files:** an open file cannot be unlinked or renamed (`Busy`).
+//! - **Open at once:** 128 files and directories, of all programs together. An
+//!   `open` of one more fails before it creates or truncates anything.
 //! - **Durability:** the last close of a written file, every namespace
 //!   change, and `sync` leave the volume clean; a remount (what a reboot
 //!   does to the volume) reads everything back from the device.
@@ -45,6 +47,8 @@ use super::low_byte;
 
 const READ: u64 = Rights::READ.bits() as u64;
 const WRITE: u64 = Rights::WRITE.bits() as u64;
+/// An open file can be copied and granted.
+const COPY: u64 = Rights::DUPLICATE.bits() as u64;
 /// Bytes per write or read syscall in bulk transfers.
 const CHUNK: usize = 1000;
 
@@ -130,6 +134,7 @@ pub(super) fn run() {
     directories_and_renames(&mut c, &mut p, root);
     rename_into_growing_directory(&mut c, &mut p, root);
     open_files(&mut c, &mut p, root);
+    open_at_once(&mut c, &mut p, root);
     disk_full(&mut c, &mut p, root);
     truncation(&mut c, &mut p, root);
 
@@ -344,6 +349,142 @@ fn open_files(c: &mut Checks, p: &mut Proxy, root: Handle) {
         read_all(p, root, "disk/notes/hello.txt"),
         Ok(b"hello\n".to_vec()),
     );
+}
+
+/// Files and directories that can be open under `/disk`, which the limit counts
+/// together.
+const OPEN_FILES: usize = 100;
+const OPEN_DIRECTORIES: usize = 28;
+
+fn open_on_disk() -> usize {
+    filesystem::disk_usage().expect("mounted").pins
+}
+
+/// Opens `path` `count` times.
+fn open_often(
+    p: &mut Proxy,
+    (root, path, flags): (Handle, &str, u64),
+    count: usize,
+) -> Vec<Handle> {
+    (0..count)
+        .map(|_| p.open(root, path, flags).expect("an open below the limit"))
+        .collect()
+}
+
+fn open_at_once(c: &mut Checks, p: &mut Proxy, root: Handle) {
+    let full = Err(AxiomError::OutOfMemory);
+    let hello = "disk/notes/hello.txt";
+    let new = "disk/notes/new.txt";
+    let kept = (free(), names(p, root, "disk/notes"));
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut other, handles) = Proxy::new(&[(boot.root, Rights::READ | Rights::WRITE)]);
+    let other_root = handles[0];
+
+    // Neither program reaches the limit alone, and neither do the files or the
+    // directories.
+    let files = open_often(p, (root, hello, READ | COPY), OPEN_FILES - 1);
+    open_often(&mut other, (other_root, hello, READ | WRITE), 1);
+    let notes = open_often(p, (root, "disk/notes", READ | DIRECTORY), 1)[0];
+    open_often(
+        &mut other,
+        (other_root, "disk", READ | DIRECTORY),
+        OPEN_DIRECTORIES - 1,
+    );
+    c.check("100 files and 28 directories are open under /disk")
+        .equals(open_on_disk(), 128);
+
+    c.check("an open that would create one more is refused")
+        .equals(p.open(root, new, CREATE | READ | WRITE).map(|_| ()), full);
+    let listed = p.list(notes).expect("list");
+    c.check("and there is no new file").equals(
+        (free(), listed.into_iter().map(|(name, _)| name).collect()),
+        kept.clone(),
+    );
+    c.check("a refused open truncates nothing either").equals(
+        (
+            create(p, root, hello).map(|_| ()),
+            p.stat(files[0]).map(|stat| stat.size),
+        ),
+        (full, Ok(6)),
+    );
+    c.check("one more file or directory is refused to every program")
+        .equals(
+            [
+                p.open(root, hello, READ).map(|_| ()),
+                p.open(root, "disk", READ | DIRECTORY).map(|_| ()),
+                other.open(other_root, hello, READ).map(|_| ()),
+            ],
+            [full; 3],
+        );
+    c.check("a refusal changes no count and does not mark the volume")
+        .equals((open_on_disk(), consistent()), (128, true));
+
+    let hello_program = p.open(root, "bin/hello", READ);
+    c.check("a file elsewhere still opens")
+        .equals(hello_program.is_ok(), true);
+    c.check("and is created")
+        .equals(create(p, root, "elsewhere").map(|_| ()), Ok(()));
+    c.check("a new directory under /disk is not an open one")
+        .equals(
+            (p.mkdir(root, "disk/dir"), p.rmdir(root, "disk/dir")),
+            (Ok(()), Ok(())),
+        );
+
+    copies_count_once(c, p, (root, files[0], hello_program.expect("bin/hello")));
+
+    let before = open_on_disk();
+    drop(other);
+    c.check("the end of a program gives its places back")
+        .equals(before - open_on_disk(), OPEN_DIRECTORIES);
+    let created = create(p, root, new);
+    c.check("and then a file is created").equals(
+        created.map(|_| names(p, root, "disk/notes").len()),
+        Ok(kept.1.len() + 1),
+    );
+
+    for file in files.into_iter().skip(1).chain([notes]).chain(created) {
+        p.close(file).expect("close");
+    }
+    p.unlink(root, new).expect("unlink");
+    p.unlink(root, "elsewhere").expect("unlink");
+    c.check("nothing is open and nothing is new").equals(
+        (open_on_disk(), free(), names(p, root, "disk/notes")),
+        (0, kept.0, kept.1),
+    );
+}
+
+/// The limit is reached, and `file` is one of the open ones. Its copies share its
+/// place, which is free once the last of them is closed.
+fn copies_count_once(
+    c: &mut Checks,
+    p: &mut Proxy,
+    (root, file, program): (Handle, Handle, Handle),
+) {
+    let full = Err(AxiomError::OutOfMemory);
+    let hello = "disk/notes/hello.txt";
+
+    let copy = p.duplicate(file, Rights::READ);
+    let child = p.spawn(program, &[(file, Rights::READ)], b"");
+    c.check("a copy and a grant of an open file need no place")
+        .equals(
+            (copy.is_ok(), child.is_ok(), open_on_disk()),
+            (true, true, 128),
+        );
+    let child = child.expect("spawn");
+    p.wait(child).expect("wait");
+    p.close(child).expect("close");
+    p.close(program).expect("close");
+
+    p.close(file).expect("close");
+    c.check("a copy that stays keeps the place")
+        .equals(p.open(root, hello, READ).map(|_| ()), full);
+    p.close(copy.expect("duplicate")).expect("close");
+    let last = p.open(root, hello, READ);
+    c.check("the last close gives one place back").equals(
+        (last.is_ok(), p.open(root, hello, READ).map(|_| ())),
+        (true, full),
+    );
+    p.close(last.expect("open")).expect("close");
 }
 
 /// A file being filled with a pattern that depends on the position.

@@ -334,7 +334,7 @@ the last offset if that service ends.
 | Stable call numbers, as today | They turn registers and trap instructions into a contract on each architecture. |
 | A table of function pointers instead of ELF symbols | Smaller to read for a static program, but a dynamic linker would need a second contract. |
 | A program maps the library through a handle | A second mapping would need its own refusals, and a loader could supply the wrong file. |
-| 32-bit handles for good | A slot is retired after 65,535 uses. With today's 16 slots a process can receive 1,048,560 handles in its life, and then every receive fails. Larger tables only delay that. |
+| 32-bit handles for good | A slot is retired after 65,535 uses. With today's 256 slots a process can receive 16,776,960 handles in its life, and then every receive fails. Larger tables only delay that. |
 | A size field at the front of each record | Lets one record grow, but every call must then handle each size it ever had. |
 | Accept any 1.n program with a lower minor | Provisional calls would become promises before they are tested. |
 | Compatibility shims after the break | They would keep the file and network paths in the kernel. |

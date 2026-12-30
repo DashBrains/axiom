@@ -25,7 +25,7 @@ use abi::version::{self, Version};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use elf_check::LoadPlan;
 use handle_table::{Access, HandleTable};
-use object_arena::{Arena, ObjectId};
+use object_arena::ObjectId;
 
 use crate::arch::user::{UserEntry, UserFault};
 #[cfg(feature = "qemu-test")]
@@ -34,8 +34,8 @@ use crate::ipc::calls::allocate_one;
 use crate::objects::address_space::{self, AddressSpace, Fault};
 use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
-    self, Delegation, HandleRef, Object, PROCESS_THREADS, Process, ProcessState, Thread,
-    ThreadLife, arena_error, drop_reference,
+    self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
+    ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, drop_reference,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
@@ -69,11 +69,6 @@ const KERNEL_PROCESS_RIGHTS: Rights = PROCESS_RIGHTS.union(Rights::ADMIN);
 /// Rights on a kernel handle to a process's thread.
 #[cfg(feature = "qemu-test")]
 const THREAD_RIGHTS: Rights = Rights::READ;
-
-/// The object arena, as every process operation borrows it.
-type ObjectArena = Arena<Object, { objects::OBJECT_CAPACITY }>;
-/// A process's own handle table.
-type ProcessHandles = HandleTable<ObjectId, { objects::PROCESS_HANDLES }>;
 
 /// What to load into a new process.
 #[derive(Clone, Copy)]
@@ -253,6 +248,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
     let image = ValidatedImage::new(image)?;
     let process_label = new_label().map_err(LoadError::Map)?;
     let thread_label = new_label().map_err(LoadError::Map)?;
+    let mut handles = HandleTable::with_slots::<PROCESS_HANDLES>().map_err(LoadError::Map)?;
 
     let slot = usermode::allocate_kernel_stack()?;
     let mut partial = Partial {
@@ -274,7 +270,6 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             undo: &mut undo,
         };
 
-        let mut handles = ProcessHandles::new();
         // Four granted handles, then the program's argument bytes and their
         // length.
         let mut registers = [0, 0, 0, 0, args_address, args.len() as u64];
@@ -283,7 +278,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             *register = u64::from(handle.to_raw());
         }
 
-        let thread = registration.insert(Object::Thread(Thread {
+        let thread = allocate_one(Thread {
             process: ObjectId::from_raw(0),
             first_entry: Some(UserEntry {
                 instruction_pointer: entry,
@@ -297,7 +292,8 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             waiters: ThreadSet::EMPTY,
             call: None,
             word: None,
-        }))?;
+        })?;
+        let thread = registration.insert(Object::Thread(thread))?;
         let mut threads = [None; PROCESS_THREADS];
         if let Some(first) = threads.first_mut() {
             *first = Some(thread);
@@ -368,7 +364,7 @@ impl Undo {
 /// lock. Each reference taken is recorded in `undo`.
 struct Registration<'a> {
     arena: &'a mut ObjectArena,
-    kernel: &'a mut HandleTable<ObjectId, { objects::CAPACITY }>,
+    kernel: &'a mut HandleTable<ObjectId>,
     source: GrantSource,
     undo: &'a mut Undo,
 }
@@ -424,7 +420,8 @@ impl Registration<'_> {
 
 /// Runs `f` with the arena and the handle table of the process `id`, which
 /// is taken out of the arena while `f` runs so `f` can borrow the arena for
-/// new references, and put back afterwards.
+/// new references, and put back afterwards. Its slots stay on the heap, so only
+/// the table's 24 bytes move.
 ///
 /// It must not nest for one process. The inner call would see an empty table, and
 /// the outer one would put its own table over what the inner one stored.
@@ -486,8 +483,8 @@ pub(crate) fn address_space_id(arena: &ObjectArena, id: ObjectId) -> Result<Obje
 ///
 /// # Errors
 ///
-/// `OutOfMemory` if the process has all the threads it can have, or if no thread
-/// slot or object is free.
+/// `OutOfMemory` if the process has all the threads it can have, if no thread
+/// slot or object is free, or if the heap has no room for the thread.
 pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<ObjectId, AxiomError> {
     let place = process_ref(arena, id)?
         .threads
@@ -497,7 +494,7 @@ pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<Obj
 
     let slot = usermode::allocate_kernel_stack()?;
     let inserted = new_label().and_then(|label| {
-        let thread = Object::Thread(Thread {
+        let thread = allocate_one(Thread {
             process: id,
             first_entry: None,
             slot,
@@ -506,8 +503,8 @@ pub(crate) fn create_thread(arena: &mut ObjectArena, id: ObjectId) -> Result<Obj
             waiters: ThreadSet::EMPTY,
             call: None,
             word: None,
-        });
-        arena.insert(thread).map_err(arena_error)
+        })?;
+        arena.insert(Object::Thread(thread)).map_err(arena_error)
     });
     let thread = inserted.inspect_err(|_| usermode::free_kernel_stack(slot))?;
 
@@ -996,11 +993,7 @@ pub(crate) fn close_quietly(handle: Handle) {
 fn with_process<R>(
     process: Handle,
     rights: Rights,
-    f: impl FnOnce(
-        &mut ObjectArena,
-        &mut HandleTable<ObjectId, { objects::CAPACITY }>,
-        ObjectId,
-    ) -> Result<R, AxiomError>,
+    f: impl FnOnce(&mut ObjectArena, &mut HandleTable<ObjectId>, ObjectId) -> Result<R, AxiomError>,
 ) -> Result<R, AxiomError> {
     objects::with_objects(|arena, kernel| {
         let id = kernel.get(process, Access::new(ObjectKind::Process, rights))?;

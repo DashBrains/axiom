@@ -1,5 +1,89 @@
 # Axiom status
 
+## M37 waits and clocks, step 4
+
+Complete. A process can hold 256 handles instead of 16, and the kernel has 1,024 objects instead of
+128. At most 128 files and directories together are open under `/disk`. An `open` of one more returns
+`OutOfMemory` before it creates or truncates anything. No call was added.
+
+The handle table of a process is on the kernel heap and takes 3 KiB. If the heap has no room for it, the
+creation of the process returns `OutOfMemory` and leaves nothing. The table of the objects is on the
+heap too. It takes 104 KiB and nothing in the image. The end of a process keeps its order. It walks the
+table itself instead of an array on the kernel stack.
+
+Changed files:
+
+- `kernel/handle-table/` and `kernel/object-arena/` keep their slots in one allocation that is made
+  once. `handle-table` has a walk that goes on from a slot.
+- `kernel/src/objects/mod.rs` has the two limits and makes the object table at boot.
+  `kernel/src/process/mod.rs` makes the table of a process first. The record of a thread has its own
+  allocation, which `kernel/src/objects/wait.rs` and `kernel/src/syscall/` follow.
+- `kernel/src/objects/reaper.rs` keeps the place of its walk instead of a list of channel ends.
+- `kernel/src/ipc/mod.rs` checks at compile time that its counts fit the new limits.
+- `system/filesystem/vfs/`, `system/filesystem/fat32/`, and `kernel/src/filesystem/mod.rs` have the
+  limit under `/disk`.
+- `kernel/src/tests/limits.rs` is new. `fat_write.rs`, `mem_negative.rs`, `mem_program.rs`, and
+  `hooks.rs` there, `tests/kernel/`, and `tools/test-serial.sh` have the checks of the new limits.
+- `runtime/native/` names the new limits in its documentation.
+- ADR 0044, ADR 0046, ADR 0048, ADR 0059, ADR 0061, the invariants, the architecture, the development
+  guide, and the README follow the change.
+
+Decisions:
+
+- The ABI version stays 1.11. No call, record, number, or error has changed, and no interface states
+  the old limits. A higher version would only refuse programs that still work.
+- The volume at `/disk` counts its own open nodes, and the mount point compares that count with the
+  limit. A second counter could differ from it. Every kind of volume has to give the count, so the
+  limit also holds for the next one that is mounted there.
+- The record of a thread moved out of the object table, because it set the size of every entry. An
+  entry has 104 bytes instead of 184.
+- No dependency was added.
+
+Measurements:
+
+- The release kernel has 988,712 bytes. It had 1,008,840 before.
+- With 992 ends of new channels, all with full queues, 2,689,376 bytes of the 4 MiB heap are in use.
+  The files of the RAM root are 1,060,864 of them. With as many ends of old channels it is 2,435,424
+  bytes. After boot it is 1,208,704.
+- The deepest measured call is `spawn` with 11,528 bytes of kernel stack in debug. The development
+  guide has the other calls.
+
+Changed expectations:
+
+- `fat-write` has 82 checks (67 before) and `mem-negative` 170 (165). The new case `limits` has 33.
+- One program cannot fill the object table any more. `mem-negative` uses several programs, and
+  `mem-program` takes most of the objects before `memtest` takes the rest.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p vfs -p handle-table -p object-arena -p fat32` passed 104 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the kernel with each of 25 test features
+  alone, for the programs on their own target, for the UEFI loader, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `limits`, `fat-write`, `mem-negative`, `mem-program`, `mem-objects`,
+  `shm`, `shm-negative`, `ipc`, `msg`, `msg-negative`, `msg-call`, `stop`, `last-close`, `fault-wait`,
+  `threads`, `threads-negative`, `thread-program`, `tls`, `futex`, `services`, `netd`, `shell`,
+  `spawn`, `process`, `handles`, `sched`, `fs`, `fs-negative`, `fat`, `user-copy`, `udev-reset`, and
+  `udev-negative`. `fat-write`, `stop`, `mem-negative`, and `limits` passed in release.
+- 16 mistakes, each made alone in a copy, all failed a case. Among them are a limit for files
+  alone, a check after the file was created, an object that a refusal leaves behind, and an end that
+  withdraws the rights of only some channel ends in its first hold.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- The end of a process still withdraws all rights of its channel ends in one hold, now for up to 256
+  handles, and wakes the threads that wait at them.
+- The searches for a free object look at up to 1,024 entries in a hold.
+- The heap has no part set aside for one kind of object. Programs that use the budgets for messages,
+  RAM files, and page lists at once can fill it. Then calls return `OutOfMemory`.
+- The case for ext4 does not exist yet, because the kernel does not mount that file system.
+
+Step 6, the wait sets, has not started. It also needs the end of a process in several holds.
+
 ## M37 waits and clocks, step 5
 
 Complete. `object_wait(handle, conditions, deadline)` waits for conditions of one object and returns
@@ -72,7 +156,7 @@ Limits:
 - `wait_any` is unchanged, and the network device has no condition here.
 - The call was not run on several CPUs or on hardware.
 
-Step 4, which raises the limits of handles and objects, is not built. This step does not need it.
+Step 4, which raises the limits of handles and objects, came after this step, which does not need it.
 Step 6, the wait sets, needs both and has not started.
 
 ## M37 waits and clocks, step 3

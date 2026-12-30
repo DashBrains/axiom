@@ -170,6 +170,7 @@ pub(super) fn resources() -> (Counts, usize) {
 }
 
 #[cfg(any(
+    feature = "test-limits",
     feature = "test-msg",
     feature = "test-msg-call",
     feature = "test-services"

@@ -1166,6 +1166,10 @@ impl<D: Disk> FileSystem for Fat32<D> {
         }
     }
 
+    fn open_count(&self) -> usize {
+        self.usage().pins
+    }
+
     fn stat(&self, node: NodeId) -> Result<Stat, AxiomError> {
         let raw = node.to_raw();
         let (kind, size) = if raw == ROOT {
