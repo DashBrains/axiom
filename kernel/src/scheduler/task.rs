@@ -140,6 +140,7 @@ fn idle() {
     }
     if scheduler::run_user_threads() {
         arch::enable_interrupts();
+        scheduler::clean_faulted_channels();
         return;
     }
     arch::enable_interrupts_and_wait();

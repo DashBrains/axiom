@@ -19,17 +19,18 @@
 //!   the peer's queue. Enqueue, dequeue, and endpoint destruction wake the
 //!   affected slots under `OBJECTS`.
 //! - **Bounds:** at most [`QUEUE_MESSAGES`] messages of [`MAX_BYTES`]
-//!   bytes and [`MAX_HANDLES`] handles per endpoint, allocated when the
-//!   pair is created, so no send or receive allocates.
+//!   bytes and [`MAX_HANDLES`] handles per old endpoint. New endpoints
+//!   reserve queue slots at creation, and sends allocate the message bytes.
 
-use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, QUEUE_MESSAGES};
+use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
+use alloc::{collections::VecDeque, vec::Vec};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
 use object_arena::{Arena, ObjectId};
 
 use crate::objects::{
-    self, OBJECT_CAPACITY, Object, PROCESS_HANDLES, arena_error, drop_reference, undo_insert,
+    self, HandleRef, OBJECT_CAPACITY, Object, ObjectArena, arena_error, drop_reference, undo_insert,
 };
 use crate::process::usermode::KERNEL_STACK_SLOTS;
 use crate::scheduler;
@@ -56,9 +57,69 @@ impl Default for Transfer {
 pub(crate) type MessageQueue = Queue<Transfer, MAX_BYTES, MAX_HANDLES>;
 pub(crate) type Message = message_queue::Message<Transfer, MAX_BYTES, MAX_HANDLES>;
 
-// A destroyed endpoint hands every queued handle to the release chain, which
-// takes at most `PROCESS_HANDLES + 2` children per object.
-const _: () = assert!(QUEUE_MESSAGES * MAX_HANDLES <= PROCESS_HANDLES + 2);
+/// A full queue can hold 4 × 8 = 32 handle references.
+pub(crate) const QUEUE_REFERENCES: usize = QUEUE_MESSAGES * MESSAGE_HANDLES;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub bytes: u32,
+    pub handles: u32,
+}
+
+pub(crate) struct NativeMessage {
+    pub bytes: Vec<u8>,
+    pub transfers: [Transfer; MESSAGE_HANDLES],
+    pub count: usize,
+    pub sender_label: u64,
+}
+
+impl NativeMessage {
+    pub(crate) fn handles(&self) -> &[Transfer] {
+        self.transfers.get(..self.count).unwrap_or_default()
+    }
+}
+
+impl Transfer {
+    pub(crate) const fn reference(self) -> HandleRef {
+        HandleRef::new(self.id, self.rights)
+    }
+}
+
+pub(crate) type NativeQueue = VecDeque<NativeMessage>;
+
+struct NativeEnd {
+    limits: Limits,
+    reader: bool,
+    writers: u32,
+    queue: NativeQueue,
+}
+
+enum Messages {
+    Legacy(MessageQueue),
+    Native(NativeEnd),
+}
+
+impl Messages {
+    fn new(limits: Option<Limits>) -> Result<Self, AxiomError> {
+        let Some(limits) = limits else {
+            return MessageQueue::new(QUEUE_MESSAGES)
+                .map(Self::Legacy)
+                .map_err(|_| AxiomError::OutOfMemory);
+        };
+
+        let mut queue = VecDeque::new();
+        queue
+            .try_reserve_exact(QUEUE_MESSAGES)
+            .map_err(|_| AxiomError::OutOfMemory)?;
+        Ok(Self::Native(NativeEnd {
+            limits,
+            reader: true,
+            writers: 1,
+            queue,
+        }))
+    }
+}
+
 // Waiters are a bit mask of user thread slots.
 const _: () = assert!(KERNEL_STACK_SLOTS <= u16::BITS as usize);
 
@@ -67,6 +128,7 @@ const _: () = assert!(KERNEL_STACK_SLOTS <= u16::BITS as usize);
 pub(crate) enum Interest {
     Message,
     Room,
+    ReaderLoss,
 }
 
 /// One end of a channel.
@@ -74,9 +136,10 @@ pub(crate) struct Endpoint {
     /// The other end; stale once it is destroyed.
     peer: ObjectId,
     /// Messages sent to this end, oldest first.
-    queue: MessageQueue,
-    readers: u16,
-    writers: u16,
+    messages: Messages,
+    message_waiters: u16,
+    room_waiters: u16,
+    reader_loss_waiters: u16,
     /// Endpoints carried by the messages in `queue`.
     holds: u16,
     /// Queued messages (anywhere) that carry this endpoint.
@@ -84,12 +147,13 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(peer: ObjectId, queue: MessageQueue) -> Self {
+    fn new(peer: ObjectId, messages: Messages) -> Self {
         Self {
             peer,
-            queue,
-            readers: 0,
-            writers: 0,
+            messages,
+            message_waiters: 0,
+            room_waiters: 0,
+            reader_loss_waiters: 0,
             holds: 0,
             queued_in: 0,
         }
@@ -99,18 +163,71 @@ impl Endpoint {
         self.peer
     }
 
-    pub(crate) fn queue(&self) -> &MessageQueue {
-        &self.queue
+    pub(crate) const fn is_native(&self) -> bool {
+        matches!(self.messages, Messages::Native(_))
     }
 
-    pub(crate) fn queue_mut(&mut self) -> &mut MessageQueue {
-        &mut self.queue
+    pub(crate) fn queue(&self) -> Result<&MessageQueue, AxiomError> {
+        match &self.messages {
+            Messages::Legacy(queue) => Ok(queue),
+            Messages::Native(_) => Err(AxiomError::Unsupported),
+        }
+    }
+
+    pub(crate) fn queue_mut(&mut self) -> Result<&mut MessageQueue, AxiomError> {
+        match &mut self.messages {
+            Messages::Legacy(queue) => Ok(queue),
+            Messages::Native(_) => Err(AxiomError::Unsupported),
+        }
+    }
+
+    pub(crate) fn native_queue(&self) -> Result<&NativeQueue, AxiomError> {
+        match &self.messages {
+            Messages::Native(end) => Ok(&end.queue),
+            Messages::Legacy(_) => Err(AxiomError::Unsupported),
+        }
+    }
+
+    pub(crate) fn native_queue_mut(&mut self) -> Result<&mut NativeQueue, AxiomError> {
+        match &mut self.messages {
+            Messages::Native(end) => Ok(&mut end.queue),
+            Messages::Legacy(_) => Err(AxiomError::Unsupported),
+        }
+    }
+
+    pub(crate) const fn limits(&self) -> Option<Limits> {
+        match &self.messages {
+            Messages::Native(end) => Some(end.limits),
+            Messages::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) const fn has_reader(&self) -> bool {
+        match &self.messages {
+            Messages::Legacy(_) => true,
+            Messages::Native(end) => end.reader,
+        }
+    }
+
+    pub(crate) const fn has_writer(&self) -> bool {
+        match &self.messages {
+            Messages::Legacy(_) => true,
+            Messages::Native(end) => end.writers != 0,
+        }
+    }
+
+    pub(crate) fn has_room(&self) -> bool {
+        match &self.messages {
+            Messages::Legacy(queue) => !queue.is_full(),
+            Messages::Native(end) => !end.reader || end.queue.len() < QUEUE_MESSAGES,
+        }
     }
 
     fn waiters(&mut self, interest: Interest) -> &mut u16 {
         match interest {
-            Interest::Message => &mut self.readers,
-            Interest::Room => &mut self.writers,
+            Interest::Message => &mut self.message_waiters,
+            Interest::Room => &mut self.room_waiters,
+            Interest::ReaderLoss => &mut self.reader_loss_waiters,
         }
     }
 
@@ -131,7 +248,10 @@ impl Endpoint {
     /// Whether a wait on this end would return now: a message is queued, or
     /// the peer is gone (which the caller checks).
     pub(crate) fn has_message(&self) -> bool {
-        !self.queue.is_empty()
+        match &self.messages {
+            Messages::Legacy(queue) => !queue.is_empty(),
+            Messages::Native(end) => !end.queue.is_empty(),
+        }
     }
 
     pub(crate) const fn holds(&self) -> u16 {
@@ -181,17 +301,89 @@ pub(crate) fn endpoint_mut(
     arena.get_mut(id).ok()?.as_channel_mut().ok()
 }
 
+/// Whether the peer can still send a message.
+pub(crate) fn peer_has_writer(arena: &ObjectArena, end: &Endpoint) -> bool {
+    endpoint(arena, end.peer()).is_some_and(Endpoint::has_writer)
+}
+
+/// Copying an endpoint can never make a second reader.
+pub(crate) fn check_copy(
+    arena: &ObjectArena,
+    id: ObjectId,
+    rights: Rights,
+) -> Result<(), AxiomError> {
+    if rights.contains(Rights::READ) && endpoint(arena, id).is_some_and(Endpoint::is_native) {
+        return Err(AxiomError::AccessDenied);
+    }
+
+    Ok(())
+}
+
+/// Accounts for a new writer after its reference and table or queue slot exist.
+pub(crate) fn add_copy(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+    if rights.contains(Rights::WRITE)
+        && let Some(endpoint) = endpoint_mut(arena, id)
+        && let Messages::Native(end) = &mut endpoint.messages
+    {
+        end.writers += 1;
+    }
+}
+
+/// Withdraws rights lost by closing or narrowing a handle. A lost reader
+/// detaches its queue, even with writers still alive. The former queue owns
+/// up to 32 references for release outside this hold.
+pub(crate) fn remove_rights(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    rights: Rights,
+) -> Option<NativeQueue> {
+    let endpoint = endpoint_mut(arena, id)?;
+    let Messages::Native(end) = &mut endpoint.messages else {
+        return None;
+    };
+
+    let mut lost_writer = false;
+    if rights.contains(Rights::WRITE) {
+        end.writers -= 1;
+        lost_writer = end.writers == 0;
+    }
+    let dropped = if rights.contains(Rights::READ) {
+        end.reader = false;
+        let dropped = core::mem::take(&mut end.queue);
+        endpoint.holds = 0;
+        endpoint.wake(Interest::Room);
+        endpoint.wake(Interest::ReaderLoss);
+        Some(dropped)
+    } else {
+        None
+    };
+
+    let peer = endpoint.peer;
+    if lost_writer && let Some(peer) = endpoint_mut(arena, peer) {
+        peer.wake(Interest::Message);
+    }
+    if let Some(queue) = &dropped {
+        for transfer in queue.iter().flat_map(NativeMessage::handles) {
+            if let Some(carried) = endpoint_mut(arena, transfer.id) {
+                carried.leave_queue();
+            }
+        }
+    }
+
+    dropped
+}
+
 /// Creates a connected pair in `arena`, one reference each. Fails with
 /// nothing created.
-pub(crate) fn create_pair(
+fn create_pair(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
+    limits: Option<Limits>,
 ) -> Result<(ObjectId, ObjectId), AxiomError> {
     // The queues own heap memory, so they are made only if both ends fit.
     if !arena.has_free_slots(2) {
         return Err(AxiomError::OutOfMemory);
     }
-    let queue = || MessageQueue::new(QUEUE_MESSAGES).map_err(|_| AxiomError::OutOfMemory);
-    let (first_queue, second_queue) = (queue()?, queue()?);
+    let (first_queue, second_queue) = (Messages::new(limits)?, Messages::new(limits)?);
 
     let first = arena
         .insert(Object::Channel(Endpoint::new(
@@ -219,8 +411,9 @@ pub(crate) fn create_pair(
 pub(crate) fn open_pair<const N: usize>(
     arena: &mut Arena<Object, OBJECT_CAPACITY>,
     handles: &mut HandleTable<ObjectId, N>,
+    limits: Option<Limits>,
 ) -> Result<(Handle, Handle), AxiomError> {
-    let (first, second) = create_pair(arena)?;
+    let (first, second) = create_pair(arena, limits)?;
     let access = Access::new(ObjectKind::Channel, ENDPOINT_RIGHTS);
 
     // Neither endpoint was ever shared: dropping them here frees only their
@@ -248,17 +441,21 @@ pub(crate) fn open_pair<const N: usize>(
 /// `OBJECTS` lock): hands its queued handles to `release`, marks the
 /// endpoints among them as out of its queue. Wakes writers watching its
 /// queue and readers on the peer, which can still drain the peer's queue.
-pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)) {
+pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(HandleRef)) {
+    // Native queues have already been detached when the reader disappeared.
+    let Messages::Legacy(queue) = &mut endpoint.messages else {
+        return;
+    };
     let mut endpoints = [ObjectId::from_raw(0); QUEUE_MESSAGES * MAX_HANDLES];
     let mut count = 0;
-    endpoint.queue.drain(|transfer| {
+    queue.drain(|transfer| {
         if transfer.kind == ObjectKind::Channel
             && let Some(slot) = endpoints.get_mut(count)
         {
             *slot = transfer.id;
             count += 1;
         }
-        release(transfer.id);
+        release(transfer.reference());
     });
 
     objects::with_objects(|arena, _| {
@@ -278,5 +475,5 @@ pub(crate) fn finalize(mut endpoint: Endpoint, mut release: impl FnMut(ObjectId)
 /// A pair in the kernel's own handle table, to hand to user contexts by
 /// delegation (boot services; test kernels).
 pub(crate) fn kernel_pair() -> Result<(Handle, Handle), AxiomError> {
-    objects::with_objects(open_pair)
+    objects::with_objects(|arena, handles| open_pair(arena, handles, None))
 }

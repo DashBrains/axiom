@@ -124,6 +124,14 @@ impl<D: Direction> UserBuffer<D> {
         }
     }
 
+    /// Whether the caller offered overlapping virtual output ranges.
+    pub(super) fn overlaps<T: Direction>(&self, other: &UserBuffer<T>) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.pointer < other.pointer.saturating_add(other.length)
+            && other.pointer < self.pointer.saturating_add(self.length)
+    }
+
     pub(super) const fn len(&self) -> usize {
         memory::to_usize(self.length)
     }

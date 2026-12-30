@@ -260,7 +260,9 @@ extern "sysv64" fn syscall_trampoline(frame: &mut SyscallFrame) {
         panic!("unexpected interrupt vector {}", abi::syscall::VECTOR);
     }
 
-    let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8];
+    let args = [
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    ];
     let (status, value) = crate::syscall::handle(frame.rax, args);
     frame.rax = status;
     frame.rdx = value;

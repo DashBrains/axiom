@@ -11,8 +11,8 @@
 //!   endpoint's queued handles) runs after the `OBJECTS` lock is dropped
 //!   (O3).
 //! - **Context:** everything here runs in task or syscall context, never from
-//!   interrupt, exception, or panic paths (H6). Lock order is `OBJECTS`, then
-//!   `MEMORY`, then the console (A6).
+//!   interrupt, exception, or panic paths (H6). The release list lock
+//!   precedes `OBJECTS`, `MEMORY`, and the console (A6).
 
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use handle_table::{Access, HandleTable, TableStats};
@@ -20,7 +20,7 @@ use object_arena::{Arena, ArenaError, ObjectId};
 use spin::{Mutex, Once};
 
 use crate::filesystem;
-use crate::ipc::Endpoint;
+use crate::ipc::{self, Endpoint, NativeMessage, NativeQueue, QUEUE_REFERENCES};
 use crate::memory::Pages;
 use crate::process::UserReturn;
 use crate::process::usermode;
@@ -43,12 +43,34 @@ pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 /// A process's handle table.
 pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 
-/// References one release chain can be holding at once: a process's
-/// handles, address space, and thread, a child process's, and an
-/// endpoint's queued handles plus those of an endpoint queued in it
-/// (nesting is one level deep).
-const RELEASE_BATCH: usize =
-    2 * PROCESS_HANDLES + 8 + 2 * abi::channel::QUEUE_MESSAGES * abi::channel::MAX_HANDLES;
+/// One object yields at most 32 children (a queue, including detached
+/// queues) or 18 (a process table plus its thread and address space).
+const RELEASE_CHILDREN: usize = QUEUE_REFERENCES;
+const _: () = assert!(RELEASE_CHILDREN >= PROCESS_HANDLES + 2);
+
+/// Depth-first bound of 230 pending references. Start with at most 32.
+/// Up to eight live process tables can add 17 each after popping their
+/// parent. A queue and one nested endpoint can add at most 31 each (X5).
+const RELEASE_BATCH: usize = QUEUE_REFERENCES
+    + usermode::KERNEL_STACK_SLOTS * (PROCESS_HANDLES + 1)
+    + 2 * (QUEUE_REFERENCES - 1);
+
+/// An owning reference, including the rights to withdraw if it is a handle.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleRef {
+    id: ObjectId,
+    rights: Rights,
+}
+
+impl HandleRef {
+    pub(crate) const fn new(id: ObjectId, rights: Rights) -> Self {
+        Self { id, rights }
+    }
+
+    const fn bare(id: ObjectId) -> Self {
+        Self::new(id, Rights::NONE)
+    }
+}
 
 /// A kernel object.
 pub(crate) enum Object {
@@ -278,6 +300,7 @@ pub(crate) struct Process {
     /// The ABI version its program was built for, which decides the calls and
     /// the rights it can name.
     pub version: Version,
+    pub label: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +326,7 @@ pub(crate) struct Thread {
     /// The pages of an object that this thread is creating, while it gives up
     /// the CPU. They go with the thread if it is ended there.
     pub building: Option<Pages>,
+    pub label: u64,
 }
 
 struct Objects {
@@ -526,12 +550,14 @@ pub(crate) fn delegate_resolved<const N: usize>(
     destination: &mut HandleTable<ObjectId, N>,
 ) -> Result<Handle, AxiomError> {
     let (access, object) = resolved;
+    ipc::check_copy(arena, object, access.rights)?;
     let handle = destination.insert(access, object)?;
     if let Err(error) = arena.retain(object) {
         undo_insert(destination, handle);
         return Err(arena_error(error));
     }
 
+    ipc::add_copy(arena, object, access.rights);
     Ok(handle)
 }
 
@@ -558,91 +584,186 @@ pub(crate) fn drop_reference(arena: &mut Arena<Object, OBJECT_CAPACITY>, id: Obj
     }
 }
 
+/// Closes a table entry and withdraws its rights under the same lock.
+pub(crate) fn close_handle<const N: usize>(
+    arena: &mut ObjectArena,
+    handles: &mut HandleTable<ObjectId, N>,
+    handle: Handle,
+) -> Result<(ObjectId, Option<NativeQueue>), AxiomError> {
+    let (_, rights, id) = handles.resolve(handle)?;
+    handles.close(handle)?;
+    let queue = ipc::remove_rights(arena, id, rights);
+    Ok((id, queue))
+}
+
 /// Closes a handle in the kernel's table and releases its reference.
 pub(crate) fn close_kernel_handle(handle: Handle) -> Result<(), AxiomError> {
-    let id = OBJECTS.lock().kernel.close(handle)?;
-    release(&[id]);
+    let (id, queue) = with_objects(|arena, handles| close_handle(arena, handles, handle))?;
+    release_closed(id, queue);
     Ok(())
 }
 
-/// A bounded stack of ids waiting to be released. An id that does not fit
-/// is reported and leaked.
-struct IdStack<const N: usize> {
-    ids: [Option<ObjectId>; N],
+pub(crate) fn release_closed(id: ObjectId, queue: Option<NativeQueue>) {
+    release(&[id]);
+    if let Some(queue) = queue {
+        release_queue(queue);
+    }
+}
+
+/// Drops a queue detached from a surviving endpoint. Its references have
+/// left the channel graph and still own their rights until released here.
+pub(crate) fn release_queue(queue: NativeQueue) {
+    if queue.is_empty() {
+        return;
+    }
+    release_refs(
+        queue
+            .iter()
+            .flat_map(NativeMessage::handles)
+            .map(|transfer| transfer.reference()),
+    );
+}
+
+/// A bounded stack of references waiting to be released.
+struct ReleaseStack<const N: usize> {
+    refs: [HandleRef; N],
     len: usize,
 }
 
-impl<const N: usize> IdStack<N> {
+impl<const N: usize> ReleaseStack<N> {
+    // Initialize in the caller's frame so debug code does not copy a
+    // second release list across the guarded syscall stack.
+    #[inline(always)]
     const fn new() -> Self {
         Self {
-            ids: [None; N],
+            refs: [HandleRef::bare(ObjectId::from_raw(0)); N],
             len: 0,
         }
     }
 
-    fn push(&mut self, id: ObjectId) {
-        let Some(slot) = self.ids.get_mut(self.len) else {
-            console::write_fmt(format_args!(
-                "objects: release batch full; leaking {id:?}\n"
-            ));
-            return;
+    fn push(&mut self, reference: HandleRef) {
+        let Some(slot) = self.refs.get_mut(self.len) else {
+            panic!("object release batch full");
         };
 
-        *slot = Some(id);
+        *slot = reference;
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<ObjectId> {
+    fn pop(&mut self) -> Option<HandleRef> {
         let top = self.len.checked_sub(1)?;
         self.len = top;
-        self.ids.get_mut(top)?.take()
+        self.refs.get(top).copied()
     }
 
-    /// The ids in the order they were pushed.
-    fn iter(&self) -> impl Iterator<Item = ObjectId> {
-        self.ids.iter().take(self.len).flatten().copied()
+    fn iter(&self) -> impl Iterator<Item = HandleRef> {
+        self.refs.iter().take(self.len).copied()
     }
 }
 
-/// Drops one reference to each id, destroying objects whose last reference
-/// goes, and following their references in turn (a process releases its
-/// handles, address space, and thread). Runs without holding `OBJECTS`
-/// across destruction work (O3).
-pub(crate) fn release(ids: &[ObjectId]) {
-    let mut pending = IdStack::<RELEASE_BATCH>::new();
-    for &id in ids {
-        pending.push(id);
-    }
+// The pending chain is too large to keep beside a debug syscall's locals
+// and object finalizers on a 16 KiB kernel stack. A chain never yields.
+// Address space finalization releases only memory objects and uses the
+// leaf path, which does not take this lock.
+static PENDING_RELEASES: Mutex<ReleaseStack<RELEASE_BATCH>> = Mutex::new(ReleaseStack::new());
 
-    while let Some(id) = pending.pop() {
-        let doomed = OBJECTS.lock().arena.release(id);
-        match doomed {
-            Ok(Some(object)) => {
-                let mut children = IdStack::new();
-                finalize(object, &mut children);
-                for child in children.iter() {
-                    pending.push(child);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => console::write_fmt(format_args!(
+/// Drops owning references that did not carry channel rights. A leaf can
+/// be destroyed directly, including memory released by an address space
+/// that is already being finalized.
+pub(crate) fn release(ids: &[ObjectId]) {
+    for &id in ids.iter().rev() {
+        release_handle(HandleRef::bare(id));
+    }
+}
+
+pub(crate) fn release_handle(HandleRef { id, rights }: HandleRef) {
+    let (object, queue) = detach(id, rights);
+    if let Some(object) = object {
+        match object {
+            Object::Process(_) | Object::Channel(_) => release_children(object),
+            Object::Console
+            | Object::KernelTask
+            | Object::Heap
+            | Object::Thread(_)
+            | Object::AddressSpace(_)
+            | Object::Memory(_)
+            | Object::File(_)
+            | Object::Directory(_)
+            | Object::NetDevice => finalize(object, |_| panic!("leaf object owns a release list")),
+        }
+    }
+    if let Some(queue) = queue {
+        release_queue(queue);
+    }
+}
+
+#[inline(never)]
+fn release_children(object: Object) {
+    let mut children = ReleaseStack::<RELEASE_CHILDREN>::new();
+    finalize(object, |child| children.push(child));
+    release_refs(children.iter());
+}
+
+fn detach(id: ObjectId, rights: Rights) -> (Option<Object>, Option<NativeQueue>) {
+    let (result, queue) = with_objects(|arena, _| {
+        let queue = ipc::remove_rights(arena, id, rights);
+        (arena.release(id), queue)
+    });
+    let object = match result {
+        Ok(object) => object,
+        Err(error) => {
+            console::write_fmt(format_args!(
                 "objects: release of {id:?} failed: {error:?}\n"
-            )),
+            ));
+            None
+        }
+    };
+    (object, queue)
+}
+
+/// Drops owning references and their rights. Destruction work runs outside
+/// `OBJECTS` (O3).
+fn release_refs(refs: impl IntoIterator<Item = HandleRef>) {
+    let mut pending = PENDING_RELEASES.lock();
+    for reference in refs {
+        pending.push(reference);
+    }
+    release_pending(&mut pending);
+}
+
+#[inline(never)]
+fn release_pending(pending: &mut ReleaseStack<RELEASE_BATCH>) {
+    while let Some(HandleRef { id, rights }) = pending.pop() {
+        let (object, queue) = detach(id, rights);
+        let mut children = ReleaseStack::<RELEASE_CHILDREN>::new();
+        if let Some(object) = object {
+            finalize(object, |child| children.push(child));
+        }
+        if let Some(queue) = queue {
+            for transfer in queue.iter().flat_map(NativeMessage::handles) {
+                children.push(transfer.reference());
+            }
+        }
+        for child in children.iter() {
+            pending.push(child);
         }
     }
 }
 
 /// Destroys an object that just lost its last reference, outside the lock.
 /// Pushes the ids it held onto `children`.
-fn finalize(object: Object, children: &mut IdStack<{ PROCESS_HANDLES + 2 }>) {
+fn finalize(object: Object, mut release: impl FnMut(HandleRef)) {
     match object {
         Object::Process(mut process) => {
             // Kill: a thread that is still scheduled never runs again (S5).
             // It runs neither now (the destroyer is running) nor later.
             scheduler::remove(process.kernel_stack);
-            process.handles.close_all(|id| children.push(id));
-            children.push(process.address_space);
-            children.push(process.thread);
+            process.handles.close_matching(
+                |_, _| true,
+                |access, id| release(HandleRef::new(id, access.rights)),
+            );
+            release(HandleRef::bare(process.address_space));
+            release(HandleRef::bare(process.thread));
         }
         Object::AddressSpace(space) => space.destroy(),
         // No mapping is left, because each owns a reference (F2).
@@ -660,7 +781,7 @@ fn finalize(object: Object, children: &mut IdStack<{ PROCESS_HANDLES + 2 }>) {
         Object::Directory(node) => filesystem::close(node),
         // The handles in undelivered messages go with it; the peer learns
         // it is gone.
-        Object::Channel(endpoint) => crate::ipc::finalize(endpoint, |id| children.push(id)),
+        Object::Channel(endpoint) => ipc::finalize(endpoint, release),
         Object::Console | Object::KernelTask | Object::Heap | Object::NetDevice => {}
     }
 }

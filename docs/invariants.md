@@ -153,7 +153,10 @@ cited below.
   None of these paths takes the heap lock or the `MEMORY` lock, so they cannot
   deadlock on memory state held by the code they interrupted. IRQ handlers are
   stricter still (I1).
-- **A6 — Lock order.** `OBJECTS` (the object arena and kernel handle table),
+- **A6 — Lock order.** The release list lock precedes `OBJECTS` and the
+  locks taken by finalizers. Finalizers do not yield. An address space
+  releases only leaf memory objects, which need no release list.
+  `OBJECTS` (the object arena and kernel handle table),
   then `MEMORY`, then the heap lock or the console lock. Code holding `MEMORY`
   may take the heap lock (`memory::stats`), but never the reverse. The global
   allocator takes only the heap lock. Object destruction that needs `MEMORY`
@@ -333,10 +336,11 @@ cited below.
   boundary also needs `TRANSFER` on the source. A 1.0 caller naming `DUPLICATE`
   preserves `TRANSFER` only if the source holds it. Objects such as address
   spaces which can hold references to other objects cannot travel in grants.
-  A delegated handle
-  is valid only in its destination table. Checked by the `handle-table` host
-  tests and the `user-negative`, `process`, `handles`, `mem-negative`, and
-  `shm-negative` cases.
+  Moving requires `TRANSFER` and preserves the owning reference. Only a
+  move can transfer a reader of a new channel. The source handle becomes
+  stale at send commit. A delegated handle is valid only in its destination
+  table. Checked by the `handle-table` host tests and the `user-negative`,
+  `process`, `handles`, `mem-negative`, `shm-negative`, and `msg-negative` cases.
 - **H5 — Bounded and allocation-free.** The kernel table has 64 slots in a
   static array. When it is full, insert and duplicate return `OutOfMemory`.
 - **H6 — Task context only.** The `TABLE` lock is taken only from task context
@@ -345,8 +349,10 @@ cited below.
   out before printing.
 - **H7 — Liveness, but no revocation.** Objects are reference-counted (the
   O-series): closing a handle drops one reference, and the last one destroys
-  the object. Closing a handle never revokes other handles to the same object.
-  The boot objects (console, shell task, heap, and the root directory) are
+  the object. Closing or narrowing away the only reader of a new endpoint
+  drains its queue, even while other handles keep it alive. Losing the last
+  writer wakes receivers on the peer. Handles in messages count until
+  receipt or release. The boot objects (console, shell task, heap, and the root directory) are
   held by the kernel table and never destroyed. Revocation
   ([DESIGN.md](DESIGN.md#revocation)) is not implemented.
 ## User mode
@@ -491,7 +497,9 @@ and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), each process's reference to its address space and thread, and each
-  mapping of a memory object owns exactly one arena reference. An unmap or a
+  mapping of a memory object owns exactly one arena reference. A queued
+  handle also owns one reference. A move changes the holder of that same
+  reference. An unmap or a
   protect that splits a mapping takes one more for each new part. Creating or
   duplicating a holder takes a reference, and closing or destroying it drops the
   reference.
@@ -506,7 +514,10 @@ and `handles` QEMU cases check these rules.
     each mapping;
   - a memory object frees its frames;
   - a thread returns its stack slot;
-  - an open-file description or directory unpins its node (V3).
+  - an open-file description or directory unpins its node (V3);
+  - a destroyed legacy endpoint releases the handles in its queue.
+    Losing a new endpoint's reader detaches its queue for release,
+    even if other handles keep the endpoint alive (X2).
 
   A file call holds its own reference to the object it works on and releases
   it after the call, also outside the lock. If the handle was closed
@@ -520,8 +531,9 @@ and `handles` QEMU cases check these rules.
   The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail if the
   pages of an object ever go while the lock is held.
 
-  A bounded worklist follows the chain; overflow leaks (reported), and it
-  never recurses.
+  A bounded worklist in kernel storage follows process and channel
+  ownership chains. Overflow breaks a kernel invariant and panics.
+  Address space destruction releases leaf memory objects directly.
 - **O4 — A process is reachable only through handles.** Its kernel handle
   (READ to start or wait, ADMIN to configure or delegate), a user parent's
   handle (READ only: wait; ADR 0015), and, while its thread runs, the
@@ -806,45 +818,47 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - Endpoints reach another process at `spawn` (H4, R3) or in a message
     (X5), with the rights sent and never more.
 - **X2 — Queued handles are owned, bounded, and released.**
-  - A queued message owns one arena reference per handle it carries (O1).
-  - `receive` moves them into the receiver's table, all or nothing;
-    destroying the endpoint releases them (O3).
-  - At most `QUEUE_MESSAGES x MAX_HANDLES` (16) per endpoint, within the
-    release chain's bound (checked at compile time). Endpoints are nested
-    at most one level deep (X5), so one destruction releases at most a
-    process's handles, a child process's, an endpoint's queue, and the
-    queue of an endpoint queued in it: the release batch (72) covers that.
+  - A queued message owns one arena reference per handle. Receive moves
+    those references into the receiver's table. Destroying a legacy end or
+    losing a new end's reader releases its queued handles.
+  - A full new queue owns 32 references. One object releases at most 32
+    children, or 18 for a process. A queue detached from a surviving end
+    can also release 32. The depth-first list holds 230 references. It
+    allows 32 starting references, an increase of 17 for each of eight
+    process tables, and an increase of 31 for each of two nested queues.
+    The one-level nesting rule bounds queue release chains (X5).
 - **X3 — Waits are woken, never lost, and never need `OBJECTS` in the
   scheduler.**
-  - Enqueue and peer closure wake readers. Dequeue and destruction of a
-    queue wake senders watching it for room. The kernel sets every affected
-    wake flag under `OBJECTS`. The scheduler only reads and clears them (A6).
-  - A channel wait re-checks readiness after every wake.
+  - Enqueue and loss of the peer's last writer wake receivers. Dequeue
+    wakes senders. Loss of the reader wakes senders and waits for that
+    loss. For old channels the last reference still determines both
+    kinds of closure. The kernel sets the flags under `OBJECTS`. The
+    scheduler only reads and clears them (A6).
+  - A channel wait rechecks handles and readiness after every wake. Close
+    and move wake a wait on an invalidated handle.
 - **X4 — Refusals change nothing.**
-  - `send` checks the endpoint, lengths, user memory, and every granted
-    handle (`DUPLICATE`, `TRANSFER`, and the rights passed on)
-    before it takes a reference or queues anything.
-  - `send` never waits for room. A full queue is `Busy` at once. `send` can wait
-    for an absent page of its message or its grants (U7), and it checks the queue
-    again afterward.
-  - A message that does not fit the receiver's buffers or table stays
-    queued. So does a message while a page of the receiver's buffers is
-    absent (U7).
-  - Queues are allocated when the pair is created; `send`, `receive`, and
-    `wait_any` and `channel_wait` never allocate.
+  - The send and receive failure tables in [ADR 0046](adr/0046-handles-and-messages.md)
+    apply in order. A refused send keeps the source handles and the queue.
+    A refused receive leaves the message queued and writes nothing.
+  - Sending never waits for room. The new receive never waits for a message.
+    A system call can wait on absent user pages and checks again afterward
+    (U7).
+  - Creation allocates queue slots. A new send allocates the payload before
+    changing any handles or queue. It copies straight into that allocation.
 - **X5 — Endpoint transfer cannot form a cycle (M18, ADR 0021).** An
   endpoint `W` enters destination `D`'s queue only if `W` is not `D`,
   `W`'s queue holds no endpoints, and `D` sits in no queue. Each endpoint
   counts the endpoints its queue holds and the queued messages carrying
-  it; send, receive, and destruction keep both exact.
-- **X6 — `wait_any` waits on a bounded set and loses no wake.** At most 8
-  handles (channel endpoints, or the network device from M19), each
-  checked (slot, generation, kind, `READ`) on every pass before the
-  thread blocks. The thread registers on every endpoint, wakes on any
-  one's flag or its deadline (at most one tick away when the device is in
-  the set, which has no wake flag and is polled), and is removed from
-  every endpoint when it returns. It takes nothing from any queue. The
-  deadline also bounds a wait for an absent page of its own buffers (U7).
+  it. Send, receipt, and queue discard keep both counts exact.
+- **X6 — Both readiness calls watch bounded sets and lose no wake.**
+  `wait_any` checks up to eight channels or network devices for receive.
+  `channel_wait` checks up to eight channels for receive, send, or loss of
+  an endpoint's reader. All entries are validated before readiness is
+  returned. The thread registers and checks readiness under `OBJECTS`.
+  It wakes on a relevant flag or at its deadline. `wait_any` polls a
+  network device at intervals of at most one tick. Neither call consumes
+  a message or reserves queue space. Its deadline also bounds a wait for
+  an absent entry page (U7).
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
@@ -889,9 +903,10 @@ cases check these rules.
 - **R3 — Spawn takes only what it is given.** A user `spawn` loads the
   program from a `File` handle holding `READ`, validates handles first (U6),
   and delegates each grant from the caller's own table: the source needs
-  `DUPLICATE`, `TRANSFER`, and every granted right (H4). U6 gives the order of
-  the errors. The child's table holds just the grants, in argument-register order, and nothing else; it has no
-  ambient root (V1).
+  `DUPLICATE`, `TRANSFER`, and every granted right (H4). A grant cannot
+  copy the reader of a new channel. U6 gives the order of the errors.
+  The child's table holds the grants in argument-register order and has
+  no ambient root (V1).
 - **R4 — A child lives only as long as a handle to it.** The `Process` handle
   `spawn` returns holds only `READ` (no `DUPLICATE`), so it cannot be passed
   on, and no process can hold a handle to itself or its ancestors. Closing

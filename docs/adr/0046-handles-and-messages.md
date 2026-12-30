@@ -292,6 +292,27 @@ destruction. The receiver can map the object, but its handle must contain
 the rights for the requested maximum, including permissions the mapping
 does not initially use.
 
+### Provisional ABI 1.5
+
+Calls 74 through 77 are `channel_create`, `channel_send`, `channel_receive`,
+and `handle_info`, in that order. Number 78 is reserved for `channel_call`.
+As in `WaitEntry`, a handle occupies eight bytes in each of the new records,
+with the 32-bit table value in the low half. The receive call passes the
+`MessageInfo` address in `r9`. `handle_info` reports the original 256-byte
+and four-handle limits for an old channel. A 1.0 dispatcher still refuses
+provisional calls.
+
+The current implementation counts native channel rights in tables and queues.
+A normal exit closes these handles before switching away. A user fault
+records the ended process with interrupts masked. The next task context
+with interrupts enabled closes its native channel handles. Existing legacy
+handles still follow the process object's lifetime.
+
+The rows for revoked handles, a fifth guard, fault-port receivers, and job
+quotas apply when their mechanisms exist. Until then, the guard flag is clear
+and lent memory is checked as specified above. Call entries, reply matching,
+and the services' use of the message calls are future work.
+
 ## Sender label
 
 Each process, thread, job, and domain gets a label when it is created, from one count. It
@@ -593,8 +614,8 @@ stay.
 
 The shared-memory and readiness checks run as `shm` and `shm-negative`
 on the old channels. See [status](../status.md) for results. Tests with
-two threads in one process need the thread work. The new message operations
-remain design here.
+two threads in one process need the thread work. The `msg` and
+`msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
 
 This record extends [ADR 0033](0033-kernel-abi-transition.md). It revisits
 [0020](../archive/adr/0020-channels-and-first-service.md) and

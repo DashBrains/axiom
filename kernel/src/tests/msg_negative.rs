@@ -1,0 +1,616 @@
+//! Error precedence and refusal without effects for message channels.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+#![expect(clippy::indexing_slicing, reason = "fixed offsets in ABI fixtures")]
+
+use abi::channel::{HandleTransfer, MessageInfo, QUEUE_MESSAGES, TransferOperation, WaitCondition};
+use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
+use alloc::vec::Vec;
+use handle_table::Access;
+
+use super::checks::Checks;
+use super::msg::{
+    ALL, COPY, INFO, READ, WRITE, copying, current, handle, moving, pair, query, receive,
+    resources, send, wait_args,
+};
+use super::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
+use crate::arch::paging::PageChange;
+use crate::objects::{self, Object};
+use crate::process;
+use crate::scheduler::{self, Block, ThreadState, clock};
+
+const INVALID: AxiomError = AxiomError::InvalidArgument;
+const STALE: AxiomError = AxiomError::InvalidHandle;
+const DENIED: AxiomError = AxiomError::AccessDenied;
+const UNSUPPORTED: AxiomError = AxiomError::Unsupported;
+const BUSY: AxiomError = AxiomError::Busy;
+const CLOSED: AxiomError = AxiomError::PeerClosed;
+const BLOCKED: AxiomError = AxiomError::TransferBlocked;
+const OOM: AxiomError = AxiomError::OutOfMemory;
+const BAD: u64 = u64::MAX;
+
+pub(super) fn run() {
+    let mut c = Checks::new("msg-negative");
+    let baseline = resources();
+    arguments(&mut c);
+    c.check("arguments return frames, objects and heap")
+        .equals(resources(), baseline.clone());
+    absent_pages(&mut c);
+    c.check("page refusals return frames, objects and heap")
+        .equals(resources(), baseline.clone());
+    authority(&mut c);
+    c.check("authority checks return frames, objects and heap")
+        .equals(resources(), baseline.clone());
+    transfers_and_cycles(&mut c);
+    c.check("cycle checks return frames, objects and heap")
+        .equals(resources(), baseline.clone());
+    exhaustion(&mut c);
+    c.check("exhaustion returns frames, objects and heap")
+        .equals(resources(), baseline);
+    c.finish();
+}
+
+fn arguments(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 4, 2);
+    let (legacy, _) = p.channel().expect("old pair");
+    let write_only = p.duplicate(left, WRITE).expect("new writer");
+    let old_info = query(&mut p, legacy).expect("legacy channel info");
+    c.check("old channel reports original limits and no reader-loss flag")
+        .equals(
+            (old_info.max_bytes, old_info.max_handles, old_info.flags),
+            (256, 4, 0),
+        );
+
+    let take = [raw(right), DATA, 0, PATH_B, 0, INFO];
+    for (name, max_bytes, max_handles, out) in [
+        ("zero byte limit", 0, 0, INFO),
+        ("byte limit above 8192", 8193, 0, INFO),
+        ("handle limit above eight", 8192, 9, INFO),
+        ("bad pair output", 8192, 8, BAD),
+    ] {
+        c.check(name).equals(
+            p.call(syscall::CHANNEL_CREATE, [max_bytes, max_handles, out, 0, 0]),
+            Err(INVALID),
+        );
+    }
+    c.check("stale handle beats an invalid info pointer")
+        .equals(p.call(syscall::HANDLE_INFO, [0, BAD, 0, 0, 0]), Err(STALE));
+    c.check("handle_info rejects a bad pointer on a live handle")
+        .equals(
+            p.call(syscall::HANDLE_INFO, [raw(left), BAD, 0, 0, 0]),
+            Err(INVALID),
+        );
+    c.check("handle_info needs no rights").equals(
+        query(&mut p, write_only).expect("writer info").rights,
+        u32::from(WRITE.bits()),
+    );
+
+    p.space().change(PATH_A, PageChange::Leave);
+    c.check("stale sending endpoint wins over absent records")
+        .equals(
+            p.call(syscall::CHANNEL_SEND, [0, BAD, 1, PATH_A, 1]),
+            Err(STALE),
+        );
+    c.check("oversized count wins over absent records").equals(
+        p.call(syscall::CHANNEL_SEND, [raw(left), BAD, 1, PATH_A, BAD]),
+        Err(INVALID),
+    );
+    p.space().change(PATH_A, PageChange::Arrive);
+    c.check("wrong kind beats send length").equals(
+        p.call(syscall::CHANNEL_SEND, [raw(grants[0]), BAD, BAD, BAD, BAD]),
+        Err(AxiomError::WrongKind),
+    );
+    let read_only = grants[0];
+    c.check("wrong kind beats absent write right").equals(
+        p.call(syscall::CHANNEL_SEND, [raw(read_only), 0, 0, 0, 0]),
+        Err(AxiomError::WrongKind),
+    );
+    c.check("unsupported legacy endpoint beats invalid limits")
+        .equals(
+            p.call(syscall::CHANNEL_SEND, [raw(legacy), BAD, BAD, BAD, BAD]),
+            Err(UNSUPPORTED),
+        );
+    c.check("old send rejects the new endpoint").equals(
+        p.call(syscall::SEND, [raw(left), BAD, BAD, BAD, BAD]),
+        Err(UNSUPPORTED),
+    );
+    c.check("old receive rejects the new endpoint").equals(
+        p.call(syscall::RECEIVE, [raw(right), BAD, BAD, BAD, BAD]),
+        Err(UNSUPPORTED),
+    );
+    c.check("new send rejects bytes above the channel's limit")
+        .equals(send(&mut p, left, b"12345", &[]), Err(INVALID));
+    c.check("new send checks payload mapping").equals(
+        p.call(syscall::CHANNEL_SEND, [raw(left), BAD, 1, PATH_A, 0]),
+        Err(INVALID),
+    );
+    c.check("new send checks record mapping").equals(
+        p.call(syscall::CHANNEL_SEND, [raw(left), DATA, 0, BAD, 1]),
+        Err(INVALID),
+    );
+    c.check("receive checks its endpoint before its buffers")
+        .equals(p.call_six(syscall::CHANNEL_RECEIVE, [BAD; 6]), Err(STALE));
+    c.check("receive checks kind before capacity").equals(
+        p.call_six(
+            syscall::CHANNEL_RECEIVE,
+            [raw(grants[0]), BAD, BAD, BAD, BAD, BAD],
+        ),
+        Err(AxiomError::WrongKind),
+    );
+    c.check("receive needs READ")
+        .equals(receive(&mut p, write_only, 0, 0), Err(DENIED));
+    c.check("new receive rejects the old endpoint")
+        .equals(receive(&mut p, legacy, 0, 0), Err(UNSUPPORTED));
+
+    let mut bad_info = take;
+    bad_info[5] = BAD;
+    c.check("receive checks output before empty queue")
+        .equals(p.call_six(syscall::CHANNEL_RECEIVE, bad_info), Err(INVALID));
+    c.check("receive rejects overlapping virtual outputs")
+        .equals(
+            p.call_six(
+                syscall::CHANNEL_RECEIVE,
+                [raw(right), INFO, 4, BAD, 0, INFO],
+            ),
+            Err(INVALID),
+        );
+    let sentinel = [0x6e; MessageInfo::SIZE];
+    p.write(INFO, &sentinel);
+    c.check("an empty queue with a writer returns Busy")
+        .equals(p.call_six(syscall::CHANNEL_RECEIVE, take), Err(BUSY));
+    let mut after = [0; MessageInfo::SIZE];
+    p.read(INFO, &mut after);
+    c.check("failed receive leaves its output untouched")
+        .equals(after, sentinel);
+
+    let args = wait_args(&mut p, legacy, WaitCondition::PeerHasNoReader, 0);
+    c.check("condition three is unsupported on old channels")
+        .equals(p.call(syscall::CHANNEL_WAIT, args), Err(UNSUPPORTED));
+    let args = wait_args(&mut p, left, WaitCondition::PeerHasNoReader, 0);
+    c.check("condition three times out with the reader alive")
+        .equals(
+            p.call(syscall::CHANNEL_WAIT, args),
+            Err(AxiomError::TimedOut),
+        );
+    c.check("wait refuses a bad count before a bad pointer")
+        .equals(
+            p.call(syscall::CHANNEL_WAIT, [BAD, 9, 0, 0, 0]),
+            Err(INVALID),
+        );
+    c.check("wait refuses a bad entry pointer").equals(
+        p.call(syscall::CHANNEL_WAIT, [BAD, 1, 0, 0, 0]),
+        Err(INVALID),
+    );
+    for (condition, reserved) in [(4_u32, 0_u32), (1, 1)] {
+        let mut entry = abi::channel::WaitEntry::new(left, WaitCondition::Receive);
+        entry.condition = condition;
+        entry.reserved = reserved;
+        p.write(PATH_A, &entry.encode());
+        c.check("wait refuses unknown condition or nonzero reserved word")
+            .equals(
+                p.call(syscall::CHANNEL_WAIT, [PATH_A, 1, 0, 0, 0]),
+                Err(INVALID),
+            );
+    }
+    let (transit, inbox) = pair(&mut p, 1, 1);
+    send(&mut p, transit, b"", &[moving(left, READ)]).expect("create a read-only endpoint");
+    let (_, received, _) = receive(&mut p, inbox, 0, 1).expect("take read-only endpoint");
+    let just_reader = handle(received[0].handle);
+    c.check("send without WRITE beats a bad payload pointer")
+        .equals(
+            p.call(syscall::CHANNEL_SEND, [raw(just_reader), BAD, 1, 0, 0]),
+            Err(DENIED),
+        );
+    for (entry, expected) in [
+        (
+            abi::channel::WaitEntry::new(stale_handle(), WaitCondition::Receive),
+            STALE,
+        ),
+        (
+            abi::channel::WaitEntry::new(grants[0], WaitCondition::Receive),
+            AxiomError::WrongKind,
+        ),
+        (
+            abi::channel::WaitEntry::new(just_reader, WaitCondition::PeerHasNoReader),
+            DENIED,
+        ),
+        (
+            abi::channel::WaitEntry::new(write_only, WaitCondition::Receive),
+            DENIED,
+        ),
+    ] {
+        p.write(PATH_A, &entry.encode());
+        c.check("wait checks slot, kind and required right").equals(
+            p.call(syscall::CHANNEL_WAIT, [PATH_A, 1, 0, 0, 0]),
+            Err(expected),
+        );
+    }
+    let (mut legacy, _) = Proxy::for_version(version::LEGACY, &[]);
+    c.check("1.0 cannot call channel_create").equals(
+        legacy.call(syscall::CHANNEL_CREATE, [1, 0, INFO, 0, 0]),
+        Err(INVALID),
+    );
+}
+
+fn refuse_page(proxy: &Proxy) {
+    let deadline = clock::ticks() + 100;
+    while scheduler::state(proxy.slot()) != ThreadState::Blocked(Block::Page) {
+        assert!(
+            clock::ticks() < deadline,
+            "proxy did not park on its absent page"
+        );
+        scheduler::kernel_yield();
+    }
+    scheduler::refuse_page_waiters(proxy.space().root);
+}
+
+fn absent_pages(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 4, 2);
+    let space = p.space();
+    p.write(PATH_A, &moving(grants[0], READ).encode());
+    space.change(DATA, PageChange::Leave);
+    p.post(syscall::CHANNEL_SEND, [raw(left), DATA, 1, PATH_A, 1]);
+    refuse_page(&p);
+    c.check("refused send payload page reports PageUnavailable")
+        .equals(p.finish(), Err(AxiomError::PageUnavailable));
+    space.change(DATA, PageChange::Arrive);
+    c.check("refused send payload page keeps the source")
+        .equals(query(&mut p, grants[0]).is_ok(), true);
+    c.check("refused send payload page leaves the queue empty")
+        .equals(receive(&mut p, right, 4, 2), Err(BUSY));
+
+    send(&mut p, left, b"data", &[moving(grants[0], READ)]).expect("queue message");
+    let marker = [0x7a; MessageInfo::SIZE];
+    p.write(INFO, &marker);
+    p.write(PATH_B, &marker);
+    p.write(DATA, &marker);
+    space.change(DATA, PageChange::Leave);
+    p.post_six(
+        syscall::CHANNEL_RECEIVE,
+        [raw(right), DATA, 4, PATH_B, 2, INFO],
+    );
+    refuse_page(&p);
+    c.check("refused receive output page reports PageUnavailable")
+        .equals(p.finish(), Err(AxiomError::PageUnavailable));
+    space.change(DATA, PageChange::Arrive);
+    let mut outputs = [[0; MessageInfo::SIZE]; 3];
+    for (out, address) in outputs.iter_mut().zip([INFO, PATH_B, DATA]) {
+        p.read(address, out);
+    }
+    c.check("refused receive page writes no output")
+        .equals(outputs, [marker; 3]);
+    c.check("refused receive page keeps the queued message and handle")
+        .equals(
+            receive(&mut p, right, 4, 2).map(|(bytes, handles, _)| (bytes, handles.len())),
+            Ok((b"data".to_vec(), 1)),
+        );
+}
+
+fn authority(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.root, READ | COPY), (boot.console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 4, 2);
+    let (carry, receive_end) = pair(&mut p, 4, 2);
+    let (old, _) = p.channel().expect("legacy channel");
+    let reader = grants[1];
+    let file = p
+        .open(grants[0], "bin/hello", u64::from(READ.bits()))
+        .expect("hello");
+    let stale = Handle::from_raw(0);
+    let child = process::grant_in(
+        p.process(),
+        Access::new(ObjectKind::Process, READ | COPY),
+        p.process(),
+    )
+    .expect("synthetic transferable process handle");
+    c.check("duplicate cannot add a second reader")
+        .equals(p.duplicate(carry, READ), Err(DENIED));
+    c.check("copy cannot add a second reader").equals(
+        send(&mut p, left, b"", &[copying(carry, READ)]),
+        Err(DENIED),
+    );
+    c.check("spawn cannot add a second reader")
+        .equals(p.spawn(file, &[(carry, READ)], b""), Err(DENIED));
+    c.check("old send cannot add a second reader")
+        .equals(p.send(old, b"", &[(carry, READ)]), Err(DENIED));
+    c.check("a grant may copy a writer")
+        .equals(p.spawn(file, &[(carry, WRITE)], b"").is_ok(), true);
+
+    let bad_operation = HandleTransfer {
+        operation: 4,
+        ..moving(stale, READ)
+    };
+    let bad_rights = HandleTransfer {
+        rights: 0x1_0000,
+        ..moving(stale, READ)
+    };
+    for (name, transfers, error) in [
+        (
+            "unknown operation beats stale transfer",
+            alloc::vec![bad_operation],
+            INVALID,
+        ),
+        (
+            "unknown right beats stale transfer",
+            alloc::vec![bad_rights],
+            INVALID,
+        ),
+        (
+            "same value twice beats stale transfer",
+            alloc::vec![moving(stale, READ); 2],
+            INVALID,
+        ),
+        (
+            "stale transfer beats endpoint identity",
+            alloc::vec![moving(left, READ), moving(stale, READ)],
+            STALE,
+        ),
+        (
+            "sending endpoint cannot travel",
+            alloc::vec![moving(left, READ)],
+            INVALID,
+        ),
+        (
+            "destination cannot travel",
+            alloc::vec![moving(right, READ)],
+            INVALID,
+        ),
+        (
+            "rights cannot widen",
+            alloc::vec![moving(reader, WRITE)],
+            DENIED,
+        ),
+        (
+            "access beats unsupported across records",
+            alloc::vec![moving(old, READ), moving(reader, WRITE)],
+            DENIED,
+        ),
+        (
+            "legacy endpoint cannot travel in new messages",
+            alloc::vec![moving(old, READ)],
+            UNSUPPORTED,
+        ),
+        (
+            "process kind cannot travel",
+            alloc::vec![moving(child, READ)],
+            UNSUPPORTED,
+        ),
+        (
+            "console cannot be lent",
+            alloc::vec![HandleTransfer::new(
+                reader,
+                TransferOperation::CopyLent,
+                READ
+            )],
+            UNSUPPORTED,
+        ),
+    ] {
+        c.check(name)
+            .equals(send(&mut p, left, b"", &transfers), Err(error));
+    }
+    p.close(child).expect("close synthetic reference");
+    let alias = p.duplicate(right, WRITE | COPY).expect("destination alias");
+    c.check("a destination alias is also refused").equals(
+        send(&mut p, left, b"", &[moving(alias, WRITE)]),
+        Err(INVALID),
+    );
+    let local = p
+        .duplicate(reader, READ | Rights::DUPLICATE)
+        .expect("non-transferable alias");
+    c.check("move needs TRANSFER")
+        .equals(send(&mut p, left, b"", &[moving(local, READ)]), Err(DENIED));
+    let move_only = p
+        .duplicate(reader, READ | Rights::TRANSFER)
+        .expect("non-duplicate alias");
+    c.check("copy needs DUPLICATE").equals(
+        send(&mut p, left, b"", &[copying(move_only, READ)]),
+        Err(DENIED),
+    );
+    let memory = handle(
+        p.call(
+            syscall::MEMORY_CREATE,
+            [4096, (READ | Rights::EXECUTE | COPY).bits().into(), 0, 0, 0],
+        )
+        .expect("memory"),
+    );
+    c.check("lent memory cannot grant EXECUTE").equals(
+        send(
+            &mut p,
+            carry,
+            b"",
+            &[HandleTransfer::new(
+                memory,
+                TransferOperation::MoveLent,
+                Rights::EXECUTE,
+            )],
+        ),
+        Err(UNSUPPORTED),
+    );
+    send(
+        &mut p,
+        carry,
+        b"",
+        &[HandleTransfer::new(
+            memory,
+            TransferOperation::CopyLent,
+            READ,
+        )],
+    )
+    .expect("copy lent memory");
+    send(
+        &mut p,
+        carry,
+        b"",
+        &[HandleTransfer::new(
+            memory,
+            TransferOperation::MoveLent,
+            READ,
+        )],
+    )
+    .expect("move lent memory");
+    c.check("move lent memory removes the sender handle")
+        .equals(query(&mut p, memory), Err(STALE));
+    for _ in 0..2 {
+        let (_, handles, _) = receive(&mut p, receive_end, 0, 1).expect("receive lent memory");
+        c.check("lent memory arrives with its named rights").equals(
+            (handles[0].kind, handles[0].rights),
+            (ObjectKind::MemoryRegion as u32, u32::from(READ.bits())),
+        );
+    }
+}
+
+fn transfers_and_cycles(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 4, 2);
+    let (carry, recv) = pair(&mut p, 4, 2);
+    let (inner_send, inner_recv) = pair(&mut p, 4, 2);
+    let writer = p
+        .duplicate(recv, WRITE | COPY)
+        .expect("queued endpoint alias");
+    send(&mut p, carry, b"", &[moving(inner_recv, ALL)]).expect("make recv hold an endpoint");
+    c.check("endpoint holding an endpoint cannot travel")
+        .equals(send(&mut p, left, b"", &[moving(recv, ALL)]), Err(BLOCKED));
+    for _ in 0..QUEUE_MESSAGES {
+        send(&mut p, left, b"data", &[]).expect("fill queue");
+    }
+    c.check("full queue beats a cycle conflict")
+        .equals(send(&mut p, left, b"", &[moving(recv, ALL)]), Err(BUSY));
+    c.check("full queue beats nothing ahead of Busy").equals(
+        send(&mut p, left, b"", &[moving(grants[0], READ)]),
+        Err(BUSY),
+    );
+    c.check("a failed move leaves the sender's original handle")
+        .equals(query(&mut p, grants[0]).is_ok(), true);
+
+    let sentinel = [0x95; MessageInfo::SIZE];
+    p.write(INFO, &sentinel);
+    p.write(DATA, b"----");
+    p.write(PATH_B, &sentinel);
+    c.check("small byte buffer leaves the message").equals(
+        receive(&mut p, right, 3, 0),
+        Err(AxiomError::BufferTooSmall),
+    );
+    let mut info = [0; MessageInfo::SIZE];
+    let mut bytes = [0; 4];
+    let mut handles = [0; MessageInfo::SIZE];
+    p.read(INFO, &mut info);
+    p.read(DATA, &mut bytes);
+    p.read(PATH_B, &mut handles);
+    c.check("failed receive writes no bytes or records")
+        .equals((info, bytes, handles), (sentinel, *b"----", sentinel));
+    for _ in 0..QUEUE_MESSAGES {
+        assert_eq!(receive(&mut p, right, 4, 0).expect("drain").0, b"data");
+    }
+
+    let (_, children, _) = receive(&mut p, recv, 0, 1).expect("remove nested endpoint");
+    let inner_recv = handle(children[0].handle);
+    send(&mut p, left, b"", &[moving(recv, ALL)]).expect("move now empty endpoint");
+    c.check("a queued destination cannot accept endpoints")
+        .equals(
+            send(&mut p, carry, b"", &[moving(inner_recv, ALL)]),
+            Err(BLOCKED),
+        );
+    c.check("a queued destination still accepts byte messages")
+        .equals(send(&mut p, carry, b"data", &[]), Ok(0));
+    let (_, queued, _) = receive(&mut p, right, 0, 1).expect("get endpoint out of queue");
+    let recv = handle(queued[0].handle);
+    c.check("once the destination leaves its queue endpoints can travel again")
+        .equals(send(&mut p, carry, b"", &[moving(inner_recv, ALL)]), Ok(0));
+    c.check("a bad endpoint transfer beats peer closure")
+        .equals(
+            {
+                p.close(right).expect("close peer");
+                send(&mut p, left, b"", &[moving(stale_handle(), READ)])
+            },
+            Err(STALE),
+        );
+    c.check("peer closure beats a cycle conflict")
+        .equals(send(&mut p, left, b"", &[moving(recv, ALL)]), Err(CLOSED));
+    c.check("a copied writer remains live while its reader is present")
+        .equals(send(&mut p, writer, b"test", &[]), Ok(0));
+    c.check("empty receive with no writers gives PeerClosed")
+        .equals(
+            {
+                p.close(recv).expect("close reader with nested endpoint");
+                receive(&mut p, inner_send, 0, 0)
+            },
+            Err(CLOSED),
+        );
+}
+
+fn stale_handle() -> Handle {
+    Handle::from_raw(0)
+}
+
+fn exhaustion(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.console, READ | COPY)]);
+    let (left, right) = pair(&mut p, 8192, 1);
+    send(&mut p, left, b"x", &[copying(grants[0], READ)]).expect("queue a handle");
+
+    let mut fillers = Vec::new();
+    while let Ok(copy) = p.duplicate(grants[0], READ) {
+        fillers.push(copy);
+    }
+    c.check("handle capacity failure follows buffer capacity")
+        .equals(
+            receive(&mut p, right, 4, 0),
+            Err(AxiomError::BufferTooSmall),
+        );
+    c.check("receive refuses a full handle table")
+        .equals(receive(&mut p, right, 4, 1), Err(OOM));
+    c.check("channel create refuses a full handle table")
+        .equals(
+            p.call(syscall::CHANNEL_CREATE, [1, 0, INFO, 0, 0]),
+            Err(OOM),
+        );
+    for copy in fillers {
+        p.close(copy).expect("restore slots");
+    }
+    c.check("failed receives leave the head message in place")
+        .equals(
+            receive(&mut p, right, 4, 1).expect("receive").0,
+            b"x".to_vec(),
+        );
+
+    let objects = objects::with_objects(|arena, _| {
+        let mut ids = Vec::new();
+        while let Ok(id) = arena.insert(Object::Heap) {
+            ids.push(id);
+        }
+        ids
+    });
+    c.check("channel create refuses a full object arena")
+        .equals(
+            p.call(syscall::CHANNEL_CREATE, [1, 0, INFO, 0, 0]),
+            Err(OOM),
+        );
+    for id in objects {
+        objects::release(&[id]);
+    }
+
+    let mut allocations = Vec::with_capacity(512);
+    p.write(DATA, &[0x53; 32]);
+    let attach = moving(grants[0], READ);
+    p.write(PATH_A, &attach.encode());
+    for _ in 0..512 {
+        let mut allocation = Vec::<u8>::new();
+        if allocation.try_reserve_exact(8192).is_err() {
+            break;
+        }
+        allocations.push(allocation);
+    }
+    let result = p.call(syscall::CHANNEL_SEND, [raw(left), DATA, 8192, PATH_A, 1]);
+    drop(allocations);
+    c.check("send fails when its payload cannot be allocated")
+        .equals(result, Err(OOM));
+    c.check("allocation failure retains the source handle")
+        .equals(query(&mut p, grants[0]).is_ok(), true);
+    c.check("allocation failure leaves the queue empty")
+        .equals(receive(&mut p, right, 8192, 1), Err(BUSY));
+}

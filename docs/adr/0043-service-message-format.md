@@ -91,12 +91,11 @@ the problem.
 A handle travels in the kernel's handle array. Definitions specify order,
 kind, and rights. Services refuse a wrong number of handles or any handle
 they can identify as unusable before work. The receiver closes each
-handle it does not keep. The current kernel exposes waitability, which
-checks read access, but has no query for arbitrary rights. If a transferred
-endpoint lacks write access, the first send fails and the service ends
-only that connection. A kernel query for handle kind and rights belongs
-to the ABI work. [ADR 0046](0046-handles-and-messages.md) defines it, and it
-is not built yet.
+handle it does not keep. ABI 1.5 adds `handle_info` and returns the kind and
+rights of handles received on new channels. The current services still use
+the old operations. They check waitability for read access and end the
+connection if a later send fails. [ADR 0046](0046-handles-and-messages.md)
+defines the new operations.
 
 ### Counting shared memory
 

@@ -13,6 +13,7 @@ use core::fmt;
 use core::ops::BitOr;
 
 pub mod memory;
+mod messages;
 pub mod version;
 
 /// An opaque handle: bits 0–15 hold a slot index, bits 16–31 the slot's
@@ -99,6 +100,10 @@ impl Rights {
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     pub const fn intersection(self, other: Self) -> Self {
@@ -238,8 +243,7 @@ pub enum AxiomError {
     /// On-disk metadata failed validation: the file system refuses to
     /// interpret it.
     Corrupted = 17,
-    /// The other endpoint of the channel is gone, and nothing is left to
-    /// receive.
+    /// The peer can no longer receive this send or supply another message.
     PeerClosed = 18,
     /// A wait's deadline passed before anything it waited for happened.
     TimedOut = 19,
@@ -252,6 +256,10 @@ pub enum AxiomError {
     /// A page of the caller's memory that the call needs could not be
     /// supplied. The call had no effect.
     PageUnavailable = 22,
+    /// The first queued message needs larger receive buffers.
+    BufferTooSmall = 23,
+    /// An endpoint cannot travel until a conflicting queued endpoint is received.
+    TransferBlocked = 24,
 }
 
 impl AxiomError {
@@ -283,6 +291,8 @@ impl AxiomError {
             20 => Some(Self::Unavailable),
             21 => Some(Self::AbiMismatch),
             22 => Some(Self::PageUnavailable),
+            23 => Some(Self::BufferTooSmall),
+            24 => Some(Self::TransferBlocked),
             _ => None,
         }
     }
@@ -313,6 +323,8 @@ impl fmt::Display for AxiomError {
             Self::Unavailable => "unavailable",
             Self::AbiMismatch => "built for another kernel interface version",
             Self::PageUnavailable => "memory page unavailable",
+            Self::BufferTooSmall => "message does not fit the receive buffers",
+            Self::TransferBlocked => "endpoint transfer blocked",
         };
 
         f.write_str(description)
@@ -536,6 +548,15 @@ pub mod syscall {
     /// Arguments are the address of a `channel::WaitEntry` array, its count,
     /// and a relative timeout in ticks. Returns the first ready index.
     pub const CHANNEL_WAIT: u64 = PROVISIONAL + 9;
+    /// `channel_create(max_bytes, max_handles, pair)`.
+    pub const CHANNEL_CREATE: u64 = PROVISIONAL + 10;
+    /// `channel_send(endpoint, bytes, length, transfers, count)`.
+    pub const CHANNEL_SEND: u64 = PROVISIONAL + 11;
+    /// `channel_receive(endpoint, bytes, capacity, handles, count, info)`.
+    pub const CHANNEL_RECEIVE: u64 = PROVISIONAL + 12;
+    /// `handle_info(handle, info)`.
+    pub const HANDLE_INFO: u64 = PROVISIONAL + 13;
+    // PROVISIONAL + 14 is reserved for channel_call.
     /// Largest `length` accepted by `random`.
     pub const MAX_RANDOM: u64 = 256;
     /// Largest `length` accepted by `write` and `read`.
@@ -547,6 +568,7 @@ pub mod syscall {
 /// Channels: message limits and endpoint rights.
 pub mod channel {
     use crate::Rights;
+    pub use crate::messages::*;
 
     /// Most payload bytes in one message.
     pub const MAX_BYTES: usize = 256;
@@ -1194,7 +1216,16 @@ mod tests {
             [64, 65, 66, 67, 68, 69, 70, 71, 72]
         );
 
-        assert_eq!(syscall::CHANNEL_WAIT, 73);
+        assert_eq!(
+            [
+                syscall::CHANNEL_WAIT,
+                syscall::CHANNEL_CREATE,
+                syscall::CHANNEL_SEND,
+                syscall::CHANNEL_RECEIVE,
+                syscall::HANDLE_INFO
+            ],
+            [73, 74, 75, 76, 77]
+        );
         assert_eq!(syscall::MAX_RANDOM, 256);
         assert_eq!(syscall::VECTOR, 0x80);
         assert_eq!(syscall::STATUS_OK, 0);
@@ -1278,7 +1309,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for code in 1..=22 {
+        for code in 1..=24 {
             assert_eq!(
                 AxiomError::from_code(code).map(AxiomError::code),
                 Some(code)
@@ -1286,12 +1317,14 @@ mod tests {
         }
 
         assert_eq!(AxiomError::from_code(0), None);
-        assert_eq!(AxiomError::from_code(23), None);
+        assert_eq!(AxiomError::from_code(25), None);
         assert_eq!(AxiomError::PeerClosed.code(), 18);
         assert_eq!(AxiomError::TimedOut.code(), 19);
         assert_eq!(AxiomError::Unavailable.code(), 20);
         assert_eq!(AxiomError::AbiMismatch.code(), 21);
         assert_eq!(AxiomError::PageUnavailable.code(), 22);
+        assert_eq!(AxiomError::BufferTooSmall.code(), 23);
+        assert_eq!(AxiomError::TransferBlocked.code(), 24);
     }
 
     #[test]
@@ -1299,7 +1332,7 @@ mod tests {
         fn is_error<E: core::error::Error>(_: &E) {}
 
         let mut seen = Vec::new();
-        for code in 1..=22 {
+        for code in 1..=24 {
             let error = AxiomError::from_code(code).unwrap();
             is_error(&error);
 

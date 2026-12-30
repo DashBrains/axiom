@@ -120,6 +120,21 @@ impl Proxy {
         self.finish()
     }
 
+    /// Makes a syscall whose sixth argument is passed in r9.
+    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    pub(super) fn call_six(&mut self, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
+        self.post_six(number, args);
+        self.finish()
+    }
+
+    /// Posts a syscall whose sixth argument is passed in r9.
+    #[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+    pub(super) fn post_six(&mut self, number: u64, args: [u64; 6]) {
+        let [a, b, c, d, e, f] = args;
+        self.set_word(15, f);
+        self.post(number, [a, b, c, d, e]);
+    }
+
     /// Posts syscall `number` without waiting for it (it may block); the
     /// next `finish` waits for its result.
     pub(super) fn post(&mut self, number: u64, args: [u64; 5]) {
@@ -476,7 +491,7 @@ impl Proxy {
     }
 
     /// Posts a store of one byte to `address` after the next system call.
-    #[cfg(feature = "test-shm-negative")]
+    #[cfg(any(feature = "test-shm-negative", feature = "test-msg"))]
     pub(super) fn write_after(&mut self, address: u64) {
         self.set_word(13, address);
     }

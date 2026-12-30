@@ -16,7 +16,7 @@
 //!   holds (input available, a deadline reached, a child's thread
 //!   finished, a channel wake, or the end of a page wait) (S6).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::AxiomError;
 use object_arena::ObjectId;
@@ -100,6 +100,19 @@ static CURRENT: AtomicUsize = AtomicUsize::new(KERNEL_THREAD);
 static TICKS_CHARGED: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
 /// How many times each thread was switched in.
 static SWITCH_INS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+/// A fault can end a process with interrupts masked. Remember its id here
+/// so task context can close the channel handles with interrupts enabled.
+static CHANNEL_CLEANUP: [AtomicU32; USER_THREADS] = [const { AtomicU32::new(0) }; USER_THREADS];
+
+pub(crate) fn clean_faulted_channels() {
+    for pending in &CHANNEL_CLEANUP {
+        let raw = pending.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            crate::process::close_ended_channels(ObjectId::from_raw(raw));
+        }
+    }
+}
+
 /// Per thread: a channel woke it. Set by senders and by a peer's
 /// destruction, under the `OBJECTS` lock; read and cleared here. The flag,
 /// not the scheduler lock, carries the wakeup, so the scheduler never needs
@@ -318,7 +331,7 @@ pub(crate) fn wake_page_waiters(root: u64) {
 
 /// Ends the page wait of every thread that waits in the address space
 /// `root`, because its page cannot be supplied (the copy tests).
-#[cfg(feature = "test-user-copy")]
+#[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
 pub(crate) fn refuse_page_waiters(root: u64) {
     end_page_waits(root, PAGE_REFUSED);
 }
@@ -426,6 +439,7 @@ fn with_interrupts_masked(switch: impl FnOnce()) {
 
     if were_enabled {
         arch::enable_interrupts();
+        clean_faulted_channels();
     }
 }
 
@@ -458,6 +472,7 @@ pub(crate) fn kernel_yield() {
     arch::disable_interrupts();
     if run_user_threads() {
         arch::enable_interrupts();
+        clean_faulted_channels();
     } else {
         arch::enable_interrupts_and_wait();
     }
@@ -468,6 +483,11 @@ fn set_current_state(state: ThreadState) {
     let current = scheduler.current;
     if let Some(slot) = scheduler.slots.get_mut(current) {
         slot.state = state;
+        if matches!(state, ThreadState::Finished(UserReturn::Fault(_)))
+            && let Some(pending) = CHANNEL_CLEANUP.get(current)
+        {
+            pending.store(slot.process, Ordering::Release);
+        }
         if state == ThreadState::Blocked(Block::Input) {
             slot.console_reader = true;
         }

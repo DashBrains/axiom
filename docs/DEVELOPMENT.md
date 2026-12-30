@@ -452,6 +452,11 @@ These notes cover the implementation through 0.7.0. The
   between the readiness check and park to test that the scheduler keeps
   the wake. `shm-negative` tests a ring-3 store against the receiver's
   read-only mapping.
+- `msg` and `msg-negative` use the proxy's sixth syscall argument for the
+  receive header. They check transfers, sender labels, closure, failure
+  order, queue limits, and allocation failures. Compare both resource
+  counts and heap use after each group. A new endpoint can lose its reader
+  and drain a full queue while a writer keeps it alive.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live

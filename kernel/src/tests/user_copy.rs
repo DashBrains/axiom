@@ -220,7 +220,7 @@ fn queued() -> usize {
         arena
             .iter()
             .filter_map(|(_, object)| object.as_channel().ok())
-            .map(|endpoint| endpoint.queue().len())
+            .filter_map(|endpoint| endpoint.queue().ok().map(message_queue::Queue::len))
             .sum()
     })
 }

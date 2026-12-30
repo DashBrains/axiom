@@ -92,7 +92,8 @@ pub(super) fn spawn(
         if round.memory.must_wait() {
             let version = process::version(round.arena, caller)?;
             for &grant in grants {
-                resolve_spawn_grant(round.handles, version, grant)?;
+                let (access, id) = resolve_spawn_grant(round.handles, version, grant)?;
+                crate::ipc::check_copy(round.arena, id, access.rights)?;
             }
         }
         let present = round.memory.ready()?;

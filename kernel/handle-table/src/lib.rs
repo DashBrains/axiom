@@ -208,10 +208,21 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
 
     /// Closes every live handle, passing each object to `each`.
     pub fn close_all(&mut self, mut each: impl FnMut(T)) {
+        self.close_matching(|_, _| true, |_, object| each(object));
+    }
+
+    /// Closes each matching handle and passes its access and object to `each`.
+    pub fn close_matching(
+        &mut self,
+        mut matches: impl FnMut(Access, T) -> bool,
+        mut each: impl FnMut(Access, T),
+    ) {
         for slot in &mut self.slots {
-            if let Slot::Occupied(entry) = *slot {
+            if let Slot::Occupied(entry) = *slot
+                && matches(entry.access, entry.object)
+            {
                 *slot = Slot::after_close(entry.generation);
-                each(entry.object);
+                each(entry.access, entry.object);
             }
         }
     }

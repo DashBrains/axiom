@@ -23,6 +23,7 @@ mod fs;
 mod handles;
 mod ipc;
 mod memory;
+mod messages;
 mod net;
 mod process;
 mod user_memory;
@@ -43,15 +44,16 @@ pub(crate) fn set_running(process: u32) {
 /// Dispatches a decoded user call on the running thread's kernel stack.
 /// IRQs may run during a call. The timer leaves the call running (S1),
 /// and the call releases every lock before yielding (S2).
-pub(crate) fn handle(number: u64, args: [u64; 5]) -> (u64, u64) {
+pub(crate) fn handle(number: u64, args: [u64; 6]) -> (u64, u64) {
+    scheduler::clean_faulted_channels();
     match dispatch(number, args) {
         Ok(value) => (syscall::STATUS_OK, value),
         Err(error) => (u64::from(error.code()), 0),
     }
 }
 
-fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
-    let [arg0, arg1, arg2, arg3, arg4] = args;
+fn dispatch(number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
+    let [arg0, arg1, arg2, arg3, arg4, _] = args;
     let process = match CURRENT_PROCESS.load(Ordering::Acquire) {
         0 => return Err(AxiomError::Busy),
         raw => ObjectId::from_raw(raw),
@@ -62,7 +64,10 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
 
     match number {
         syscall::WRITE => console::write(process, arg0, arg1, arg2),
-        syscall::EXIT => scheduler::finish_current(UserReturn::Exited(arg0)),
+        syscall::EXIT => {
+            crate::process::close_ended_channels(process);
+            scheduler::finish_current(UserReturn::Exited(arg0))
+        }
         syscall::CLOSE => handles::close(process, arg0).map(|()| 0),
         syscall::DUPLICATE => handles::duplicate(process, arg0, arg1),
         syscall::YIELD => {
@@ -99,13 +104,13 @@ fn dispatch(number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
 
 /// The calls that only a program built for this ABI version reaches (ADR 0044).
 /// For every other program they do not exist.
-fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, AxiomError> {
+fn provisional(process: ObjectId, number: u64, args: [u64; 6]) -> Result<u64, AxiomError> {
     let version = objects::with_objects(|arena, _| crate::process::version(arena, process))?;
     if !version.has_provisional_calls() {
         return Err(AxiomError::InvalidArgument);
     }
 
-    let [arg0, arg1, arg2, arg3, _] = args;
+    let [arg0, arg1, arg2, arg3, arg4, _] = args;
     match number {
         syscall::MEMORY_CREATE => memory::create(process, arg0, arg1, arg2),
         syscall::MEMORY_INFO => memory::info(process, arg0, arg1),
@@ -117,6 +122,10 @@ fn provisional(process: ObjectId, number: u64, args: [u64; 5]) -> Result<u64, Ax
         syscall::ADDRESS_SPACE_QUERY => memory::query(process, arg0, arg1, arg2),
         syscall::ADDRESS_SPACE_PROTECT => memory::protect(process, arg0, arg1, arg2, arg3),
         syscall::CHANNEL_WAIT => ipc::channel_wait(process, arg0, arg1, arg2),
+        syscall::CHANNEL_CREATE => messages::create(process, arg0, arg1, arg2),
+        syscall::CHANNEL_SEND => messages::send(process, arg0, arg1, arg2, arg3, arg4),
+        syscall::CHANNEL_RECEIVE => messages::receive(process, args),
+        syscall::HANDLE_INFO => messages::handle_info(process, arg0, arg1),
         _ => Err(AxiomError::InvalidArgument),
     }
 }

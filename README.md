@@ -137,6 +137,13 @@ clients that stop reading. Counting protocol 2.1 adds counts of up to
 among ready clients. Run `tools/test-serial.sh shm` to see that request and
 the channel waits for queue space, a deadline, or cancellation.
 
+The provisional kernel ABI 1.5 also offers channels with up to 8,192 bytes
+and eight handles per message. Each end has one reader. A message can move
+or copy handles with the same or fewer rights. The receiver sees the direct sender's
+process label. The existing services still use the original channel
+operations. Run `tools/test-serial.sh msg msg-negative` to exercise the new
+operations through ring 3.
+
 With a network device (`tools/run-qemu.sh --net`), the kernel shell also
 starts the network service, `/bin/netd` (`Axiom: services: netd started`;
 ADR 0024–0026). It holds the kernel's frame handle and runs Ethernet, ARP,

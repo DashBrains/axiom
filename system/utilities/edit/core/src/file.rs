@@ -392,6 +392,8 @@ pub fn describe(error: AxiomError) -> &'static str {
         | AxiomError::TimedOut
         | AxiomError::Unavailable
         | AxiomError::AbiMismatch
+        | AxiomError::BufferTooSmall
+        | AxiomError::TransferBlocked
         | AxiomError::PageUnavailable => "unexpected error",
     }
 }
