@@ -1235,16 +1235,21 @@ impl<D: Disk> Fat32<D> {
             Ok(())
         })?;
 
-        let new = NewEntry {
-            dir_start: start,
-            name,
-            attr: ATTR_DIRECTORY,
-            contents: Contents {
-                first_cluster: cluster,
-                size: 0,
-            },
-        };
-        match self.add_entry(&new, None) {
+        // On a damaged volume the cleared cluster can be one that a directory
+        // above still uses, so the way to this directory may be gone.
+        let added = self.directory(dir).and_then(|dir_start| {
+            let new = NewEntry {
+                dir_start,
+                name,
+                attr: ATTR_DIRECTORY,
+                contents: Contents {
+                    first_cluster: cluster,
+                    size: 0,
+                },
+            };
+            self.add_entry(&new, None)
+        });
+        match added {
             Ok(location) => {
                 self.chains_changed();
                 Ok(location)

@@ -870,3 +870,56 @@ fn rename_grows_destination_directory_and_cleans_source_lfn() {
     );
     healthy(&fs);
 }
+
+#[test]
+fn new_entries_are_checked_before_anything_is_written() {
+    let rig = Rig::new(image());
+    let mut fs = rig.mount();
+    let root = fs.root();
+
+    let longest = "n".repeat(64);
+    let created = fs.create(root, &longest).unwrap();
+    assert_eq!(fs.lookup(root, &longest), Ok(created));
+
+    let writes = rig.writes.get();
+    let hello = EntryName::new(root, "hello.txt");
+    assert_eq!(fs.mkdir(root, "a:b"), Err(AxiomError::InvalidPath));
+    assert_eq!(
+        fs.rename(hello, EntryName::new(root, "a:b")),
+        Err(AxiomError::InvalidPath)
+    );
+    assert_eq!(fs.rename(hello, hello), Ok(()));
+    assert_eq!(rig.writes.get(), writes, "a refused or empty change writes");
+
+    // The one free slot between two live ones is too small for a long name.
+    fs.mkdir(root, "gaps").unwrap();
+    let gaps = node(&fs, "gaps").unwrap();
+    for name in ["A", "B", "C"] {
+        fs.create(gaps, name).unwrap();
+    }
+    fs.unlink(gaps, "B").unwrap();
+    fs.create(gaps, "a long name.txt").unwrap();
+    assert_eq!(names(&fs, "gaps"), ["A", "C", "a long name.txt"]);
+
+    healthy(&fs);
+}
+
+#[test]
+fn mkdir_does_not_add_to_a_directory_that_it_cut_off() {
+    let rig = Rig::new(nearly_full(2));
+    let mut fs = rig.mount();
+    fs.mkdir(fs.root(), "above").unwrap();
+    let above = node(&fs, "above").unwrap();
+    fs.mkdir(above, "below").unwrap();
+    fs.sync().unwrap();
+
+    // The FAT is damaged: the only free cluster is the one of `above`.
+    let entry = entry_offset_rw(&fs, "above");
+    let cluster = first_cluster(&rig.image.borrow(), entry);
+    let at = byte_offset(fs.geometry().fat_start.into()) + cluster as usize * 4;
+    set_u32(&mut rig.image.borrow_mut(), at, 0);
+
+    let mut fs = rig.mount();
+    let below = node(&fs, "above/below").unwrap();
+    assert_eq!(fs.mkdir(below, "new"), Err(AxiomError::NotFound));
+}

@@ -19,9 +19,14 @@ allocations, dependencies, `unsafe`, or public interface changes.
   units plus the short slot) instead of returning a 21-slot `Slots` struct
   by value. `add_entry` takes the already-validated directory cluster from
   its four private callers instead of repeating `directory` and `find`.
+  `make_directory` reads the directory again after it has cleared the new
+  cluster, because on a damaged volume that cluster can be one that a
+  directory above still uses. It then reports `NotFound`, as before.
 - `system/filesystem/fat32/src/tests/writes.rs` adds a host test for
   renaming a long-named file into a full directory that must grow, plus the
-  `NoSpace` refusal when no free cluster remains.
+  `NoSpace` refusal when no free cluster remains. Two more tests cover the
+  checks before the first write, the longest name, a free run broken by a
+  live entry, and `mkdir` on a volume whose FAT is damaged.
 - `kernel/src/tests/fat_write.rs`, `tools/test-serial.sh`, and `README.md`
   add a ring-3 rename into a growing directory to `fat-write` (67 checks).
 - No dependency was added.
@@ -43,7 +48,7 @@ Debug kernel `sub rsp` sums from `llvm-objdump -d --demangle --no-show-raw-insn`
 
 Checks on arm64 macOS with Bash 3.2.57 and QEMU 11.1.2:
 
-- `cargo test -p fat32` passed 30 host tests.
+- `cargo test -p fat32` passed 32 host tests.
 - `cargo clippy --workspace --all-targets -- -D warnings` passed with
   default features and with `--features kernel/test-fat-write`.
 - `cargo fmt --all --check`, `tools/check-layout.sh`,
