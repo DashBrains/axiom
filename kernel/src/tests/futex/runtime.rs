@@ -84,15 +84,15 @@ fn condition_deadline(c: &mut Checks, program: &mut JobProgram) {
 
         // Give the job a turn even if it was still parked on the job channel
         // when we sent the request. The clock stays fixed through preemption.
-        loop {
+        let state = loop {
             turn();
             let state = program.first_thread_state();
-            if matches!(state, ThreadState::Blocked(_)) {
-                c.check("a short condition deadline parks until its tick")
-                    .equals(state, ThreadState::Blocked(Block::Word { deadline }));
-                break;
+            if state != ThreadState::Runnable {
+                break state;
             }
-        }
+        };
+        c.check("a short condition deadline parks until its tick")
+            .equals(state, ThreadState::Blocked(Block::Word { deadline }));
         clock::advance_to(deadline);
     });
     c.check("the wait times out and reacquires the mutex")
