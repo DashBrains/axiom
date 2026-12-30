@@ -51,8 +51,10 @@ The connect endpoint is only for HELLO. The service sends the reply on
 the new channel with zero handles. The reply carries the service's
 protocol, major, and highest minor as fields after its outcome. It uses
 outcome 0 to accept, 4 if full, and 7 for another protocol, another
-major, or a minor above its own. An accepted connection uses the minor
-the client proposed. The service sends only events and outcomes of
+major, a minor above its own, or a channel too small for the service's
+largest reply. If the refusal cannot fit, the service closes the channel.
+An accepted connection uses the minor the client proposed. The service
+sends only events and outcomes of
 that minor version. Any nonzero outcome is a refusal, including a
 number the client has never seen. The service closes the new endpoint
 after a refusal without starting work. If the channel closes and no answer
@@ -60,9 +62,9 @@ to HELLO was queued, the client reports that the service is gone.
 
 Clients may queue requests before the reply. They wait for acceptance
 before transferring another endpoint, so the kernel can first remove
-the HELLO endpoint from the connect queue. A private counting service
-uses the same handshake. A channel handed over by an operation inherits
-that connection's protocol and version. It does not negotiate again.
+the HELLO endpoint from the connect queue. A channel handed over by an
+operation inherits that connection's protocol and version. It does not
+negotiate again.
 
 ### Fields and handles
 
@@ -93,11 +95,11 @@ the problem.
 A handle travels in the kernel's handle array. Definitions specify order,
 kind, and rights. Services refuse a wrong number of handles or any handle
 they can identify as unusable before work. The receiver closes each
-handle it does not keep. ABI 1.5 adds `handle_info` and returns the kind and
-rights of handles received on new channels. The current services still use
-the old operations. They check waitability for read access and end the
-connection if a later send fails. [ADR 0046](0046-handles-and-messages.md)
-defines the new operations.
+handle it does not keep. Both boot services check received kinds and
+rights before performing work. They use `handle_info` to read channel
+limits. Clients move the service reader in HELLO, then use `channel_call`
+for requests with replies. The service copies the kernel's ID into the
+reply. [ADR 0046](0046-handles-and-messages.md) defines the channel operations.
 
 ### Counting shared memory
 
@@ -126,13 +128,30 @@ Stream messages have no correlation id and carry no handles. Kind 1 is
 data with 1 to 255 bytes. Kind 2 is client shutdown with no body, sent
 once after its last data. Kind 3 is service close with one status byte,
 sent once after the service's last data. Senders retain data when the
-queue is full. A channel that ends before close leaves the reason
+queue is full, and when a send returns `OutOfMemory` because no memory is
+left for messages. That says nothing about the receiver, so they try
+again. A channel that ends before close leaves the reason
 unknown. A malformed message or one in the wrong direction ends the
 stream. The service attempts to send close with `BadRequest` before
 aborting it. A client closes its channel when it receives such a message.
 Closing the client's channel aborts the TCP connection even after
-shutdown. The kernel's `call` is unavailable on streams because stream
-messages carry no request id.
+shutdown.
+
+A stream belongs to the client whose `OPEN` made it, and a client keeps its
+control channel as long as its streams. When the control channel ends, the
+service aborts the client's streams and frees their places before another
+client can take the place of that one. This is so for a client that closes the
+channel, one that ends, and one the service disconnects because it broke
+the protocol or did not read its replies. A connection whose stream has
+already ended is finished by TCP alone. The service refuses an `OPEN` with
+`BadRequest` if the stream has room for less than 256 bytes, if it can carry
+handles, or if its other end has no reader. A client creates it with
+`channel_create(256, 0)`. The kernel's `call` is unavailable on streams because
+stream messages carry no request id.
+
+The service notices the end of a control channel when it next reads it. While an
+`OPEN` or another request is in progress, that is when the request is answered,
+within its timeout.
 
 ### Outcomes and refusal
 
@@ -238,20 +257,24 @@ definition and no external dependency.
 
 Both services allow one outstanding request per client and try to
 reply in request order. They drop a client whose reply queue is full.
-Closing a channel cancels work the service can still cancel. Deadlines
-are relative ticks. The counting operation changes the offset of the
-shared open file and may return an unknown outcome after consuming data.
+Closing a channel cancels work the service can still cancel. An ordinary
+reply that the kernel has no memory for counts as one the client did not
+take, so the service disconnects the client. A reply to `channel_call` needs
+no new memory. Deadlines are relative ticks. The counting operation reads at
+most as many bytes as the file has when it starts. It changes the offset of
+the shared open file and may return an unknown outcome after consuming data.
 TCP has its own channel to carry its lifetime and backpressure. Bulk
 data beyond the channel envelope belongs in a memory object.
 
 Host tests verify number inventories, golden encodings, strict lengths,
 canonical fields, and single-bit changes. QEMU cases exercise the service
-loops, refusals, and isolation between clients. The `netd` guest proves
-that a reply sent in the request direction closes only that client. The
-`tcp` guest verifies that failed delivery on a read-only stream does not
-stop other clients, and that a socket closing leaves its sibling visible
-in the connection list. Ownership of a retained channel copy is a separate
-kernel issue. See [the security policy](../../SECURITY.md).
+loops, refusals, and isolation between clients. The `netd` and `services`
+guests check that a reply sent in the request direction closes only that client.
+The `tcp` guest checks that the service rejects a read-only stream grant
+before opening a connection and that a closed stream leaves its sibling
+visible in the connection list. It also checks that streams end with the
+client that opened them, and that a transfer survives a time without memory
+for messages.
 
 The first v2 release image used 117 pages for `fetch`, compared with 116
 at the starting revision. It keeps three of the 120 permitted pages

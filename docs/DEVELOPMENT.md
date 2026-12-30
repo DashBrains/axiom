@@ -557,13 +557,17 @@ These notes cover the implementation through 0.7.0. The
   Check that the program consumed all input. Print a newline after it
   exits if it may have left a partial line. Check saved files through the
   proxy and with host `mkfatdisk --list` and `--check` on a writable fixture.
+- `services` and `netd` use ring-3 clients to check HELLO admission,
+  reader moves, and request and reply ownership. The `services` fixture
+  runs the real `wc` binary, inspects the kernel-assigned request ID,
+  and checks that `wc` reports an unknown outcome and sends no second
+  count. `netclient` supplies shared network test helpers.
 - Test images start no boot services by default. To test one, call
   `services::start` and give a proxy its connect endpoint. For programs
   using slot 3, start both services. Check idleness using the service's
   process, `process::thread_slot`, and `scheduler::switch_ins`, compared
-  with a busy baseline. To prove a client used an existing service,
-  leave it one stack slot so starting its own would fail. In interactive
-  images the boot services count toward `objects` and `mem`.
+  with a busy baseline. In interactive images the boot services count
+  toward `objects` and `mem`.
 - `case_boots` counts boots. Each session has its own log and
   `check_case` branch. Interactive sessions can use the `disk` image.
   Kernel tests use their case image. Between boots, `host_check` checks

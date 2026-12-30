@@ -1,5 +1,129 @@
 # Axiom status
 
+## M35 messages, step 3
+
+Complete. The boot counting and network services use the provisional
+native message ABI 1.6. The kernel moves the only connect reader into
+each service. Clients get a writer and move a reader in HELLO. Requests
+use `channel_call`, and streams use ordinary sends and receives.
+Neither service waits on an individual client's reply queue.
+`wc` uses the boot counting service and reports `wc: no counting service`
+with exit status 1 when it has no connect grant.
+
+- `kernel/src/ipc/` and `kernel/src/process/` create and transfer the
+  boot service endpoints. `runtime/native/` handles the capability moves,
+  HELLO validation, and typed requests.
+- `system/networking/netd/` and `system/utilities/` migrate the services
+  and clients. The protocol encodings and versions are unchanged. The
+  new HELLO path refuses a channel that cannot carry the largest reply.
+- The guest fixtures check refusal, transfer ownership, full queues,
+  peer loss, and continued service for other clients. The typed `wc`
+  test verifies a kernel-assigned request ID and an unknown outcome
+  without a repeat. The `services` case checks 70 conditions, `netd`
+  checks 55, and `tcp` checks 37. The 49 `ipc` and 34 `shm` checks still
+  pass.
+- The README, security policy, design, development notes, architecture,
+  invariants, and ADRs 0043 and 0046 describe the current behavior.
+  The security policy now names the retained-reader fault only for 0.7.0
+  and earlier releases.
+  No dependency was added.
+
+Checks on arm64 macOS with QEMU 11.1.2 and Bash 3.2.57:
+
+- `cargo test -p abi -p handle-table -p wire -p word-count -p net-protocol
+  -p user-runtime` passed 110 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with its
+  default features and with `kernel/lint-all-cases` and every kernel test
+  feature. ARM64 Clippy passed for `axiom-loader` and for the default,
+  `qemu-test`, `test-breakpoint`, and `test-panic` kernel builds.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed
+  `services netd ipc`, `shm msg msg-call`, `service net https`, and
+  `userland shell abi-version` in debug. The release cases
+  `services netd https` passed. The HTTPS check in each profile includes
+  a second boot without RDRAND. `netclient` is a test helper compiled with the
+  network cases.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed. All six mutation runs failed the intended checks and were
+  reverted. Hosted CI covers the remaining cases and full suites.
+
+The merged thread lifecycle stops the service after the kernel queues the
+request and before the service can read it. The reaper withdraws the reader,
+and the caller receives `OutcomeUnknown`. Three guest tests share a test-only
+hook at request commit. The TCP fixture grants `TRANSFER` for its invalid
+`OPEN` and closes the refused stream handle once.
+
+- Workspace Clippy passed with `cargo clippy --workspace --all-targets --
+  -D warnings` in the default and combined kernel test configurations.
+  `cargo fmt --all --check`, `tools/check-layout.sh`, and the Git whitespace
+  checks passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh` passed
+  `services netd ipc`, `shm service`, `stop last-close msg-call`, `spawn`,
+  and `tcp` in debug. It passed `--release services netd`. The TCP runner
+  also checked the peer's SYN and reset counts.
+- Each of the three service-death tests failed its `OutcomeUnknown`
+  assertion when the service was allowed to answer. All mutations were
+  reverted.
+
+A program that has ended keeps no TCP connection. A stream belongs to the
+client whose `OPEN` made it, and `netd` aborts it when that client's control
+channel ends. A stream must be a channel for zero handles. Otherwise a program
+could leave its control end in the queue of a stream, or two clients could keep
+each other. `fetch` now keeps its control channel as long as the stream. The
+protocol version stays 2.0. A client built for the old channels cannot reach
+the service, because the kernel refuses its `send` on the new connect channel.
+
+- `netd`, `fetch`, and `nc` keep their data and try again when no memory is
+  left for a message. Before, `netd` aborted the connection.
+- `netd` refuses an `OPEN` whose stream has no reader left before it connects.
+- `wcd` reads at most as many bytes as the file has when the count starts.
+  `protocols/word-count/src/tally.rs` holds the loop, with host tests for an
+  offset that moves back and a file that grows.
+- `services` and `netd` test HELLO with a channel one byte below the largest
+  reply and exactly at it. `tcp` tests an `OPEN` with a 255-byte channel and
+  with one for a handle.
+- The `netd` check of a client that does not read waits until the service
+  has closed its end, where it waited 20 ticks before. The two checks of a
+  kept writer put a request in the queue first. The refusals of small
+  channels also check that the channel closes. No expectation was relaxed.
+- The `tcp` runner expects 9 connections to the echo port, 8 resets from the
+  guest there, 2 bulk transfers, and 4 connections to the port with a closed
+  window, for the new checks.
+
+Checks for these changes, on the same host:
+
+- `cargo test -p abi -p handle-table -p wire -p word-count -p net-protocol
+  -p user-runtime` passed 116 host tests.
+- Workspace Clippy passed with `-D warnings`, with default features and with
+  every kernel test feature together. `cargo fmt --all --check`,
+  `tools/check-layout.sh`, `shellcheck tools/*.sh`, and `git diff --check`
+  passed.
+- `tools/test-serial.sh` passed `services netd tcp ipc shm` and `service ping
+  net http https` in debug, and `--release services netd tcp`.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed.
+- After the rule on zero handles, `tools/test-serial.sh` passed `tcp netd
+  services route http https` in debug and `--release tcp netd services`.
+  Without that rule the new `tcp` check fails.
+- Ten mutations failed the intended checks and were reverted. Nine change the
+  services or clients and fail a guest case. One removes the byte bound in
+  `tally.rs` and fails two host tests.
+
+A program can still take all client places, both TCP connections, or the
+message memory while it runs. `SECURITY.md` says so. A client that sends its
+requests with `channel_send` loses its connection and its streams if there is
+no memory for a reply. The shipped clients use `channel_call`, whose reply
+has its memory reserved.
+
+A parent can still use the old channel calls with a service that supports
+them. The kernel's reader move is limited to starting a boot service.
+Job quotas, revocation, a live pager, and sibling-thread cases await
+their respective mechanisms.
+
 ## FAT32 kernel stack use
 
 Complete. Debug kernel stack use dropped on both FAT32 `rename` into a

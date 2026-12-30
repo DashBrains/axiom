@@ -50,7 +50,7 @@ pub(super) fn run() {
 
     let entry = services::connect(Service::Network).expect("connect endpoint");
     {
-        let (mut p, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
+        let (mut p, handles) = Proxy::for_version(abi::version::CURRENT, &[(entry, Rights::WRITE)]);
         let entry = handles[0];
         let ch = connected(&mut p, entry).expect("connect");
 
@@ -215,17 +215,20 @@ fn invalid_empty_name(p: &mut Proxy, ch: Handle) -> Status {
 }
 
 fn clients(c: &mut Checks, p: &mut Proxy, ch: Handle) {
-    let (mut p2, handles) = Proxy::new(&[(
-        services::connect(Service::Network).expect("entry"),
-        Rights::WRITE,
-    )]);
+    let (mut p2, handles) = Proxy::for_version(
+        abi::version::CURRENT,
+        &[(
+            services::connect(Service::Network).expect("entry"),
+            Rights::WRITE,
+        )],
+    );
     let ch2 = connected(&mut p2, handles[0]).expect("connect");
     let slow = Request::Resolve {
         timeout: 200,
         name: b"silent.axiom.test",
     };
 
-    p.send(ch, &encode(&slow), &[]).expect("send");
+    p.send_native(ch, &encode(&slow), &[]).expect("send");
 
     c.check("a lookup waiting on a silent server does not hold up another client's")
         .equals(

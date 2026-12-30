@@ -14,7 +14,9 @@ use net_protocol::{
 };
 use user_runtime::abi::process;
 use user_runtime::abi::{AxiomError, Handle};
-use user_runtime::{Out, ServiceConnectError, ServiceRequestError, Start, print, println};
+use user_runtime::{
+    Out, OwnedHandle, ServiceConnectError, ServiceRequestError, Start, print, println,
+};
 
 user_runtime::main!(run);
 
@@ -70,13 +72,10 @@ enum Failure {
 fn fetch(network: Handle) -> Result<Report, Failure> {
     let client =
         user_runtime::connect_service(network, VERSION, PATIENCE).map_err(Failure::Connect)?;
-    let report = ask_all(client);
-    user_runtime::close_quietly(client);
-
-    report
+    ask_all(&client)
 }
 
-fn ask_all(client: Handle) -> Result<Report, Failure> {
+fn ask_all(client: &OwnedHandle) -> Result<Report, Failure> {
     Ok(Report {
         config: ask(client, Request::Config)?,
         status: ask(client, Request::Status)?,
@@ -85,7 +84,7 @@ fn ask_all(client: Handle) -> Result<Report, Failure> {
     })
 }
 
-fn ask<T: Reply>(client: Handle, request: Request<'_>) -> Result<T, Failure> {
+fn ask<T: Reply>(client: &OwnedHandle, request: Request<'_>) -> Result<T, Failure> {
     let mut message = [0u8; MAX_MESSAGE];
     let length = request
         .encode(&mut message)
@@ -95,7 +94,7 @@ fn ask<T: Reply>(client: Handle, request: Request<'_>) -> Result<T, Failure> {
         client,
         user_runtime::ServiceCall {
             request: message.get(..length).unwrap_or(&[]),
-            grants: &[],
+            transfers: &mut [],
             timeout: PATIENCE,
         },
         &mut reply,

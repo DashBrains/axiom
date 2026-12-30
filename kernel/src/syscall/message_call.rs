@@ -35,6 +35,8 @@ pub(super) fn call(caller: ObjectId, args: [u64; 3]) -> Result<u64, CallError> {
     };
     let handle = user_handle(raw)?;
     let (thread, reply) = begin(caller, handle, (pointer, timeout, deadline))?;
+    #[cfg(any(feature = "test-ipc", feature = "test-netd", feature = "test-services"))]
+    crate::tests::after_call_commit(caller, thread);
     finish_call(caller, thread, (deadline, &reply))
 }
 

@@ -61,7 +61,8 @@ pub(super) fn run() {
 
     {
         let entry = services::connect(Service::Network).expect("connect endpoint");
-        let (mut net, handles) = Proxy::new(&[(entry, Rights::WRITE)]);
+        let (mut net, handles) =
+            Proxy::for_version(abi::version::CURRENT, &[(entry, Rights::WRITE)]);
         let ch = connected(&mut net, handles[0]).expect("connect");
         wait_configured(&mut net, ch);
         net.close(ch).expect("close");

@@ -170,7 +170,9 @@ impl UserContext {
     #[cfg(any(
         feature = "test-spawn",
         feature = "test-ipc",
+        feature = "test-netd",
         feature = "test-services",
+        feature = "test-tcp",
         feature = "user-page-hooks"
     ))]
     pub(crate) fn handle(&self) -> Handle {
