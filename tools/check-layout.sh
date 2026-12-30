@@ -210,11 +210,6 @@ if ((${#kernel_sources[@]})); then
                 }
             }
 
-            # User-space device access replaces the kernel PCI transport.
-            if (symbol == "PciConfig")
-                return token[i+1] != "as" &&
-                    (path == "kernel/src/devices/mod.rs" || path == "kernel/src/devices/virtio.rs")
-
             # The clock service takes over from this RTC sample.
             if (path == "kernel/src/devices/wall_clock.rs") {
                 if (symbol == "cmos")

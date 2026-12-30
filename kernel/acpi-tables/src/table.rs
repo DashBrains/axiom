@@ -41,6 +41,8 @@ pub enum Error {
     McfgBusOrder,
     McfgBusOverlap(u16),
     McfgAddressOverflow,
+    McfgBase(u64),
+    FadtPortBlock(u64),
 }
 
 impl fmt::Display for Error {
@@ -105,6 +107,8 @@ impl fmt::Display for Error {
                 write!(f, "overlapping MCFG bus ranges in segment {segment}")
             }
             Self::McfgAddressOverflow => f.write_str("MCFG address range overflows"),
+            Self::McfgBase(base) => write!(f, "invalid MCFG base address {base:#x}"),
+            Self::FadtPortBlock(address) => write!(f, "invalid FADT port block at {address:#x}"),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 mod firmware;
 
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::memory::Permissions;
@@ -19,6 +20,7 @@ use super::local_apic::LocalApic;
 use super::message_interrupts;
 use super::pic;
 use super::user::{self, FaultKind, FaultSite, SyscallFrame};
+use crate::arch::FirmwareRanges;
 use crate::console;
 use crate::memory::frame::{FRAME_BYTES, FRAME_SIZE};
 use crate::memory::{MemoryError, mmio};
@@ -36,6 +38,7 @@ static TAKEOVER_IDT: Once<InterruptDescriptorTable> = Once::new();
 static FINAL_IDT: Once<InterruptDescriptorTable> = Once::new();
 static LOCAL: Once<LocalApic> = Once::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
+static FIRMWARE_RANGES: Once<FirmwareRanges> = Once::new();
 static TAKEOVER_COUNTS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 static ERROR_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -410,6 +413,15 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
     let tables = firmware::read(root)?;
     let local_apic = LocalApic::map()?;
     let wiring = Wiring::map(&tables.madt, local_apic.physical)?;
+    let controllers = tables.config_space.map(|mut memory| {
+        memory.extend(wiring.pages());
+        memory.push(page(local_apic.physical));
+        memory
+    });
+    FIRMWARE_RANGES.call_once(|| FirmwareRanges {
+        controllers,
+        ports: tables.ports,
+    });
     let local = LOCAL.call_once(|| local_apic);
 
     takeover(local, &wiring)?;
@@ -426,6 +438,22 @@ pub(crate) fn start_interrupts(root: Option<u64>) -> Result<(), InterruptError> 
     STARTED.store(true, Ordering::Release);
     cpu_interrupts::enable();
     Ok(())
+}
+
+/// The ranges that the firmware tables name. Before [`start_interrupts`] none
+/// of them is known.
+pub(crate) fn firmware_ranges() -> &'static FirmwareRanges {
+    static UNKNOWN: FirmwareRanges = FirmwareRanges {
+        controllers: None,
+        ports: None,
+    };
+    FIRMWARE_RANGES.get().unwrap_or(&UNKNOWN)
+}
+
+/// The page that holds the registers at `physical`.
+fn page(physical: u64) -> Range<u64> {
+    let start = physical & !(FRAME_SIZE - 1);
+    start..start.saturating_add(FRAME_SIZE)
 }
 
 struct Wiring {
@@ -469,6 +497,13 @@ impl Wiring {
             controllers,
             serial,
         })
+    }
+
+    fn pages(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.controllers
+            .iter()
+            .flatten()
+            .map(|controller| page(u64::from(controller.descriptor.address)))
     }
 
     fn route_serial(&self, destination: u8) {

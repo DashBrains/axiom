@@ -45,7 +45,7 @@ Code and tests outrank stale docs. Read the latest entry in `docs/status.md` fir
 - Interrupt, exception, panic, and early-boot paths are bounded, non-blocking, and allocation-free, and take no lock interrupted code may hold (A5, I1, I3). Handlers acknowledge hardware and update minimal shared state without running task or shell logic.
 - Never yield the CPU while holding a lock (S2), and follow the lock order (A6).
 - Validate every user pointer, syscall number, length, handle, ELF field, device descriptor, packet field, and on-disk field before acting (`docs/DEVELOPMENT.md` rule 4, U6).
-- Ring 3 may use x87, SSE, and SSE2. The scheduler saves them when a user thread leaves that has not finished, and loads them when one comes (I7). The kernel and, for now, the shipped programs are soft-float. Use `tools/build-image.sh` for reproducible boot archives.
+- Ring 3 may use x87, SSE, and SSE2. The scheduler saves them when a user thread leaves that has not finished, and loads them when one comes (I7). The kernel is soft-float. The programs are built for `x86_64-axiom-user`, which has SSE and SSE2 (`tools/programs.sh`). Use `tools/build-image.sh` for reproducible boot archives.
 
 ## Lints and dependencies
 

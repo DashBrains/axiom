@@ -1203,9 +1203,10 @@ still a separate process and can still be restarted, but it is not contained.
 Axiom says so in the boot log and labels the machine's profile as weaker. A
 strict profile refuses such drivers instead.
 
-Drivers use the same contract in both cases. They receive opaque device
-addresses, never physical ones. When a driver stops, the device is quiesced
-first, and only then is its memory reused.
+Drivers use the same contract in both cases. They receive device addresses and
+must not take them for physical ones. Without an IOMMU the two are equal, and
+with one they are not. When a driver stops, the device is quiesced first, and
+only then is its memory reused.
 
 ---
 

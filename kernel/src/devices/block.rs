@@ -2,7 +2,8 @@
 //! serves polled, bounded requests from kernel code.
 //!
 //! - **Binding:** only vendor `0x1af4`, device `0x1042` (modern
-//!   virtio-blk). The boot disk sits on another controller (AHCI under
+//!   virtio-blk), the first one found, which it claims in the registry.
+//!   The boot disk sits on another controller (AHCI under
 //!   QEMU q35), so it is never bound (D5).
 //! - **Writes:** allowed only when the device's ID is `axiom-data`, the
 //!   serial the runners give the disposable data disk (D5).
@@ -17,7 +18,7 @@ use core::fmt;
 use spin::Mutex;
 use virtio_blk::{DATA_PAGES, Deadline, Pages, VirtioBlk};
 
-use super::virtio::{Region, dma_page, regions};
+use super::virtio::{Region, claim, dma_page};
 pub(crate) use super::virtio::{SetupError, VIRTIO_VENDOR};
 use crate::memory::MemoryError;
 use crate::scheduler::clock;
@@ -145,18 +146,20 @@ pub(crate) fn is_data_disk(id: &[u8; virtio_blk::ID_BYTES]) -> bool {
 
 /// Finds and binds the block device. Called once by `devices::init`.
 pub(super) fn probe() -> Result<Info, BlockError> {
-    let (functions, count) = super::functions();
-    let function = functions
-        .iter()
-        .take(count)
-        .flatten()
+    let function = super::functions()
         .find(|f| f.vendor_id == VIRTIO_VENDOR && f.device_id == VIRTIO_BLK_MODERN)
-        .copied()
         .ok_or(BlockError::NoDevice)?;
 
-    let regions = super::with_config(|config| regions(config, function.address, 8))
-        .ok_or(BlockError::NoDevice)?
-        .map_err(BlockError::Setup)?;
+    let block = bind(function.address)?;
+    let info = describe(&block);
+    *BLOCK.lock() = Some(block);
+
+    Ok(info)
+}
+
+/// Claims a virtio-blk function and sets up its driver.
+fn bind(address: pci::Address) -> Result<Block, BlockError> {
+    let regions = claim(address, 8).map_err(BlockError::Setup)?;
     let pages = dma_pages().map_err(|error| BlockError::Setup(SetupError::Memory(error)))?;
 
     // SAFETY: the pages are fresh DMA pages (zeroed RAM frames mapped into
@@ -166,16 +169,12 @@ pub(super) fn probe() -> Result<Info, BlockError> {
         unsafe { VirtioBlk::new(regions, pages, TickDeadline::new) }.map_err(BlockError::Driver)?;
     let id = driver.device_id().map_err(BlockError::Driver)?;
 
-    let block = Block {
-        address: function.address,
+    Ok(Block {
+        address,
         writable: is_data_disk(&id),
         driver,
         id,
-    };
-    let info = describe(&block);
-    *BLOCK.lock() = Some(block);
-
-    Ok(info)
+    })
 }
 
 /// The driver's permanent DMA pages.
@@ -310,4 +309,43 @@ pub(crate) fn faulty_read(sector: u64, fault: virtio_blk::Fault) -> Result<(), B
             .faulty_read(sector, fault)
             .map_err(BlockError::Driver)
     })
+}
+
+/// The kernel's driver on a disk beside the one that it uses (test kernels).
+/// Its memory stays allocated.
+#[cfg(feature = "test-device-reset")]
+pub(crate) struct SpareDisk(Block);
+
+#[cfg(feature = "test-device-reset")]
+impl SpareDisk {
+    pub(crate) fn bind(address: pci::Address) -> Result<Self, BlockError> {
+        bind(address).map(Self)
+    }
+
+    pub(crate) fn address(&self) -> pci::Address {
+        self.0.address
+    }
+
+    /// Turns on what a reset turned off, and leaves the device's own state.
+    pub(crate) fn enable(&self) -> Result<(), BlockError> {
+        super::virtio::enable(self.0.address).map_err(BlockError::Setup)
+    }
+
+    pub(crate) fn reinitialize(&mut self) -> Result<(), BlockError> {
+        self.0.driver.reinitialize().map_err(BlockError::Driver)
+    }
+
+    pub(crate) fn read(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.0
+            .driver
+            .read(sector, buffer)
+            .map_err(BlockError::Driver)
+    }
+
+    pub(crate) fn write(&mut self, sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        self.0
+            .driver
+            .write(sector, buffer)
+            .map_err(BlockError::Driver)
+    }
 }

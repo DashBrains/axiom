@@ -98,6 +98,18 @@ pub struct TableLocation {
     pub header: SdtHeader,
 }
 
+/// What all entries of the root table say about one signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableSearch {
+    /// The first table with the signature.
+    pub first: Option<TableLocation>,
+    /// Another table has the signature too.
+    pub is_repeated: bool,
+    /// The header of some entry cannot be read, so that table could have the
+    /// signature as well.
+    pub has_unreadable: bool,
+}
+
 /// Validated XSDT with byte-aligned little-endian entries.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Xsdt<'a> {
@@ -157,5 +169,40 @@ impl<'a> Xsdt<'a> {
         }
 
         Ok(None)
+    }
+
+    /// Looks at every entry, for a table that counts only if it is the only
+    /// one. The callback is the one of [`Self::find`], and the first match is
+    /// the same.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a callback error that the caller cannot treat as unreadable.
+    pub fn find_all<E>(
+        &self,
+        signature: [u8; 4],
+        mut read_header: impl FnMut(u64) -> Result<Option<SdtHeader>, E>,
+    ) -> Result<TableSearch, E> {
+        let mut search = TableSearch {
+            first: None,
+            is_repeated: false,
+            has_unreadable: false,
+        };
+        for address in self.addresses().filter(|address| *address != 0) {
+            let Some(header) = read_header(address)? else {
+                search.has_unreadable = true;
+                continue;
+            };
+            if header.signature() != signature {
+                continue;
+            }
+            if search.first.is_some() {
+                search.is_repeated = true;
+            } else {
+                search.first = Some(TableLocation { address, header });
+            }
+        }
+
+        Ok(search)
     }
 }
