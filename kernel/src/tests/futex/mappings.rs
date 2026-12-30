@@ -2,7 +2,7 @@
 //! program mean for a thread that waits for a word.
 
 use abi::channel::{FOREVER, WaitCondition};
-use abi::memory::Permissions;
+use abi::memory::{Permissions, UNMAP_TO_RESERVED};
 use abi::{AxiomError, syscall};
 use alloc::format;
 use alloc::vec::Vec;
@@ -59,7 +59,11 @@ pub(super) fn ends(c: &mut Checks) {
             let mut outside = OUTSIDE.map(|at| Waiter::parked(&mut pair.first, at, flags));
             let mut inside = INSIDE.map(|at| Waiter::parked(&mut pair.first, at, flags));
             let mut chosen = Waiter::parked(&mut pair.first, FIRST, flags);
-            let before = outside.each_ref().map(Waiter::rest);
+            let mut stranger = program_with_words();
+            stranger.map_new(PAGE_OF_WORDS, PAGE).expect("map a page");
+            super::fill(&mut stranger, PAGE_OF_WORDS);
+            let beside = Waiter::parked(&mut stranger, INSIDE[0], flags);
+            let before = (outside.each_ref().map(Waiter::rest), beside.rest());
             let woken = wake_one(&pair, flags);
 
             // No program runs before the count.
@@ -74,11 +78,14 @@ pub(super) fn ends(c: &mut Checks) {
             c.check(&format!(
                 "the last step of {name} takes the {scope} waits for its words out"
             ))
-            .equals((woken, registrations()), (Ok(1), 2 * sets(flags)));
+            .equals((woken, registrations()), (Ok(1), 3 * sets(flags)));
 
             some_turns();
-            c.check("the waits next to it go on")
-                .equals(outside.each_ref().map(Waiter::rest), before);
+            c.check("the waits next to it go on, and one at the same address in another program")
+                .equals(
+                    (outside.each_ref().map(Waiter::rest), beside.rest()),
+                    before,
+                );
             let woken = OUTSIDE.map(|at| wake_now(&pair.first, (at, 1, flags)));
             c.check("and still get their wakes").equals(
                 (woken, outside.each_mut().map(Waiter::result)),
@@ -97,11 +104,21 @@ pub(super) fn ends(c: &mut Checks) {
             .equals((registrations(), waiter.result()), (0, INVALID));
 
         let mut client = program_with_words();
+        let mut waiter = Waiter::parked(&mut client, FREE, flags);
+        let (number, mut args) = client.unmap_args(FREE, PAGE);
+        args[3] = UNMAP_TO_RESERVED.into();
+        let unmapped = client.proxy.call(number, args);
+        c.check("so does one that keeps the range reserved").equals(
+            (unmapped, registrations(), waiter.result()),
+            (Ok(0), 0, INVALID),
+        );
+
+        let mut client = program_with_words();
         let space = client.hooks();
         let mut waiter = Waiter::new(&mut client);
         arm(1, move || space.unmap(FREE));
         waiter.post(wait_args(FREE, flags));
-        c.check("so does one between the check and the park")
+        c.check("and one between the check and the park")
             .equals(waiter.result(), INVALID);
     }
 }

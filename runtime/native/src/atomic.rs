@@ -46,9 +46,10 @@ pub enum WordWait {
 ///
 /// # Errors
 ///
-/// `TimedOut` if the word still holds `expected` at the deadline,
-/// `PageUnavailable` if its page cannot be supplied, and `InvalidArgument` if
-/// another thread unmaps the page or takes the access away during the wait.
+/// `TimedOut` if the word still holds `expected` at the deadline, or if its page
+/// has not come by then, `PageUnavailable` if the page cannot be supplied, and
+/// `InvalidArgument` if another thread unmaps the page or takes the access away
+/// during the wait.
 pub fn atomic_wait(
     word: &AtomicU32,
     expected: u32,

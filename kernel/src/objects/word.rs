@@ -18,7 +18,7 @@ use object_arena::ObjectId;
 
 use super::wait::{Event, waiters};
 use super::{ObjectArena, Thread};
-use crate::scheduler::{self, ThreadSet};
+use crate::scheduler::{self, Member, ThreadSet};
 
 /// What a wait and a wake have in common if they meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,22 +85,35 @@ pub(crate) fn wake(arena: &mut ObjectArena, key: Key, count: u32) -> u32 {
     let Some(&mut candidates) = waiters(arena, key.owner(), Event::Word) else {
         return 0;
     };
-    let mut waiting = scheduler::members(candidates).map(|member| {
-        let member = member.filter(|member| !member.is_marked)?;
-        let wait = record(arena, member.thread).filter(|wait| wait.key == key)?;
-        Some((wait.order, member.thread))
-    });
-    waiting.sort_unstable_by_key(|entry| entry.map_or(u64::MAX, |(order, _)| order));
+    let members = scheduler::members(candidates);
 
+    // One search for each thread. A sorted copy would take a large part of the
+    // kernel stack.
     let mut chosen = ThreadSet::EMPTY;
-    for (_, thread) in waiting.into_iter().flatten() {
-        if chosen.len() == count {
+    while chosen.len() < count {
+        let Some(thread) = longest(arena, key, &members) else {
             break;
-        }
+        };
         end(arena, (thread, WordEnd::Chosen), &mut chosen);
     }
     scheduler::wake(chosen);
     chosen.len()
+}
+
+/// The thread of `members` that has waited longest under `key`.
+fn longest(arena: &ObjectArena, key: Key, members: &[Option<Member>]) -> Option<ObjectId> {
+    let mut longest = None;
+    for member in members.iter().flatten().filter(|member| !member.is_marked) {
+        let Some(wait) = record(arena, member.thread) else {
+            continue;
+        };
+        let is_waiting = wait.key == key && wait.end.is_none();
+        if is_waiting && longest.is_none_or(|(order, _)| wait.order < order) {
+            longest = Some((wait.order, member.thread));
+        }
+    }
+
+    longest.map(|(_, thread)| thread)
 }
 
 /// Ends the waits for the words of `span` in the address space `space`, whose

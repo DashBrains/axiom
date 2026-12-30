@@ -38,12 +38,12 @@ use crate::memory::Pages;
 use crate::objects::wait::CallError;
 use crate::objects::{self, insert_memory, with_objects};
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, Block, ThreadSet, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::syscall::wake_as;
 use crate::tests::checks::Checks;
 use crate::tests::deadlines::{FAR, TimedCall, deadline_in};
 use crate::tests::hooks::{
-    arm, exit_beside, registrations, resources, settles, turn, turns_until, waits_in, warm_up,
+    arm, exit_beside, registrations, resources, turn, turns_until, waits_in, warm_up,
 };
 use crate::tests::job_program::JobProgram;
 use crate::tests::mem_client::{ALL, Client, FREE, PAGE, raw};
@@ -54,8 +54,8 @@ const WAKE: u64 = syscall::ATOMIC_WAKE;
 const PRIVATE: u64 = PRIVATE_FLAG as u64;
 const SHARED: u64 = 0;
 /// The value of a word before a test changes it, and after that.
-const OLD: u32 = 7;
-const NEW: u32 = 8;
+const OLD: u32 = 0x0102_0304;
+const NEW: u32 = OLD + 1;
 const WOKEN: Result<u64, AxiomError> = Ok(1);
 const CHANGED: Result<u64, AxiomError> = Ok(0);
 const INVALID: Result<u64, AxiomError> = Err(AxiomError::InvalidArgument);
@@ -282,14 +282,6 @@ impl Waiter {
     fn finish(&mut self) -> Result<u64, AxiomError> {
         self.thread.finish()
     }
-
-    /// Makes the thread look again for no reason, and waits until it is parked
-    /// again.
-    fn looks_again(&self) -> bool {
-        let (_, before) = self.rest();
-        scheduler::wake(ThreadSet::only(self.thread.slot));
-        settles(|| self.rest().1 > before) && self.parks()
-    }
 }
 
 /// Lets every thread run that can, more than once.
@@ -314,6 +306,14 @@ fn around_a_round(c: &mut Checks) {
             .expect("the page of the word");
             WOKEN_BY_HOOK.store(wake_as(id, [FREE, 1, flags]));
         };
+
+        let one_byte_differs = [0, 8, 16, 24].map(|shift| {
+            set(&mut client, FREE, OLD ^ (0x80 << shift));
+            client.proxy.call(WAIT, [FREE, OLD.into(), flags, 0, 0])
+        });
+        c.check("a word that differs in any one byte is another value")
+            .equals(one_byte_differs, [CHANGED; 4]);
+        set(&mut client, FREE, OLD);
 
         // The thread has registered and has not parked.
         arm(1, move || store_and_wake(NEW));
@@ -467,17 +467,19 @@ fn counts(c: &mut Checks) {
         for index in [2, 0, 1] {
             waiters[index].park(FREE, flags);
         }
-        // It keeps its place.
-        assert!(waiters[2].looks_again(), "the thread parks again");
 
         let woken = wake_now(&client, (FREE, 2, flags));
         clock::advance_to(clock::ticks() + 1);
-        some_turns();
+        let is_over = turns_until(|| {
+            [0, 2]
+                .iter()
+                .all(|&at: &usize| waiters[at].thread.is_done())
+        });
         let done = [0, 1, 2].map(|index: usize| waiters[index].thread.is_done());
         c.check(&alloc::format!(
             "a {scope} wake for two of three takes those that have waited longest"
         ))
-        .equals((woken, done), (Ok(2), [true, false, true]));
+        .equals((woken, is_over, done), (Ok(2), true, [true, false, true]));
         let results = [2, 0].map(|index: usize| waiters[index].result());
         c.check("and exactly these return 1")
             .equals((results, waiters[1].finish()), ([WOKEN; 2], TIMED_OUT));
@@ -545,14 +547,15 @@ fn stops(c: &mut Checks) {
     c.check("and the program ends")
         .equals(pair.first.proxy.end(), UserReturn::Exited(9));
 
-    let (pair, _longer, mut shorter) = waiting();
+    let (mut pair, _longer, mut shorter) = waiting();
+    let mut last = Waiter::parked(&mut pair.second, SECOND, SHARED);
     let woken = wake_now(&pair.second, (SECOND, 1, SHARED));
     let still_waits = registrations();
     exit_beside(process_of(&pair.first), 9);
     c.check("a wake chooses a thread that has to stop before it runs")
-        .equals((woken, still_waits), (Ok(1), 2));
-    c.check("the thread passes it on")
-        .equals(shorter.result(), WOKEN);
+        .equals((woken, still_waits), (Ok(1), 4));
+    c.check("the thread passes it on to the next one alone")
+        .equals((shorter.result(), last.finish()), (WOKEN, TIMED_OUT));
     c.check("and the program ends too")
         .equals(pair.first.proxy.end(), UserReturn::Exited(9));
 

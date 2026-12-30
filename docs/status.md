@@ -34,7 +34,8 @@ Decisions:
 
 - A page that comes only with the deadline still counts. The call then returns 0 for another value,
   and `TimedOut` for the same one. The other calls return `TimedOut` in both cases.
-- A thread that has to look again keeps its place in the order.
+- A wake searches for the longest wait once for each thread that it takes. A sorted list of all of
+  them took 13 KiB of the 16 KiB kernel stack in debug. Now the call takes 4,920 bytes.
 - A wake through the object looks at the mapping and not at the page, so it works while the page is
   absent. A private wake looks at neither.
 - The sets are walked, and nothing is allocated. There are at most 32 threads.
@@ -61,11 +62,12 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `clock`, `sched`, `msg`, `msg-negative`, `last-close`, `fault-wait`, `thread-program`, `tls`,
   `udev-negative`, `smp-lock`, `device-reset`, `process`, `spawn`, and `boot`.
 - `futex`, `threads`, `shm`, and `msg-call` passed in release.
-- 61 wrong changes were tried one at a time, and `futex` failed for each. Among them are a load in an
+- 67 wrong changes were tried one at a time, and `futex` failed for each. Among them are a load in an
   earlier hold than the registration, a park that ignores the wake, a wake that is remembered, one
   key for both forms, a count of threads that were only woken, a wake for a thread that has to stop,
   one that is not passed on, waits that stay after an unmap, a wake for every thread of the process,
-  and a wake that needs the page.
+  a wake that needs the page, a look at only a part of the word, and a wake that is passed on to
+  everyone.
 - The other cases were not run here. Hosted CI runs them on Ubuntu 24.04.
 
 Limits:
@@ -73,8 +75,8 @@ Limits:
 - No program can map device memory yet, so nothing refuses a word there, and no check shows it.
 - The case shows on one CPU that no wake is lost. For several it follows from the lock, and has not
   run.
-- The record of a wait makes each entry of the object table 40 bytes larger, 184 in all. The stack depths in
-  the development guide were not measured again.
+- The record of a wait makes each entry of the object table 40 bytes larger, 184 in all. Of the stack depths in
+  the development guide, only `spawn` and the two new calls were measured with it.
 - The runtime has no `Mutex`, `Condvar`, or `Once`, and its heap lock still yields until it is free.
 - Nothing was run on hardware.
 
