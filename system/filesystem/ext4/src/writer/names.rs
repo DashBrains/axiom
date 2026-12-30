@@ -6,7 +6,7 @@ use crate::extent::ExtentRun;
 use crate::features::DIR_NLINK;
 use crate::inode::EXTENTS;
 use crate::mistake::{Mistake, planted};
-use crate::{AccessList, Inode, Kind, Timestamp};
+use crate::{AccessList, Corruption, Inode, Kind, Timestamp};
 
 use super::allocate::{NewInode, NewKind, NewRecord, Wanted};
 use super::device::BlockWrite;
@@ -365,6 +365,8 @@ impl<D: BlockWrite> WritableVolume<D> {
 
         // The only write comes after every refusal.
         if let (NewNode::Symlink(target), Some(block)) = (new.node, block) {
+            let owner = Corruption::Inode(inode.id.number.0);
+            self.check_no_image(&(block..block + 1), owner)?;
             if planted(Mistake::TargetAfterCommit) {
                 self.reader.device.changed.join();
                 self.space.join();
@@ -794,9 +796,8 @@ impl<D: BlockWrite> WritableVolume<D> {
             .get_mut(..target.len())
             .ok_or(WriteError::InvalidTarget)?
             .copy_from_slice(target);
-        self.reader.device.io.write_block(block, &self.scratch)?;
 
-        Ok(())
+        self.write_scratch(block)
     }
 
     fn insert_name(

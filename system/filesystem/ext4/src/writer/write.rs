@@ -6,10 +6,10 @@ use core::ops::Range;
 use crate::cache::Budget;
 use crate::extent::{ExtentRun, LOGICAL_END};
 use crate::mistake::{Mistake, planted};
-use crate::{Inode, Kind, Timestamp};
+use crate::{Inode, Kind, Timestamp, Volume};
 
 use super::allocate::Wanted;
-use super::device::BlockWrite;
+use super::device::{BlockWrite, Live};
 use super::edit::{RecordEdit, put};
 use super::free::Work;
 use super::insert::{Found, Position};
@@ -583,6 +583,10 @@ impl<D: BlockWrite> WritableVolume<D> {
 
         let count = usize::try_from(stop - at.offset).map_err(|_| damage)?;
         let data = at.data.get(..count).ok_or(damage)?;
+        let cleared = tail.as_ref().map(|tail| tail.physical..tail.physical + 1);
+        for blocks in cleared.iter().chain([&target.physical]) {
+            self.check_no_image(blocks, inode.corrupt())?;
+        }
         if planted(Mistake::DataAfterCommit) {
             self.reader.device.changed.join();
             self.space.join();
@@ -637,12 +641,8 @@ impl<D: BlockWrite> WritableVolume<D> {
         if let Some(behind) = self.scratch.get_mut(tail.keep..) {
             behind.fill(0);
         }
-        self.reader
-            .device
-            .io
-            .write_block(tail.physical, &self.scratch)?;
 
-        Ok(())
+        self.write_scratch(tail.physical)
     }
 
     /// Reads a block of a file to the scratch block.
@@ -693,7 +693,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         }
         for (index, bytes) in whole.chunks(REQUEST).enumerate() {
             let block = after_head + (index * (REQUEST / block_bytes)) as u64;
-            self.reader.device.io.write_block(block, bytes)?;
+            self.reader.write_content(block, bytes)?;
         }
 
         Ok(())
@@ -718,12 +718,26 @@ impl<D: BlockWrite> WritableVolume<D> {
             .get_mut(part.skip..end)
             .ok_or(damage)?
             .copy_from_slice(part.data);
-        self.reader
-            .device
-            .io
-            .write_block(part.physical, &self.scratch)?;
 
-        Ok(())
+        self.write_scratch(part.physical)
+    }
+
+    /// Writes the scratch block to a block of a file or of a link.
+    pub(super) fn write_scratch(&mut self, block: u64) -> Result<(), WriteError> {
+        self.reader.write_content(block, &self.scratch)
+    }
+}
+
+impl<D: BlockWrite> Volume<Live<D>> {
+    /// Writes bytes of a file or of a link. If a bitmap called blocks free that
+    /// hold metadata, the next visit must see that they are gone.
+    fn write_content(&mut self, first: u64, bytes: &[u8]) -> Result<(), WriteError> {
+        let blocks = bytes.len() / self.sb.geometry.block_bytes();
+        for block in (first..).take(blocks) {
+            self.cache.forget(block);
+        }
+
+        Ok(self.device.io.write_block(first, bytes)?)
     }
 }
 

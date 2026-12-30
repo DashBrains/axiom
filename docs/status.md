@@ -1,5 +1,81 @@
 # Axiom status
 
+## M61 ext4 writes and journal, step 6
+
+Complete. A test now changes damaged ext4 volumes, a random test mixes all
+operations of the writer, and the number of disks that `e2fsck` checks is fixed.
+The writer refuses four kinds of damage that it did not see before. All steps of
+ADR 0058 are built. No filesystem service exists yet, so no program can use the
+writer.
+
+The new fuzz test damages 5,000 volumes and makes 32 changes on each. Its device
+checks each write when it arrives. In the default run 3,871 volumes opened, 939
+of them were frozen by damage, and 56,723 of 110,672 changes succeeded. Longer
+runs with 800,000 volumes and six other seeds found nothing more. The random
+test makes 40 sequences of 60 calls. Every cut of them gave 22,339 disks, and 320
+recoveries were cut again, which gave 18,495 more.
+
+Faults that the fuzz test found, each fixed and with a test of its own:
+
+- A damaged bitmap could call a tree node or a directory block free that the same
+  operation was changing. The block then became a block of a file as well.
+  `write` returned success, and the bytes were lost.
+- Bytes that a damaged bitmap brought to a block of metadata left the old content
+  in the cache. The next mount showed other files than the running one.
+- Two groups with the same bitmap or parts of one table were accepted. A change
+  of one group then damaged the other. Such a volume is refused now.
+- A volume that was left with the flag for recovery but without the state bit for
+  a clean volume was recovered, but could not be opened again after an unmount. It
+  is refused now, before the first write.
+
+Changed files:
+
+- `system/filesystem/ext4/src/writer/` has the new checks in `edit.rs`,
+  `free.rs`, `write.rs`, and `names.rs`, and `src/journal/verify.rs` those of a
+  mount.
+- `system/filesystem/ext4/tests/write_fuzz.rs` and `tests/write_fuzz/` are new,
+  and `tests/support/rng.rs` has the random numbers of both fuzz tests.
+- `src/writer/tests/random_names.rs` mixes all operations. `costs.rs` there and
+  `tests/memory.rs` are new. They pin what calls cost and what a mounted volume
+  takes from the heap.
+- `src/writer/tests/tools.rs` has the number of disks of each trace. It also
+  gives four of the random sequences to `e2fsck`.
+- `src/writer/tests/allocation.rs` and `src/journal/tests.rs` have a test for
+  each fault, and for the choice of a group.
+- `Cargo.toml` builds `ext4` and `crc` with `opt-level` 3 for tests.
+- ADR 0058 has the new rules, the costs, and what a change of a damaged volume may
+  do. The architecture, development, and invariant documents follow. Invariants
+  V25 and V29 are stricter.
+- No dependency was added.
+
+Decisions:
+
+- The target for the library tests is 60 seconds on the CI runner. ADR 0058 had
+  30. They took 49 seconds there before this change, spread evenly over the
+  cases, and no case was dropped.
+- `e2fsck` gets 16,268 disks. A run with fewer fails. The check took 103 seconds on
+  the CI runner with 15,082 disks, and the target stays at 2 minutes.
+- A volume takes 1,394 KiB from the heap with blocks of 4 KiB, all of it at the
+  mount. A sync after one new file writes 7 blocks and flushes twice.
+
+Checks on arm64 macOS with the pinned Rust toolchain:
+
+- `cargo test -p ext4 -p mkext4` passed 353 tests, 260 of them in the library of
+  `ext4`. These take 15 seconds with four threads.
+- `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
+  `cargo clippy -p ext4 -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo deny check` passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh` passed.
+- `tools/ci.sh ext4` passed with Docker and e2fsprogs 1.47.0.
+- Each new check was removed or weakened once, and a test failed each time.
+
+Known limits: the times on the CI runner after this change are not measured yet.
+No disk went through a Linux mount, and no real drive lost power. Power cuts with
+blocks of 2 KiB and volumes with more than 2^32 blocks are not tested. The
+filesystem service that uses the writer is the next milestone and not started.
+
 ## M61 ext4 writes and journal, step 5
 
 Complete. The writer in the `ext4` crate changes names. It creates files,

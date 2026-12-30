@@ -197,7 +197,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         let covered = usize::try_from(geometry.blocks_per_group / 8).map_err(|_| refused)?;
         let seed = self.reader.metadata_seed()?;
         let bitmap = if descriptor.block_uninitialized {
-            let bitmap = self.reader.create_block(descriptor.block_bitmap)?;
+            let bitmap = self.reader.create_block(descriptor.block_bitmap, damage)?;
             bitmap.copy_from_slice(&self.scratch);
             bitmap
         } else {
@@ -312,7 +312,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             if self.space.free_inodes(group) != per_group.saturating_sub(reserved) {
                 return Err(wrong_count);
             }
-            let bitmap = self.reader.create_block(descriptor.inode_bitmap)?;
+            let bitmap = self.reader.create_block(descriptor.inode_bitmap, damage)?;
             fill_bits(bitmap, 0..u64::from(reserved));
             fill_behind(bitmap, u64::from(per_group));
             bitmap

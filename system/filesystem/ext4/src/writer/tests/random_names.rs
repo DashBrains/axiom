@@ -1,5 +1,6 @@
-//! Random calls with few names in few directories, so that they meet each
-//! other. The model says which ones must be refused, and why.
+//! Random calls of every kind, with few names, few directories, and few sizes, so
+//! that they meet each other. The model says which ones must be refused, and why.
+//! Some of the volumes are almost full.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -10,19 +11,31 @@ use super::super::WriteError;
 use super::super::names::NewNode;
 use super::super::orphans::Usage;
 use super::super::volume::{Progress, SyncScope};
+use super::super::write::{Reserve, WriteStep};
 use super::audit::audit;
-use super::cuts::Plan;
+use super::cuts::{Kind, Plan};
 use super::directories::{check_costs, long_name};
 use super::files::{VOLUMES, volume};
-use super::life::{Life, NOTHING};
-use super::names::{At, is_below};
+use super::life::{Life, NOTHING, Trace};
+use super::names::{At, NewFile, is_below};
 use super::orphans::{Pace, Script};
-use super::recovery::{Checker, Depth};
+use super::recovery::{Checker, Counts as Checked, Depth};
 use super::std::{eprintln, thread};
+use super::writes::{RESERVE, WRITE_CREDITS, data_volume, fill};
 use crate::InodeId;
 
-const ROUNDS: u64 = 8;
+/// Sequences for each of the four volumes.
+const ROUNDS: u64 = 10;
 const CALLS: usize = 60;
+/// Every fifth sequence starts with this many pairs of free blocks.
+const FREE_PAIRS: usize = 4;
+/// More blocks than any call of these tests asks for at once: three for bytes,
+/// and new nodes for each level of a tree.
+const MOST_NEW: u64 = 12;
+
+/// Sequences that other tools see as well: a volume, and one of its rounds. Two
+/// of them start almost full.
+pub(super) const SHOWN: [(usize, u64); 4] = [(0, 0), (1, 4), (2, 1), (3, 9)];
 
 /// What happened, by the name of the call and its result.
 type Counts = BTreeMap<String, usize>;
@@ -32,21 +45,34 @@ struct Random {
     names: Vec<Vec<u8>>,
     /// Files that somebody uses, also after their last name is gone.
     open: Vec<InodeId>,
+    /// All files that the calls made. Their bytes change too.
+    made: Vec<InodeId>,
+    /// The disk starts almost full.
+    full: bool,
     counts: Counts,
 }
 
 impl Random {
-    fn new(name: &str, stream: u64) -> Self {
+    fn new(name: &str, (stream, full): (u64, bool)) -> Self {
         let names = [&b"a"[..], b"b", b"c", b"long name.txt"];
         let mut names: Vec<_> = names.map(<[u8]>::to_vec).into();
         names.extend([long_name(1), long_name(2)]);
-        let mut script = Script::on(volume(name), (Pace::Mixed, stream));
+        let image = if full {
+            let mut image = data_volume(name);
+            fill(&mut image, FREE_PAIRS);
+            image.flatten()
+        } else {
+            volume(name)
+        };
+        let mut script = Script::on(image, (Pace::Mixed, stream));
         script.life.allow_writes();
 
         Self {
             script,
             names,
             open: Vec::new(),
+            made: Vec::new(),
+            full,
             counts: Counts::new(),
         }
     }
@@ -77,7 +103,9 @@ impl Random {
     /// Any of the names, or, more often, one that is there.
     fn any_name(&mut self) -> (InodeId, Vec<u8>) {
         let directory = self.any_directory();
-        let there = self.life().names_in(directory);
+        let mut there = self.life().names_in(directory);
+        // This file has all other blocks of a full disk.
+        there.retain(|name| !self.full || name != b"fragmented");
         let pool = if there.is_empty() || self.below(3) == 0 {
             self.names.clone()
         } else {
@@ -86,6 +114,34 @@ impl Random {
         let index = self.below(pool.len());
 
         (directory, pool[index].clone())
+    }
+
+    /// Compares what a call gave with what the model wants. Only a full disk can
+    /// be another reason to refuse it. Returns `None` for a call that was refused.
+    fn judge<T>(
+        &mut self,
+        what: &str,
+        (done, want): (Result<T, WriteError>, Result<(), WriteError>),
+    ) -> Option<T> {
+        let free = self.life().volume.as_ref().unwrap().stats().free_blocks;
+        let space = Err(WriteError::NoSpace);
+        let got = done.as_ref().map(drop).map_err(|&error| error);
+        if got == space && want == Ok(()) && free < u64::from(RESERVE) + MOST_NEW {
+            self.count(what, space);
+            return None;
+        }
+        assert_eq!(got, want, "{what}");
+        self.count(what, want);
+
+        done.ok()
+    }
+
+    fn reserve(&mut self) -> Reserve {
+        if self.below(3) == 0 {
+            Reserve::Use
+        } else {
+            Reserve::Keep
+        }
     }
 
     fn count(&mut self, what: &str, result: Result<(), WriteError>) {
@@ -127,13 +183,17 @@ impl Random {
             Some(_) => Err(WriteError::Exists),
             None => Ok(()),
         };
-        let done = self.life().create(at, node);
-        assert_eq!(done.map(drop), want);
-        self.count("create", want);
-        if let Ok(id) = done
-            && node == NewNode::File
-        {
-            self.open.push(id);
+        let new = NewFile {
+            reserve: self.reserve(),
+            ..NewFile::from(node)
+        };
+        let done = self.life().create(at, new);
+        let made = self.judge("create", (done, want));
+        if let Some(id) = made.filter(|_| node == NewNode::File) {
+            self.made.push(id);
+            if self.below(3) != 0 {
+                self.open.push(id);
+            }
         }
     }
 
@@ -155,8 +215,8 @@ impl Random {
         } else {
             Ok(())
         };
-        assert_eq!(self.life().link(at, id), want);
-        self.count("link", want);
+        let done = self.life().link(at, id);
+        self.judge("link", (done, want));
     }
 
     fn remove(&mut self) {
@@ -171,9 +231,8 @@ impl Random {
         };
         let usage = self.usage(id);
         let done = self.life().remove(at, usage);
-        assert_eq!(done.map(drop), want);
-        self.count("remove", want);
-        self.lost(done.unwrap_or(None));
+        let gone = self.judge("remove", (done, want));
+        self.lost(gone.flatten());
     }
 
     fn rename(&mut self) {
@@ -184,7 +243,6 @@ impl Random {
         let want = self.rename_result(names);
         let usage = self.usage(gone);
         let done = self.life().rename(names, usage);
-        assert_eq!(done.map(drop), want, "{old:?} of {id:?} to {new:?}");
         let what = match (gone.is_some(), from == to) {
             (false, false) => "rename to another parent",
             (false, true) => "rename",
@@ -193,8 +251,8 @@ impl Random {
         };
         let is_directory = id.is_some_and(|id| self.life().is_directory(id));
         let kind = if is_directory { " of a directory" } else { "" };
-        self.count(&format!("{what}{kind}"), want);
-        self.lost(done.unwrap_or(None));
+        let gone = self.judge(&format!("{what}{kind}"), (done, want));
+        self.lost(gone.flatten());
     }
 
     fn rename_result(&mut self, [from, to]: [At<'_>; 2]) -> Result<(), WriteError> {
@@ -231,19 +289,108 @@ impl Random {
         Ok(())
     }
 
-    /// Writes and closes files that somebody uses.
-    fn use_open(&mut self) {
+    /// A file that the calls made. It has a name, or somebody uses it.
+    fn any_made(&mut self) -> Option<InodeId> {
+        let life = &self.script.life;
+        let open = &self.open;
+        self.made
+            .retain(|id| life.files.contains(id) || open.contains(id));
+        if self.made.is_empty() {
+            return None;
+        }
+        let index = self.below(self.made.len());
+
+        Some(self.made[index])
+    }
+
+    /// The size of a file with a name.
+    fn size_of(&mut self, id: InodeId) -> Option<usize> {
+        let node = self.life().tree().nodes.get(&id.number.0)?;
+
+        Some(usize::try_from(node.size).unwrap())
+    }
+
+    fn write(&mut self) {
+        let Some(id) = self.any_made() else {
+            return;
+        };
+        let block = self.life().layout().block;
+        let size = self.size_of(id).unwrap_or(2 * block);
+        let offset = [0, 300, block, 2 * block + 9, 7 * block, size][self.below(6)];
+        let length = [1, 700, block, 3 * block][self.below(4)];
+        let span = (offset as u64, length);
+        let done = match self.reserve() {
+            Reserve::Keep => self.life().write(id, span),
+            Reserve::Use => self.life().write_to_the_last(id, span),
+        };
+        let what = if self.size_of(id).is_some() {
+            "write"
+        } else {
+            "write without a name"
+        };
+        let step = self.judge(what, (done, Ok(())));
+        if step == Some(WriteStep::More) {
+            self.count("write before the end of a shortening", Ok(()));
+        }
+        if let Some(WriteStep::Written(count)) = step
+            && self.size_of(id).is_some()
+        {
+            self.life().read_around(id, (span.0, count)).unwrap();
+        }
+    }
+
+    /// Makes a file longer or shorter, or goes on with an earlier shortening.
+    fn resize(&mut self) {
+        let Some(id) = self.any_made() else {
+            return;
+        };
+        let block = self.life().layout().block;
+        let old = self.size_of(id);
+        let size = [0, 100, block, 2 * block + 9, 8 * block][self.below(5)];
+        match old {
+            Some(old) if size > old => {
+                self.life().grow(id, size as u64).unwrap();
+                let around = (old as u64, size - old);
+                self.life().read_around(id, around).unwrap();
+                self.count("grow", Ok(()));
+            }
+            Some(old) if size < old => {
+                self.life().shorten_to(id, size as u64).unwrap();
+                self.count("shorten", Ok(()));
+                if self.below(2) == 0 {
+                    self.life().go_on(id).unwrap();
+                }
+            }
+            _ => {
+                self.life().go_on(id).unwrap();
+                self.count("go on", Ok(()));
+            }
+        }
+    }
+
+    /// New owners, a new mode, or new times for anything with a name.
+    fn change(&mut self) {
+        let (directory, name) = self.any_name();
+        let Some(id) = self.life().at((directory, &name)) else {
+            return;
+        };
+        let fields = self.life().any_fields(id);
+        let want = if keeps(self.life(), id) {
+            Err(WriteError::Protected)
+        } else {
+            Ok(())
+        };
+        let done = self.life().change(id, fields);
+        self.judge("change", (done, want));
+    }
+
+    /// Closes a file that somebody uses. Without a name, it goes.
+    fn close(&mut self) {
         if self.open.is_empty() {
             return;
         }
         let index = self.below(self.open.len());
-        let id = self.open[index];
-        if self.below(3) != 0 {
-            let offset = self.below(9000) as u64;
-            self.life().write_all(id, (offset, 700)).unwrap();
-            return;
-        }
-        self.open.remove(index);
+        let id = self.open.remove(index);
         if self.life().tree().nodes.contains_key(&id.number.0) {
             return;
         }
@@ -251,23 +398,36 @@ impl Random {
         self.count("release", Ok(()));
     }
 
+    fn look_around(&mut self) {
+        let directory = self.any_directory();
+        self.life().list(directory).unwrap();
+        self.life().drop_index(directory).unwrap();
+        self.life().change(directory, NOTHING).unwrap();
+    }
+
     fn call(&mut self) {
-        match self.below(24) {
-            0..7 => self.create(),
-            7..9 => self.link(),
-            9..13 => self.remove(),
-            13..20 => self.rename(),
-            20..22 => self.use_open(),
-            22 => {
-                let directory = self.any_directory();
-                self.life().list(directory).unwrap();
-                self.life().change(directory, NOTHING).unwrap();
+        match self.below(32) {
+            0..6 => self.create(),
+            6..8 => self.link(),
+            8..11 => self.remove(),
+            11..16 => self.rename(),
+            16..22 => self.write(),
+            22..25 => self.resize(),
+            25 | 26 => self.change(),
+            27 | 28 => self.close(),
+            29 => self.look_around(),
+            30 => {
+                let scope = [SyncScope::Data, SyncScope::All][self.below(2)];
+                self.life().sync(scope).unwrap();
+                self.count(&format!("sync of {scope:?}"), Ok(()));
             }
-            _ if self.below(3) == 0 => {
+            _ if self.below(2) == 0 => {
+                // Unlike a file with a name, a removed one ends with the mount.
                 self.open.clear();
                 self.script.remount();
+                self.count("mount", Ok(()));
             }
-            _ => self.life().sync(SyncScope::Data).unwrap(),
+            _ => self.script.pause(),
         }
         if self.below(3) == 0 {
             self.script.pause();
@@ -280,58 +440,91 @@ fn keeps(life: &Life, id: InodeId) -> bool {
     life.tree().nodes[&id.number.0].flags & 0x30 != 0
 }
 
-fn every_cut_is_legal(name: &str, stream: u64) -> Counts {
+fn stream(volume: usize, round: u64) -> u64 {
+    9000 + 100 * volume as u64 + round
+}
+
+/// One sequence of calls, up to a clean unmount.
+fn play(volume: usize, round: u64) -> Random {
+    let (name, _) = VOLUMES[volume];
+    let mut random = Random::new(name, (stream(volume, round), round % 5 == 4));
+    for _ in 0..CALLS {
+        random.call();
+    }
+    random.script.life.unmount().unwrap();
+
+    random
+}
+
+pub(super) fn sequence((volume, round): (usize, u64)) -> Trace {
+    play(volume, round).script.life.trace()
+}
+
+fn every_cut_is_legal(volume: usize) -> (Counts, Checked) {
+    let (name, _) = VOLUMES[volume];
     let mut counts = Counts::new();
-    let mut disks = 0;
+    let mut cuts = Checked::default();
     for round in 0..ROUNDS {
-        let mut random = Random::new(name, stream + round);
-        for _ in 0..CALLS {
-            random.call();
-        }
-        random.script.life.unmount().unwrap();
+        let random = play(volume, round);
         for (what, count) in random.counts {
             *counts.entry(what).or_default() += count;
         }
 
         let trace = random.script.life.trace();
         check_costs(&trace);
+        assert!(trace.cost.credits <= WRITE_CREDITS);
         audit(&trace).unwrap_or_else(|error| panic!("round {round} on {name}: {error}"));
-        let checked = Checker::new(&trace, Depth::Flat)
-            .all(Plan::full(10, stream + round))
+        let checked = Checker::new(&trace, Depth::Sample)
+            .all(Plan::full(10, stream(volume, round)))
             .unwrap_or_else(|error| panic!("round {round} on {name}: {error}"));
-        disks += checked.disks;
+        cuts.add(&checked);
     }
-    eprintln!("random names on {name}: {disks} disks");
+    eprintln!("random calls on {name}: {cuts:?}");
 
-    counts
+    (counts, cuts)
 }
 
 #[test]
-fn random_names_survive_every_cut() {
+fn random_calls_survive_every_cut() {
     let mut counts = Counts::new();
+    let mut cuts = Checked::default();
     thread::scope(|scope| {
-        let threads: Vec<_> = VOLUMES
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, _))| {
-                scope.spawn(move || every_cut_is_legal(name, 9000 + 100 * index as u64))
-            })
+        let threads: Vec<_> = (0..VOLUMES.len())
+            .map(|volume| scope.spawn(move || every_cut_is_legal(volume)))
             .collect();
         for thread in threads {
-            for (what, count) in thread.join().unwrap() {
+            let (more, checked) = thread.join().unwrap();
+            for (what, count) in more {
                 *counts.entry(what).or_default() += count;
             }
+            cuts.add(&checked);
         }
     });
-    eprintln!("random names: {counts:?}");
+    eprintln!("random calls: {counts:?}, {cuts:?}");
+    assert!(cuts.recoveries > 100 && cuts.old_records > 100);
+    for kind in Kind::ALL {
+        assert!(cuts.kinds.contains_key(&kind), "no cut with {kind:?}");
+    }
     for (what, result) in [
         ("create", "done"),
         ("create", "Exists"),
+        ("create", "NoSpace"),
         ("link", "done"),
         ("link", "IsDirectory"),
         ("remove", "done"),
         ("remove", "NotEmpty"),
         ("release", "done"),
+        ("write", "done"),
+        ("write", "NoSpace"),
+        ("write without a name", "done"),
+        ("write before the end of a shortening", "done"),
+        ("grow", "done"),
+        ("shorten", "done"),
+        ("go on", "done"),
+        ("change", "done"),
+        ("sync of Data", "done"),
+        ("sync of All", "done"),
+        ("mount", "done"),
         ("rename", "done"),
         ("rename to another parent", "done"),
         ("rename of a directory", "done"),

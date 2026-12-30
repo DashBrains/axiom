@@ -97,8 +97,17 @@ impl<D: BlockWrite> Volume<Live<D>> {
         Ok(image)
     }
 
-    /// Adds a new block of metadata to the operation. It has only zeros.
-    pub(super) fn create_block(&mut self, block: u64) -> Result<&mut [u8], WriteError> {
+    /// Adds a new block of metadata to the operation. It has only zeros. The
+    /// block has no image yet, unless a bitmap called one free that is in use,
+    /// maybe by the tree that this operation changes.
+    pub(super) fn create_block(
+        &mut self,
+        block: u64,
+        damage: Corruption,
+    ) -> Result<&mut [u8], WriteError> {
+        if self.device.changed.holds(&(block..block + 1)) {
+            return Err(WriteError::Corrupted(damage));
+        }
         let image = self.device.changed.create(block)?;
         self.cache.forget(block);
 

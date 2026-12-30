@@ -1334,6 +1334,56 @@ fn replayed_group_metadata_cannot_overlap_the_journal() {
 }
 
 #[test]
+fn groups_cannot_share_a_bitmap_or_a_part_of_a_table() {
+    // The field of the second group, the field of the first one that it repeats,
+    // and what is added to it.
+    for (field, other, add) in [
+        (0, 0, 0),
+        (0, 4, 0),
+        (4, 0, 0),
+        (4, 4, 0),
+        (8, 8, 1),
+        (0, 8, 3),
+    ] {
+        let mut disk = Disk::fixture(INDEX);
+        assert!(prepare(&mut disk).is_ok());
+        let desc = disk.descriptor() / disk.block_size;
+        let mut image = disk.block(desc).to_vec();
+        let place = little32(&image, other) + add;
+        let row = &mut image[64..128];
+        assert_ne!(little32(row, field), place);
+        put_le(row, field, place);
+        disk.seal_descriptor(row, 1);
+        disk.block_mut(desc).copy_from_slice(&image);
+        refuse(
+            &mut disk,
+            Refusal::Metadata(Corruption::Descriptor(desc as u64)),
+        );
+    }
+}
+
+/// Linux clears the bit while it uses a volume without a journal. Then no log can
+/// say what a crash left.
+#[test]
+fn a_volume_without_the_clean_bit_is_not_recovered() {
+    for fixture in [NOBLE, RESOLUTE] {
+        let mut disk = Disk::fixture(fixture);
+        disk.dirty();
+        disk.ours(1, SEQUENCE);
+        assert!(prepare(&mut disk).is_ok());
+        let clean = disk.block(0).to_vec();
+        disk.change_super(|sb| sb[0x3a] &= !1);
+        refuse(&mut disk, Refusal::Corrupted);
+
+        // Also if only the log clears it.
+        let image = disk.block(0).to_vec();
+        disk.block_mut(0).copy_from_slice(&clean);
+        disk.tx((1, SEQUENCE), &[(0, &image)]);
+        refuse(&mut disk, Refusal::Corrupted);
+    }
+}
+
+#[test]
 fn journal_requires_written_extents_covering_its_full_size() {
     for (offset, value) in [(4, 1025 * 1024), (0x38, 1024 + 32768), (0x20, 0)] {
         let mut disk = Disk::fixture(INDEX);

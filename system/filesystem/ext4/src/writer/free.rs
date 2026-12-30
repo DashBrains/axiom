@@ -164,8 +164,20 @@ impl<D: BlockWrite> WritableVolume<D> {
         work: &mut Work<'_>,
     ) -> Result<(), WriteError> {
         self.check_owned(blocks, work)?;
+
+        self.check_no_image(blocks, work.inode.corrupt())
+    }
+
+    /// The last check before bytes of a file go to the disk. The operation can
+    /// have changed a node or a directory in one of these blocks, if a bitmap
+    /// called it free.
+    pub(super) fn check_no_image(
+        &self,
+        blocks: &Range<u64>,
+        owner: Corruption,
+    ) -> Result<(), WriteError> {
         if self.reader.device.changed.holds(blocks) {
-            return Err(WriteError::Corrupted(work.inode.corrupt()));
+            return Err(WriteError::Corrupted(owner));
         }
 
         Ok(())

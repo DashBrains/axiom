@@ -12,11 +12,13 @@ place can be newer.
 
 | Part | State |
 | --- | --- |
-| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built. No program can use it yet. |
+| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built |
 | Freeing blocks and inodes, orphans, shortening in steps, `release` | Decided here and built |
 | Allocation, `write`, `set_size`, reading files, `stats` | Decided here and built |
-| Directories, names, links, scans, `drop_index` | Decided here and built. The writer is public now. |
+| Directories, names, links, scans, `drop_index` | Decided here and built |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
+
+The writer is public in the library. No filesystem service exists yet, so no program can use it.
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
 the reader of [ADR 0056](0056-ext4-feature-profile.md). J is the journal page, V the VirtIO
@@ -106,7 +108,8 @@ Other conditions:
   less 128. A new inode gets the larger of them, and at least 32. This number is a multiple of 4,
   because the reader refuses any other extra size.
 - At most 64 groups in a flexible group, and bitmaps and inode tables inside their own, as `mke2fs`
-  makes them (tested).
+  makes them (tested). No two groups share a bitmap block or a block of their tables. Else
+  `Corrupted`, because a change of one group would damage the other.
 - The journal is in inode 8, with superblock version 2, block size `bs`, no holes or unwritten blocks,
   at most 64 extents, and at most 60 blocks in their tree.
 - `s_first` is 1. `s_maxlen` is at least 1,024 and at most the length of inode 8.
@@ -133,7 +136,9 @@ and error value are 0. It is *ours* if the mark in the header is right.
 
 - A clean volume is mounted. If it is not ours, it is taken over.
 - One that is not clean but ours is recovered if the recovery flag is set or the superblock is torn,
-  else `Corrupted`.
+  else `Corrupted`. State bit `0x1` must be set in the superblock as it will be after the replay, else
+  `Corrupted`. Axiom never clears it. Without it, the volume could not be opened again after a clean
+  unmount.
 - One that is neither gives `NeedsRecovery`, and nothing is written.
 - Check the superblock's identity, geometry, and writable profile before state bit `0x2`.
   In the journal header, check the magic, block type, and any checksum before its error value.
@@ -185,8 +190,8 @@ are durable. Before that, a new UUID would lose the log.
 A descriptor has 16-byte tags, and a UUID field of 16 zero bytes follows the first. An image that starts
 with the magic `0xC03B3998` goes to the log with its first 4 bytes as zeros and the escape flag in its
 tag. A commit block has the caller's time and Axiom's word. Its checksum type and size fields are 0
-(tested). Formatting on a running system gives the journal 1/64 of the volume, from 1,024 to 32,768
-blocks.
+(tested). Axiom cannot format a volume yet. A journal gets 1/64 of the volume then, from 1,024 to
+32,768 blocks.
 
 The page does not say how checksums start. These rules matched journals of `debugfs`:
 
@@ -328,7 +333,7 @@ place of the inode table. So a torn write cannot hide the log.
 | --- | --- |
 | 1. Check the journal | The conditions above, and the mark. Inode 8 has a right checksum. Its extents lie inside the volume, outside fixed metadata, and do not overlap. The first 15 words of `s_jnl_blocks` equal its extent root. |
 | 2. Scan | From block 1 with number S, never round the end, up to the first block without the magic, the number, or a right descriptor or commit checksum. Only transactions with a commit block count. One without Axiom's word is `NeedsRecovery`. A descriptor that runs past the log or has malformed tags without a verified Axiom commit also gives `NeedsRecovery`. A revoke record with a right checksum is `Corrupted`. |
-| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, the blocks of the orphan file, and the root directory are checked **as they will be after the replay**. Clear flags with an entry in the orphan file are `Corrupted`. The memory for the mount is allocated. The group descriptor must still show inode 8 in its initialized, used part. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
+| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, the blocks of the orphan file, and the root directory are checked **as they will be after the replay**. Clear flags with an entry in the orphan file are `Corrupted`, and so are a clear state bit `0x1` and two groups that share a block of metadata. The memory for the mount is allocated. The group descriptor must still show inode 8 in its initialized, used part. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
 | 4. Write | The last image of each block, with the magic put back where it was escaped. Flush. |
 | 5. Empty the log | Header with a new UUID, start 1, and a number two above the last transaction, or one above S if there was none. Flush. |
 | 6. Totals | Blocks read before step 4 came from the images, so the cache stays valid. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |
@@ -421,6 +426,11 @@ fixed metadata, the reserved blocks of `resize_inode`, the journal, the orphan f
 tables of its flexible group. A block to free must be marked as used, and one to allocate as free. The
 group of a block that a file already has must have a valid bitmap. No operation writes a block that it
 also frees, or one that waits. Else `Corrupted`.
+
+A damaged bitmap can also call a block free that has metadata in use. So a new node, bitmap, or directory
+block never takes a block that the operation already changes, and new bytes of a file never go to a
+block with an image in memory. The last of these checks comes after all allocations of the operation and
+before its first write. When bytes of a file go to a block, the cache forgets what it had from there.
 
 **No space.** Without a usable block, waiting blocks are released by a commit, or by a checkpoint, and
 the choice is made once more. `NoSpace` changes nothing. `write` returns the count that it finished
@@ -675,11 +685,12 @@ The reader changes in four places. Its read-only mount behaves as before.
 
 ### Memory and work
 
-Memory is allocated once. At 4 KiB blocks it is 1,224 KiB for 256 changed blocks, 48 for the running
-operation, and 2 for the records of the log and for work on one block, 68 KiB for the reader, and less
-than 96 KiB for ranges, orphans, scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for
-1 TiB. A mount also holds the images of the log, at most 1 MiB, until they are in the memory for changed
-blocks. The tables for checksums are 16 KiB of constant data.
+Memory is allocated once, at the mount, and no later call allocates. A volume of 16 MiB takes 1,394 KiB
+with blocks of 4 KiB, and 473 KiB with blocks of 1 KiB (measured). With 4 KiB, the images of 256 changed
+blocks and 48 for the running operation are 1,216 KiB of that, the reader has 68 KiB, and ranges,
+orphans, and scans have less than 96 KiB. A few single blocks and small tables have the rest. The numbers
+per group take 8 bytes each, 64 KiB for 1 TiB. A recovery also holds the images of the log, at most
+1 MiB, until they are at home. The tables for checksums are 16 KiB of constant data.
 
 | Work in one call | Limit |
 | --- | --- |
@@ -688,12 +699,46 @@ blocks. The tables for checksums are 16 KiB of constant data.
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
 | `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
 
-Most of these are first choices and not measured. The dearest write of the tests changes 21 blocks and
-makes 73 visits. It adds a node on each level of the deepest tree that can still grow, and takes blocks
-from six groups. The dearest change of a name does the same to the tree of a directory: a new
-directory changes 26 blocks and makes 88 visits, and a rename changes 26 and makes 95. Dropping the
-largest index changes 34 blocks and makes 334 visits. A small sync costs 2 flushes, a clean mount 6, and
-an unmount at most 7.
+The dearest write of the tests changes 21 blocks and makes 73 visits. It adds a node on each level of the
+deepest tree that can still grow, and takes blocks from six groups. The dearest change of a name does the
+same to the tree of a directory: a new directory changes 26 blocks and makes 88 visits, and a rename
+changes 26 and makes 95. Dropping the largest index changes 34 blocks and makes 334 visits.
+
+Ordinary calls cost much less. This is what they need on volumes with the default groups of `mke2fs`, in
+a small directory. Changed blocks and visits are those of the dearest call in the row. A pair is for
+blocks of 1 KiB and of 4 KiB. A test compares these numbers with the library.
+
+| Calls | Changed blocks | Visits | Reads | Writes | KiB written | Flushes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mount | | | 10, 9 | 6 | 6, 24 | 6 |
+| Create a file | 5 | 10 | 4 | 0 | 0 | 0 |
+| `fsync` after it | | | 0 | 7 | 7, 28 | 2 |
+| Write 1 MiB to it | 4 | 6 | 2 | 32 | 1,024 | 0 |
+| `fsync` after it | | | 0 | 6 | 6, 24 | 2 |
+| Write 1 MiB over it | 1 | 2 | 0 | 32 | 1,024 | 0 |
+| `fdatasync` after it | | | 0 | 0 | 0 | 1 |
+| Rename it | 2 | 12 | 0 | 0 | 0 | 0 |
+| `fsync` after it | | | 0 | 4 | 4, 16 | 2 |
+| Rename a file over it | 4 | 17 | 0 | 0 | 0 | 0 |
+| `fsync` after it | | | 0 | 8 | 8, 32 | 2 |
+| Remove a file | 4 | 11 | 0 | 0 | 0 | 0 |
+| `fsync` after it | | | 0 | 7 | 7, 28 | 2 |
+| `fsync` without a change | | | 0 | 0 | 0 | 0 |
+| Create 64 files | 7, 6 | 14, 11 | 16, 4 | 0 | 0 | 0 |
+| `fsync` after them | | | 0 | 25, 11 | 25, 44 | 2 |
+| Checkpoint | | | 0 | 24, 11 | 24, 44 | 2 |
+| Unmount | | | 1 | 5 | 5, 20 | 4 |
+| Unmount with a change | | | 1 | 19 | 19, 76 | 7 |
+
+- A name changes only in memory. Its scan and its change need no write, and few reads once the directory
+  was used. The cost comes with the sync.
+- A sync writes each changed block once, with a commit block and one to three descriptors, and flushes
+  twice. So one `fsync` for many changes is much cheaper than one for each. A checkpoint writes the
+  blocks once more.
+- A `write` takes 64 blocks at most, so 1 MiB needs 16 calls with blocks of 1 KiB and 4 with 4 KiB. The
+  device gets it in 32 requests of 32 KiB. New bytes over old ones need no commit, and one flush makes
+  them durable.
+- The time of a call depends on the device and its flushes. Nothing here was measured on a real disk.
 
 ### Blocking, and what the service must do
 
@@ -730,7 +775,8 @@ cut gives several images:
   flushes. Only this class has a budget.
 
 Random numbers start from the seed `0x4158494F4D435253`, and a failure names all that repeats it. The
-fixed mix has about 200 calls and each operation at least twice. It includes
+*fixed mix* is 200 calls that change metadata, sync, and mount, on four volumes, and a script for each
+kind of change of files and names, on one or two volumes. The scripts include
 
 - a write across the old end, holes, unwritten extents, three tree depths, a full disk, and emptying and
   rewriting a file;
@@ -751,10 +797,13 @@ Another random test writes, grows, and shortens files at random places, and cuts
 write. A third one does this without cuts at the end of a file with full tree nodes, and compares every
 byte there after each call.
 
-40 random sequences of 60 calls use few names and sizes, so that they collide. Volumes have 1 and 4 KiB
-blocks, both orphan forms, both checksum seeds, at most 8 MiB, and groups of 256 to 1,024 blocks in
-flexible groups of 4. Other tests cover block numbers above 2^32, 64 live scans with a forgotten one,
-handles and scans of another mount, state bit `0x4`, and both computed bitmaps.
+40 random sequences of 60 calls use all operations together, with few names and sizes, so that they
+collide: names, writes, growing, shortening, open files without a name, metadata, both kinds of sync,
+checkpoints, mounts, and the reserve. Every fifth one starts on an almost full disk. The model says for
+each call what it must give. Volumes have 1 and 4 KiB blocks, both orphan forms, both checksum seeds, at
+most 8 MiB, and groups of 256 to 1,024 blocks in flexible groups of 4. A few have up to 64 groups. Other
+tests cover the high bits of block numbers, 64 live scans with a forgotten one, handles and scans of
+another mount, state bit `0x4`, and both computed bitmaps.
 
 **What is legal.** A model that shares no code with the writer holds tree, content, and metadata after
 each call and each step. After recovery the volume must equal one of these states, from the last one in
@@ -763,11 +812,14 @@ place since its last sync can hold any version since then. Every block carries t
 the version.
 
 - Recovery, model, and a walk by a separate parser that counts every block, link, and free bit run in
-  `cargo test`, with a target of 30 seconds in a debug build on the CI runner. A tenth of the recoveries
-  is itself cut at every write and run again. For the orphans it is one in 80.
+  `cargo test`, with a target of 60 seconds in a debug build on the CI runner. A tenth of the recoveries
+  of the mix is itself cut at every write and run again. For the scripts and the random sequences it is
+  one in 80.
 - `e2fsck -fy` on the raw image and then `-fn` give status 0, no "wrong" or "Fix", and legal names and
-  content. This runs in `tools/ci.sh ext4`, with a target of 2 minutes, for all required cuts of the
-  fixed mix and then random ones.
+  content. This runs in `tools/ci.sh ext4`, with a target of 2 minutes. It gets all disks of the mix of
+  metadata and of two takeovers, every second one of the scripts for orphans and of four random
+  sequences, and every eighth one of the other scripts. These are 16,268 disks, with required, directed, and random cuts.
+  The number for each script and the total are fixed, so a run with fewer disks fails.
 - Every read, write, and flush of the fixed mix fails once, with and without lost writes.
 
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
@@ -814,9 +866,25 @@ was aborted.` and exits with 0. The files are right, because `sync` had not retu
 - A long link that is committed before its target is written, or with old bytes behind it.
 - A scan that lives after a change of its directory or of the way to the root, or a move below itself.
 
-The reader's fuzz test gets a writing part: 5,000 damaged volumes, each with 32 changes. Nothing may
-panic, write outside the volume, exceed a limit, or write to the superblock, the descriptors, or the
-journal outside their own code.
+The first target of 30 seconds for the library's tests did not hold. With all operations they took 49
+seconds on the CI runner, spread evenly over the scripts. Each of them guards a rule, so none was
+dropped.
+
+**Damaged volumes.** A fuzz test damages 5,000 volumes and makes 32 changes on each, as a service would,
+with scans, open files, syncs, and mounts. The bases are generated volumes, volumes of `mke2fs`, and both
+kinds after use by the writer, cut off or unmounted. Nothing may panic or write outside
+the volume. No call may exceed its limit of requests or take a second. No write may reach the superblock,
+a descriptor, or the header without a copy in the log, or a log block outside a transaction. The library
+counts its credits and visits itself, and a call that exceeds them fails the test.
+
+A change that succeeds on such a volume may change the inodes, directories, and trees that it names, with
+their bitmaps, counts, and orphan entries. It may write to a block that a damaged tree or bitmap gives to
+its file, also if another file has it too, and take an inode or a block that a damaged bitmap calls free.
+It may not change any other block or inode. The caller finds the new name, size, and bytes, also after
+another mount. A change that fails leaves nothing behind, and one that finds damage freezes the volume.
+
+The test demands a least number of successes and refusals for each operation, and for each place of damage
+that a change or a mount meets. So it cannot pass while the damage no longer reaches the writer.
 
 ## Consequences
 
@@ -841,15 +909,15 @@ journal outside their own code.
 
 ## Plan
 
-Each step is one pull request and needs the one before. It passes `tools/ci.sh checks` and `tools/ci.sh
-ext4`, has an entry in `docs/status.md`, and brings the crash cases and mistakes of what it adds. The
-writer is not public before step 5, so no step promises an operation that it lacks. Until then, tests
-build their files with `mkext4` or test code. No new dependency is planned.
+All six steps are built. Each was one pull request and needed the one before. It passed `tools/ci.sh
+checks` and `tools/ci.sh ext4`, has an entry in `docs/status.md`, and brought the crash cases and mistakes
+of what it added. The writer became public in step 5, so no step promised an operation that it lacked. No
+dependency was added.
 
 | Step | Content | Done when | Other paths |
 | ---: | --- | --- | --- |
 | 1 | Read only: feature check, clean or ours, journal checks, scan, `Overlay`, torn superblock. The result is a list of checked images, or a refusal. | Fixtures of `debugfs` journals, with and without Axiom's marks, give the expected list or error | `docs/adr/` (`large_file`), `tools/ext4-images.sh`, `tools/mkext4/fixtures/` |
-| 2 | `BlockWrite`, sets, commit, checkpoint, takeover, life of the log, recovery steps 4 to 6, numbers per group, frozen state, `sync`, `Handle`, `set_metadata`, crash device, model, another system. Orphans are `Unsupported` for now. | Every cut of a mix of `set_metadata`, sync, and mounts is legal, `e2fsck` agrees, and the mistakes about the log and marks fail | `docs/DESIGN.md` section 10, `docs/ARCHITECTURE.md`, `docs/invariants.md`, `docs/DEVELOPMENT.md` |
+| 2 | `BlockWrite`, sets, commit, checkpoint, takeover, life of the log, recovery steps 4 to 6, numbers per group, frozen state, `sync`, `Handle`, `set_metadata`, crash device, model, another system. Orphans were `Unsupported` until step 3. | Every cut of a mix of `set_metadata`, sync, and mounts is legal, `e2fsck` agrees, and the mistakes about the log and marks fail | `docs/DESIGN.md` section 10, `docs/ARCHITECTURE.md`, `docs/invariants.md`, `docs/DEVELOPMENT.md` |
 | 3 | Freeing blocks, inodes, tree nodes, and attribute blocks, waiting ranges, both orphan forms, places, shortening, `release`, cleanup | An orphan of each kind is finished after a cut at every write, and every block and inode is accounted for | `docs/invariants.md` |
 | 4 | Allocation, both computed bitmaps, extents, `write`, growing, reserve, `stats` | The file part of the fixed mix passes, also on a full disk, within credits and visits | `tools/mkext4/` (uninitialized groups, unwritten extents) |
 | 5 | Scans, create, link, remove, rename, symbolic links, `drop_index`. The writer becomes public. | The whole fixed mix passes, with the tests of places and scans. The fixture `index-1k` loses its index. | None |
@@ -858,7 +926,8 @@ build their files with `mkext4` or test code. No new dependency is planned.
 ## Evidence
 
 From 2026-12-29, with e2fsprogs 1.47.0 and 1.47.2, Linux 7.3.9-0-virt of Alpine 3.25.1 in QEMU, and a
-trial script that follows this record. No Axiom code for writes exists yet.
+trial script that follows this record. This trial came before the library's writer, whose own tests are
+described under "Crash tests".
 
 - A simulation in memory ran these rules on four volumes of 8 MiB, with both block sizes and orphan
   forms, and with second crashes. All 108,702 crash states gave a legal tree with every block and inode
@@ -875,10 +944,11 @@ trial script that follows this record. No Axiom code for writes exists yet.
 - For later work: in 176 states and 14 real cuts, the script's replay of a Linux journal equaled Linux's
   own.
 
-Not verified are other kernel versions, real disks at a power cut, and all numbers under "Memory and
-work". The simulation did not cover trees with nodes outside the inode, dropped indexes, attribute
-blocks, overwriting in place, allocation across groups, device errors, credits, 2 KiB blocks, and
-volumes above 2^32 blocks.
+The simulation did not cover trees with nodes outside the inode, dropped indexes, attribute blocks,
+overwriting in place, allocation across groups, device errors, and credits. The tests of the library do.
+
+Not verified are other kernel versions, real disks at a power cut, volumes above 2^32 blocks, power cuts
+with blocks of 2 KiB, which only the fuzz test writes to, and the time of a call on a real disk.
 
 ## Sources and their licenses
 
