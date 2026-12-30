@@ -18,6 +18,7 @@ Changed files:
 - `kernel/src/objects/mod.rs` has the two limits and makes the object table at boot.
   `kernel/src/process/mod.rs` makes the table of a process first. The record of a thread has its own
   allocation, which `kernel/src/objects/wait.rs` and `kernel/src/syscall/` follow.
+  `kernel/src/memory/mod.rs` says what the limit of 32 address spaces counts.
 - `kernel/src/objects/reaper.rs` keeps the place of its walk instead of a list of channel ends.
 - `kernel/src/ipc/mod.rs` checks at compile time that its counts fit the new limits.
 - `system/filesystem/vfs/`, `system/filesystem/fat32/`, and `kernel/src/filesystem/mod.rs` have the
@@ -50,7 +51,7 @@ Measurements:
 
 Changed expectations:
 
-- `fat-write` has 82 checks (67 before) and `mem-negative` 170 (165). The new case `limits` has 33.
+- `fat-write` has 82 checks (67 before) and `mem-negative` 170 (165). The new case `limits` has 41.
 - One program cannot fill the object table any more. `mem-negative` uses several programs, and
   `mem-program` takes most of the objects before `memtest` takes the rest.
 
@@ -68,7 +69,10 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   `threads`, `threads-negative`, `thread-program`, `tls`, `futex`, `services`, `netd`, `shell`,
   `spawn`, `process`, `handles`, `sched`, `fs`, `fs-negative`, `fat`, `user-copy`, `udev-reset`, and
   `udev-negative`. `fat-write`, `stop`, `mem-negative`, and `limits` passed in release.
-- 16 mistakes, each made alone in a copy, all failed a case. Among them are a limit for files
+- After the last fixes, which also have eight of the checks in `limits`, the host tests, Clippy for the
+  workspace, for all cases together, and for `limits` alone, the format, and the layout passed again. So
+  did `limits`, `stop`, `last-close`, and `threads-negative` in debug, and `limits` in release.
+- 20 mistakes, each made alone in a copy, all failed a case. Among them are a limit for files
   alone, a check after the file was created, an object that a refusal leaves behind, and an end that
   withdraws the rights of only some channel ends in its first hold.
 - The full suites are left to the hosted CI.
@@ -76,7 +80,15 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 Limits:
 
 - The end of a process still withdraws all rights of its channel ends in one hold, now for up to 256
-  handles, and wakes the threads that wait at them.
+  handles, and wakes the threads that wait at them. The walk alone takes 0.18 ms for a full table in
+  debug on QEMU, and 2.5 microseconds in release.
+- Each turn of the kernel thread asks once whether a program has claimed the console input
+  (`process::console_input_claimed`), unless the kernel shell waits for a program. That looks at all
+  1,024 entries of the object table in a hold, also when most are empty, where it was 128 before. One
+  look takes 210 microseconds in debug on QEMU, and 4.8 in release. A count of the processes with a
+  claim would need no walk.
+- At most 32 address spaces exist, and programs can reach that with most objects still free. An ended
+  process counts while a handle to it is open, because its address space goes only after its last handle.
 - The searches for a free object look at up to 1,024 entries in a hold.
 - The heap has no part set aside for one kind of object. Programs that use the budgets for messages,
   RAM files, and page lists at once can fill it. Then calls return `OutOfMemory`.

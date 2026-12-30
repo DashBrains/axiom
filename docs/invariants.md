@@ -440,8 +440,8 @@ cited below.
   table is made, and never grows. So insert, duplicate, and close allocate
   nothing. A full table returns `OutOfMemory`. If the heap has no room for the table
   of a new process, the creation returns `OutOfMemory` and leaves nothing. Only the
-  address of a table moves over a kernel stack, and no kernel stack has an array with
-  one entry for each handle. Checked by the `limits` case.
+  24 bytes that name the allocation move over a kernel stack, and no kernel stack has
+  an array with one entry for each handle. Checked by the `limits` case.
 - **H6 — Task context only.** The table has no lock of its own and is part of
   `OBJECTS`, which is taken only in thread context: by system calls, by exceptions of
   programs (U8), and by the kernel thread. Interrupt handlers, exceptions in the
@@ -685,6 +685,8 @@ and `handles` QEMU cases check these rules.
   the caller keeps them outside the hold until then. A channel pair checks for
   two slots before it makes its queues. A new pair that gets no handle is dropped
   under the lock, which frees only the heap memory of its two empty queues (A6).
+  A refused thread is dropped there too, with its record, and so is a refused process
+  with the record of its thread and its handle table. That also frees only heap memory.
   The hooked cases (`user-copy`, `mem-objects`, and `mem-negative`) fail in a debug
   build if the pages of an object ever go while the lock is held.
 - **O4 — A process is reachable only through handles.** Its kernel handle

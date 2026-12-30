@@ -703,7 +703,9 @@ These notes cover the implementation through 0.7.0. The
   the same kernel paths that supply pages and withdraw handles.
 - `limits` fills handle tables, the object table, and the kernel heap. It prints the
   heap in use at each load. Its `Crowded` leaves only holes of a chosen size in the heap,
-  so that one allocation fails and the smaller ones succeed. Values that a test keeps
+  so that one allocation fails and the smaller ones succeed. Its `Full` leaves no hole of
+  64 bytes, and a test then makes one hole larger in small steps, so that a call fails at each
+  of its allocations. Values that a test keeps
   on the heap count in `resources`, so take the count before you make them.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.

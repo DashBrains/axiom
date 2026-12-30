@@ -8,6 +8,8 @@
 //!   for it, and nothing stays behind.
 //! - **Heap:** almost every object is an end of a channel with a full queue, and
 //!   all of that fits. When the heap has only small holes, a new process is refused.
+//!   When it has no room at all, a new thread is refused too.
+//! - **Ends:** two programs with ends of channels stop before the reaper runs.
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 
@@ -43,6 +45,9 @@ pub(super) fn run() {
     handles(&mut c);
     c.check("full handle tables leave no handle, object, page, or byte")
         .equals(resources(), baseline.clone());
+    end_together(&mut c);
+    c.check("nor do two programs that end together")
+        .equals(resources(), baseline.clone());
     objects(&mut c);
     c.check("nor does a kernel without a free object")
         .equals(resources(), baseline.clone());
@@ -51,6 +56,9 @@ pub(super) fn run() {
         .equals(resources(), baseline.clone());
     no_table(&mut c);
     c.check("nor does a refused process")
+        .equals(resources(), baseline.clone());
+    no_record(&mut c);
+    c.check("nor does a refused record")
         .equals(resources(), baseline);
     c.finish();
 }
@@ -225,6 +233,7 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
     // step. All ends have lost their rights by then, and no handle is closed.
     let before = live_objects();
     reaper::run_one_step();
+    let has_work = reaper::has_work();
     let is_woken = turns_until(|| other.is_done());
     c.check("its exit wakes the thread that waits at the last end")
         .equals(
@@ -240,8 +249,37 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
         .equals(moved.iter().all(&mut is_closed), true);
     c.check("while only the thread is gone")
         .equals(live_objects(), before - 1);
+    c.check("and the reaper still has the ends to drop")
+        .equals(has_work, true);
     c.check("then the process is settled")
         .equals(p.end(), UserReturn::Exited(7));
+}
+
+/// The reaper finds two stopped programs with ends of channels. It has to drop the
+/// ends of the first one before it takes the thread of the second one.
+fn end_together(c: &mut Checks) {
+    let (mut other, _) = current(&[]);
+    let (mut p, _) = current(&[]);
+    let (mut q, _) = current(&[]);
+    let (_, from_p) = connect(&mut p, &mut other);
+    let (_, from_q) = connect(&mut q, &mut other);
+
+    p.post(syscall::EXIT, [3, 0, 0, 0, 0]);
+    q.post(syscall::EXIT, [4, 0, 0, 0, 0]);
+    let have_left = turns_until(|| has_stopped(p.slot()) && has_stopped(q.slot()));
+    while reaper::has_work() {
+        reaper::run();
+    }
+
+    c.check("two programs stop before the reaper runs, and both are settled")
+        .equals(
+            (have_left, p.end(), q.end()),
+            (true, UserReturn::Exited(3), UserReturn::Exited(4)),
+        );
+    c.check("and the other ends of both are closed").equals(
+        [from_p, from_q].map(|end| poll(&mut other, end, Conditions::CLOSED)),
+        [holds(Conditions::CLOSED); 2],
+    );
 }
 
 fn objects(c: &mut Checks) {
@@ -419,6 +457,13 @@ fn block(bytes: usize) -> Option<Vec<u8>> {
     Some(block)
 }
 
+/// Adds blocks of `bytes` to `blocks` until the heap has no room for another one.
+fn take_all(bytes: usize, blocks: &mut Vec<Vec<u8>>) {
+    while let Some(block) = block(bytes) {
+        blocks.push(block);
+    }
+}
+
 /// The heap has holes of 2 KiB, and no more room.
 struct Crowded {
     tables: Vec<Vec<u8>>,
@@ -432,12 +477,8 @@ impl Crowded {
         let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
         let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
         let image = block(image).expect("room for the image");
-        while let Some(block) = block(TABLE) {
-            tables.push(block);
-        }
-        while let Some(block) = block(REST) {
-            rest.push(block);
-        }
+        take_all(TABLE, &mut tables);
+        take_all(REST, &mut rest);
 
         // Neighbors would make one hole, so this takes every second block. It goes
         // from the end of the heap to its start. So the part finds the place of its
@@ -490,4 +531,70 @@ fn no_table(c: &mut Checks) {
     let child = p.spawn(program, &[], b"").expect("room for one table");
     c.check("and works in the same way")
         .equals((p.wait(child).is_ok(), p.close(child)), (true, Ok(())));
+}
+
+/// Bytes of the smallest blocks that fill the heap. The record of a thread needs more
+/// than two of them, and that of a process too.
+const CRUMB: usize = 64;
+
+/// The heap has no room for the record of a thread or of a process.
+struct Full {
+    tables: Vec<Vec<u8>>,
+    /// Neighbors, in the place of one table. Each one that goes makes the same hole
+    /// larger.
+    crumbs: Vec<Vec<u8>>,
+    _rest: Vec<Vec<u8>>,
+}
+
+impl Full {
+    fn new() -> Self {
+        let mut tables = Vec::with_capacity(HEAP_SIZE / TABLE);
+        let mut crumbs = Vec::with_capacity(TABLE / CRUMB);
+        let mut rest = Vec::with_capacity(HEAP_SIZE / REST);
+        take_all(TABLE, &mut tables);
+        for bytes in [REST, REST / 3, CRUMB] {
+            take_all(bytes, &mut rest);
+        }
+
+        drop(tables.pop().expect("a block"));
+        take_all(CRUMB, &mut crumbs);
+        Self {
+            tables,
+            crumbs,
+            _rest: rest,
+        }
+    }
+}
+
+/// The heap has no room for the record of a thread, which `thread_create` makes after
+/// it has taken a kernel stack. The creation of a process makes one too, after its
+/// table, its stack, and its address space.
+fn no_record(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let mut heap = Full::new();
+    let before = resources();
+    c.check("a heap without room for its record refuses a thread")
+        .equals((p.create_thread(), resources()), (Err(FULL), before));
+    heap.crumbs.truncate(heap.crumbs.len() - 4);
+    let thread = p.create_thread().expect("room for one record");
+    c.check("which works with room for one record")
+        .equals(p.close(thread), Ok(()));
+
+    // Each step has room for less than half a record more than the last one. So the
+    // creation stops at each record.
+    drop(heap);
+    let mut heap = Full::new();
+    heap.tables.pop().expect("a block");
+    let mut refusals = 0;
+    loop {
+        let before = resources();
+        match UserContext::new().map(drop) {
+            Ok(()) => break,
+            Err(error) => assert_eq!((error, resources()), (FULL, before), "step {refusals}"),
+        }
+        refusals += 1;
+        heap.crumbs.pop().expect("a block");
+    }
+    c.check("a process needs room for its records too, and no refusal leaves anything")
+        .equals((7..20).contains(&refusals), true);
 }

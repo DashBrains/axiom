@@ -320,9 +320,8 @@ impl<T: Copy> HandleTable<T> {
     /// object. A walk goes on behind the slot of the last one, so the table can
     /// change between two steps.
     pub fn next_from(&self, start: usize) -> Option<(Handle, Access, T)> {
-        (0..=u16::MAX)
-            .zip(&self.slots)
-            .skip(start)
+        (u16::try_from(start).ok()?..=u16::MAX)
+            .zip(self.slots.get(start..)?)
             .find_map(|(index, slot)| {
                 let Slot::Occupied(entry) = slot else {
                     return None;
