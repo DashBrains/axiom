@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # RUSTC_WRAPPER for `tools/build-image.sh`: make `-C metadata` of the
-# crates for the selected freestanding target the same on every host.
+# crates for the target in AXIOM_IMAGE_TARGET, a triple or a target file, the
+# same on every host. `core` and `alloc` are among them for the programs.
 #
 # Cargo mixes the host triple into the metadata of host units (build
 # scripts, proc macros), and from there into every crate that depends on
@@ -27,7 +28,9 @@ for arg in "$@"; do
     fi
     prev="$arg"
 done
-if [[ -z "$target" || "$target" != "${AXIOM_IMAGE_TARGET:-}" ]]; then
+# A target file has a path, which cargo can write in another way.
+image_target="${AXIOM_IMAGE_TARGET:-}"
+if [[ -z "$target" ]] || [[ "$target" != "$image_target" && ! "$target" -ef "$image_target" ]]; then
     exec "$rustc" "$@"
 fi
 

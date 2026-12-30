@@ -86,8 +86,11 @@ time. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
 user thread that leaves and has not stopped, and loads those of a user thread
 that comes. The kernel thread has none. A new thread starts in a fixed state.
-AVX is off. The kernel itself is built without these registers, and so are the
-programs in the boot archive for now. The switch also loads the thread pointer, which
+AVX is off. The kernel itself is built without these registers. The programs in the
+boot archive are built for the target `x86_64-axiom-user` in `runtime/targets/`, which
+has them, with `core` and `alloc` from the library source of the pinned toolchain. Each
+records the ABI version of its kernel, so no earlier kernel since 1.1 starts one. A 1.0
+kernel ignores the record, and the program faults at its first SSE instruction. The switch also loads the thread pointer, which
 is the base of `fs`. `thread_set_pointer` changes it. The selector registers `ds`,
 `es`, `fs`, and `gs` are not part of the kernel interface and read as 0 after a switch.
 `VectorState` in `abi::arch::x86_64` is the provisional record for stored
@@ -276,7 +279,7 @@ areas, including directories that only appear when they gain code.
 | `kernel/` | `src/`, `handle-table/`, `object-arena/`, `mapping-table/`, `message-queue/`, `cmos-rtc/`, `acpi-tables/`, `boot-handoff/`, `loader/` with `loader/core/` |
 | `system/` | `supervisor/`, `process/`, `filesystem/`, `networking/`, `identity/`, `device-manager/`, `logging/`, `shell/`, `utilities/`, `linux/` for the Linux service |
 | `drivers/` | `storage/`, `network/`, `usb/`, `display/`, `virtio/` |
-| `runtime/` | `native/`, `libc/`, `posix/` |
+| `runtime/` | `native/`, `targets/` for the target files of programs, `libc/`, `posix/` |
 | `sdk/` | `c/`, `rust/`, `cpp/` |
 | `protocols/` | `kernel-abi/`, `filesystem/`, `device/`, `process/`, `network/`, `wire/`, `word-count/` |
 | `tools/` | `boot-image/`, `mkinitramfs/`, `mkdatadisk/`, `mkext4/`, `mkfatdisk/`, `netpeer/`, `package-manager/`, `debugger/` |

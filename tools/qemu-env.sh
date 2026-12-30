@@ -13,6 +13,9 @@
 #              next one (default: 47201). Use a different value for each of
 #              several runs at once.
 
+# shellcheck source=tools/programs.sh
+source tools/programs.sh
+
 readonly AXIOM_DEFAULT_TARGET="x86_64-unknown-none"
 readonly AXIOM_ARM64_TARGET="aarch64-unknown-none-softfloat"
 
@@ -223,7 +226,7 @@ prepare_internet_args() {
 build_fat_disk() {
     local disk=$1
     shift
-    local extras=("bin/hello=target/$AXIOM_DEFAULT_TARGET/release/user-hello")
+    local extras=("bin/hello=$AXIOM_PROGRAM_DIR/user-hello")
     if [[ "${1:-}" == --anchors ]]; then
         extras+=("etc/anchors=tools/netpeer/certs/anchors")
         shift
