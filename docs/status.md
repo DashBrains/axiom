@@ -94,8 +94,8 @@ into a hole or an unwritten extent there fails with `NoSpace`, also if it needs
 no new entry. `e2fsck` complains about a group without a block bitmap that holds
 tables of another group. `mke2fs` makes no such group, so only the crash tests
 cover it. New inodes have a test, but no call of the writer makes one yet. No
-disk went through a Linux mount, and no real drive lost power. Hosted CI remains
-pending. The next step, names and directories, is not started.
+disk went through a Linux mount, and no real drive lost power. The next step,
+names and directories, is not started.
 
 ## M40 device access, step 1
 
