@@ -2,7 +2,7 @@
 
 #![expect(clippy::expect_used, reason = "a QEMU case fails by panicking")]
 
-use abi::channel::{MAX_WAIT, WaitCondition as Ready, WaitEntry};
+use abi::conditions::Conditions;
 use abi::memory::{MapRequest, Permissions, RegionInfo};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
@@ -15,8 +15,9 @@ use crate::process::{self, UserReturn, usermode::UserContext};
 
 use super::checks::Checks;
 use super::counts;
+use super::msg::{holds, poll};
 use super::proxy::{PATH_A, Proxy, raw};
-use super::shm::{ALL, COPY, PAGE, RW, client, create, entry, handle, map, mapping, wait};
+use super::shm::{ALL, COPY, PAGE, RW, client, create, handle, map, mapping};
 
 const READ: Rights = Rights::READ;
 const DUP: Rights = Rights::DUPLICATE;
@@ -111,8 +112,8 @@ fn copies(c: &mut Checks, version: version::Version) {
             .equals(p.send(send, b"", &[(*root, TRANSFER)]), Err(INVALID));
         c.check("1.0 spawn cannot name TRANSFER")
             .equals(p.spawn(hello, &[(*root, TRANSFER)], b""), Err(INVALID));
-        c.check("1.0 does not reach channel_wait")
-            .equals(wait(&mut p, &[entry(send, Ready::Send)], 0), Err(INVALID));
+        c.check("1.0 does not reach object_wait")
+            .equals(poll(&mut p, send, Conditions::WRITABLE), Err(INVALID));
     } else {
         c.check("a current open grants only named rights")
             .equals(p.send(send, b"", &[(file, READ)]), Err(DENIED));
@@ -346,118 +347,51 @@ fn wait_arguments(c: &mut Checks) {
         .expect("write-only endpoint");
     let memory = create(&mut p, PAGE, ALL);
 
-    let send = entry(send, Ready::Send);
-    let recv = entry(receive, Ready::Receive);
-    for (name, request, expected) in [
+    for (name, (object, conditions), expected) in [
         (
-            "checks every entry even with earlier readiness",
-            entry(memory, Ready::Receive),
+            "a memory object has no conditions",
+            (memory, Conditions::READABLE),
             AxiomError::WrongKind,
         ),
-        ("sending needs WRITE", entry(only_read, Ready::Send), DENIED),
+        (
+            "sending needs WRITE",
+            (only_read, Conditions::WRITABLE),
+            DENIED,
+        ),
         (
             "receiving needs READ",
-            entry(only_write, Ready::Receive),
+            (only_write, Conditions::READABLE),
             DENIED,
         ),
         (
             "reader loss is unsupported on old channels",
-            entry(receive, Ready::PeerHasNoReader),
+            (receive, Conditions::CLOSED),
             AxiomError::Unsupported,
         ),
         (
-            "an unknown condition is invalid",
-            WaitEntry {
-                condition: 4,
-                ..recv
-            },
-            INVALID,
+            "and that comes before the missing right",
+            (only_read, Conditions::CLOSED),
+            AxiomError::Unsupported,
         ),
         (
-            "a nonzero reserved field is invalid",
-            WaitEntry {
-                reserved: 1,
-                ..recv
-            },
-            INVALID,
-        ),
-        (
-            "a handle wider than 32 bits is invalid",
-            WaitEntry {
-                endpoint: u64::MAX,
-                ..recv
-            },
-            AxiomError::InvalidHandle,
+            "also with a condition that holds",
+            (receive, Conditions::WRITABLE | Conditions::CLOSED),
+            AxiomError::Unsupported,
         ),
         (
             "a stale handle is invalid",
-            entry(Handle::from_raw(0), Ready::Receive),
+            (Handle::from_raw(0), Conditions::READABLE),
             AxiomError::InvalidHandle,
         ),
     ] {
         c.check(name)
-            .equals(wait(&mut p, &[send, request], 0), Err(expected));
+            .equals(poll(&mut p, object, conditions), Err(expected));
     }
 
-    c.check("a stale handle takes precedence over an unsupported condition")
-        .equals(
-            wait(
-                &mut p,
-                &[
-                    entry(receive, Ready::PeerHasNoReader),
-                    entry(Handle::from_raw(0), Ready::Receive),
-                ],
-                0,
-            ),
-            Err(AxiomError::InvalidHandle),
-        );
-    c.check("a wrong kind takes precedence over an unsupported condition")
-        .equals(
-            wait(
-                &mut p,
-                &[
-                    entry(receive, Ready::PeerHasNoReader),
-                    entry(memory, Ready::Receive),
-                ],
-                0,
-            ),
-            Err(AxiomError::WrongKind),
-        );
-    c.check("the peer-reader condition requires WRITE even on an old channel")
-        .equals(
-            wait(&mut p, &[entry(only_read, Ready::PeerHasNoReader)], 0),
-            Err(DENIED),
-        );
-    c.check("an invalid record takes precedence over a stale handle")
-        .equals(
-            wait(
-                &mut p,
-                &[
-                    entry(Handle::from_raw(0), Ready::Receive),
-                    WaitEntry {
-                        condition: 4,
-                        ..recv
-                    },
-                ],
-                0,
-            ),
-            Err(INVALID),
-        );
-    p.send(handle(send.endpoint), b"", &[])
-        .expect("queue one message");
-    c.check("wait returns the first of two ready entries")
-        .equals(wait(&mut p, &[send, recv], 0), Ok(0));
-    c.check("wait accepts exactly eight entries")
-        .equals(wait(&mut p, &[recv; MAX_WAIT], 0), Ok(0));
-    for (name, count) in [
-        ("count of zero", 0),
-        ("count above eight", MAX_WAIT as u64 + 1),
-    ] {
-        c.check(name).equals(
-            p.call(syscall::CHANNEL_WAIT, [PATH_A, count, 0, 0, 0]),
-            Err(INVALID),
-        );
-    }
-    c.check("wait rejects a buffer outside the user window")
-        .equals(p.call(syscall::CHANNEL_WAIT, [0, 1, 0, 0, 0]), Err(INVALID));
+    let both = Conditions::READABLE | Conditions::WRITABLE;
+    c.check("an old channel without a message only has room")
+        .equals(poll(&mut p, receive, both), holds(Conditions::WRITABLE));
+    p.send(send, b"", &[]).expect("queue one message");
+    c.check("with one it is ready for both")
+        .equals(poll(&mut p, receive, both), holds(both));
 }

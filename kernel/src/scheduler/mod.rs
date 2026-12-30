@@ -48,16 +48,16 @@ pub(crate) enum Block {
     Input,
     /// Until the tick count reaches this value.
     Until(u64),
-    /// Until a watched channel changes (`receive`, `wait_any`,
-    /// `channel_wait`), or the tick count reaches `deadline` (`u64::MAX`:
-    /// never).
+    /// Until a watched channel changes, or the tick count reaches `deadline`
+    /// (`u64::MAX`: never).
     Message { deadline: u64 },
     /// Until something changes in the thread's address space.
     Page,
     /// As [`Page`](Self::Page), or until the tick count reaches this value.
     PageUntil(u64),
-    /// Until a process ends or is gone.
-    Process,
+    /// Until a process ends or is gone, or the tick count reaches `deadline`
+    /// (`u64::MAX`: never).
+    Process { deadline: u64 },
     /// Until a thread stops, or the tick count reaches `deadline` (`u64::MAX`:
     /// never).
     Thread { deadline: u64 },
@@ -86,11 +86,12 @@ impl Block {
             Self::Input => console::input_available(),
             Self::Until(deadline)
             | Self::Message { deadline }
+            | Self::Process { deadline }
             | Self::PageUntil(deadline)
             | Self::Thread { deadline }
             | Self::Device { deadline }
             | Self::Word { deadline } => clock::ticks() >= deadline,
-            Self::Page | Self::Process => false,
+            Self::Page => false,
         }
     }
 }

@@ -92,6 +92,18 @@ pub(crate) fn state(arena: &ObjectArena, id: ObjectId) -> Result<DeviceState, Ax
     Ok(registry::state(device.address, id))
 }
 
+/// Whether no reset of the device `id` is running, so that `device_wait` returns.
+///
+/// # Errors
+///
+/// `WrongKind` for any other object.
+pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> Result<bool, AxiomError> {
+    Ok(!matches!(
+        state(arena, id)?,
+        DeviceState::Preparing | DeviceState::Stopping
+    ))
+}
+
 /// Ends the use of a device whose last handle is about to go. Returns whether
 /// the reset keeps the reference of that handle. For any other object, and for
 /// a device with more handles, nothing happens.

@@ -1,14 +1,13 @@
-//! Channel syscalls and readiness waits.
+//! The calls of ABI version 1.0 for channels, and `wait_any`.
 //!
 //! Each validates in the usual order (U6): handles through the caller's own
 //! table (slot, generation, kind, rights), then counts and lengths, then
 //! user memory, and only then changes anything. A refused `send` queues
 //! nothing and takes no reference; a refused `receive` leaves the message
-//! queued and the caller's table as it was. Grant and wait records are
+//! queued and the caller's table as it was. Grant records are
 //! copied once, and every later check uses that copy.
 
-use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT, WaitCondition, WaitEntry};
-use abi::clock::tick_of_deadline;
+use abi::channel::{FOREVER, MAX_BYTES, MAX_HANDLES, MAX_WAIT};
 use abi::process::Grant;
 use abi::version::Version;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -503,146 +502,4 @@ pub(super) fn wait_any(
             deadline: next_look,
         }))
     })
-}
-
-/// A channel and the condition to check. The queue checked for room belongs
-/// to its peer, while the queue checked for a message belongs to this end.
-#[derive(Clone, Copy)]
-struct Watch {
-    end: ObjectId,
-    peer: ObjectId,
-    interest: Interest,
-}
-
-impl Watch {
-    fn queue(self) -> ObjectId {
-        match self.interest {
-            Interest::Message => self.end,
-            Interest::Room | Interest::ReaderLoss | Interest::CallPeer => self.peer,
-        }
-    }
-
-    fn ready(self, arena: &ObjectArena) -> bool {
-        let Some(peer) = ipc::endpoint(arena, self.peer) else {
-            return true;
-        };
-
-        match self.interest {
-            Interest::Message => {
-                !peer.has_writer()
-                    || ipc::endpoint(arena, self.end).is_some_and(|end| end.has_message())
-            }
-            Interest::Room => peer.has_room(),
-            Interest::ReaderLoss => !peer.has_reader(),
-            Interest::CallPeer => !peer.has_reader() || !peer.has_writer(),
-        }
-    }
-}
-
-/// `channel_wait(entries, count, deadline)`. Input is copied once. Every
-/// pass validates all entries, even when the first entry is ready.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the syscall's register arguments and the caller"
-)]
-pub(super) fn channel_wait(
-    caller: ObjectId,
-    pointer: u64,
-    count: u64,
-    deadline: u64,
-) -> Result<u64, CallError> {
-    let deadline = tick_of_deadline(deadline);
-    let count = usize::try_from(count)
-        .ok()
-        .filter(|count| (1..=MAX_WAIT).contains(count))
-        .ok_or(AxiomError::InvalidArgument)?;
-    let source = UserBuffer::<Read>::new(pointer, (count * WaitEntry::SIZE) as u64)?;
-
-    let mut raw = [0u8; MAX_WAIT * WaitEntry::SIZE];
-    copy_in(
-        caller,
-        Record {
-            source,
-            destination: &mut raw,
-            deadline,
-        },
-        |_| Ok(()),
-    )?;
-
-    let mut entries = [(0, WaitCondition::Receive); MAX_WAIT];
-    let entries = entries
-        .get_mut(..count)
-        .ok_or(AxiomError::InvalidArgument)?;
-    let (records, _) = raw.as_chunks::<{ WaitEntry::SIZE }>();
-    for (slot, record) in entries.iter_mut().zip(records) {
-        let entry = WaitEntry::decode(record);
-        let condition = entry.readiness().ok_or(AxiomError::InvalidArgument)?;
-        *slot = (entry.endpoint, condition);
-    }
-    complete(caller, |round| {
-        let Round {
-            arena,
-            handles,
-            wait,
-            ..
-        } = round;
-        let watches = resolve_watches(arena, handles, entries)?;
-        let watches = watches.iter().flatten();
-        if let Some(index) = watches.clone().position(|watch| watch.ready(arena)) {
-            return Ok(index as u64);
-        }
-        if deadline != FOREVER && clock::ticks() >= deadline {
-            return Err(AxiomError::TimedOut.into());
-        }
-
-        for watch in watches {
-            wait.register(arena, (watch.queue(), Event::Channel(watch.interest)));
-        }
-        Err(Stop::Event(Block::Message { deadline }))
-    })
-}
-
-/// What each entry of a `channel_wait` watches, in order.
-///
-/// # Errors
-///
-/// The first entry whose handle is refused, and then `Unsupported` if an
-/// entry asks an old channel for the loss of its reader.
-fn resolve_watches(
-    arena: &ObjectArena,
-    handles: &ProcessHandles,
-    entries: &[(u64, WaitCondition)],
-) -> Result<[Option<Watch>; MAX_WAIT], AxiomError> {
-    let mut watches = [None; MAX_WAIT];
-    let mut unsupported = false;
-    for (&(raw, condition), watch) in entries.iter().zip(watches.iter_mut()) {
-        let right = match condition {
-            WaitCondition::Receive => Rights::READ,
-            WaitCondition::Send | WaitCondition::PeerHasNoReader => Rights::WRITE,
-        };
-        let end = handles.get(user_handle(raw)?, Access::new(ObjectKind::Channel, right))?;
-        let endpoint = arena.get(end).map_err(arena_error)?.as_channel()?;
-        let interest = match condition {
-            WaitCondition::Receive => Interest::Message,
-            WaitCondition::Send => Interest::Room,
-            WaitCondition::PeerHasNoReader => {
-                if !endpoint.is_native() {
-                    unsupported = true;
-                    continue;
-                }
-                Interest::ReaderLoss
-            }
-        };
-
-        *watch = Some(Watch {
-            end,
-            peer: endpoint.peer(),
-            interest,
-        });
-    }
-    if unsupported {
-        return Err(AxiomError::Unsupported);
-    }
-
-    Ok(watches)
 }

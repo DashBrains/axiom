@@ -504,13 +504,16 @@ the `abi`/`handle-table` host tests check these rules.
   in the records, the objects, and the resources, in that order. Only then is
   anything copied or changed (ADR 0045). Unknown syscall numbers return
   `InvalidArgument`. So do numbers from 64 on, if the program's ABI version has
-  no provisional calls (ADR 0044). `spawn` has one exception to the order. It
+  no provisional calls (ADR 0044). `spawn` is one exception to the order. It
   reports a bad image, and a missing thread or frame, before a grant that the
   caller may not give. If a page is absent, it checks the grants before it
   waits. The tables of the calls for threads are in ADR 0059, and the
   `threads-negative` case checks each row and which of two rows wins. Those of the calls
   for devices are in ADR 0060, and `udev-negative` checks them. Those of the two calls for
-  a word are in ADR 0061, and `futex` checks them.
+  a word are in ADR 0061, and `futex` checks them. `object_wait` has the other exception.
+  The conditions decide which right it needs and whether the object supports them, so
+  they are checked between the handle and the kind. Its table is in ADR 0061, and
+  `msg-negative`, `shm-negative`, `threads`, and `udev-negative` check it.
 - **U7 — A copy happens in the same hold of `OBJECTS` as its checks, and
   cannot fail.** A system call touches user memory only in rounds
   (`syscall::user_memory`).
@@ -876,7 +879,7 @@ rules.
     is marked, or if the condition of its `Block` holds: input is there, or the
     tick has come. The scheduler looks at all three whenever it chooses the next
     thread, so an event between the check and the park is kept.
-  - The deadline of `channel_call`, `channel_wait`, `thread_wait`,
+  - The deadline of `channel_call`, `object_wait`, `thread_wait`,
     `device_wait`, and `atomic_wait` is a time of the monotonic clock in nanoseconds.
     The call rounds it up to a tick once, before its first round, and later rounds use that
     tick. So no wait ends before its deadline by the clock, and a repeated call
@@ -1265,16 +1268,16 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   counts the endpoints its queue holds and the queued messages carrying
   it. An arrived reply owns its endpoints in the same graph while delivery
   waits. Send, receipt, delivery, and discard keep both counts exact.
-- **X6 — Both readiness calls watch bounded sets and lose no wake.**
-  `wait_any` checks up to eight channels or network devices for receive.
-  `channel_wait` checks up to eight channels for receive, send, or loss of
-  an endpoint's reader. All entries are validated before readiness is
-  returned. The thread checks readiness and registers in one hold of `OBJECTS`
-  (S6). It wakes on a relevant change or at its deadline, which `wait_any` counts
-  in ticks and `channel_wait` takes as a time. `wait_any` polls a
-  network device at intervals of at most one tick. Neither call consumes
-  a message or reserves queue space. Its deadline also bounds a wait for
-  an absent entry page (U7).
+- **X6 — Both readiness calls watch a bounded number of objects and lose no wake.**
+  `wait_any` checks up to eight channels or network devices for receive, and
+  validates all of them before it returns one. `object_wait` checks up to
+  four conditions of one object (X9). The thread checks and registers in one hold
+  of `OBJECTS` (S6). It wakes on a relevant change or at its deadline, which
+  `wait_any` counts in ticks and `object_wait` takes as a time. `wait_any` polls a
+  network device at intervals of at most one tick. Neither call consumes a
+  message or an exit, or reserves queue space. The deadline of `wait_any` also
+  bounds a wait for the absent page of its handles (U7). `object_wait` touches no
+  user memory.
 - **X7 — A boot service is reached only through its connect endpoint.**
   The kernel shell starts them (the network service only with a NIC);
   `usermode` grants the counting service's connect endpoint in slot 2 and
@@ -1294,13 +1297,25 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   uncorrelatable or wrong-direction message. It answers correlated requests with invalid
   fields or handles with `BadRequest` and releases refused handles.
   [ADR 0043](adr/0043-service-message-format.md) defines the format.
-- **X9 — `channel_wait` checks and registers in one hold.** The kernel
-  copies up to eight entries and validates every handle and condition before it
-  registers. It watches its own queue to receive and the peer's queue to send.
-  The scheduler keeps a
-  wake that arrives between unlocking and parking. Each retry checks the
-  saved entries against the current table and uses the original deadline.
-  The `shm`, `shm-negative`, and `user-copy` cases exercise this rule.
+- **X9 — `object_wait` checks and registers in one hold (ADR 0061).**
+  - Each round looks the handle up again and checks everything again, so a close or
+    a move of the handle ends the wait with `InvalidHandle`. It uses the original
+    deadline.
+  - For each condition the same hold finds out whether it holds, and registers where
+    every change that can make it true wakes the thread. Readable is woken at the
+    own end. Writable and closed are woken at the other end, which has the queue
+    and the reader. Settled is woken at the process, the thread, or the device.
+  - The result has every watched condition that holds in that hold, and no other. A
+    condition that holds wins over a deadline that has passed.
+  - `process::is_settled`, the state of the thread object, and
+    `objects::device::is_settled` say when an object has settled. A process has
+    settled once its last thread has stopped. The hold that says so has also taken
+    its rights from every end of a new channel in its handle table. Ends in a queue
+    that nobody can read any more go later. The ends of old channels, the other
+    handles, and the memory go in the teardown, after the last handle to the process.
+  - The scheduler keeps a wake that arrives between unlocking and parking.
+  - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
+    `udev-reset`, and `udev-negative` cases.
 - **X10. Call IDs bind one reply to one outstanding request.** Each
   caller endpoint keeps up to 16 outstanding or abandoned IDs. Allocation
   ranges from 0x8000 through 0xFFFF and skips any ID still in the table.

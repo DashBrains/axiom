@@ -1,5 +1,85 @@
 # Axiom status
 
+## M37 waits and clocks, step 5
+
+Complete. `object_wait(handle, conditions, deadline)` waits for conditions of one object and returns
+those that hold. A channel can be readable, writable, or closed. A process, a thread, and a device
+can be settled. The call has the provisional number 101 in ABI version 1.11. It replaces
+`channel_wait`, which is gone. No later call gets its number 73. A test in `protocols/kernel-abi`
+reads every constant beside the calls. It fails if a number is used twice, if this one comes back, or
+if it cannot read a number.
+
+The kernel checks the conditions and registers the thread in one hold of the object lock, so no
+change between the check and the park is lost. A condition that holds wins over a deadline that has
+passed. The call takes nothing, so a message, an exit, and a state still have to be read with their
+own calls.
+
+Changed files:
+
+- `protocols/kernel-abi/` has the number, version 1.11, and the new `conditions.rs`. `WaitEntry` and
+  its conditions are gone.
+- `kernel/src/syscall/object_wait.rs` is new and has the call. `ipc.rs` there no longer has
+  `channel_wait`. `mod.rs`, `device.rs`, `messages.rs`, and `process.rs` there follow it.
+- `kernel/src/process/mod.rs` and `kernel/src/objects/device.rs` say when a process and a device have
+  settled, each in one function. `kernel/src/ipc/mod.rs` says whether the other end has a reader.
+- `kernel/src/scheduler/mod.rs` and `kernel/src/objects/wait.rs` give a wait for a process a deadline.
+- `runtime/native/` has `object_wait` in the new `objects.rs`. `wait_service` uses it.
+  `tests/kernel/threadtest/` has a job that checks what it returns.
+- `kernel/src/tests/` moves every check of `channel_wait` and has new ones in `msg.rs`,
+  `msg_negative.rs`, `threads.rs`, `threads_beside.rs`, `stop.rs`, `futex/`, and `devices/`.
+  `tools/test-serial.sh` has the new counts and versions.
+- ADR 0044, ADR 0046, ADR 0052, ADR 0059, ADR 0061, the invariants, the architecture, the design, the
+  development guide, and the README follow it.
+
+Decisions:
+
+- The condition settled of a device is built now, because the device object already has its state and
+  its waiting threads. Interrupts, and devices and interrupts in wait sets, come later.
+- An object kind without any condition returns `WrongKind`. A kind that has conditions, but not all
+  of those asked for, returns `Unsupported`, also beside one that holds. ADR 0061 now says it in these
+  words.
+- `Conditions::EACH` lists the conditions. The kernel has its rights and its registrations in arrays
+  of that length, so a new condition does not build until the kernel has a right for it.
+- No dependency was added.
+
+Changed expectations:
+
+- `object_wait` on an old channel for closed returns `Unsupported` also without `WRITE`.
+  `channel_wait` returned `AccessDenied` there. The order of the failures in ADR 0061 asks for it.
+- `msg` has 101 checks (82 before), `msg-negative` 134 (107), `shm-negative` 52 (60), `stop` 121
+  (115), `threads` 159 (129), `udev-reset` 78 (68), `udev-negative` 50 (46), and `futex` 283 (282).
+  `shm-negative` has lost the checks of the array that `channel_wait` read. `abi-version` expects 1.11
+  as the version of the kernel, and 1.12 as the later one that is refused.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p abi` passed 78 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the kernel with each of these features
+  alone, for the programs on their own target, and for the ARM64 kernel with and without `qemu-test`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `msg`, `msg-negative`, `msg-call`, `shm`, `shm-negative`, `stop`,
+  `threads`, `user-copy`, `futex`, `udev-reset`, `udev-negative`, `last-close`, `abi-version`,
+  `thread-program`, `services`, `netd`, and `shell`. `msg`, `stop`, and `threads` passed in release.
+- 41 mistakes in the kernel and one in the runtime, each made alone in a copy, all failed a case.
+  Among them are a lost signal for each condition, a check and a registration in two holds, five
+  pairs of results in the wrong order, and a missing right for each condition. A new call with the
+  number of `channel_wait` or with that of another call failed the test in `abi`, however the number
+  was written.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- Nothing cancels a wait for room on one channel with a message on another one. `channel_wait` could
+  do that with two entries. No program in the tree used it, and wait sets will do it.
+- `wait_any` is unchanged, and the network device has no condition here.
+- The call was not run on several CPUs or on hardware.
+
+Step 4, which raises the limits of handles and objects, is not built. This step does not need it.
+Step 6, the wait sets, needs both and has not started.
+
 ## M37 waits and clocks, step 3
 
 Complete. The runtime has `Mutex`, `Condvar`, and `Once` on private atomic words.

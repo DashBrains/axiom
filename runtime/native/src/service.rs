@@ -2,14 +2,15 @@
 
 use core::fmt;
 
-use abi::channel::{MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, WaitCondition};
+use abi::channel::{MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES};
+use abi::conditions::Conditions;
 use abi::{AxiomError, Handle, ObjectKind, Rights};
 use wire::{ClientRoom, Hello, HelloReply, HelloStatus, Version};
 
 use crate::messages::send_to;
 use crate::{
     ChannelCall, Deadline, MessageTransfer, OwnedHandle, Received, channel_call, channel_create,
-    channel_receive, channel_send, channel_wait,
+    channel_receive, channel_send, object_wait,
 };
 
 /// An unsuccessful synchronous request to a native service.
@@ -182,10 +183,9 @@ pub fn accept_service(
 ///
 /// # Errors
 ///
-/// The errors of `channel_wait`, including `TimedOut`.
+/// The errors of [`object_wait`], including `TimedOut`.
 pub fn wait_service(endpoint: &OwnedHandle, deadline: Deadline) -> Result<(), AxiomError> {
-    let entry = endpoint.wait_entry(WaitCondition::Receive)?;
-    channel_wait(&[entry], deadline).map(|_| ())
+    object_wait(endpoint.as_handle()?, Conditions::READABLE, deadline).map(|_| ())
 }
 
 /// Receives an ordinary service message. Drops any handles that came with it.

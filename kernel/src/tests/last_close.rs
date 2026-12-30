@@ -17,6 +17,7 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
+use abi::channel::FOREVER;
 use abi::memory::MapRequest;
 use abi::process::PROCESS_RIGHTS;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
@@ -159,7 +160,7 @@ fn has_family() -> bool {
             .count()
     };
     kernel_stacks_in_use() as usize == KERNEL_STACK_SLOTS
-        && blocked(Block::Process) == 1
+        && blocked(Block::Process { deadline: FOREVER }) == 1
         && blocked(Block::Input) == 1
 }
 
@@ -254,7 +255,9 @@ fn closers_that_end(c: &mut Checks) {
 
         closer.post(syscall::CLOSE, [raw(handle), 0, 0, 0, 0]);
         if is_waiting {
-            let waits = || scheduler::state(slot) == ThreadState::Blocked(Block::Process);
+            let waits = || {
+                scheduler::state(slot) == ThreadState::Blocked(Block::Process { deadline: FOREVER })
+            };
             assert!(turns_until(waits), "the close waits");
             sibling.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
         } else {
@@ -304,7 +307,8 @@ fn chain(c: &mut Checks) {
     drop(last);
 
     middle.post(syscall::CLOSE, [raw(to_last), 0, 0, 0, 0]);
-    let waits = || scheduler::state(slot) == ThreadState::Blocked(Block::Process);
+    let waits =
+        || scheduler::state(slot) == ThreadState::Blocked(Block::Process { deadline: FOREVER });
     assert!(turns_until(waits), "the close waits");
     drop(middle);
     let closed = close(&mut first, raw(to_middle));

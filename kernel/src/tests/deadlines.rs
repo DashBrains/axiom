@@ -181,6 +181,7 @@ mod calls {
         fn deadline_of_wait(&self) -> Option<u64> {
             let ThreadState::Blocked(
                 Block::Message { deadline }
+                | Block::Process { deadline }
                 | Block::Thread { deadline }
                 | Block::Device { deadline }
                 | Block::Word { deadline },

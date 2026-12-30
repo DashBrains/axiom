@@ -63,18 +63,6 @@ impl OwnedHandle {
         duplicate(self.as_handle()?, rights).map(Self::adopt)
     }
 
-    /// Builds a readiness entry for [`crate::channel_wait`].
-    ///
-    /// # Errors
-    ///
-    /// `InvalidHandle` if this owner has already given up the handle.
-    pub fn wait_entry(
-        &self,
-        condition: channel::WaitCondition,
-    ) -> Result<channel::WaitEntry, AxiomError> {
-        Ok(channel::WaitEntry::new(self.as_handle()?, condition))
-    }
-
     /// Borrows the raw value for an operation that accepts a raw handle.
     ///
     /// # Errors

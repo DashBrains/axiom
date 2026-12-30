@@ -876,6 +876,12 @@ pub(crate) fn ended(arena: &ObjectArena, id: ObjectId) -> Result<Option<UserRetu
     }
 }
 
+/// Whether the process `id` is settled: it has ended, and its exit can be read.
+/// [`ended`] decides it, so `wait` and `object_wait` never disagree.
+pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> bool {
+    matches!(ended(arena, id), Ok(Some(_)))
+}
+
 /// Records that a `wait` reports the end of the process `id`.
 pub(crate) fn report_end(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
     process_mut(arena, id)?.end_reported = true;

@@ -60,8 +60,8 @@ pub(super) fn versions(c: &mut Checks) {
         .equals((wait, wake), (CHANGED, Ok(0)));
     let beyond = client
         .proxy
-        .call(syscall::ATOMIC_WAKE + 1, [FREE, 1, PRIVATE, 0, 0]);
-    c.check("the number after them is free")
+        .call(syscall::OBJECT_WAIT + 1, [FREE, 1, PRIVATE, 0, 0]);
+    c.check("the number after the last call is free")
         .equals(beyond, INVALID);
 }
 

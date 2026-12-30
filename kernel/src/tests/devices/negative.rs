@@ -10,12 +10,14 @@
 //! preparing or stopping for as long as they need.
 
 use abi::channel::FOREVER;
+use abi::conditions::Conditions;
 use abi::device::{DeviceState, ROOT_RIGHTS};
 use abi::{AxiomError, Handle, Rights, syscall, user, version};
 use alloc::vec::Vec;
 
 use super::{
-    Disks, Hooked, Place, Root, assign, device_rights_without, info, state, wait, wait_args,
+    Disks, Hooked, Place, Root, assign, device_rights_without, info, settled_args, state, wait,
+    wait_args,
 };
 use crate::arch::paging::PageChange;
 use crate::devices::block::{self, VIRTIO_VENDOR};
@@ -364,6 +366,24 @@ fn waiting(c: &mut Checks, disks: Disks) {
     );
     c.check("the root has no state to wait for")
         .equals(wait(&mut p, list, 0), Err(KIND));
+    c.check("object_wait refuses the same handles").equals(
+        refused.map(|bad| p.call(syscall::OBJECT_WAIT, settled_args(bad, FOREVER))),
+        [Err(STALE), Err(KIND), Err(DENIED)],
+    );
+    c.check("the root does not settle").equals(
+        p.call(syscall::OBJECT_WAIT, settled_args(list, 0)),
+        Err(KIND),
+    );
+    let readable = [raw(device), Conditions::READABLE.bits().into(), 0, 0, 0];
+    c.check("a device is not readable").equals(
+        p.call(syscall::OBJECT_WAIT, readable),
+        Err(AxiomError::Unsupported),
+    );
+    c.check("a device that is preparing has not settled")
+        .equals(
+            p.call(syscall::OBJECT_WAIT, settled_args(device, 0)),
+            Err(AxiomError::TimedOut),
+        );
     c.check("a device that is preparing, at the deadline")
         .equals(wait(&mut p, device, 0), Err(AxiomError::TimedOut));
     let start = clock::ticks();

@@ -367,8 +367,9 @@ Linux gives programs a kernel library with versioned symbols, see
 | How the kernel and a user-space driver share one serial port | Device access from user space | Before the candidate |
 
 ADR 0061 has settled the clocks and their object, their resolution, system sleep,
-and what becomes of `wait_any` and `channel_wait`. [ADR
-0063](0063-delegated-process-control.md) has settled the start data.
+and what becomes of `wait_any` and `channel_wait`. The second one is gone.
+`object_wait` has replaced it in ABI version 1.11, and no later call gets its number
+73. [ADR 0063](0063-delegated-process-control.md) has settled the start data.
 
 ## Invariants, tests, and evidence
 

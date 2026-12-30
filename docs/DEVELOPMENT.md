@@ -397,7 +397,6 @@ These notes cover the implementation through 0.7.0. The
   | `close` that writes a changed file to the FAT32 volume | 7,272 |
   | `mkdir` on the FAT32 volume | 6,696 |
   | `channel_receive` | 6,584 |
-  | `channel_wait` | 6,336 |
   | `atomic_wait` | 5,688 |
   | `close` of the last handle to a process | 5,520 |
   | `thread_start` | 5,064 |
@@ -690,6 +689,9 @@ These notes cover the implementation through 0.7.0. The
   order, queue limits, and allocation failures. Compare both resource
   counts and heap use after each group. A new endpoint can lose its reader
   and drain a full queue while a writer keeps it alive.
+  They also check each condition of a channel in `object_wait`, when it holds
+  already and when it comes true, and every refusal of the call. `threads` does the
+  same for a thread and a process, and `udev-reset` for a device.
 - `msg-call` drives requests, reply matching, reservations, deadlines,
   and teardown through ring 3. Its clock hook sets the arrival tick for
   the exact deadline cases. Its ID hook advances the next ID to 0xFFFF

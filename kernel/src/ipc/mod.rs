@@ -406,6 +406,11 @@ pub(crate) fn peer_has_writer(arena: &ObjectArena, end: &Endpoint) -> bool {
     endpoint(arena, end.peer()).is_some_and(Endpoint::has_writer)
 }
 
+/// Whether the peer can still receive a message.
+pub(crate) fn peer_has_reader(arena: &ObjectArena, end: &Endpoint) -> bool {
+    endpoint(arena, end.peer()).is_some_and(Endpoint::has_reader)
+}
+
 /// Copying an endpoint can never make a second reader.
 pub(crate) fn check_copy(
     arena: &ObjectArena,

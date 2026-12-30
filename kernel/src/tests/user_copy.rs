@@ -32,7 +32,7 @@
     reason = "a QEMU test case fails by panicking"
 )]
 
-use abi::channel::{FOREVER, WaitCondition, WaitEntry};
+use abi::channel::FOREVER;
 use abi::clock::{self as clock_abi, ClockInfo};
 use abi::fs::{CREATE, SEEK_CURRENT, SEEK_SET, Stat};
 use abi::memory::Permissions;
@@ -49,7 +49,7 @@ use crate::process;
 use crate::scheduler::{self, Block, ThreadState, clock};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
-use crate::tests::deadlines::{FAR, deadline_in};
+use crate::tests::deadlines::FAR;
 use crate::tests::hooks::{Space, arm, is_waiting, page_waits};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, pattern};
 use crate::{arch, console};
@@ -110,15 +110,11 @@ fn yield_until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// Posts `wait_any` or `channel_wait` with one absent record at `DATA`, and
-/// returns the deadline of its wait. No preparation reaches it, however slow the
-/// host is. The test moves the clock on to it.
-fn post_timed(proxy: &mut Proxy, number: u64) -> Option<u64> {
-    let time = match number {
-        syscall::WAIT_ANY => FAR,
-        _ => deadline_in(FAR),
-    };
-    proxy.post(number, [DATA, 1, time, 0, 0]);
+/// Posts `wait_any` with one absent handle at `DATA`, and returns the deadline of
+/// its wait. No preparation reaches it, however slow the host is. The test moves
+/// the clock on to it.
+fn post_timed(proxy: &mut Proxy) -> Option<u64> {
+    proxy.post(syscall::WAIT_ANY, [DATA, 1, FAR, 0, 0]);
     let mut found = None;
     yield_until(|| {
         found = timed_wait(proxy);
@@ -197,7 +193,7 @@ impl Bench {
     /// Posts a `wait_any` whose handle array at `DATA` is absent, and returns
     /// its deadline, which has not passed. See [`post_timed`].
     fn post_timed(&mut self, name: &str) -> u64 {
-        let deadline = post_timed(&mut self.proxy, syscall::WAIT_ANY);
+        let deadline = post_timed(&mut self.proxy);
         self.is(name, (deadline.is_some(), true));
         deadline.expect("a deadline")
     }
@@ -305,7 +301,7 @@ pub(super) fn run() {
     handles_closed(&mut bench);
     argument_closed(&mut bench, handles.root);
     deadlines(&mut bench);
-    channel_wait_deadline(&mut bench);
+    deadline_on_a_page(&mut bench);
     clock_info(&mut bench);
     late_events(&mut bench);
     checks_first(&mut bench, handles.root);
@@ -708,33 +704,30 @@ fn deadlines(b: &mut Bench) {
     b.proxy.close(to).expect("close");
 }
 
-/// The readiness deadline also covers copying the entry array.
-fn channel_wait_deadline(b: &mut Bench) {
+/// What the page of the handles can do at the deadline of `wait_any`.
+fn deadline_on_a_page(b: &mut Bench) {
     let (mut p, _) = Proxy::for_version(version::CURRENT, &[]);
     let (sender, receiver) = p.channel().expect("channel");
     p.send(sender, b"ready", &[]).expect("queue a message");
-    p.write(
-        DATA,
-        &WaitEntry::new(receiver, WaitCondition::Receive).encode(),
-    );
+    p.write(DATA, &receiver.to_raw().to_le_bytes());
     let space = p.space();
     space.change(DATA, PageChange::Leave);
-    let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
-    clock::advance_to(deadline.expect("channel_wait waits for its absent entries"));
+    let deadline = post_timed(&mut p);
+    clock::advance_to(deadline.expect("wait_any waits for its absent handles"));
     b.is(
-        "channel_wait times out on its absent entry page",
+        "a wait for the page of the handles times out",
         (p.finish(), Err(AxiomError::TimedOut)),
     );
-    let deadline = post_timed(&mut p, syscall::CHANNEL_WAIT);
-    clock::advance_to(deadline.expect("channel_wait waits again"));
+    let deadline = post_timed(&mut p);
+    clock::advance_to(deadline.expect("wait_any waits again"));
     space.unmap(DATA);
     b.is(
-        "an unmap of its entries at the deadline is InvalidArgument",
+        "an unmap of that page at the deadline is InvalidArgument",
         (p.finish(), Err(AxiomError::InvalidArgument)),
     );
     space.map(DATA, b"");
     space.change(DATA, PageChange::Leave);
-    p.post(syscall::CHANNEL_WAIT, [DATA, 1, 0, 0, 0]);
+    p.post(syscall::WAIT_ANY, [DATA, 1, 0, 0, 0]);
     let limit = clock::ticks() + PATIENCE;
     while !p.is_done() {
         assert!(
@@ -744,7 +737,7 @@ fn channel_wait_deadline(b: &mut Bench) {
         scheduler::kernel_yield();
     }
     b.is(
-        "channel_wait polls an absent entry page without waiting",
+        "a timeout of 0 does not wait for that page",
         (p.finish(), Err(AxiomError::TimedOut)),
     );
 }

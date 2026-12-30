@@ -11,6 +11,7 @@ pub(super) mod reset;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use abi::conditions::Conditions;
 use abi::device::{DeviceInfo, DeviceState, ROOT_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use handle_table::Access;
@@ -144,6 +145,17 @@ fn assign(p: &mut Proxy, root: Handle, number: u64) -> Result<Handle, AxiomError
 
 fn wait_args(device: Handle, deadline: u64) -> [u64; 5] {
     [raw(device), deadline, 0, 0, 0]
+}
+
+/// The arguments of an `object_wait` until the device has settled.
+fn settled_args(device: Handle, deadline: u64) -> [u64; 5] {
+    [
+        raw(device),
+        Conditions::SETTLED.bits().into(),
+        deadline,
+        0,
+        0,
+    ]
 }
 
 fn wait(p: &mut Proxy, device: Handle, deadline: u64) -> Result<DeviceState, AxiomError> {
