@@ -8,7 +8,7 @@ Install the host prerequisites listed in [README.md](README.md#host-prerequisite
 
 Run the check script locally before you open a pull request. The script takes one of six targets:
 
-- `tools/ci.sh checks` checks source layout, formatting, shell scripts with ShellCheck, workspace metadata, dependency policy with `cargo-deny`, Clippy across the workspace and every kernel test feature, host unit tests, the release image build, and the third-party notices with `cargo-about`.
+- `tools/ci.sh checks` checks source layout, formatting, shell scripts with ShellCheck, workspace metadata, dependency policy with `cargo-deny`, Clippy across the workspace and every kernel test feature, host unit tests, the release image build, that the kernel uses no vector registers, and the third-party notices with `cargo-about`.
 - `tools/ci.sh ext4` compares generated ext4 test volumes with e2fsprogs 1.47.0 or later. On macOS it uses Docker.
 - `tools/ci.sh miri` runs the VirtIO driver host tests (`virtio-core`, `virtio-blk`, `virtio-net`) under Miri.
 - `tools/ci.sh qemu` runs every automated QEMU test case through `tools/test-serial.sh`.

@@ -16,6 +16,7 @@ mod block;
     feature = "test-edit",
     feature = "test-fat",
     feature = "test-fat-write",
+    feature = "test-fpu-preempt",
     feature = "test-fs-negative",
     feature = "test-handles",
     feature = "test-http",
@@ -52,6 +53,8 @@ mod elf_malformed;
 mod fat;
 #[cfg(feature = "test-fat-write")]
 mod fat_write;
+#[cfg(feature = "test-fpu-preempt")]
+mod fpu_preempt;
 #[cfg(feature = "test-fs")]
 mod fs;
 #[cfg(feature = "test-fs-negative")]
@@ -151,6 +154,7 @@ use crate::console::println;
     feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
+    feature = "test-fpu-preempt",
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
@@ -194,6 +198,7 @@ pub(crate) struct Counts {
     feature = "test-abi-version",
     feature = "test-process",
     feature = "test-sched",
+    feature = "test-fpu-preempt",
     feature = "test-fs",
     feature = "test-fs-negative",
     feature = "test-spawn",
@@ -273,6 +278,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-process") as usize
     + cfg!(feature = "test-handles") as usize
     + cfg!(feature = "test-sched") as usize
+    + cfg!(feature = "test-fpu-preempt") as usize
     + cfg!(feature = "test-input") as usize
     + cfg!(feature = "test-fs") as usize
     + cfg!(feature = "test-fs-negative") as usize
@@ -369,6 +375,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     handles::run_all();
     #[cfg(feature = "test-sched")]
     sched::run();
+    #[cfg(feature = "test-fpu-preempt")]
+    fpu_preempt::run();
     #[cfg(feature = "test-fs")]
     fs::run();
     #[cfg(feature = "test-fs-negative")]

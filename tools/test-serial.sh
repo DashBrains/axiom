@@ -110,6 +110,8 @@ readonly x86_session_table=(
     'process|self|batch|-|fat|-|50 spawn/wait/destroy cycles leak nothing; address-space and handle checks'
     'handles|self|batch|-|fat|-|duplicate, close, and yield syscalls from ring 3'
     'sched|self|batch|-|fat|-|spinners never freeze the kernel, sleepers are not polled, kills leak nothing'
+    'fpu-preempt|self|batch|-|fat|-|boot 1: programs keep their x87 and SSE registers across switches'
+    'fpu-preempt-2|self|batch|-|fat|max|boot 2: the same on a CPU with AVX and more'
     'input|self|input|-|fat|-|a thread blocked in read stays off the CPU until a line arrives'
     'fs|self|batch|-|fat|-|the RAM file system from ring 3, with counts back at baseline'
     'fs-negative|self|batch|-|fat|-|file rights, kind misuse, bad paths, and capacity exhaustion fail cleanly'
@@ -1182,8 +1184,13 @@ check_case() {
             expect_lines '^sched: killing a blocked thread releases everything$' 1
             expect_lines '^sched: a console reader keeps the input between reads, until it is reaped$' 1
             expect_lines '^sched: read rejects bad handles, rights, and buffers before blocking$' 1
-            expect_lines '^sched: SSE raises #UD and x87 raises #NM in ring 3, both contained$' 1
+            expect_lines '^sched: SSE and x87 programs finish; AVX, xgetbv, and rdfsbase raise a contained #UD$' 1
             expect_lines '^test sched: ok, counts at baseline after every step$' 1
+            ;;
+        fpu-preempt | fpu-preempt-2)
+            expect_status "$status_success"
+            expect_lines '^fpu-preempt: .* ok$' 10
+            expect_lines '^test fpu-preempt: 10 checks passed$' 1
             ;;
         input)
             expect_status 0

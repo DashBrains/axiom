@@ -312,7 +312,8 @@ Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 | `abi-version` | 18 checks on `spawn` and the ABI version note, from ring 3, with patched copies of `hello`: this kernel's version, a 1.0 note, and no note run; a later provisional version, the next major version, and major version 0 are `AbiMismatch`, and the console names both versions; a note with flags and a second note are `InvalidImage`; the provisional call numbers are `InvalidArgument` for a program of version 1.0; a refused program creates nothing | 33 |
 | `process` | 50 spawn/wait/destroy cycles (clean exit, fault, rejected image) leave frames in use, user pages, address spaces, objects, handles, and ring-0 stacks at baseline; shared kernel half, separate user frames, stale handles and ids, spawn rights | 33 |
 | `handles` | `duplicate` (subset, no escalation, needs `DUPLICATE`, unknown bits), `close` (then double close and write fail), and `yield` from ring 3; references back to baseline | 33 |
-| `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; SSE → #UD and x87 → #NM contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
+| `sched` | A spinning program does not freeze the kernel (a kernel task keeps being polled, the ELF program runs beside it); two spinners are both charged ticks and both finish; a sleeper beside a spinner is switched in at most 3 times; `read` validation; programs that calculate with SSE and x87 finish; AVX, `xgetbv`, and `rdfsbase` → #UD contained; kills of runnable and blocked threads and every exit return counts to baseline | 33 |
+| `fpu-preempt` | Two boots, on the default CPU and on `-cpu max`, 10 checks each. Programs load a pattern into all x87 and XMM registers and both control registers, and compare it while the kernel switches each of them in 50 times: two programs side by side, and one beside the kernel thread, whose saved registers are checked as well; a program finds its registers unchanged after a `sleep` and after a `yield`, with another program run in between; a program in a used slot starts in the initial state; a pending x87 error ends only the program that caused it; segment selectors and bases do not reach the next program, also when one program is switched directly to another; AVX, `xgetbv`, and `rdfsbase` are contained; the control registers have their settings; counts at baseline | 33, then 33 |
 | `input` | Interactive: a thread blocked in `read` has 0 switch-ins over 20 quiet ticks, then receives `xyz\n` (`got: xyz`, exit 4) while the shell runs beside it and leaves the input alone; the shell then runs `echo shell` and `reboot` | 0 (reset) |
 | `fs` | Through a ring-3 syscall proxy holding a delegated root directory: `mkdir`, create, 9,000 bytes written in 1,000-byte writes across page and block boundaries, seek and identical read-back, truncate down and up, a zero-filled hole, `readdir` in name order, append, shared offsets between duplicates, rename, unlink while open, and close; each open-file description is reclaimed with its last handle, and counts return to baseline | 33 |
 | `fs-negative` | 67 checks: rights (read-only directory and file handles, reduced duplicates, no `ADMIN`), kind misuse (`WrongKind`, `NotDirectory`, `IsDirectory`, `NotEmpty`, `AlreadyExists`), invalid paths (NUL, bad UTF-8, control characters, `..` escape, too long or deep) and pointers, and exhaustion of directory entries, nodes, file size, the data budget, and the handle table, each leaving the tree unchanged | 33 |
@@ -381,7 +382,8 @@ tools/ci.sh qemu-release  # the QEMU cases against release builds
 every `qemu-test`/`test-*` kernel feature (read from
 `kernel/Cargo.toml`) and once for all of them together with
 `lint-all-cases` (dead code across the test code), then runs `cargo test --workspace --exclude
-kernel`, `tools/build-image.sh --release`, and `tools/notices.sh` (needs
+kernel`, `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the
+kernel it built (no vector registers), and `tools/notices.sh` (needs
 cargo-about 0.9.3). `tools/ci.sh ext4` checks the generated images at 1, 2,
 and 4 KiB block sizes and the hashes of the committed ext4 volumes.
 `tools/ci.sh miri` runs the host tests of the VirtIO drivers and of the heap of
@@ -392,8 +394,8 @@ the 16-bit index wrap, and virtio-blk's simulated disk has 256 sectors. `tools/c
 
 Measured on an Apple M2 Pro (12 cores) with a warm cache: `checks` about
 25 s, `miri` about 6 min, `qemu` about 5 min, and `tools/ci.sh all` about
-11 min. These times are from 45 QEMU cases. `qemu` now runs 52 x86-64 cases
-and 3 ARM64 cases. From a cold cache in the Ubuntu 24.04 container on the
+11 min. These times are from 45 QEMU cases. Cases have been added since, so
+`qemu` now takes longer. From a cold cache in the Ubuntu 24.04 container on the
 same machine, `tools/ci.sh all` takes about 12 min.
 
 ## Continuous integration and releases
@@ -444,7 +446,7 @@ rust-toolchain.toml         pinned nightly toolchain
 .cargo/config.toml          per-package feature resolution (see ADR 0001)
 kernel/                     the kernel crate (built for x86_64-unknown-none by default)
   src/main.rs               crate root: modules, panic handler
-  src/arch/x86_64/           bootloader entry, GDT/TSS/IDT, paging, local and I/O APIC, message interrupts, serial, ring 3, context switch, CMOS, RDRAND
+  src/arch/x86_64/           bootloader entry, GDT/TSS/IDT, paging, local and I/O APIC, message interrupts, serial, ring 3, context switch, vector state, CMOS, RDRAND
   src/arch/aarch64/         EL1 entry, PL011, vector table, and QEMU test exit
   loader/                   ARM64 UEFI application with a host-tested loader core
   boot-handoff/             loader-to-kernel record

@@ -132,7 +132,8 @@ cited below.
   entropy source), which needs ticks to bound its requests, then
   `objects::register_net_device` if there is a network device, and then `filesystem::mount_disk` (the
   FAT32 volume at `/disk`, V7). Nothing allocates before
-  `memory::init` returns. `arch::init` also disables x87/SIMD (ADR 0012).
+  `memory::init` returns. `arch::init` also checks and enables x87 and SSE
+  for programs (I7).
 - **A2 — Initialization runs once.** A second `memory::init` returns
   `MemoryError::AlreadyInitialized`. If initialization fails, `kernel_main`
   panics with the `MemoryError` (fatal path below).
@@ -240,13 +241,55 @@ cited below.
     the source is disabled.
   - Only the final syscall gate at vector 0x80 has DPL 3. An attempt to use
     another gate from ring 3 with `int n` raises a contained #GP (U8).
-- **I7 — Nothing keeps FPU/SSE state.** The kernel target
-  (`x86_64-unknown-none`) uses soft-float and no red zone, so handlers and
-  context switches need not save SIMD registers, and they cannot corrupt data
-  below the interrupted stack pointer. x87/SSE/AVX are disabled (`CR0.EM`
-  set; `CR4.OSFXSR`, `OSXMMEXCPT`, `OSXSAVE` clear), so ring 3 cannot create
-  such state either: its x87 use raises #NM and SSE use #UD, both contained
-  (U8). Checked by the `sched` case.
+- **I7. Each program has its own x87 and SSE state, and the kernel uses
+  none.** ([ADR 0059](adr/0059-threads-thread-local-storage-and-vector-state.md))
+  - The kernel target (`x86_64-unknown-none`) is soft-float and has no red
+    zone. So a call, a handler, or a panic changes no vector register, and an
+    entry that returns to the same thread saves none. The kernel has no
+    address relative to `fs` or `gs`. `tools/check-vector-use.sh` reads the
+    disassembly of the release kernel for this. It also wants `FXSAVE64` at
+    the start of the save, and the two instructions of the load at the start
+    of the load.
+  - `arch::init` stops the boot, before it changes `CR4`, on a CPU without
+    FPU, FXSR, SSE, or SSE2, and names what is missing. It clears `CR0.EM` and
+    `CR0.TS` and sets `CR0.MP` and `CR0.NE`. It sets `CR4.OSFXSR` and
+    `CR4.OSXMMEXCPT`, and clears `CR4.OSXSAVE` and `CR4.FSGSBASE`. It clears
+    `EFER.FFXSR` only if it reads as 1, because Intel reserves the bit.
+  - Each user thread slot has a save area of 512 bytes beside the scheduler,
+    4 KiB for the 8 slots.
+    `scheduler::start` writes the initial state into it, over all that an
+    earlier thread left: the x87 control word is 0x037F, `MXCSR` is 0x1F80, and
+    every register is empty or 0.
+  - A switch has a fixed order, with interrupts masked from its start until the
+    new thread is back in its own code. The scheduler lock covers the first
+    step only.
+    1. Choose the new thread and set both states.
+    2. `FXSAVE64`, if the old thread is a user thread that has not finished.
+    3. `FNINIT`, and directly after it `FXRSTOR64`, if the new one is a user
+       thread. This also applies after the kernel thread.
+    4. For the same thread, load 0 into `ds`, `es`, `fs`, and `gs`, and then
+       write 0 to the bases of `fs` and `gs`.
+    5. For the same thread, set the kernel entry stack.
+    6. Load the address space.
+    7. Store the running thread and process.
+    8. Change the stack. The thread goes on where it was in the kernel.
+  - The save and the load never wait for a first use. The kernel thread has no
+    area. A switch to it can leave the values of the last program in the
+    registers, and no other program can read them there. None of the three instructions waits for a pending x87 error,
+    so the error stays with its thread.
+  - `FNINIT` clears the pointers of the last x87 error, which AMD leaves out of
+    the save and the load unless an error is pending.
+  - A selector that a program loads reads as 0 after a switch. The selector
+    registers and the bases are not part of the kernel interface, and were not
+    part of version 1.0 either.
+  - The errors #MF and #XM are arithmetic faults, #NM is an unavailable
+    execution state, and #UD, also for AVX, `xgetbv`, and `rdfsbase`, is an
+    invalid instruction. From ring 3 they are contained (U8). From the kernel
+    they are fatal.
+  - Checked by the `fpu-preempt` case, on the default CPU and on `max`, and by
+    the `sched` case. The first covers a timer tick in ring 3, a yield, and a
+    call that blocks, and switches from one program directly to another. Emulation does not raise #XM and does not keep the x87
+    pointers, so neither is tested in a guest.
 - **I8 — Ring 3 enters the kernel on its own stack.** Interrupts and
   exceptions taken in ring 3, and the `int 0x80` trap gate, switch to `RSP0`:
   the running thread's own guarded ring-0 stack, set on every switch.
@@ -389,7 +432,7 @@ the `abi`/`handle-table` host tests check these rules.
   and `RFLAGS = 0x202` (IF=1, IOPL=0, and AC, NT, and TF clear). General
   registers are cleared, except the entry arguments: granted handles in
   `rdi`..`rcx` and the argument bytes' address and length in `r8`/`r9`
-  (ADR 0015). The TSS has
+  (ADR 0015). The vector registers have their initial state (I7). The TSS has
   no I/O bitmap, so privileged instructions raise #GP (checked by the
   `user-negative` case). `TSS.RSP0` points at the running thread's 16 KiB
   ring-0 stack, which has an unmapped guard page below it.
@@ -618,8 +661,8 @@ rules.
   `exit`, a contained fault,
   timer preemption of ring 3, and the kernel thread's idle step or kernel
   waits. None of these holds a spin lock; the scheduler's own lock is
-  released before the stack switch, and switches run with interrupts
-  disabled. On one CPU, every lock is therefore deadlock-free.
+  released before the switch saves or loads anything (I7), and switches run
+  with interrupts disabled. On one CPU, every lock is therefore deadlock-free.
 - **S3 — The kernel thread always gets a turn.** It is ready whenever it is
   not running, so every round-robin cycle reaches it: it waits at most one
   tick per ready user thread. It runs user
@@ -651,7 +694,8 @@ rules.
   the wake does not say which page arrived.
   Checked by the `sched` case (a sleeper beside a spinner), the `input`
   case (0 switch-ins over 20 quiet ticks), and the `ipc` case (0 over 10).
-- **S7 — Bounded structures.** 8 user threads (one per ring-0 stack) plus the
+- **S7 — Bounded structures.** 8 user threads (one per ring-0 stack, each with
+  a save area of 512 bytes) plus the
   kernel thread, in fixed arrays; no scheduler path allocates.
 
 ## Files
@@ -1126,7 +1170,7 @@ host tests check N7.
     - prove the key with `CertificateVerify` over the handshake transcript.
   - A body that ends with the connection must end with `close_notify`.
   - TLS state lives in the program, in statics. Its cryptography uses
-    portable backends only, because ring 3 has no SSE (ADR 0012).
+    portable backends only, because the programs are built soft-float.
 - **N8 — A packet goes to its next hop, and only to a host (M26, ADR
   0030).**
   - A destination on the local network is sent to its own MAC; any other
