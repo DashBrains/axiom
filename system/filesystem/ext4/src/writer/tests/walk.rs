@@ -71,7 +71,7 @@ impl Layout {
             inodes_per_group: le32(&sb, 0x28),
             groups: (blocks - first).div_ceil(per_group),
             first_inode: le32(&sb, 0x54),
-            new_extra: le16(&sb, 0x15c).max(le16(&sb, 0x15e)),
+            new_extra: le16(&sb, 0x15c).max(le16(&sb, 0x15e)).max(32),
             inode_tables: Vec::new(),
             seed,
             orphan_file: (le32(&sb, 0x5c) & 0x1000 != 0).then(|| le32(&sb, 0x280)),

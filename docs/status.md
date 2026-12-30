@@ -25,7 +25,7 @@ volumes, which gave 35,553 different disks. They cover writes at both ends of a
 block, holes, unwritten extents, writes in place, `fdatasync`, a full disk,
 groups without bitmaps, old blocks behind the end, and the largest file. 491 of
 the recoveries were cut again, which gave 25,871 more disks. Each request of two
-mixes with writes also fails once, in three ways, which gave 4,208 disks. In a
+mixes with writes also fails once, in three ways, which gave 4,108 disks. In a
 random test, 1,440 calls with 798 writes gave 23,983 disks. Another random test
 does 1,200 calls at the end of files with full tree nodes, which split nodes 48
 times, and compares all bytes there after each call.
@@ -72,7 +72,7 @@ Decisions:
 
 Checks on arm64 macOS with the pinned Rust toolchain:
 
-- `cargo test -p ext4 -p mkext4` passed 297 tests, 208 of them in the library of
+- `cargo test -p ext4 -p mkext4` passed 298 tests, 209 of them in the library of
   `ext4`. These take 23 seconds with four threads.
 - `cargo clippy -p ext4 -p mkext4 --all-targets -- -D warnings`,
   `cargo clippy -p ext4 -- -D warnings`,
@@ -86,8 +86,8 @@ Checks on arm64 macOS with the pinned Rust toolchain:
 - Each of 39 checks of the new code was removed once. A test failed for 35 of
   them. The other four change no guarantee, because an earlier or
   later check refuses the same volume.
-- Nine faults in later corrections were put back one at a time. A test failed
-  for eight. The ninth only costs visits.
+- Ten faults in later corrections were put back one at a time. A test failed
+  for nine. The tenth only costs visits.
 
 Known limits: if all nodes on the way to a block are full at depth 5, a write
 into a hole or an unwritten extent there fails with `NoSpace`, also if it needs

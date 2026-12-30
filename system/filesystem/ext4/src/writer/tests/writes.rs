@@ -311,6 +311,26 @@ fn a_new_extent_in_front_of_the_end_frees_the_block_behind_it() {
     }
 }
 
+/// The last block behind the end takes the entry of the shortening with it.
+#[test]
+fn a_write_that_ends_a_shortening_removes_its_entry() {
+    for name in ["list-1k", "file-4k"] {
+        let mut life = Life::new(data_volume(name).flatten(), 215);
+        life.open().unwrap();
+        let id = life.planted("twice");
+        life.shorten(id, 5).unwrap();
+        let orphans = |life: &Life| life.volume.as_ref().unwrap().waiting().orphans;
+        assert_eq!(orphans(&life), 1);
+
+        let span = ((3 * life.layout().block) as u64, 9);
+        assert_eq!(life.write(id, span), Ok(WriteStep::More));
+        assert_eq!(orphans(&life), 0);
+        assert_eq!(life.write(id, span), Ok(WriteStep::Written(9)));
+        life.unmount().unwrap();
+        assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());
+    }
+}
+
 /// Gives the file `empty` a block and a half, and an extent of up to four
 /// unwritten blocks that begins behind this end.
 fn plant_reserved(image: &mut Image) {

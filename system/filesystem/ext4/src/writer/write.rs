@@ -298,7 +298,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// Frees what lies behind an aligned end if a written block starts there.
     /// Other tools accept one only while the inode itself has all extents, and a
     /// new extent can move them to a node. Such a tree is valid after each step,
-    /// so no orphan entry is needed.
+    /// so no new orphan entry is needed.
     fn free_block_at_end(&mut self, work: &mut Work<'_>) -> Result<bool, WriteError> {
         let size = work.inode.metadata.size;
         let block_size = u64::from(self.reader.sb.geometry.block_size);
@@ -312,7 +312,12 @@ impl<D: BlockWrite> WritableVolume<D> {
             return Ok(false);
         }
 
-        self.cut_tree(end, work)?;
+        if self.is_shortening(work.inode) {
+            // With the last block goes the entry too.
+            self.shorten_step(work.inode.id.number)?;
+        } else {
+            self.cut_tree(end, work)?;
+        }
 
         Ok(true)
     }

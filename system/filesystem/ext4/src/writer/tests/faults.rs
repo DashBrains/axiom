@@ -133,7 +133,9 @@ const HIDDEN: Mix = Mix {
         // Far behind it, and from its middle on.
         Call::Write("share3", 41, 1),
         Call::Write("share2", 1, 1),
-        // In front of it, where the tree gets a node.
+        // In front of it. The first call frees it, and with the second one the
+        // tree gets a node.
+        Call::Write("twice", 6, 1),
         Call::Write("twice", 6, 1),
         Call::ReadBytes("share1"),
         Call::ReadBytes("flat"),
