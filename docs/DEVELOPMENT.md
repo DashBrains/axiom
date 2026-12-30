@@ -322,16 +322,16 @@ These notes cover the implementation through 0.7.0. The
 
   | Path | Bytes |
   | --- | --- |
-  | `rename` on the FAT32 volume, into a directory that has to grow | 13,960 |
-  | `open` that creates a file there | 12,456 |
   | `spawn` | 11,416 |
-  | `mkdir` there | 9,848 |
   | `channel_call` that moves a reader, with a changed file on the FAT32 volume in its queue, or gives back a reply with one | 9,488 |
+  | `open` that creates a file on the FAT32 volume | 9,384 |
   | `map` | 8,600 |
   | `channel_send` that discards a reply with the last handle to such a file | 7,992 |
+  | `rename` on the FAT32 volume, into a directory that has to grow | 7,960 |
   | `write` | 7,880 |
   | `read` | 7,336 |
   | `close` that writes a changed file to the FAT32 volume | 7,272 |
+  | `mkdir` on the FAT32 volume | 6,696 |
   | `channel_receive` | 6,584 |
   | `channel_wait` | 6,336 |
   | `close` of the last handle to a process | 5,520 |
@@ -343,10 +343,10 @@ These notes cover the implementation through 0.7.0. The
   | `thread_exit` | 1,408 |
   | The reaper on the kernel thread, whose stack has 80 KiB | 18,520 |
 
-  With a timer interrupt, that `rename` leaves 1,952 bytes of the 16 KiB in debug.
-  In release it needs 5,504. So measure again after a change on this path.
-  In debug, each move of a value takes its size again. So a large record in
-  `Object` or in a process makes every path deeper that releases a reference.
+  With a timer interrupt, the deepest of these leaves 4,496 bytes of the 16 KiB in
+  debug. Measure again after a change on one of these paths. In debug, each move of
+  a value takes its size again. So a large record in `Object` or in a process makes
+  every path deeper that releases a reference.
 - The end of a process does not remove its threads. It sets a mark, and each
   thread unwinds and stops at the return to user mode (S4, U9). A call that
   waits uses `objects::wait::until`, or `complete` if it has buffers. The round

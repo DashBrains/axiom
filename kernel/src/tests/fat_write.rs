@@ -128,6 +128,7 @@ pub(super) fn run() {
     overwrite_and_extend(&mut c, &mut p, root);
     create_and_names(&mut c, &mut p, root);
     directories_and_renames(&mut c, &mut p, root);
+    rename_into_growing_directory(&mut c, &mut p, root);
     open_files(&mut c, &mut p, root);
     disk_full(&mut c, &mut p, root);
     truncation(&mut c, &mut p, root);
@@ -273,6 +274,51 @@ fn directories_and_renames(c: &mut Checks, p: &mut Proxy, root: Handle) {
         .equals(free_before - free(), 0);
     c.check("the volume is consistent")
         .equals(consistent(), true);
+}
+
+fn rename_into_growing_directory(c: &mut Checks, p: &mut Proxy, root: Handle) {
+    let free_before = free();
+
+    // Plain 8.3 names reuse the root slots left by `made` without growing `/disk`.
+    p.mkdir(root, "disk/GROW").expect("mkdir GROW");
+    p.mkdir(root, "disk/SRC").expect("mkdir SRC");
+    // Fill all 14 free slots of GROW's first 512-byte cluster.
+    for index in 0..14u8 {
+        let name = alloc::format!("disk/GROW/F{index:02}.TXT");
+        let file = create(p, root, &name).expect("create filler entry");
+        p.close(file).expect("close");
+    }
+
+    let source = create(p, root, "disk/SRC/long-source-name.txt").expect("create source");
+    write_and_close(p, source, b"grown").expect("write source");
+
+    let free_before_rename = free();
+    c.check("rename into a full directory grows it").equals(
+        p.rename(
+            root,
+            "disk/SRC/long-source-name.txt",
+            "disk/GROW/long-destination-name.txt",
+        ),
+        Ok(()),
+    );
+    c.check("and allocates one directory cluster")
+        .equals(free_before_rename - free(), 1);
+    c.check("the moved file reads back").equals(
+        read_all(p, root, "disk/GROW/long-destination-name.txt"),
+        Ok(b"grown".to_vec()),
+    );
+
+    for index in 0..14u8 {
+        let name = alloc::format!("disk/GROW/F{index:02}.TXT");
+        p.unlink(root, &name).expect("unlink filler entry");
+    }
+    p.unlink(root, "disk/GROW/long-destination-name.txt")
+        .expect("unlink moved file");
+    p.rmdir(root, "disk/GROW").expect("rmdir GROW");
+    p.rmdir(root, "disk/SRC").expect("rmdir SRC");
+
+    c.check("cleaning up the grown directory returns every cluster")
+        .equals((free(), consistent()), (free_before, true));
 }
 
 fn open_files(c: &mut Checks, p: &mut Proxy, root: Handle) {
