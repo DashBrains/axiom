@@ -290,11 +290,13 @@ change.
 
 A process bound for foreign execution gets at most the lower half of the user
 addresses that the CPU mode in use allows. That half ends at 2^46 on x86-64
-with four-level tables and at 2^47 on ARM64 with 48-bit addresses. It starts at 0x10000
-or lower, because static Linux programs load near the start. Its last page cannot be
-mapped, so the address after any instruction is still inside the range. The upper
-half is reserved from the first foreign process, so that a later execution mode
-can place a supervising service there without moving the program.
+with four-level tables and at 2^47 on ARM64 with 48-bit addresses. The range starts at
+0x10000, because static Linux programs load near the start. It ends one page below the
+end of that half, so the address after any instruction is at most the end that
+`address_space_info` shows, see [ADR
+0050](0050-exceptions-and-foreign-execution.md#creating-the-process). The upper half is
+reserved from the first foreign process, so that a later execution mode can place a
+supervising service there without moving the program.
 
 ## User copy
 

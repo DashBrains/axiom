@@ -385,7 +385,7 @@ takes a lock, and it releases it.
 | 1 | Under the scheduler lock, choose the new thread and set both states. | Always | The choice |
 | 2 | `FXSAVE64` into the area of the old slot | The old one is a user thread that has not stopped. | The old area is complete. |
 | 3 | `FNINIT`, and directly after it `FXRSTOR64` from the new area | The new one is a user thread, also after the kernel thread. | |
-| 4 | Load 0 into `ds`, `es`, `fs`, and `gs`. Then write the base of `fs` with the thread pointer, and that of `gs` with 0. | As step 3 | |
+| 4 | Load 0 into `ds`, `es`, `fs`, and `gs`. Then write the base of `fs` with the thread pointer, and that of `gs` with 0. With fault ports ([ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)) it is the base of the thread, which starts as 0. | As step 3 | |
 | 5 | Set the kernel entry stack. | As step 3 | The next entry from ring 3 uses it. |
 | 6 | Load the address space. | Always | |
 | 7 | Store the running thread and process. | Always | Calls and the timer see the new thread. |
@@ -405,9 +405,11 @@ takes a lock, and it releases it.
 - The switch never looks at the mark and never stops a thread.
 - The selector registers are not part of the interface, also not of version 1.0. They may read as 0
   at any time.
-- **`gs` on several CPUs.** Step 4 is right only while the kernel keeps nothing there. With data for
-  each CPU, the user base belongs in `IA32_KERNEL_GS_BASE`, and a load of the selector would clear
-  the kernel's base. That work replaces step 4 for `gs`.
+- **`gs` on several CPUs.** Step 4 is right as long as the kernel keeps nothing there. It never does: a
+  CPU finds its data through the task register ([ADR 0062](0062-several-cpus.md#data-of-each-cpu)), and
+  the `syscall` entry of [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)
+  uses no base. With that record, step 4 writes the base of `gs` that belongs to the thread instead of
+  0.
 
 **Why `FNINIT`.** On AMD, `FXSAVE64` and `FXRSTOR64` skip the x87 pointers unless an error is
 pending, so a program could read addresses of another one, see [this
@@ -431,8 +433,9 @@ On AMD, a program without a pending error can see its x87 pointers as 0 after a 
 
 `VectorState` in `abi::arch::x86_64` is the format for debuggers, signal frames, and `fork`. The
 save area stays as the CPU writes it. The kernel builds this record from it while the thread is held
-at a stop of ADR 0050. A held thread is live, its state is saved, and it owns its slot. So
-registers, vector state, and thread pointer come from one moment.
+at a stop of ADR 0050. A held thread is live and owns its slot. Its state is saved when no CPU claims it
+any more, so the kernel waits for that first. So registers, vector state, and thread pointer come from
+one moment.
 
 | Offset | Field | Size | Meaning |
 | --- | --- | --- | --- |
@@ -622,7 +625,8 @@ process ends with the code of `exit`.
 [ADR 0063](0063-delegated-process-control.md) changes two calls, which is not built yet.
 `thread_create` will take a process handle and a name, and its thread handle has no more rights than
 the process handle. `thread_start` will check addresses against the limits of the target, and return
-`Busy` for a native process of somebody else that runs already.
+`Busy` for a native process of somebody else that runs already. A thread of a foreign process starts
+with the pointer 0, see [ADR 0050](0050-exceptions-and-foreign-execution.md#threads).
 
 ## The architecture interface
 
@@ -665,7 +669,7 @@ Every case passes after each step, and each step is right without the next one.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| `gs`, faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
+| Faults on old translations, turns at a file, and the three points below | Work on several CPUs | With that work |
 
 ADR 0063 has settled which right ends a process, and that no call ends one thread.
 

@@ -64,7 +64,9 @@ The scheduler runs up to 32 user threads, 16 of them in one process, and a kerne
 thread that runs the cooperative executor and idle
 loop. The 100 Hz local APIC timer preempts only ring 3. Blocking kernel paths switch
 explicitly and release their locks before switching. The kernel contains
-user faults by ending the offending program.
+user faults by ending the offending program. [Exceptions and foreign
+execution](adr/0050-exceptions-and-foreign-execution.md) has the design of handlers in user
+space that can repair a fault. None of it exists yet.
 
 Kernel locks are ticket locks, which CPUs get in the order in which they asked. Each lock
 has a rank, and a CPU takes them only in rising order. A debug build panics if a lock is taken

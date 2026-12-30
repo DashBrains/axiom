@@ -19,7 +19,7 @@ lock. This record keeps all of that and says how.
 | Everything else below, unless a row names other work | Decided here, not built |
 | Run queues for each CPU, and finer locks | Later, with the performance gate, if its measurements ask for them |
 | Affinity, CPU limits, classes, and which wake takes the CPU from a program | Later, with jobs and quotas in the Service boundary stage |
-| Data relative to `gs`, with the `syscall` entry | Later, with the first static Linux program in the Mechanisms stage |
+| The `syscall` entry, without data relative to `gs` | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) in the Mechanisms stage |
 | All of this on ARM64 | Later, with ARM64 user mode in the Service boundary stage |
 
 CPUs that come or go after boot, NUMA, x2APIC mode, and stopping the tick of an idle CPU are not
@@ -153,7 +153,8 @@ The usual way is `gs` with `swapgs` at each entry. It needs an assembly stub in 
 and gains an entry that finds its stack without help, which only the `syscall` instruction needs. So `gs`
 stays with the program, and so do step 4 of the switch in
 [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md) and the check in
-`tools/check-vector-use.sh`. The work on that entry can move the block behind the same function.
+`tools/check-vector-use.sh`. [ADR 0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs)
+gives that entry a stub for each CPU instead, which finds its stack at a fixed address.
 
 **Before the task register is loaded** the index is 0. On the boot CPU a flag says so until its own
 `ltr`, because the firmware can leave any selector there. The console takes its lock in that time. It
@@ -166,12 +167,13 @@ Kernel code is not preempted, so the index stays valid until the thread gives up
 | Item | Rule |
 | --- | --- |
 | GDT and IDT | One of each, shared, not changed after boot except for the busy bits. The GDT needs 22 places, because a TSS descriptor takes two. |
-| TSS | One for each CPU, with `RSP0`, the two emergency stacks, and the port bitmap of ADR 0060 |
-| Emergency stacks | 20 KiB for a double fault and 20 KiB for an NMI, on each CPU. An NMI during a double fault would otherwise overwrite its stack. |
+| TSS | One for each CPU, with `RSP0`, the emergency stacks, and the port bitmap of ADR 0060 |
+| Emergency stacks | 20 KiB for a double fault and 20 KiB for an NMI, on each CPU. An NMI during a double fault would otherwise overwrite its stack. [ADR 0050](0050-exceptions-and-foreign-execution.md#the-x86-64-entry) adds one more for a debug trap and a machine check. |
 | Idle stack | 16 KiB with a guard page for each CPU but the first, mapped before the kernel half freezes |
 
-For 8 CPUs these stacks and the bitmaps take 496 KiB. One CPU needs 20 KiB of it today. **The limit of
-8** bounds this memory and the loops over all CPUs. It is one constant.
+For 8 CPUs these stacks and the bitmaps take 496 KiB, and 656 KiB with the third one of ADR 0050. One CPU
+needs 20 KiB of it today. **The limit of 8** bounds this memory and the loops over all CPUs. It is one
+constant.
 
 ## Starting the CPUs
 
@@ -226,7 +228,9 @@ between the switch to 64-bit mode and the load of the IDT has no defined result.
 maskable interrupts are off, the kernel sends no NMI to a CPU that has not reported, and only the
 hardware could.
 
-**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; the CPUID features that
+**What has to be equal:** `CR0`, `CR4`, `EFER`, and `IA32_PAT` after the setup; with [ADR
+0050](0050-exceptions-and-foreign-execution.md#syscall-without-swapgs) also `IA32_SYSENTER_CS`,
+`IA32_STAR`, and the mask for `syscall`, while `IA32_LSTAR` differs on purpose; the CPUID features that
 the kernel or its programs use, the `MXCSR` mask, `RDRAND`, and the address widths; the mode and address
 of the local APIC. A CPU that differs halts, and the others go on. The memory type registers (MTRRs) are
 not compared. The firmware must set them alike, see [Not checked](#not-checked).
@@ -342,12 +346,15 @@ does not look at the reaper's work, because the reaper can need the same turn.
 thread has to run to unwind.
 
 Every return to user mode, after a call, a fault, and every interrupt from ring 3, looks for the mark
-**after** it has turned interrupts off. It reads an atomic copy of the mark and takes no lock. A mark
-that comes later finds the nudge pending, and it is taken right after `iretq`. So a thread leaves user
-mode within one interrupt, and at its next tick if the nudge is lost.
+**after** it has turned interrupts off, and after the work on [direct ports](#direct-ports). It reads an
+atomic copy of the mark. From this look to the return the CPU takes no lock and answers no other CPU. A
+mark that comes later finds the nudge pending, and it is taken right after `iretq`. So a thread leaves
+user mode within one interrupt, and at its next tick if the nudge is lost.
 
-A thread in the kernel goes on until it waits or returns, as today. `fault_stop` of
-[ADR 0050](0050-exceptions-and-foreign-execution.md) uses the same nudge.
+A thread in the kernel goes on until it waits or returns, as today. `fault_stop` of [ADR
+0050](0050-exceptions-and-foreign-execution.md#stopping-a-running-thread) sets a second bit beside this
+copy of the mark. It then asks the CPU that claims the thread, and only that one, for a confirmation, so
+it knows that the thread has left user mode.
 
 ## Taking access away
 
@@ -550,6 +557,9 @@ These join the contract of [ADR 0047](0047-kernel-architecture-interface.md).
 - `nudge(cpu)`, and a halt of all others for a panic and a restart.
 - `confirm(root, range)`, which returns when no CPU can use the old translations and ports. ARM64 can do
   this with its broadcast instructions and no interrupt.
+- With ADR 0050, `confirm_cpu(cpu)`, which returns when this CPU has been in the kernel since the
+  request. It is a nudge and an answer on every architecture, because a broadcast takes no CPU out of
+  user mode.
 - A drop of the translation of one page on the running CPU.
 
 ## Alternatives
@@ -594,7 +604,7 @@ threads can come in any order that their calls allow. Every documented result st
 | --- | --- |
 | ADR 0045, "A change that fits into one hold of the lock needs no mark" | Only if it takes nothing away |
 | ADR 0047, "Only a timer IRQ from user mode can enter the scheduler" | Any acknowledged interrupt from user mode can |
-| ADR 0059, the later change that can hide no fault, and the note about `gs` | The first goes. Step 4 of the switch stays as it is. |
+| ADR 0059, the later change that can hide no fault, and the note about `gs` | The first goes. Step 4 of the switch stays as it is until ADR 0050 gives each thread a base for `gs`. |
 | ADR 0060, whom a handler interrupts, and the rule for the bitmap | An idle CPU. Ports close with an answer and open at the return to user mode. |
 
 The cost of a hold, a nudge, and a confirmation is not measured. The performance gate measures them
@@ -637,7 +647,6 @@ and 2, so it can come before 3 and 4. A step with new cases also changes `kernel
 | --- | --- | --- |
 | Run queues for each CPU, a queue lock, page lists in requests | Performance gate | With its measurements |
 | Affinity, and whether a wake or a device interrupt takes the CPU from a program | Jobs and quotas | Before the freeze |
-| Data relative to `gs` | First static Linux program | With the `syscall` entry |
 | A limit above 8, x2APIC mode, comparison of the MTRRs | First real hardware | Before that support |
 
 ## Tests and evidence
