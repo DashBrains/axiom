@@ -135,10 +135,10 @@ fn shorten_and_remove(script: &mut Script, name: &str) -> Vec<usize> {
     let mut waits = false;
     for _ in 0..=script.life.random.below(4) {
         let size = script.life.tree().nodes[&id.number.0].size;
-        let size = script
-            .life
-            .random
-            .below(usize::try_from(size).unwrap().max(1));
+        if size == 0 {
+            break;
+        }
+        let size = script.life.random.below(usize::try_from(size).unwrap());
         script.shorten_to(id, size);
         kept.push(size.div_ceil(script.life.layout().block));
         waits = true;

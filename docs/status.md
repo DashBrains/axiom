@@ -57,8 +57,9 @@ a block that is used too early shows as damage.
 Decisions:
 
 - The entries and inodes of all files that wait are checked before the first
-  write of a mount, with the root of each tree. Damage in other nodes, in
-  bitmaps or in attribute blocks appears only during the cleanup. The finished
+  write of a mount, with what the root of each tree shows alone. Damage in
+  other nodes, in bitmaps or in attribute blocks appears only during the
+  cleanup, and so does a root that names a block of fixed metadata. The finished
   steps stay then, the volume gets the mark for errors, and the mount fails.
 - No step writes a block that it also frees. On a damaged volume a file can name
   one block as a tree node and as data.

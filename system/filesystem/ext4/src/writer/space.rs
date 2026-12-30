@@ -131,11 +131,12 @@ impl Space {
     /// with all ranges of its group.
     pub(super) fn free(&mut self, freed: Freed) -> Result<(), WriteError> {
         let group = self.group_of(freed.start);
-        if let Some(last) = self.operation.last_mut()
-            && last.contents == freed.contents
-            && freed.range().end == last.start
-            && (last.start - self.first_data_block) / self.blocks_per_group == u64::from(group)
-        {
+        let joins = self.operation.last().is_some_and(|last| {
+            last.contents == freed.contents
+                && freed.range().end == last.start
+                && self.group_of(last.start) == group
+        });
+        if joins && let Some(last) = self.operation.last_mut() {
             last.start = freed.start;
             last.length += freed.length;
             return Ok(());

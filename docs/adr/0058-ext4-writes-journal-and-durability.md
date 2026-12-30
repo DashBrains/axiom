@@ -70,9 +70,10 @@ another or a removed file never appear, also after a crash. Three rules give thi
 2. A freed block is not used again until the transaction that freed it is durable.
 3. When a file grows, bytes from its old end to the end of that block are written as zeros first. If the
    running transaction made the file shorter and that block stays, the transaction is committed before
-   the zeros go to disk. One mark for the whole transaction is enough. A shortening that ends inside a
-   block sets it, for any file, and the commit clears it. While it is set, a call commits before it
-   writes such zeros. So a commit can come too often, but never too late.
+   the zeros, or data in their place, go to disk. One mark for the whole transaction is enough. A
+   shortening that ends inside a block sets it, for any file, and the commit clears it. While it is set,
+   a call commits before it writes anything behind the old end in that block, zeros or data. So a commit
+   can come too often, but never too late.
 
 Emptying a file and rewriting it appear together only if both fit in one transaction and the disk has
 other free blocks. Else a crash can leave the file empty or partly written.
@@ -330,10 +331,11 @@ All orphan entries and their inodes are checked before step 4, with all that the
 shows. A file or directory must use extents, also without a block. The root of the tree must have a
 valid header and entries in order, inside the volume, and without a block twice. `i_blocks` must count
 at least the blocks that the root and the attributes need. An operation makes the same checks before it
-adds an entry. Step 7 reads the nodes, bitmaps, and attribute blocks of the orphans. If one is damaged,
-the step changes nothing, the log gets state bit `0x2`, and the mount fails with `Refused`. Earlier
-steps stay, and the next mount for writing refuses the volume. An orphan without a name can be any kind
-of inode, one with a name only a regular file.
+adds an entry. Step 7 reads the nodes, bitmaps, and attribute blocks of the orphans, and compares each
+block with the fixed metadata. If one is damaged or lies there, the step changes nothing, the log gets
+state bit `0x2`, and the mount fails with `Refused`. Earlier steps stay, and the next mount for writing
+refuses the volume. An orphan without a name can be any kind of inode, one with a name only a regular
+file.
 
 Step 3 looks through the images, because a cut during a checkpoint can tear an orphan block at home
 while its right image is in the log. Until step 5 is durable, a replay can be repeated.
@@ -723,13 +725,14 @@ the version.
 
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
 only with text from a short list of exact lines: for volumes with `orphan_file`, and for the directed
-first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`.
-A raw image with orphans gives a line for each inode that `e2fsck` removes, and status 1 with
-`orphan_file`. If a file with a name waits to be shortened, or if a commit block is torn while an orphan
-waits, `debugfs` replays the journal instead, and the bytes must equal those of Axiom's replay. A copy
-gets the old sizes back, and `e2fsck -fn` must then complain about each entry and each file without a
-name, and about nothing else. The lines are compared with the numbers of their inodes, blocks, and
-groups.
+first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`. A raw
+image with orphans gives a line for each inode that `e2fsck` removes, and status 1 with `orphan_file`.
+If a file with a name waits to be shortened, or if a commit block is torn while an orphan waits,
+`debugfs` replays the journal instead, and the bytes must equal those of Axiom's replay. A copy gets the
+old sizes back, and `e2fsck -fn` must then complain about exactly what waits: each file without a name,
+an orphan file with entries, and each inode of a list that names a next one. Other files with a name
+give no line, so the tests look for their entries on the disk themselves. The lines are compared with
+the numbers of their inodes, blocks, and groups.
 
 For a commit block torn across sectors, `e2fsck` prints `Journal transaction <number> was corrupt, replay
 was aborted.` and exits with 0. The files are right, because `sync` had not returned.

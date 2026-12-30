@@ -848,6 +848,17 @@ fn plant_runs(
             image.write(runs[0].physical * layout.block, &bytes);
             change_record(image, number, |record| put32(record, 4, 80));
         }
+        // Each block says where it belongs, so that a swap shows.
+        8 => {
+            for run in runs.iter().filter(|run| !run.unwritten) {
+                for index in 0..run.length {
+                    let mut tag = [0; 512];
+                    put32(&mut tag, 0, number);
+                    tag[4..12].copy_from_slice(&((run.logical + index) as u64).to_le_bytes());
+                    image.write((run.physical + index) * layout.block, &tag);
+                }
+            }
+        }
         _ => {}
     }
 }

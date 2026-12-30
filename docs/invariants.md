@@ -956,11 +956,12 @@ plant.
 - **V25. A refused volume is unchanged.** All checks and allocations come
   before the first write, and they see the volume as it will be after the
   replay. The entries and inodes of all files that wait are among them, with
-  the root of each tree. After the first write only the device can fail, or
-  damage appears in a node of the tree, a bitmap, or the attributes of a file
-  that waits. Then the finished steps stay,
-  the volume gets the mark for errors, and the next mount for writing refuses
-  it. A mount can stop between any two writes and be repeated.
+  what the root of each tree shows alone. After the first write only the device
+  can fail, or damage appears in a file that waits: in a node of its tree, a
+  bitmap, its attributes, its count of blocks, or a block of its root that lies
+  in fixed metadata. Then the finished steps stay, the volume gets the mark for
+  errors, and the next mount for writing refuses it. A mount can stop between
+  any two writes and be repeated.
 - **V26. Changes use fixed memory.** One operation changes at most 48 blocks
   and frees at most 256 ranges. One transaction has at most 128 blocks. At most
   256 changed blocks and 1,024 freed ranges wait in memory. The mount allocates

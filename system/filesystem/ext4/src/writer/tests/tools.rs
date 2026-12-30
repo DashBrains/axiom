@@ -71,6 +71,10 @@ impl Waits {
         for number in layout.orphans(replayed) {
             let record = layout.record(replayed, number);
             let next = u64::from(le32(&record, 0x14));
+            assert!(
+                layout.orphan_file.is_none() || next == 0,
+                "inode {number} is in no list"
+            );
             let Some(node) = owners.tree.nodes.get(&number) else {
                 assert_eq!(le16(&record, 0x1a), 0, "inode {number}");
                 let mode = le16(&record, 0);
