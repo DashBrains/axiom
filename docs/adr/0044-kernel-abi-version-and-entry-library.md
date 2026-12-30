@@ -277,9 +277,9 @@ use channels for both directions.
 
 ## Calls that need no handle
 
-A call needs no handle only if it touches the caller's own state, reads one
-of the two clocks, draws random bytes, or creates a new object that is
-charged to the caller. The list is closed. A later record that adds such a
+A call needs no handle only if it touches the caller's own state or memory
+that the caller has mapped, reads a clock, draws random bytes, or creates a new
+object that is charged to the caller. The list is closed. A later record that adds such a
 call must extend it.
 
 | Call | Reason |
@@ -303,7 +303,8 @@ clock. `clock_read` gives the same count in nanoseconds.
 
 **`time` stays a call without a handle** after the clock moves to a service.
 It returns whole seconds of UTC since the Unix epoch, computed by the kernel as
-the monotonic clock plus an offset. The value can jump in either direction, so
+clock 3 of ADR 0061 plus an offset. Clock 3 equals the monotonic clock until
+system sleep exists. The value can jump in either direction, so
 a program never uses it for a deadline. It returns `Unavailable` while no offset
 is set. It also returns `Unavailable` when a policy for a group of programs hides
 the date. No such policy exists yet. Naming the result now makes one an addition.

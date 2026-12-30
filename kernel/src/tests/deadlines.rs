@@ -73,12 +73,11 @@ mod calls {
         /// in a wait that never times out, and the case has to end that.
         pub(in crate::tests) fn check(&mut self, c: &mut Checks) {
             clock::advance_to(clock::ticks() + FAR);
-            let passed = [0, 1, tick_start(clock::ticks())];
+            let long_ago = [0, 1].map(|deadline| self.at_once(deadline));
+            let now = self.at_once(tick_start(clock::ticks()));
+            let passed = Some(Err(AxiomError::TimedOut));
             c.check("a deadline of 0, one of long ago, and one of now have passed")
-                .equals(
-                    passed.map(|deadline| self.at_once(deadline)),
-                    [Some(Err(AxiomError::TimedOut)); 3],
-                );
+                .equals((long_ago, now), ([passed; 2], passed));
             // A wait that is over as soon as it starts gives the same result.
             let [long_ago, now] = [0, tick_start(clock::ticks())].map(|deadline| {
                 let before = hooks::rounds();
@@ -124,8 +123,28 @@ mod calls {
             let deadline = tick_start(tick).checked_add_signed(offset);
             self.post(deadline.expect("a deadline in range"));
             let end = self.parked();
+            let end = end - u64::from(self.ends_before(end));
             clock::advance_to(end);
             (end.cast_signed() - tick.cast_signed(), self.finish())
+        }
+
+        /// Whether the call ends one tick before `end`, also after it has looked
+        /// again. On a slow host `end` can come first, and then the answer is no.
+        fn ends_before(&self, end: u64) -> bool {
+            let slot = self.caller.slot();
+            clock::advance_to(end - 1);
+            let rounds = scheduler::switch_ins(slot);
+            scheduler::wake(ThreadSet::only(slot));
+            loop {
+                let is_done = self.caller.is_done();
+                let waits =
+                    scheduler::switch_ins(slot) != rounds && self.deadline_of_wait().is_some();
+                // The clock is read last, so it shows that the call was done before.
+                if is_done || waits || clock::ticks() >= end {
+                    return is_done && clock::ticks() < end;
+                }
+                scheduler::kernel_yield();
+            }
         }
 
         fn post(&mut self, deadline: u64) {
