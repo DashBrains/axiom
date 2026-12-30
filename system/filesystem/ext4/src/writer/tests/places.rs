@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::super::orphans::Usage;
-use super::super::volume::{Progress, Scope};
+use super::super::volume::{Progress, SyncScope};
 use super::super::{OpenError, WriteError};
 use super::bytes::{crc, le16, le32, put_split, put16, put32};
 use super::cuts::Plan;
@@ -171,7 +171,7 @@ fn a_long_list_keeps_its_order() {
             assert_eq!(listed(&mut life), numbers(&want));
         }
     }
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
 
     // The next mount reads 320 entries, in steps of 16. Their inodes fill 80
     // blocks, so that the list is also cut between two transactions.

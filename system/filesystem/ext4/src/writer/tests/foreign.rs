@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::OpenError;
-use super::super::volume::Scope;
+use super::super::volume::SyncScope;
 use super::bytes::{be32, crc, le16, le32, put_be, put16, put32};
 use super::cuts::{Kind, Plan, each};
 use super::disk::{Drive, Image, span};
@@ -105,7 +105,7 @@ fn ours(name: &str) -> [Image; 2] {
     life.open().unwrap();
     let file = life.files[1];
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     let active = life.drive.image();
     life.unmount().unwrap();
 
@@ -237,7 +237,7 @@ pub(super) fn takeover(name: &str, totals: Totals) -> Life {
     life.open().unwrap();
     let file = life.any_file();
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     life.unmount().unwrap();
 
     life
@@ -268,7 +268,7 @@ fn no_cut_of_ours_can_be_opened_after_another_system_mounted_it() {
     life.open().unwrap();
     let file = life.files[1];
     life.change(file, NOTHING).unwrap();
-    life.sync(Scope::All).unwrap();
+    life.sync(SyncScope::All).unwrap();
     life.unmount().unwrap();
     let trace = life.trace();
     let mut checked = 0;

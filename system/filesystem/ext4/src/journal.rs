@@ -44,7 +44,7 @@ const JOURNAL_NODES: usize = VISITS - 4;
 
 /// Why a volume cannot be opened for writing. Nothing was written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Device,
     OutOfMemory,
     Unsupported,

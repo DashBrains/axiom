@@ -1,73 +1,78 @@
 use alloc::vec::Vec;
 
 use crate::cache::Budget;
+use crate::directory::{DirectoryQuery, Positions, valid_name};
 use crate::inode::Names;
 use crate::mistake::{Mistake, planted};
 use crate::volume::InodeQuery;
-use crate::{Inode, InodeId, Timestamp, Volume};
+use crate::{
+    AttributeAt, AttributePosition, AttributeStep, DirPosition, DirStep, Inode, InodeId,
+    InodeNumber, Lookup, Timestamp, Volume,
+};
 
 use super::device::{BlockWrite, Live};
 use super::edit::RecordEdit;
 use super::log::Log;
 use super::metadata::check_time;
 use super::orphans::Orphans;
+use super::scan::Scans;
 use super::space::Space;
 use super::{Cause, SetMetadata, WriteError};
 
 /// Names one file of one mount. Every call reads the inode again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Handle {
+pub struct Handle {
     pub(super) mount: u64,
     pub(super) id: InodeId,
 }
 
+impl Handle {
+    pub fn id(&self) -> InodeId {
+        self.id
+    }
+}
+
 /// Which changes a sync must make durable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Scope {
+pub enum SyncScope {
     /// Every earlier change of the volume.
     All,
     /// File data and what is needed to read it. Changed times can stay behind.
     Data,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Sync {
-    pub(crate) scope: Scope,
-    pub(crate) now: Timestamp,
-}
-
 /// Sizes and free counts, with the changes that are not durable yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct VolumeStats {
-    pub(crate) block_size: u32,
-    pub(crate) blocks: u64,
-    pub(crate) free_blocks: u64,
+pub struct VolumeStats {
+    pub block_size: u32,
+    pub blocks: u64,
+    pub free_blocks: u64,
     /// Free blocks that an ordinary call leaves.
-    pub(crate) reserved_blocks: u64,
-    pub(crate) inodes: u32,
-    pub(crate) free_inodes: u32,
+    pub reserved_blocks: u64,
+    pub inodes: u32,
+    pub free_inodes: u32,
 }
 
 /// Whether work is left that needs another call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Progress {
+pub enum Progress {
     More,
     Done,
 }
 
 /// What a sync would make durable, and what an unmount would leave behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Waiting {
+pub struct Waiting {
     /// Metadata blocks that no commit block in the log covers.
-    pub(crate) changes: usize,
+    pub changes: usize,
     /// Files whose shortening or removal has not ended.
-    pub(crate) orphans: usize,
-    pub(crate) frozen: Option<Cause>,
+    pub orphans: usize,
+    pub frozen: Option<Cause>,
 }
 
 /// An ext4 volume that takes changes. Only [`Self::unmount`] leaves it clean.
 /// After any other end, the next mount for writing recovers it.
-pub(crate) struct WritableVolume<D> {
+pub struct WritableVolume<D> {
     pub(super) reader: Volume<Live<D>>,
     pub(super) log: Log,
     pub(super) space: Space,
@@ -81,6 +86,7 @@ pub(crate) struct WritableVolume<D> {
     /// The block with the pointers of the resize inode, or 0.
     pub(super) resize: u64,
     pub(super) root: InodeId,
+    pub(super) scans: Scans,
     /// The running transaction holds more than changed times.
     pub(super) data_waits: bool,
     /// The running transaction makes a file end inside a block. Until it is
@@ -88,14 +94,17 @@ pub(crate) struct WritableVolume<D> {
     pub(super) tail_waits: bool,
     /// One block for a bitmap, a node, or a block of a file.
     pub(super) scratch: Vec<u8>,
-    /// The most metadata visits of one write.
+    /// The most metadata visits of one change.
     #[cfg(test)]
-    pub(super) most_visits: u8,
+    pub(super) most_visits: u16,
+    /// The group for a new inode, instead of that of its directory.
+    #[cfg(test)]
+    pub(super) near: Option<u32>,
 }
 
 impl<D: BlockWrite> WritableVolume<D> {
     /// The root directory. A mount checks it.
-    pub(crate) fn root(&self) -> Handle {
+    pub fn root(&self) -> Handle {
         Handle {
             mount: self.reader.mount,
             id: self.root,
@@ -108,7 +117,16 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// A handle of another mount or of a file that is gone, an I/O failure, or
     /// invalid metadata. The volume freezes only if earlier writes were lost.
-    pub(crate) fn inode(&mut self, file: Handle) -> Result<Inode, WriteError> {
+    pub fn inode(&mut self, file: Handle) -> Result<Inode, WriteError> {
+        self.inode_with(file, &mut Budget::new())
+    }
+
+    /// Reads an inode with at most four visits.
+    pub(super) fn inode_with(
+        &mut self,
+        file: Handle,
+        budget: &mut Budget,
+    ) -> Result<Inode, WriteError> {
         if file.mount != self.reader.mount {
             return Err(WriteError::WrongVolume);
         }
@@ -120,7 +138,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         };
         let inode = self
             .reader
-            .query_inode(InodeQuery { number, names }, &mut Budget::new())
+            .query_inode(InodeQuery { number, names }, budget)
             .map_err(WriteError::from_read)?;
         if inode.id != file.id {
             return Err(WriteError::Stale);
@@ -129,7 +147,133 @@ impl<D: BlockWrite> WritableVolume<D> {
         Ok(inode)
     }
 
-    pub(crate) fn stats(&self) -> VolumeStats {
+    /// The handle of the file that an inode number stands for now. A
+    /// [`DirEntry`](crate::DirEntry) has such a number.
+    ///
+    /// # Errors
+    ///
+    /// `Stale` for an inode that is free, hidden, or without a name. An I/O
+    /// failure or invalid metadata.
+    pub fn handle(&mut self, number: InodeNumber) -> Result<Handle, WriteError> {
+        if self
+            .orphans
+            .get(number)
+            .is_some_and(|orphan| orphan.is_nameless())
+        {
+            return Err(WriteError::Stale);
+        }
+        let inode = self.reader.inode(number).map_err(WriteError::from_read)?;
+
+        Ok(self.handle_of(&inode))
+    }
+
+    pub(super) fn handle_of(&self, inode: &Inode) -> Handle {
+        Handle {
+            mount: self.reader.mount,
+            id: inode.id,
+        }
+    }
+
+    /// Looks for a name, also `.` and `..`. The caller repeats the call from the
+    /// position that `More` has. A change needs a [scan](Self::scan) in its
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidName`, `NotDirectory`, `InvalidPosition` for a position of another
+    /// directory, and every error of [`Self::inode`].
+    pub fn lookup(
+        &mut self,
+        (directory, name): (Handle, &[u8]),
+        from: DirPosition,
+    ) -> Result<Lookup, WriteError> {
+        if !valid_name(name) {
+            return Err(WriteError::InvalidName);
+        }
+
+        Ok(match self.look((directory, Some(name)), from)? {
+            DirStep::Entry { entry, .. } => Lookup::Found(entry),
+            DirStep::More(position) => Lookup::More(position),
+            DirStep::End => Lookup::NotFound,
+        })
+    }
+
+    /// Returns the next entry of a directory, also `.` and `..`. A listing starts
+    /// at [`Inode::dir_position`] 0. If the directory changes meanwhile, each
+    /// entry that stays in it is still returned once. One that comes or goes can
+    /// be returned or not.
+    ///
+    /// # Errors
+    ///
+    /// `NotDirectory`, `InvalidPosition` for a position of another directory, and
+    /// every error of [`Self::inode`].
+    pub fn read_dir(
+        &mut self,
+        directory: Handle,
+        from: DirPosition,
+    ) -> Result<DirStep, WriteError> {
+        self.look((directory, None), from)
+    }
+
+    fn look(
+        &mut self,
+        (directory, name): (Handle, Option<&[u8]>),
+        from: DirPosition,
+    ) -> Result<DirStep, WriteError> {
+        let inode = self.inode(directory)?;
+        let query = DirectoryQuery {
+            from,
+            name,
+            positions: Positions::Settled,
+            room: None,
+            budget: &mut Budget::new(),
+        };
+
+        self.reader
+            .scan_directory(&inode, query)
+            .map_err(WriteError::from_read)
+    }
+
+    /// Copies the whole target of a symbolic link, and returns its length.
+    ///
+    /// # Errors
+    ///
+    /// `NotSymlink`, `BufferTooSmall`, and every error of [`Self::inode`]. `Device`
+    /// for a long target once an earlier write may be lost.
+    pub fn read_link(&mut self, link: Handle, buffer: &mut [u8]) -> Result<usize, WriteError> {
+        let inode = self.inode(link)?;
+        let count = self
+            .reader
+            .read_link(&inode, buffer)
+            .map_err(WriteError::from_read)?;
+        // A long target has no copy in memory.
+        if inode.has_extents() {
+            self.reader.device.io.check_data()?;
+        }
+
+        Ok(count)
+    }
+
+    /// Returns the next extended attribute, and copies its whole value. The
+    /// first position is [`Inode::attributes`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidPosition` for a position of another file, `BufferTooSmall`, and
+    /// every error of [`Self::inode`].
+    pub fn attribute(
+        &mut self,
+        (file, at): (Handle, AttributePosition),
+        value: &mut [u8],
+    ) -> Result<AttributeStep, WriteError> {
+        let inode = self.inode(file)?;
+
+        self.reader
+            .attribute(AttributeAt { inode: &inode, at }, value)
+            .map_err(WriteError::from_read)
+    }
+
+    pub fn stats(&self) -> VolumeStats {
         let geometry = &self.reader.sb.geometry;
         let totals = self.space.totals();
 
@@ -143,7 +287,7 @@ impl<D: BlockWrite> WritableVolume<D> {
         }
     }
 
-    pub(crate) fn waiting(&self) -> Waiting {
+    pub fn waiting(&self) -> Waiting {
         Waiting {
             changes: self.reader.device.changed.running(),
             orphans: self.orphans.len(),
@@ -157,7 +301,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// Nothing changes after an error. Damaged metadata and every failure but
     /// that of a single read freeze the volume.
-    pub(crate) fn set_metadata(&mut self, change: SetMetadata) -> Result<Inode, WriteError> {
+    pub fn set_metadata(&mut self, change: SetMetadata) -> Result<Inode, WriteError> {
         self.not_frozen()?;
         change.check()?;
         self.make_room(change.now)?;
@@ -175,21 +319,26 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// # Errors
     ///
     /// After any failure the volume is frozen, and every later sync fails too.
-    pub(crate) fn sync(&mut self, sync: Sync) -> Result<(), WriteError> {
+    pub fn sync(&mut self, scope: SyncScope, now: Timestamp) -> Result<(), WriteError> {
         self.not_frozen()?;
-        check_time(sync.now)?;
-        let commits = match sync.scope {
-            Scope::All => true,
-            Scope::Data => self.data_waits,
+        check_time(now)?;
+        let commits = match scope {
+            SyncScope::All => true,
+            SyncScope::Data => self.data_waits,
         };
         if commits {
-            self.commit(sync.now)?;
+            self.commit(now)?;
         }
         if !planted(Mistake::SyncWithoutFlush) {
             self.reader.device.io.flush()?;
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_visits(&mut self, budget: &Budget) {
+        self.most_visits = self.most_visits.max(budget.used());
     }
 
     pub(super) fn not_frozen(&self) -> Result<(), WriteError> {

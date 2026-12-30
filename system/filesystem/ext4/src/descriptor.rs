@@ -8,10 +8,6 @@ use crate::superblock::MetadataChecksums;
 use crate::{Corruption, Error};
 
 pub(crate) struct Descriptor {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the private recovery planner")
-    )]
     pub(crate) block_bitmap: u64,
     pub(crate) inode_bitmap: u64,
     pub(crate) inode_table: u64,

@@ -11,7 +11,7 @@ use super::{OpenError, Progress, WritableVolume};
 /// A mount for writing, in steps of bounded work. It recovers what an earlier
 /// mount of Axiom left behind. Stopping between two steps is as safe as a
 /// power cut.
-pub(crate) struct Opening<D> {
+pub struct Opening<D> {
     now: Timestamp,
     random: [u8; 12],
     stage: Stage<D>,
@@ -41,7 +41,7 @@ struct Checked<D> {
     next_sequence: u32,
 }
 
-pub(crate) enum OpenStep<D> {
+pub enum OpenStep<D> {
     More(Opening<D>),
     Ready(WritableVolume<D>),
 }
@@ -54,7 +54,7 @@ impl<D: BlockWrite> Opening<D> {
     ///
     /// The device cannot keep the promises of a writable volume, or the time
     /// does not fit. Nothing was read or written.
-    pub(crate) fn new(device: D, now: Timestamp, random: [u8; 12]) -> Result<Self, OpenError> {
+    pub fn new(device: D, now: Timestamp, random: [u8; 12]) -> Result<Self, OpenError> {
         match device.persistence() {
             Persistence::Flush | Persistence::WriteThrough => {}
             Persistence::Unknown => return Err(OpenError::NoFlush),
@@ -82,7 +82,7 @@ impl<D: BlockWrite> Opening<D> {
     /// A refused volume is unchanged, unless the damage was only met while an
     /// orphan was finished. Then the volume is marked, and earlier steps stay.
     /// After a device failure, opening the volume again repeats the recovery.
-    pub(crate) fn step(self) -> Result<OpenStep<D>, OpenError> {
+    pub fn step(self) -> Result<OpenStep<D>, OpenError> {
         let Self { now, random, stage } = self;
         let stage = match stage {
             Stage::Start(mut io) => {

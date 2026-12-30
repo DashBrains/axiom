@@ -35,7 +35,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// The file has a name, or its handle is stale. As for every change,
     /// damaged metadata and every failure but that of a single read freeze the
     /// volume. Earlier steps stay.
-    pub(crate) fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError> {
+    pub fn release(&mut self, file: Handle, now: Timestamp) -> Result<Progress, WriteError> {
         self.start_change(now)?;
         let done = self.inode(file).and_then(|_| {
             let number = file.id.number;

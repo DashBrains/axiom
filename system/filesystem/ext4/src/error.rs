@@ -30,6 +30,8 @@ pub enum Unsupported {
     DescriptorSize(u16),
     InodeFlags(u32),
     BlockMapped,
+    /// The hash index of a directory has too many blocks to remove it at once.
+    IndexBlocks,
 }
 
 impl fmt::Display for Unsupported {
@@ -46,6 +48,7 @@ impl fmt::Display for Unsupported {
             Self::DescriptorSize(value) => write!(f, "unsupported ext4 descriptor size {value}"),
             Self::InodeFlags(bits) => write!(f, "unsupported ext4 inode flags {bits:#x}"),
             Self::BlockMapped => f.write_str("ext4 inode uses a block map"),
+            Self::IndexBlocks => f.write_str("ext4 directory index is too large to remove"),
         }
     }
 }

@@ -19,15 +19,15 @@ const LATEST: i64 = (1 << 34) - (1 << 31) - 1;
 /// New metadata for one file. What is `None` stays. The change time always
 /// becomes `now`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SetMetadata {
-    pub(crate) file: Handle,
+pub struct SetMetadata {
+    pub file: Handle,
     /// Permission and special bits.
-    pub(crate) mode: Option<u16>,
-    pub(crate) uid: Option<u32>,
-    pub(crate) gid: Option<u32>,
-    pub(crate) accessed: Option<Timestamp>,
-    pub(crate) modified: Option<Timestamp>,
-    pub(crate) now: Timestamp,
+    pub mode: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub accessed: Option<Timestamp>,
+    pub modified: Option<Timestamp>,
+    pub now: Timestamp,
 }
 
 impl SetMetadata {
@@ -37,21 +37,12 @@ impl SetMetadata {
         for time in [self.accessed, self.modified].into_iter().flatten() {
             check_time(time)?;
         }
-        if self.mode.is_some_and(|mode| mode & !0o7777 != 0) {
-            return Err(WriteError::InvalidMode);
-        }
-
-        Ok(())
+        self.mode.map_or(Ok(()), check_mode)
     }
 
     /// Checks whether this inode can take the change.
     pub(super) fn allowed(&self, inode: &Inode) -> Result<(), WriteError> {
-        if inode.flags & (IMMUTABLE | APPEND) != 0 {
-            return Err(WriteError::Protected);
-        }
-        if inode.extra < EXTRA_FOR_TIMES {
-            return Err(WriteError::SmallInode);
-        }
+        check_metadata_change(inode)?;
         // A list that the reader could not look for counts as one.
         if self.mode.is_some() && inode.metadata.access_list != AccessList::Absent {
             return Err(WriteError::AccessList);
@@ -98,16 +89,31 @@ pub(super) fn check_time(time: Timestamp) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Checks whether the content of an inode can change, and whether its last name
-/// can go. Finds every damage that its record alone shows, but for the place of
-/// the attribute block, which each read of an inode checks.
-pub(super) fn check_content_change(inode: &Inode, geometry: &Geometry) -> Result<(), WriteError> {
+pub(super) fn check_mode(mode: u16) -> Result<(), WriteError> {
+    if mode & !0o7777 != 0 {
+        return Err(WriteError::InvalidMode);
+    }
+
+    Ok(())
+}
+
+/// Checks whether an inode can take any change at all.
+pub(super) fn check_metadata_change(inode: &Inode) -> Result<(), WriteError> {
     if inode.flags & (IMMUTABLE | APPEND) != 0 {
         return Err(WriteError::Protected);
     }
     if inode.extra < EXTRA_FOR_TIMES {
         return Err(WriteError::SmallInode);
     }
+
+    Ok(())
+}
+
+/// Checks whether the content of an inode can change, and whether its last name
+/// can go. Finds every damage that its record alone shows, but for the place of
+/// the attribute block, which each read of an inode checks.
+pub(super) fn check_content_change(inode: &Inode, geometry: &Geometry) -> Result<(), WriteError> {
+    check_metadata_change(inode)?;
     if inode.flags & JOURNAL_DATA != 0 {
         return Err(Unsupported::InodeFlags(JOURNAL_DATA).into());
     }

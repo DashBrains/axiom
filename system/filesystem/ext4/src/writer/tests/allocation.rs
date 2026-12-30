@@ -4,8 +4,9 @@
 use alloc::vec::Vec;
 
 use super::super::WriteError;
-use super::super::allocate::{NewKind, reserved_inodes};
-use super::super::volume::Scope;
+use super::super::allocate::reserved_inodes;
+use super::super::names::NewNode;
+use super::super::volume::SyncScope;
 use super::super::write::WriteStep;
 use super::bytes::{crc, le16, le32, put_split, put16, put32, split16};
 use super::damage::outside;
@@ -151,7 +152,7 @@ fn a_block_with_an_image_is_not_given_away() {
         // The leaf stays, and the blocks behind it wait.
         assert_eq!(leaf_of_one(&whole), leaf);
         if commit {
-            life.sync(Scope::All).unwrap();
+            life.sync(SyncScope::All).unwrap();
         }
         let changed = &life.volume.as_ref().unwrap().reader.device.changed;
         assert!(changed.holds(&(leaf as u64..leaf as u64 + 1)));
@@ -250,7 +251,7 @@ fn a_wrong_number_of_a_group_without_bitmaps_is_refused() {
         change(&mut raw);
         put_descriptor(&mut image, GROUP as usize, &mut raw);
         let mut life = mounted(&image, &walked);
-        let created = life.create("new", (GROUP, NewKind::File));
+        let created = life.create_near("new", (GROUP, NewNode::File));
         let error = match created {
             Err(error) if refuses_inode => error,
             Ok(id) if !refuses_inode => life.write(id, (0, 9)).unwrap_err(),
@@ -297,7 +298,7 @@ fn a_damaged_inode_bitmap_gives_no_inode() {
         }
         put_descriptor(&mut image, group, &mut raw);
         let mut life = mounted(&image, &walked);
-        let error = life.create("new", (1, NewKind::File)).unwrap_err();
+        let error = life.create_near("new", (1, NewNode::File)).unwrap_err();
         assert_eq!(error, WriteError::Corrupted(damage), "{what}");
     }
 }
@@ -389,7 +390,7 @@ fn a_new_inode_gets_the_next_generation() {
     let near = (1..8).find(|&group| is_empty(group)).unwrap();
     let mut life = Life::new(start, 404);
     life.open().unwrap();
-    life.create("first", (near, NewKind::File)).unwrap();
+    life.create_near("first", (near, NewNode::File)).unwrap();
     life.unmount().unwrap();
     let whole = life.drive.image().flatten();
     let group = near as usize;
@@ -399,7 +400,7 @@ fn a_new_inode_gets_the_next_generation() {
     let create = |image: &Image| {
         let mut life = Life::new(image.clone(), 402);
         life.open().unwrap();
-        let id = life.create("new", (near, NewKind::File)).unwrap();
+        let id = life.create_near("new", (near, NewNode::File)).unwrap();
         assert_eq!(id.number.0, number);
         life.unmount().unwrap();
         assert!(walk(&life.drive.image()).unwrap().tree == *life.tree());

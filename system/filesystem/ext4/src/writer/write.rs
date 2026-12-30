@@ -25,24 +25,24 @@ const REQUEST: usize = 32 * 1024;
 
 /// Bytes for a place in a file. The place can lie behind the end.
 #[derive(Clone, Copy)]
-pub(crate) struct WriteAt<'a> {
-    pub(crate) file: Handle,
-    pub(crate) offset: u64,
-    pub(crate) data: &'a [u8],
-    pub(crate) reserve: Reserve,
-    pub(crate) now: Timestamp,
+pub struct WriteAt<'a> {
+    pub file: Handle,
+    pub offset: u64,
+    pub data: &'a [u8],
+    pub reserve: Reserve,
+    pub now: Timestamp,
 }
 
 /// Whether a call can take the free blocks that the volume holds back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Reserve {
+pub enum Reserve {
     Keep,
     Use,
 }
 
 /// What a call of [`WritableVolume::write`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WriteStep {
+pub enum WriteStep {
     /// It freed blocks behind the end, and nothing is written yet. The caller
     /// repeats the call.
     More,
@@ -53,17 +53,17 @@ pub(crate) enum WriteStep {
 
 /// A new size for a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SetSize {
-    pub(crate) file: Handle,
-    pub(crate) size: u64,
-    pub(crate) now: Timestamp,
+pub struct SetSize {
+    pub file: Handle,
+    pub size: u64,
+    pub now: Timestamp,
 }
 
 /// A place in a file for a read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReadFrom {
-    pub(crate) file: Handle,
-    pub(crate) offset: u64,
+pub struct ReadFrom {
+    pub file: Handle,
+    pub offset: u64,
 }
 
 /// Which changes of an operation `fdatasync` must commit.
@@ -119,7 +119,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// Nothing changes after `NoSpace` or `FileTooLarge`. Damaged metadata and
     /// every failure but that of a single read freeze the volume. After a failed
     /// write the blocks have old, new, or mixed bytes.
-    pub(crate) fn write(&mut self, at: WriteAt<'_>) -> Result<WriteStep, WriteError> {
+    pub fn write(&mut self, at: WriteAt<'_>) -> Result<WriteStep, WriteError> {
         self.start_change(at.now)?;
 
         let done = self.write_run(&at);
@@ -136,7 +136,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     /// # Errors
     ///
     /// As for [`Self::write`]. `NoSpace` is not possible.
-    pub(crate) fn set_size(&mut self, change: SetSize) -> Result<Progress, WriteError> {
+    pub fn set_size(&mut self, change: SetSize) -> Result<Progress, WriteError> {
         self.start_change(change.now)?;
 
         let done = self.change_size(&change);
@@ -153,7 +153,7 @@ impl<D: BlockWrite> WritableVolume<D> {
     ///
     /// `Device` also once an earlier write may be lost, because old bytes could
     /// pass as new ones. The buffer has no valid content after an error.
-    pub(crate) fn read(&mut self, at: ReadFrom, buffer: &mut [u8]) -> Result<usize, WriteError> {
+    pub fn read(&mut self, at: ReadFrom, buffer: &mut [u8]) -> Result<usize, WriteError> {
         let inode = self.inode(at.file)?;
         let place = crate::ReadAt {
             file: &inode,
@@ -178,6 +178,14 @@ impl<D: BlockWrite> WritableVolume<D> {
         check_content_change(&inode, &self.reader.sb.geometry)?;
 
         Ok(inode)
+    }
+
+    /// Free blocks that a call must leave.
+    pub(super) fn blocks_left_by(&self, reserve: Reserve) -> u64 {
+        match reserve {
+            Reserve::Keep => self.reserved_blocks,
+            Reserve::Use => 0,
+        }
     }
 
     fn is_shortening(&self, inode: &Inode) -> bool {
@@ -385,9 +393,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             Found::Unwritten(_) | Found::Hole(_) => self.write_new((piece, &position), &mut work),
         };
         #[cfg(test)]
-        {
-            self.most_visits = self.most_visits.max(budget.used());
-        }
+        self.note_visits(&budget);
 
         done
     }
@@ -463,10 +469,7 @@ impl<D: BlockWrite> WritableVolume<D> {
             self.check_data(&blocks, work)?;
             blocks
         } else {
-            let left = match at.reserve {
-                Reserve::Keep => self.reserved_blocks,
-                Reserve::Use => 0,
-            };
+            let left = self.blocks_left_by(at.reserve);
             if self.space.totals().free_blocks <= left {
                 return Err(WriteError::NoSpace);
             }
@@ -563,9 +566,7 @@ impl<D: BlockWrite> WritableVolume<D> {
                     put(record, 0x28, root)?;
                 }
                 if let Some(blocks) = blocks {
-                    let [a, b, c, d, e, f, ..] = blocks.to_le_bytes();
-                    put(record, 0x1c, [a, b, c, d])?;
-                    put(record, 0x74, [e, f])?;
+                    put_blocks(record, blocks)?;
                 }
                 if grows {
                     put_size(record, stop)?;
@@ -607,7 +608,7 @@ impl<D: BlockWrite> WritableVolume<D> {
 
     /// Commits, and then empties the log, until this many blocks are usable or
     /// none waits any more. The operation has changed nothing yet.
-    fn release_space(&mut self, blocks: u64, now: Timestamp) -> Result<(), WriteError> {
+    pub(super) fn release_space(&mut self, blocks: u64, now: Timestamp) -> Result<(), WriteError> {
         let enough = |volume: &Self| {
             let usable = volume.space.all_usable();
             usable >= blocks || usable == volume.space.totals().free_blocks
@@ -742,9 +743,20 @@ struct NewTree {
     is_new: bool,
 }
 
-fn put_size(record: &mut [u8], size: u64) -> Option<()> {
+pub(super) fn put_size(record: &mut [u8], size: u64) -> Option<()> {
     let [a, b, c, d, e, f, g, h] = size.to_le_bytes();
     put(record, 0x04, [a, b, c, d])?;
 
     put(record, 0x6c, [e, f, g, h])
+}
+
+/// Writes the number of blocks, in the unit of the inode. `None` if it needs
+/// more than 48 bits.
+pub(super) fn put_blocks(record: &mut [u8], blocks: u64) -> Option<()> {
+    let [a, b, c, d, e, f, 0, 0] = blocks.to_le_bytes() else {
+        return None;
+    };
+    put(record, 0x1c, [a, b, c, d])?;
+
+    put(record, 0x74, [e, f])
 }

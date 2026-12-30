@@ -9,10 +9,12 @@ use super::directed::{
     the_counter_is_renewed_at_any_cut, the_last_counter_ends_a_mount,
     wrong_totals_are_corrected_at_any_cut,
 };
+use super::directories;
 use super::faults::{one_fault_anywhere, one_fault_in_writes};
 use super::foreign::dirty_disks_are_refused;
 use super::orphans::{cleanup_at_start_zero, short_orphans};
 use super::recovery::{Checker, Depth};
+use super::scans::{no_directory_goes_below_itself, scans_end_in_time};
 use super::simulation::short_mix;
 use super::std::panic::{AssertUnwindSafe, catch_unwind};
 use super::std::{eprintln, thread};
@@ -73,6 +75,22 @@ fn hidden() -> Result<(), String> {
     part(Part::Hidden)
 }
 
+fn files() -> Result<(), String> {
+    directories::part(directories::Part::Files)
+}
+
+fn renames() -> Result<(), String> {
+    directories::part(directories::Part::Renames)
+}
+
+fn full_names() -> Result<(), String> {
+    directories::part(directories::Part::Full)
+}
+
+fn indexed() -> Result<(), String> {
+    directories::part(directories::Part::Indexed)
+}
+
 fn start_zero() -> Result<(), String> {
     let trace = cleanup_at_start_zero("file-1k");
 
@@ -82,7 +100,7 @@ fn start_zero() -> Result<(), String> {
 }
 
 /// Each mistake, with the scenario that must find it.
-const MISTAKES: [(Mistake, Scenario); 74] = [
+const MISTAKES: [(Mistake, Scenario); 91] = [
     (Mistake::NoFlushBeforeCommit, mix),
     (Mistake::NoFlushAfterCommit, mix),
     (Mistake::NoFlushAfterHomes, mix),
@@ -161,6 +179,23 @@ const MISTAKES: [(Mistake, Scenario); 74] = [
     (Mistake::KeepUninitialized, groups),
     (Mistake::KeepUnusedInodes, groups),
     (Mistake::ForgetFlexibleGroup, groups),
+    (Mistake::WrongEntryType, files),
+    (Mistake::NoLeafChecksum, files),
+    (Mistake::KeepLinksOfFile, files),
+    (Mistake::KeepLinksOfParent, files),
+    (Mistake::TargetAfterCommit, files),
+    (Mistake::DirtyLinkTarget, files),
+    (Mistake::UseDataBeforeCommit, full_names),
+    (Mistake::UseMetadataBeforeCheckpoint, full_names),
+    (Mistake::KeepDirectoryCount, files),
+    (Mistake::KeepParent, renames),
+    (Mistake::RenameKeepsOldName, renames),
+    (Mistake::ForgetReplacedFile, renames),
+    (Mistake::NoIndexChecksum, indexed),
+    (Mistake::KeepIndexFlag, indexed),
+    (Mistake::KeepScans, scans_end_in_time),
+    (Mistake::KeepAncestry, scans_end_in_time),
+    (Mistake::IgnoreAncestry, no_directory_goes_below_itself),
 ];
 
 /// What the scenario says with the mistake, or `None` if it passes.
@@ -219,6 +254,12 @@ fn the_scenarios_pass_without_a_mistake() {
         full,
         groups,
         hidden,
+        files,
+        renames,
+        full_names,
+        indexed,
+        scans_end_in_time,
+        no_directory_goes_below_itself,
     ] {
         scenario().unwrap();
     }
