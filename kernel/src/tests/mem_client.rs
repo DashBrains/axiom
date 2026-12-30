@@ -218,6 +218,6 @@ pub(super) fn raw(handle: Handle) -> u64 {
     u64::from(handle.to_raw())
 }
 
-fn handle(value: u64) -> Handle {
+pub(super) fn handle(value: u64) -> Handle {
     Handle::from_raw(u32::try_from(value).expect("a 32-bit handle"))
 }

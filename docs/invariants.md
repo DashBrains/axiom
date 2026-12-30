@@ -82,7 +82,8 @@ cited below.
   old or its new state, and the change knows which (G4). If a change finds an
   entry in neither state, the kernel panics. A user page can be
   absent. Its entry keeps the frame and the permissions, a software bit marks
-  it, and the hardware sees no page. An unmap and the teardown handle absent
+  it, and the hardware sees no page. A protect that takes every permission removes
+  the entry and the mark, so a pager will need its own record of absent pages. An unmap and the teardown handle absent
   pages like present ones. No production path makes a page absent yet. The
   `user-copy` and `mem-objects` tests do.
 - **P4 — The heap mapping is permanent.** `[HEAP_START, HEAP_START +
@@ -488,9 +489,10 @@ and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), each process's reference to its address space and thread, and each
-  mapping of a memory object owns exactly one arena reference. An unmap that
-  splits a mapping takes one more. Creating or duplicating a holder takes a
-  reference, and closing or destroying it drops the reference.
+  mapping of a memory object owns exactly one arena reference. An unmap or a
+  protect that splits a mapping takes one more for each new part. Creating or
+  duplicating a holder takes a reference, and closing or destroying it drops the
+  reference.
 - **O2 — The last reference destroys; ids then go stale.** `Arena::release`
   returns the object when its count reaches zero and bumps the slot's
   generation, so every outstanding `ObjectId` fails with `Stale`. A slot whose

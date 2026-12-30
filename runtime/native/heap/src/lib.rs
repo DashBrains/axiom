@@ -14,8 +14,8 @@
 //! - **Limits:** [`MAX_SEGMENTS`], and what [`Memory`] provides. While there
 //!   is memory for the quarter, a heap needs few segments. When memory is
 //!   short, it can reach the limit with small ones and then grows no more.
-//! - **Cost:** an allocation tries each segment in turn, and in it each free
-//!   piece, until one fits. Freeing looks for the segment, and then for the
+//! - **Cost:** an allocation tries each segment with enough free bytes in turn,
+//!   and in it each free piece, until one fits. Freeing looks for the segment, and then for the
 //!   place among its free pieces. Both take time in proportion to the number of
 //!   free pieces, so many operations on a heap in many pieces can take
 //!   quadratic time together.
@@ -93,9 +93,13 @@ impl<M: Memory> ProgramHeap<M> {
     }
 
     /// Memory for `layout`, or `None` if there is none. The bytes are not
-    /// cleared.
+    /// cleared. A layout without bytes takes the smallest piece there is.
     pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         for segment in self.segments.iter_mut().flatten() {
+            // Without a walk through the free pieces of a full segment.
+            if segment.free() < layout.size() {
+                continue;
+            }
             if let Ok(start) = segment.allocate_first_fit(layout) {
                 return Some(start);
             }

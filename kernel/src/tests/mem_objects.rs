@@ -23,13 +23,13 @@ use abi::{AxiomError, Handle, process as layout, syscall, user};
 use crate::arch::paging::{PageChange, UserAccess};
 use crate::memory;
 use crate::objects;
-use crate::process::UserReturn;
 use crate::process::usermode::CODE_BASE;
+use crate::process::{self, UserReturn};
 use crate::scheduler;
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::hooks::is_waiting;
-use crate::tests::mem_client::{ALL, Client, FREE, PAGE, RW, fill, raw, read_write};
+use crate::tests::mem_client::{ALL, Client, FREE, PAGE, RW, fill, handle, raw, read_write};
 use crate::tests::proxy::{MAILBOX, pattern};
 
 /// Turns to give a call before deciding that it does not wait.
@@ -626,6 +626,26 @@ fn unfinished_protects(c: &mut Checks, p: &mut Client) {
     change.complete(|| ()).expect("complete");
     c.check("and then finds nothing mapped")
         .equals(p.proxy.finish(), Err(AxiomError::NotFound));
+
+    p.map_new(FREE, PAGE).expect("map");
+    let other = p
+        .proxy
+        .call(syscall::ADDRESS_SPACE_SELF, [0; 5])
+        .map(handle)
+        .expect("another address space handle");
+    let change = p.hooks().begin_protect((FREE, PAGE), READ);
+    let (number, [_, args @ ..]) = p.protect_args((FREE, PAGE), WRITE);
+    let [address, length, permissions, rest] = args;
+    p.proxy
+        .post(number, [raw(other), address, length, permissions, rest]);
+    assert!(waits(p), "the protect waits");
+    process::close_in(p.proxy.process(), other).expect("close");
+    change.complete(|| ()).expect("complete");
+    c.check("a protect whose handle is closed while it waits is refused")
+        .equals(p.proxy.finish(), Err(AxiomError::InvalidHandle));
+    c.check("and changes nothing")
+        .equals(access(p, FREE), Some((false, false)));
+    p.unmap(FREE, PAGE).expect("unmap");
 }
 
 /// A protect in the middle of a mapping needs two more ranges, and has them
@@ -866,6 +886,7 @@ fn many_pages(c: &mut Checks, p: &mut Client) {
 fn stale_translations(c: &mut Checks) {
     for (name, pages) in [
         ("a page cannot be read after its unmap", 1),
+        ("nor can the last of a few pages", 3),
         ("nor can one of a large range", 100),
     ] {
         let (mut p, _) = Client::new(&[]);

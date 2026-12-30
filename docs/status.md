@@ -81,7 +81,7 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
   and the kernel on ARM64. `cargo fmt --all --check`, `tools/check-layout.sh`,
   `cargo deny check`, and `shellcheck tools/*.sh` passed.
 - `tools/test-serial.sh` passed 26 cases in debug: `mem-program` (20 checks),
-  `mem-objects` (118), `mem-negative` (165), `user-copy`, `abi-version`, `boot`,
+  `mem-objects` (121), `mem-negative` (165), `user-copy`, `abi-version`, `boot`,
   `userland`, `spawn`, `services`, `service`, `edit`, `editor`, `heap-oom`, `process`,
   `elf`, `memory`, `http`, `https`, `netd`, `dns`, `tcp`, `net`, `ping`, `route`,
   `clock`, and `shell`.
@@ -97,6 +97,8 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 - Eight more mutations each failed a test and were reverted. They cover the exact size
   of a segment in three ways, the largest length, empty segments that count in the
   growth, the handle slot, the second panic, and a map that does not wait for a protect.
+- Two last mutations failed `mem-objects`: a flush of only the first page of a small
+  range, and a protect that does not look at its handle again after a wait.
 - The interactive smoke test passed on the release image after the corrections. It used
   the network, `fetch` over HTTPS, and the files, and all kernel objects came back.
 - Not run here: the other QEMU cases, ARM64 in QEMU, and the Ubuntu container. CI on
@@ -105,7 +107,8 @@ Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
 Known limits: one process can still use all 128 objects or all memory for objects
 until quotas exist. A segment goes back only when nothing in it is in use, so one
 small allocation can keep a large one. QEMU's emulation does not show a missing
-flush for access that a page gains, so no test covers that flush. No device memory
+flush for access that a page gains, so no test covers that flush. On one CPU a program
+cannot see either whether the lost access goes before the new access comes. No device memory
 exists, so every object has the normal cache mode. A memory object still cannot leave
 its process. The next milestone, shared memory, has not started.
 
