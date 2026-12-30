@@ -185,6 +185,10 @@ if ((${#kernel_sources[@]})); then
                     return matches(i-11, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]")
 
                 if (symbol == "target_arch") {
+                    # The x86-64 IPC code uses fallible boxed allocation.
+                    if (matches(i-5, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( allocator_ext ) ) ]"))
+                        return 1
+
                     if (matches(i-5, "# ! [ cfg_attr ( target_arch = \"x86_64\" , feature ( abi_x86_interrupt ) ) ]"))
                         return 1
 

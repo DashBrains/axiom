@@ -103,6 +103,7 @@ readonly x86_session_table=(
     'shm|self|batch|-|fat|-|a 1 MiB shared count request, object lifetimes, and channel readiness'
     'shm-negative|self|batch|-|fat|-|refused authority, permissions, waits, and capacity limits on shared memory'
     'msg|self|batch|-|fat|-|message transfers, sender labels, and endpoint closure'
+    'msg-call|self|batch|-|fat|-|channel calls, reply matching, deadlines and teardown'
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'elf|self|batch|-|fat|-|a ramdisk ELF is validated, mapped W^X, prints, and exits 42'
     'elf-malformed|self|batch|-|fat|-|corrupted ELF images are rejected before mapping'
@@ -1293,8 +1294,8 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^(axiom[$>] )*abi-version: .* ok$' 18
             expect_lines '^test abi-version: 18 checks passed$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI 1\.6, this kernel has 1\.5$' 1
-            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.5$' 4
+            expect_lines '^Axiom: program refused: built for kernel ABI 1\.7, this kernel has 1\.6$' 1
+            expect_lines '^Axiom: program refused: built for kernel ABI [0-9.]+, this kernel has 1\.6$' 4
             expect_lines '^hello from user mode$' 3
             expect_lines 'KERNEL PANIC' 0
             ;;
@@ -1336,6 +1337,12 @@ check_case() {
             expect_status "$status_success"
             expect_lines '^shm-negative: .* ok$' 60
             expect_lines '^test shm-negative: 60 checks passed$' 1
+            expect_lines 'KERNEL PANIC' 0
+            ;;
+        msg-call)
+            expect_status "$status_success"
+            expect_lines '^msg-call: .* ok$' 103
+            expect_lines '^test msg-call: 103 checks passed$' 1
             expect_lines 'KERNEL PANIC' 0
             ;;
         msg|msg-negative)

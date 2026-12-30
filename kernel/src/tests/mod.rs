@@ -34,6 +34,7 @@ mod block;
     feature = "test-shm-negative",
     feature = "test-msg",
     feature = "test-msg-negative",
+    feature = "test-msg-call",
     feature = "test-tcp",
     feature = "test-user-copy",
     feature = "test-user-negative"
@@ -81,8 +82,14 @@ mod mem_objects;
 mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
-#[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+#[cfg(any(
+    feature = "test-msg",
+    feature = "test-msg-negative",
+    feature = "test-msg-call"
+))]
 mod msg;
+#[cfg(feature = "test-msg-call")]
+mod msg_call;
 #[cfg(feature = "test-msg-negative")]
 mod msg_negative;
 #[cfg(feature = "test-net")]
@@ -306,7 +313,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-shm") as usize
     + cfg!(feature = "test-shm-negative") as usize
     + cfg!(feature = "test-msg") as usize
-    + cfg!(feature = "test-msg-negative") as usize;
+    + cfg!(feature = "test-msg-negative") as usize
+    + cfg!(feature = "test-msg-call") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -427,6 +435,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     msg::run();
     #[cfg(feature = "test-msg-negative")]
     msg_negative::run();
+    #[cfg(feature = "test-msg-call")]
+    msg_call::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

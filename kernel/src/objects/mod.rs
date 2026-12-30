@@ -44,15 +44,16 @@ pub(crate) type ObjectArena = Arena<Object, OBJECT_CAPACITY>;
 pub(crate) type ProcessHandles = HandleTable<ObjectId, PROCESS_HANDLES>;
 
 /// One object yields at most 32 children (a queue, including detached
-/// queues) or 18 (a process table plus its thread and address space).
+/// queues) or 27 (a process table, thread and address space, plus
+/// the call's endpoint and up to eight reply handles).
 const RELEASE_CHILDREN: usize = QUEUE_REFERENCES;
-const _: () = assert!(RELEASE_CHILDREN >= PROCESS_HANDLES + 2);
+const _: () = assert!(RELEASE_CHILDREN >= PROCESS_HANDLES + 3 + abi::channel::MESSAGE_HANDLES);
 
-/// Depth-first bound of 230 pending references. Start with at most 32.
-/// Up to eight live process tables can add 17 each after popping their
+/// Depth-first bound of 302 pending references. Start with at most 32.
+/// Up to eight processes can add 26 each with a call after popping their
 /// parent. A queue and one nested endpoint can add at most 31 each (X5).
 const RELEASE_BATCH: usize = QUEUE_REFERENCES
-    + usermode::KERNEL_STACK_SLOTS * (PROCESS_HANDLES + 1)
+    + usermode::KERNEL_STACK_SLOTS * (PROCESS_HANDLES + 2 + abi::channel::MESSAGE_HANDLES)
     + 2 * (QUEUE_REFERENCES - 1);
 
 /// An owning reference, including the rights to withdraw if it is a handle.
@@ -327,6 +328,7 @@ pub(crate) struct Thread {
     /// the CPU. They go with the thread if it is ended there.
     pub building: Option<Pages>,
     pub label: u64,
+    pub call: Option<alloc::boxed::Box<ipc::calls::Call>>,
 }
 
 struct Objects {
@@ -723,7 +725,7 @@ fn detach(id: ObjectId, rights: Rights) -> (Option<Object>, Option<NativeQueue>)
 
 /// Drops owning references and their rights. Destruction work runs outside
 /// `OBJECTS` (O3).
-fn release_refs(refs: impl IntoIterator<Item = HandleRef>) {
+pub(crate) fn release_refs(refs: impl IntoIterator<Item = HandleRef>) {
     let mut pending = PENDING_RELEASES.lock();
     for reference in refs {
         pending.push(reference);
@@ -758,6 +760,14 @@ fn finalize(object: Object, mut release: impl FnMut(HandleRef)) {
             // Kill: a thread that is still scheduled never runs again (S5).
             // It runs neither now (the destroyer is running) nor later.
             scheduler::remove(process.kernel_stack);
+            let call = with_objects(|arena, _| {
+                ipc::calls::take(arena, process.thread, &mut process.handles)
+            });
+            if let Some(call) = call {
+                for reference in call.references() {
+                    release(reference);
+                }
+            }
             process.handles.close_matching(
                 |_, _| true,
                 |access, id| release(HandleRef::new(id, access.rights)),

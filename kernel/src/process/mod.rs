@@ -264,6 +264,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             kernel_stack,
             building: None,
             label: thread_label,
+            call: None,
         }))?;
         partial.kernel_stack = None;
 

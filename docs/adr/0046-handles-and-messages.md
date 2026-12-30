@@ -197,6 +197,8 @@ If several rows of a table apply, the call returns the first. The rows follow th
 
 After the row on the reader, and in the same hold of the lock, the kernel decides
 what the message is. [Matching a reply](#matching-a-reply) explains the terms.
+On an endpoint that has used `channel_call`, this needs the first two bytes. If their page is
+absent, the send waits for it before it looks at the queue.
 
 | The message is | What a successful send does |
 | --- | --- |
@@ -300,10 +302,11 @@ destruction. The receiver can map the object, but its handle must contain
 the rights for the requested maximum, including permissions the mapping
 does not initially use.
 
-### Provisional ABI 1.5
+### Provisional ABI 1.6
 
-Calls 74 through 77 are `channel_create`, `channel_send`, `channel_receive`,
-and `handle_info`, in that order. Number 78 is reserved for `channel_call`.
+ABI 1.5 added calls 74 through 77 for `channel_create`, `channel_send`,
+`channel_receive`, and `handle_info`, in that order. ABI 1.6 adds
+`channel_call` as call 78.
 As in `WaitEntry`, a handle occupies eight bytes in each of the new records,
 with the 32-bit table value in the low half. The receive call passes the
 `MessageInfo` address in `r9`. `handle_info` reports the original 256-byte
@@ -318,8 +321,8 @@ handles still follow the process object's lifetime.
 
 The rows for revoked handles, a fifth guard, fault-port receivers, and job
 quotas apply when their mechanisms exist. Until then, the guard flag is clear
-and lent memory is checked as specified above. Call entries, reply matching,
-and the services' use of the message calls are future work.
+and lent memory is checked as specified above. Updating the services to use
+the message calls is future work.
 
 ## Sender label
 
@@ -415,7 +418,9 @@ can also give that client a wrong answer at any time.
 
 1. **Request.** The kernel checks every argument. The reply buffers must be mapped
    for writing, but their pages may be absent. It allocates memory for the largest
-   reply the caller allows and reserves its handle slots. In the same hold of the
+   reply the caller allows and reserves its handle slots. That reply memory
+   counts against the shared payload allowance, like a queued payload.
+   In the same hold of the
    lock it queues the request and registers the wait. From here on, handles in the
    request belong to the service.
 2. **Arrival.** The kernel moves a reply that fits, and its handles, into the memory
@@ -624,6 +629,12 @@ The shared-memory and readiness checks run as `shm` and `shm-negative`
 on the old channels. See [status](../status.md) for results. Tests with
 two threads in one process need the thread work. The `msg` and
 `msg-negative` cases exercise the ABI 1.5 operations and channel lifetimes.
+The `msg-call` case exercises the ABI 1.6 call through a ring-3 proxy.
+It advances the ID counter to test wraparound without running 32,768
+requests. It uses 15 abandoned entries and one arrived reply waiting for
+a page to exercise the 16-entry limit. Testing 16 simultaneous arrived
+replies needs more threads. The page tests simulate absence, refusal,
+and unmap.
 
 This record extends [ADR 0033](0033-kernel-abi-transition.md). It revisits
 [0020](../archive/adr/0020-channels-and-first-service.md) and

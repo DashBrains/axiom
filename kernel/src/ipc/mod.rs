@@ -24,7 +24,7 @@
 
 use abi::channel::{ENDPOINT_RIGHTS, MAX_BYTES, MAX_HANDLES, MESSAGE_HANDLES, QUEUE_MESSAGES};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use handle_table::{Access, HandleTable};
 use message_queue::Queue;
@@ -35,6 +35,8 @@ use crate::objects::{
 };
 use crate::process::usermode::KERNEL_STACK_SLOTS;
 use crate::scheduler;
+
+pub(crate) mod calls;
 
 /// A handle carried in a message: the object, and the kind and rights the
 /// receiver's handle will have.
@@ -129,7 +131,11 @@ impl Drop for Payload {
     }
 }
 
-#[cfg(any(feature = "test-msg", feature = "test-msg-negative"))]
+#[cfg(any(
+    feature = "test-msg",
+    feature = "test-msg-negative",
+    feature = "test-msg-call"
+))]
 pub(crate) fn payload_bytes() -> usize {
     PAYLOAD_BYTES.load(Ordering::Relaxed)
 }
@@ -160,6 +166,7 @@ struct NativeEnd {
     reader: bool,
     writers: u32,
     queue: NativeQueue,
+    calls: Option<Box<calls::Entries>>,
 }
 
 enum Messages {
@@ -184,6 +191,7 @@ impl Messages {
             reader: true,
             writers: 1,
             queue,
+            calls: None,
         }))
     }
 }
@@ -197,6 +205,7 @@ pub(crate) enum Interest {
     Message,
     Room,
     ReaderLoss,
+    CallPeer,
 }
 
 /// One end of a channel.
@@ -208,6 +217,7 @@ pub(crate) struct Endpoint {
     message_waiters: u16,
     room_waiters: u16,
     reader_loss_waiters: u16,
+    call_waiters: u16,
     /// Endpoints carried by the messages in `queue`.
     holds: u16,
     /// Queued messages (anywhere) that carry this endpoint.
@@ -222,6 +232,7 @@ impl Endpoint {
             message_waiters: 0,
             room_waiters: 0,
             reader_loss_waiters: 0,
+            call_waiters: 0,
             holds: 0,
             queued_in: 0,
         }
@@ -270,6 +281,28 @@ impl Endpoint {
         }
     }
 
+    pub(crate) fn calls(&self) -> Option<&calls::Entries> {
+        match &self.messages {
+            Messages::Native(end) => end.calls.as_deref(),
+            Messages::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) fn calls_mut(&mut self) -> Option<&mut calls::Entries> {
+        match &mut self.messages {
+            Messages::Native(end) => end.calls.as_deref_mut(),
+            Messages::Legacy(_) => None,
+        }
+    }
+
+    pub(crate) fn install_calls(&mut self, entries: Box<calls::Entries>) {
+        let Messages::Native(end) = &mut self.messages else {
+            panic!("call entries need a new endpoint");
+        };
+        assert!(end.calls.is_none(), "endpoint already has call entries");
+        end.calls = Some(entries);
+    }
+
     pub(crate) const fn has_reader(&self) -> bool {
         match &self.messages {
             Messages::Legacy(_) => true,
@@ -296,6 +329,7 @@ impl Endpoint {
             Interest::Message => &mut self.message_waiters,
             Interest::Room => &mut self.room_waiters,
             Interest::ReaderLoss => &mut self.reader_loss_waiters,
+            Interest::CallPeer => &mut self.call_waiters,
         }
     }
 
@@ -418,7 +452,15 @@ pub(crate) fn remove_rights(
     let dropped = if rights.contains(Rights::READ) {
         end.reader = false;
         let dropped = core::mem::take(&mut end.queue);
-        endpoint.holds = 0;
+        // Waiting replies still count as held at this endpoint.
+        let carried = dropped
+            .iter()
+            .flat_map(NativeMessage::handles)
+            .filter(|transfer| transfer.kind == ObjectKind::Channel)
+            .count();
+        let count =
+            u16::try_from(carried).unwrap_or_else(|_| panic!("queue exceeds its handle limit"));
+        endpoint.remove_holds(count);
         endpoint.wake(Interest::Room);
         endpoint.wake(Interest::ReaderLoss);
         Some(dropped)
@@ -426,6 +468,9 @@ pub(crate) fn remove_rights(
         None
     };
 
+    if lost_writer || dropped.is_some() {
+        endpoint.wake(Interest::CallPeer);
+    }
     let peer = endpoint.peer;
     if lost_writer && let Some(peer) = endpoint_mut(arena, peer) {
         peer.wake(Interest::Message);

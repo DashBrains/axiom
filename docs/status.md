@@ -1,5 +1,58 @@
 # Axiom status
 
+## M35 messages, step 2
+
+Complete. ABI 1.6 adds `channel_call` as syscall 78 and introduces
+`TooManyCalls` (25) and `OutcomeUnknown` (128). A call reserves reply
+memory and handle slots before queueing a request. The caller's endpoint
+tracks up to 16 outstanding or abandoned IDs. A matching reply goes
+to the caller even when its ordinary queue is full. The kernel restores
+the caller's ID on delivery. Failures after queueing return
+`OutcomeUnknown`. The caller cannot recover moved request handles.
+
+- `protocols/kernel-abi/` defines the layout and codes. `runtime/native/`
+  provides the typed call and clears the owners of request handles moved
+  on success or an unknown outcome.
+- `kernel/src/ipc/`, `kernel/src/syscall/`, `kernel/handle-table/`,
+  `kernel/src/process/`, and `kernel/src/objects/` track call IDs, wait
+  events, reply reservations, and teardown. Reserved reply memory shares
+  the 1 MiB payload allowance. A process can release up to 27 references.
+  The per-object and depth-first release lists hold 32 and 302.
+- `kernel/src/tests/` and `tools/test-serial.sh` add the 103-check
+  `msg-call` case. The final debug stack probe measured 7,656 bytes
+  for 8,192-byte request and reply payloads and an eight-handle reply.
+  The payloads and pending reply ownership use the heap.
+- The README, architecture, development, design, invariants, and
+  ADRs 0043 and 0046 describe the call. No dependency was added.
+
+Checks on arm64 macOS with Bash 3.2.57 and QEMU 11.1.2:
+
+- `cargo test -p abi -p handle-table -p user-runtime -p fat32 -p edit-core`
+  passed 143 host tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed with
+  default features and with every kernel test feature and
+  `kernel/lint-all-cases`. ARM64 Clippy passed for `axiom-loader`
+  targeting `aarch64-unknown-uefi` and for `kernel` targeting
+  `aarch64-unknown-none-softfloat` with default features and separately
+  with `qemu-test`, `test-breakpoint`, and `test-panic`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`,
+  `shellcheck tools/*.sh tools/mkext4/fixtures/*.sh`, and
+  `git diff --check` passed.
+- With `AXIOM_NET_PORT=47801`, `tools/test-serial.sh msg-call msg msg-negative`,
+  `tools/test-serial.sh ipc shm user-copy`, and
+  `tools/test-serial.sh spawn services abi-version boot` passed.
+  `tools/test-serial.sh --release msg-call msg msg-negative` passed.
+- `tools/build-image.sh --release` and
+  `tools/check-vector-use.sh target/x86_64-unknown-none/release/kernel`
+  passed. All 28 mutation runs failed their guest checks as expected,
+  and all mutations were reverted. Hosted CI is pending.
+
+Revocation, job limits, live pager cases, and same-process sibling calls
+await those mechanisms. The case tests page refusal and unmap through
+kernel hooks. It uses 15 abandoned call IDs and one reply waiting for
+delivery to test capacity. Sixteen simultaneous waiting deliveries need
+more thread slots. Service migration is pending.
+
 ## M35 messages, step 1
 
 Complete. ABI 1.5 adds `channel_create`, `channel_send`,

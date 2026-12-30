@@ -482,6 +482,11 @@ These notes cover the implementation through 0.7.0. The
   order, queue limits, and allocation failures. Compare both resource
   counts and heap use after each group. A new endpoint can lose its reader
   and drain a full queue while a writer keeps it alive.
+- `msg-call` drives requests, reply matching, reservations, deadlines,
+  and teardown through ring 3. Its clock hook sets the arrival tick for
+  the exact deadline cases. Its ID hook advances the next ID to 0xFFFF
+  to test wraparound with an abandoned ID. The page and handle hooks use
+  the same kernel paths that supply pages and withdraw handles.
 - `kernel/src/tests/mem_client.rs` drives the memory calls through a proxy.
   `Proxy::for_version` takes the ABI version of the program it stands for.
 - `tests::counts` tracks frames in use, user pages, address spaces, live

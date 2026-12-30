@@ -83,7 +83,7 @@ and checks everything again. File calls and frame sends do their device work
 outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.5 can create memory objects and map, reserve,
+A program built for ABI version 1.6 can create memory objects and map, reserve,
 protect, unmap, and query ranges of its own address space. These calls are
 provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
 creation, map, protect, or unmap works in groups and gives up the CPU between them.
@@ -161,6 +161,12 @@ process label. The new receive returns immediately if its queue is empty.
 Reader loss discards that end's queued messages. The other end can still
 receive while a writer remains. `handle_info` reports kind, rights, and, for a
 channel, limits and reader loss.
+
+ABI 1.6 adds `channel_call`. The caller's endpoint tracks up to 16
+outstanding or abandoned request IDs. The calling thread owns its reserved
+reply buffer and handle slots. A fitting reply goes directly to that
+reservation and can arrive while the ordinary queue is full. A failure
+after the request is queued returns `OutcomeUnknown`.
 
 `wait_any` watches up to eight read handles on channels or the network device.
 `channel_wait` watches up to eight channels for messages, room to send, or

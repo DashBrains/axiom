@@ -344,7 +344,11 @@ pub(crate) fn wake_page_waiters(root: u64) {
 
 /// Ends the page wait of every thread that waits in the address space
 /// `root`, because its page cannot be supplied (the copy tests).
-#[cfg(any(feature = "test-user-copy", feature = "test-msg-negative"))]
+#[cfg(any(
+    feature = "test-user-copy",
+    feature = "test-msg-negative",
+    feature = "test-msg-call"
+))]
 pub(crate) fn refuse_page_waiters(root: u64) {
     end_page_waits(root, PAGE_REFUSED);
 }

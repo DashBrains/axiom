@@ -222,6 +222,34 @@ impl UserMemory {
         })
     }
 
+    /// Reads the routing prefix even when later pages of a message are absent.
+    pub(super) fn read_prefix(
+        &self,
+        arena: &ObjectArena,
+        buffer: &UserBuffer<Read>,
+    ) -> Result<[u8; 2], Stop> {
+        let prefix = UserBuffer::<Read>::new(buffer.pointer, 2)?;
+        let absent = self.page_absent.replace(false);
+        let checked = self.check(arena, &prefix)?;
+        let ready = self.ready();
+        self.page_absent.set(absent);
+        let mut bytes = [0; 2];
+        checked.read_part(&ready?, (0, &mut bytes));
+        Ok(bytes)
+    }
+
+    /// Validates a future output without waiting for its pages in this round.
+    pub(super) fn validate_deferred(
+        &self,
+        arena: &ObjectArena,
+        buffer: &UserBuffer<Write>,
+    ) -> Result<(), AxiomError> {
+        let absent = self.page_absent.get();
+        self.check(arena, buffer)?;
+        self.page_absent.set(absent);
+        Ok(())
+    }
+
     /// Permission to copy, if every page of the buffers checked so far is
     /// present. Otherwise registers the running thread as waiting for a page,
     /// in the same hold as the check, so no event is lost (S6). If the deadline
@@ -280,6 +308,21 @@ impl<D: Direction> CheckedBuffer<'_, D> {
 }
 
 impl CheckedBuffer<'_, Read> {
+    /// Reads one part of the checked buffer.
+    pub(super) fn read_part(
+        &self,
+        _present: &PagesPresent<'_>,
+        (offset, output): (usize, &mut [u8]),
+    ) {
+        assert!(
+            offset <= self.length && output.len() <= self.length - offset,
+            "validated syscall input part is out of range"
+        );
+        if memory::read_user(self.memory.address(self.pointer + offset as u64), output).is_none() {
+            page_left();
+        }
+    }
+
     /// Fills the front of `destination` with the whole buffer and returns the
     /// filled part.
     ///
