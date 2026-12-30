@@ -7,6 +7,7 @@
 //! concurrently (the shell task and `read` syscalls, which are never
 //! preempted), so atomics suffice (C1).
 
+pub(crate) mod framebuffer;
 pub(crate) mod shell;
 
 use core::fmt;
@@ -124,19 +125,26 @@ pub(crate) fn write_fmt(args: fmt::Arguments<'_>) {
 /// exception and panic paths only: output may interleave with a writer that
 /// was interrupted mid-line.
 pub(crate) fn force_write_fmt(args: fmt::Arguments<'_>) {
-    if let Some(mut console) = CONSOLE.try_lock()
-        && let Some(port) = console.as_mut()
-    {
-        port.write_args(args);
-        return;
-    }
-    // SAFETY: serial output touches no memory the kernel uses. The lock
-    // holder (if any) is suspended beneath this exception on the single CPU,
-    // so the worst case is interleaved or garbled output, which this path
-    // accepts.
+    // SAFETY: serial output touches no memory the kernel uses. A writer
+    // interrupted on the single CPU may leave interleaved output, which
+    // emergency reporting accepts.
     let mut port = unsafe { SerialPort::unlocked() };
-    port.write_args(args);
+    port.write_emergency_args(args);
 }
+
+/// Writes a boot diagnostic to the display and the serial console.
+pub(crate) fn write_boot_log(args: fmt::Arguments<'_>) {
+    framebuffer::boot_log(args);
+    write_fmt(args);
+}
+
+/// Prints a boot diagnostic with a trailing newline.
+macro_rules! boot_log {
+    ($($arg:tt)*) => {
+        $crate::console::write_boot_log(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+pub(crate) use boot_log;
 
 /// Prints to the console, with a trailing newline.
 macro_rules! println {

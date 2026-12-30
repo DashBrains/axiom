@@ -1227,8 +1227,8 @@ The supervisor is the exception. If it dies, the system has failed.
 
 If an essential service cannot start, or fails for good later, the supervisor
 opens an emergency console. It never restarts the machine for this reason. It is an ordinary user-space program with recovery commands. It reads
-its input through a user-space serial driver. The kernel itself keeps only its
-panic message and serial output.
+its input through a user-space serial driver. The kernel keeps its serial
+diagnostics and emergency framebuffer output.
 
 ---
 
@@ -1315,6 +1315,11 @@ services. Replacing the whole Linux userland changes only the userland.
 ---
 
 ## 15. Display, input, audio, and portals
+
+On x86-64, the kernel uses a supported UEFI framebuffer for bounded boot text.
+A future ring-3 display owner takes over drawing. The kernel then touches the
+framebuffer only to show a panic. The recovery shell continues to use serial.
+[Framebuffer emergency output](adr/0057-framebuffer-emergency-output.md)
 
 Axiom Desktop has its own display service and compositor. Applications draw
 into memory objects and hand them over as **surfaces**. The compositor places

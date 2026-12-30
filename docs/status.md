@@ -1,5 +1,63 @@
 # Axiom status
 
+## M32 Boot log and panic on the framebuffer
+
+Complete. On x86-64, the kernel shows boot diagnostics on the UEFI
+framebuffer through shell startup. It keeps the last four complete text
+rows for a panic. Boot text stops when its rows fill. Panic output uses
+its own cursor and can interrupt a boot writer without taking its lock.
+The recovery shell uses the serial console. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
+records the display ownership rule, the mapping's inherited cache
+attributes, and the supported formats.
+
+- `kernel/src/arch/` validates the bootloader's optional framebuffer and
+  owns volatile access. `kernel/src/boot/` hands it to the console, which
+  owns the boot cursor and panic output. Boot, device, loader, and
+  shell-service diagnostics share the boot writer. Emergency serial output
+  has a fixed byte and poll budget and remembers a stalled transmitter.
+  Ordinary serial output waits for a present transmitter. The panic
+  handler attempts serial output before drawing its message.
+- `drivers/display/boot-text/` owns the bounded renderer and Axiom's ASCII
+  font. The display clears the visible area before publishing the writer.
+  `tools/debugger/` checks all three color channels when it decodes QEMU
+  screen dumps. `tools/test-serial.sh` checks the text in two additional cases.
+  There are no new third-party dependencies.
+
+Local checks with the pinned toolchain, QEMU 11.1.2, and macOS bash 3.2.57:
+
+- `tools/ci.sh checks` passed, including 463 workspace host tests, two UART
+  polling tests, the release image, and third-party notices. The host tests
+  inject a slow transmitter, a stalled transmitter, and recovery. The
+  capture failure probe reports one failure when the monitor produces no dump.
+- `tools/test-serial.sh` and `tools/test-serial.sh --release` passed all 43
+  cases each. `tools/test-serial.sh --arch aarch64 boot breakpoint panic`
+  passed all three ARM64 debug cases. The monitor decoded the boot log and
+  panic together and confirmed shell-service startup with `-serial none`.
+- Each of five temporary regressions failed its check. The regressions
+  skipped panic drawing, moved glyphs down one row, ignored the stride,
+  forgot an emergency transmit stall, and limited ordinary UART polling.
+  All five were reverted before the final checks.
+- Earlier runs passed 29 driver tests with `tools/ci.sh miri` and all three
+  ARM64 cases with `tools/test-serial.sh --arch aarch64 --release boot breakpoint panic`.
+  A separate `tools/test-serial.sh boot` run with `-vga none` passed over
+  serial. Two fresh earlier `tools/build-image.sh --release` builds produced
+  identical 903,792-byte archives with SHA-256
+  `ec4a96d34c822993ab25fc342d1bb19e9c0f3c6a7c9e9b49155861338a83b9ab`.
+- After merging the ACPI table parser, layout, formatting, workspace Clippy,
+  and the host tests of the display, decoder, and ACPI crates passed. So did
+  `tools/test-serial.sh boot panic framebuffer-panic framebuffer-boot`.
+- The interactive smoke test passed on the release image with
+  `tools/run-qemu.sh --release --internet`. It covered the shell, the disk,
+  DNS, HTTP, HTTPS, a refused and a timed-out connection, and `reboot`.
+
+Display ownership transfer is future work. The renderer accepts direct
+RGB, BGR, and 8-bit grayscale layouts from 240 × 80 through 4096 × 2160
+pixels. The pinned UEFI loader rejects bitmask and blit-only GOP modes
+before handing control to the kernel. Real hardware and the release QEMU
+cases on Ubuntu 24.04 remain unverified. CI runs the checks, Miri, and the
+debug QEMU cases on Ubuntu 24.04. The next milestone, ABI version notes and
+user-copy rules, has not started on this branch.
+
 ## M38 x86-64 platform, part 1
 
 Complete. The host-tested `acpi-tables` library validates byte slices for

@@ -16,6 +16,7 @@ test = false
 bench = false
 
 [dependencies]
+boot-text = { path = "../drivers/display/boot-text" }
 abi = { path = "../protocols/kernel-abi" }
 elf-check = { path = "../system/process/elf-check" }
 initramfs = { path = "../system/process/initramfs" }
@@ -51,6 +52,7 @@ qemu-test = []
 # Test cases for tools/test-serial.sh; select at most one.
 test-breakpoint = ["qemu-test"]
 test-panic = ["qemu-test"]
+test-framebuffer-panic = ["qemu-test"]
 test-page-fault = ["qemu-test"]
 test-double-fault = ["qemu-test"]
 test-bad-root = ["qemu-test"]

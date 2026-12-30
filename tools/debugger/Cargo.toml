@@ -1,0 +1,13 @@
+[package]
+name = "framebuffer-dump"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Decodes QEMU framebuffer dumps into Axiom text"
+
+[dependencies]
+boot-text = { path = "../../drivers/display/boot-text" }
+
+[lints]
+workspace = true

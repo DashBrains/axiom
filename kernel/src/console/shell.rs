@@ -162,7 +162,7 @@ fn reap_child(kernel: &mut Kernel) {
 
     kernel.child = None;
     if let Err(error) = process::close(child) {
-        console::write_fmt(format_args!("usermode: close failed: {error:?}\n"));
+        console::println!("usermode: close failed: {error:?}");
     }
 
     // The prompt was already printed when the command returned; report on a
@@ -311,11 +311,11 @@ fn start_boot_services() {
         }
 
         match process::services::start(service) {
-            Ok(_) => console::write_fmt(format_args!(
+            Ok(_) => console::write_boot_log(format_args!(
                 "Axiom: services: {} started\n",
                 service.program()
             )),
-            Err(error) => console::write_fmt(format_args!(
+            Err(error) => console::write_boot_log(format_args!(
                 "Axiom: services: {} not started ({error:?})\n",
                 service.program()
             )),

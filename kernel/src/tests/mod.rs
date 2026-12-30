@@ -208,6 +208,7 @@ fn low_byte(value: usize) -> u8 {
 
 const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-panic") as usize
+    + cfg!(feature = "test-framebuffer-panic") as usize
     + cfg!(feature = "test-page-fault") as usize
     + cfg!(feature = "test-double-fault") as usize
     + cfg!(feature = "test-bad-root") as usize
@@ -271,6 +272,8 @@ fn run_selected_case() {
         arch::testing::breakpoint();
         println!("test breakpoint: returned");
     }
+    #[cfg(feature = "test-framebuffer-panic")]
+    interrupt_framebuffer_writer();
     #[cfg(feature = "test-panic")]
     panic!("intentional test panic");
     #[cfg(feature = "test-page-fault")]
@@ -348,4 +351,20 @@ fn run_selected_case() {
         let too_big = alloc::vec![0u8; crate::memory::heap::HEAP_SIZE * 2];
         core::hint::black_box(&too_big);
     }
+}
+
+#[cfg(feature = "test-framebuffer-panic")]
+fn interrupt_framebuffer_writer() {
+    use core::fmt;
+
+    struct Fault;
+
+    impl fmt::Display for Fault {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("intentional framebuffer panic");
+        }
+    }
+
+    crate::console::boot_log!("test framebuffer: interrupted {}", Fault);
+    panic!("framebuffer write did not panic");
 }

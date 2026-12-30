@@ -23,7 +23,7 @@ use spin::Once;
 use vfs::{FileSystem, Location, NodeId, NodeKind, OpenOptions, Position};
 
 use crate::arch::paging::UserPage;
-use crate::console::println;
+use crate::console::boot_log;
 use crate::filesystem::{self, Namespace};
 use crate::memory::{self, UserMapping, to_usize};
 use crate::objects;
@@ -129,7 +129,7 @@ pub(crate) fn install(archive: &[u8], directory: &[u8]) -> Result<Installed, Ins
         let mut result = Ok(());
         for entry in archive.entries() {
             if let Err(error) = elf_check::validate(entry.data, &policy()) {
-                println!("initramfs: {} rejected: {error:?}", entry.name);
+                boot_log!("initramfs: {} rejected: {error:?}", entry.name);
                 installed.rejected += 1;
                 continue;
             }
@@ -164,15 +164,16 @@ fn create_file(fs: &mut Namespace, at: Location<'_>, data: &[u8]) -> Result<(), 
 /// malformed archive leaves the system running without programs.
 pub(crate) fn install_boot_programs() {
     let Some(archive) = ramdisk() else {
-        println!("Axiom: no initramfs; /bin is empty");
+        boot_log!("Axiom: no initramfs; /bin is empty");
         return;
     };
     match install(archive, b"bin") {
-        Ok(installed) => println!(
+        Ok(installed) => boot_log!(
             "Axiom: initramfs: {} programs in /bin ({} rejected)",
-            installed.programs, installed.rejected
+            installed.programs,
+            installed.rejected
         ),
-        Err(error) => println!("Axiom: initramfs rejected: {error:?}"),
+        Err(error) => boot_log!("Axiom: initramfs rejected: {error:?}"),
     }
 }
 

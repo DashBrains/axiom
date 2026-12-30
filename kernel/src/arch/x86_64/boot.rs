@@ -4,9 +4,12 @@ use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::info::{MemoryRegion as LoaderRegion, MemoryRegionKind as LoaderKind};
 use bootloader_api::{BootInfo, entry_point};
 
+use super::framebuffer::Framebuffer;
 use super::paging::KERNEL_MANAGED_START;
 use crate::boot::{self, BootData, MemoryRegion, MemoryRegionKind};
 use crate::memory;
+
+pub(super) const BOOT_MAPPING_START: u64 = 0xffff_8000_0000_0000;
 
 /// Asks the bootloader to map all physical memory, which the paging code uses
 /// to reach page tables (docs/invariants.md P1), and to place every mapping it
@@ -16,7 +19,7 @@ use crate::memory;
 static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
-    config.mappings.dynamic_range_start = Some(0xffff_8000_0000_0000);
+    config.mappings.dynamic_range_start = Some(BOOT_MAPPING_START);
     config.mappings.dynamic_range_end = Some(KERNEL_MANAGED_START - 1);
     config
 };
@@ -25,13 +28,16 @@ entry_point!(start, config = &BOOTLOADER_CONFIG);
 
 /// Hands the bootloader's data to the common boot sequence. The bootloader is
 /// trusted for the memory map, the physical-memory mapping it was configured
-/// to make, and the extent of the archive.
+/// to make, the extent of the archive, and the framebuffer's base address and
+/// mapped length.
 fn start(info: &'static mut BootInfo) -> ! {
+    let framebuffer = info.framebuffer.take().and_then(Framebuffer::from_loader);
     let info: &'static BootInfo = info;
     let data = BootData {
         regions: RegionMap(&info.memory_regions),
         physical_memory_offset: info.physical_memory_offset.into_option(),
         archive: boot_archive(info),
+        framebuffer,
     };
     boot::kernel_main(data)
 }

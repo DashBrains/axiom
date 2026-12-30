@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "drivers/display/boot-text",
     "drivers/network/virtio-net",
     "drivers/storage/virtio-blk",
     "drivers/virtio/core",
@@ -50,6 +51,7 @@ members = [
     "system/utilities/wcd",
     "system/utilities/write",
     "tools/boot-image",
+    "tools/debugger",
     "tools/mkdatadisk",
     "tools/mkfatdisk",
     "tools/mkinitramfs",

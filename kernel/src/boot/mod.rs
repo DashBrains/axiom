@@ -3,7 +3,7 @@
 //! `kernel_main` brings up each subsystem once, in dependency order, then
 //! hands the boot context to the test runner or the kernel shell.
 
-use crate::console::println;
+use crate::console::boot_log;
 use crate::process::{loader, usermode};
 use crate::{arch, console, devices, filesystem, memory, objects, scheduler};
 
@@ -40,10 +40,15 @@ pub(crate) struct BootData {
     pub physical_memory_offset: Option<u64>,
     /// The boot archive, mapped for the life of the kernel and never written.
     pub archive: Option<&'static [u8]>,
+    /// Validated display mapping, when supplied by the loader.
+    pub framebuffer: Option<arch::Framebuffer>,
 }
 
 /// The common kernel entry point, called once by the architecture.
-pub(crate) fn kernel_main(data: BootData) -> ! {
+pub(crate) fn kernel_main(mut data: BootData) -> ! {
+    if let Some(framebuffer) = data.framebuffer.take() {
+        console::framebuffer::init(framebuffer);
+    }
     console::init();
     arch::init();
     init_memory(&data);
@@ -95,11 +100,11 @@ fn install_boot_programs(archive: Option<&'static [u8]>) {
 }
 
 fn announce_boot() {
-    println!("{}", crate::BOOT_BANNER);
+    boot_log!("{}", crate::BOOT_BANNER);
 
     match memory::stats() {
-        Ok(stats) => println!("Axiom: memory {stats}"),
-        Err(error) => println!("Axiom: memory statistics unavailable: {error:?}"),
+        Ok(stats) => boot_log!("Axiom: memory {stats}"),
+        Err(error) => boot_log!("Axiom: memory statistics unavailable: {error:?}"),
     }
 }
 
@@ -112,19 +117,19 @@ fn start_timer_and_devices() {
     if devices::net::present()
         && let Err(error) = objects::register_net_device()
     {
-        println!("Axiom: net: no device object ({error:?})");
+        boot_log!("Axiom: net: no device object ({error:?})");
     }
 }
 
 fn mount_disk() {
     match filesystem::mount_disk() {
-        Ok((volume, mode)) => println!(
+        Ok((volume, mode)) => boot_log!(
             "Axiom: /disk: FAT32, {} clusters of {} bytes, {}",
             volume.clusters,
             volume.cluster_bytes(),
             filesystem::mode_name(mode)
         ),
-        Err(error) => println!("Axiom: /disk: not mounted ({error:?})"),
+        Err(error) => boot_log!("Axiom: /disk: not mounted ({error:?})"),
     }
 }
 

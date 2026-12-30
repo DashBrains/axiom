@@ -3,7 +3,8 @@
 [![CI](https://github.com/DashBrains/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DashBrains/axiom/actions/workflows/ci.yml)
 
 A small Rust operating-system prototype for x86-64 UEFI under QEMU with a
-serial console. The ARM64 canary boots Axiom's own UEFI loader on QEMU
+serial console. The x86-64 kernel mirrors boot diagnostics and panics to
+a supported UEFI framebuffer. The ARM64 canary boots Axiom's own UEFI loader on QEMU
 `virt` and exercises kernel entry, serial output, exceptions, and panic.
 The [architecture](docs/ARCHITECTURE.md) describes
 what runs today, and [status](docs/status.md) tracks releases and limitations.
@@ -69,6 +70,11 @@ axiom>
 | `devices` | PCI functions (address, vendor:device, class), the block and network devices' state, and MMIO/DMA page counts |
 | `sector <n>` | Read one sector of the data disk and show its first 16 bytes (read-only) |
 | `reboot` | Reset the machine; QEMU exits because it runs with `-no-reboot` |
+
+On a connected x86-64 display, boot diagnostics fill the upper rows and stop
+when those rows are full. A panic writes in the bottom four rows. The screen
+can show boot and panic messages without a serial device. Shell input and
+output use the serial console.
 
 Lines hold up to 128 characters; backspace and DEL edit, and arrow keys are
 ignored. Quit QEMU with `reboot`, or with `Ctrl-A` then `X`.
@@ -264,16 +270,19 @@ semihosting for the test exit, and writes logs to
 to watch a normal image print its banner and halt. Press Ctrl-A then X to
 quit QEMU.
 
-On x86-64, each case builds its own test-mode image (`target/axiom-uefi-debug-test*.img`),
-boots it with QEMU's `isa-debug-exit` device, and checks the serial log
-(`target/test-serial-CASE.log`) and QEMU's exit status. Every case runs
-with QEMU's clock pinned to 2024-02-29 12:00:00 UTC (`-rtc base=…`):
+The x86-64 serial cases build test-mode images
+(`target/axiom-uefi-debug-test*.img`) and check the serial log
+(`target/test-serial-CASE.log`) and QEMU's exit status. The framebuffer cases
+capture screen dumps through the monitor and check the decoded text.
+Every case pins QEMU's clock to 2024-02-29 12:00:00 UTC (`-rtc base=…`).
 
-| Case | Expected serial output | QEMU status |
+| Case | Expected output | QEMU status |
 |---|---|---|
 | `boot` | Exactly one `Axiom: booted` on both architectures | 33 (success) |
 | `breakpoint` | `EXCEPTION: BREAKPOINT at 0x…`, then `test breakpoint: returned`, on both architectures | 33 |
 | `panic` | `KERNEL PANIC at …: intentional test panic` on both architectures | 35 (failure exit) |
+| `framebuffer-panic` | A panic interrupts a boot write. The decoded VGA grid shows the partial boot line and the panic in the reserved area. | 0 (monitor quit) |
+| `framebuffer-boot` | With `-serial none`, the production image shows the boot banner, memory summary, and shell-service startup in the decoded VGA grid. | 0 (monitor quit) |
 | `page-fault` | `KERNEL PANIC at …: EXCEPTION: PAGE FAULT accessing 0xdeadbeef000, …` | 35 |
 | `double-fault` | `KERNEL PANIC at …: EXCEPTION: DOUBLE FAULT, …` (stack overflow) | 35 |
 | `bad-root` | `KERNEL PANIC at …: switch_root: 0x1001 is not a page-table frame (P7)` | 35 |
@@ -326,9 +335,10 @@ The userland case waits for the next `axiom> ` or `axiom$ ` prompt, as
 appropriate (`AXIOM_STEP_TIMEOUT`, default 30 s per step). All three check
 the full transcript.
 
-Every case also requires exactly one boot banner. A case fails on timeout
-(`AXIOM_TEST_TIMEOUT`, default 60 s per case), an unexpected status, or
-missing output; the script prints the serial log of each failed case.
+Every case also requires exactly one boot banner on its checked output.
+A case fails on timeout (`AXIOM_TEST_TIMEOUT`, default 60 s per case), an
+unexpected status, or missing output. The script prints the serial log of each
+failed case and includes the decoded grid for framebuffer cases.
 
 ## Checks
 
@@ -415,7 +425,7 @@ kernel/                     the kernel crate (built for x86_64-unknown-none by d
   src/syscall/              int 0x80 dispatch and user-memory validation
   src/ipc/                  channel endpoints: pairs, queued handles, waiter wakeups
   src/process/              processes, user layout, ring-0 stacks, program loading, boot services
-  src/console/              serial console, input ring, recovery shell
+  src/console/              serial console, input ring, boot and panic display, recovery shell
   src/filesystem/           the RAM root with the FAT32 volume mounted at /disk, and its sync points
   src/devices/              PCI scan, block and network device binding (MMIO, DMA, polling), the wall clock, RDRAND
   src/tests/                QEMU test cases (test images only)
@@ -431,6 +441,7 @@ system/device-manager/pci/  no_std bounded PCI enumeration, BAR decoding, capabi
 drivers/virtio/core/        no_std VirtIO 1.x transport and multi-chain split virtqueue (host-tested)
 drivers/storage/virtio-blk/ no_std VirtIO 1.x block driver core, tested against a simulated device
 drivers/network/virtio-net/ no_std VirtIO 1.x network driver core, tested against a simulated device
+drivers/display/boot-text/  no_std bounded ASCII text renderer for framebuffer diagnostics
 system/filesystem/fat32/    no_std FAT32 backend: validated reads, ordered writes, a structural check (host-tested)
 system/filesystem/vfs/      no_std VFS protocol, path normalization, bounded RAM file system (host-tested)
 system/networking/stack/    no_std Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, and DHCP and DNS clients for the network service (host-tested)
@@ -445,6 +456,7 @@ system/utilities/           ls, cat, write, edit, mkdir, rm, rmdir, stat, sync, 
 system/utilities/edit/core/ no_std editor logic: buffer, key decoder, screen, saving (host-tested)
 runtime/native/             no_std user runtime: entry, syscall wrappers, panic handler
 tools/boot-image/           host tool: kernel ELF + ramdisk -> UEFI disk image
+tools/debugger/             host tool: decode QEMU screen dumps into text
 tools/mkinitramfs/          host tool: packs elf-check-validated programs into the boot archive
 tools/mkfatdisk/            host tool: builds, lists, and checks the deterministic FAT32 data volume
 tools/netpeer/              host tool: the controlled peer for the network cases (ARP, ICMP, DHCP, DNS, TCP, HTTP, TLS, a router with one host behind it; test certificates in certs/)
