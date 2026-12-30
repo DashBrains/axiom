@@ -1,5 +1,78 @@
 # Axiom status
 
+## M41 delegated process control, step 1a
+
+Complete. The `abi` crate now has a `no_std`, allocation-free writer and parser for the start
+record of ADR 0063, with typed names for item kinds and handle roles and host tests. No kernel
+path, runtime path, or program calls it yet, and the ABI version does not change.
+
+`encoded_len` computes the exact block length from a handle count and an argument slice, so a
+creator can reserve space before handle values are known. `write` encodes handles and arguments
+into a caller-supplied buffer, fails if any write does not fit or leaves bytes behind, and zeroes
+the header prefix on any error so no stale or half-valid record can pass parsing. `block_length`
+validates a 16-byte header prefix so a runtime can learn the block length before slicing the full
+record. `StartRecord::parse` reads every multi-byte field from bytes without requiring alignment,
+checks every rule of the record including exact block length before returning a value, ignores
+bytes past the declared length, and accepts unknown item kinds and unknown handle roles.
+
+Changed files:
+
+- `protocols/kernel-abi/src/start.rs` is new and holds the constants, `Kind`, `Role`,
+  `HandleEntry`, `StartError`, `block_length`, `StartRecord` (`parse`, `kinds`, `handles`, `find`,
+  `arguments`), `encoded_len`, `write`, and 14 host tests.
+- `protocols/kernel-abi/src/lib.rs` exports `pub mod start;`.
+- `docs/adr/0063-delegated-process-control.md` marks the start record writer and parser built
+  without callers in its part table.
+
+Decisions:
+
+- A handle value of 0 is refused by both parser and writer, because 0 is never a valid handle and
+  absent handles are omitted. Handles stay 64 bits on the wire (`u64`), with `HandleEntry::as_handle`
+  returning `Option<Handle>` for 32-bit handles.
+- Roles 1 to 3 refuse any non-zero argument, and role 16 refuses places above 3. Unknown roles
+  accept any argument and may repeat.
+- A non-zero reserved word in the header is refused, and duplicate item kinds are refused for
+  unknown kinds as well as known ones.
+- Unknown item kinds require a count of at least 1 and a valid aligned non-overlapping range, and
+  may have byte length 0. The next item, if there is one, starts at a strictly higher offset.
+- The declared block length must equal the end of the last item, or 16 when there are no items.
+  The parser ignores bytes past the declared length and does not reject non-zero bytes in
+  alignment gaps between items. In the writer, header, item directory, and handle entries are all
+  multiples of 8 bytes (checked by compile-time assertions) and arguments come last, so there are
+  no gap bytes between items.
+- No `spawn`-specific wrapper sits in `abi`. `encoded_len` takes a handle count. In the next step
+  `spawn` will pass `&[]` for empty argument bytes and `&[args]` for others.
+- No dependency and no `unsafe` code were added.
+
+Checks on arm64 macOS:
+
+- `cargo test -p abi` passed 89 tests (14 new tests in `start`, covering a hand-written byte
+  fixture, a 4-grant `MAX_ARGS` record, exact block length in both directions, a case for each
+  refusal including non-adjacent duplicate kinds and roles, second-entry zero handles, second-string
+  unterminated arguments, and 0-item lengths below 16, a valid block cut at every length, every
+  field changed, unknown kinds and roles, zero bytes in arguments, empty and absent arguments, 32
+  and 33 items, 64 KiB and 64 KiB plus 8 bytes, offsets and counts near `u32::MAX`, unaligned
+  input, writer error invalidation, and a 25,000-round fixed-seed mutation loop checked against an
+  independent reference oracle).
+- `cargo clippy --workspace --all-targets -- -D warnings` passed.
+- `cargo clippy --lib --target runtime/targets/x86_64-axiom-user.json -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p abi -- -D warnings`
+  passed.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, and `git diff --check` passed.
+- 25 wrong changes (12 initial plus 13 covering non-adjacent duplicates, second-entry checks,
+  exact length, and writer failures) were tried one at a time in scratch copies of
+  `protocols/kernel-abi/src/`, and the `start` host tests caught every one.
+- No kernel image, user program, QEMU case, or Miri run was executed because nothing outside `abi`
+  changed.
+
+Limits:
+
+- Nothing in the kernel or runtime writes or parses a start record yet.
+- `StartRecord::find` scans the handles item linearly, which can hold up to 4,094 entries within
+  the 64 KiB limit.
+
+The next step, writing the start record from `spawn` and the kernel's own starts and parsing it in
+the runtime, has not started.
+
 ## M37 waits and clocks, step 5
 
 Complete. `object_wait(handle, conditions, deadline)` waits for conditions of one object and returns

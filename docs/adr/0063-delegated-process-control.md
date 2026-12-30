@@ -12,7 +12,7 @@ The end of a process becomes visible when its handles and its memory are gone.
 
 | Part | State |
 | --- | --- |
-| The calls below, names, the start record, the new order at the end of a process, `process_exit_info` | Decided here, not built |
+| The calls below, names, the start record, the new order at the end of a process, `process_exit_info` | Decided here; the start record writer and parser are built without callers, and the rest is not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
