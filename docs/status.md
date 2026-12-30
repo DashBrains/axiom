@@ -1,5 +1,57 @@
 # Axiom status
 
+## M42 exceptions and foreign execution, step 1
+
+Complete. The new library `kernel/fault-port/` holds the rules for stopped threads of ADR 0050: the
+states of a thread, the order at a fault port, the way outward, and the count of tickets. Nothing
+calls it yet, so no program sees a difference, and the interface version stays 1.11.
+
+The library knows threads, processes, and ports only as numbers, and the kernel finds the records. Each
+operation says what the kernel has to do in the same hold, for example that a thread now waits at a
+port, or that its process ends.
+
+Changed files:
+
+- `kernel/fault-port/` is the library with its host tests.
+- `Cargo.toml`, `Cargo.lock`, `tools/check-layout.sh`, and the source layout in the architecture have the
+  new directory.
+- ADR 0050 and the architecture say that the library exists and that nothing calls it.
+
+Decisions:
+
+- A ticket is a count with the place of its thread in the low bits. So the thread of a ticket is found
+  without a search. The kernel says how many bits a place has. With 10 bits, enough for 1,024 objects,
+  2^54 - 1 deliveries are possible until the system restarts. Tickets still rise, and none is used twice.
+- A process has a list of its threads that stand at a port, in the order in which they came. So the next
+  thread to move is found among the threads of one process, and not in the whole line of a port.
+- An operation that ends a process takes it and its threads off all lists itself. Ending a process again
+  changes nothing.
+- A call that the table of states calls impossible panics, as a broken rule of the kernel does in the
+  other libraries. A ticket from a program goes through a look first, which never panics for its value.
+- A native thread uses the levels that the kernel names, however many there are. A foreign one has only
+  the port that its process was created on. So jobs need no other form of the calls.
+- No dependency was added.
+
+Checks:
+
+- `cargo test -p fault-port` passed 34 tests. One has the table of states of ADR 0050 row by row. One
+  compares 32 random runs of about 1,000 operations each with a model that has no links.
+- 31 mistakes were put into the library one at a time, and each made at least one test fail.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, and Clippy for the library on
+  `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/check-layout.sh`, and
+  `git diff --check` passed.
+- No image was built and no QEMU case ran, because the kernel does not use the library.
+
+Limits:
+
+- The library trusts the kernel to call it under one lock and to name the open ports of a thread. Host
+  tests cannot show that the kernel does.
+- The record of a thread needs 40 bytes for the library, with the ticket. ADR 0050 estimated 24 without
+  it.
+
+Step 2, the entries and returns of the x86-64 kernel, has not started.
+
 ## M42 exceptions and foreign execution, design
 
 Complete. ADR 0050 now has all that is needed to build fault handlers in user space and processes whose

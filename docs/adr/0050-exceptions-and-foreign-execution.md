@@ -16,6 +16,7 @@ also fixes the exit record and the error `AuditUnavailable`.
 
 | Part | State |
 | --- | --- |
+| The library `kernel/fault-port/` with the states of stopped threads, the order at a port, the way outward, and the count of tickets | Built and tested on the host. Nothing calls it. |
 | Fault ports for threads and processes, reports, tickets, foreign processes, their memory, stop, the rules for the x86-64 entry | Decided here, not built. The [order of work](#order-of-work) has the steps. |
 | `process_exit_info` | Comes with [ADR 0063](0063-delegated-process-control.md). The record is below. |
 | Fault ports for jobs, causes 4 and 5, the policy for foreign execution. Guards on ports and bindings, `Revoked` | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)), and with revocation domains ([ADR 0049](0049-revocation-domains.md)) |
@@ -42,7 +43,7 @@ The decisions stay. These points were wrong or open, and the text below has the 
 | Term | Meaning |
 | --- | --- |
 | Fault port | A kernel object that hands out reports of stopped threads. Its kind has the number 22. |
-| Ticket | The number of one delivery of a report. It is a nonzero `u64` that is never used again until the system restarts. After the last number, every delivery fails with `OutOfMemory`. |
+| Ticket | The number of one delivery of a report. It is a nonzero `u64` that is never used again until the system restarts. The low 10 bits are the thread's slot in the object table, so the kernel finds the thread without a search, and the bits above count the deliveries. The count has 2^54 - 1 values. After the last one, every delivery fails with `OutOfMemory`. A program must not read anything from the bits. |
 | Serving process | The process that holds the receiver of a foreign process's port, such as the Linux service |
 | Request | The mark on a thread that `fault_stop` asked for a report |
 
