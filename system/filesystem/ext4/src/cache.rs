@@ -125,6 +125,15 @@ impl Cache {
         }
     }
 
+    /// Drops every copy of a block that the writer changed.
+    pub(crate) fn forget(&mut self, physical: u64) {
+        for slot in &mut self.slots {
+            if slot.is_some_and(|record| record.key.physical == physical) {
+                *slot = None;
+            }
+        }
+    }
+
     pub(crate) fn bytes(&self, slot: Slot, size: usize) -> Result<&[u8], Error> {
         let start = slot.index * SLOT_BYTES;
         self.bytes.get(start..start + size).ok_or(Error::Device)

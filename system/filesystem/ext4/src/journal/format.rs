@@ -2,15 +2,16 @@
 
 use crate::checksum::crc32c;
 use crate::disk_bytes::Bytes;
+use crate::mistake::{Mistake, planted};
 use crate::superblock::Superblock;
 
 use super::Refusal;
 
 pub(super) const MAGIC: u32 = 0xc03b_3998;
-const OWNER: u32 = 0x4158_494f;
+pub(super) const OWNER: u32 = 0x4158_494f;
 const REVOKE: u32 = 0x1;
-const WIDE: u32 = 0x2;
-const CSUM_V3: u32 = 0x10;
+pub(super) const WIDE: u32 = 0x2;
+pub(super) const CSUM_V3: u32 = 0x10;
 const MIN_LOG_LENGTH: u32 = 1024;
 
 pub(super) const DESCRIPTOR: u32 = 1;
@@ -85,7 +86,7 @@ impl Header {
             None
         };
 
-        let owned = mark_matches(block, sb).ok_or(Refusal::Header)?;
+        let owned = mark_matches(block, &MountIdentity::of(sb)).ok_or(Refusal::Header)?;
         if owned && (start > 1 || seed.is_none()) {
             return Err(Refusal::Header);
         }
@@ -101,17 +102,46 @@ impl Header {
     }
 }
 
-fn mark_matches(header: &[u8], sb: &Superblock<'_>) -> Option<bool> {
-    let journal_prefix = header.get(..0xf8)?;
-    let mount = sb.0.get(0x2c..0x36)?;
-    let last_check = sb.0.get(0x40..0x44)?;
-    let checksum = crc32c(u32::MAX, [journal_prefix, mount, last_check]);
+/// The superblock fields that every other system changes when it uses the
+/// volume: mount time, write time, mount count, and time of the last check.
+pub(crate) struct MountIdentity {
+    mounts: [u8; 10],
+    last_check: [u8; 4],
+}
+
+impl MountIdentity {
+    pub(crate) fn of(sb: &Superblock<'_>) -> Self {
+        Self {
+            mounts: sb.array::<0x2c, 10>(),
+            last_check: sb.array::<0x40, 4>(),
+        }
+    }
+}
+
+fn mark_matches(header: &[u8], identity: &MountIdentity) -> Option<bool> {
+    let checksum = mark_checksum(header, identity)?;
 
     Some(be32(header, 0xf4) == Some(OWNER) && be32(header, 0xf8) == Some(checksum))
 }
 
+/// The second half of the mark. It covers the first half too.
+pub(super) fn mark_checksum(header: &[u8], identity: &MountIdentity) -> Option<u32> {
+    if planted(Mistake::WeakMark) {
+        return Some(crc32c(
+            u32::MAX,
+            [header.get(0x18..0x20)?, header.get(0x30..0x40)?],
+        ));
+    }
+    let journal_prefix = header.get(..0xf8)?;
+
+    Some(crc32c(
+        u32::MAX,
+        [journal_prefix, &identity.mounts, &identity.last_check],
+    ))
+}
+
 pub(super) fn has_commit_word(block: &[u8]) -> bool {
-    be32(block, 0x2c) == Some(OWNER)
+    be32(block, 0x2c) == Some(OWNER) || planted(Mistake::NoCommitWord)
 }
 
 #[derive(Clone, Copy)]

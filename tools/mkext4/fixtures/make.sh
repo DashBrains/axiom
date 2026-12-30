@@ -196,6 +196,44 @@ fix_commit_time() {
     ' "$1" "$E2FSPROGS_FAKE_TIME"
 }
 
+# Small groups in flexible groups of 4. The journal takes 1024 blocks.
+crash() {
+    local size="$1" group="$2" form name features
+    for form in list file; do
+        name="crash-$form-$((size / 1024))k"
+        features='^resize_inode'
+        if [[ "$form" == file ]]; then
+            features='metadata_csum_seed,orphan_file'
+        fi
+        format_volume "$name" 8 "$size" -I 256 -g "$group" -G 4 -N 1024 -O "$features"
+        {
+            echo 'mkdir /tree'
+            echo 'mkdir /tree/below'
+            echo 'write message /tree/message'
+            echo 'ln /tree/message /tree/below/linked'
+            echo 'sif /tree/message links_count 2'
+            echo 'ea_set /tree/message user.small value'
+            echo 'ea_set -f payload /tree/message user.block'
+            echo 'write empty /empty'
+            echo "symlink /short $(printf 'x%.0s' {1..59})"
+            echo "symlink /long $(printf 'x%.0s' {1..60})"
+            echo 'mknod char c 42 7'
+            echo 'write message /fragmented'
+            for index in 2 4 6 8 10 12; do
+                echo "fallocate /fragmented $index $index"
+            done
+            echo "sif /fragmented size $((size * 13))"
+            echo 'write message /listed'
+            echo 'ea_set -r -f acl /listed system.posix_acl_access'
+            echo 'write message /fixed'
+            echo 'sif /fixed flags 0x80010'
+            echo 'write message /append'
+            echo 'sif /append flags 0x80020'
+        } >crash.commands
+        write_commands "$name.img" crash.commands
+    done
+}
+
 superblocks() {
     local name extra
     for name in bigalloc meta_bg mmp ea_inode large_dir inline_data encrypt casefold; do
@@ -235,6 +273,8 @@ done
 odd
 dirty
 foreign_journal
+crash 1024 1024
+crash 4096 256
 superblocks
 
 : >/output/size.index

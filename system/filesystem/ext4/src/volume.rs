@@ -13,7 +13,7 @@ use crate::{
 };
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
-const ROOT: InodeNumber = InodeNumber(2);
+pub(crate) const ROOT: InodeNumber = InodeNumber(2);
 
 /// Byte-addressed access to an ext4 volume. The adapter owns request deadlines.
 pub trait BlockRead {
@@ -99,15 +99,10 @@ impl<D: BlockRead> Volume<D> {
             Health::NotClean => return Err(MountError::NotClean),
         }
 
-        let mount = NEXT_MOUNT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| MountError::OutOfMemory)?;
         let mut volume = Self {
             device,
             sb,
-            mount,
+            mount: next_mount()?,
             cache: Cache::new(bytes),
         };
         let root = volume.root().map_err(root_error)?;
@@ -304,6 +299,15 @@ impl<D: BlockRead> Volume<D> {
 
         Ok(())
     }
+}
+
+/// A number that no earlier mount has.
+pub(crate) fn next_mount() -> Result<u64, MountError> {
+    NEXT_MOUNT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .map_err(|_| MountError::OutOfMemory)
 }
 
 fn root_error(error: Error) -> MountError {

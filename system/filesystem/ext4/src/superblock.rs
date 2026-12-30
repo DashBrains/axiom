@@ -10,7 +10,7 @@ use crate::{FeatureWords, Health, MountError, SuperblockField, Unsupported, Volu
 
 pub(crate) const FIRST_READ_BYTES: usize = 4096;
 const SUPERBLOCK_OFFSET: usize = 1024;
-const SUPERBLOCK_BYTES: usize = 1024;
+pub(crate) const SUPERBLOCK_BYTES: usize = 1024;
 
 // The fixed-size record makes every literal field range an in-bounds access.
 pub(crate) struct Superblock<'a>(pub(crate) &'a [u8; SUPERBLOCK_BYTES]);
@@ -186,7 +186,7 @@ impl<'a> Superblock<'a> {
         u32::from_le_bytes(self.array::<OFFSET, 4>())
     }
 
-    fn array<const OFFSET: usize, const N: usize>(&self) -> [u8; N] {
+    pub(crate) fn array<const OFFSET: usize, const N: usize>(&self) -> [u8; N] {
         const { assert!(OFFSET <= SUPERBLOCK_BYTES && N <= SUPERBLOCK_BYTES - OFFSET) };
         core::array::from_fn(|index| {
             #[expect(

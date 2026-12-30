@@ -12,7 +12,8 @@ place can be newer.
 
 | Part | State |
 | --- | --- |
-| Journal, recovery of Axiom's own work, allocation, files, directories, links, orphans, crash tests | Decided here. The check and the scan of the journal are built, everything that writes is not. |
+| Journal, recovery of Axiom's own work, crash tests, mode, owner, and times | Decided here and built, for volumes without orphans. No program can use it yet. |
+| Allocation, files, directories, links, orphans | Decided here, not built |
 | Recovery of what another system left unfinished, writing attributes and access lists, `fallocate` | Later |
 
 [ADR 0036](0036-file-authority-and-storage.md) asked for the durability contract. This record builds on
@@ -96,7 +97,7 @@ Other conditions:
 - At most 64 groups in a flexible group, and bitmaps and inode tables inside their own, as `mke2fs`
   makes them (tested).
 - The journal is in inode 8, with superblock version 2, block size `bs`, no holes or unwritten blocks,
-  and at most 64 extents.
+  at most 64 extents, and at most 60 blocks in their tree.
 - `s_first` is 1. `s_maxlen` is at least 1,024 and at most the length of inode 8.
 - Journal features: compatible 0, read-only compatible 0, incompatible only `0x1` `REVOKE`, `0x2`
   `64BIT`, `0x10` `CSUM_V3`. With `CSUM_V3`, checksum type 4 and a right checksum. Without it, as in a
@@ -295,9 +296,12 @@ A commit writes descriptors and images to the log, flushes, writes the commit bl
 data went to its home before that. The first flush is needed. Without the images of a commit block,
 `e2fsck` replays a part and exits with 1 (tested).
 
+A commit without changed blocks writes nothing. Axiom's recovery refuses a commit block without images.
+Other systems were not tested with one.
+
 A checkpoint commits, writes all changed blocks to their homes, flushes, writes the header with a new
 UUID, start 1, and the number after the last transaction, and flushes. A commit that leaves fewer than
-132 free log blocks is followed by a checkpoint.
+132 free log blocks is followed by a checkpoint, except at an unmount, which empties the log anyway.
 
 A replay must not write an old metadata image over a block that now holds file data. The format has
 revoke records for this. [J] Axiom writes none. Instead, a freed block that has an image in the log is
@@ -313,10 +317,10 @@ place of the inode table. So a torn write cannot hide the log.
 | --- | --- |
 | 1. Check the journal | The conditions above, and the mark. Inode 8 has a right checksum. Its extents lie inside the volume, outside fixed metadata, and do not overlap. The first 15 words of `s_jnl_blocks` equal its extent root. |
 | 2. Scan | From block 1 with number S, never round the end, up to the first block without the magic, the number, or a right descriptor or commit checksum. Only transactions with a commit block count. One without Axiom's word is `NeedsRecovery`. A descriptor that runs past the log or has malformed tags without a verified Axiom commit also gives `NeedsRecovery`. A revoke record with a right checksum is `Corrupted`. |
-| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, and the blocks of the orphan file are checked **as they will be after the replay**. The group descriptor must still show inode 8 in its initialized, used part. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
+| 3. Check the content | Every tag checksum matches. Every target is inside the volume and outside the journal. No image changes inode 8, its extent blocks, the table address in its group's descriptor, or the superblock's geometry, UUID, or journal fields. Descriptors, the superblock, the blocks of the orphan file, and the root directory are checked **as they will be after the replay**. Clear flags with an entry in the orphan file are `Corrupted`. The memory for the mount is allocated. The group descriptor must still show inode 8 in its initialized, used part. Else `Corrupted`, or `HasErrors` for state bit `0x2`. Nothing has been written yet. |
 | 4. Write | The last image of each block, with the magic put back where it was escaped. Flush. |
 | 5. Empty the log | Header with a new UUID, start 1, and a number two above the last transaction, or one above S if there was none. Flush. |
-| 6. Totals | Blocks read before step 4 leave the cache. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |
+| 6. Totals | Blocks read before step 4 came from the images, so the cache stays valid. The free counts are added up as in a clean mount. If the superblock differs, a transaction corrects it and is committed. |
 | 7. Cleanup | Ordinary transactions finish the orphans. Then it is `Ready`. |
 
 Step 3 looks through the images, because a cut during a checkpoint can tear an orphan block at home
@@ -619,14 +623,15 @@ The reader changes in four places. Its read-only mount behaves as before.
 
 Memory is allocated once. At 4 KiB blocks it is 1,224 KiB for 256 changed blocks, 48 for the running
 operation, and 2 for the log and zeros, 68 KiB for the reader, and less than 96 KiB for ranges, orphans,
-scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for 1 TiB.
+scans, and indexes. The numbers per group take 8 bytes each, 64 KiB for 1 TiB. A mount also holds the
+images of the log, at most 1 MiB, until they are in the memory for changed blocks.
 
 | Work in one call | Limit |
 | --- | --- |
 | Metadata visits | 192. An allocation needs at most 6, for the descriptor, the bitmap, and 4 descriptor blocks of its flexible group. 256 for dropping an index. Scans keep the reader's 64. |
 | File data in `write` | One run of at most 64 blocks |
 | A commit, and a checkpoint, that the call needs | 132 block writes and 2 flushes, and 257 with 2 more |
-| `Opening::step` | 64 log blocks, 64 descriptor blocks, or one step of an orphan |
+| `Opening::step` | 64 blocks of the log, of the orphan file, of its extent tree, or of descriptors, or one step of an orphan |
 
 These are first choices and not measured. A small sync costs 2 flushes, a clean mount 6, and an unmount
 at most 7.
@@ -698,6 +703,8 @@ the version.
 A raw image with a torn superblock goes to `e2fsck` after Axiom's recovery. `e2fsck -fy` may exit with 1
 only with text from a short list of exact lines: for volumes with `orphan_file`, and for the directed
 first descriptor with an old commit block. Its line is `Journal checksum error found in <device>`.
+For a commit block torn across sectors, `e2fsck` prints `Journal transaction <number> was corrupt, replay
+was aborted.` and exits with 0. The files are right, because `sync` had not returned.
 
 **Mistakes that must fail**, each a switch in the test build:
 

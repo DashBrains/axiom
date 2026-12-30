@@ -95,7 +95,7 @@ pub struct Inode {
     pub(crate) seed: Option<InodeSeed>,
     pub(crate) blocks: u64,
     pub(crate) block_unit: u32,
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
