@@ -211,37 +211,42 @@ fn ends_full(c: &mut Checks, mut p: Proxy, (root, copies): (Handle, Vec<Handle>)
             (true, true, true, true),
         );
 
-    // The other program waits at the last of them.
+    // A second thread of the other program waits at the last of them.
     let last = *moved.last().expect("an end");
-    other.post(
+    let mut waiting = other.sibling();
+    waiting.post(
         syscall::OBJECT_WAIT,
         wait_args(last, Conditions::CLOSED, FOREVER),
     );
-    let waits = turns_until(|| matches!(scheduler::state(other.slot()), ThreadState::Blocked(_)));
+    let waits = turns_until(|| matches!(scheduler::state(waiting.slot), ThreadState::Blocked(_)));
     p.post(syscall::EXIT, [7, 0, 0, 0, 0]);
     let has_left = turns_until(|| has_stopped(p.slot()));
 
-    // The reaper takes the thread off the process, and programs run before its next
-    // step. All ends have lost their rights by then, and no handle is closed.
+    // The reaper takes the thread off the process, and the rights of all ends away in
+    // its next step. It has not closed a handle or woken a thread then.
     let before = live_objects();
     reaper::run_one_step();
-    let is_woken = turns_until(|| other.is_done());
-    c.check("its exit wakes the thread that waits at the last end")
-        .equals(
-            (waits, has_left, is_woken, other.finish()),
-            (true, true, true, holds(Conditions::CLOSED)),
-        );
+    reaper::run_one_step();
     let mut is_closed = |end: &Handle| {
         let args = wait_args(*end, Conditions::CLOSED, 0);
         other.post(syscall::OBJECT_WAIT, args);
         turns_until(|| other.is_done()) && other.finish() == holds(Conditions::CLOSED)
     };
-    c.check("and every end is closed at the same time")
-        .equals(moved.iter().all(&mut is_closed), true);
+    c.check("its exit closes every end at the same time")
+        .equals(
+            (waits, has_left, moved.iter().all(&mut is_closed)),
+            (true, true, true),
+        );
     c.check("while only the thread is gone")
-        .equals(live_objects(), before - 1);
+        .equals((live_objects(), waiting.is_done()), (before - 1, false));
     c.check("then the process is settled")
         .equals(p.end(), UserReturn::Exited(7));
+    let is_woken = turns_until(|| waiting.is_done());
+    c.check("and the thread that waits at the last end is awake")
+        .equals(
+            (is_woken, waiting.finish()),
+            (true, holds(Conditions::CLOSED)),
+        );
 }
 
 fn objects(c: &mut Checks) {

@@ -841,7 +841,8 @@ pub fn spawn(file: Handle, grants: &[Grant], args: &[u8]) -> Result<Handle, Axio
     handle_from(process)
 }
 
-/// Blocks until the process ends; returns how it ended.
+/// Blocks until the process has ended and its handles and memory are gone;
+/// returns how it ended.
 ///
 /// # Errors
 ///

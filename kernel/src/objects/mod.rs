@@ -8,8 +8,8 @@
 //! - **Destruction:** releasing the last reference destroys the object. That
 //!   work (freeing an address space's page tables, a memory object's frames, a
 //!   file or directory's node pin, a channel endpoint's queued handles) runs
-//!   after the `OBJECTS` lock is dropped (O3). A process has two owners, its
-//!   handles and its live threads, and [`reaper`] destroys it. The last handle
+//!   after the `OBJECTS` lock is dropped (O3). A process belongs to its handles
+//!   and its live threads, and [`reaper`] takes it apart once it has ended. The last handle
 //!   to a device that is being reset leaves its reference to the reset
 //!   ([`device`]).
 //! - **Context:** everything here runs in task or syscall context, never from
@@ -360,11 +360,10 @@ pub(crate) struct MemoryObject {
 
 /// A user process: its own handle table, and one reference each to its address
 /// space and to its created and live threads. Each live thread holds a
-/// reference to it in turn, until the process has ended and the thread has
-/// stopped.
+/// reference to it in turn, until the thread has stopped.
 pub(crate) struct Process {
     pub handles: ProcessHandles,
-    /// `None` once the teardown has released it.
+    /// `None` once the teardown has released it. No thread is left then.
     pub address_space: Option<ObjectId>,
     pub threads: [Option<ObjectId>; PROCESS_THREADS],
     pub state: ProcessState,
@@ -372,14 +371,26 @@ pub(crate) struct Process {
     /// the rights it can name.
     pub version: Version,
     pub label: u64,
-    /// Threads that wait for its end, or until it is gone.
+    /// Threads that wait until it is settled, or until it is gone.
     pub waiters: ThreadSet,
     /// One of its threads has waited in a console `read`, and it still has a
     /// handle to read the console with.
     pub reads_console: bool,
-    /// A `wait` has reported its end.
-    pub end_reported: bool,
     pub teardown: reaper::Teardown,
+}
+
+impl Process {
+    /// Gives up the claim to the console input if no handle can read it any more.
+    pub(crate) fn update_console_claim(&mut self) {
+        self.reads_console &= has_console_reader(&self.handles);
+    }
+}
+
+/// Whether one of `handles` can read the console.
+pub(crate) fn has_console_reader(handles: &ProcessHandles) -> bool {
+    handles.iter().any(|(access, _)| {
+        access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +401,7 @@ pub(crate) enum ProcessState {
     Running,
     /// Its program ended it. Threads can still be on their way to a stop.
     Finished(UserReturn),
-    /// Its last handle went while it was alive.
+    /// Its last handle went before it had ended.
     Killed,
 }
 
@@ -751,18 +762,24 @@ impl Released {
     };
 
     /// Destroys the object and the messages, and what only they kept alive.
-    /// Returns the process that lost its last handle, if there is one. The
-    /// reaper destroys it.
+    /// Returns the process that lost its last handle here and is not gone yet, if
+    /// there is one. The reaper destroys it.
     pub(crate) fn finish(self) -> Option<ObjectId> {
-        let Self {
-            object,
-            queue,
-            process,
-        } = self;
-        if object.is_some() || queue.is_some() {
-            release_all(object, queue);
-        }
+        let process = self.process;
+        self.destroy(None);
         process
+    }
+
+    /// The same for a step in the teardown of the process `ending`. A process whose
+    /// last handle was in the messages is linked to it.
+    fn finish_for(self, ending: ObjectId) {
+        self.destroy(Some(ending));
+    }
+
+    fn destroy(self, ending: Option<ObjectId>) {
+        if self.object.is_some() || self.queue.is_some() {
+            release_all((self.object, self.queue), ending);
+        }
     }
 }
 
@@ -811,7 +828,7 @@ fn release_object(arena: &mut ObjectArena, id: ObjectId, queue: Option<NativeQue
 /// left the channel graph and still own their rights until released here.
 pub(crate) fn release_queue(queue: NativeQueue) {
     if !queue.is_empty() {
-        release_all(None, Some(queue));
+        release_all((None, Some(queue)), None);
     }
 }
 
@@ -829,17 +846,19 @@ pub(crate) fn release_handle(reference: HandleRef) -> Option<ObjectId> {
     with_objects(|arena, _| release_in(arena, reference, None)).finish()
 }
 
-/// Destroys `object` and `queue`, and all that they kept alive. Destruction
-/// runs outside `OBJECTS` (O3) and never gives up the CPU.
+/// Destroys an object and a queue, and all that they kept alive. Destruction
+/// runs outside `OBJECTS` (O3) and never gives up the CPU. `ending` is the process
+/// whose teardown this is, if it is one.
 #[inline(never)]
-fn release_all(object: Option<Object>, queue: Option<NativeQueue>) {
+fn release_all((object, queue): (Option<Object>, Option<NativeQueue>), ending: Option<ObjectId>) {
     let mut pending = ReleaseList::new();
     pending.add(object, queue);
 
     while let Some(reference) = pending.pop() {
-        // Only a table holds handles to processes, so none is in here.
+        // A process that loses its last handle here adds nothing to the list. The
+        // reaper gets it.
         let Released { object, queue, .. } =
-            with_objects(|arena, _| release_in(arena, reference, None));
+            with_objects(|arena, _| release_in(arena, reference, ending));
         pending.add(object, queue);
     }
 }

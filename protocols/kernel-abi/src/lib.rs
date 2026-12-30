@@ -458,9 +458,9 @@ pub mod syscall {
     /// this ABI that the kernel does not serve (see [`crate::version`]).
     pub const SPAWN: u64 = 17;
     /// `wait(process, pointer)`: blocks until the process has exited or
-    /// faulted (the handle needs `READ`), then writes a
-    /// [`crate::process::ExitStatus`] record to user memory. Waiting again
-    /// returns the same status.
+    /// faulted and its handles and memory are gone (the handle needs `READ`),
+    /// then writes a [`crate::process::ExitStatus`] record to user memory.
+    /// Waiting again returns the same status.
     pub const WAIT: u64 = 18;
     /// `sync(handle)`: makes every completed change on every mounted
     /// volume durable and marks it cleanly unmounted until its next change.

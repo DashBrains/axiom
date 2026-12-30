@@ -47,6 +47,7 @@ mod checks;
 #[cfg(feature = "test-clock")]
 mod clock;
 #[cfg(any(
+    feature = "test-delegate-end",
     feature = "test-futex",
     feature = "test-ipc",
     feature = "test-services",
@@ -67,6 +68,8 @@ mod clock;
     feature = "test-user-copy"
 ))]
 mod deadlines;
+#[cfg(feature = "test-delegate-end")]
+mod delegate_end;
 #[cfg(feature = "test-device-reset")]
 mod device_reset;
 #[cfg(any(feature = "test-udev-reset", feature = "test-udev-negative"))]
@@ -131,6 +134,7 @@ mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(any(
+    feature = "test-delegate-end",
     feature = "test-limits",
     feature = "test-futex",
     feature = "test-ipc",
@@ -170,6 +174,12 @@ mod netclient;
 mod netd;
 #[cfg(feature = "test-process")]
 mod process;
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-stop"
+))]
+mod processes;
 #[cfg(any(
     feature = "test-abi-version",
     feature = "test-fs",
@@ -224,6 +234,8 @@ mod spawn;
 mod stop;
 #[cfg(feature = "test-stop")]
 mod stop_calls;
+#[cfg(feature = "test-stop")]
+mod stop_ends;
 #[cfg(feature = "test-tcp")]
 mod tcp;
 #[cfg(feature = "test-thread-program")]
@@ -412,6 +424,7 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-msg-negative") as usize
     + cfg!(feature = "test-stop") as usize
     + cfg!(feature = "test-last-close") as usize
+    + cfg!(feature = "test-delegate-end") as usize
     + cfg!(feature = "test-limits") as usize
     + cfg!(feature = "test-fault-wait") as usize
     + cfg!(feature = "test-msg-call") as usize
@@ -551,6 +564,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     stop::run();
     #[cfg(feature = "test-last-close")]
     last_close::run();
+    #[cfg(feature = "test-delegate-end")]
+    delegate_end::run();
     #[cfg(feature = "test-limits")]
     limits::run();
     #[cfg(feature = "test-fault-wait")]

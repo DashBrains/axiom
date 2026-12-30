@@ -107,6 +107,7 @@ readonly x86_session_table=(
     'msg-negative|self|batch|-|fat|-|message validation, resource limits, and cycle rules'
     'stop|self|batch|peer|fat|-|a thread stops from every wait and from the middle of a change, and leaves nothing'
     'last-close|self|batch|-|fat|-|the close of the last handle returns when the process and all that went with it are gone'
+    'delegate-end|self|batch|-|fat|-|an ended process gives back all it has, one step in each turn, and is settled last'
     'limits|self|batch|-|fat|-|programs use 256 handles each and all 1,024 objects, and the heap has no room for a process'
     'fault-wait|self|batch|-|fat|-|a program that touches an unfinished change waits, or faults at once'
     'threads|self|batch|-|fat|-|several threads in one program start, end, wait, and work beside each other'
@@ -1288,7 +1289,7 @@ check_case() {
             expect_lines '^sched: two spinners charged [1-9][0-9]* and [1-9][0-9]* ticks, each progressed while the other was runnable, both finished$' 1
             expect_lines '^sched: sleeper switched in [1-3] times over [0-9]+ ticks beside a spinner$' 1
             expect_lines '^sched: killing a blocked thread releases everything$' 1
-            expect_lines '^sched: a console reader keeps the input between reads, until it is reaped$' 1
+            expect_lines '^sched: a console reader keeps the input between reads, until it ends$' 1
             expect_lines '^sched: read rejects bad handles, rights, and buffers before blocking$' 1
             expect_lines '^sched: SSE and x87 programs finish; AVX, xgetbv, and rdfsbase raise a contained #UD$' 1
             expect_lines '^test sched: ok, counts at baseline after every step$' 1
@@ -1460,11 +1461,12 @@ check_case() {
             expect_lines "^test $session: $message_checks checks passed$" 1
             expect_lines 'KERNEL PANIC' 0
             ;;
-        stop | last-close | limits | fault-wait | threads | threads-negative | thread-program | tls | futex)
+        stop | last-close | delegate-end | limits | fault-wait | threads | threads-negative | thread-program | tls | futex)
             local stop_checks=0
             case "$session" in
-                stop) stop_checks=121 ;;
+                stop) stop_checks=135 ;;
                 last-close) stop_checks=22 ;;
+                delegate-end) stop_checks=52 ;;
                 limits) stop_checks=33 ;;
                 fault-wait) stop_checks=31 ;;
                 threads) stop_checks=159 ;;

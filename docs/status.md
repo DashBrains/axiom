@@ -1,5 +1,95 @@
 # Axiom status
 
+## M41 delegated process control, step 2
+
+Complete. A process gives back its handles and its memory as soon as its last thread has stopped, also
+if a handle to it exists. `wait` and `object_wait` return after that. Before, they returned when the
+last thread had stopped, and the handles and the memory stayed until the last handle to the process
+was closed. What stays now is the record with the exit. It goes with the last handle, when every
+process that this one dropped is gone too. No call was added.
+
+The end has one order. One hold takes the rights of the process from all its channel ends and wakes
+nobody. Then each step tells those who watch one end and closes its handle. Then the other handles
+close one after another, and then the address space goes. The ended processes get one step each in
+turn. The claim to the console goes with the last console handle that can read.
+
+Changed files:
+
+- `kernel/src/objects/reaper.rs` keeps for each process how far its end is, and gives the processes
+  their steps. `kernel/src/objects/mod.rs`, `kernel/src/ipc/mod.rs`, and `kernel/src/process/mod.rs`
+  have the parts that a step needs, and one definition of settled.
+- `kernel/src/syscall/process.rs` waits for that. `kernel/handle-table/` loses a function that nothing
+  uses any more.
+- `kernel/src/tests/delegate_end.rs` and `stop_ends.rs` are new. `processes.rs` there has the helpers
+  that they share with `last_close.rs`. `stop.rs`, `limits.rs`, `threads.rs`, `sched.rs`,
+  `user_copy.rs`, `job_program.rs`, `hooks.rs`, and `proxy.rs` follow the new order.
+- `tests/kernel/archived/family-1.0` is a program of ABI version 1.0, with its source beside it.
+  `tools/build-image.sh` packs it for `delegate-end`, and `tools/test-serial.sh` has the case.
+- `protocols/kernel-abi/` and `runtime/native/` say in their documentation when a process has settled.
+- ADR 0044, ADR 0059, ADR 0060, ADR 0061, ADR 0062, ADR 0063, the invariants, the architecture, the
+  design, the development guide, and the README follow the change.
+
+Decisions:
+
+- The ABI version stays 1.11. No call, record, number, or error has changed. Settled now means what
+  ADR 0061 already said, and `wait` gives the same result later. ADR 0063 names two changes for
+  programs of version 1.0, which has no minor version that could rise. If a program keeps the handle
+  to an ended child, the children of that child end with it, and the peers of its old channels see
+  `PeerClosed`. Both happened only with the close of the handle before.
+- The place in the walk is in the process and not in one shared cursor, so two processes that end
+  together do not disturb each other. The record of a process has 264 bytes instead of 248.
+- No step is skipped for a process that never ran. Its channel peers see its end in the same way.
+- A process whose last handle was in a queue that a teardown discards is linked to the ended process,
+  as one from its handle table is. No program can send such a handle yet.
+- `family-1.0` was built from the sources of version 0.7.0, because no release has a program that
+  closes a running child. The same command gives the bytes of the released `hello-1.0`.
+- No dependency was added.
+
+Measurements:
+
+- The release kernel has 988,000 bytes. It had 988,712 before.
+- The deepest measured step of the reaper took 5,208 bytes of kernel stack in debug, as before.
+
+Changed expectations:
+
+- `stop` has 135 checks (121 before). The new case `delegate-end` has 52.
+- `limits` closes the 200 channel ends of an ended program one after another. After the first two steps
+  of the reaper all of them are closed for their peers, and nobody has been woken yet.
+- `threads` takes a kernel handle to each thread before the end of the process, because the handle
+  table is gone when `wait` returns.
+- `sched` checks that the claim to the console holds while the stopped thread has not been cleaned up,
+  and is gone with the end. Before, it went with `wait`.
+- `user-copy`, `shm-negative`, and the programs of `mem-program`, `thread-program`, `tls`, and `futex`
+  looked at the table of an ended process, or closed its handle to end a channel. They no longer do.
+
+Checks on arm64 macOS with QEMU 11.1.2 and bash 3.2.57:
+
+- `cargo test -p handle-table -p abi` passed 106 tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed, also with `kernel/lint-all-cases`
+  and all kernel test features together. Clippy passed for the kernel with each of 11 test features
+  alone, for the programs on their own target, and for the ARM64 kernel.
+- `cargo fmt --all --check`, `tools/check-layout.sh`, `shellcheck tools/*.sh`, `git diff --check`,
+  `tools/build-image.sh --release`, `tools/check-vector-use.sh` on the release kernel, and
+  `tools/check-programs.sh` passed.
+- These cases passed in debug: `delegate-end`, `last-close`, `stop`, `process`, `spawn`, `threads`,
+  `threads-negative`, `limits`, `fault-wait`, `msg`, `msg-call`, `shm`, `shm-negative`, `services`,
+  `netd`, `shell`, `fat-write`, `udev-reset`, `abi-version`, `sched`, `user-copy`, `mem-program`,
+  `thread-program`, `tls`, and `futex`. `delegate-end`, `stop`, and `last-close` passed in release.
+- 27 mistakes, each made alone in a copy, all failed a case. Among them are a process that settles
+  before its memory is gone, a list that is worked off in order, a cursor that two processes share, a
+  first hold that wakes, and a record that is freed while another process waits for it.
+- The full suites are left to the hosted CI.
+
+Limits:
+
+- The first hold of an end still looks at up to 256 handles, and settling wakes all who wait for the
+  process in one hold.
+- A change of a mapping that has begun is still finished when its process ends. The address space
+  goes with the process, because nothing else can name it yet.
+- No program can build a process from parts, end one with a call, or let one outlive its handles.
+
+The next step, address spaces that other processes can name, has not started.
+
 ## M37 waits and clocks, step 4
 
 Complete. A process can hold 256 handles instead of 16, and the kernel has 1,024 objects instead of

@@ -16,6 +16,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Runtime locks and detached threads](#the-runtime) | Built. The heap and thread results use the mutex, and the shared address-space handle uses the one-time cell. |
 | `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
 | 256 handles, 1,024 objects, and the limit of 128 open files and directories under `/disk` ([Limits](#limits)) | Decided here and built. No call and no record changes, so the version stays 1.11. |
+| [The end of a process](#when-a-process-ends) in several holds, without wait sets | Decided here and built, in the order of [ADR 0063](0063-delegated-process-control.md#the-end-of-a-process). No call and no record changes, so the version stays 1.11. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
@@ -275,11 +276,10 @@ hold. It has replaced `channel_wait`, which watched up to eight channels. Until 
 waits for room on one channel and for something on another object at once. No program in the tree
 needs that.
 
-**Settled of a process has one definition in the kernel.** Today a process has settled once its last
-thread has stopped. The hold that says so also takes its rights from every end of a new channel in
-its handle table and wakes everyone. Ends in a queue that nobody can read any more go later. The ends
-of old channels, the other handles, and the memory go in the teardown, after the last handle to the
-process. When that work is [split](#when-a-process-ends), only this definition changes.
+**Settled of a process has one definition in the kernel.** `wait` and `object_wait` both follow it. A
+process has settled at the end of its teardown, when its handles and its memory are gone and everyone
+who watches its channels [has been told](#when-a-process-ends). Before the end of a process was split
+into steps, it had settled once its last thread had stopped.
 
 The network device is polled. Until its driver leaves the kernel, it has the condition readable in a
 set. Each round looks at it once, and the thread parks until the next tick at most.
@@ -835,9 +835,9 @@ heap with the most objects that the calls can make.
 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on
-one CPU. That it holds on several, the bounds of the holds, and the split of the end of a process
-come from reading the code. That a program can use `rdtsc` and `str` comes from the kernel's code,
-which never sets the bits that forbid them.
+one CPU. The case `stop` ends a process with 256 channel ends step by step. That no wake is lost on
+several CPUs, and the bounds of the holds, come from reading the code. That a program can use `rdtsc`
+and `str` comes from the kernel's code, which never sets the bits that forbid them.
 
 ## Sources
 

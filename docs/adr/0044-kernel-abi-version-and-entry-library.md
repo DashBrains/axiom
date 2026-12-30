@@ -45,7 +45,9 @@ freeze must come from the last 1.n. If it does not support that version, the
 freeze waits. Release notes mark every provisional call.
 
 [ADR 0063](0063-delegated-process-control.md#the-old-path) changes two details of
-what a 1.0 program sees when a child ends. Neither change is built yet.
+what a 1.0 program sees when a child ends. Both are built, and the version did not
+rise for them. They change no call, record, number, or error, and 1.0 has no minor
+version of its own that could rise.
 
 ### Where a program records its version
 

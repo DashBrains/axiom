@@ -447,12 +447,13 @@ pub(crate) fn remove_rights(
     rights: Rights,
 ) -> Option<NativeQueue> {
     withdraw_rights(arena, id, rights);
+    tell_loss(arena, id, rights);
     take_unread(arena, id)
 }
 
-/// Withdraws the `rights` of one handle to the new channel end `id`, and wakes
-/// those who wait for that. The messages of a lost reader stay in the queue for
-/// [`take_unread`].
+/// Withdraws the `rights` of one handle to the new channel end `id`. Whoever looks
+/// from then on sees that. It wakes nobody, so [`tell_loss`] has to follow, and
+/// then [`take_unread`] for the messages of a lost reader.
 pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
@@ -461,17 +462,29 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
         return;
     };
 
-    let mut lost_writer = false;
     if rights.contains(Rights::WRITE) {
         end.writers -= 1;
-        lost_writer = end.writers == 0;
     }
     if rights.contains(Rights::READ) {
         end.reader = false;
+    }
+}
+
+/// Wakes those who wait for a change that the loss of `rights` at the new channel
+/// end `id` can have made.
+pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+    let Some(endpoint) = endpoint_mut(arena, id) else {
+        return;
+    };
+    let Messages::Native(end) = &endpoint.messages else {
+        return;
+    };
+
+    let lost_writer = rights.contains(Rights::WRITE) && end.writers == 0;
+    if rights.contains(Rights::READ) {
         endpoint.wake(Interest::Room);
         endpoint.wake(Interest::ReaderLoss);
     }
-
     if lost_writer || rights.contains(Rights::READ) {
         endpoint.wake(Interest::CallPeer);
     }

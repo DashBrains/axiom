@@ -335,18 +335,6 @@ impl<T: Copy> HandleTable<T> {
             })
     }
 
-    /// Closes the live handle in the lowest slot, and returns its access and its
-    /// object.
-    pub fn close_first(&mut self) -> Option<(Access, T)> {
-        self.slots.iter_mut().find_map(|slot| {
-            let Slot::Occupied(entry) = *slot else {
-                return None;
-            };
-            *slot = Slot::after_close(entry.generation);
-            Some((entry.access, entry.object))
-        })
-    }
-
     /// Creates a second handle to the same object with `rights`, which must
     /// be a subset of the source's; the source must hold `DUPLICATE`.
     ///
@@ -879,19 +867,6 @@ mod tests {
         assert!(handles.iter().zip(0..256).all(|(handle, index)| {
             handle.index() == index && table.get(*handle, console(RW)) == Ok(u32::from(index))
         }));
-    }
-
-    #[test]
-    fn close_first_empties_the_table_one_handle_at_a_time() {
-        let mut table = table::<4>();
-        let a = table.insert(console(RW), 1).unwrap();
-        table.insert(task(Rights::READ), 2).unwrap();
-
-        assert_eq!(table.close_first(), Some((console(RW), 1)));
-        assert_eq!(table.resolve(a), Err(AxiomError::InvalidHandle));
-        assert_eq!(table.close_first(), Some((task(Rights::READ), 2)));
-        assert_eq!(table.close_first(), None);
-        assert_ne!(table.insert(console(RW), 3).unwrap(), a);
     }
 
     #[test]

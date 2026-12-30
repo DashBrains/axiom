@@ -392,7 +392,7 @@ builds the wait panics if it starts with interrupts off or with a lock.
 | Question | Answer |
 | --- | --- |
 | Batching | One request for each pass over the range, not for each group. The answer drops everything instead of single pages. The own CPU still drops up to 64 single pages. |
-| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. With [ADR 0063](0063-delegated-process-control.md), which is not built yet, it gives up a change in the address space of an ended process. |
+| The thread is ended meanwhile | The address space owns the change. The thread that runs it finishes it before it stops, as today. With [ADR 0063](0063-delegated-process-control.md), whose part for address spaces is not built yet, it gives up a change in the address space of an ended process. |
 | The change is in the address space of another process | Later, with ADR 0063. The request names the root of the changed address space. |
 | Destroying an address space | No request. Its threads have stopped and are unclaimed, and no idle context keeps a program's root. The kernel checks "loading" and then "has" of every CPU before it frees the tables. |
 | Kernel mappings | They are only added (P3), and a CPU never keeps an entry that is not present. So on x86-64 there is nothing to drop and no fault. The kernel publishes an address only after its entry is written, through a lock or an atomic. |

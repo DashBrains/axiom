@@ -21,8 +21,9 @@ impl Conditions {
     /// The other end of a channel made by `channel_create` has no reader left.
     /// Needs `WRITE`.
     pub const CLOSED: Self = Self(4);
-    /// A process has ended and its exit can be read, a thread has stopped, or a
-    /// device is neither preparing nor stopping. Needs `READ`.
+    /// A process has ended, its exit can be read, and its handles and memory are
+    /// gone. A thread has stopped. A device is neither preparing nor stopping.
+    /// Needs `READ`.
     pub const SETTLED: Self = Self(8);
     /// Every condition alone. Code that handles each of them uses the length of
     /// this array, so a new condition does not build before that code knows it.

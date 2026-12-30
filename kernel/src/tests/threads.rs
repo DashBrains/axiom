@@ -242,6 +242,7 @@ fn one_of_three_faults(c: &mut Checks) {
         "sleep waits"
     );
 
+    let records = [faulting.thread, waiting.thread].map(|thread| record_of(&p, thread));
     faulting.read_around(0, HOLE);
     faulting.post(syscall::TICKS, [0; 5]);
     let end = p.end();
@@ -253,16 +254,22 @@ fn one_of_three_faults(c: &mut Checks) {
         [ThreadState::Free; 3],
     );
     c.check("and the records say which one it was").equals(
-        [faulting.thread, waiting.thread].map(|thread| end_of(&p, thread)),
+        records.map(end_of),
         [ThreadEnd::Faulted, ThreadEnd::WithProcess],
     );
 }
 
-/// How a thread of the ended process `p` stopped.
-fn end_of(p: &Proxy, thread: Handle) -> ThreadEnd {
-    process::end_behind(p.process(), thread)
-        .expect("a thread")
-        .expect("it has stopped")
+/// A handle of the kernel to a thread of `p`, which outlives the handle table of the
+/// process.
+fn record_of(p: &Proxy, thread: Handle) -> Handle {
+    process::handle_behind(p.process(), thread).expect("a kernel handle")
+}
+
+/// How the thread behind a handle of the kernel stopped. Closes the handle.
+fn end_of(record: Handle) -> ThreadEnd {
+    let end = process::thread_end(record).expect("a thread");
+    process::close(record).expect("close");
+    end.expect("it has stopped")
 }
 
 fn exit_beside_created(c: &mut Checks) {
@@ -278,6 +285,7 @@ fn exit_beside_created(c: &mut Checks) {
         "thread_wait waits"
     );
 
+    let records = [own, created, sibling.thread].map(|thread| record_of(&p, thread));
     p.post(syscall::EXIT, [9, 0, 0, 0, 0]);
     c.check("exit beside a created thread for which another one waits ends all")
         .equals(p.end(), UserReturn::Exited(9));
@@ -287,7 +295,7 @@ fn exit_beside_created(c: &mut Checks) {
     );
     c.check("whose record says that it ended with its process")
         .equals(
-            [own, created, sibling.thread].map(|thread| end_of(&p, thread)),
+            records.map(end_of),
             [
                 ThreadEnd::Exited(9),
                 ThreadEnd::WithProcess,

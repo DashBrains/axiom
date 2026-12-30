@@ -78,7 +78,7 @@ pub(crate) enum Event {
     Channel(Interest),
     /// A page or a mapping of an address space changed.
     Page,
-    /// A process ended, or is gone.
+    /// A process has settled, or is gone.
     Process,
     /// A thread stopped.
     Thread,

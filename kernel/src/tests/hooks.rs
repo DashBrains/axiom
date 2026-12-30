@@ -97,13 +97,21 @@ pub(crate) fn after_round() {
 static ARE_CHANGES_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Holds the changes that system calls make after their next group.
-#[cfg(any(feature = "test-last-close", feature = "test-threads"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-threads"
+))]
 pub(super) fn hold_changes() {
     ARE_CHANGES_HELD.store(true, Ordering::Relaxed);
 }
 
 /// Lets the held changes go on.
-#[cfg(any(feature = "test-last-close", feature = "test-threads"))]
+#[cfg(any(
+    feature = "test-delegate-end",
+    feature = "test-last-close",
+    feature = "test-threads"
+))]
 pub(super) fn release_changes() {
     ARE_CHANGES_HELD.store(false, Ordering::Relaxed);
 }
@@ -114,6 +122,22 @@ pub(crate) fn between_groups() {
     while ARE_CHANGES_HELD.load(Ordering::Relaxed) {
         scheduler::yield_now();
     }
+}
+
+/// The ended process whose turns the reaper skips.
+#[cfg(feature = "thread-hooks")]
+static SKIPPED: Lock<Option<ObjectId>> = Lock::new(LockName::Test, None);
+
+/// Makes the reaper skip the turns of the process `id`, or of none.
+#[cfg(feature = "test-delegate-end")]
+pub(super) fn skip_turns(id: Option<ObjectId>) {
+    *SKIPPED.lock() = id;
+}
+
+/// Asked by the reaper in the turn of the ended process `id`, with `OBJECTS` held.
+#[cfg(feature = "thread-hooks")]
+pub(crate) fn skips_turn(id: ObjectId) -> bool {
+    *SKIPPED.lock() == Some(id)
 }
 
 /// Called when the pages of a memory object go. That can free many frames, so
@@ -266,7 +290,9 @@ pub(super) fn turns_until(mut done: impl FnMut() -> bool) -> bool {
 /// Lets everything run, the reaper too, until `done` holds. `false` if that takes
 /// too long.
 #[cfg(any(
+    feature = "test-delegate-end",
     feature = "test-futex",
+    feature = "test-last-close",
     feature = "test-threads",
     feature = "test-threads-negative",
     feature = "test-udev-negative",
@@ -300,7 +326,7 @@ pub(super) fn exit_beside(id: ObjectId, code: u64) {
 }
 
 /// Drops a handle of a process as a call of its own does, without the wait.
-#[cfg(feature = "test-last-close")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
     let released = with_objects(|arena, _| {
         process::with_handles_taken(arena, id, |arena, handles| {
@@ -312,7 +338,7 @@ pub(super) fn drop_handle(id: ObjectId, handle: abi::Handle) {
 
 /// Drops a handle of the kernel, without the wait for a process that goes with
 /// it.
-#[cfg(feature = "test-last-close")]
+#[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
 pub(super) fn drop_kernel_handle(handle: abi::Handle) {
     let released = with_objects(|arena, kernel| objects::close_handle(arena, kernel, handle, None));
     released.expect("a live handle").finish();
