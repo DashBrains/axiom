@@ -86,8 +86,8 @@ of the handle that starts the device are the ones that end it.
 
 - **No circle.** The device object points to no process and no process is kept alive by it. An
   identity has a generation, so an old one never finds a new object.
-- **The last handle.** Its reference is not dropped. It moves to the teardown, as that of a process
-  moves to the reaper. A ready, ended, or stuck object loses it at once, because no step is left to
+- **The last handle.** Its reference is not dropped. It moves to the teardown. (That of a process is
+  dropped, because the reaper takes one of its own.) A ready, ended, or stuck object loses it at once, because no step is left to
   run and the registry holds the pins. So a device in a dropped message adds nothing to the release
   list of [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md), and that list keeps its
   bound.

@@ -200,6 +200,7 @@ only if the permissions after the change allow the access. Otherwise it is real 
 | A handle, in a table or in a queued message, and `spawn` for a child that has none yet | Its object |
 | A process | Its address space, and each created or live thread |
 | A live thread | Its process |
+| The reaper | Each process that has ended and has no live thread, until it is settled and all that it dropped is gone |
 | A created or stopped thread | Nothing |
 
 A process and its live threads hold each other. Every end of a process marks its threads and so
@@ -247,7 +248,8 @@ Until then an ended process with a handle left in its parent kept its table and 
 1. The reaper links the process into its list through a field of the object. Each process on the
    list gets one step in turn.
 2. One hold withdraws the rights of all new channel ends in the table. Then each step tells those
-   who watch one end and closes its handle.
+   who watch one end and closes its handle. The queue of an end goes with the one handle that had
+   `READ`, also if other handles keep the end.
 3. The reaper closes one of the other handles in each step, outside the lock.
 4. It releases the address space, which gives back its mappings one after another.
 5. The process is settled. `wait` returns, and only the record is left.

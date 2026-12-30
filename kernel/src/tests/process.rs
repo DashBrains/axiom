@@ -95,6 +95,10 @@ pub(super) fn run() {
         "process: kernel half identical in both address spaces; user frames separate; kernel table has no user pages"
     );
 
+    // Only a process that has not ended has its thread, and the second one may end
+    // during the wait for the first.
+    let thread = process::thread_handle(second).expect("thread handle");
+
     // The kernel waits as parent; the status stays available until close.
     assert_eq!(process::wait(first), Ok(UserReturn::Exited(42)));
     assert_eq!(process::wait(first), Ok(UserReturn::Exited(42)));
@@ -102,7 +106,6 @@ pub(super) fn run() {
     assert_eq!(process::wait(first), Err(AxiomError::InvalidHandle));
 
     // Stale handles and ids; liveness follows references.
-    let thread = process::thread_handle(second).expect("thread handle");
     let process_id = process::object_id(second).expect("id");
     let thread_id = process::object_id(thread).expect("id");
     process::close(second).expect("close process");

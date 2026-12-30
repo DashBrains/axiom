@@ -324,9 +324,8 @@ fn release_channel(arena: &mut ObjectArena, id: ObjectId, next: usize) -> (Relea
         return (Released::NOTHING, Stage::Handles { next: 0 });
     };
 
-    ipc::tell_loss(arena, end, rights);
+    let queue = ipc::finish_loss(arena, end, rights);
     close_from(arena, id, slot);
-    let queue = ipc::take_unread(arena, end);
     let part = release_object(arena, end, queue);
     (part, Stage::Signals { next: slot + 1 })
 }

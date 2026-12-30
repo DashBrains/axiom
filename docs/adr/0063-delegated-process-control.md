@@ -349,7 +349,8 @@ The first cause that takes effect stays. Threads that never started do not keep 
 2. Each thread unwinds and stops. **No handle closes and no channel end loses a right before the
    last thread has stopped and no CPU claims one** (ADR 0062).
 3. One hold withdraws the rights of its channel ends. Then the reaper tells those who watch them,
-   one end in each step.
+   one end in each step. The queue of an end goes in its step, if the process had the reader. No
+   other handle to the end can take the queue before that, so every process in it gets its link.
 4. The reaper closes the other handles, one reference in each step. The claim to the console input
    goes with the console handle.
 5. The reaper takes the mappings and the root out of the address space in one hold and frees them

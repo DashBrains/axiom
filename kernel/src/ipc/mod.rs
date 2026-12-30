@@ -459,13 +459,12 @@ pub(crate) fn remove_rights(
     rights: Rights,
 ) -> Option<NativeQueue> {
     withdraw_rights(arena, id, rights);
-    tell_loss(arena, id, rights);
-    take_unread(arena, id)
+    finish_loss(arena, id, rights)
 }
 
 /// Withdraws the `rights` of one handle to the new channel end `id`. Whoever looks
-/// from then on sees that. It wakes nobody, so [`tell_loss`] has to follow, and
-/// then [`take_unread`] for the messages of a lost reader.
+/// from then on sees that. It wakes nobody, so [`finish_loss`] has to follow for the
+/// same handle.
 pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
@@ -482,9 +481,31 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
     }
 }
 
+/// Does what the loss of the `rights` of one handle to the new channel end `id`
+/// asks for: tells those who watch for it, and detaches the queue if the handle had
+/// `READ`.
+///
+/// A new channel end has at most one handle with `READ`. [`check_copy`] refuses a
+/// second one, and a move takes the right along. So the queue belongs to whoever
+/// closes that handle. That the end has no reader does not say so: other handles to
+/// it can close between [`withdraw_rights`] and this call.
+#[must_use = "the messages still have to be released"]
+pub(crate) fn finish_loss(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    rights: Rights,
+) -> Option<NativeQueue> {
+    tell_loss(arena, id, rights);
+    if !rights.contains(Rights::READ) {
+        return None;
+    }
+
+    take_unread(arena, id)
+}
+
 /// Tells those who watch for a change that the loss of `rights` at the new channel
 /// end `id` can have made. Every condition is one of the other end.
-pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
     };
@@ -506,13 +527,13 @@ pub(crate) fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     }
 }
 
-/// Detaches the queue of a new channel end that has lost its reader.
-pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
+/// Detaches the queue of a new channel end, for [`finish_loss`].
+fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
     let endpoint = endpoint_mut(arena, id)?;
     let Messages::Native(end) = &mut endpoint.messages else {
         return None;
     };
-    if end.reader || end.queue.is_empty() {
+    if end.queue.is_empty() {
         return None;
     }
 
