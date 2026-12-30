@@ -16,6 +16,7 @@ deadlines of provisional calls are points on the monotonic clock, in nanoseconds
 | [Runtime locks and detached threads](#the-runtime) | Built. The heap and thread results use the mutex, and the shared address-space handle uses the one-time cell. |
 | `object_wait` with the [conditions](#conditions) of channels, processes, threads, and devices | Decided here and built, with the number 101 in ABI version 1.11. It has replaced `channel_wait`. The runtime has the call as a function. |
 | 256 handles, 1,024 objects, and the limit of 128 open files and directories under `/disk` ([Limits](#limits)) | Decided here and built. No call and no record changes, so the version stays 1.11. |
+| [The end of a process](#when-a-process-ends) in several holds, without wait sets | Decided here and built, in the order of [ADR 0063](0063-delegated-process-control.md#the-end-of-a-process). No call and no record changes, so the version stays 1.11. |
 | Everything else below, unless a row names other work | Decided here, not built |
 | The conditions of interrupts, and devices and interrupts in sets | Later in the same work, after [ADR 0060](0060-device-access-from-user-space.md) has built the interrupt objects |
 | The clock object, `clock_set`, and reading clock 3 | Later, with the move of the clock to a service in the Service boundary stage |
@@ -275,11 +276,10 @@ hold. It has replaced `channel_wait`, which watched up to eight channels. Until 
 waits for room on one channel and for something on another object at once. No program in the tree
 needs that.
 
-**Settled of a process has one definition in the kernel.** Today a process has settled once its last
-thread has stopped. The hold that says so also takes its rights from every end of a new channel in
-its handle table and wakes everyone. Ends in a queue that nobody can read any more go later. The ends
-of old channels, the other handles, and the memory go in the teardown, after the last handle to the
-process. When that work is [split](#when-a-process-ends), only this definition changes.
+**Settled of a process has one definition in the kernel.** `wait` and `object_wait` both follow it. A
+process has settled at the end of its teardown, when its handles and its memory are gone and everyone
+who watches its channels [has been told](#when-a-process-ends). Before the end of a process was split
+into steps, it had settled once its last thread had stopped.
 
 The network device is polled. Until its driver leaves the kernel, it has the condition readable in a
 set. Each round looks at it once, and the thread parks until the next tick at most.
@@ -420,16 +420,19 @@ ADR 0059 lets the peers of a process see its end in one hold. With 256 handles t
 also walk every list. So the work is split. [ADR 0063](0063-delegated-process-control.md) has the
 whole order of the end, for all processes:
 
-1. **One hold changes only state.** With the last thread, every end of a new channel that the
-   process holds loses the reader and the writers that the process had. Its sets are marked as
-   closed. Everyone who looks from now on sees this. The hold looks at up to 256 handles and at up
-   to 15 threads that never started, and it walks no list of entries.
+1. **One hold changes only state.** The hold that takes off the last thread also stops up to 15
+   threads that never started. It gives the process to the reaper and changes nothing that a peer
+   sees. The first step of the reaper for this process is a hold of its own. In it every end of a new
+   channel that the process holds loses the reader and the writers that the process had. Its sets are
+   marked as closed. Everyone who looks from now on sees this. The step looks at up to 256 handles,
+   and it walks no list of entries.
 2. **Later holds tell the others.** They are steps in the turn of this process, and the reaper gives
    each ended process one step in turn. The sets go first, 64 entries in each hold. Then each hold
    tells the threads and entries that watch one end. The ends stay alive in the table of the process
    until that is done, so nothing needs memory. After its signal an end leaves the table without a
-   second change of its rights. Its reference is dropped in the same step, and its queue is emptied
-   outside the hold, also if somebody still has a handle to the process.
+   second change of its rights. Its reference is dropped in the same step. If its handle had `READ`,
+   its queue is emptied outside the hold, also if somebody still has a handle to the process or
+   another handle to the end.
 3. **The teardown** closes the other handles, and then empties the address space.
 4. **The process is settled.** Now `wait`, `process_exit_info`, and those who wait for the process
    see its end.
@@ -670,7 +673,8 @@ the longest holds that this work adds. None covers a park, a page wait, or a wai
 | A change of one object, such as a send, and an add | A walk of 128 entries, and one wake of up to 32 threads |
 | `atomic_wake`, and the end of a mapping | 32 waiting threads |
 | One step in closing a set | 64 entries |
-| First hold at the end of a process | 256 handles and 15 threads that never started, without a walk |
+| The hold that ends a process, or takes off its last thread | 15 threads that never started |
+| The hold that takes the rights of an ended process | 256 handles, without a walk |
 | Each later hold there | One end with 128 entries, or 64 entries of a set |
 
 - **Interrupt sources.** A handler raises the count, sets the bit, and only then looks for an idle
@@ -803,7 +807,7 @@ failure rows of its calls, with pairs where the first row wins.
 | `futex` | 200 threads are spawned and dropped without `join`, up to eight at a time. The test empties the list and checks mapped bytes, frames, objects and handles. A live entry precedes and follows a stopped entry in separate rounds. A worker drops its own handle. A detached worker and an unused result destructor call `thread_exit`. Another result owns nested handles, and one must acquire a lock held across spawn. One handle is dropped with the heap full. | Stopping a walk at a live thread, freeing a stack too soon, destroying a result during a sweep, moving a large result to the dropping stack, or allocating during detach |
 | `clock` | Clock 1 equals `ticks`, and clock 2 equals `time`, each pair read with interrupts masked, or between two reads of `ticks` that agree. `clock_info` has the right fields. Without a date `time` and `clock_read` return `Unavailable`, and `clock_info` has the source 0. | A second counter |
 | `clock` | A made-up reading together with a tick count, as a host test too. With 0 ticks 9,223,372,036 s is a date, and one second more is none. With 15 ticks 9,223,372,037 s is a date, and one second more is none. The start of 1970 with ticks counted is none. | An offset that wraps |
-| `stop`, with step 2 of ADR 0063 | A process with 256 channel ends is killed. The first hold walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |
+| `stop`, with step 2 of ADR 0063 | A process with 256 channel ends is killed. One hold takes their rights and walks no list, and each later hold tells the watchers of one end. Every peer that waits is woken. A thread that starts to wait between two of these holds returns at once. `wait` returns after the last one. In another run a parent keeps the process handle, and a channel end lies in the queue of the ended process. The peer of that end sees the loss. | One long hold. A process that is settled before its peers know. Ends that stay until the last handle to the process goes, or that lose their writer twice |
 | `fat-write` | 100 files and 28 directories are open under `/disk`. An `open` that would create one more returns `OutOfMemory`, and there is no new file. A file elsewhere still opens. | A limit for files alone, or a check after the file was created |
 | `mem-negative` | Several address spaces fill the 1,024 objects, because one has only 256 ranges. | An object that one refusal leaves behind |
 | `limits` | A process fills its 256 handles, uses the slots again in another order, spawns with a grant from the last one, and ends with every slot in use. Each call that makes an object is refused when none is free. Almost all objects are channel ends with full queues. A heap with holes of 2 KiB refuses a process, and one more hole of 3 KiB lets it start. A full heap refuses a thread, and a process at each of its records. Two programs with channel ends stop before the reaper runs. | 255 handles or fewer objects. A slot that keeps its generation. An end that forgets a slot. Half a channel that stays. A stack slot that a refused process or thread keeps. A reaper that halts with ends left, or that takes the next thread before them |
@@ -838,9 +842,9 @@ heap with the most objects that the calls can make.
 
 **Not checked.** Only the parts that the table at the top calls built ran in QEMU. The case `futex`
 puts a store and a wake at each point of the proof under [No wake is lost](#no-wake-is-lost), but on
-one CPU. That it holds on several, the bounds of the holds, and the split of the end of a process
-come from reading the code. That a program can use `rdtsc` and `str` comes from the kernel's code,
-which never sets the bits that forbid them.
+one CPU. The case `stop` ends a process with 256 channel ends step by step. That no wake is lost on
+several CPUs, and the bounds of the holds, come from reading the code. That a program can use `rdtsc`
+and `str` comes from the kernel's code, which never sets the bits that forbid them.
 
 ## Sources
 

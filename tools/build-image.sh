@@ -162,10 +162,15 @@ esac
 readonly packages programs
 program_args=()
 pack_args=()
-if [[ "$suffix" == -test-abi-version ]]; then
-    # A program as a 1.0 release shipped it, never built again.
+archived=
+case "$suffix" in
+    -test-abi-version) archived=hello-1.0 ;;
+    -test-delegate-end) archived=family-1.0 ;;
+esac
+if [[ -n "$archived" ]]; then
+    # A 1.0 program from the sources of a release, never built again.
     (cd tests/kernel/archived && shasum -a 256 -c SHA256SUMS >&2)
-    pack_args+=(--archived hello-1.0 hello-1.0=tests/kernel/archived/hello-1.0)
+    pack_args+=(--archived "$archived" "$archived=tests/kernel/archived/$archived")
 fi
 for package in "${packages[@]}"; do
     program_args+=(-p "$package")

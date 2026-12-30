@@ -23,7 +23,7 @@ const SPARE_PAGES: u64 = 16;
 
 /// A running program, and the proxy that talks to it.
 pub(super) struct JobProgram {
-    program: Result<UserContext, UserReturn>,
+    program: UserContext,
     proxy: Proxy,
     channel: Handle,
 }
@@ -43,7 +43,7 @@ impl JobProgram {
         }
 
         Self {
-            program: Ok(UserContext::from_process(program)),
+            program: UserContext::from_process(program),
             proxy,
             channel: *handles.first().expect("one handle"),
         }
@@ -93,7 +93,6 @@ impl JobProgram {
         let args = Proxy::receive_args(self.channel, REPLY, 0);
         self.proxy.post(syscall::RECEIVE, args);
         while !self.proxy.is_done() {
-            self.look_for_end();
             turn();
         }
         let received = self.proxy.finish()?;
@@ -104,8 +103,7 @@ impl JobProgram {
     /// The number of this program's live threads currently parked on a word.
     #[cfg(feature = "test-futex")]
     pub(super) fn word_waiters(&self) -> usize {
-        let program = self.program.as_ref().expect("a running program");
-        let id = process::object_id(program.handle()).expect("the process");
+        let id = process::object_id(self.program.handle()).expect("the process");
         let live = objects::with_objects(|arena, _| process::live_threads(arena, id));
         (0..process::usermode::KERNEL_STACK_SLOTS)
             .filter(|&slot| {
@@ -120,27 +118,14 @@ impl JobProgram {
 
     #[cfg(feature = "test-futex")]
     pub(super) fn first_thread_state(&self) -> scheduler::ThreadState {
-        let program = self.program.as_ref().expect("a running program");
-        scheduler::state(program.slot().expect("the first thread"))
+        scheduler::state(self.program.slot().expect("the first thread"))
     }
 
     /// How often the scheduler has chosen the first thread of the program, which
     /// must be running.
     pub(super) fn switch_ins(&self) -> u64 {
-        let program = self.program.as_ref().expect("a running program");
-        assert_eq!(program.try_wait(), Ok(None), "the program ended early");
-        scheduler::switch_ins(program.slot().expect("a slot"))
-    }
-
-    /// Closes the handle to the program if it has ended. Until then, its end of the
-    /// channel stays open, and the proxy would wait forever.
-    fn look_for_end(&mut self) {
-        let Ok(program) = &self.program else {
-            return;
-        };
-        if let Some(end) = process::try_wait(program.handle()).expect("the program") {
-            self.program = Err(end);
-        }
+        assert_eq!(self.program.try_wait(), Ok(None), "the program ended early");
+        scheduler::switch_ins(self.program.slot().expect("a slot"))
     }
 
     /// Closes the channel and returns how the program ended: with 0 if
@@ -152,10 +137,7 @@ impl JobProgram {
             channel: _,
         } = self;
         drop(proxy);
-        match program {
-            Ok(program) => program.wait().expect("wait"),
-            Err(end) => end,
-        }
+        program.wait().expect("wait")
     }
 }
 

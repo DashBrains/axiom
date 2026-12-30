@@ -12,7 +12,9 @@ The end of a process becomes visible when its handles and its memory are gone.
 
 | Part | State |
 | --- | --- |
-| The calls below, names, the start record, the new order at the end of a process, `process_exit_info` | Decided here; the start record writer and parser are built without callers, and the rest is not built |
+| The [states](#states) and [the end of a process](#the-end-of-a-process) for the processes that exist today, with the two changes for 1.0 programs | Decided here and built. No call and no record changes, so the version stays 1.11. |
+| The start record | Decided here. The code that writes and reads it is built, and nothing calls it yet. |
+| The calls below, names, an address space that others can name, processes that outlive their handles, `process_exit_info` | Decided here, not built |
 | A process in another job, and charges | Later, with jobs and quotas ([ADR 0048](0048-jobs-and-quotas.md)). The request has the field. |
 | Foreign execution, fault ports | Later, with [ADR 0050](0050-exceptions-and-foreign-execution.md). The request has the field. |
 | Dead handles and guards | Later, with [ADR 0049](0049-revocation-domains.md). The rules are here. |
@@ -347,7 +349,8 @@ The first cause that takes effect stays. Threads that never started do not keep 
 2. Each thread unwinds and stops. **No handle closes and no channel end loses a right before the
    last thread has stopped and no CPU claims one** (ADR 0062).
 3. One hold withdraws the rights of its channel ends. Then the reaper tells those who watch them,
-   one end in each step.
+   one end in each step. The queue of an end goes in its step, if the process had the reader. No
+   other handle to the end can take the queue before that, so every process in it gets its link.
 4. The reaper closes the other handles, one reference in each step. The claim to the console input
    goes with the console handle.
 5. The reaper takes the mappings and the root out of the address space in one hold and frees them
@@ -488,10 +491,10 @@ Every case passes after each step, and each step is right without the later ones
 | --- | --- | --- | --- |
 | 1a | A writer and a parser of the start record with host tests, without a caller and without a new version | | New `protocols/kernel-abi/src/start.rs`, one line in its `lib.rs` |
 | 1b | `spawn` and the kernel's own starts write the record, and the runtime reads it. | 1a; ADR 0061 step 3 | `protocols/kernel-abi/`, `runtime/native/`, `process/loader.rs`, `mod.rs`, `usermode.rs`, `arch/x86_64/user.rs`, `tests/spawn.rs`, `shm_negative.rs`, `abi_version.rs`, `tls.rs`, `tools/build-image.sh` |
-| 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
+| 2 | The end: the states, the teardown with handles left, one step for each process in turn, settled last, the claim to the console, and the links from a queue that a teardown discards | The first half of ADR 0061 step 4 | `objects/reaper.rs`, `objects/mod.rs`, `wait.rs`, `ipc/mod.rs`, `process/mod.rs`, `syscall/process.rs`, `tests/last_close.rs`, `stop.rs`, `process.rs`, `threads.rs`, `spawn.rs`, new `delegate_end.rs`, `tests/kernel/archived/`, `tools/build-image.sh` |
 | 3 | The ended address space, the one function that gives it out, the shell, the reference of a change, changes that are given up, waits at the target. A test kernel hands out a handle. | 2 | `objects/address_space.rs`, `reaper.rs`, `process/mod.rs`, `memory/mod.rs`, `syscall/memory.rs`, `user_memory.rs`, `tests/hooks.rs`, `stop.rs`, `delegate_end.rs` |
 | 4a | `process_create` with its flag, `thread_create` with a target, `process_end`, `process_exit_info`, names, the limit of 32 | 1b, 3 | `process/mod.rs`, `services.rs`, `objects/mod.rs`, `reaper.rs`, `arch/x86_64/user.rs`, `syscall/process.rs`, `threads.rs`, `mod.rs`, `protocols/kernel-abi/` with its `arch/x86_64.rs`, `runtime/native/`, `tests/threads_negative.rs`, `delegate_end.rs`, new `delegate_negative.rs`, `tools/check-layout.sh` |
-| 4b | `process_install`, process and address space handles in new messages, and the links from a queue that a teardown discards | 4a | `syscall/process.rs`, `messages.rs`, `ipc/mod.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
+| 4b | `process_install`, process and address space handles in new messages | 4a | `syscall/process.rs`, `messages.rs`, `ipc/mod.rs`, `objects/mod.rs`, `reaper.rs`, `process/mod.rs`, `protocols/kernel-abi/`, `runtime/native/`, `tests/msg_negative.rs`, `delegate_negative.rs`, `delegate_end.rs` |
 | 5 | A library that builds a process from an image, `elf-check`, and a list of grants, and the case `delegate-spawn` | 4b | New `system/process/process-builder/`, `tests/kernel/`, new `tests/delegate_spawn.rs`, `Cargo.toml`, `tools/build-image.sh`, `docs/ARCHITECTURE.md` |
 | 6 | The case `delegate-smp` | 5; ADR 0062 step 6 | `tests/`, `tests/kernel/`, `tools/build-image.sh` |
 
@@ -560,10 +563,14 @@ record.
 **Checked for this record.** The present behavior comes from reading the kernel, the runtime, and
 the records that the table names. The sizes of the two new records are the sums of their fields.
 
-**Not checked.** Nothing here was compiled or ran. That a change can be given up without a loss,
-that settled can move behind the teardown, and that 63 references stay enough come from reading the
-code of the present end and the text of ADR 0061 and 0062, whose parts are not all built. The ARM64
-column follows from the calling convention and has not run.
+**Checked in QEMU.** The case `delegate-end` runs the states and the end of a process, step by step,
+and an archived 1.0 program with both changes. The case `stop` has the row with 256 channel ends. No
+call can put a process into a message yet, so the test kernel puts eight of them into a queue itself.
+
+**Not checked.** Only the parts that the table at the top calls built were compiled or ran. That a
+change can be given up without a loss, and that 63 references stay enough with processes and address
+spaces in messages, come from reading the code and the text of ADR 0061 and 0062, whose parts are
+not all built. The ARM64 column follows from the calling convention and has not run.
 
 ## Sources
 

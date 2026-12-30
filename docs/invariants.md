@@ -355,9 +355,9 @@ cited below.
   `read` syscall consume through `console::try_read_byte`; they never run
   concurrently (neither is preempted), so the ring needs no lock. Once a
   user thread has parked in a console `read`, its process owns the input, and
-  the shell reads nothing meanwhile (ADR 0012, ADR 0059). The claim ends when a
-  `wait` has reported the end of the process, when the process is destroyed, or
-  when it loses its last console handle with `READ`. The kernel shell's
+  the shell reads nothing meanwhile (ADR 0012, ADR 0059). The claim ends when
+  the process loses its last console handle with `READ`. A process that ends loses it
+  in its teardown (O7), whether anyone waits for it or not (`delegate-end`). The kernel shell's
   `usermode` child is its foreground job
   and owns the input from the moment it starts until its end is reported, and a
   shell handles at most one line per poll, so a line typed after `usermode
@@ -638,7 +638,8 @@ and `handles` QEMU cases check these rules.
 
 - **O1 — Every held id owns a reference.** Each handle-table entry (kernel or
   process), a process's reference to its address space and to each created or
-  live thread, a live thread's reference to its process, and each
+  live thread, a live thread's reference to its process, the reaper's reference to
+  an ended process (O7), and each
   mapping of a memory object owns exactly one arena reference. A queued
   handle also owns one reference. A committed call owns a reference to its
   caller's endpoint and to each handle in an arrived reply. A move changes the holder of that same
@@ -667,9 +668,10 @@ and `handles` QEMU cases check these rules.
     even if other handles keep the endpoint alive (X2).
 
   A process is not destroyed this way. The reaper takes it apart in steps, and
-  each step ends with at most one release outside the lock (O7). Its record of 248
-  bytes and its handle table of 3 KiB lie on the kernel heap, and the last step frees
-  them under the lock (A6). The record of a thread is there too. It goes with the
+  each step ends with at most one release outside the lock (O7). Its record of 264
+  bytes and its handle table of 3 KiB lie on the kernel heap. Whoever drops the last
+  reference frees them under the lock (A6). That is the reaper after its last step, or
+  the last handle if it closes later. The record of a thread is there too. It goes with the
   thread object.
 
   A file call holds its own reference to the object it works on and releases
@@ -694,9 +696,13 @@ and `handles` QEMU cases check these rules.
   handle (READ only: wait; ADR 0015), and, for its live threads, the
   `CURRENT_PROCESS` id used by syscalls. Syscalls resolve handles only in the
   running process's own table ([DEVELOPMENT.md](DEVELOPMENT.md#non-negotiable-rules), rule 5).
-  Outside a hold of `OBJECTS`, the references to a process are its handles and
-  its live threads. So the release of a handle finds in the same hold whether it
-  was the last one. If it was, the process ends.
+  Outside a hold of `OBJECTS`, the references to a process are its handles, its
+  live threads, and one of the reaper. The reaper takes it in the hold in
+  which the process has ended and has no live thread. That is the stop of the last
+  thread, or the end itself for a process that never ran. It keeps the reference until
+  the process is settled and all that it dropped is gone. So the release
+  of a handle finds in the same hold whether it was the last one. If it was, the
+  process ends, unless it has ended already.
 - **O5 — Spawn is all or nothing.** Every resource `spawn` creates (the ring-0
   stack slot, address space, objects, and delegated references) is owned by
   the new process on success, or released on failure. The user `spawn` syscall
@@ -705,15 +711,28 @@ and `handles` QEMU cases check these rules.
   gone.
 - **O6 — A process ends once.** `process::end` is the only way. It stores the
   first result, marks the live threads, and allocates nothing, so it works with
-  every table full. The end is visible when the last thread has stopped: to
-  `wait`, to the peers of its new channels, and to all who wait, in one hold. A send
-  before that is a send to a process that is about to end. It succeeds, and the
-  message is dropped with the queue. The first reason to stop stays with each
+  every table full. Nobody sees the end before the last thread has stopped. Then the
+  peers of its channels see it first, and `wait` and `object_wait` when the process
+  is settled (O7). `process::ended` and `process::is_settled` are the one place that
+  decides this. A send before the last thread has stopped is a send to a process that
+  is about to end. It succeeds, and the message is dropped with the queue. The first reason to stop stays with each
   thread. `process::end` also stops the created threads. A process whose last
   live thread leaves with `thread_exit` ends as if by `exit` with code 0.
 - **O7 — The reaper cleans up on the kernel thread.** It takes stopped threads
-  off their processes and destroys processes without threads and handles
-  (`objects::reaper`).
+  off their processes, and takes a process apart when its last thread has stopped
+  (`objects::reaper`). A process without a live thread starts there at once. Handles
+  to the process change nothing about this.
+  - The steps have one order. One hold withdraws the rights of all new channel ends
+    and wakes nobody. Then each step tells those who watch one end and closes its
+    handle. If the handle had `READ`, the same step empties the queue, and no other
+    handle to that end can take it before (X2). Then the other handles close, one in each step,
+    and the claim to the console goes with the last one that can read it. Then the
+    address space goes, and with it the mappings and page tables. Then the process is
+    settled, and those who wait for it wake.
+  - A settled process has only its record. It is gone when no handle is left and
+    every process that it dropped is gone.
+  - The ended processes get one step each in turn. The place of each walk is in the
+    process, so one with much to close holds up no other one.
   - It releases at most one reference in each step. It allocates nothing and
     needs no free slot of any table. Its lists are the tables themselves and a link
     in each process, so it needs no array that grows with them.
@@ -721,20 +740,23 @@ and `handles` QEMU cases check these rules.
     tick. These steps can take longer than a tick: the last close of a file that
     has to be written, and the release of an address space or of a large memory
     object, which frees every page.
-  - No handle of a process closes before its last thread has stopped. Its channel
-    rights are withdrawn in the hold that takes this thread off the process
-    (ADR 0046).
+  - No handle of a process closes, and no right is withdrawn, before its last thread
+    has stopped (ADR 0046, ADR 0063). Whoever looks at a channel after the one hold,
+    or starts to wait there, sees the loss at once.
   - A `close` of the last handle to a process returns when that process is gone,
     with each process whose last handle went with it. Then their slots, objects,
     frames, pins, and channel ends are free. A failed `spawn` waits in the same
     way.
-  - A process that another one dropped has a link to it. The links form a tree,
+  - A process that another one dropped has a link to it. This includes one whose last
+    handle was in a queue that a teardown discards. The links form a tree,
     because the kernel makes none that would close a circle. A closer that ends
-    during its wait leaves the link, and the reaper goes on.
+    during its wait leaves the link, and the reaper goes on. A process with a handle
+    has no link of its own.
   - After these steps, each turn gives every device that is due one short step of its
     reset (D10). So a slow device does not hold up the end of a process, and `close`
     does not wait for a device.
-  - Checked by the `last-close` case, and beside a device by `udev-reset`.
+  - Checked by the `delegate-end`, `last-close`, and `stop` cases, and beside a device
+    by `udev-reset`.
 - **O8. A thread takes a slot until it has stopped, and an object while it is
   named.** At most 32 user threads exist, and 16 in one process
   (`KERNEL_STACK_SLOTS`, `PROCESS_THREADS`). Created and live ones count, and those
@@ -873,8 +895,8 @@ rules.
   and the stack from the kernel thread (O7). The other interrupt handlers need no
   check on one CPU: only other threads can mark a thread in user mode, and they
   run only after a switch.
-- **S5 — A process is destroyed after its threads have stopped.** Losing the last
-  handle marks the threads. The address space and the handles go only when no
+- **S5 — A process is taken apart after its threads have stopped.** The end of a
+  process marks them, also when its last handle goes. The address space and the handles go only when no
   thread is left, so CR3 never points at a destroyed
   address space. Checked by the `sched` case (kills of a runnable spinner and
   of a blocked sleeper return every count to baseline) and by the `stop` case.
@@ -1239,12 +1261,18 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
   - A queued message owns one arena reference per handle. Receive moves
     those references into the receiver's table. Destroying a legacy end or
     losing a new end's reader releases its queued handles.
+  - The queue of a new end belongs to its one handle with `READ` (ADR 0046). Only the
+    release of that handle detaches it, in `ipc::finish_loss`. That the end has no
+    reader is not enough: between the two steps of a teardown (O7), other handles to
+    it can close or move. The processes in the queue would then have no link to the
+    process that ends, and its `close` would return too early. Checked by
+    `delegate-end`.
   - The list of a release holds 63 references. It starts with one. An endpoint
     adds the handles of its queue, 32 at most. An endpoint in that queue can have
     handles in its own, but no endpoint among them (X5). A reference leaves the
     list before those it held join. So 31 of the first queue can wait beside 32 of
-    a second one. A process is never on this list, because only handle tables name
-    it, and its teardown releases one handle in each step (O7). The release of a device
+    a second one. A process adds nothing to this list, because its last reference
+    goes to the reaper, and its teardown releases one handle in each step (O7). The release of a device
     adds nothing to the list and starts no step of the device (D11).
   - A `channel_call` that ends without delivery gives back nine references at
     most: its endpoint and the eight handles of a reply. A send that discards a
@@ -1333,13 +1361,11 @@ Established in M17 (ADR 0020) and extended in M18 (ADR 0021). The
     condition that holds wins over a deadline that has passed.
   - `process::is_settled`, the state of the thread object, and
     `objects::device::is_settled` say when an object has settled. A process has
-    settled once its last thread has stopped. The hold that says so has also taken
-    its rights from every end of a new channel in its handle table. Ends in a queue
-    that nobody can read any more go later. The ends of old channels, the other
-    handles, and the memory go in the teardown, after the last handle to the process.
+    settled once it has given everything back: its handles, with the ends of new and
+    old channels, the ends in queues that only it could read, and its memory (O7).
   - The scheduler keeps a wake that arrives between unlocking and parking.
   - Checked by the `msg`, `msg-negative`, `shm`, `shm-negative`, `threads`, `stop`,
-    `udev-reset`, and `udev-negative` cases.
+    `delegate-end`, `udev-reset`, and `udev-negative` cases.
 - **X10. Call IDs bind one reply to one outstanding request.** Each
   caller endpoint keeps up to 16 outstanding or abandoned IDs. Allocation
   ranges from 0x8000 through 0xFFFF and skips any ID still in the table.
@@ -1380,8 +1406,9 @@ cases check these rules.
   on, and no process can hold a handle to itself or its ancestors. Closing
   it ends the child, and `close` returns when the child is gone (O7).
   Destroying the parent closes the parent's table, which ends the child in the
-  same way. A console claim goes when `wait` has reported the end, when the
-  process is destroyed, or with its last console handle that has `READ`.
+  same way. A child that ends closes its own table, which ends its children too,
+  whether its parent closes the handle or not. A console claim goes with the last
+  console handle that has `READ`, at the latest in the teardown (O7).
 - **R5 — Program limits are shared, not duplicated.** The stack layout,
   program page budget, grant count, and argument length live in
   `abi::process`. The kernel's loading policy and the host packer both use

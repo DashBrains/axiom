@@ -127,9 +127,13 @@ impl Caller {
 
     /// Runs the user threads until the posted call has returned.
     fn finish(&self, process: Handle) -> Result<u64, AxiomError> {
-        while !self.is_done() {
+        loop {
+            // The mailbox goes with the process, so this look comes first.
             if let Ok(Some(result)) = process::try_wait(process) {
                 panic!("the syscall proxy stopped: {result:?}");
+            }
+            if self.is_done() {
+                break;
             }
             scheduler::kernel_yield();
         }
@@ -386,7 +390,7 @@ impl Proxy {
 
     /// Waits for the posted syscall's result, and looks for it before each turn
     /// of the reaper. So the kernel is as the call has left it.
-    #[cfg(feature = "test-last-close")]
+    #[cfg(any(feature = "test-delegate-end", feature = "test-last-close"))]
     pub(super) fn returned(&mut self) -> Result<u64, AxiomError> {
         loop {
             scheduler::yield_now();

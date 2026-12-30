@@ -92,6 +92,7 @@ fn push_input(byte: u8) {
     feature = "test-edit",
     feature = "test-user-copy",
     feature = "test-stop",
+    feature = "test-delegate-end",
     feature = "test-last-close",
     feature = "test-threads"
 ))]

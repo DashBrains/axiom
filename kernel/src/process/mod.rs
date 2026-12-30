@@ -13,9 +13,9 @@
 //! child ends.
 //!
 //! [`end`] is the only way in which a process ends: it stores the reason and
-//! marks the threads. The process has ended for those who wait once its last
-//! thread has stopped. The exit status stays available until the last process
-//! handle is closed. The cleanup is in `objects::reaper`.
+//! marks the threads. Once the last of them has stopped, `objects::reaper` gives
+//! back the handles and the memory. Then the process is settled, and those who wait
+//! get its exit ([`ended`]), which stays until the last process handle is closed.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,7 @@ use crate::objects::reaper::{self, Teardown};
 use crate::objects::{
     self, Delegation, HandleRef, Object, ObjectArena, PROCESS_HANDLES, PROCESS_THREADS, Process,
     ProcessHandles, ProcessState, Thread, ThreadLife, arena_error, drop_reference,
+    has_console_reader,
 };
 use crate::scheduler::{self, NewThread, ThreadEnd, ThreadSet};
 use loader::LoadError;
@@ -308,7 +309,6 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             label: process_label,
             waiters: ThreadSet::EMPTY,
             reads_console: false,
-            end_reported: false,
             teardown: Teardown::default(),
         })?;
         let process = registration
@@ -322,9 +322,7 @@ pub(crate) fn create(request: NewProcess<'_>) -> Result<ObjectId, LoadError> {
             thread.process = process;
         }
         #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-        {
-            *LAST_CREATED.lock() = Some((process, registers));
-        }
+        note_grants(registration.arena, process, registers)?;
         Ok(process)
     });
 
@@ -564,11 +562,8 @@ pub(crate) fn live_threads(arena: &ObjectArena, id: ObjectId) -> ThreadSet {
 /// again (S6), except those that wait for a word, which needs no handle. Without a
 /// handle to read the console with, the process gives up its claim to the input.
 pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &ProcessHandles) {
-    let reads_console = handles.iter().any(|(access, _)| {
-        access.kind == ObjectKind::Console && access.rights.contains(Rights::READ)
-    });
     if let Ok(process) = process_mut(arena, id) {
-        process.reads_console &= reads_console;
+        process.reads_console &= has_console_reader(handles);
     }
 
     let for_words = address_space(arena, id).map_or(ThreadSet::EMPTY, AddressSpace::word_waiters);
@@ -577,15 +572,14 @@ pub(crate) fn handles_changed(arena: &mut ObjectArena, id: ObjectId, handles: &P
 
 /// Whether a process has claimed the console input: one of its threads has
 /// waited in a console `read`. Between two reads the input is still its own, so
-/// the kernel shell leaves it alone. The claim ends when the end of the process
-/// has been reported, when the process is gone, or when it loses its last
-/// handle to read the console with.
+/// the kernel shell leaves it alone. The claim ends when the process loses its last
+/// handle to read the console with, at the latest before it is settled.
 pub(crate) fn console_input_claimed() -> bool {
     objects::with_objects(|arena, _| {
         arena.iter().any(|(_, object)| {
             object
                 .as_process()
-                .is_ok_and(|process| process.reads_console && !process.end_reported)
+                .is_ok_and(|process| process.reads_console)
         })
     })
 }
@@ -604,7 +598,8 @@ pub(crate) fn version(arena: &ObjectArena, id: ObjectId) -> Result<Version, Axio
 
 /// Ends the process `id`: stores the first reason, stops its created threads,
 /// and marks the live ones, all in this hold. The threads stop before they
-/// return to their program, and the reaper does the rest.
+/// return to their program. Without a live thread the reaper gets the process at
+/// once, and otherwise when it has taken the last one.
 pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
     let Ok(process) = process_mut(arena, id) else {
         return;
@@ -627,6 +622,10 @@ pub(crate) fn end(arena: &mut ObjectArena, id: ObjectId, reason: ProcessState) {
             ThreadLife::Live => scheduler::mark(*slot, ThreadEnd::WithProcess),
             ThreadLife::Stopped(_) => {}
         }
+    }
+
+    if live_threads(arena, id).is_empty() {
+        reaper::begin(arena, id);
     }
 }
 
@@ -857,32 +856,25 @@ pub(crate) fn drop_unstarted(id: ObjectId, dropper: Option<ObjectId>) {
     released.finish();
 }
 
-/// How the process `id` ended, once its last thread has stopped. `None` before.
+/// Whether the process `id` is settled: it has ended, its handles and its memory are
+/// gone, and its exit can be read. The one place that decides it, for `wait` and
+/// `object_wait`.
+pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> bool {
+    process_ref(arena, id).is_ok_and(|process| process.teardown.is_settled())
+}
+
+/// How the process `id` ended, once it is settled. `None` before.
 ///
 /// # Errors
 ///
-/// `Busy` if the process has not been started.
+/// `InvalidHandle` if the process is gone.
 pub(crate) fn ended(arena: &ObjectArena, id: ObjectId) -> Result<Option<UserReturn>, AxiomError> {
     let process = process_ref(arena, id)?;
     match process.state {
-        ProcessState::Ready => Err(AxiomError::Busy),
-        ProcessState::Finished(result) if process.threads.iter().all(Option::is_none) => {
-            Ok(Some(result))
-        }
-        ProcessState::Running | ProcessState::Finished(_) | ProcessState::Killed => Ok(None),
+        ProcessState::Finished(result) => Ok(process.teardown.is_settled().then_some(result)),
+        // A killed one has no handle left to ask with.
+        ProcessState::Ready | ProcessState::Running | ProcessState::Killed => Ok(None),
     }
-}
-
-/// Whether the process `id` is settled: it has ended, and its exit can be read.
-/// [`ended`] decides it, so `wait` and `object_wait` never disagree.
-pub(crate) fn is_settled(arena: &ObjectArena, id: ObjectId) -> bool {
-    matches!(ended(arena, id), Ok(Some(_)))
-}
-
-/// Records that a `wait` reports the end of the process `id`.
-pub(crate) fn report_end(arena: &mut ObjectArena, id: ObjectId) -> Result<(), AxiomError> {
-    process_mut(arena, id)?.end_reported = true;
-    Ok(())
 }
 
 /// The exit status if the process has finished, without blocking; starts
@@ -894,11 +886,7 @@ pub(crate) fn try_wait(process: Handle) -> Result<Option<UserReturn>, AxiomError
             start_locked(arena, id)?;
         }
 
-        let ended = ended(arena, id)?;
-        if ended.is_some() {
-            report_end(arena, id)?;
-        }
-        Ok(ended)
+        ended(arena, id)
     })
 }
 
@@ -946,11 +934,24 @@ pub(crate) fn slot_behind(process: Handle, thread: Handle) -> Result<usize, Axio
     })
 }
 
-/// How the thread behind `thread` in the process's own table ended.
-#[cfg(feature = "test-threads")]
-pub(crate) fn end_behind(process: Handle, thread: Handle) -> Result<Option<ThreadEnd>, AxiomError> {
-    with_process(process, Rights::READ, |arena, _, id| {
+/// A new kernel handle to the thread behind `thread` in the process's own table. It
+/// outlives the table.
+#[cfg(any(feature = "test-threads", feature = "test-delegate-end"))]
+pub(crate) fn handle_behind(process: Handle, thread: Handle) -> Result<Handle, AxiomError> {
+    with_process(process, Rights::READ, |arena, kernel, id| {
         let (_, _, thread) = process_ref(arena, id)?.handles.resolve(thread)?;
+        arena.retain(thread).map_err(arena_error)?;
+        kernel
+            .insert(Access::new(ObjectKind::Thread, THREAD_RIGHTS), thread)
+            .inspect_err(|_| unretain(arena, thread))
+    })
+}
+
+/// How the thread behind a kernel handle ended.
+#[cfg(any(feature = "test-threads", feature = "test-delegate-end"))]
+pub(crate) fn thread_end(thread: Handle) -> Result<Option<ThreadEnd>, AxiomError> {
+    objects::with_objects(|arena, kernel| {
+        let (_, _, thread) = kernel.resolve(thread)?;
         Ok(match thread_ref(arena, thread)?.state {
             ThreadLife::Created | ThreadLife::Live => None,
             ThreadLife::Stopped(end) => Some(end),
@@ -958,16 +959,13 @@ pub(crate) fn end_behind(process: Handle, thread: Handle) -> Result<Option<Threa
     })
 }
 
-/// Processes whose end no `wait` has reported (test kernels).
+/// Settled processes that a handle keeps (test kernels).
 #[cfg(feature = "test-user-copy")]
-pub(crate) fn unreported_ends() -> usize {
+pub(crate) fn settled_processes() -> usize {
     objects::with_objects(|arena, _| {
         arena
             .iter()
-            .filter_map(|(id, object)| Some((id, object.as_process().ok()?)))
-            .filter(|(id, process)| {
-                !process.end_reported && matches!(ended(arena, *id), Ok(Some(_)))
-            })
+            .filter(|&(id, _)| is_settled(arena, id))
             .count()
     })
 }
@@ -1039,42 +1037,64 @@ pub(crate) fn delegate_into(
     })
 }
 
-/// The process created last and its entry registers. The thread that held them
-/// is gone when a case looks at them.
+/// What a process was started with. It can have ended when a case asks.
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
-static LAST_CREATED: crate::synchronization::Lock<Option<(ObjectId, [u64; 6])>> =
+#[derive(Clone, Copy)]
+struct StartedWith {
+    process: ObjectId,
+    /// Kind and rights of each handle in its entry registers.
+    grants: [Option<(ObjectKind, Rights)>; MAX_GRANTS],
+    /// All handles in its table.
+    handles: usize,
+}
+
+/// The process created last.
+#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+static LAST_CREATED: crate::synchronization::Lock<Option<StartedWith>> =
     crate::synchronization::Lock::new(crate::synchronization::LockName::Test, None);
 
-/// The kind and rights of each handle a child was started with, read from
-/// its entry registers, and how many handles its table holds (test
-/// kernels). `child` is a handle in `parent`'s own table, and the process
-/// created last.
+/// Keeps what the process `id` was created with, for [`child_grants`].
+#[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
+fn note_grants(arena: &ObjectArena, id: ObjectId, registers: [u64; 6]) -> Result<(), AxiomError> {
+    let table = &process_ref(arena, id)?.handles;
+    let mut grants = [None; MAX_GRANTS];
+    for (grant, raw) in grants.iter_mut().zip(registers) {
+        if raw != 0 {
+            let raw = u32::try_from(raw).map_err(|_| AxiomError::InvalidHandle)?;
+            let (kind, rights, _) = table.resolve(Handle::from_raw(raw))?;
+            *grant = Some((kind, rights));
+        }
+    }
+
+    *LAST_CREATED.lock() = Some(StartedWith {
+        process: id,
+        grants,
+        handles: table.stats().in_use,
+    });
+    Ok(())
+}
+
+/// The kind and rights of each handle a child was started with, and how many
+/// handles its table had then (test kernels). `child` is a handle in `parent`'s own
+/// table, and the process created last.
 #[cfg(any(feature = "test-spawn", feature = "test-shm-negative"))]
 pub(crate) fn child_grants(
     parent: Handle,
     child: Handle,
 ) -> Result<(alloc::vec::Vec<(ObjectKind, Rights)>, usize), AxiomError> {
-    with_process(parent, Rights::READ, |arena, _, id| {
+    let started = with_process(parent, Rights::READ, |arena, _, id| {
         let child = process_ref(arena, id)?
             .handles
             .get(child, Access::new(ObjectKind::Process, Rights::READ))?;
-        let process = process_ref(arena, child)?;
-        let (_, registers) = LAST_CREATED
+        LAST_CREATED
             .lock()
-            .filter(|&(created, _)| created == child)
-            .ok_or(AxiomError::NotFound)?;
-
-        let mut grants = alloc::vec::Vec::new();
-        for &raw in registers.iter().take(MAX_GRANTS) {
-            if raw != 0 {
-                let handle =
-                    Handle::from_raw(u32::try_from(raw).map_err(|_| AxiomError::InvalidHandle)?);
-                let (kind, rights, _) = process.handles.resolve(handle)?;
-                grants.push((kind, rights));
-            }
-        }
-        Ok((grants, process.handles.stats().in_use))
-    })
+            .filter(|started| started.process == child)
+            .ok_or(AxiomError::NotFound)
+    })?;
+    Ok((
+        started.grants.into_iter().flatten().collect(),
+        started.handles,
+    ))
 }
 
 /// The process's address space object, which the process keeps alive.

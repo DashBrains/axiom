@@ -86,8 +86,8 @@ of the handle that starts the device are the ones that end it.
 
 - **No circle.** The device object points to no process and no process is kept alive by it. An
   identity has a generation, so an old one never finds a new object.
-- **The last handle.** Its reference is not dropped. It moves to the teardown, as that of a process
-  moves to the reaper. A ready, ended, or stuck object loses it at once, because no step is left to
+- **The last handle.** Its reference is not dropped. It moves to the teardown. (That of a process is
+  dropped, because the reaper takes one of its own.) A ready, ended, or stuck object loses it at once, because no step is left to
   run and the registry holds the pins. So a device in a dropped message adds nothing to the release
   list of [ADR 0059](0059-threads-thread-local-storage-and-vector-state.md), and that list keeps its
   bound.
@@ -457,9 +457,9 @@ bus mastering is off.
 
 **`close` does not wait for a device.** When the last handle to a process goes, `close` returns
 after threads, handles, and mappings are gone, as ADR 0059 says. Frames that a device holds follow
-later. `device_wait` tells when, unless the device is stuck. With [ADR
-0063](0063-delegated-process-control.md), which is not built yet, this also holds for `wait` and for
-everyone who watches the process.
+later. `device_wait` tells when, unless the device is stuck. `wait` and
+everyone who watches the process see its end after the same teardown ([ADR
+0063](0063-delegated-process-control.md)), so this holds for them too.
 
 ### A device that does not confirm
 

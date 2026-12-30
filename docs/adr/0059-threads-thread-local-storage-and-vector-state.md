@@ -157,7 +157,7 @@ page, or the reaper.
 | A map or an unmap that has marked its range | One pass to its end, with one turn for each group of 512 pages. The present range of 1 GiB has at most 512 groups. |
 | A protect that has marked its range | Two such passes |
 | A file call or `spawn` | No mark can arrive before its effect, because these do not give up the CPU. Each disk request keeps its limit of 100 ticks. |
-| Teardown of an ended process | One reference in each step of the reaper |
+| Teardown of an ended process | One reference in each step of the reaper, after one hold that looks at each handle |
 
 **A protect takes two passes.** It first takes the lost access away in the whole range, and then
 gives the new access. ADR 0045 asks for this once siblings can run.
@@ -168,8 +168,8 @@ Once the range is marked, the thread only yields, and it stops after the last gr
 live thread holds the process, and with it the address space. ADR 0045 gets the sentence "Until
 other work can take over a change, the thread that runs it finishes it before it stops."
 
-This changes with [ADR 0063](0063-delegated-process-control.md), which is not built yet. A change in
-the address space of an ended process will be given up, and its thread stops at the next hold.
+This changes with [ADR 0063](0063-delegated-process-control.md), whose part for address spaces is not
+built yet. A change in the address space of an ended process will be given up, and its thread stops at the next hold.
 
 ### A page fault in a changing range
 
@@ -200,6 +200,7 @@ only if the permissions after the change allow the access. Otherwise it is real 
 | A handle, in a table or in a queued message, and `spawn` for a child that has none yet | Its object |
 | A process | Its address space, and each created or live thread |
 | A live thread | Its process |
+| The reaper | Each process that has ended and has no live thread, until it is settled and all that it dropped is gone |
 | A created or stopped thread | Nothing |
 
 A process and its live threads hold each other. Every end of a process marks its threads and so
@@ -208,9 +209,9 @@ object, which has just the exit record. The kernel stack, the save area, and the
 the scheduler slot, which is free again.
 
 **The last handle.** Only the release of a handle asks whether it was the last one, in the same
-hold. For a process it was if only the references of its live threads are left. For a created thread
-it was if only that of its process is left. The first thread starts without a handle, so this never
-stops it early.
+hold. For a process it was if only the references of its live threads and of the reaper are left. For
+a created thread it was if only that of its process is left. The first thread starts without a
+handle, so this never stops it early.
 
 ### A live thread stops
 
@@ -221,18 +222,16 @@ stops it early.
 4. The reaper runs in the next turn of the kernel thread. In one hold it frees the slot and the
    stack, copies the record into the thread object, takes the thread off the list of its process,
    drops the thread's reference to the process, and wakes those who wait for the thread.
-5. If no live thread is left, the same hold ends the process, unless it had ended before, stops its
-   created threads, and wakes those who wait with the old `wait`. New channels lose the reader and
-   the writers that the process had, as ADR 0046 asks, and the reaper empties their queues. So
-   `wait`, the peers, and all who wait see the end in one hold. A send before that hold is a send to
-   a process that is about to end: it succeeds, and the message is dropped with the queue.
-6. If no reference to the process is left, the same hold gives it to the reaper for the teardown
-   below.
+5. If no live thread is left, the same hold ends the process, unless it had ended before, and stops
+   its created threads. Nobody sees the end yet. A send before the first step of the teardown is a
+   send to a process that is about to end: it succeeds, and the message is dropped with the queue.
+6. The same hold gives the process to the reaper for the teardown below. The reaper has a reference
+   from then on.
 7. The process's reference to the stopped thread is dropped in the same hold. The object holds
    nothing, so nothing else goes with it.
 
-Steps 4 to 7 are one hold. So outside it, the references to a process are always its handles and its
-live threads, and neither is taken for the other.
+Steps 4 to 7 are one hold. So outside it, the references to a process are always its handles, its
+live threads, and that of the reaper, and none is taken for another.
 
 **A created thread** is never in the scheduler. The hold that stops it writes its record, frees its
 slot and stack, takes it off the list, wakes its waiters, and drops the reference.
@@ -241,19 +240,21 @@ Nothing here allocates or needs a free slot of any table, so a stop works when a
 
 ### A process is destroyed
 
-The teardown starts when all threads have stopped and no handle is left. So no handle of the process
-closes before its last thread has stopped, as [ADR 0052](0052-service-lifecycle.md) requires. An
-ended process with a handle left in its parent keeps its table and memory, as today. [ADR
-0063](0063-delegated-process-control.md#the-end-of-a-process) changes this: the teardown will start
-when the last thread has stopped, also if a handle exists, and `wait` returns after it. That is not
-built yet.
+The teardown starts when all threads have stopped, also if a handle to the process exists. No handle
+of the process closes before that, as [ADR 0052](0052-service-lifecycle.md) requires. [ADR
+0063](0063-delegated-process-control.md#the-end-of-a-process) has the whole order and its reasons.
+Until then an ended process with a handle left in its parent kept its table and memory.
 
-1. The last reference is not dropped. It moves to the reaper, which links the process into its list
-   through a field of the object.
-2. The reaper closes one handle of the table in each step, outside the lock.
-3. It releases the address space, which gives back its mappings one after another.
-4. When every process that this one dropped is gone, one hold drops the last reference, which frees
-   the slot of the object, and settles the link below. Now this process is gone.
+1. The reaper links the process into its list through a field of the object. Each process on the
+   list gets one step in turn.
+2. One hold withdraws the rights of all new channel ends in the table. Then each step tells those
+   who watch one end and closes its handle. The queue of an end goes with the one handle that had
+   `READ`, also if other handles keep the end.
+3. The reaper closes one of the other handles in each step, outside the lock.
+4. It releases the address space, which gives back its mappings one after another.
+5. The process is settled. `wait` returns, and only the record is left.
+6. When every process that this one dropped is gone, the reaper drops its reference. If no handle is
+   left, this frees the slot of the object, and settles the link below. Now this process is gone.
 
 **The release list cannot overflow.** Every release starts with one reference: a step of the reaper
 takes one, and a failed `process::create` gives its parts back one after another. An endpoint adds
@@ -282,9 +283,9 @@ its slots, objects, frames, file pins, and channel ends are free. This includes 
 last handle went with it. Nobody waits when the last handle goes in another way, such as with a
 dropped message or the end of a parent, because no program can observe that return.
 
-With the messages of [ADR 0063](0063-delegated-process-control.md) a queue can hold the last handle
-to a process. If the teardown of a process discards such a queue, the dropped process will get a
-link too.
+With the messages of [ADR 0063](0063-delegated-process-control.md), which are not built yet, a queue
+can hold the last handle to a process. If the teardown of a process discards such a queue, the
+dropped process gets a link too.
 
 | Record | Owner | Made | Removed |
 | --- | --- | --- | --- |
@@ -346,9 +347,9 @@ between two calls. Beyond the sections above, these places change:
 the rule until several CPUs run. The turns of ADR 0045 come with that work.
 
 **The console claim** belongs to the process, no longer to a slot. It begins when a thread parks in
-a console `read`. It ends when `wait` has reported the end of the process, when the process is
-destroyed, or when it loses its last console handle with `READ`. [ADR
-0063](0063-delegated-process-control.md) will end it with the process, also if nobody calls `wait`.
+a console `read`. It ends when the process loses its last console handle with `READ`. At the latest
+that is in the teardown, also if nobody calls `wait` ([ADR
+0063](0063-delegated-process-control.md)).
 
 ## Vector state
 

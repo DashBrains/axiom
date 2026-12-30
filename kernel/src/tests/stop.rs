@@ -18,6 +18,8 @@
 //! - **Registrations:** none is left when a handle is closed before or during
 //!   the park.
 //! - **Full tables:** a stop and a teardown need no room.
+//! - **Ends of channels:** what others see while a process with 256 of them ends,
+//!   see [`stop_ends`](super::stop_ends).
 
 #![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
 #![expect(
@@ -52,7 +54,7 @@ use crate::tests::hooks::{
 };
 use crate::tests::mem_client::{ALL, ANY, Client, FREE, PAGE, RW, read_write};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
-use crate::tests::stop_calls;
+use crate::tests::{stop_calls, stop_ends};
 use crate::{console, ipc, memory};
 
 const READ: Rights = Rights::READ;
@@ -87,6 +89,9 @@ pub(super) fn run() {
             stop_calls::closed_at_deadline,
         ),
         ("nor does a stop with full tables", full_tables),
+        ("nor does a process full of ends", stop_ends::full_of_ends),
+        ("nor do two that end together", stop_ends::two_in_turn),
+        ("nor does an end in a queue", stop_ends::queued_end),
     ] {
         group(&mut c);
         c.check(name)

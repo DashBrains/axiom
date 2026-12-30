@@ -5,8 +5,8 @@
 //! then user memory. `spawn` then reads the program file with no lock held,
 //! validates it with `elf-check`, and builds the child with
 //! `process::create`, delegating only the listed grants from the caller's own
-//! table (H4). `wait` blocks, with no lock held (S2), until the child has
-//! ended and its last thread has stopped.
+//! table (H4). `wait` blocks, with no lock held (S2), until the child is settled:
+//! its threads have stopped, and its handles and its memory are gone.
 
 use abi::process::{ExitStatus, Grant, MAX_ARGS, MAX_GRANTS, PROCESS_RIGHTS};
 use abi::{AxiomError, Handle, ObjectKind, Rights};
@@ -145,7 +145,6 @@ pub(super) fn wait(caller: ObjectId, process: u64, pointer: u64) -> Result<u64, 
         };
         let present = round.memory.ready()?;
 
-        process::report_end(round.arena, id)?;
         destination.write_from(&present, &result.status().encode())?;
         Ok(0)
     })

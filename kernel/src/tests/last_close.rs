@@ -18,28 +18,24 @@
 )]
 
 use abi::channel::FOREVER;
-use abi::memory::MapRequest;
-use abi::process::PROCESS_RIGHTS;
 use abi::{AxiomError, Handle, ObjectKind, Rights, syscall, version};
 use alloc::vec::Vec;
 use handle_table::Access;
-use object_arena::ObjectId;
 
 use crate::console;
-use crate::objects::address_space::CHANGE_GROUP;
 use crate::objects::{self, Object, reaper, with_objects};
 use crate::process::usermode::{
     KERNEL_STACK_SLOTS, TakenStacks, UserContext, kernel_stacks_in_use,
 };
 use crate::process::{self, UserReturn};
-use crate::scheduler::{self, Block, ThreadState, clock};
+use crate::scheduler::{self, Block, ThreadState};
 use crate::tests::checks::Checks;
 use crate::tests::counts;
 use crate::tests::hooks::{
-    PATIENCE_TICKS, arm, drop_handle, drop_kernel_handle, exit_beside, has_stopped, hold_changes,
-    registrations, release_changes, resources, turns_until, warm_up,
+    arm, drop_handle, drop_kernel_handle, exit_beside, has_stopped, hold_changes, registrations,
+    release_changes, resources, turns_until, warm_up,
 };
-use crate::tests::mem_client::{ALL, Client, FREE, PAGE, read_write};
+use crate::tests::processes::{all_go, hold, id, slow};
 use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, raw};
 
 const READ: Rights = Rights::READ;
@@ -164,28 +160,6 @@ fn has_family() -> bool {
         && blocked(Block::Input) == 1
 }
 
-fn id(p: &Proxy) -> ObjectId {
-    process::object_id(p.process()).expect("process id")
-}
-
-/// Gives `holder` a handle to `target`, as a `spawn` would.
-fn hold(holder: &Proxy, target: &Proxy) -> Handle {
-    let access = Access::new(ObjectKind::Process, PROCESS_RIGHTS);
-    process::grant_in(holder.process(), access, target.process()).expect("grant")
-}
-
-/// Lets everything run until the processes are gone. `false` if one stays.
-fn all_go(ids: &[ObjectId]) -> bool {
-    let end = clock::ticks() + PATIENCE_TICKS;
-    while ids.iter().any(|&id| process::is_live(id)) {
-        if clock::ticks() > end {
-            return false;
-        }
-        scheduler::kernel_yield();
-    }
-    true
-}
-
 /// Two processes, each with the last handle to the other one.
 fn drop_each_other(c: &mut Checks) {
     let (mut first, _) = Proxy::new(&[]);
@@ -223,22 +197,6 @@ fn drops_itself(c: &mut Checks) {
     drop(p);
     c.check("a process that drops itself goes away")
         .equals(all_go(&[own]), true);
-}
-
-/// A program in the middle of a map of `groups` groups. It stops only after the
-/// last one.
-fn slow(groups: u64) -> Client {
-    let (mut p, _) = Client::new(&[]);
-    let size = groups * CHANGE_GROUP * PAGE;
-    let object = p.create(size, ALL).expect("create");
-    let (number, args) = p.map_args(MapRequest {
-        address: FREE,
-        ..read_write(object, size)
-    });
-    p.proxy.post(number, args);
-    let space = p.hooks();
-    assert!(turns_until(|| space.is_changing(FREE)), "a map has begun");
-    p
 }
 
 /// A closer that ends while the process it closed is still going away.

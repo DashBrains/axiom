@@ -87,8 +87,12 @@ its system call, and stops at the return to user mode. A change of a mapping tha
 has begun is finished first. All waits use one loop in `objects::wait`, which
 checks a condition and registers the thread in one hold of the object lock. The
 reaper in `objects::reaper` runs on the kernel thread. It frees the stacks of
-stopped threads, and destroys ended processes without handles one reference at a
-time. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
+stopped threads. When the last thread of a process has stopped, the reaper takes the
+process apart, whether handles to it exist or not. First every channel end loses the
+rights of the process, in one hold. Then each step tells those who watch one end, or closes one
+other handle. The address space goes last, and then the process is settled and `wait` returns.
+Ended processes get one step each in turn. A settled process keeps only its record, which holds
+its exit. [Threads](adr/0059-threads-thread-local-storage-and-vector-state.md)
 
 A program may use the x87, SSE, and SSE2 registers. A switch saves those of a
 user thread that leaves and has not stopped, and loads those of a user thread
@@ -261,7 +265,8 @@ locks of the runtime use private waits.
 
 ABI 1.11 adds `object_wait`, which waits for conditions of one object until a deadline. A
 channel can be readable, writable, or closed. A process, a thread, and a device can be
-settled. The call returns the conditions that hold, takes nothing, and only says that
+settled, which a process is when its handles and its memory are gone. The call returns the
+conditions that hold, takes nothing, and only says that
 another call is worth trying. It replaces `channel_wait`, whose number stays unused.
 `syscall/object_wait.rs` has one table that says when each condition holds, which right it
 needs, and where the changes that make it true wake the thread.

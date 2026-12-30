@@ -1264,12 +1264,12 @@ fn programs(b: &mut Bench, handles: Handles) {
     let child = child.expect("a child");
 
     let wait = (syscall::WAIT, [raw(child), DATA, 0, 0, 0]);
-    yield_until(|| process::unreported_ends() > 0);
-    let ended = process::unreported_ends();
+    yield_until(|| process::settled_processes() > 0);
+    let ended = process::settled_processes();
     b.refused("wait can be refused", (DATA, wait));
     b.is(
-        "and does not reap the child",
-        ((ended, process::unreported_ends()), (1, 1)),
+        "and leaves the child as it is",
+        ((ended, process::settled_processes()), (1, 1)),
     );
     b.change(DATA, PageChange::Leave);
     b.post("wait waits for its output", wait);

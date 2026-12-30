@@ -1,0 +1,877 @@
+//! `test-delegate-end`: what an ended process gives back, and when (O7, ADR 0063).
+//!
+//! The kernel test gives the user threads turns without the reaper, lets the reaper
+//! do one step at a time, or makes it skip the turns of one process.
+//!
+//! - **States:** nobody sees the end before everything is back, and then a handle
+//!   keeps only the record.
+//! - **Reasons:** the first one counts, for the process and for each thread.
+//! - **Turns:** an ended process whose steps do not come holds up no other one.
+//! - **Handles:** a process that keeps itself, or one that keeps it, goes away. One
+//!   whose process handle was dropped does not go before what it dropped.
+//! - **Console:** the input goes back with the teardown, also if nobody waits.
+//! - **Old programs:** a program of a 1.0 release starts itself as its child.
+
+#![expect(clippy::expect_used, reason = "a QEMU test case fails by panicking")]
+
+use abi::channel::{FOREVER, MESSAGE_HANDLES};
+use abi::conditions::Conditions;
+use abi::process::{ExitStatus, PROCESS_RIGHTS};
+use abi::{AxiomError, Handle, ObjectKind, syscall, user};
+use alloc::vec::Vec;
+use handle_table::Access;
+use object_arena::ObjectId;
+
+use crate::console;
+use crate::console::shell::ShellTask;
+use crate::ipc::{self, NativeMessage, Payload, Transfer};
+use crate::objects::{self, Object, ProcessState, reaper, with_objects};
+use crate::process::usermode::{TakenStacks, UserContext, kernel_stacks_in_use};
+use crate::process::{self, UserReturn};
+use crate::scheduler::task::Executor;
+use crate::scheduler::{Block, ThreadEnd, clock};
+use crate::tests::checks::Checks;
+use crate::tests::hooks::{
+    PATIENCE_TICKS, arm, drop_kernel_handle, exit_beside, has_stopped, hold_changes, registrations,
+    release_changes, resources, settles, skip_turns, turn, turns_until, waits_in, warm_up,
+};
+use crate::tests::msg::{COPY, READ, WRITE, current, holds, moving, pair, poll, send, wait_args};
+use crate::tests::processes::{all_go, copy_writer, hold, id, link, slow};
+use crate::tests::proxy::{DATA, PATH_A, PATH_B, Proxy, Sibling, raw};
+use crate::tests::{Counts, counts};
+
+/// A code that no other end has.
+const ENDED: u64 = 9;
+/// The code of a second cause.
+const LATER: u64 = 10;
+/// More steps than the end of any process here has.
+const MANY_STEPS: usize = 100;
+/// Turns for a woken thread to finish its call.
+const TURNS: u64 = 4;
+/// An address without a page.
+const HOLE: u64 = user::WINDOW_START;
+
+pub(super) fn run() {
+    let mut c = Checks::new("delegate-end");
+    warm_up();
+    let baseline = resources();
+
+    for (name, group) in [
+        ("the steps leave nothing", states as fn(&mut Checks)),
+        ("nor do the reasons", reasons),
+        ("nor do ends by the last handle", last_handle),
+        ("nor do skipped turns", skipped_turns),
+        ("nor does a process that never ran", never_ran),
+        ("nor does a reader of the console", console_reader),
+        ("nor do the closes", closes),
+        ("nor does a process that keeps itself", keeps_itself),
+        ("nor do two that keep each other", keep_each_other),
+        (
+            "nor does one that dropped another",
+            outlives_what_it_dropped,
+        ),
+        ("nor do created threads", created_threads),
+        ("nor do processes in a queue", queued_processes),
+        ("nor do 1.0 programs that close", old_program_closes),
+        ("nor one that leaves its child", old_program_leaves),
+    ] {
+        group(&mut c);
+        c.check(name)
+            .equals((resources(), registrations()), (baseline.clone(), 0));
+    }
+    c.finish();
+}
+
+fn is_settled(id: ObjectId) -> bool {
+    with_objects(|arena, _| process::is_settled(arena, id))
+}
+
+fn waits_for_process(block: Block) -> bool {
+    matches!(block, Block::Process { .. })
+}
+
+/// Lets everything run until the reaper has nothing left to do.
+fn finish_reaper() {
+    assert!(settles(|| !reaper::has_work()), "the reaper finishes");
+}
+
+/// Closes the kernel's handle to the program, without the wait for its end.
+fn let_go(p: Proxy) {
+    drop_kernel_handle(p.process());
+    // It would close the same handle.
+    core::mem::forget(p);
+}
+
+/// The counts with one ended process more, to which the kernel has a handle.
+fn with_record(before: Counts) -> Counts {
+    Counts {
+        live_objects: before.live_objects + 1,
+        processes: before.processes + 1,
+        kernel_handles: before.kernel_handles + 1,
+        ..before
+    }
+}
+
+/// The reaper does one step of an end at a time, and two programs wait for it.
+fn states(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut parent, _) = current(&[]);
+    let mut sibling = parent.sibling();
+    let before = counts();
+    let (mut child, grants) = current(&[(boot.root, READ | COPY)]);
+    let root = *grants.first().expect("one handle");
+    child
+        .open(root, "bin/hello", u64::from(READ.bits()))
+        .expect("open");
+    pair(&mut child, 64, 0);
+    let to_child = hold(&parent, &child);
+    parent.post(syscall::WAIT, [raw(to_child), DATA, 0, 0, 0]);
+    sibling.post(
+        syscall::OBJECT_WAIT,
+        wait_args(to_child, Conditions::SETTLED, FOREVER),
+    );
+    assert!(
+        waits_in(parent.slot(), waits_for_process) && waits_in(sibling.slot, waits_for_process),
+        "both wait"
+    );
+    let slot = child.slot();
+    child.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+
+    let mut steps = 0;
+    let mut is_early = false;
+    while !parent.is_done() && steps < MANY_STEPS {
+        is_early |= sibling.is_done() || process::try_wait(child.process()) != Ok(None);
+        reaper::run_one_step();
+        for _ in 0..TURNS {
+            turn();
+        }
+        steps += 1;
+    }
+    c.check("the exit cannot be read while a step is left")
+        .equals(
+            (is_early, steps > 5, steps < MANY_STEPS),
+            (false, true, true),
+        );
+    c.check("when wait returns, only the record is left, although two handles exist")
+        .equals(counts(), with_record(before));
+    c.check("object_wait returns with it").equals(
+        (sibling.is_done(), sibling.finish(), parent.finish()),
+        (true, holds(Conditions::SETTLED), Ok(0)),
+    );
+    c.check("and the exit stays").equals(
+        [parent.wait(to_child), parent.wait(to_child)],
+        [Ok(ExitStatus::Exited(9)); 2],
+    );
+}
+
+/// What ends a process.
+#[derive(Clone, Copy)]
+enum Cause {
+    Exit,
+    LastThread,
+    Fault,
+}
+
+/// When another cause comes from outside.
+#[derive(Clone, Copy)]
+enum Second {
+    Before,
+    After,
+}
+
+/// Each cause with a second one before and after it.
+fn reasons(c: &mut Checks) {
+    let later = Ok(LATER);
+    let first = [
+        (Cause::Exit, (Ok(ENDED), ThreadEnd::Exited(ENDED))),
+        // The code of the last thread is not that of the process, and another
+        // reason can still come before the process has ended.
+        (Cause::LastThread, (later, ThreadEnd::Exited(ENDED))),
+        (Cause::Fault, (Err(Some(HOLE)), ThreadEnd::Faulted)),
+    ];
+    let after = first.map(|(cause, _)| ended_twice(cause, Second::After));
+    c.check("a second reason does not replace the first one")
+        .equals(after, first.map(|(_, end)| end));
+    c.check("also if it comes from outside, and the thread has a reason of its own")
+        .equals(
+            first.map(|(cause, _)| ended_twice(cause, Second::Before)),
+            [(later, ThreadEnd::WithProcess); 3],
+        );
+
+    let (mut p, _) = current(&[]);
+    p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]);
+    c.check("a process whose last thread leaves alone has code 0")
+        .equals(p.end().status(), ExitStatus::Exited(0));
+}
+
+/// Ends a process by `cause` and from outside. Returns its exit code, or the address
+/// whose access faulted, and how its thread ended.
+fn ended_twice(cause: Cause, second: Second) -> (Result<u64, Option<u64>>, ThreadEnd) {
+    let (mut p, _) = current(&[]);
+    let (id, slot) = (id(&p), p.slot());
+    let own = p.call(syscall::THREAD_SELF, [0; 5]).expect("thread_self");
+    let own = Handle::from_raw(u32::try_from(own).expect("a handle"));
+    let record = process::handle_behind(p.process(), own).expect("a kernel handle");
+
+    if matches!(second, Second::Before) {
+        exit_beside(id, LATER);
+    }
+    match cause {
+        Cause::Exit => p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::LastThread => p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]),
+        Cause::Fault => {
+            p.read_around(0, HOLE);
+            p.post(syscall::TICKS, [0; 5]);
+        }
+    }
+    assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+    if matches!(second, Second::After) {
+        exit_beside(id, LATER);
+    }
+
+    let end = match p.end() {
+        UserReturn::Exited(code) => Ok(code),
+        UserReturn::Fault(fault) => Err(fault.address),
+    };
+    let thread = process::thread_end(record).expect("a thread");
+    process::close(record).expect("close");
+    (end, thread.expect("it has stopped"))
+}
+
+/// The last handle ends a process, or finds one that ends already.
+fn last_handle(c: &mut Checks) {
+    let ends = [false, true].map(|has_exited| {
+        let (mut p, _) = current(&[]);
+        let (id, slot) = (id(&p), p.slot());
+        let own = p.call(syscall::THREAD_SELF, [0; 5]).expect("thread_self");
+        let own = Handle::from_raw(u32::try_from(own).expect("a handle"));
+        let record = process::handle_behind(p.process(), own).expect("a kernel handle");
+        if has_exited {
+            p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+            assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+        }
+
+        drop(p);
+        let is_gone = !process::is_live(id);
+        let thread = process::thread_end(record).expect("a thread");
+        process::close(record).expect("close");
+        (is_gone, thread)
+    });
+    c.check("the last handle ends a process, and its thread ends with it")
+        .equals(ends[0], (true, Some(ThreadEnd::WithProcess)));
+    c.check("but it does not replace the code of a thread that has called exit")
+        .equals(ends[1], (true, Some(ThreadEnd::Exited(ENDED))));
+}
+
+/// The first of two ended processes gets no turns.
+fn skipped_turns(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut held, grants) = current(&[(boot.root, READ | COPY)]);
+    let root = *grants.first().expect("one handle");
+    held.open(root, "bin/hello", u64::from(READ.bits()))
+        .expect("open");
+    let (mut other, _) = current(&[]);
+    let files = counts().files;
+
+    skip_turns(Some(id(&held)));
+    for p in [&mut held, &mut other] {
+        let slot = p.slot();
+        p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+        assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+        // It is on the list before the next one ends.
+        reaper::run_one_step();
+    }
+    let has_other = settles(|| is_settled(id(&other)));
+    c.check("a process that gets no turns holds up no other one")
+        .equals(
+            (has_other, is_settled(id(&held)), counts().files),
+            (true, false, files),
+        );
+    skip_turns(None);
+    c.check("and settles with its next turns").equals(
+        (held.end(), counts().files),
+        (UserReturn::Exited(ENDED), files - 1),
+    );
+}
+
+/// A created process has one end of a channel, and its last handle closes.
+fn never_ran(c: &mut Checks) {
+    let created = UserContext::new().expect("a process");
+    let (mut other, _) = current(&[]);
+    let link = link(created.handle(), other.process());
+    // The end stays as an object, so only its rights can go.
+    with_objects(|arena, _| arena.retain(link.end)).expect("a reference");
+    other.post(
+        syscall::OBJECT_WAIT,
+        wait_args(link.far, Conditions::CLOSED, FOREVER),
+    );
+    let waits = waits_in(other.slot(), |block| matches!(block, Block::Message { .. }));
+
+    let id = process::object_id(created.handle()).expect("process id");
+    drop(created);
+    let is_woken = turns_until(|| other.is_done());
+    c.check("a process that ends before it ran closes its channels")
+        .equals((waits, process::is_live(id), is_woken), (true, false, true));
+    c.check("for the one that waits, and for a later look")
+        .equals(
+            [
+                other.finish(),
+                poll(&mut other, link.far, Conditions::READABLE),
+            ],
+            [holds(Conditions::CLOSED), holds(Conditions::READABLE)],
+        );
+    objects::release(&[link.end]);
+}
+
+/// The parent, here the kernel, keeps the handle to a reader and never waits.
+fn console_reader(c: &mut Checks) {
+    let boot = objects::boot_handles().expect("boot handles");
+    let (mut p, grants) = current(&[(boot.console, READ | WRITE | COPY)]);
+    let input = raw(*grants.first().expect("one handle"));
+    p.post(syscall::READ, [input, DATA, 8, 0, 0]);
+    arm(1, || console::inject_input(b"k"));
+    p.finish().expect("read");
+
+    let mut shell = ShellTask::new();
+    let mut executor: Executor<'_, 1> = Executor::new();
+    executor.spawn(&mut shell).expect("spawn the kernel shell");
+    console::inject_input(b"\r");
+    let mut polls = 0;
+    executor.run_until(|| {
+        polls += 1;
+        polls > 20
+    });
+    let is_kept = console::input_available();
+    c.check("the kernel shell leaves the input to a program that has read it")
+        .equals((is_kept, process::console_input_claimed()), (true, true));
+
+    p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    let end = clock::ticks() + PATIENCE_TICKS;
+    executor.run_until(|| !console::input_available() || clock::ticks() > end);
+    c.check("and gets it after the end, although nobody has waited for that")
+        .equals(
+            (console::input_available(), process::console_input_claimed()),
+            (false, false),
+        );
+}
+
+/// `close` of the last handle to a process that has settled, or never ran.
+fn closes(c: &mut Checks) {
+    closes_one_between(c);
+    let (mut first, _) = current(&[]);
+
+    hold_changes();
+    let last = slow(2);
+    let (mut middle, _) = current(&[]);
+    let ids = [id(&middle), id(&last.proxy)];
+    hold(&middle, &last.proxy);
+    let to_middle = hold(&first, &middle);
+    drop(last);
+    let mut waiting = [first.sibling(), first.sibling()];
+    let [wait, object_wait] = &mut waiting;
+    wait.post(syscall::WAIT, [raw(to_middle), DATA, 0, 0, 0]);
+    object_wait.post(
+        syscall::OBJECT_WAIT,
+        wait_args(to_middle, Conditions::SETTLED, FOREVER),
+    );
+    assert!(
+        waiting
+            .iter()
+            .all(|sibling| waits_in(sibling.slot, waits_for_process)),
+        "both wait"
+    );
+    middle.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    let end = middle.end();
+    drop(middle);
+    let is_awake = turns_until(|| waiting.iter().all(Sibling::is_done));
+    let results = waiting
+        .each_mut()
+        .map(|sibling| sibling.is_done().then(|| sibling.finish()));
+    c.check("threads that wait for a process wake while one that it had dropped still ends")
+        .equals(
+            (is_awake, results),
+            (true, [Some(Ok(0)), Some(holds(Conditions::SETTLED))]),
+        );
+    let settled = poll(&mut first, to_middle, Conditions::SETTLED);
+    first.post(syscall::CLOSE, [raw(to_middle), 0, 0, 0, 0]);
+    let waits = waits_in(first.slot(), waits_for_process);
+    finish_reaper();
+    c.check("a process settles while one that it had dropped still ends")
+        .equals(
+            (end, settled),
+            (UserReturn::Exited(ENDED), holds(Conditions::SETTLED)),
+        );
+    c.check("but its last close waits for that one").equals(
+        (waits, first.is_done(), ids.map(process::is_live)),
+        (true, false, [true; 2]),
+    );
+    release_changes();
+    c.check("and returns when both are gone").equals(
+        (first.returned(), ids.map(process::is_live)),
+        (Ok(0), [false; 2]),
+    );
+
+    let (mut alone, _) = current(&[]);
+    let alone_id = id(&alone);
+    let to_alone = hold(&first, &alone);
+    alone.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    alone.end();
+    drop(alone);
+    finish_reaper();
+    let was_live = process::is_live(alone_id);
+    first.post(syscall::CLOSE, [raw(to_alone), 0, 0, 0, 0]);
+    c.check("the last close of a settled process without one returns")
+        .equals(
+            (was_live, first.returned(), process::is_live(alone_id)),
+            (true, Ok(0), false),
+        );
+
+    let created = UserContext::new().expect("a process");
+    let created_id = process::object_id(created.handle()).expect("process id");
+    let access = Access::new(ObjectKind::Process, PROCESS_RIGHTS);
+    let to_created = process::grant_in(first.process(), access, created.handle()).expect("grant");
+    drop(created);
+    let settled = poll(&mut first, to_created, Conditions::SETTLED);
+    first.post(syscall::CLOSE, [raw(to_created), 0, 0, 0, 0]);
+    c.check("and so does that of a process that never ran")
+        .equals(
+            (settled, first.returned(), process::is_live(created_id)),
+            (Err(AxiomError::TimedOut), Ok(0), false),
+        );
+}
+
+/// The closed process holds the last handle to one that has settled, and that one
+/// has dropped a process that still ends.
+fn closes_one_between(c: &mut Checks) {
+    let (mut closer, _) = current(&[]);
+    let (owner, _) = current(&[]);
+    let (mut settled, _) = current(&[]);
+    hold_changes();
+    let last = slow(2);
+    let [settled_id, last_id] = [id(&settled), id(&last.proxy)];
+    hold(&settled, &last.proxy);
+    hold(&owner, &settled);
+    drop(last);
+    settled.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    settled.end();
+    drop(settled);
+
+    let owner_id = close_last(&mut closer, owner);
+    close_waits(
+        c,
+        "a close waits for a settled process that the closed one had dropped",
+        (closer, &[owner_id, settled_id, last_id]),
+    );
+}
+
+/// `closer` closes the last handle to `owner`, whose thread stops. The reaper gets no
+/// turn.
+fn close_last(closer: &mut Proxy, owner: Proxy) -> ObjectId {
+    let (owner_id, slot) = (id(&owner), owner.slot());
+    let to_owner = hold(closer, &owner);
+    drop(owner);
+    closer.post(syscall::CLOSE, [raw(to_owner), 0, 0, 0, 0]);
+    assert!(
+        waits_in(closer.slot(), waits_for_process),
+        "the close waits"
+    );
+    assert!(turns_until(|| has_stopped(slot)), "the thread stops");
+    owner_id
+}
+
+/// The posted `close` returns only when all these processes are gone. One of them
+/// cannot stop yet, and the others wait for it.
+fn close_waits(c: &mut Checks, name: &str, (mut closer, ids): (Proxy, &[ObjectId])) {
+    let live = || ids.iter().filter(|&&id| process::is_live(id)).count();
+    finish_reaper();
+    for _ in 0..TURNS {
+        turn();
+    }
+    c.check(name)
+        .equals((closer.is_done(), live()), (false, ids.len()));
+    release_changes();
+    c.check("and returns when all of them are gone")
+        .equals((closer.returned(), live()), (Ok(0), 0));
+}
+
+/// The only handle to a process is in its own table.
+fn keeps_itself(c: &mut Checks) {
+    let (mut p, _) = current(&[]);
+    let own = id(&p);
+    hold(&p, &p);
+    p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    let_go(p);
+    c.check("a process with the only handle to itself goes when it ends")
+        .equals(all_go(&[own]), true);
+    finish_reaper();
+}
+
+fn keep_each_other(c: &mut Checks) {
+    let (mut first, _) = current(&[]);
+    let (mut second, _) = current(&[]);
+    let ids = [id(&first), id(&second)];
+    hold(&first, &second);
+    hold(&second, &first);
+    for p in [&mut first, &mut second] {
+        p.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+    }
+    let_go(first);
+    let_go(second);
+    c.check("two processes with the last handles to each other go when they end")
+        .equals(all_go(&ids), true);
+    finish_reaper();
+}
+
+/// A process ends while one still ends whose last handle it has closed.
+fn outlives_what_it_dropped(c: &mut Checks) {
+    for has_parent in [false, true] {
+        hold_changes();
+        let dropped = slow(2);
+        let dropped_id = id(&dropped.proxy);
+        let (mut p, _) = current(&[]);
+        let mut sibling = p.sibling();
+        let own = id(&p);
+        let handle = hold(&p, &dropped.proxy);
+        drop(dropped);
+        p.post(syscall::CLOSE, [raw(handle), 0, 0, 0, 0]);
+        assert!(waits_in(p.slot(), waits_for_process), "the close waits");
+        sibling.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+        let parent = if has_parent {
+            Some(p)
+        } else {
+            let_go(p);
+            None
+        };
+
+        let settles_alone = settles(|| is_settled(own));
+        finish_reaper();
+        c.check("a process settles, and stays, while one that it dropped still ends")
+            .equals(
+                (settles_alone, [own, dropped_id].map(process::is_live)),
+                (true, [true; 2]),
+            );
+        release_changes();
+        let has_gone = all_go(&[dropped_id]);
+        finish_reaper();
+        if let Some(parent) = parent {
+            c.check("a handle keeps it longer")
+                .equals((has_gone, is_settled(own)), (true, true));
+            drop(parent);
+            c.check("until it closes")
+                .equals(process::is_live(own), false);
+        } else {
+            c.check("and goes with it, if there is no handle")
+                .equals((has_gone, process::is_live(own)), (true, false));
+        }
+    }
+}
+
+/// The last live thread leaves beside created ones.
+fn created_threads(c: &mut Checks) {
+    let before = counts();
+    let stacks = kernel_stacks_in_use();
+    let (mut p, _) = current(&[]);
+    for _ in 0..3 {
+        p.create_thread().expect("thread_create");
+    }
+    let with_threads = kernel_stacks_in_use();
+    p.post(syscall::THREAD_EXIT, [ENDED, 0, 0, 0, 0]);
+    let end = p.end();
+    c.check("threads that nobody has started do not keep a process whose last one leaves")
+        .equals(
+            (with_threads, end, kernel_stacks_in_use()),
+            (stacks + 4, UserReturn::Exited(0), stacks),
+        );
+    c.check("nor anything else of it")
+        .equals(counts(), with_record(before));
+}
+
+/// Puts the references of kernel handles to processes into a message for the channel
+/// end `end`. No call can send a process.
+fn queue_processes(end: ObjectId, processes: [Handle; MESSAGE_HANDLES]) {
+    with_objects(|arena, kernel| {
+        let transfers = processes.map(|process| {
+            let (kind, rights, id) = kernel.resolve(process).expect("a process");
+            arena.retain(id).expect("a reference");
+            Transfer { id, kind, rights }
+        });
+        let Ok(Object::Channel(endpoint)) = arena.get_mut(end) else {
+            panic!("a channel end");
+        };
+        let queue = endpoint.native_queue_mut().expect("a new channel");
+        queue.push_back(NativeMessage {
+            payload: Payload::allocate(0).expect("no bytes"),
+            transfers,
+            count: MESSAGE_HANDLES,
+            sender_label: 0,
+        });
+    });
+}
+
+/// Queues the last handles to eight running processes at the channel end `end`.
+/// Returns the one of them that cannot stop, and the others.
+fn queue_running(end: ObjectId) -> (ObjectId, Vec<ObjectId>) {
+    hold_changes();
+    let held = slow(2);
+    let others: [Proxy; MESSAGE_HANDLES - 1] = core::array::from_fn(|_| current(&[]).0);
+    let mut handles = [held.proxy.process(); MESSAGE_HANDLES];
+    for (handle, other) in handles.iter_mut().skip(1).zip(&others) {
+        *handle = other.process();
+    }
+    queue_processes(end, handles);
+    (id(&held.proxy), others.iter().map(id).collect())
+}
+
+/// Who empties the queue, and who waits for the processes in it.
+fn queued_processes(c: &mut Checks) {
+    let (owner, _) = current(&[]);
+    let (mut closer, _) = current(&[]);
+    let (held, others) = queue_running(link(owner.process(), closer.process()).end);
+    let owner = close_last(&mut closer, owner);
+    assert!(all_go(&others), "the others stop");
+    close_waits(
+        c,
+        "a close waits for the processes in a queue that goes with the closed one",
+        (closer, &[owner, held]),
+    );
+
+    queue_in_a_queue(c);
+    for (name, way) in [
+        (
+            "also if another process closes a copy of the end first",
+            Copy::Closes,
+        ),
+        ("or moves one in a message", Copy::Moves),
+        ("or ends and closes one first", Copy::Ends),
+    ] {
+        copy_goes_first(c, name, way);
+    }
+
+    let (mut owner, _) = current(&[]);
+    let (peer, _) = current(&[]);
+    let link = link(owner.process(), peer.process());
+    let (held, others) = queue_running(link.end);
+    owner.post(syscall::CLOSE, [raw(link.near), 0, 0, 0, 0]);
+    c.check("a close of the channel end itself waits for none of them")
+        .equals((owner.returned(), process::is_live(held)), (Ok(0), true));
+    release_changes();
+    c.check("and they still go away")
+        .equals((all_go(&others), all_go(&[held])), (true, true));
+}
+
+/// The end with the messages lies in the queue of another end, which the closed
+/// process holds.
+fn queue_in_a_queue(c: &mut Checks) {
+    let (owner, _) = current(&[]);
+    let (mut closer, _) = current(&[]);
+    let outer = link(owner.process(), closer.process());
+    let inner = link(closer.process(), closer.process());
+    let (held, others) = queue_running(inner.end);
+    send(
+        &mut closer,
+        outer.far,
+        b"",
+        &[moving(inner.near, READ | WRITE)],
+    )
+    .expect("send");
+
+    let owner = close_last(&mut closer, owner);
+    assert!(all_go(&others), "the others stop");
+    close_waits(
+        c,
+        "or for those in a queue in that queue",
+        (closer, &[owner, held]),
+    );
+}
+
+/// How another process loses a handle to the end that can only write.
+#[derive(Clone, Copy)]
+enum Copy {
+    Closes,
+    Moves,
+    Ends,
+}
+
+/// The rights of the closed process are gone, and its queue is still full. Then the
+/// copy of another process goes.
+fn copy_goes_first(c: &mut Checks, name: &str, way: Copy) {
+    let (owner, _) = current(&[]);
+    let (mut closer, _) = current(&[]);
+    let (mut other, _) = current(&[]);
+    let link = link(owner.process(), closer.process());
+    // In the first slot, so it goes in the first step for this process.
+    let copy = copy_writer(&link, other.process());
+    let (near, _far) = pair(&mut other, 64, 1);
+    let (held, others) = queue_running(link.end);
+    finish_reaper();
+
+    let slot = other.slot();
+    if matches!(way, Copy::Ends) {
+        other.post(syscall::EXIT, [ENDED, 0, 0, 0, 0]);
+        assert!(turns_until(|| has_stopped(slot)), "its thread stops");
+        // It is on the list before the other one, so its steps come first.
+        reaper::run_one_step();
+    }
+    let owner = close_last(&mut closer, owner);
+    reaper::run_one_step();
+    if matches!(way, Copy::Ends) {
+        reaper::run_one_step();
+    }
+    reaper::run_one_step();
+    let state = with_objects(|arena, _| {
+        let end = ipc::endpoint(arena, link.end).expect("the end");
+        (end.has_reader(), end.has_message())
+    });
+    assert_eq!(state, (false, true), "between the two steps for the end");
+
+    match way {
+        Copy::Closes => other.post(syscall::CLOSE, [raw(copy), 0, 0, 0, 0]),
+        Copy::Moves => {
+            other.write(PATH_A, &moving(copy, WRITE).encode());
+            other.post(syscall::CHANNEL_SEND, [raw(near), DATA, 0, PATH_A, 1]);
+        }
+        Copy::Ends => reaper::run_one_step(),
+    }
+    if !matches!(way, Copy::Ends) {
+        assert!(turns_until(|| other.is_done()), "the call returns");
+        assert_eq!(other.finish(), Ok(0), "the call");
+    }
+    assert!(all_go(&others), "the others stop");
+    close_waits(c, name, (closer, &[owner, held]));
+}
+
+/// A program with the archived program, and a channel for its child.
+struct Family {
+    p: Proxy,
+    file: Handle,
+    near: Handle,
+    far: Handle,
+}
+
+impl Family {
+    fn new() -> Self {
+        let boot = objects::boot_handles().expect("boot handles");
+        let (mut p, grants) = current(&[(boot.root, READ | COPY)]);
+        let root = *grants.first().expect("one handle");
+        let file = p
+            .open(root, "bin/family-1.0", u64::from((READ | COPY).bits()))
+            .expect("open");
+        let (near, far) = p.channel().expect("channel");
+        Self { p, file, near, far }
+    }
+
+    /// Starts the program, and looks for the result before each turn of the reaper.
+    fn start(&mut self, args: &[u8]) -> Handle {
+        let grants = [self.file, self.far].map(|handle| abi::process::Grant {
+            handle,
+            rights: READ | COPY,
+        });
+        let records: Vec<_> = grants
+            .iter()
+            .flat_map(abi::process::Grant::encode)
+            .collect();
+        self.p.write(PATH_B, &records);
+        self.p.write(PATH_A, args);
+        self.p.post(
+            syscall::SPAWN,
+            [raw(self.file), PATH_B, 2, PATH_A, args.len() as u64],
+        );
+        let program = self.p.returned().expect("spawn");
+        Handle::from_raw(u32::try_from(program).expect("a handle"))
+    }
+
+    /// Whether nobody can send to this side any more. The reaper gets no turn.
+    fn is_closed(&mut self) -> bool {
+        self.p.post(
+            syscall::OBJECT_WAIT,
+            wait_args(self.near, Conditions::READABLE, 0),
+        );
+        assert!(
+            turns_until(|| self.p.is_done()),
+            "a call that does not wait"
+        );
+        self.p.finish() == holds(Conditions::READABLE)
+    }
+}
+
+/// The program closes a running child, and starts the next one in its place.
+fn old_program_closes(c: &mut Checks) {
+    let mut family = Family::new();
+    let ends = [1, 2].map(|free| {
+        let taken = TakenStacks::all_but(free);
+        let program = family.start(b"close");
+        let end = family.p.wait(program).expect("wait");
+        family.p.close(program).expect("close");
+        drop(taken);
+        end
+    });
+    let failed = 100 + u64::from(AxiomError::OutOfMemory.code());
+    c.check("a 1.0 program needs a thread for its child")
+        .equals(ends[0], ExitStatus::Exited(failed));
+    c.check("and gets that of a running one back with the close of its last handle")
+        .equals(ends[1], ExitStatus::Exited(42));
+}
+
+/// The processes that the kernel created after the one of `p`, oldest first.
+fn younger(p: &Proxy) -> Vec<ObjectId> {
+    let own = id(p);
+    let mut found: Vec<_> = with_objects(|arena, _| {
+        let processes = arena.iter().filter_map(|(id, object)| {
+            let process = object.as_process().ok()?;
+            Some((process.label, id))
+        });
+        processes.filter(|&(_, id)| id != own).collect()
+    });
+    found.sort_unstable_by_key(|&(label, _)| label);
+    found.into_iter().map(|(_, id)| id).collect()
+}
+
+fn has_exited(id: ObjectId) -> bool {
+    with_objects(|arena, _| {
+        let process = arena.get(id).expect("a process").as_process();
+        matches!(process, Ok(process) if !matches!(process.state, ProcessState::Ready | ProcessState::Running))
+    })
+}
+
+/// The program ends while its child runs, and its parent keeps the handle.
+fn old_program_leaves(c: &mut Checks) {
+    let mut family = Family::new();
+    let program = family.start(b"leave");
+    family.p.post(syscall::CLOSE, [raw(family.far), 0, 0, 0, 0]);
+    let has_left = turns_until(|| {
+        family.p.is_done()
+            && matches!(younger(&family.p).as_slice(), &[parent, _] if has_exited(parent))
+    });
+    family.p.finish().expect("close");
+    let &[parent, child] = younger(&family.p).as_slice() else {
+        panic!("the program and its child");
+    };
+    let before = (has_left, has_exited(child), family.is_closed());
+
+    let mut steps = 0;
+    while !family.is_closed() && steps < MANY_STEPS {
+        reaper::run_one_step();
+        steps += 1;
+    }
+    // The table of the child is closed, but the process is not gone.
+    skip_turns(Some(child));
+    c.check("the end of a 1.0 program also ends its child, and with it their channel")
+        .equals(
+            (before, steps < MANY_STEPS, has_exited(child)),
+            ((true, false, false), true, true),
+        );
+    let end = family.p.wait(program);
+    family.p.post(syscall::CLOSE, [raw(program), 0, 0, 0, 0]);
+    let waits = waits_in(family.p.slot(), waits_for_process);
+    c.check("the exit can be read before the child is gone, but close waits")
+        .equals(
+            (end, waits, [parent, child].map(process::is_live)),
+            (Ok(ExitStatus::Exited(42)), true, [true; 2]),
+        );
+    skip_turns(None);
+    c.check("and returns when it is gone").equals(
+        (family.p.returned(), [parent, child].map(process::is_live)),
+        (Ok(0), [false; 2]),
+    );
+}

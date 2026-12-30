@@ -287,7 +287,7 @@ These notes cover the implementation through 0.7.0. The
   the RAM filesystem's data budget. `mkinitramfs` refuses a program whose
   version note is missing or not the present version, also 1.0. `--archived NAME`
   accepts one program without a note or with version 1.0, for a binary kept from a
-  release. `tests/kernel/archived` has one. A change to the version in `abi::version` needs a rebuild
+  release or built from the sources of one. `tests/kernel/archived` has two. A change to the version in `abi::version` needs a rebuild
   of every program, because a 1.n note must match the kernel exactly.
 - Build reproducible archives through `tools/build-image.sh`. rustc can
   translate `/rustc/<commit>/...` panic locations into a machine-local
@@ -485,9 +485,9 @@ These notes cover the implementation through 0.7.0. The
   Preserve the boot and panic row split when changing renderer dimensions
   or output. [ADR 0057](adr/0057-framebuffer-emergency-output.md)
 - The foreground child, or a process with a thread that parked for console
-  input, keeps its claim on the input. It ends when `wait` has reported the
-  end of the process, when the process is destroyed, or when it loses its last
-  console handle with `READ`. The kernel shell reads nothing while it
+  input, keeps its claim on the input. It ends when the process loses its last
+  console handle with `READ`, at the latest in the teardown after its end, also if
+  nobody waits for it. The kernel shell reads nothing while it
   owns input. Shells handle one line per poll. COM1 initialization clears
   the UART FIFOs, so wait for the first prompt before sending input.
   Test ordering with `console::inject_input` because prompt-driven tests
@@ -672,12 +672,23 @@ These notes cover the implementation through 0.7.0. The
   process can wait beside each other. `turns_until` runs user threads until a state
   is reached. Use it instead of a count of turns.
 - The feature `thread-hooks` adds to `user-page-hooks` what `stop`, `last-close`,
-  `fault-wait`, `threads`, `threads-negative`, and `futex` need. `exit_beside` ends a process in the exact
+  `delegate-end`, `fault-wait`, `threads`, `threads-negative`, and `futex` need. `exit_beside` ends a process in the exact
   round that a test names. A second thread cannot do that, because it runs only when
   the first one has given up the CPU. A hook after a round is the point between the
   check and the park. `turn` gives user threads one turn and the reaper none, which shows what
   a call has left when it returns. Compare `resources` before and after each
   group, and check that `registrations` is 0.
+- `delegate-end` looks at the end of a process between two steps.
+  `reaper::run_one_step` does one step, and only `turn` and `turns_until` may run
+  beside it, because every other way to wait runs the reaper too. `skip_turns` makes
+  the reaper skip one ended process. An end of a channel wakes its watchers also when
+  the object goes, so a check of the signal keeps a reference to the end. Take handles
+  to threads with `process::handle_behind` before a process ends, because its own
+  table is empty when `wait` returns. Read the memory of a program, its slot, and its
+  root before that too. A wait for one program gives the reaper turns, and those can
+  also take what another ended program had. `fpu-preempt` waits with `yield_now`
+  until its programs have stopped, and reads all their pages first. `delegate-end` runs
+  `family-1.0`, a program from `tests/kernel/archived` that starts itself as its child.
 - `futex` drives `atomic_wait` and `atomic_wake`. `wake_as` wakes as a thread of a program would,
   from the kernel thread, so no program runs between two steps of a check. Use it where a check says
   what holds before the woken thread runs. `Waiter::result` waits until the call has begun, moves the
@@ -693,9 +704,9 @@ These notes cover the implementation through 0.7.0. The
 - `mem-program`, `thread-program`, `tls`, and the last group of `futex` drive ordinary programs through
   `kernel/src/tests/job_program.rs`. The program does one job for each message and
   replies `ok` or what went wrong. `tests/kernel/threadtest` builds four programs, and
-  `tools/build-image.sh` packs each one only into the image of its case. An ended
-  process keeps its 1.0 channel ends until its last handle closes, so the harness
-  closes that handle when the program ends without a reply. The variables of
+  `tools/build-image.sh` packs each one only into the image of its case. If a
+  program ends without a reply, its end of the channel closes in the teardown, and the
+  harness gets `PeerClosed`, although it keeps the handle to the program. The variables of
   `tls-pages` have a size that is no multiple of their alignment. Keep it so, because
   the other two programs also pass with a block that starts at the wrong offset.
 - `shm` sends one counted length and a read-only memory grant to the real

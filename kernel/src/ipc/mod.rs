@@ -447,12 +447,12 @@ pub(crate) fn remove_rights(
     rights: Rights,
 ) -> Option<NativeQueue> {
     withdraw_rights(arena, id, rights);
-    take_unread(arena, id)
+    finish_loss(arena, id, rights)
 }
 
-/// Withdraws the `rights` of one handle to the new channel end `id`, and wakes
-/// those who wait for that. The messages of a lost reader stay in the queue for
-/// [`take_unread`].
+/// Withdraws the `rights` of one handle to the new channel end `id`. Whoever looks
+/// from then on sees that. It wakes nobody, so [`finish_loss`] has to follow for the
+/// same handle.
 pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
     let Some(endpoint) = endpoint_mut(arena, id) else {
         return;
@@ -461,17 +461,51 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
         return;
     };
 
-    let mut lost_writer = false;
     if rights.contains(Rights::WRITE) {
         end.writers -= 1;
-        lost_writer = end.writers == 0;
     }
     if rights.contains(Rights::READ) {
         end.reader = false;
+    }
+}
+
+/// Does what the loss of the `rights` of one handle to the new channel end `id`
+/// asks for: wakes those who wait for it, and detaches the queue if the handle had
+/// `READ`.
+///
+/// A new channel end has at most one handle with `READ`. [`check_copy`] refuses a
+/// second one, and a move takes the right along. So the queue belongs to whoever
+/// closes that handle. That the end has no reader does not say so: other handles to
+/// it can close between [`withdraw_rights`] and this call.
+#[must_use = "the messages still have to be released"]
+pub(crate) fn finish_loss(
+    arena: &mut ObjectArena,
+    id: ObjectId,
+    rights: Rights,
+) -> Option<NativeQueue> {
+    tell_loss(arena, id, rights);
+    if !rights.contains(Rights::READ) {
+        return None;
+    }
+
+    take_unread(arena, id)
+}
+
+/// Wakes those who wait for a change that the loss of `rights` at the new channel
+/// end `id` can have made.
+fn tell_loss(arena: &mut ObjectArena, id: ObjectId, rights: Rights) {
+    let Some(endpoint) = endpoint_mut(arena, id) else {
+        return;
+    };
+    let Messages::Native(end) = &endpoint.messages else {
+        return;
+    };
+
+    let lost_writer = rights.contains(Rights::WRITE) && end.writers == 0;
+    if rights.contains(Rights::READ) {
         endpoint.wake(Interest::Room);
         endpoint.wake(Interest::ReaderLoss);
     }
-
     if lost_writer || rights.contains(Rights::READ) {
         endpoint.wake(Interest::CallPeer);
     }
@@ -481,13 +515,13 @@ pub(crate) fn withdraw_rights(arena: &mut ObjectArena, id: ObjectId, rights: Rig
     }
 }
 
-/// Detaches the queue of a new channel end that has lost its reader.
-pub(crate) fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
+/// Detaches the queue of a new channel end, for [`finish_loss`].
+fn take_unread(arena: &mut ObjectArena, id: ObjectId) -> Option<NativeQueue> {
     let endpoint = endpoint_mut(arena, id)?;
     let Messages::Native(end) = &mut endpoint.messages else {
         return None;
     };
-    if end.reader || end.queue.is_empty() {
+    if end.queue.is_empty() {
         return None;
     }
 

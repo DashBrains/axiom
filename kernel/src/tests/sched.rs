@@ -76,7 +76,7 @@ pub(super) fn run() {
 
     console_reader_keeps_input();
     assert_eq!(counts(), baseline, "after the console reader");
-    println!("sched: a console reader keeps the input between reads, until it is reaped");
+    println!("sched: a console reader keeps the input between reads, until it ends");
 
     read_validation();
     assert_eq!(counts(), baseline, "after read validation");
@@ -247,16 +247,16 @@ fn console_reader_keeps_input() {
     wait_until(|| scheduler::state(slot) == ThreadState::Blocked(Block::Input));
     assert!(process::console_input_claimed());
     crate::console::inject_input(b"ab");
-    wait_until(|| scheduler::state(slot) == ThreadState::Free);
+    // Without a turn of the reaper the process keeps all it has.
+    while !matches!(scheduler::state(slot), ThreadState::Stopped(_)) {
+        scheduler::yield_now();
+    }
     assert!(
         process::console_input_claimed(),
         "a reader that is not waiting in read still owns the input"
     );
-    assert_eq!(
-        reader.try_wait(),
-        Ok(Some(UserReturn::Exited(syscall::STATUS_OK)))
-    );
-    assert!(!process::console_input_claimed(), "reaping releases it");
+    assert_eq!(reader.wait(), Ok(UserReturn::Exited(syscall::STATUS_OK)));
+    assert!(!process::console_input_claimed(), "its end releases it");
 }
 
 /// Runs a program that makes one `read` on a console handle holding `rights`.
