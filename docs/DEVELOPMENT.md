@@ -85,6 +85,8 @@ Ubuntu 24.04 jobs, and a fourth job for the release cases:
 - `tools/ci.sh miri` runs the host tests of `virtio-core`, `virtio-blk`, and
   `virtio-net` under Miri. The wrap tests use fewer requests there, and the
   simulated block disk is smaller.
+  It does not cover the heap of the programs. After a change there, run
+  `MIRIFLAGS=-Zmiri-permissive-provenance cargo miri test -p program-heap`.
 - `tools/ci.sh qemu` runs all x86-64 cases and the three ARM64 cases.
   Cases have guest success and failure criteria and a host timeout.
 - `tools/ci.sh qemu-release` runs the same cases against release builds.
@@ -313,12 +315,17 @@ These notes cover the implementation through 0.7.0. The
   Zero-length user buffers skip address validation. An empty Rust slice may
   have a dangling non-null pointer.
 - Programs use a 64 KiB stack and at most 120 pages of ELF segments including
-  BSS. Count the pages from the program headers. Claim static
-  `user_runtime::Region` storage once. BSS costs pages, while a nonzero
+  BSS. Count the pages from the program headers. Take large buffers from the
+  heap, which costs none of these pages. BSS costs pages, while a nonzero
   static initializer costs file bytes. Preserve the ABI rule when changing
   stack or program limits. Raising the page limit to 128 would put the
   `spawn` case's oversize file beyond RamFs's 512 KiB file limit.
-- Large service state belongs in a constant static initialized in place.
+- A program uses the heap after `extern crate alloc`. Use `try_reserve` where
+  the program can go on without the memory, and allocate before the first effect
+  that would need cleanup. A value that is large for the stack must be built in
+  place: `vec![0; n]` does this, and `Box::new(value)` does not. Without `alloc`,
+  a program makes no memory call.
+- Large state of a service that must not run out of memory belongs in a constant static initialized in place.
   `Option::insert(value)` and `*self = Self::new()` first build the value
   on the stack. `netd` uses `Static::new(Service::EMPTY)` and resets a
   `tcp::Connection` field by field. Measure stack requirements at the

@@ -26,6 +26,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+
 use http_client::{Error, Event, Head, Parser, Scheme, Url, UrlError};
 use net_protocol::{
     MAX_MESSAGE, OpenReply, Outcome, Reply, ReplyError, Request, ResolveReply, Status, VERSION,
@@ -40,7 +47,7 @@ use tls_client::{
 use user_runtime::abi::fs::{CREATE, EXCLUSIVE};
 use user_runtime::abi::process::{self, Grant};
 use user_runtime::abi::{AxiomError, Handle, Rights};
-use user_runtime::{Out, ServiceConnectError, ServiceRequestError, Start, Static, print, println};
+use user_runtime::{Out, ServiceConnectError, ServiceRequestError, Start, print, println};
 
 user_runtime::main!(run);
 
@@ -52,25 +59,6 @@ const IDLE: u64 = 500;
 const SLACK: u64 = 100;
 /// The largest body taken.
 const MAX_BODY: u64 = 16 << 20;
-
-static PARSER: Static<Parser> = Static::new(Parser::new(MAX_BODY));
-
-/// The TLS record buffers.
-struct TlsBuffers {
-    read: [u8; READ_BUFFER],
-    write: [u8; WRITE_BUFFER],
-}
-
-// HTTPS state lives in statics (there is no heap): the record buffers, the
-// anchors file and the anchors parsed from it, and the verifier with its
-// copy of the server's certificate. Each can be taken once.
-static TLS_BUFFERS: Static<TlsBuffers> = Static::new(TlsBuffers {
-    read: [0; READ_BUFFER],
-    write: [0; WRITE_BUFFER],
-});
-static ANCHORS_FILE: Static<[u8; MAX_ANCHORS_FILE]> = Static::new([0; MAX_ANCHORS_FILE]);
-static ANCHORS: Static<[TrustAnchor<'static>; MAX_ANCHORS]> = Static::new([NO_ANCHOR; MAX_ANCHORS]);
-static VERIFIER: Static<Verifier<'static>> = Static::new(Verifier::new(&[], 0));
 
 /// What a URL that cannot be fetched is called.
 const INVALID_URL: &str = "not a valid URL";
@@ -208,7 +196,7 @@ fn run(start: &Start) -> u64 {
         println!(out, "usage: fetch <url> [file]");
         return 2;
     };
-    let (Some(parser), Some(directory)) = (PARSER.take(), start.directory()) else {
+    let Some(directory) = start.directory() else {
         return 2;
     };
 
@@ -220,7 +208,7 @@ fn run(start: &Start) -> u64 {
         network: start.handle(process::NETWORK_SLOT),
     };
     let mut response = Response::new();
-    let result = fetch(&job, parser, &mut response);
+    let result = fetch(&job, &mut response);
 
     report(&job, result, &response)
 }
@@ -318,11 +306,7 @@ fn network_why(status: Status) -> &'static str {
 }
 
 /// Fetches the job's URL; returns the bytes saved, if saving to a file.
-fn fetch(
-    job: &Job<'_>,
-    parser: &mut Parser,
-    response: &mut Response,
-) -> Result<Option<u64>, Failure> {
+fn fetch(job: &Job<'_>, response: &mut Response) -> Result<Option<u64>, Failure> {
     let parsed = parse_target(job.url)?;
     let mut request_buffer = [0u8; 512];
     let request = encode_request(&parsed, &mut request_buffer)?;
@@ -333,6 +317,8 @@ fn fetch(
         Scheme::Https => Some(prepare_tls(job, parsed.host)?),
         Scheme::Http => None,
     };
+    // Before the temporary file exists, which a failed allocation would leave.
+    let parser = Box::new(Parser::new(MAX_BODY));
     let connection = connect_to(network, parsed.host, parsed.port)?;
 
     // The body goes to `file.part` until it is complete.
@@ -346,7 +332,6 @@ fn fetch(
         Failure::Write(error)
     })?;
 
-    parser.reset(MAX_BODY);
     let transport = match tls {
         None => Ok(Transport::Plain(connection)),
         Some(tls) => handshake(tls, connection, parsed.host),
@@ -503,7 +488,7 @@ fn ignore_failure<T, E>(result: Result<T, E>) {
 
 /// Where a response goes as it arrives: parsed, recorded, and stored.
 struct Receiver<'a> {
-    parser: &'a mut Parser,
+    parser: Box<Parser>,
     sink: Sink,
     response: &'a mut Response,
 }
@@ -581,14 +566,12 @@ fn store(sink: &mut Sink, data: &[u8]) -> Result<(), Failure> {
     }
 }
 
+type Tls<'a> = TlsConnection<'a, Stream, Suite>;
+
 /// How the response arrives: connection messages, or TLS records on them.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one value, on the stack for the whole exchange; there is no heap to box it in"
-)]
 enum Transport<'a> {
     Plain(Handle),
-    Tls(TlsConnection<'a, Stream, Suite>),
+    Tls(Box<Tls<'a>>),
 }
 
 /// What [`Transport::next`] got.
@@ -860,10 +843,14 @@ impl RngCore for Entropy {
 
 impl CryptoRng for Entropy {}
 
-/// What HTTPS needs before connecting.
+/// What HTTPS needs before connecting. The program makes one connection and
+/// ends, so the record buffers and the anchors are never given back.
 struct TlsStart {
-    buffers: &'static mut TlsBuffers,
-    verifier: &'static mut Verifier<'static>,
+    read: &'static mut [u8],
+    write: &'static mut [u8],
+    /// Room for the connection, taken before the temporary file exists.
+    connection: Box<MaybeUninit<Tls<'static>>>,
+    verifier: Box<Verifier<'static>>,
     entropy: Entropy,
 }
 
@@ -878,17 +865,16 @@ fn prepare_tls(job: &Job<'_>, host: &str) -> Result<TlsStart, Failure> {
         }
     })?;
     let anchors = read_anchors(job.directory)?;
-    let (Some(buffers), Some(verifier)) = (TLS_BUFFERS.take(), VERIFIER.take()) else {
-        return Err(Failure::Tls("HTTPS was already used"));
-    };
 
-    verifier.reset(anchors, now);
+    let mut verifier = Box::new(Verifier::new(anchors, now));
     if !verifier.expect_name(host) {
         return Err(Failure::Usage(INVALID_URL));
     }
 
     Ok(TlsStart {
-        buffers,
+        read: vec![0; READ_BUFFER].leak(),
+        write: vec![0; WRITE_BUFFER].leak(),
+        connection: Box::new_uninit(),
         verifier,
         entropy,
     })
@@ -898,41 +884,34 @@ fn prepare_tls(job: &Job<'_>, host: &str) -> Result<TlsStart, Failure> {
 fn read_anchors(directory: Handle) -> Result<&'static [TrustAnchor<'static>], Failure> {
     const INVALID: Failure = Failure::Tls("the trust anchors are invalid");
 
-    let (Some(file), Some(anchors)) = (ANCHORS_FILE.take(), ANCHORS.take()) else {
-        return Err(Failure::Tls("HTTPS was already used"));
-    };
     let flags = u64::from(Rights::READ.bits());
     let handle = user_runtime::open(directory, ANCHORS_PATH, flags)
         .map_err(|_| Failure::Tls("no trust anchors (/disk/etc/anchors)"))?;
 
-    let length = read_whole(handle, file);
+    let file = read_whole(handle, MAX_ANCHORS_FILE);
     user_runtime::close_quietly(handle);
-    let length = length.ok_or(INVALID)?;
+    let file = file.ok_or(INVALID)?.leak();
 
-    let file: &'static [u8; MAX_ANCHORS_FILE] = file;
-    let text = file.get(..length).ok_or(INVALID)?;
-    let count = tls_client::parse_anchors(text, anchors).map_err(|_| INVALID)?;
-    let anchors: &'static [TrustAnchor<'static>; MAX_ANCHORS] = anchors;
-
-    anchors.get(..count).ok_or(INVALID)
+    let mut anchors = vec![NO_ANCHOR; MAX_ANCHORS];
+    let count = tls_client::parse_anchors(file, &mut anchors).map_err(|_| INVALID)?;
+    anchors.truncate(count);
+    Ok(anchors.leak())
 }
 
-/// Reads `handle` to its end into `buffer`; the length, or `None` if a read
-/// fails or the file does not fit.
-fn read_whole(handle: Handle, buffer: &mut [u8]) -> Option<usize> {
-    let mut length = 0;
+/// Everything in `handle`, or `None` if a read fails or there are more than
+/// `most` bytes.
+fn read_whole(handle: Handle, most: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut piece = [0u8; 1024];
     loop {
-        let space = buffer.get_mut(length..)?;
-        match user_runtime::read(handle, space) {
-            Ok(0) => return Some(length),
-            Ok(n) => length += n,
+        match user_runtime::read(handle, &mut piece) {
+            Ok(0) => return Some(bytes),
+            Ok(n) => bytes.extend_from_slice(piece.get(..n)?),
             Err(_) => return None,
         }
 
-        if length == buffer.len() {
-            // A full buffer fits only a file that ends exactly here.
-            let mut extra = [0u8; 1];
-            return matches!(user_runtime::read(handle, &mut extra), Ok(0)).then_some(length);
+        if bytes.len() > most {
+            return None;
         }
     }
 }
@@ -941,8 +920,10 @@ fn read_whole(handle: Handle, buffer: &mut [u8]) -> Option<usize> {
 /// is an address).
 fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<'static>, Failure> {
     let TlsStart {
-        buffers,
-        verifier,
+        read,
+        write,
+        connection: room,
+        mut verifier,
         entropy,
     } = tls;
     let stream = Stream {
@@ -952,7 +933,7 @@ fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<
         end: 0,
         ended: false,
     };
-    let mut connection = TlsConnection::new(stream, &mut buffers.read, &mut buffers.write);
+    let mut connection = Box::write(room, TlsConnection::new(stream, read, write));
     let server_name = if net_protocol::parse_ipv4(host).is_some() {
         None
     } else {
@@ -960,7 +941,7 @@ fn handshake(tls: TlsStart, connection: Handle, host: &str) -> Result<Transport<
     };
     let config = tls_client::config(server_name);
     let mut provider = Provider {
-        verifier,
+        verifier: &mut verifier,
         rng: entropy,
     };
 

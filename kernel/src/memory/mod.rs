@@ -14,14 +14,15 @@ use core::ops::Range;
 
 use spin::Mutex;
 
-use crate::arch::RegionMap;
 #[cfg(feature = "user-page-hooks")]
 use crate::arch::paging::PageChange;
 #[cfg(feature = "qemu-test")]
 use crate::arch::paging::UserAccess;
 use crate::arch::paging::{
-    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserLeaf, UserMapping, UserRange,
+    KernelPage, KernelPageTable, MapError, Reclaimed, UserAddress, UserLeaf, UserMapping, UserPage,
+    UserRange,
 };
+use crate::arch::{self, RegionMap};
 use crate::boot::{BootData, MemoryRegionKind};
 #[cfg(feature = "test-memory")]
 pub(crate) use firmware::test_firmware_coverage;
@@ -480,10 +481,34 @@ pub(crate) fn prepare_user_range(range: UserRange) -> Result<(), MemoryError> {
 /// frames, and it outlives the mapping (F2).
 pub(crate) fn map_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
     with_space(mapping.range.root, |memory| {
+        synchronize(&mapping);
         memory.page_table.map_user_range(mapping)?;
         memory.user_pages += mapping.range.span.length() / FRAME_SIZE;
         Ok(())
     })
+}
+
+/// Gives mapped pages the access of `mapping.kind`. They show
+/// `mapping.frames` before and after. When this returns, no CPU can use a page
+/// with its old access.
+pub(crate) fn protect_user_range(mapping: UserMapping<'_>) -> Result<(), MemoryError> {
+    with_space(mapping.range.root, |memory| {
+        memory
+            .page_table
+            .take_user_access(mapping.range, mapping.kind)?;
+        synchronize(&mapping);
+        memory
+            .page_table
+            .give_user_access(mapping.range, mapping.kind)
+    })
+}
+
+/// Prepares the frames of `mapping` if its pages become executable.
+fn synchronize(mapping: &UserMapping<'_>) {
+    match mapping.kind {
+        UserPage::Code => arch::synchronize_code(mapping.frames),
+        UserPage::Data | UserPage::ReadOnly => {}
+    }
 }
 
 /// Unmaps every page in `range`. When this returns, no CPU can use one.

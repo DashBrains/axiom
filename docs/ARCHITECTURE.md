@@ -74,13 +74,20 @@ and checks everything again. File calls and frame sends do their device work
 outside the lock, on kernel buffers.
 [Memory objects and user copy](adr/0045-memory-objects-and-user-copy.md)
 
-A program built for ABI version 1.2 can create memory objects and map, reserve,
-unmap, and query ranges of its own address space. These calls are provisional, and
-a program of version 1.0 gets `InvalidArgument` for them. A large creation, map, or
-unmap works in groups and gives up the CPU between them. The range stays marked
-until the change is complete, and any other call that touches it waits. A memory
-object cannot leave its process yet, and no call changes the permissions of a
-mapping.
+A program built for ABI version 1.3 can create memory objects and map, reserve,
+protect, unmap, and query ranges of its own address space. These calls are
+provisional, and a program of version 1.0 gets `InvalidArgument` for them. A large
+creation, map, protect, or unmap works in groups and gives up the CPU between them.
+The range stays marked until the change is complete, and any other call that touches
+it waits. A memory object cannot leave its process yet.
+
+`address_space_protect` changes the permissions of any mapped range, up to the
+maximum that each mapping was made with. No page is ever writable and executable at
+the same time. A program that generates code writes it, and then changes the range
+to read and execute. `arch::synchronize_code` is the one place for the cache
+maintenance that must come before a page becomes executable. It is empty on x86-64,
+because the caches there follow every write and the return to the program
+serializes the CPU.
 
 The kernel resolves
 opaque handles in the caller's table and checks slot, generation, object
@@ -92,8 +99,22 @@ leaves other valid references intact.
 A child receives only its listed grants. Its read-only process handle lets
 the parent wait for it. Closing the last reference to that handle or destroying
 the parent ends the child and releases its resources. Programs have one
-argument byte string and up to four positional grants. The runtime has no heap
-yet. The ABI fixes the stack size and program page budget.
+argument byte string and up to four positional grants. The ABI fixes the stack
+size and program page budget.
+
+A program that says `extern crate alloc` uses the heap of `runtime/native`. The heap
+starts empty and gets its memory in segments. Each segment is a memory object that
+only its mapping keeps alive.
+
+| Property | Value |
+| --- | --- |
+| Growth | 64 KiB, or a quarter of the segments in use if that is more, or what the request needs if that is more. If the kernel refuses that size, the heap gives its empty segments back and asks for exactly what the request needs. |
+| Return | A segment with nothing in use goes back to the kernel at once. The heap keeps one empty segment that is not larger than the next growth, so a program at the edge of a segment does not make calls for each allocation. |
+| Limit | 64 segments. There is no other limit of its own. Free frames, free addresses, the 256 ranges of the address space, and the 128 objects that all programs share also limit it. |
+| Failure | `try_reserve` and the like return an error. Other allocations panic, which ends the program with status 101. At the object limit no segment can be added, and the ones that exist still work. |
+
+`netd` does not use the heap. Its state is one static value, so that a client
+cannot make the network service run out of memory.
 
 ## Files and channels
 

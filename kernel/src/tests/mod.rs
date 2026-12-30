@@ -23,6 +23,7 @@ mod block;
     feature = "test-ipc",
     feature = "test-mem-negative",
     feature = "test-mem-objects",
+    feature = "test-mem-program",
     feature = "test-net",
     feature = "test-netd",
     feature = "test-route",
@@ -69,6 +70,8 @@ mod mem_client;
 mod mem_negative;
 #[cfg(feature = "test-mem-objects")]
 mod mem_objects;
+#[cfg(feature = "test-mem-program")]
+mod mem_program;
 #[cfg(feature = "test-memory")]
 mod memory;
 #[cfg(feature = "test-net")]
@@ -280,7 +283,8 @@ const SELECTED_CASES: usize = cfg!(feature = "test-breakpoint") as usize
     + cfg!(feature = "test-route") as usize
     + cfg!(feature = "test-user-copy") as usize
     + cfg!(feature = "test-mem-objects") as usize
-    + cfg!(feature = "test-mem-negative") as usize;
+    + cfg!(feature = "test-mem-negative") as usize
+    + cfg!(feature = "test-mem-program") as usize;
 const _: () = match SELECTED_CASES {
     _ if cfg!(feature = "lint-all-cases") => (),
     0 | 1 => (),
@@ -389,6 +393,8 @@ fn run_selected_case(acpi_root: Option<u64>) {
     mem_objects::run();
     #[cfg(feature = "test-mem-negative")]
     mem_negative::run();
+    #[cfg(feature = "test-mem-program")]
+    mem_program::run();
 
     // Driven over serial; ends when `reboot` resets.
     #[cfg(feature = "test-input")]

@@ -14,8 +14,9 @@
 //!   range.
 //! - **Objects** (`T`) are the caller's references. Each mapped range owns
 //!   one. Splitting a mapping needs another, which
-//!   [`MappingTable::check_unmap`] names, and [`MappingTable::take_object`]
-//!   and [`MappingTable::into_objects`] give them back.
+//!   [`MappingTable::check_unmap`] and [`MappingTable::check_protect`] name,
+//!   and [`MappingTable::take_object`] and [`MappingTable::into_objects`] give
+//!   them back.
 //!
 //! No `unsafe`. Growing the table can fail and is then refused. The table grows
 //! before a change begins, and only by the ranges that the change adds, so a
@@ -76,6 +77,13 @@ impl Span {
     pub const fn overlaps(self, other: Self) -> bool {
         self.start < other.end && other.start < self.end
     }
+
+    /// The pages in both ranges. `None` if there are none.
+    fn common(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (start < end).then_some(Self { start, end })
+    }
 }
 
 /// What a mapped range shows, and how.
@@ -130,6 +138,8 @@ pub enum Refusal {
     AlreadyExists,
     /// A page of the range is not used as the operation needs.
     NotFound,
+    /// A mapping in the range can never have the permissions.
+    AboveMaximum,
     /// The table holds [`MAX_RANGES`], or the heap is exhausted.
     OutOfMemory,
     /// Part of the range is in an unfinished change.
@@ -142,6 +152,7 @@ impl fmt::Display for Refusal {
             Self::OutsideLimits => "the range leaves the limits of the table",
             Self::AlreadyExists => "the range touches a mapping or a reservation",
             Self::NotFound => "a page of the range is not used as the operation needs",
+            Self::AboveMaximum => "a mapping in the range can never have the permissions",
             Self::OutOfMemory => "no room for another range",
             Self::Changing => "part of the range is in an unfinished change",
         };
@@ -385,11 +396,7 @@ impl<T: Copy> MappingTable<T> {
             return Err(Refusal::NotFound);
         }
 
-        let ends = cut_ends(touched, span);
-        let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
-        let added = ends.iter().flatten().count();
-        self.make_room(self.entries.len() + added, added)?;
-        Ok(objects)
+        self.make_room_for_ends(span)
     }
 
     /// Splits the ranges at both ends of `span` and marks all of it as
@@ -401,11 +408,7 @@ impl<T: Copy> MappingTable<T> {
     pub fn begin_unmap(&mut self, span: Span) -> Result<(), Refusal> {
         self.check_unmap(span)?;
 
-        self.split_at(span.start);
-        self.split_at(span.end);
-        for entry in self.touched_mut(span) {
-            entry.is_changing = true;
-        }
+        self.split_and_mark(span);
         Ok(())
     }
 
@@ -428,6 +431,76 @@ impl<T: Copy> MappingTable<T> {
             Afterward::Reserved => Some(Entry::reserved(span)),
         };
         self.replace(span, entry);
+    }
+
+    /// Checks that `span` can get `permissions`, which are mappable, and makes
+    /// room for the ends that keep theirs. Returns the object of each mapping
+    /// that will be split, as [`check_unmap`](Self::check_unmap) does. The
+    /// caller takes a reference for each before
+    /// [`begin_protect`](Self::begin_protect).
+    ///
+    /// # Errors
+    ///
+    /// In this order: [`Refusal::Changing`]; [`Refusal::NotFound`] if a page
+    /// of `span` is not mapped; [`Refusal::AboveMaximum`];
+    /// [`Refusal::OutOfMemory`].
+    pub fn check_protect(
+        &mut self,
+        span: Span,
+        permissions: Permissions,
+    ) -> Result<[Option<T>; 2], Refusal> {
+        if self.is_changing(span) {
+            return Err(Refusal::Changing);
+        }
+        let touched = self.touched(span);
+        if !covers(touched, span) || touched.iter().any(|entry| entry.mapping.is_none()) {
+            return Err(Refusal::NotFound);
+        }
+        let mut mappings = touched.iter().filter_map(|entry| entry.mapping);
+        if mappings.any(|mapping| !mapping.maximum.contains(permissions)) {
+            return Err(Refusal::AboveMaximum);
+        }
+
+        self.make_room_for_ends(span)
+    }
+
+    /// Splits the mappings at both ends of `span` and marks all of it as
+    /// changing until [`finish_protect`](Self::finish_protect). Until then
+    /// each mapping keeps its old permissions here.
+    ///
+    /// # Errors
+    ///
+    /// As for [`check_protect`](Self::check_protect).
+    pub fn begin_protect(&mut self, span: Span, permissions: Permissions) -> Result<(), Refusal> {
+        self.check_protect(span, permissions)?;
+
+        self.split_and_mark(span);
+        Ok(())
+    }
+
+    /// The part of each mapping in `span` that is in a change, in order, with
+    /// what that part shows.
+    pub fn changing_mappings(&self, span: Span) -> impl Iterator<Item = (Span, Mapping<T>)> {
+        self.touched(span)
+            .iter()
+            .filter(|entry| entry.is_changing)
+            .filter_map(move |entry| {
+                let part = entry.span.common(span)?;
+                let mapping = entry.mapping?;
+                let offset = mapping.offset + (part.start - entry.span.start);
+                Some((part, Mapping { offset, ..mapping }))
+            })
+    }
+
+    /// Ends the change that [`begin_protect`](Self::begin_protect) began for
+    /// `span` with the same `permissions`.
+    pub fn finish_protect(&mut self, span: Span, permissions: Permissions) {
+        for entry in self.touched_mut(span) {
+            entry.is_changing = false;
+            if let Some(mapping) = &mut entry.mapping {
+                mapping.permissions = permissions;
+            }
+        }
     }
 
     /// The object of every mapping, for an address space that is gone. The
@@ -470,6 +543,25 @@ impl<T: Copy> MappingTable<T> {
         self.entries
             .try_reserve(added)
             .map_err(|_| Refusal::OutOfMemory)
+    }
+
+    /// Makes room for the parts of the ranges that `span` cuts, and returns the
+    /// object of each cut mapping.
+    fn make_room_for_ends(&mut self, span: Span) -> Result<[Option<T>; 2], Refusal> {
+        let ends = cut_ends(self.touched(span), span);
+        let objects = ends.map(|end| end.and_then(|entry| entry.mapping).map(|m| m.object));
+        let added = ends.iter().flatten().count();
+        self.make_room(self.entries.len() + added, added)?;
+        Ok(objects)
+    }
+
+    /// Marks exactly the pages of `span` as changing.
+    fn split_and_mark(&mut self, span: Span) {
+        self.split_at(span.start);
+        self.split_at(span.end);
+        for entry in self.touched_mut(span) {
+            entry.is_changing = true;
+        }
     }
 
     /// Splits the range that `address` lies inside, if there is one.

@@ -56,11 +56,17 @@ impl Client {
     }
 
     pub(super) fn space_info(&mut self) -> Result<AddressSpaceInfo, AxiomError> {
-        self.proxy.call(
-            syscall::ADDRESS_SPACE_INFO,
-            [raw(self.space), RECORD, 0, 0, 0],
-        )?;
+        let (number, args) = self.space_info_args(RECORD);
+        self.proxy.call(number, args)?;
         Ok(AddressSpaceInfo::decode(&self.record()))
+    }
+
+    /// The arguments of a call that writes a record at `address`.
+    pub(super) fn space_info_args(&self, address: u64) -> (u64, [u64; 5]) {
+        (
+            syscall::ADDRESS_SPACE_INFO,
+            [raw(self.space), address, 0, 0, 0],
+        )
     }
 
     /// The arguments of a map call for `request`, which is now in memory.
@@ -110,6 +116,32 @@ impl Client {
 
     pub(super) fn unmap(&mut self, address: u64, length: u64) -> Result<u64, AxiomError> {
         let (number, args) = self.unmap_args(address, length);
+        self.proxy.call(number, args)
+    }
+
+    pub(super) fn protect_args(
+        &self,
+        (address, length): (u64, u64),
+        permissions: Permissions,
+    ) -> (u64, [u64; 5]) {
+        (
+            syscall::ADDRESS_SPACE_PROTECT,
+            [
+                raw(self.space),
+                address,
+                length,
+                u64::from(permissions.bits()),
+                0,
+            ],
+        )
+    }
+
+    pub(super) fn protect(
+        &mut self,
+        range: (u64, u64),
+        permissions: Permissions,
+    ) -> Result<u64, AxiomError> {
+        let (number, args) = self.protect_args(range, permissions);
         self.proxy.call(number, args)
     }
 

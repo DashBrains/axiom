@@ -100,6 +100,7 @@ test-user-copy = ["user-page-hooks"]
 test-abi-version = ["qemu-test"]
 test-mem-objects = ["user-page-hooks"]
 test-mem-negative = ["user-page-hooks"]
+test-mem-program = ["user-page-hooks"]
 # Lint only, never booted: with every test-* feature, all cases build into
 # one image, so dead code is checked across the test code (tools/ci.sh).
 lint-all-cases = ["qemu-test"]

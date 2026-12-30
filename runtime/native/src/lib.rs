@@ -1,5 +1,5 @@
 //! The runtime every Axiom user program links: the `_start` entry stub,
-//! typed syscall wrappers, console output, and the panic handler.
+//! typed syscall wrappers, console output, the heap, and the panic handler.
 //!
 //! A program provides its entry with [`main!`]:
 //!
@@ -10,9 +10,9 @@
 //! fn run(start: &user_runtime::Start) -> u64 { 0 }
 //! ```
 //!
-//! The returned value is the exit status. Programs are allocation-free:
-//! there is no user heap; a program that needs more than its 64 KiB stack
-//! claims a static [`Region`] once, or takes a [`memory::Buffer`].
+//! The returned value is the exit status. The stack has 64 KiB. Larger data
+//! goes on the [`heap`], or in a [`Static`] if it is too large to be built on
+//! the stack first.
 //!
 //! Writing to one's own console cannot report its own failure, so console
 //! output is best-effort: [`print!`], [`println!`], [`Out::print`], and
@@ -27,6 +27,7 @@
               cannot see"
 )]
 
+pub mod heap;
 pub mod memory;
 
 use core::arch::{asm, naked_asm};
@@ -1014,29 +1015,6 @@ impl<T> Static<T> {
         // and it is now set, so none will be created again: this `&mut` is
         // unique for the rest of the program.
         Some(unsafe { &mut *self.value.get() })
-    }
-}
-
-/// A zeroed static byte region (in `.bss`, so it costs pages but no file
-/// bytes) that a program claims at most once. It stands in for a heap
-/// allocation: `take` hands out the only reference there will ever be.
-pub struct Region<const N: usize>(Static<[u8; N]>);
-
-impl<const N: usize> Region<N> {
-    /// A zeroed region, not yet claimed.
-    pub const fn new() -> Self {
-        Self(Static::new([0; N]))
-    }
-
-    /// The region's bytes, the first time; `None` afterwards.
-    pub fn take(&'static self) -> Option<&'static mut [u8; N]> {
-        self.0.take()
-    }
-}
-
-impl<const N: usize> Default for Region<N> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

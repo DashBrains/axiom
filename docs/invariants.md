@@ -75,7 +75,9 @@ cited below.
   instead of overwriting, so no live page changes its backing frame. Kernel
   mappings are kernel-only, writable, and no-execute, and are never removed.
   User mappings live only in address spaces. They are removed by an unmap (G4)
-  or with their address space (U9). The page tables of a marked range always
+  or with their address space (U9). A protect changes only what ring 3 may do
+  with a page, never its frame. It removes the entries of pages that lose every
+  permission, and writes them again when the pages get one. The page tables of a marked range always
   agree with its record. If they do not, the kernel panics. A user page can be
   absent. Its entry keeps the frame and the permissions, a software bit marks
   it, and the hardware sees no page. An unmap and the teardown handle absent
@@ -526,7 +528,7 @@ and `handles` QEMU cases check these rules.
 ## Memory objects and address spaces
 
 ADR 0045 defines these rules. The `mapping-table` host tests and the
-`mem-objects` and `mem-negative` QEMU cases check them.
+`mem-objects`, `mem-negative`, and `mem-program` QEMU cases check them.
 
 - **G1 — A memory object owns its frames until the last reference goes.** Its
   size never changes, and it has all its frames from the start. Each handle and
@@ -546,7 +548,8 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
   the lowest free range that is long enough, and never one that is reserved or
   changing. A change makes room for the ranges it adds before it begins, so a
   change that adds none, such as the unmap of whole ranges, needs no heap memory.
-  A program
+  A protect splits the mappings at its two ends before it begins, so another call
+  cannot take that room while the protect is unfinished. A program
   names its own address space only through the handle of `address_space_self`,
   which has `READ` and `WRITE` alone.
 - **G4 — A mapping changes in steps, and a refused change has no effect.**
@@ -556,6 +559,11 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     every CPU forget the old translations in the hold that clears the entries.
     `arch::x86_64::paging::forget_translations` is the one place that does this,
     and the one to extend for several CPUs.
+  - A protect never goes above the maximum of a mapping, and never makes a page
+    writable and executable. For each group it takes the lost access away, makes
+    every CPU forget the old translations, prepares pages that become executable
+    (`arch::synchronize_code`), and only then gives the new access. The record
+    shows the old permissions until the whole range has the new ones.
   - An unmap gives back its objects only when all its entries are gone. The
     last step removes the mark and wakes the calls that wait for the range.
   - Until then, every other call that touches the range waits (U7).
@@ -564,6 +572,12 @@ ADR 0045 defines these rules. The `mapping-table` host tests and the
     teardown frees all of it (U9).
 - **G5 — Page tables stay until the address space goes.** An unmap leaves empty
   page tables in place, at most 515 for each address space.
+- **G6 — The cache mode belongs to the object.** Every object has the normal mode.
+  `memory_create` refuses any flag, which covers the reserved modes too.
+- **G7 — The heap of a program gives back what is free.** A segment with nothing in
+  use goes back at once, except one spare that is not larger than the next growth.
+  An allocation that fails leaves the heap usable. Checked by the `program-heap` host
+  tests and the `mem-program` case.
 
 ## Scheduling
 
@@ -575,7 +589,8 @@ rules.
   the kernel thread's tasks, runs until it gives up the CPU itself.
 - **S2 — Nothing gives up the CPU holding a lock.** Threads switch only in
   `yield`, `sleep`, a syscall that waits for an event or for an absent page,
-  a syscall between two groups of the pages it clears, maps, or unmaps (G2, G4),
+  a syscall between two groups of the pages it clears, maps, protects, or unmaps
+  (G2, G4),
   `exit`, a contained fault,
   timer preemption of ring 3, and the kernel thread's idle step or kernel
   waits. None of these holds a spin lock; the scheduler's own lock is
@@ -878,7 +893,7 @@ cases check these rules.
   - The rename also syncs. A storage failure there can leave the new
     contents in place without confirmed durability (V14), and the editor
     says that the file may have been replaced.
-  - Its buffer is a fixed 64 KiB region: a larger file is not opened, and
+  - Its buffer is 64 KiB from the heap and never grows: a larger file is not opened, and
     inserts beyond it are refused. Checked by `edit-core`'s host tests and
     the `edit` QEMU case.
 
